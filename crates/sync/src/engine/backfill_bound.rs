@@ -654,6 +654,7 @@ mod tests {
             let id = self.coverage.register(
                 checkpoint.clone(),
                 CoverageClaim {
+                    lane_generation: None,
                     reports: Vec::new(),
                     generation: crate::cursor::WalkGeneration::for_test(0),
                 },
@@ -871,6 +872,7 @@ mod tests {
         let id = coverage.register(
             page(&scope_a(), "page:0:10", 1),
             CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation: crate::cursor::WalkGeneration::for_test(0),
             },
@@ -959,6 +961,7 @@ mod tests {
                     envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
                 }),
                 CoverageClaim {
+                    lane_generation: None,
                     reports: Vec::new(),
                     generation: crate::cursor::WalkGeneration::for_test(0),
                 },

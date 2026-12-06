@@ -39,6 +39,13 @@ struct Harness {
 fn harness() -> Harness {
     let account = bifrost_types::AccountId("lineage-snapshot".into());
     let store: Arc<crate::cursor::DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    harness_with_store(account, store)
+}
+
+fn harness_with_store(
+    account: bifrost_types::AccountId,
+    store: Arc<crate::cursor::DynCheckpointStore>,
+) -> Harness {
     let coverage = Arc::new(PendingCoverage::new());
     let (boundary, view) = crate::cancel::Boundary::new();
     let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
@@ -64,6 +71,55 @@ fn harness() -> Harness {
         writer: super::WriterHandle::new(tx),
         _views: (view, p, b),
     }
+}
+
+#[tokio::test]
+async fn a_lineage_begin_settles_only_the_backfill_mark_of_its_scope() {
+    let account = bifrost_types::AccountId("lineage-backfill-mark".into());
+    let inbox = folder("inbox");
+    let other = folder("other");
+    let store: Arc<crate::cursor::DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    let seed = store.claim_attachment(&account).await.unwrap();
+    let mut ledger = crate::cursor::DebtLedger::new();
+    ledger.owe_purge(&inbox, crate::cursor::PurgeLane::Backfill);
+    ledger.owe_purge(&other, crate::cursor::PurgeLane::Backfill);
+    store
+        .apply_transition(
+            &account,
+            seed,
+            crate::cursor::CheckpointTransition {
+                row_tag: None,
+                checkpoint: backfill_row(inbox.clone(), b"old"),
+                expected_generation: None,
+                ledger,
+            },
+        )
+        .await
+        .unwrap();
+    let selected = store.read_change_lane(&account, &inbox).await.unwrap();
+    let h = harness_with_store(account.clone(), Arc::clone(&store));
+
+    let (_, _, authority) = h
+        .writer
+        .begin_lineage(
+            inbox.clone(),
+            IdentityGeneration(vec![b'H']),
+            false,
+            h.coverage.scope_fence(&inbox),
+            Some(super::LineageAuthority {
+                generations: selected.generations(),
+                change_row: Some(selected.row_identity()),
+            }),
+        )
+        .await
+        .expect("begin keeping the change lane");
+
+    let ledger = store.get_ledger(&account).await.unwrap();
+    assert!(!ledger.purge_owed(&inbox, crate::cursor::PurgeLane::Backfill));
+    assert!(ledger.purge_owed(&other, crate::cursor::PurgeLane::Backfill));
+    let resume = h.writer.read_backfill_lane(inbox).await.unwrap();
+    assert!(resume.checkpoint.is_none());
+    assert_eq!(resume.generation, authority.backfill);
 }
 
 fn lanes(control: &SyncControl) -> Vec<Checkpoint> {
@@ -97,9 +153,15 @@ async fn a_lineage_begin_drops_the_lanes_it_deletes_from_the_snapshot() {
     assert_eq!(lanes(&h.control).len(), 4);
 
     let fence = h.coverage.scope_fence(&inbox);
-    let (_, fence) = h
+    let (_, fence, _) = h
         .writer
-        .begin_lineage(inbox.clone(), IdentityGeneration(vec![b'H']), false, fence)
+        .begin_lineage(
+            inbox.clone(),
+            IdentityGeneration(vec![b'H']),
+            false,
+            fence,
+            None,
+        )
         .await
         .expect("begin keeping the cursor");
     assert_eq!(
@@ -109,8 +171,90 @@ async fn a_lineage_begin_drops_the_lanes_it_deletes_from_the_snapshot() {
     );
 
     h.writer
-        .begin_lineage(inbox, IdentityGeneration(vec![b'I']), true, fence)
+        .begin_lineage(inbox, IdentityGeneration(vec![b'I']), true, fence, None)
         .await
         .expect("begin deleting the cursor");
     assert_eq!(lanes(&h.control), vec![foreign]);
+}
+
+/// A begin that keeps the change row never adopts a row a change-lane mark
+/// condemns: it settles the mark (deleting the row) and answers `Superseded`,
+/// so the establishment rereads an absent lane rather than carrying the
+/// condemned cursor into the new lane generation.
+#[tokio::test]
+async fn a_keeping_begin_settles_a_condemning_change_mark_instead_of_adopting() {
+    let account = bifrost_types::AccountId("lineage-condemned".into());
+    let inbox = folder("inbox");
+    let store: Arc<crate::cursor::DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    let seed = store.claim_attachment(&account).await.unwrap();
+    let mut ledger = crate::cursor::DebtLedger::new();
+    ledger.owe_purge(&inbox, crate::cursor::PurgeLane::Change);
+    store
+        .apply_transition(
+            &account,
+            seed,
+            crate::cursor::CheckpointTransition {
+                row_tag: None,
+                checkpoint: Checkpoint::Change(crate::test_common::cursor_for(&inbox, b"G1")),
+                expected_generation: None,
+                ledger,
+            },
+        )
+        .await
+        .unwrap();
+    let selected = store.read_change_lane(&account, &inbox).await.unwrap();
+    let coverage = Arc::new(PendingCoverage::new());
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _b) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(super::ack_writer(
+        account.clone(),
+        Arc::clone(&store),
+        control,
+        Arc::clone(&coverage),
+        rx,
+    ));
+    let writer = super::WriterHandle::new(tx);
+
+    let fence = coverage.scope_fence(&inbox);
+    let failure = writer
+        .begin_lineage(
+            inbox.clone(),
+            IdentityGeneration(vec![b'H']),
+            false,
+            fence,
+            Some(super::LineageAuthority {
+                generations: selected.generations(),
+                change_row: Some(selected.row_identity()),
+            }),
+        )
+        .await
+        .expect_err("a condemned row must not be adopted");
+    assert!(matches!(failure.error, crate::Error::Superseded));
+    assert!(
+        store
+            .get_change_cursor(&account, &inbox)
+            .await
+            .unwrap()
+            .is_none(),
+        "the settle deleted the condemned row"
+    );
+    assert!(
+        store
+            .get_scope_lineage(&account, &inbox)
+            .await
+            .unwrap()
+            .is_none(),
+        "no lineage began over the condemned row"
+    );
+    let ledger = store.get_ledger(&account).await.unwrap();
+    assert!(!ledger.purge_owed(&inbox, crate::cursor::PurgeLane::Change));
 }

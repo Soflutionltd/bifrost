@@ -140,6 +140,8 @@ impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
 impl WriterHandle {
     /// Accept a publication after its items are committed to the consumer store.
     /// Checkpoint and repair tokens use the same ordered writer endpoint.
+    /// A position without lane authority is withheld with its admissible debt
+    /// persisted.
     pub async fn ack(&self, token: crate::cursor::AckToken) -> Result<AckOutcome, Error> {
         let Some(checkpoint) = token.checkpoint().cloned() else {
             return self
@@ -441,16 +443,36 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_backfill(
         &self,
         scope: CursorScope,
     ) -> Result<Option<BackfillCheckpoint>, Error> {
+        Ok(self.read_backfill_lane(scope).await?.checkpoint)
+    }
+
+    pub(crate) async fn read_backfill_lane(
+        &self,
+        scope: CursorScope,
+    ) -> Result<crate::LaneRead<BackfillCheckpoint>, Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::GetBackfill { scope, done })
             .await
             .map_err(|_| Error::ShuttingDown)?;
         recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    /// Read a change position and its lane generation from one writer snapshot.
+    /// Use that generation for positions derived from this read, including
+    /// when the lane has no stored cursor.
+    pub async fn read_change_lane(
+        &self,
+        scope: CursorScope,
+    ) -> Result<crate::ChangeLaneRead, Error> {
+        self.get_change_cursor_classified(scope, None)
+            .await
+            .map_err(super::ChangeRead::into_error)
     }
 
     pub(crate) async fn get_change_cursor(
@@ -481,7 +503,7 @@ impl WriterHandle {
         &self,
         scope: CursorScope,
         claim_for: Option<super::ReattachClaim>,
-    ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
+    ) -> Result<crate::ChangeLaneRead, super::ChangeRead> {
         if claim_for.is_some() {
             self.verdicts.flush(&self.tx).await;
         }
@@ -501,7 +523,12 @@ impl WriterHandle {
     /// [`Self::persist_established_at`], unstamped.
     #[cfg(test)]
     pub(crate) async fn persist_established(&self, cursor: ChangeCursor) -> Result<(), Error> {
-        self.persist_established_at(cursor, None).await
+        let lane = self
+            .get_change_cursor_classified(cursor.scope.clone(), None)
+            .await
+            .map_err(super::ChangeRead::into_error)?;
+        self.persist_established_at(cursor, None, lane.generation)
+            .await
     }
 
     /// Persist a live establishment's cursor. `stamp` is the walk it was
@@ -511,12 +538,14 @@ impl WriterHandle {
         &self,
         cursor: ChangeCursor,
         stamp: Option<super::EstablishedStamp>,
+        generation: crate::LaneGeneration,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::PersistEstablished {
                 cursor,
                 stamp,
+                generation,
                 done,
             })
             .await
@@ -635,11 +664,16 @@ impl WriterHandle {
         cursor: ChangeCursor,
         lineage: Option<crate::cursor::LineageId>,
     ) -> Result<(), Error> {
+        let lane = self
+            .get_change_cursor_classified(cursor.scope.clone(), None)
+            .await
+            .map_err(super::ChangeRead::into_error)?;
         self.reattach_insert_at(
             attempt,
             crate::cursor::LifecycleEpoch::for_test(0),
             cursor,
             lineage,
+            lane.generation,
         )
         .await
     }
@@ -652,10 +686,12 @@ impl WriterHandle {
         epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
         lineage: Option<crate::cursor::LineageId>,
+        generation: crate::LaneGeneration,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::ReattachInsert {
+                generation,
                 attempt,
                 epoch,
                 cursor,
@@ -689,7 +725,8 @@ impl WriterHandle {
         generation: bifrost_types::IdentityGeneration,
         delete_change_cursor: bool,
         expected_fence: crate::cursor::ScopeFence,
-    ) -> Result<(crate::cursor::ScopeLineage, crate::cursor::ScopeFence), super::BeginFailure> {
+        authority: Option<LineageAuthority>,
+    ) -> Result<LineageStarted, BeginFailure> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::BeginLineage {
@@ -697,6 +734,7 @@ impl WriterHandle {
                 generation,
                 delete_change_cursor,
                 expected_fence,
+                authority,
                 done,
             })
             .await

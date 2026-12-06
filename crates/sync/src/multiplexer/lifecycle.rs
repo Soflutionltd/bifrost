@@ -325,14 +325,12 @@ pub(super) fn lifecycle_termination(error: &AccountError) -> LifecycleTerminatio
 ///
 /// `Created` asks the engine (`ReopenRequest::ScopeCreated`) to establish the
 /// new scope's cursor unless it is already registered. `Deleted` marks the
-/// deletion pending, cancels the poll task, drops the in-memory cursor, and
-/// raises `ReopenRequest::ScopeDeleted` so the engine purges the scope's
-/// DURABLE rows too - change cursor and backfill rows, completion marker
-/// included; without that, a folder recreated under the same id would find
-/// the old completion marker and skip its entire cold-start walk. `Renamed` across ids is the delete
-/// half on the old id plus the create half on the new one, whose shapes
-/// are read before the delete; `Renamed` on one stable id is the create
-/// half alone.
+/// deletion pending, stops drives, retires both durable lanes, and then sends
+/// `ReopenRequest::ScopeDeleted` for supervisor bookkeeping. That retires the
+/// completion marker too, so a folder recreated under the same id receives a
+/// fresh baseline. `Renamed` across ids deletes the old id and creates the
+/// new one using shapes read before deletion. A stable id only runs the
+/// create half.
 ///
 /// Its reopen sends select no shutdown arm: the lifecycle reader that calls
 /// it is aborted by an abort-on-drop guard in `Multiplexer::run`, which is
@@ -370,62 +368,35 @@ pub(super) async fn apply_lifecycle_transition(
             .into_iter()
             .filter(|scope| !indexed.contains(scope))
             .collect();
-        // Every scope of the deletion is retired locally before the first
-        // send. A send waits for room on the bounded reopen channel (under a
-        // pause with the listener's staging full, until resume, and then
-        // behind the listener's active dispatch), and while it waited, a
-        // scope still to be retired kept a live cursor and no raised fence,
-        // so a poll could enter a drive on a folder this reader had already
-        // seen deleted. The waits themselves are the chosen behaviour: the
-        // channel is the one ordered ingress, a dropped `ScopeDeleted` would
-        // leave durable rows behind, and an unbounded buffer would be a
-        // second queue. They delay the durable purge and the reader's next
-        // pull, never the local retirement.
-        //
-        // Each deletion is marked pending before any retirement bumps an
-        // epoch, so an establishment queued ahead of the `ScopeDeleted` (a
-        // `ScopeCreated`, which reads the epoch only when the listener
-        // handles it) declines instead of reinstalling the deleted folder;
-        // see `PendingDeletions`. The mark travels in the request and ends
-        // with it, so a refused or cancelled send releases it here. A
-        // cancelled send means the multiplexer is exiting (a reattach never
-        // aborts this reader mid-transition), and the purge is lost with it.
-        //
+        // Retire every scope locally and register the full batch before the
+        // first cancellable send. The writer owns the registered obligation
+        // even if the lifecycle reader stops before it can enqueue a request.
         // The marks are a gate for establishment decisions, not a
         // publication barrier: each scope's fence raise in
         // `retire_deleted_scope` is what orders its retirement against
         // fence-guarded publication, under the coverage lock. A send that
         // wins that lock between the marks and the raise is ordered before
         // the retirement, like one admitted before the marks.
-        let marks: Vec<_> = indexed
+        let scopes: Vec<_> = indexed.into_iter().chain(unindexed).collect();
+        let marks: Vec<_> = scopes
             .iter()
-            .chain(&unindexed)
             .map(|scope| reopen_tx.mark_deletion(scope))
             .collect();
-        for scope in &indexed {
-            // Registry first. `delete` cancels the scope's liveness token as
-            // it drops the cursor, under one write lock, so there is no
-            // instant where the scope looks drivable to a producer that has
-            // not yet been stopped. The reverse order left exactly that
-            // window: the poll token was gone while the cursor was still
-            // live, and a reconciler entering it started a drive on a scope
-            // about to be deleted.
+        for scope in &scopes {
+            // Registry first: dropping the cursor and its drive token under
+            // one lock prevents a new drive from entering a deleted scope.
             retire_deleted_scope(cursors, control, scope);
             cancel_scope_token(tokens, scope);
         }
-        for scope in &unindexed {
-            // "Unindexed" only describes the membership lookup; such a scope
-            // can still have a cursor and a poll task, and the listener
-            // cancels a poll token only when it still finds a registered
-            // cursor, which this retirement has already removed.
-            retire_deleted_scope(cursors, control, scope);
-            cancel_scope_token(tokens, scope);
-        }
-        // The listener's `ScopeDeleted` arm retires each scope again, which
-        // revokes a cursor that an establishment the mark does not cover
-        // installed after the retirement above.
-        for (scope, mark) in indexed.into_iter().chain(unindexed).zip(marks) {
-            let _ = reopen_tx.send_deletion(scope, mark).await;
+        let retirement = if marks.iter().any(Option::is_some) {
+            control
+                .retire_at_ingress(&scopes, &crate::PurgeLane::ALL)
+                .await
+        } else {
+            None
+        };
+        for (scope, mark) in scopes.into_iter().zip(marks) {
+            let _ = reopen_tx.send_deletion(scope, mark, retirement).await;
         }
     }
 

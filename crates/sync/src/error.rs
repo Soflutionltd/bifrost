@@ -56,6 +56,13 @@ pub enum Error {
     /// Checkpoint persistence failed.
     #[error("checkpoint store rejected the write: {0}")]
     CheckpointStore(String),
+    /// The checkpoint store refused a write because a later attachment
+    /// claimed the account (`CheckpointStore::claim_attachment`). Nothing was
+    /// written, and the writer that met it has lost its authority for good:
+    /// it never claims again, since two writers re-claiming would displace
+    /// each other indefinitely.
+    #[error("account {0:?} was claimed by a later attachment; this writer's authority ended")]
+    AttachmentFenced(AccountId),
     /// A caller's acknowledgement was rejected before a store write.
     #[error("acknowledgement rejected: {0}")]
     AckRejected(AckRejection),
@@ -104,6 +111,9 @@ pub enum Error {
     /// `AccountError`, and never routed through recovery dispatch.
     #[error("work superseded by a reset or deletion")]
     Superseded,
+    /// A checkpoint lane is being retired. Retry the operation from a fresh read.
+    #[error("checkpoint lane retirement pending or authority changed")]
+    LaneRetirementPending,
     /// Account operation surfaced through an engine path that is not
     /// `attach`. The carried error has its derived `RecoveryClass`
     /// intact; consumers route through it the same way they route any
@@ -279,6 +289,7 @@ pub enum AckTokenFault {
 pub enum AckOutcome {
     /// Checkpoint-free repair delivery accepted; no checkpoint was offered.
     RepairAccepted,
+    /// The checkpoint write committed. Its lane may have retired before the reply.
     Durable,
     Withheld(CompletionRefusal),
 }

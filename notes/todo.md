@@ -54,13 +54,6 @@ Specific rulings:
   `BackfillCheckpointTarget::direct` is narrowed too, or deleted if nothing
   in the workspace uses it. Removing these consumer doors is approved: the
   owner is fine with dropping a published door the engine does not need.
-- **`CheckpointStore` contract changes are worth building.** The
-  aborted-writer fence (section 1), the late-ack revision fence (section 1)
-  and the deletion tombstone (the detach-loss entries) are one design: the
-  store refuses a write that is no longer current. Build them as one change,
-  not three. Breaking downstream `CheckpointStore` implementations is fine
-  before 1.0. These touch teardown, ordering and lifetimes, so a cold review
-  is mandatory.
 - **Graph scheduled-send cancel:** still deferred. If no provider-backed
   abort turns up, withdrawing cancel is a capability removal and goes back
   to the owner.
@@ -90,32 +83,83 @@ happen, plus one surface gap that matters if the consumer relies on it.
   replacement topology. The next explicit view update still takes effect.
   Decide separately whether to expose replacement to consumers and what
   topology information should accompany it.
-- **An aborted ack writer's store work can outlive its future.**
-  `crates/sync/src/engine/teardown.rs`, `crates/sync/src/cursor/store.rs`.
-  Detach and failed attach now join an aborted writer before releasing the id,
-  so an engine-owned store call is dropped before a successor attaches. A
-  `CheckpointStore` that hands its write to work it does not await
-  (`spawn_blocking`, a background queue) can still land it afterwards, into the
-  successor's state. Closing that needs a fence the store checks where the
-  write takes effect (an attachment epoch passed with each write), which is a
-  `CheckpointStore` contract change. Also unhermetic to test: the detach-side
-  join has no bite test, because its window only opens for a poll that blocks
-  synchronously on another thread.
 - **Proposal: let a prior attachment's late change ack become durable again
-  (needs a ruling).** The writer now withholds every position a prior
-  attachment's receipt names (`Withheld(Unvouchable)`), because nothing orders
-  it against what the fresh attachment made durable since and a snapshot cursor
-  can return to an earlier cursor's exact bytes. Cost: a late ack that would
-  have been the newest position is lost, so a snapshot-diff provider (CardDAV,
-  CalDAV without a sync token, the IMAP known-UID diff) resumes from an older
-  stored snapshot than the consumer committed, and an object committed in
-  between and deleted since on the server is never reported deleted. That
-  window also exists without any replay (a crash before the ack). The design
-  that keeps late acks: a durable per-scope revision number every position
-  write and every provider deletion advances, carried by the receipt; the
-  store accepts a write only at the revision it was minted against, and a late
-  ack that moves the stored position fences and restarts live sync from it.
-  `CheckpointStore` contract change.
+  (settled design, not built).** The writer withholds every position a prior
+  attachment's receipt names (`Withheld(Unvouchable)`; debt imported, proof
+  dropped, no row). Cost: the stale-deletion window on snapshot-diff providers
+  (CardDAV, CalDAV without a sync token, the IMAP known-UID diff): an object
+  committed in between and deleted since is never reported deleted. The window
+  predates the fence work and also opens at a crash. The generation field
+  already rides receipt v6. What to build:
+  - Carrier: an optional base `RowTag` in ack token v7 (`cursor/ack_token.rs`),
+    older versions decode with no base, which is never eligible.
+  - Eligibility of a foreign receipt: base is a tagged row (not absence, not
+    legacy); stored generation and tag equal it; not from an establishment
+    walk; no provisional row and no owed purge on the scope; this attachment
+    has not written the scope. First eligible advance wins; a later sibling
+    receipt is withheld.
+  - Base capture must not be sampled late: a drive that starts from row A and
+    sees B become durable before minting must not stamp B. Capture with the
+    drive's input authority or advance only on ordered commit evidence for the
+    same stream; a byte-equal registry lookup cannot establish it. Smallest
+    defensible issuer: stamp only the first vouchable publication directly
+    descended from a tagged, non-provisional durable input; exclude
+    establishment walks.
+  - Fenced-foreign distinguishability: a raised coverage fence turns a foreign
+    claim into `Unknown` and debt is still imported. Eligibility added after
+    the lookup must keep the positional refusal of a fenced receipt even when
+    generation and tag match.
+  - Live cutover: "this attachment has not written the scope" does not mean no
+    drive or publication rests on the old row. The handoff must close old-drive
+    publication admission, retire its publications with debt carried, stop
+    their queued acks advancing the row, keep replacement work out until an
+    authoritative read installs, and yield to a concurrent deletion or restart.
+    A terminal `Err` means resume from a fresh classified read.
+  - Smallest slice first: accept saved receipts during initial attach, after
+    the fence claim and before any Ready cursor seeds a drive; needs an
+    explicit way to hand saved receipts to attach.
+  - Tests owed: the positive late advance; refusals including equal cursor
+    bytes under a different tag; failed-write resume against the actual
+    durable row; each guard ablated.
+- **The value-only `SyncControl::record_checkpoint` announces with no lane
+  authority.** It writes into the durable snapshot without a lane generation
+  and bypasses the retirement gate, so a caller can announce a retired lane's
+  position. No engine path uses it. Needs a versioned form or a gate check.
+  Related residue no design closes: process exit between an ingress
+  retirement's registration and any durable effect.
+- **Public live drives reconstruct lane authority by a byte-equal registry
+  lookup.** A versioned `with_drive` should hand the captured registry entry
+  (cursor and generation) to the drive. Engine paths are safe because deletion,
+  classified restart and reattach cutover advance the drive or topology
+  generation before store work; keep that ordering when wiring any new
+  classified-restart ingress.
+- **A cancelled attach can fence its own retry (cold review P2).** If `attach`
+  is cancelled while `claim_attachment` is pending, cleanup has no claim task
+  to join and releases the account reservation; a retry can claim and install
+  before the abandoned claim lands, and the late claim advances the epoch so
+  the retry's writer is fenced out at its next mutation
+  (`crates/sync/src/engine/attach.rs`, `crates/sync/src/cursor/store.rs`). The
+  reservation needs to cover the claim's terminal outcome.
+- **A stalled ingress store write can freeze lifecycle processing (cold review
+  P2).** `retire_at_ingress` (`crates/sync/src/control.rs`) awaits its own
+  `invalidate_scope` without a deadline after posting the retirement to the
+  writer; if the writer's copy succeeds and the ingress reply stalls, the
+  lifecycle reader holds its deletion marks, never reaches `send_deletion` and
+  stops polling later events (`crates/sync/src/multiplexer/lifecycle.rs`).
+- **A transient store failure can leave a lane gated until detach (cold review
+  P2).** If both invalidation attempts fail and the writer cannot load the
+  ledger or persist the fallback mark, the op stays pending; the writer drains
+  retirements only on a wake or at close, so a recreated folder keeps getting
+  `LaneRetirementPending` after the store recovers
+  (`crates/sync/src/engine/writer/retirements.rs`, `provisional.rs`). Needs a
+  retry trigger on ordinary requests or a timed wake.
+- **Lost-reply reconciliation can undo committed coverage proof (cold review
+  P2; the design left general debt and proof reconciliation out of scope).** A
+  transition that commits and then errors leaves its staged ledger out of the
+  in-memory ledger; reconciliation copies back only purge and retirement
+  marks, so the next ledger write can restore debt the committed checkpoint
+  discharged (`crates/sync/src/engine/writer/acknowledge.rs`, `fenced.rs`).
+  Costs redundant repair or blocked backfill completion.
 
 ## 2. Blocked on a live probe
 
@@ -376,27 +420,6 @@ by the yardstick, then build.
   since within one generation. Neighbour of
   the section 5 entry on consumer-injected terminations lacking incarnation
   attribution.
-- **A provider deletion that never reaches the writer before detach loses
-  its durable purge.** The lifecycle reader's `ScopeDeleted` send
-  (`crates/sync/src/multiplexer/lifecycle.rs`, `delete_scopes`) is cancelled
-  only when the multiplexer exits at detach or shutdown (a reattach never
-  aborts a transition in progress), and refused only once the listener's queue
-  has closed; a deletion queued but not yet dispatched when the listener stops
-  is lost the same way. The scope was retired in memory, but the two-lane purge
-  `handle_deletion` would have handed the writer never happened, so a folder
-  recreated under the same id before the next attach is established over its
-  surviving backfill completion marker and can skip its cold-start walk. An
-  in-memory debt in `PendingDeletions` settles nothing here, since the
-  listener and the writer are stopping. Two fix shapes, not exclusive:
-  a bounded detach drain that keeps unhandled deletion intent outside the
-  supervisor queue and submits its purges through the teardown-owned writer
-  (as detach already drains outstanding backfill discards,
-  `crates/sync/src/engine/mod.rs`), covering a responsive store; or a durable
-  tombstone through a new `CheckpointStore` method for process loss, which
-  still leaves a window between the in-memory mark and the durable write.
-  Shares its consequence with "A deletion purge is lost at detach when the
-  store refuses every write", whose failure point differs: there the writer
-  received the purge and could not record or complete it.
 
 ### New capability
 
@@ -505,17 +528,13 @@ by the yardstick, then build.
   only reattach. Needs a ruling on whether an ack covers the pages before it,
   or whether the engine must refuse a later ack until the earlier pages are
   committed.
-- **A restart condemnation that never reached a durable ledger is forgotten
-  at detach.** A failed restart reset now owes a change-lane purge mark in
-  the writer's ledger (`reset_scope` in
-  `crates/sync/src/engine/writer/reset.rs`), so a refused delete survives a
-  detach. Two cases still live only in the slot's memory
-  (`DeferredScopeRepairs` in `crates/sync/src/engine/recovery/parked.rs`):
-  a restart whose ledger writes were all refused before the detach (the
-  writer's drain flush included), and a `Restart` parked under a pause or
-  capacity decline that never ran before the detach. Either hands the next
-  attachment the condemned row to resume. The first needs a record outside
-  the ledger write path (the deletion tombstone entry). The second cannot
+- **A parked, unclassified restart condemnation is forgotten at detach.**
+  A classified restart now retires the change lane durably at ingress
+  (`invalidate_scope` under a retirement op), so only a `Restart` parked
+  under a pause or capacity decline that never ran before the detach still
+  lives only in the slot's memory (`DeferredScopeRepairs` in
+  `crates/sync/src/engine/recovery/parked.rs`) and hands the next attachment
+  the condemned row to resume. It cannot
   just send the writer a mark from `condemn_absent`
   (`crates/sync/src/engine/recovery/scoped.rs`): `ScopeCreated` and a bare
   classification-read failure reach the same parked `ScopeRepair::Restart`
@@ -569,7 +588,10 @@ Narrow edge cases, audits with no known defect, and design work.
   paths cannot reach these (stored resume rows are purged at every lineage
   begin, engine drives carry a control and the registry's cursor, and the
   attached backfill writer's permits are revoked by a begin), but a consumer
-  calling the published low-level APIs directly can: (1)
+  calling the published low-level APIs directly can. The direct backfill
+  route is no longer one of them: it takes the caller's attachment fence,
+  compares the lane generation and settles owed marks before writing. Still
+  open: (1)
   `InventoryFusion::run_resume_with_broadcast`
   (`crates/sync/src/multiplexer/fusion.rs`) with a resume cursor kept from a
   first G lineage, after G -> H -> G and with the current fence, passes
@@ -578,10 +600,7 @@ Narrow edge cases, audits with no known defect, and design work.
   (2) `drive_changes_stream` (`crates/sync/src/multiplexer/changes.rs`) with
   `control: None` over a delivery gate whose ledger mirrors a lineage sends
   through `publish_acknowledgeable` with no lineage gate and installs its
-  output cursor in the registry; (3) `BackfillCheckpointWriter` over
-  `BackfillCheckpointTarget::direct` (`crates/sync/src/backfill/checkpoint.rs`)
-  writes a completion straight to the store after a begin purged its
-  generation's rows, and the next backfill skips the walk. Guarding them means
+  output cursor in the registry. Guarding them means
   a lineage id on resume cursors or a mirror check on every door; narrowing
   them removes a published capability. Reported by a cold review of the
   lineage change (round 7).
@@ -869,19 +888,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`WatchEvent` or `SinkPush` side) while keeping the unattributed door;
   sampling the current generation at push time was rejected, since it labels
   an old event with the new identity.
-- **A deletion purge is lost at detach when the store refuses every write.**
-  The deletion attempts both deletes even when its ledger write fails (and
-  from an unloaded writer), writes the ledger once more to release the
-  confirmed lanes and retry the marks, and the writer's drain at detach
-  writes any still-owed mark once more. What remains: all of those writes
-  and a delete refused hands the next attachment the surviving row with no
-  mark. A store whose ledger and rows live in different backends, one failed,
-  is the plausible shape. Closing it needs a durable record outside the
-  ledger write path that the next attachment honours before any read (a
-  tombstone with its own `CheckpointStore` method), which only helps a
-  backend whose failure modes are independent of the ledger's; a 2026-09-06
-  ruling declined a new store method for a neighbouring detach loss. A
-  restart's change-lane mark has the same residue.
 - **A restart refused by an unloaded ledger does not fence its condemned
   walk.** `Writer::dispatch` (`crates/sync/src/engine/writer/mod.rs`) latches
   a refused `Restart`'s change mark but does not `invalidate_scope` the

@@ -56,16 +56,17 @@ impl PoisonedStore {
 }
 
 impl CheckpointStore for PoisonedStore {
-    bifrost_sync::delegate_scope_lineage!(inner);
+    bifrost_sync::delegate_store_bookkeeping!(inner, custom_change_read);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
             self.inner
-                .clear_account_checkpoints(account, ledger)
+                .clear_account_checkpoints(account, fence, ledger)
                 .await?;
             self.clears.fetch_add(1, Ordering::SeqCst);
             self.poisoned.lock().expect("poisoned").clear();
@@ -76,17 +77,19 @@ impl CheckpointStore for PoisonedStore {
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -102,6 +105,20 @@ impl CheckpointStore for PoisonedStore {
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<ChangeCursor>, Error>> + Send + 'a>>
     {
+        Box::pin(async move { Ok(self.read_change_lane(account, scope).await?.checkpoint) })
+    }
+
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = Result<bifrost_sync::ChangeLaneRead, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
         if self.fail_reads {
             return Box::pin(async {
                 Err(Error::CheckpointStore(
@@ -118,45 +135,51 @@ impl CheckpointStore for PoisonedStore {
         if still_poisoned {
             return Box::pin(async { Err(Error::SchemaIncompatible) });
         }
-        self.inner.get_change_cursor(account, scope)
+        self.inner.read_change_lane(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<
         Box<
-            dyn std::future::Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a,
+            dyn std::future::Future<
+                    Output = Result<bifrost_sync::LaneRead<BackfillCheckpoint>, Error>,
+                > + Send
+                + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.deleted
-            .lock()
-            .expect("deleted lock")
-            .push(scope.clone());
-        // Clearing the row clears the poison: a re-read now behaves
-        // like any other absent cursor.
-        self.poisoned
-            .lock()
-            .expect("poisoned lock")
-            .retain(|s| s != scope);
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_backfill(account, scope)
+        lane: bifrost_sync::PurgeLane,
+        expect: bifrost_sync::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            bifrost_sync::PurgeLane::Change => {
+                self.deleted
+                    .lock()
+                    .expect("deleted lock")
+                    .push(scope.clone());
+                // Clearing the row clears the poison: a re-read now behaves
+                // like any other absent cursor.
+                self.poisoned
+                    .lock()
+                    .expect("poisoned lock")
+                    .retain(|s| s != scope);
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            bifrost_sync::PurgeLane::Backfill => {
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            _ => unreachable!("unknown purge lane"),
+        }
     }
 }
 

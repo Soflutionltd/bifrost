@@ -320,26 +320,30 @@ struct StallingStore {
 }
 
 impl crate::cursor::CheckpointStore for StallingStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> StoreFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if self.stall.load(Ordering::SeqCst) {
                 self.release.notified().await;
             }
-            self.inner.apply_transition(account, transition).await
+            self.inner
+                .apply_transition(account, fence, transition)
+                .await
         })
     }
 
@@ -351,20 +355,21 @@ impl crate::cursor::CheckpointStore for StallingStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<Option<bifrost_types::BackfillCheckpoint>, Error>> {
-        self.inner.get_backfill(account, scope)
+    ) -> StoreFuture<'a, Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -374,20 +379,15 @@ impl crate::cursor::CheckpointStore for StallingStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.delete_backfill(account, scope)
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 

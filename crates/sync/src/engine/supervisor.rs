@@ -179,10 +179,12 @@ pub(crate) enum SupervisorRequest {
     /// The engine's own lifecycle reader's [`ReopenRequest::ScopeDeleted`],
     /// carrying the deletion's pending mark, which the arm releases once the
     /// deletion is handled. Until then every fresh establishment of the scope
-    /// declines (see [`crate::multiplexer::PendingDeletions`]).
+    /// declines (see [`crate::multiplexer::PendingDeletions`]). The retirement
+    /// op records that the writer already owns the durable obligation.
     Deletion {
         scope: CursorScope,
         mark: crate::multiplexer::DeletionMark,
+        retirement: Option<crate::RetirementOp>,
     },
     /// Establish `scope` unless it is already registered or a provider
     /// deletion moved its lifecycle epoch past `epoch` since the obligation
@@ -289,19 +291,22 @@ impl ReopenSender {
     }
 
     /// Send a deletion of `scope` carrying its `mark`, which then ends with the
-    /// request: released by the listener once handled, or here when the queue
-    /// refuses it or the send is cancelled. Either of the latter loses the
-    /// deletion's durable purge; both happen only as the listener or the
-    /// multiplexer stops. Without a mark it is a plain
+    /// request. The writer resolves registered retirements independently of
+    /// queue delivery. Without a mark it is a plain
     /// [`ReopenRequest::ScopeDeleted`].
     pub(crate) async fn send_deletion(
         &self,
         scope: CursorScope,
         mark: Option<crate::multiplexer::DeletionMark>,
+        retirement: Option<crate::RetirementOp>,
     ) -> Result<(), ()> {
         match (&self.route, mark) {
             (Route::Supervisor(sender), Some(mark)) => sender
-                .send(SupervisorRequest::Deletion { scope, mark })
+                .send(SupervisorRequest::Deletion {
+                    scope,
+                    mark,
+                    retirement,
+                })
                 .await
                 .map_err(|_| ()),
             (_, _) => self
@@ -558,10 +563,14 @@ pub(super) async fn dispatch(
             reopen_ctx.park_followup(followup);
         }
         SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
-            handle_deletion(reopen_ctx, scope, None).await;
+            handle_deletion(reopen_ctx, scope, None, None).await;
         }
-        SupervisorRequest::Deletion { scope, mark } => {
-            handle_deletion(reopen_ctx, scope, Some(mark)).await;
+        SupervisorRequest::Deletion {
+            scope,
+            mark,
+            retirement,
+        } => {
+            handle_deletion(reopen_ctx, scope, Some(mark), retirement).await;
         }
     }
 }
@@ -573,6 +582,7 @@ async fn handle_deletion(
     reopen_ctx: &SlotContext,
     scope: CursorScope,
     mark: Option<crate::multiplexer::DeletionMark>,
+    retirement: Option<crate::RetirementOp>,
 ) {
     // Keep retirement and its writer delete inside the same topology
     // transaction as reattach. Otherwise a replacement can establish
@@ -603,31 +613,19 @@ async fn handle_deletion(
     if registered {
         crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, &scope);
     }
-    // A provider-deleted folder retires its
-    // durable rows in full: change cursor and
-    // backfill rows, completion marker
-    // included. A surviving marker would make
-    // a folder recreated under the same id
-    // skip its cold-start walk entirely.
-    // A failure is only logged: what the deletion owes is recorded in
-    // the ledger's deletion-purge table, and the writer settles it
-    // before any later read or write of either lane of the scope. No
-    // retry is driven from here, and none is needed: a folder never
-    // recreated leaves inert rows behind a mark (storage only), and a
-    // recreated folder's own establishment settles the purge, its
-    // refused read parking a capacity-recheck restart that retries it.
-    // A retry here would also have to avoid re-running this
-    // unconditional deletion over a newer establishment's rows; the
-    // mark-gated settle cannot do that.
-    let writer = reopen_ctx.writer();
-    if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
-        tracing::warn!(
-            target: "bifrost.sync.changes",
-            account = ?reopen_ctx.account_id,
-            scope = ?scope,
-            error = %error,
-            "failed to purge durable rows for a provider-deleted scope"
-        );
+    // Lifecycle ingress already registered the durable obligation. Running
+    // the legacy unconditional purge here could retire a replacement lane.
+    if retirement.is_none() {
+        let writer = reopen_ctx.writer();
+        if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?reopen_ctx.account_id,
+                scope = ?scope,
+                error = %error,
+                "failed to purge durable rows for a provider-deleted scope"
+            );
+        }
     }
     drop(mark);
     drop(guard);

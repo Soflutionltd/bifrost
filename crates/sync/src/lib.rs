@@ -73,13 +73,15 @@ pub use throttle::ThrottleBucket;
 
 // Cursor and checkpoint plumbing.
 pub use cursor::{
-    AckKey, AckKeyring, AckToken, BarrierIncident, BarrierPolicy, CheckpointStore,
-    CheckpointTransition, CursorRegistry, DebtLedger, DischargeEvidence, DynCheckpointStore,
-    ENGINE_VERSION, EntryPolicy, InMemoryCheckpointStore, LEDGER_ENVELOPE_VERSION, LedgerEntry,
+    AckKey, AckKeyring, AckToken, AttachmentFence, BarrierIncident, BarrierPolicy, ChangeLaneRead,
+    ChangeRowIdentity, ChangeRowMetadata, CheckpointStore, CheckpointTransition, CursorRegistry,
+    DebtLedger, DischargeEvidence, DynCheckpointStore, ENGINE_VERSION, EntryPolicy,
+    InMemoryCheckpointStore, LEDGER_ENVELOPE_VERSION, LaneGeneration, LaneRead, LedgerEntry,
     LineageBegin, LineageBudget, LineageId, MIN_MIGRATABLE, MIN_MIGRATABLE_LEDGER, Observation,
     OperatorId, PendingCoverage, ProofStatus, PublicationReceipt, PurgeLane, RepairBinding,
-    RepairCandidate, ScopeLineage, UnixSeconds, decode_ack_token, decode_envelope, decode_ledger,
-    encode_ack_token, encode_envelope, encode_ledger,
+    RepairCandidate, RetireExpect, RetirementOp, RowTag, ScopeGenerations, ScopeLineage,
+    UnixSeconds, decode_ack_token, decode_envelope, decode_ledger, encode_ack_token,
+    encode_envelope, encode_ledger,
 };
 
 // Inventory coverage repair.

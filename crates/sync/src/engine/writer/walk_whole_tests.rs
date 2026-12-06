@@ -56,7 +56,14 @@ fn owed(key: &str) -> bifrost_types::InventoryObligation {
 #[tokio::test]
 async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
     let account = AccountId("acct".into());
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let domain = CoverageDomain::full(scope());
     let mut ledger = DebtLedger::default();
     ledger.accrue().ingest_debt_only(
@@ -67,12 +74,18 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
     let coverage = PendingCoverage::new();
     let at_start = coverage.undelivered_watermark(&scope());
     let checkpoint = page(true);
+    let generation = store
+        .read_backfill_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
     let publication = coverage.register_walk_marker(
         checkpoint.clone(),
         CoverageClaim::new(
             InventoryCoverageReport::complete(domain),
             WalkGeneration::for_test(2),
-        ),
+        )
+        .with_test_generation(generation),
         at_start,
     );
     coverage.note_undelivered(&scope(), 1);
@@ -89,7 +102,7 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
             admitted_whole: false,
             complete: None,
         },
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
     )
@@ -100,7 +113,11 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
         AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole)
     );
     assert_eq!(
-        store.get_backfill(&account, &scope()).await.expect("read"),
+        store
+            .read_backfill_lane(&account, &scope())
+            .await
+            .expect("read")
+            .checkpoint,
         None,
         "no resume position is written past the lost page"
     );
@@ -118,7 +135,14 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
 #[tokio::test]
 async fn a_whole_walk_writes_its_row_and_proves() {
     let account = AccountId("acct".into());
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let domain = CoverageDomain::full(scope());
     let mut ledger = DebtLedger::default();
     ledger.accrue().ingest_debt_only(
@@ -128,12 +152,18 @@ async fn a_whole_walk_writes_its_row_and_proves() {
     );
     let coverage = PendingCoverage::new();
     let checkpoint = page(true);
+    let generation = store
+        .read_backfill_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
     let publication = coverage.register_walk_marker(
         checkpoint.clone(),
         CoverageClaim::new(
             InventoryCoverageReport::complete(domain),
             WalkGeneration::for_test(2),
-        ),
+        )
+        .with_test_generation(generation),
         coverage.undelivered_watermark(&scope()),
     );
     let outcome = persist_ack_request(
@@ -148,18 +178,22 @@ async fn a_whole_walk_writes_its_row_and_proves() {
             admitted_whole: false,
             complete: None,
         },
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
     )
     .await
     .expect("the acknowledgement is honoured");
-    assert_eq!(outcome, AckPersistOutcome::Committed);
+    assert_eq!(outcome, AckPersistOutcome::Committed(None));
     let Checkpoint::Backfill(row) = checkpoint else {
         unreachable!()
     };
     assert_eq!(
-        store.get_backfill(&account, &scope()).await.expect("read"),
+        store
+            .read_backfill_lane(&account, &scope())
+            .await
+            .expect("read")
+            .checkpoint,
         Some(row)
     );
     let durable = store.get_ledger(&account).await.expect("read ledger");
@@ -208,6 +242,7 @@ fn an_evicted_backfill_page_counts_as_lost() {
                 ),
             }),
             CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation: WalkGeneration::for_test(1),
             },
@@ -259,4 +294,154 @@ fn a_fold_across_walk_watermarks_keeps_debt_and_drops_proof() {
         "the earlier walk's proof must not ride a later walk's receipt"
     );
     assert!(!claim.reports.is_empty(), "both claims' debt is kept");
+}
+
+/// An attachment can still own the account after a lane retires. A saved
+/// receipt must keep its walk's generation across encode/decode and refuse
+/// the old position even though the writer's attachment fence is current.
+#[tokio::test]
+async fn saved_backfill_ack_cannot_restore_a_retired_generation() {
+    let account = AccountId("acct".into());
+    let backend = Arc::new(crate::InMemoryCheckpointStore::new());
+    let store = Arc::new(FencedStore::claim(backend, &account).await.unwrap());
+    let before = store.read_backfill_lane(&account, &scope()).await.unwrap();
+
+    let coverage = PendingCoverage::new();
+    let checkpoint = page(true);
+    let mut claim = CoverageClaim::new(
+        InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+        WalkGeneration::for_test(1),
+    );
+    claim.lane_generation = Some(before.generation);
+    let publication = coverage.register_walk_marker(
+        checkpoint.clone(),
+        claim,
+        coverage.undelivered_watermark(&scope()),
+    );
+    let keys = crate::AckKeyring::single(crate::AckKey::new(1, [7; 32]));
+    let saved = crate::encode_ack_token(&publication, &keys);
+    let publication = crate::decode_ack_token(&saved, &keys).unwrap();
+
+    store
+        .retire_current(&account, &scope(), PurgeLane::Backfill)
+        .await
+        .unwrap();
+    let outcome = persist_ack_request(
+        &account,
+        &store,
+        &coverage,
+        &mut DebtLedger::default(),
+        &AckRequest {
+            scope: scope(),
+            checkpoint,
+            publication,
+            admitted_whole: false,
+            complete: None,
+        },
+        &mut HashMap::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        Err(super::acknowledge::AckFailure::Store(Error::Superseded))
+    ));
+    assert_eq!(
+        store
+            .read_backfill_lane(&account, &scope())
+            .await
+            .unwrap()
+            .checkpoint,
+        None
+    );
+}
+
+#[tokio::test]
+async fn ckpt_l2b_stale_walk_not_whole_keeps_replacement_authority() {
+    use crate::CheckpointStore;
+
+    let account = AccountId("acct".into());
+    let backend = Arc::new(crate::InMemoryCheckpointStore::new());
+    let fence = backend.claim_attachment(&account).await.unwrap();
+    let store = Arc::new(FencedStore::new(
+        Arc::clone(&backend) as Arc<crate::DynCheckpointStore>,
+        fence,
+    ));
+    let before = store.read_backfill_lane(&account, &scope()).await.unwrap();
+
+    let coverage = PendingCoverage::new();
+    let mut marker = page(true);
+    let Checkpoint::Backfill(completion) = &mut marker else {
+        unreachable!()
+    };
+    completion.partition = crate::backfill::partitioner::completion_partition();
+    let mut claim = CoverageClaim::new(
+        InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+        WalkGeneration::for_test(1),
+    );
+    claim.lane_generation = Some(before.generation);
+    let publication = coverage.register_walk_marker(
+        marker.clone(),
+        claim,
+        coverage.undelivered_watermark(&scope()),
+    );
+    coverage.note_undelivered(&scope(), 1);
+
+    store
+        .retire_current(&account, &scope(), PurgeLane::Backfill)
+        .await
+        .unwrap();
+    let replacement = page(true);
+    backend
+        .apply_transition(
+            &account,
+            fence,
+            crate::CheckpointTransition {
+                row_tag: None,
+                expected_generation: None,
+                checkpoint: replacement.clone(),
+                ledger: DebtLedger::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let fresh = store.read_backfill_lane(&account, &scope()).await.unwrap();
+    let mut completed = HashMap::from([(scope(), fresh.generation)]);
+    let mut permits = BackfillPermits::default();
+    let permit = permits.issue(
+        account.clone(),
+        scope(),
+        coverage.undelivered_watermark(&scope()),
+        fresh.generation,
+    );
+
+    let outcome = persist_ack_request(
+        &account,
+        &store,
+        &coverage,
+        &mut DebtLedger::default(),
+        &AckRequest {
+            scope: scope(),
+            checkpoint: marker,
+            publication,
+            admitted_whole: false,
+            complete: None,
+        },
+        &mut completed,
+        &mut permits,
+        &mut HashMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole)
+    );
+    assert_eq!(
+        store.read_backfill_lane(&account, &scope()).await.unwrap(),
+        fresh
+    );
+    assert!(completed.get(&scope()) == Some(&fresh.generation));
+    assert!(permits.is_current(&permit));
 }

@@ -215,8 +215,8 @@ impl Multiplexer {
     }
 
     /// Bookkeeping helper: register a cursor in the registry. Idempotent.
-    pub fn register_cursor(&self, cursor: ChangeCursor) {
-        self.cursors.put(cursor);
+    pub fn register_cursor(&self, cursor: ChangeCursor, generation: crate::LaneGeneration) {
+        self.cursors.put_with_generation(cursor, generation);
     }
 
     /// Run the multiplexer loop until the shutdown token is cancelled.
@@ -358,6 +358,7 @@ impl Multiplexer {
         &self,
         scope: &CursorScope,
         done: Option<Checkpoint>,
+        generation: crate::LaneGeneration,
     ) -> Result<(), Error> {
         match done {
             Some(Checkpoint::Change(c)) if &c.scope == scope => {
@@ -369,7 +370,7 @@ impl Multiplexer {
                     scope,
                 )
                 .map_err(Error::Account)?;
-                self.cursors.put(c);
+                self.cursors.put_with_generation(c, generation);
                 Ok(())
             }
             Some(Checkpoint::Change(cursor)) => Err(Error::CursorScopeMismatch {

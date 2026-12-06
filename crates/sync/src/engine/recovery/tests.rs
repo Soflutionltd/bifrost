@@ -23,7 +23,7 @@ async fn step(seconds: u64) {
     turns().await;
 }
 
-/// An in-memory store whose change-cursor delete fails while `fail` is set,
+/// An in-memory store whose change retirement fails while `fail` is set,
 /// which is what makes a restart's durable reset fail.
 struct RefusingPurgeStore {
     inner: Arc<InMemoryCheckpointStore>,
@@ -31,22 +31,41 @@ struct RefusingPurgeStore {
 }
 
 impl CheckpointStore for RefusingPurgeStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(@ownership inner);
+    crate::delegate_store_generations!(@metadata inner);
+    crate::delegate_store_generations!(@change_read inner);
+
+    fn invalidate_scope<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::AttachmentFence,
+        op: crate::RetirementOp,
+        scopes: &'a [CursorScope],
+        lanes: &'a [crate::PurgeLane],
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        if lanes.contains(&crate::PurgeLane::Change) && self.fail.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::CheckpointStore("invalidation refused".into())) });
+        }
+        self.inner
+            .invalidate_scope(account, fence, op, scopes, lanes)
+    }
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn get_change_cursor<'a>(
@@ -57,20 +76,21 @@ impl CheckpointStore for RefusingPurgeStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<Option<bifrost_types::BackfillCheckpoint>, Error>> {
-        self.inner.get_backfill(account, scope)
+    ) -> StoreFuture<'a, Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -80,23 +100,27 @@ impl CheckpointStore for RefusingPurgeStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) });
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            crate::PurgeLane::Change => {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Err(Error::CheckpointStore("delete refused".into()))
+                    });
+                }
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            crate::PurgeLane::Backfill => {
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
         }
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.delete_backfill(account, scope)
     }
 }
 
@@ -210,8 +234,12 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());
+    let fence = inner
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_change_cursor(&id, common::cursor_for(&scope, b"condemned"))
+        .put_change_cursor(&id, fence, common::cursor_for(&scope, b"condemned"))
         .await
         .expect("seed row");
     let account = Arc::new(inventory_account(vec![]));
@@ -228,6 +256,14 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
         establish_if_absent(&ctx, scope.clone(), epoch).await;
         assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
         assert!(ctx.deferred_repairs.owes_purge(&scope, epoch));
+        assert!(
+            inner
+                .get_ledger(&id)
+                .await
+                .unwrap()
+                .owed_retirement(&scope, crate::PurgeLane::Change)
+                .is_some()
+        );
 
         // A resume reaching the scope first must still not read the row.
         fail.store(false, Ordering::SeqCst);
@@ -261,13 +297,20 @@ async fn a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried() {
     let blocked = folder("blocked");
     let sibling = folder("sibling");
     let id = AccountId("obligations".into());
+    let fence = inner
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_change_cursor(&id, common::cursor_for(&blocked, b"condemned"))
+        .put_change_cursor(&id, fence, common::cursor_for(&blocked, b"condemned"))
         .await
         .expect("seed row");
     let mut ledger = inner.get_ledger(&id).await.expect("ledger");
     ledger.owe_purge(&blocked, crate::cursor::PurgeLane::Change);
-    inner.put_ledger(&id, ledger).await.expect("seed mark");
+    inner
+        .put_ledger(&id, fence, ledger)
+        .await
+        .expect("seed mark");
 
     let account = Arc::new(inventory_account(vec![blocked.clone(), sibling.clone()]));
     let harness = Harness::new(Some(store), vec![Arc::clone(&account)]).await;
@@ -360,8 +403,12 @@ async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());
+    let fence = inner
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_change_cursor(&id, common::cursor_for(&scope, b"condemned"))
+        .put_change_cursor(&id, fence, common::cursor_for(&scope, b"condemned"))
         .await
         .expect("seed row");
     let next = Arc::new(inventory_account(vec![scope.clone()]));
@@ -567,4 +614,67 @@ async fn a_reattach_stages_a_walk_that_reached_no_reader() {
     assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 2);
     assert!(harness.slot.cursors.snapshot(&scope).is_some());
     harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+#[tokio::test]
+async fn classified_restart_ingress_retires_change_before_the_writer_answers() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let scope = folder("condemned");
+    let account = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let store: Arc<DynCheckpointStore> = Arc::<InMemoryCheckpointStore>::clone(&inner);
+    let harness = Harness::new(Some(store), vec![account]).await;
+    let slot = &harness.slot;
+    let before = inner.read_change_lane(&harness.id, &scope).await.unwrap();
+    assert!(before.checkpoint.is_some());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let writer = WriterHandle::new(tx);
+    let ctx = slot.recovery(&writer);
+    let lock = slot.reopen_lock.lock().await;
+    let activity = scoped::begin_scope_repair(&ctx, &scope).unwrap();
+    let epoch = slot.cursors.lifecycle_epoch(&scope);
+    let fence = slot.coverage.scope_fence(&scope);
+    {
+        let restart = scoped::restart_scope_admitted(&ctx, scope.clone(), epoch, &activity, |_| {});
+        tokio::pin!(restart);
+        assert!(futures::poll!(restart).is_pending());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::engine::writer::WriterRequest::GetChangeCursor { .. }
+        ));
+    }
+
+    let after = inner.read_change_lane(&harness.id, &scope).await.unwrap();
+    assert!(
+        after.checkpoint.is_none(),
+        "retired before the writer replied"
+    );
+    assert_ne!(after.generation, before.generation);
+    assert_eq!(after.backfill_generation, before.backfill_generation);
+    assert!(slot.cursors.snapshot(&scope).is_none());
+    assert_ne!(slot.coverage.scope_fence(&scope), fence);
+    drop(activity);
+    drop(lock);
+    harness.engine.detach(&harness.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn classified_restart_ingress_carries_an_outstanding_backfill_loss() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let scope = folder("backfill-loss");
+    let account = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let store: Arc<DynCheckpointStore> = Arc::<InMemoryCheckpointStore>::clone(&inner);
+    let harness = Harness::new(Some(store), vec![account]).await;
+    let slot = &harness.slot;
+    slot.coverage.note_undelivered(&scope, 1);
+    {
+        let _lock = slot.reopen_lock.lock().await;
+        let writer = slot.writer();
+        let ctx = slot.recovery(&writer);
+        let activity = scoped::begin_scope_repair(&ctx, &scope).unwrap();
+        let epoch = slot.cursors.lifecycle_epoch(&scope);
+        scoped::restart_scope_admitted(&ctx, scope.clone(), epoch, &activity, |_| {}).await;
+    }
+    let ledger = inner.get_ledger(&harness.id).await.unwrap();
+    assert!(ledger.purge_owed(&scope, crate::PurgeLane::Backfill));
+    harness.engine.detach(&harness.id).await.unwrap();
 }

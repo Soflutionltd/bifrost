@@ -313,6 +313,7 @@ enum InitialScope {
 }
 
 struct DeferredInventory {
+    lane_generations: crate::ScopeGenerations,
     kind: DeferredKind,
     fence: crate::cursor::ScopeFence,
     epoch: crate::cursor::LifecycleEpoch,
@@ -1132,9 +1133,11 @@ impl SyncEngine {
     /// Persist the token with that transaction using `encode_ack_token` when
     /// acknowledgement may need to replay after a writer restart.
     /// A checkpoint token from a prior attachment of the current lineage writes
-    /// no position (a change token not behind a reset fence still contributes
-    /// its debt): it answers `Withheld(Unvouchable)`, and the store keeps
+    /// no position (a change token still contributes its debt, behind a reset
+    /// or discard fence too): it answers `Withheld(Unvouchable)`, and the store keeps
     /// whatever position the current attachment holds.
+    /// An unversioned position is also withheld with its admissible debt
+    /// persisted.
     /// The result distinguishes a durable checkpoint, a withheld checkpoint
     /// with its refusal reason, and a checkpoint-free repair acceptance.
     /// Rejected tokens and failed persistence have distinct error variants.
@@ -1145,6 +1148,19 @@ impl SyncEngine {
     ) -> Result<crate::AckOutcome, Error> {
         let tx = self.slot(account_id)?.writer();
         tx.ack(token).await
+    }
+
+    /// Read the attached writer's change cursor and its lane generation
+    /// together before starting a custom change producer.
+    pub async fn read_change_lane(
+        &self,
+        account_id: &AccountId,
+        scope: CursorScope,
+    ) -> Result<crate::ChangeLaneRead, Error> {
+        self.slot(account_id)?
+            .writer()
+            .read_change_lane(scope)
+            .await
     }
 
     /// Build the published backfill checkpoint helper for ONE backfill attempt

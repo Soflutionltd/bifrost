@@ -42,7 +42,10 @@ fn owed_ledger() -> DebtLedger {
 
 /// The walk's terminal `Done`, registered inside an open window, carrying a
 /// complete report over the scope.
-fn terminal(coverage: &PendingCoverage) -> crate::cursor::AckToken {
+fn terminal(
+    coverage: &PendingCoverage,
+    generation: crate::LaneGeneration,
+) -> crate::cursor::AckToken {
     coverage.open_establishment(&scope());
     coverage.arm_establishment_terminal(&scope());
     coverage.register(
@@ -50,12 +53,13 @@ fn terminal(coverage: &PendingCoverage) -> crate::cursor::AckToken {
         CoverageClaim::new(
             InventoryCoverageReport::complete(CoverageDomain::full(scope())),
             WalkGeneration::for_test(2),
-        ),
+        )
+        .with_test_generation(generation),
     )
 }
 
 async fn acknowledge(
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<FencedStore>,
     coverage: &PendingCoverage,
     ledger: &mut DebtLedger,
     publication: crate::cursor::AckToken,
@@ -72,7 +76,7 @@ async fn acknowledge(
             admitted_whole: false,
             complete: None,
         },
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
     )
@@ -89,10 +93,23 @@ async fn acknowledge(
 /// commits the row and discharges the debt.
 #[tokio::test]
 async fn a_lag_after_done_voids_its_acknowledgement() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = PendingCoverage::new();
     let mut ledger = owed_ledger();
-    let publication = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = terminal(&coverage, generation);
     coverage.abandon_checkpoints();
 
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication).await;
@@ -100,12 +117,12 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
         outcome,
         AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole)
     );
-    let account = AccountId("acct".into());
     assert_eq!(
         store
-            .get_change_cursor(&account, &scope())
+            .read_change_lane(&account, &scope())
             .await
-            .expect("read"),
+            .expect("read")
+            .checkpoint,
         None,
         "no cursor is made durable past the lost page"
     );
@@ -125,6 +142,7 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
             .register_if_fence(
                 Checkpoint::Change(crate::test_common::cursor_for(&scope(), b"next")),
                 CoverageClaim {
+                    lane_generation: None,
                     reports: Vec::new(),
                     generation: WalkGeneration::for_test(3),
                 },
@@ -140,12 +158,25 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
 /// acknowledged: same answer.
 #[tokio::test]
 async fn a_departure_before_the_terminal_row_voids_it() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = PendingCoverage::new();
     coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(0));
     coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(1));
     let mut ledger = owed_ledger();
-    let publication = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = terminal(&coverage, generation);
     coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
 
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication).await;
@@ -160,13 +191,26 @@ async fn a_departure_before_the_terminal_row_voids_it() {
 /// persisted the whole prefix.
 #[tokio::test]
 async fn an_undisturbed_walk_commits_and_is_then_confirmed() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = PendingCoverage::new();
     let mut ledger = owed_ledger();
-    let publication = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = terminal(&coverage, generation);
 
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication.clone()).await;
-    assert_eq!(outcome, AckPersistOutcome::Committed);
+    assert_eq!(outcome, AckPersistOutcome::Committed(None));
     coverage.settle_checkpoint(publication.clone(), &done());
     coverage.abandon_checkpoints();
     assert!(!coverage.establishment_void(&publication));
@@ -198,7 +242,7 @@ fn departing_receivers() -> Arc<PendingCoverage> {
 }
 
 async fn dispatch(
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<FencedStore>,
     coverage: &PendingCoverage,
     ledger: &mut DebtLedger,
     request: &AckRequest,
@@ -209,7 +253,7 @@ async fn dispatch(
         coverage,
         ledger,
         request,
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
     )
@@ -227,10 +271,23 @@ async fn dispatch(
 /// `claim_checkpoint_unless_void`) answers `Withheld(WalkNotWhole)`.
 #[tokio::test]
 async fn an_acknowledgement_submitted_before_a_departure_commits() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = departing_receivers();
     let mut ledger = owed_ledger();
-    let publication = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = terminal(&coverage, generation);
 
     let request = submitted(&coverage, publication.clone()).await;
     assert!(request.admitted_whole);
@@ -238,13 +295,13 @@ async fn an_acknowledgement_submitted_before_a_departure_commits() {
     assert!(coverage.establishment_void(&publication));
 
     let outcome = dispatch(&store, &coverage, &mut ledger, &request).await;
-    assert_eq!(outcome, AckPersistOutcome::Committed);
-    let account = AccountId("acct".into());
+    assert_eq!(outcome, AckPersistOutcome::Committed(None));
     assert!(
         store
-            .get_change_cursor(&account, &scope())
+            .read_change_lane(&account, &scope())
             .await
             .expect("read")
+            .checkpoint
             .is_some(),
         "the acknowledged cursor is durable"
     );
@@ -267,10 +324,23 @@ async fn an_acknowledgement_submitted_before_a_departure_commits() {
 /// departed receiver held: still refused.
 #[tokio::test]
 async fn an_acknowledgement_submitted_after_a_departure_is_still_void() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = departing_receivers();
     let mut ledger = owed_ledger();
-    let publication = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = terminal(&coverage, generation);
     coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
 
     let request = submitted(&coverage, publication).await;
@@ -286,18 +356,31 @@ async fn an_acknowledgement_submitted_after_a_departure_is_still_void() {
 /// write of its own, so its number is remembered as landed and an exact retry
 /// submitted after the departure gets the same answer, not `WalkNotWhole`.
 ///
-/// Ablation: dropping the `committed` call on the admitted `AlreadyPersisted`
-/// arm of `claim_resolved` answers the retry `Withheld(WalkNotWhole)`.
+/// The writer records this replay only after validating retirement admission.
 #[tokio::test]
 async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let coverage = departing_receivers();
     let mut ledger = owed_ledger();
-    let first = terminal(&coverage);
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let first = terminal(&coverage, generation);
     let next = Checkpoint::Change(crate::test_common::cursor_for(&scope(), b"next"));
     let successor = coverage.register(
         next.clone(),
         CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: WalkGeneration::for_test(3),
         },
@@ -309,13 +392,14 @@ async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
 
     assert_eq!(
         dispatch(&store, &coverage, &mut ledger, &successor_request).await,
-        AckPersistOutcome::Committed
+        AckPersistOutcome::Committed(None)
     );
     coverage.settle_checkpoint(successor, &next);
     assert_eq!(
         dispatch(&store, &coverage, &mut ledger, &first_request).await,
         AckPersistOutcome::AlreadyPersisted
     );
+    coverage.settle_checkpoint(first.clone(), &done());
     let retry = submitted(&coverage, first).await;
     assert_eq!(
         dispatch(&store, &coverage, &mut ledger, &retry).await,
@@ -328,9 +412,68 @@ async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
 #[test]
 fn a_void_write_that_landed_is_not_void_on_retry() {
     let coverage = PendingCoverage::new();
-    let publication = terminal(&coverage);
+    let publication = terminal(&coverage, crate::LaneGeneration::default());
     coverage.abandon_checkpoints();
     assert!(coverage.establishment_void(&publication));
     coverage.settle_checkpoint(publication.clone(), &done());
     assert!(!coverage.establishment_void(&publication));
+}
+
+#[tokio::test]
+async fn an_unversioned_admitted_replay_cannot_confirm_an_establishment() {
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
+    let coverage = departing_receivers();
+    let mut ledger = owed_ledger();
+    let generation = store
+        .read_change_lane(&account, &scope())
+        .await
+        .expect("read authority")
+        .generation;
+    coverage.open_establishment(&scope());
+    coverage.arm_establishment_terminal(&scope());
+    let first = coverage.register(
+        done(),
+        CoverageClaim::new(
+            InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+            WalkGeneration::for_test(2),
+        ),
+    );
+    let next = Checkpoint::Change(crate::test_common::cursor_for(&scope(), b"next"));
+    let successor = coverage.register(
+        next.clone(),
+        CoverageClaim {
+            lane_generation: Some(generation),
+            reports: Vec::new(),
+            generation: WalkGeneration::for_test(3),
+        },
+    );
+
+    let successor_request = submitted(&coverage, successor.clone()).await;
+    let first_request = submitted(&coverage, first.clone()).await;
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &successor_request).await,
+        AckPersistOutcome::Committed(None)
+    );
+    coverage.settle_checkpoint(successor, &next);
+    assert!(
+        coverage.establishment_void(&first),
+        "only the successor committed"
+    );
+    assert_eq!(
+        dispatch(&store, &coverage, &mut ledger, &first_request).await,
+        AckPersistOutcome::Withheld(crate::CompletionRefusal::Unvouchable)
+    );
+    assert!(
+        coverage.establishment_void(&first),
+        "an unversioned replay must leave the lost establishment void"
+    );
 }

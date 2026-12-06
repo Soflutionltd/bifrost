@@ -34,6 +34,22 @@
 //! way: the rows go and the ledger is written in one operation. A backend may
 //! spread the state across several tables - the representation is
 //! backend-owned, the atomicity is not.
+//!
+//! # The attachment fence
+//!
+//! Every mutating method takes an [`AttachmentFence`], and the store refuses
+//! (with [`Error::AttachmentFenced`]) a fence older than the account's latest
+//! [`CheckpointStore::claim_attachment`], checked atomically with the write's
+//! effect. The engine claims once per attachment, before it reads the ledger
+//! its proof order is seeded from, and its single writer carries the fence on
+//! every write. Detach and failed attach join an aborted writer before the id
+//! is released, but that only drops the engine's future: a store that hands
+//! its write to work it does not await (`spawn_blocking`, a background queue)
+//! could still land it after a successor attached, into the successor's state.
+//! The check at the point of effect is the only place that can stop it, and it
+//! also orders two engines sharing one store. The fence orders OWNERS; it does
+//! not transfer work: what a displaced writer had not made durable is lost to
+//! the successor exactly as at a crash.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,7 +60,7 @@ use bifrost_types::{
     AccountId, BackfillCheckpoint, ChangeCursor, Checkpoint, CursorScope, Partition,
 };
 
-use crate::cursor::ledger::DebtLedger;
+use crate::cursor::ledger::{DebtLedger, PurgeLane};
 use crate::cursor::lineage::ScopeLineage;
 use crate::error::Error;
 
@@ -57,14 +73,111 @@ use crate::error::Error;
 /// reconstruct it.
 #[derive(Debug, Clone)]
 pub struct CheckpointTransition {
+    /// Identity stored alongside a change row. None clears any previous tag.
+    pub row_tag: Option<RowTag>,
     pub checkpoint: Checkpoint,
+    /// The lane generation captured with the position this work extends.
+    /// Unversioned engine paths still use the writer's local authority checks.
+    pub expected_generation: Option<LaneGeneration>,
     pub ledger: DebtLedger,
+}
+
+/// Durable identity of one change write, retained when a lineage adopts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowTag {
+    pub epoch: u64,
+    pub sequence: u64,
+}
+
+/// Identity a lane retirement must match at its point of effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RetireExpect {
+    /// Retire the current lane regardless of its position or generation.
+    Current,
+    /// Retire only this generation of the lane.
+    Generation(LaneGeneration),
+    /// Retire the change row with this tag, including after lineage adoption.
+    Row(RowTag),
+}
+
+/// Metadata available even when a change row's payload cannot be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeRowMetadata {
+    pub generation: LaneGeneration,
+    pub present: bool,
+    pub tag: Option<RowTag>,
+}
+
+/// The exact change row a retaining lineage begin classified.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ChangeRowIdentity {
+    Absent,
+    Tagged(RowTag),
+    Legacy(ChangeCursor),
+}
+
+/// Durable identity of a lane, including when it has no checkpoint.
+/// Backends may clear lane counters when the account reset counter advances.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaneGeneration {
+    pub account_reset: u64,
+    pub lane: u64,
+}
+
+/// Both authorities installed by a scope lineage transition.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeGenerations {
+    pub change: LaneGeneration,
+    pub backfill: LaneGeneration,
+}
+
+/// The lane generation and position from a single backend snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneRead<T> {
+    pub generation: LaneGeneration,
+    pub checkpoint: Option<T>,
+}
+
+/// A change position and its lineage-begin authority from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeLaneRead {
+    pub generation: LaneGeneration,
+    /// Read without decoding any backfill row.
+    pub backfill_generation: LaneGeneration,
+    pub checkpoint: Option<ChangeCursor>,
+    pub row_tag: Option<RowTag>,
+}
+
+impl ChangeLaneRead {
+    pub(crate) fn generations(&self) -> ScopeGenerations {
+        ScopeGenerations {
+            change: self.generation,
+            backfill: self.backfill_generation,
+        }
+    }
+
+    pub(crate) fn row_identity(&self) -> ChangeRowIdentity {
+        match &self.checkpoint {
+            Some(cursor) => self.row_tag.map_or_else(
+                || ChangeRowIdentity::Legacy(cursor.clone()),
+                ChangeRowIdentity::Tagged,
+            ),
+            None => ChangeRowIdentity::Absent,
+        }
+    }
 }
 
 /// Persistence contract.
 ///
 /// All methods are async because real persistence backends are IO-bound. The
 /// in-memory impl returns ready futures.
+///
+/// A mutating invocation is terminal when it returns, on success or error.
+/// An error can mean the mutation committed and its reply was lost. No work
+/// from that invocation, including internal retries, may take effect after
+/// the reply. A dropped future need not cancel work already handed off.
 ///
 /// Scope indexes must use decoded scope identity. Historical calendar Event
 /// tag 3 decodes to CalendarEvent (canonical tag 6); raw-byte indexes must
@@ -79,7 +192,30 @@ pub struct CheckpointTransition {
 /// position. Use it for maintained indexes as well as scans; do not reproduce
 /// an ordering from item counts.
 pub trait CheckpointStore: Send + Sync {
+    /// Durably advance `account`'s attachment epoch and return it as the
+    /// fence its new owner writes under.
+    ///
+    /// From the moment this returns, every mutating method called with an
+    /// older fence of the same account must fail with
+    /// [`Error::AttachmentFenced`] and change nothing; the comparison happens
+    /// atomically with the write's effect (in the same transaction or under
+    /// the same lock), not before it, because the point is to refuse work
+    /// that was handed off before the claim and lands after it. Epochs are
+    /// per account, strictly increasing, and survive every other operation,
+    /// [`Self::clear_account_checkpoints`] included. A store may refuse the
+    /// claim itself; the engine then fails the attach.
+    fn claim_attachment<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentFence, Error>> + Send + 'a>>;
+
     /// Persist a checkpoint advance and the account's ledger, atomically.
+    ///
+    /// Compare a supplied generation at the point of effect. A mismatch
+    /// returns [`Error::Superseded`] and leaves both rows and ledger unchanged.
+    /// Success leaves the generation unchanged. Write a change transition's
+    /// tag alongside its row in the same transaction, including clearing the
+    /// previous tag for an untagged write. Backfill writes ignore the row tag.
     ///
     /// The whole transition lands or none of it does. Partial persistence is a
     /// contract violation, not a degraded mode.
@@ -90,8 +226,50 @@ pub trait CheckpointStore: Send + Sync {
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+    /// Retire every listed scope and lane in one atomic write. This makes old
+    /// rows unreadable and advances even empty lanes. Repeated inputs retire
+    /// the lane once. Retirement leaves the ledger unchanged.
+    ///
+    /// `op` names the retirement, so one retirement submitted more than once
+    /// (by provider ingress and by the writer resolving it, or by a successor
+    /// attachment settling a durable mark) takes effect at most once per lane.
+    /// The store keeps, per `(account, scope, lane)`, the highest op it has
+    /// applied, durably and across [`Self::clear_account_checkpoints`]. A lane
+    /// whose recorded op is equal to or above `op` is left untouched and the
+    /// call still succeeds; every other listed lane is retired whatever
+    /// generation is current and records `op`. The comparison is atomic with
+    /// the retirement. Without it, a delayed submission that lands after the
+    /// lane was retired and re-established would delete the replacement's
+    /// progress. `fence` is the caller's authority and is admitted as for
+    /// every mutator; `op` may have been born under an earlier attachment.
+    fn invalidate_scope<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: AttachmentFence,
+        op: RetirementOp,
+        scopes: &'a [CursorScope],
+        lanes: &'a [PurgeLane],
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+    /// Read the change position, row tag and both lane generations atomically.
+    /// The backfill generation is independent of backfill payload decoding.
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeLaneRead, Error>> + Send + 'a>>;
+
+    /// Read the backfill lane's selected position and generation atomically.
+    /// Select the row using [`backfill_checkpoint_is_later`].
+    fn read_backfill_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<LaneRead<BackfillCheckpoint>, Error>> + Send + 'a>>;
 
     /// Drop every change cursor and every backfill checkpoint stored for
     /// `account` - every scope, completion markers included - and persist
@@ -118,6 +296,7 @@ pub trait CheckpointStore: Send + Sync {
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
@@ -149,7 +328,9 @@ pub trait CheckpointStore: Send + Sync {
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.read_backfill_lane(account, scope).await?.checkpoint) })
+    }
 
     /// Persist the account's debt ledger with no checkpoint advance.
     ///
@@ -160,6 +341,7 @@ pub trait CheckpointStore: Send + Sync {
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
@@ -190,13 +372,17 @@ pub trait CheckpointStore: Send + Sync {
     fn put_change_cursor<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         cursor: ChangeCursor,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
             let ledger = self.get_ledger(account).await?;
             self.apply_transition(
                 account,
+                fence,
                 CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: None,
                     checkpoint: Checkpoint::Change(cursor),
                     ledger,
                 },
@@ -211,13 +397,17 @@ pub trait CheckpointStore: Send + Sync {
     fn put_backfill<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         checkpoint: BackfillCheckpoint,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
             let ledger = self.get_ledger(account).await?;
             self.apply_transition(
                 account,
+                fence,
                 CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: None,
                     checkpoint: Checkpoint::Backfill(checkpoint),
                     ledger,
                 },
@@ -226,34 +416,24 @@ pub trait CheckpointStore: Send + Sync {
         })
     }
 
-    /// Drop the change cursor for `(account, scope)`. Used by the engine's
-    /// `EngineDirective::RestartScope` recovery path so the next attach / poll
-    /// re-establishes via inventory. This is required because a no-op delete
-    /// silently preserves the stale durable cursor and makes restart-scope
-    /// recovery ineffective.
-    ///
-    /// Deliberately does NOT touch the ledger: a cursor invalidation is not
-    /// proof that anything the scope owed was found.
-    fn delete_change_cursor<'a>(
+    /// Read change lane authority and row identity without decoding its payload.
+    fn read_change_metadata<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeRowMetadata, Error>> + Send + 'a>>;
 
-    /// Drop every backfill checkpoint for `(account, scope)`, the durable
-    /// completion marker included. Used by the engine's scope-deletion reset (a
-    /// marker surviving into a folder recreated under the same id would skip
-    /// its cold-start walk) and by the discard that follows a walk which lost
-    /// pages, so a no-op here silently keeps rows the engine relies on being
-    /// gone. Routine `RestartScope` and `DisableScope` recovery deliberately do
-    /// NOT call this: re-walking a completed backfill after every cursor
-    /// invalidation would re-hydrate the whole scope for no reason. Schema
-    /// recovery uses [`CheckpointStore::clear_account_checkpoints`] instead.
-    fn delete_backfill<'a>(
+    /// Atomically compare the lane identity and retire all its rows on a
+    /// match, without decoding their payloads or changing the ledger.
+    /// Return false on a mismatch. Current also retires an empty lane.
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+        lane: PurgeLane,
+        expect: RetireExpect,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>;
 
     /// Read the scope's lineage: which identity generation the engine last
     /// began announcing for it, and that lineage's id. `None` when the scope
@@ -265,6 +445,10 @@ pub trait CheckpointStore: Send + Sync {
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ScopeLineage>, Error>> + Send + 'a>>;
 
+    /// Compare both supplied generations atomically before making any change.
+    /// On mismatch return [`Error::Superseded`]. On success return both new
+    /// generations. A kept change cursor is adopted under the new generation.
+    ///
     /// Begin a new lineage for `begin.scope`, as ONE atomic operation: store
     /// `begin.lineage` as the scope's lineage (replacing any previous one),
     /// persist `ledger` as the account's debt ledger, delete every backfill
@@ -282,18 +466,106 @@ pub trait CheckpointStore: Send + Sync {
     fn begin_scope_lineage<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         begin: LineageBegin,
         ledger: DebtLedger,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ScopeGenerations, Error>> + Send + 'a>>;
 }
 
-/// Implement [`CheckpointStore::get_scope_lineage`] and
-/// [`CheckpointStore::begin_scope_lineage`] by delegating to the store held in
-/// field `$inner`, for a store that wraps another (instrumentation, fault
-/// injection) without changing lineage behaviour. Use inside the `impl`.
+/// Delegate generation bookkeeping to the wrapped store.
 #[macro_export]
-macro_rules! delegate_scope_lineage {
+macro_rules! delegate_store_generations {
     ($inner:ident) => {
+        $crate::delegate_store_generations!($inner, custom_change_read);
+        $crate::delegate_store_generations!(@change_read $inner);
+    };
+    ($inner:ident, custom_change_read) => {
+        $crate::delegate_store_generations!(@metadata $inner);
+        $crate::delegate_store_generations!(@invalidate $inner);
+    };
+    (@metadata $inner:ident) => {
+        fn read_change_metadata<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+            scope: &'a ::bifrost_types::CursorScope,
+        ) -> ::std::pin::Pin<
+            Box<dyn ::std::future::Future<Output = Result<$crate::ChangeRowMetadata, $crate::Error>> + Send + 'a>,
+        > {
+            #[allow(unused_imports)]
+            use $crate::CheckpointStore as _;
+            self.$inner.read_change_metadata(account, scope)
+        }
+    };
+    (@invalidate $inner:ident) => {
+        fn invalidate_scope<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+            fence: $crate::AttachmentFence,
+            op: $crate::RetirementOp,
+            scopes: &'a [::bifrost_types::CursorScope],
+            lanes: &'a [$crate::PurgeLane],
+        ) -> ::std::pin::Pin<
+            Box<dyn ::std::future::Future<Output = Result<(), $crate::Error>> + Send + 'a>,
+        > {
+            #[allow(unused_imports)]
+            use $crate::CheckpointStore as _;
+            self.$inner
+                .invalidate_scope(account, fence, op, scopes, lanes)
+        }
+    };
+    (@change_read $inner:ident) => {
+        fn read_change_lane<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+            scope: &'a ::bifrost_types::CursorScope,
+        ) -> ::std::pin::Pin<
+            Box<
+                dyn ::std::future::Future<
+                        Output = Result<
+                            $crate::ChangeLaneRead,
+                            $crate::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            #[allow(unused_imports)]
+            use $crate::CheckpointStore as _;
+            self.$inner.read_change_lane(account, scope)
+        }
+    };
+}
+
+/// Delegate attachment, invalidation, change-lane reads and lineage methods
+/// to field `$inner`. A wrapper that alters reads must implement its own
+/// versioned read so it returns the row and generation from one snapshot.
+#[macro_export]
+macro_rules! delegate_store_bookkeeping {
+    ($inner:ident $(, $change_read:ident)?) => {
+        $crate::delegate_store_generations!($inner $(, $change_read)?);
+
+        $crate::delegate_store_bookkeeping!(@ownership $inner);
+    };
+    (@ownership $inner:ident) => {
+        fn claim_attachment<'a>(
+            &'a self,
+            account: &'a ::bifrost_types::AccountId,
+        ) -> ::std::pin::Pin<
+            Box<
+                dyn ::std::future::Future<
+                        Output = ::std::result::Result<
+                            $crate::cursor::AttachmentFence,
+                            $crate::error::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            #[allow(unused_imports)]
+            use $crate::cursor::CheckpointStore as _;
+            self.$inner.claim_attachment(account)
+        }
+
         fn get_scope_lineage<'a>(
             &'a self,
             account: &'a ::bifrost_types::AccountId,
@@ -317,28 +589,91 @@ macro_rules! delegate_scope_lineage {
         fn begin_scope_lineage<'a>(
             &'a self,
             account: &'a ::bifrost_types::AccountId,
+            fence: $crate::cursor::AttachmentFence,
             begin: $crate::cursor::LineageBegin,
             ledger: $crate::cursor::DebtLedger,
         ) -> ::std::pin::Pin<
             Box<
-                dyn ::std::future::Future<Output = ::std::result::Result<(), $crate::error::Error>>
-                    + Send
+                dyn ::std::future::Future<
+                        Output = ::std::result::Result<
+                            $crate::ScopeGenerations,
+                            $crate::error::Error,
+                        >,
+                    > + Send
                     + 'a,
             >,
         > {
             #[allow(unused_imports)]
             use $crate::cursor::CheckpointStore as _;
-            self.$inner.begin_scope_lineage(account, begin, ledger)
+            self.$inner
+                .begin_scope_lineage(account, fence, begin, ledger)
         }
     };
+}
+
+/// One account's write authority in a [`CheckpointStore`], issued by
+/// [`CheckpointStore::claim_attachment`]. See the module's "attachment fence".
+///
+/// A store implementation builds it from its durable per-account epoch with
+/// [`Self::new`] and compares [`Self::epoch`] against the latest one it
+/// issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachmentFence(u64);
+
+impl AttachmentFence {
+    /// A fence at `epoch`. For store implementations.
+    #[must_use]
+    pub const fn new(epoch: u64) -> Self {
+        Self(epoch)
+    }
+
+    #[must_use]
+    pub const fn epoch(self) -> u64 {
+        self.0
+    }
+}
+
+/// The identity of one lane retirement, see
+/// [`CheckpointStore::invalidate_scope`]. Ordered by the attachment epoch the
+/// retirement was registered under, then by that attachment's own sequence, so
+/// ops are unique and totally ordered per account across attachments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetirementOp {
+    epoch: u64,
+    sequence: u64,
+}
+
+impl RetirementOp {
+    /// The `sequence`-th retirement registered under `fence`.
+    #[must_use]
+    pub const fn new(fence: AttachmentFence, sequence: u64) -> Self {
+        Self {
+            epoch: fence.epoch(),
+            sequence,
+        }
+    }
+
+    #[must_use]
+    pub const fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    #[must_use]
+    pub const fn sequence(self) -> u64 {
+        self.sequence
+    }
 }
 
 /// One lineage begin: see [`CheckpointStore::begin_scope_lineage`].
 #[derive(Debug, Clone)]
 pub struct LineageBegin {
+    /// For a retaining begin, compare the classified row atomically before adoption.
+    pub expected_change_row: Option<ChangeRowIdentity>,
     pub scope: CursorScope,
     pub lineage: ScopeLineage,
     pub delete_change_cursor: bool,
+    /// Authority observed by the operation that decided to begin a lineage.
+    pub expected_generations: Option<ScopeGenerations>,
 }
 
 /// Engine-side erased handle type. The slot holds `Arc<dyn CheckpointStore>`
@@ -355,10 +690,90 @@ pub struct InMemoryCheckpointStore {
 
 #[derive(Debug, Default)]
 struct Inner {
-    change: HashMap<(AccountId, CursorScope), ChangeCursor>,
+    change: HashMap<(AccountId, CursorScope), (ChangeCursor, Option<RowTag>)>,
     backfill: HashMap<(AccountId, CursorScope, Partition), BackfillCheckpoint>,
     ledgers: HashMap<AccountId, DebtLedger>,
     lineages: HashMap<(AccountId, CursorScope), ScopeLineage>,
+    /// The latest attachment epoch claimed per account. Never cleared.
+    fences: HashMap<AccountId, u64>,
+    resets: HashMap<AccountId, u64>,
+    generations: HashMap<(AccountId, CursorScope, PurgeLane), u64>,
+    /// The highest retirement op applied per lane. Never cleared.
+    retirements: HashMap<(AccountId, CursorScope, PurgeLane), RetirementOp>,
+}
+
+impl Inner {
+    fn generation(
+        &self,
+        account: &AccountId,
+        scope: &CursorScope,
+        lane: PurgeLane,
+    ) -> LaneGeneration {
+        LaneGeneration {
+            account_reset: self.resets.get(account).copied().unwrap_or_default(),
+            lane: self
+                .generations
+                .get(&(account.clone(), scope.clone(), lane))
+                .copied()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn retire(
+        &mut self,
+        account: &AccountId,
+        scopes: &[CursorScope],
+        lanes: &[PurgeLane],
+    ) -> Result<(), Error> {
+        // Stage all increments before changing any row, including on overflow.
+        let mut next = HashMap::new();
+        for scope in scopes {
+            for &lane in lanes {
+                next.insert(
+                    (account.clone(), scope.clone(), lane),
+                    next_generation(self.generation(account, scope, lane).lane)?,
+                );
+            }
+        }
+        self.generations.extend(next);
+        if lanes.contains(&PurgeLane::Change) {
+            self.change
+                .retain(|(aid, scope), _| aid != account || !scopes.contains(scope));
+        }
+        if lanes.contains(&PurgeLane::Backfill) {
+            self.backfill
+                .retain(|(aid, scope, _), _| aid != account || !scopes.contains(scope));
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        account: &AccountId,
+        scope: &CursorScope,
+        lane: PurgeLane,
+        expected: Option<LaneGeneration>,
+    ) -> Result<(), Error> {
+        if expected.is_some_and(|expected| expected != self.generation(account, scope, lane)) {
+            return Err(Error::Superseded);
+        }
+        Ok(())
+    }
+
+    /// Refuse a write under a fence older than the account's latest claim.
+    /// Called under the same lock as the write it guards.
+    fn admit(&self, account: &AccountId, fence: AttachmentFence) -> Result<(), Error> {
+        if self.fences.get(account).copied().unwrap_or(0) > fence.epoch() {
+            return Err(Error::AttachmentFenced(account.clone()));
+        }
+        Ok(())
+    }
+}
+
+fn next_generation(current: u64) -> Result<u64, Error> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| Error::CheckpointStore("checkpoint generation exhausted".into()))
 }
 
 impl InMemoryCheckpointStore {
@@ -376,13 +791,30 @@ impl InMemoryCheckpointStore {
 }
 
 impl CheckpointStore for InMemoryCheckpointStore {
+    fn claim_attachment<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentFence, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.inner.lock().expect("poisoned");
+            let epoch = guard.fences.entry(account.clone()).or_insert(0);
+            *epoch += 1;
+            Ok(AttachmentFence(*epoch))
+        })
+    }
+
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
             let mut guard = self.inner.lock().expect("poisoned");
+            guard.admit(account, fence)?;
+            let reset = guard.resets.entry(account.clone()).or_default();
+            *reset = next_generation(*reset)?;
+            guard.generations.retain(|(aid, _, _), _| aid != account);
             guard.change.retain(|(aid, _), _| aid != account);
             guard.backfill.retain(|(aid, _, _), _| aid != account);
             guard.lineages.retain(|(aid, _), _| aid != account);
@@ -394,6 +826,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         let account = account.clone();
@@ -402,13 +835,27 @@ impl CheckpointStore for InMemoryCheckpointStore {
             // apart. A backend spreading them over tables owes the same
             // guarantee through a transaction.
             let mut guard = self.inner.lock().expect("poisoned");
+            guard.admit(&account, fence)?;
             match transition.checkpoint {
                 Checkpoint::Change(cursor) => {
-                    guard
-                        .change
-                        .insert((account.clone(), cursor.scope.clone()), cursor);
+                    guard.compare(
+                        &account,
+                        &cursor.scope,
+                        PurgeLane::Change,
+                        transition.expected_generation,
+                    )?;
+                    guard.change.insert(
+                        (account.clone(), cursor.scope.clone()),
+                        (cursor, transition.row_tag),
+                    );
                 }
                 Checkpoint::Backfill(checkpoint) => {
+                    guard.compare(
+                        &account,
+                        &checkpoint.scope,
+                        PurgeLane::Backfill,
+                        transition.expected_generation,
+                    )?;
                     guard.backfill.retain(|(aid, _, _), stored| {
                         aid != &account || !backfill_checkpoint_compacts(&checkpoint, stored)
                     });
@@ -430,24 +877,81 @@ impl CheckpointStore for InMemoryCheckpointStore {
         })
     }
 
+    fn invalidate_scope<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: AttachmentFence,
+        op: RetirementOp,
+        scopes: &'a [CursorScope],
+        lanes: &'a [PurgeLane],
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.inner.lock().expect("poisoned");
+            guard.admit(account, fence)?;
+            // Retire lane by lane: an op already applied to one lane may be
+            // new to another listed with it.
+            let mut fresh: Vec<(CursorScope, PurgeLane)> = Vec::new();
+            for scope in scopes {
+                for &lane in lanes {
+                    let key = (account.clone(), scope.clone(), lane);
+                    if guard
+                        .retirements
+                        .get(&key)
+                        .is_none_or(|applied| *applied < op)
+                        && !fresh.contains(&(scope.clone(), lane))
+                    {
+                        fresh.push((scope.clone(), lane));
+                    }
+                }
+            }
+            // Refuse an exhausted counter before changing any lane, so the
+            // write stays all or nothing.
+            for (scope, lane) in &fresh {
+                next_generation(guard.generation(account, scope, *lane).lane)?;
+            }
+            for (scope, lane) in &fresh {
+                guard.retire(account, std::slice::from_ref(scope), &[*lane])?;
+            }
+            for (scope, lane) in fresh {
+                guard.retirements.insert((account.clone(), scope, lane), op);
+            }
+            Ok(())
+        })
+    }
+
     fn get_change_cursor<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ChangeCursor>, Error>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.read_change_lane(account, scope).await?.checkpoint) })
+    }
+
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeLaneRead, Error>> + Send + 'a>> {
         let account = account.clone();
         let scope = scope.clone();
         Box::pin(async move {
             let guard = self.inner.lock().expect("poisoned");
-            Ok(guard.change.get(&(account, scope)).cloned())
+            let row = guard.change.get(&(account.clone(), scope.clone()));
+            Ok(ChangeLaneRead {
+                generation: guard.generation(&account, &scope, PurgeLane::Change),
+                backfill_generation: guard.generation(&account, &scope, PurgeLane::Backfill),
+                checkpoint: row.map(|(cursor, _)| cursor.clone()),
+                row_tag: row.and_then(|(_, tag)| *tag),
+            })
         })
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LaneRead<BackfillCheckpoint>, Error>> + Send + 'a>>
+    {
         let account = account.clone();
         let scope = scope.clone();
         Box::pin(async move {
@@ -464,18 +968,23 @@ impl CheckpointStore for InMemoryCheckpointStore {
                     }
                 }
             }
-            Ok(latest)
+            Ok(LaneRead {
+                generation: guard.generation(&account, &scope, PurgeLane::Backfill),
+                checkpoint: latest,
+            })
         })
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         let account = account.clone();
         Box::pin(async move {
             let mut guard = self.inner.lock().expect("poisoned");
+            guard.admit(&account, fence)?;
             guard.ledgers.insert(account, ledger);
             Ok(())
         })
@@ -492,33 +1001,50 @@ impl CheckpointStore for InMemoryCheckpointStore {
         })
     }
 
-    fn delete_change_cursor<'a>(
+    fn read_change_metadata<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-        let account = account.clone();
-        let scope = scope.clone();
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeRowMetadata, Error>> + Send + 'a>> {
         Box::pin(async move {
-            let mut guard = self.inner.lock().expect("poisoned");
-            guard.change.remove(&(account, scope));
-            Ok(())
+            let guard = self.inner.lock().expect("poisoned");
+            let row = guard.change.get(&(account.clone(), scope.clone()));
+            Ok(ChangeRowMetadata {
+                generation: guard.generation(account, scope, PurgeLane::Change),
+                present: row.is_some(),
+                tag: row.and_then(|(_, tag)| *tag),
+            })
         })
     }
 
-    fn delete_backfill<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-        let account = account.clone();
-        let scope = scope.clone();
+        lane: PurgeLane,
+        expect: RetireExpect,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>> {
         Box::pin(async move {
             let mut guard = self.inner.lock().expect("poisoned");
-            guard
-                .backfill
-                .retain(|(aid, s, _), _| !(aid == &account && s == &scope));
-            Ok(())
+            guard.admit(account, fence)?;
+            let matches = match expect {
+                RetireExpect::Current => true,
+                RetireExpect::Generation(expected) => {
+                    guard.generation(account, scope, lane) == expected
+                }
+                RetireExpect::Row(tag) => {
+                    lane == PurgeLane::Change
+                        && guard
+                            .change
+                            .get(&(account.clone(), scope.clone()))
+                            .is_some_and(|(_, stored)| *stored == Some(tag))
+                }
+            };
+            if matches {
+                guard.retire(account, std::slice::from_ref(scope), &[lane])?;
+            }
+            Ok(matches)
         })
     }
 
@@ -539,23 +1065,67 @@ impl CheckpointStore for InMemoryCheckpointStore {
     fn begin_scope_lineage<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         begin: LineageBegin,
         ledger: DebtLedger,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ScopeGenerations, Error>> + Send + 'a>> {
         Box::pin(async move {
             // One lock, one critical section, as `apply_transition`.
             let mut guard = self.inner.lock().expect("poisoned");
-            guard
-                .backfill
-                .retain(|(aid, s, _), _| !(aid == account && s == &begin.scope));
-            if begin.delete_change_cursor {
-                guard.change.remove(&(account.clone(), begin.scope.clone()));
+            guard.admit(account, fence)?;
+            if let Some(expected) = begin.expected_generations {
+                guard.compare(
+                    account,
+                    &begin.scope,
+                    PurgeLane::Change,
+                    Some(expected.change),
+                )?;
+                guard.compare(
+                    account,
+                    &begin.scope,
+                    PurgeLane::Backfill,
+                    Some(expected.backfill),
+                )?;
             }
+            let key = (account.clone(), begin.scope.clone());
+            if !begin.delete_change_cursor
+                && let Some(expected) = begin.expected_change_row
+            {
+                let matches = match expected {
+                    ChangeRowIdentity::Absent => !guard.change.contains_key(&key),
+                    ChangeRowIdentity::Tagged(tag) => guard
+                        .change
+                        .get(&key)
+                        .is_some_and(|(_, stored)| *stored == Some(tag)),
+                    ChangeRowIdentity::Legacy(expected) => guard
+                        .change
+                        .get(&key)
+                        .is_some_and(|(cursor, tag)| tag.is_none() && *cursor == expected),
+                };
+                if !matches {
+                    return Err(Error::Superseded);
+                }
+            }
+            let adopted = if begin.delete_change_cursor {
+                None
+            } else {
+                guard.change.get(&key).cloned()
+            };
+            guard.retire(account, std::slice::from_ref(&begin.scope), &PurgeLane::ALL)?;
+            // Bootstrap adopts the position under the new lineage, but its
+            // previous lane generation no longer authorizes a write.
+            if let Some(cursor) = adopted {
+                guard.change.insert(key, cursor);
+            }
+            let generations = ScopeGenerations {
+                change: guard.generation(account, &begin.scope, PurgeLane::Change),
+                backfill: guard.generation(account, &begin.scope, PurgeLane::Backfill),
+            };
             guard
                 .lineages
                 .insert((account.clone(), begin.scope), begin.lineage);
             guard.ledgers.insert(account.clone(), ledger);
-            Ok(())
+            Ok(generations)
         })
     }
 }
@@ -729,9 +1299,20 @@ mod resume_tests {
         let other = AccountId("other-account".into());
         let mut sibling = row(b"time:1:2", 7);
         sibling.scope = CursorScope::Type(bifrost_types::ObjectType::Email);
-        store.put_backfill(&account, sibling.clone()).await.unwrap();
+        let fence = store
+            .claim_attachment(&account)
+            .await
+            .expect("claim seed ownership");
         store
-            .put_backfill(&other, row(b"time:1:2", 9))
+            .put_backfill(&account, fence, sibling.clone())
+            .await
+            .unwrap();
+        let other_fence = store
+            .claim_attachment(&other)
+            .await
+            .expect("claim seed ownership");
+        store
+            .put_backfill(&other, other_fence, row(b"time:1:2", 9))
             .await
             .unwrap();
 
@@ -743,7 +1324,7 @@ mod resume_tests {
                 format!("time:{}:{instant}", instant - 1),
             ] {
                 store
-                    .put_backfill(&account, row(key.as_bytes(), 1))
+                    .put_backfill(&account, fence, row(key.as_bytes(), 1))
                     .await
                     .unwrap();
             }
@@ -768,11 +1349,11 @@ mod resume_tests {
 
         // A later time acknowledgement must preserve durable completion.
         store
-            .put_backfill(&account, row(b"complete:v2", 0))
+            .put_backfill(&account, fence, row(b"complete:v2", 0))
             .await
             .unwrap();
         store
-            .put_backfill(&account, row(b"time:20:30", 100))
+            .put_backfill(&account, fence, row(b"time:20:30", 100))
             .await
             .unwrap();
         assert_eq!(
@@ -785,6 +1366,262 @@ mod resume_tests {
         assert_eq!(store.inner.lock().unwrap().backfill.len(), 4);
     }
 
+    /// A retirement submitted twice (ingress and the writer resolving it) or
+    /// delayed past the lane's re-establishment must not retire the
+    /// replacement; a newer op still retires it, including across an account
+    /// clear and from a successor attachment.
+    #[tokio::test]
+    async fn a_retirement_op_takes_effect_once_per_lane() {
+        let store = InMemoryCheckpointStore::new();
+        let account = AccountId("retirement-op".into());
+        let first = store.claim_attachment(&account).await.unwrap();
+        let inbox = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+        let deletion = RetirementOp::new(first, 1);
+        let retire = |fence, op| {
+            store.invalidate_scope(
+                &account,
+                fence,
+                op,
+                std::slice::from_ref(&inbox),
+                &[PurgeLane::Change],
+            )
+        };
+        retire(first, deletion).await.unwrap();
+        let retired = store.read_change_lane(&account, &inbox).await.unwrap();
+        let replacement = crate::test_common::cursor_for(&inbox, b"replacement");
+        store
+            .apply_transition(
+                &account,
+                first,
+                CheckpointTransition {
+                    row_tag: None,
+                    checkpoint: Checkpoint::Change(replacement.clone()),
+                    expected_generation: Some(retired.generation),
+                    ledger: DebtLedger::default(),
+                },
+            )
+            .await
+            .unwrap();
+        // The same op again, and an older one, change nothing.
+        retire(first, deletion).await.unwrap();
+        retire(first, RetirementOp::new(first, 0)).await.unwrap();
+        assert_eq!(
+            store.read_change_lane(&account, &inbox).await.unwrap(),
+            ChangeLaneRead {
+                backfill_generation: retired.backfill_generation,
+                row_tag: None,
+                generation: retired.generation,
+                checkpoint: Some(replacement.clone()),
+            }
+        );
+        // An account clear does not forget the applied op.
+        store
+            .clear_account_checkpoints(&account, first, DebtLedger::default())
+            .await
+            .unwrap();
+        let cleared = store.read_change_lane(&account, &inbox).await.unwrap();
+        retire(first, deletion).await.unwrap();
+        assert_eq!(
+            store
+                .read_change_lane(&account, &inbox)
+                .await
+                .unwrap()
+                .generation,
+            cleared.generation
+        );
+        // A successor settles an op born under its predecessor exactly once,
+        // and its own later op still retires the lane.
+        let second = store.claim_attachment(&account).await.unwrap();
+        assert!(matches!(
+            retire(first, RetirementOp::new(first, 9)).await,
+            Err(Error::AttachmentFenced(_))
+        ));
+        retire(second, RetirementOp::new(first, 9)).await.unwrap();
+        let settled = store.read_change_lane(&account, &inbox).await.unwrap();
+        assert_ne!(settled.generation, cleared.generation);
+        retire(second, RetirementOp::new(first, 9)).await.unwrap();
+        assert_eq!(
+            store
+                .read_change_lane(&account, &inbox)
+                .await
+                .unwrap()
+                .generation,
+            settled.generation
+        );
+        retire(second, RetirementOp::new(second, 0)).await.unwrap();
+        assert_ne!(
+            store
+                .read_change_lane(&account, &inbox)
+                .await
+                .unwrap()
+                .generation,
+            settled.generation
+        );
+    }
+
+    #[tokio::test]
+    async fn ckpt_l2b_row_retirement_spares_an_equal_bytes_replacement() {
+        let store = InMemoryCheckpointStore::new();
+        let account = AccountId("row-retirement".into());
+        let fence = store.claim_attachment(&account).await.unwrap();
+        let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+        let generation = store
+            .read_change_metadata(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let cursor = crate::test_common::cursor_for(&scope, b"same-position");
+        let birth = RowTag {
+            epoch: fence.epoch(),
+            sequence: 1,
+        };
+        let replacement = RowTag {
+            epoch: fence.epoch(),
+            sequence: 2,
+        };
+        for tag in [birth, replacement] {
+            store
+                .apply_transition(
+                    &account,
+                    fence,
+                    CheckpointTransition {
+                        row_tag: Some(tag),
+                        checkpoint: Checkpoint::Change(cursor.clone()),
+                        expected_generation: Some(generation),
+                        ledger: DebtLedger::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let retire = |tag| {
+            store.retire_lane(
+                &account,
+                fence,
+                &scope,
+                PurgeLane::Change,
+                RetireExpect::Row(tag),
+            )
+        };
+        assert!(!retire(birth).await.unwrap());
+        assert_eq!(
+            store.read_change_metadata(&account, &scope).await.unwrap(),
+            ChangeRowMetadata {
+                present: true,
+                tag: Some(replacement),
+                generation,
+            }
+        );
+        assert!(retire(replacement).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retiring_empty_lanes_and_clearing_account_refuse_old_advances() {
+        let store = InMemoryCheckpointStore::new();
+        let account = AccountId("generations".into());
+        let fence = store.claim_attachment(&account).await.unwrap();
+        let inbox = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+        let sent = CursorScope::Folder(bifrost_types::FolderId("sent".into()));
+        let original = store.read_change_lane(&account, &inbox).await.unwrap();
+        let original_backfill = store.read_backfill_lane(&account, &sent).await.unwrap();
+        assert!(original.checkpoint.is_none());
+        assert!(original_backfill.checkpoint.is_none());
+        store
+            .invalidate_scope(
+                &account,
+                fence,
+                RetirementOp::new(fence, 1),
+                &[inbox.clone(), sent.clone(), inbox.clone()],
+                &PurgeLane::ALL,
+            )
+            .await
+            .unwrap();
+        let current = store.read_change_lane(&account, &inbox).await.unwrap();
+        assert_eq!(current.generation.lane, original.generation.lane + 1);
+        assert!(current.checkpoint.is_none());
+        let retired_backfill = store.read_backfill_lane(&account, &sent).await.unwrap();
+        assert_ne!(retired_backfill.generation, original_backfill.generation);
+        let checkpoint = crate::test_common::cursor_for(&inbox, b"position");
+        let advance = |generation| {
+            let mut ledger = DebtLedger::default();
+            ledger.owe_purge(&sent, PurgeLane::Backfill);
+            store.apply_transition(
+                &account,
+                fence,
+                CheckpointTransition {
+                    row_tag: None,
+                    checkpoint: Checkpoint::Change(checkpoint.clone()),
+                    expected_generation: Some(generation),
+                    ledger,
+                },
+            )
+        };
+        assert!(matches!(
+            advance(original.generation).await,
+            Err(Error::Superseded)
+        ));
+        assert!(
+            store
+                .get_change_cursor(&account, &inbox)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .get_ledger(&account)
+                .await
+                .unwrap()
+                .purge_owed(&sent, PurgeLane::Backfill)
+        );
+
+        advance(current.generation).await.unwrap();
+        advance(current.generation).await.unwrap();
+        assert_eq!(
+            store.read_change_lane(&account, &inbox).await.unwrap(),
+            ChangeLaneRead {
+                backfill_generation: current.backfill_generation,
+                row_tag: None,
+                generation: current.generation,
+                checkpoint: Some(checkpoint.clone())
+            }
+        );
+
+        store
+            .clear_account_checkpoints(&account, fence, DebtLedger::default())
+            .await
+            .unwrap();
+        let cleared = store.read_change_lane(&account, &inbox).await.unwrap();
+        assert_eq!(cleared.generation.lane, original.generation.lane);
+        assert_ne!(
+            cleared.generation.account_reset,
+            original.generation.account_reset
+        );
+        assert!(matches!(
+            advance(original.generation).await,
+            Err(Error::Superseded)
+        ));
+        assert!(matches!(
+            advance(current.generation).await,
+            Err(Error::Superseded)
+        ));
+        assert!(
+            store
+                .get_change_cursor(&account, &inbox)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .get_ledger(&account)
+                .await
+                .unwrap()
+                .purge_owed(&sent, PurgeLane::Backfill)
+        );
+    }
+
     /// A lineage begin replaces the lineage and removes the scope's backfill
     /// rows (and, when asked, its change cursor) in the same operation, and
     /// touches no other scope. G -> H -> G leaves no G-era row behind: the
@@ -794,6 +1631,10 @@ mod resume_tests {
         use crate::cursor::lineage::{LineageId, ScopeLineage};
         let store = InMemoryCheckpointStore::new();
         let account = AccountId("lineage".into());
+        let fence = store
+            .claim_attachment(&account)
+            .await
+            .expect("claim seed ownership");
         let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
         let sibling = CursorScope::Folder(bifrost_types::FolderId("sent".into()));
         let cursor = |scope: &CursorScope| crate::test_common::cursor_for(scope, b"g100");
@@ -810,7 +1651,10 @@ mod resume_tests {
             store
                 .apply_transition(
                     &account,
+                    fence,
                     CheckpointTransition {
+                        row_tag: None,
+                        expected_generation: None,
                         checkpoint,
                         ledger: DebtLedger::default(),
                     },
@@ -823,11 +1667,27 @@ mod resume_tests {
             generation: bifrost_types::IdentityGeneration(vec![n]),
         };
         let g = lineage(1);
-        // Bootstrap keeps the cursor and purges the unprovable rows.
-        store
+        let expected = ScopeGenerations {
+            change: store
+                .read_change_lane(&account, &scope)
+                .await
+                .unwrap()
+                .generation,
+            backfill: store
+                .read_backfill_lane(&account, &scope)
+                .await
+                .unwrap()
+                .generation,
+        };
+        // Bootstrap adopts the cursor under new authority and purges the
+        // unprovable backfill rows.
+        let adopted = store
             .begin_scope_lineage(
                 &account,
+                fence,
                 LineageBegin {
+                    expected_change_row: None,
+                    expected_generations: Some(expected),
                     scope: scope.clone(),
                     lineage: g.clone(),
                     delete_change_cursor: false,
@@ -836,6 +1696,25 @@ mod resume_tests {
             )
             .await
             .unwrap();
+        assert_ne!(adopted.change, expected.change);
+        assert_ne!(adopted.backfill, expected.backfill);
+        assert!(matches!(
+            store
+                .begin_scope_lineage(
+                    &account,
+                    fence,
+                    LineageBegin {
+                        expected_change_row: None,
+                        expected_generations: Some(expected),
+                        scope: scope.clone(),
+                        lineage: lineage(8),
+                        delete_change_cursor: true,
+                    },
+                    DebtLedger::default(),
+                )
+                .await,
+            Err(Error::Superseded)
+        ));
         assert_eq!(
             store.get_scope_lineage(&account, &scope).await.unwrap(),
             Some(g.clone())
@@ -860,7 +1739,10 @@ mod resume_tests {
             store
                 .begin_scope_lineage(
                     &account,
+                    fence,
                     LineageBegin {
+                        expected_change_row: None,
+                        expected_generations: None,
                         scope: scope.clone(),
                         lineage: next.clone(),
                         delete_change_cursor: true,
@@ -906,7 +1788,7 @@ mod resume_tests {
         );
         // An account clear forgets every lineage.
         store
-            .clear_account_checkpoints(&account, DebtLedger::default())
+            .clear_account_checkpoints(&account, fence, DebtLedger::default())
             .await
             .unwrap();
         assert!(

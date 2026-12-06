@@ -580,6 +580,7 @@ mod tests {
             scope: barrier().domain.scope,
             fence: crate::cursor::ScopeFence::for_test(0),
             backfill_floor: None,
+            lane_generation: None,
         }
     }
 
@@ -731,6 +732,7 @@ mod tests {
             scope: scope.clone(),
             fence: coverage.scope_fence(&scope),
             backfill_floor: None,
+            lane_generation: None,
         };
         coverage.raise_scope_fence(&scope);
         assert!(matches!(
@@ -755,6 +757,7 @@ mod tests {
             scope: bifrost_types::CursorScope::Account,
             fence: coverage.scope_fence(&bifrost_types::CursorScope::Account),
             backfill_floor: None,
+            lane_generation: None,
         };
         assert!(matches!(
             record_barriers(Some(&writer), &report, generation, None, &foreign).await,
@@ -765,6 +768,7 @@ mod tests {
             fence: coverage.scope_fence(&scope),
             scope: scope.clone(),
             backfill_floor: None,
+            lane_generation: None,
         };
         record_barriers(Some(&writer), &report, generation, None, &live)
             .await
@@ -821,6 +825,7 @@ mod tests {
             scope: scope.clone(),
             fence,
             backfill_floor: Some(backfill_floor),
+            lane_generation: None,
         };
         // A ceilinged discard bounded by a marker minted before this walk
         // began leaves the walk current.

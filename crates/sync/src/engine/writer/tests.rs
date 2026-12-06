@@ -7,9 +7,15 @@ struct FlakyLedgerStore {
     fail_reads: std::sync::atomic::AtomicBool,
     fail_transitions: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
+    stall_transition_reply: std::sync::atomic::AtomicBool,
+    transition_committed: tokio::sync::Notify,
+    release_transition_reply: tokio::sync::Notify,
+    lose_transition_reply: std::sync::atomic::AtomicBool,
+    lose_ledger_reply: std::sync::atomic::AtomicBool,
     wrong_backfill_selection: std::sync::atomic::AtomicBool,
     fail_backfill_deletes: std::sync::atomic::AtomicBool,
     fail_clears: std::sync::atomic::AtomicBool,
+    fail_invalidations: std::sync::atomic::AtomicBool,
     fail_cursor_deletes: std::sync::atomic::AtomicBool,
     fail_lineage_reads: std::sync::atomic::AtomicBool,
     ledger_incompatible: std::sync::atomic::AtomicBool,
@@ -19,9 +25,75 @@ struct FlakyLedgerStore {
     /// `cursor_delete_entered` is notified when one starts.
     stall_cursor_deletes: std::sync::atomic::AtomicBool,
     cursor_delete_entered: tokio::sync::Notify,
+    change_reads: std::sync::atomic::AtomicUsize,
+    stall_change_read: std::sync::atomic::AtomicBool,
+    change_read_entered: tokio::sync::Notify,
+    release_change_read: tokio::sync::Notify,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
+    fn read_change_metadata<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::ChangeRowMetadata, Error>> + Send + 'a>,
+    > {
+        self.inner.read_change_metadata(account, scope)
+    }
+
+    fn invalidate_scope<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::AttachmentFence,
+        op: crate::RetirementOp,
+        scopes: &'a [CursorScope],
+        lanes: &'a [PurgeLane],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+        if self
+            .fail_invalidations
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Error::CheckpointStore("invalidation refused".into())) });
+        }
+        self.inner
+            .invalidate_scope(account, fence, op, scopes, lanes)
+    }
+
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::ChangeLaneRead, Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.change_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .stall_change_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.change_read_entered.notify_one();
+                self.release_change_read.notified().await;
+            }
+            self.inner.read_change_lane(account, scope).await
+        })
+    }
+
+    fn claim_attachment<'a>(
+        &'a self,
+        account: &'a bifrost_types::AccountId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::cursor::AttachmentFence, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.inner.claim_attachment(account)
+    }
+
     fn get_scope_lineage<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
@@ -45,26 +117,32 @@ impl CheckpointStore for FlakyLedgerStore {
     fn begin_scope_lineage<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         begin: crate::cursor::LineageBegin,
         ledger: crate::cursor::DebtLedger,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.begin_scope_lineage(account, begin, ledger)
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::ScopeGenerations, Error>> + Send + 'a>,
+    > {
+        self.inner
+            .begin_scope_lineage(account, fence, begin, ledger)
     }
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if self.fail_clears.load(std::sync::atomic::Ordering::SeqCst) {
             return Box::pin(async { Err(Error::CheckpointStore("clear failed".into())) });
         }
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if self
@@ -73,7 +151,25 @@ impl CheckpointStore for FlakyLedgerStore {
         {
             return Box::pin(async { Err(Error::CheckpointStore("transition failed".into())) });
         }
-        self.inner.apply_transition(account, transition)
+        Box::pin(async move {
+            self.inner
+                .apply_transition(account, fence, transition)
+                .await?;
+            if self
+                .stall_transition_reply
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.transition_committed.notify_one();
+                self.release_transition_reply.notified().await;
+            }
+            if self
+                .lose_transition_reply
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::CheckpointStore("transition reply lost".into()));
+            }
+            Ok(())
+        })
     }
 
     fn get_change_cursor<'a>(
@@ -86,24 +182,24 @@ impl CheckpointStore for FlakyLedgerStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, Error>,
+                    Output = Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>,
                 > + Send
                 + 'a,
         >,
     > {
         Box::pin(async move {
-            let mut selected = self.inner.get_backfill(account, scope).await?;
+            let mut selected = self.inner.read_backfill_lane(account, scope).await?;
             if self
                 .wrong_backfill_selection
                 .load(std::sync::atomic::Ordering::SeqCst)
-                && let Some(checkpoint) = &mut selected
+                && let Some(checkpoint) = &mut selected.checkpoint
             {
                 checkpoint.partition = bifrost_types::Partition(b"page:0:500".to_vec());
                 checkpoint.progress.items_done = 500;
@@ -115,12 +211,22 @@ impl CheckpointStore for FlakyLedgerStore {
     fn put_ledger<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             return Box::pin(async { Err(Error::CheckpointStore("ledger write failed".into())) });
         }
-        self.inner.put_ledger(account, ledger)
+        Box::pin(async move {
+            self.inner.put_ledger(account, fence, ledger).await?;
+            if self
+                .lose_ledger_reply
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::CheckpointStore("ledger reply lost".into()));
+            }
+            Ok(())
+        })
     }
 
     fn get_ledger<'a>(
@@ -141,46 +247,50 @@ impl CheckpointStore for FlakyLedgerStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        if self
-            .stall_cursor_deletes
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            self.cursor_delete_entered.notify_one();
-            return Box::pin(std::future::pending());
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            crate::PurgeLane::Change => {
+                if self
+                    .stall_cursor_deletes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.cursor_delete_entered.notify_one();
+                    return Box::pin(std::future::pending());
+                }
+                if self
+                    .fail_cursor_deletes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Box::pin(async {
+                        Err(Error::CheckpointStore("cursor delete failed".into()))
+                    });
+                }
+                if self
+                    .refuse_writes_after_cursor_delete
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.fail_writes
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            crate::PurgeLane::Backfill => {
+                if self
+                    .fail_backfill_deletes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Box::pin(async { Err(Error::CheckpointStore("delete failed".into())) });
+                }
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
         }
-        if self
-            .fail_cursor_deletes
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Box::pin(async { Err(Error::CheckpointStore("cursor delete failed".into())) });
-        }
-        if self
-            .refuse_writes_after_cursor_delete
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            self.fail_writes
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a bifrost_types::AccountId,
-        scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        if self
-            .fail_backfill_deletes
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Box::pin(async { Err(Error::CheckpointStore("delete failed".into())) });
-        }
-        self.inner.delete_backfill(account, scope)
     }
 }
 
@@ -241,7 +351,13 @@ fn start_flaky_writer_on(
         Arc::clone(&coverage),
     );
     let (tx, rx) = mpsc::channel(16);
-    let task = tokio::spawn(ack_writer(account, store, control, coverage, rx));
+    let task = tokio::spawn(ack_writer(
+        account,
+        store as Arc<DynCheckpointStore>,
+        control,
+        coverage,
+        rx,
+    ));
     (tx, task)
 }
 
@@ -316,6 +432,7 @@ async fn persist_test_cursor(tx: &mpsc::Sender<WriterRequest>) -> Result<(), Err
     tx.send(WriterRequest::PersistEstablished {
         cursor: change_cursor(b"next"),
         stamp: None,
+        generation: crate::LaneGeneration::default(),
         done,
     })
     .await
@@ -329,15 +446,25 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_reads: std::sync::atomic::AtomicBool::new(false),
         fail_transitions: std::sync::atomic::AtomicBool::new(false),
         fail_writes: std::sync::atomic::AtomicBool::new(false),
+        stall_transition_reply: std::sync::atomic::AtomicBool::new(false),
+        transition_committed: tokio::sync::Notify::new(),
+        release_transition_reply: tokio::sync::Notify::new(),
+        lose_transition_reply: std::sync::atomic::AtomicBool::new(false),
+        lose_ledger_reply: std::sync::atomic::AtomicBool::new(false),
         wrong_backfill_selection: std::sync::atomic::AtomicBool::new(false),
         fail_backfill_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_clears: std::sync::atomic::AtomicBool::new(false),
+        fail_invalidations: std::sync::atomic::AtomicBool::new(false),
         fail_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
         ledger_incompatible: std::sync::atomic::AtomicBool::new(false),
         refuse_writes_after_cursor_delete: std::sync::atomic::AtomicBool::new(false),
         stall_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
         cursor_delete_entered: tokio::sync::Notify::new(),
+        change_reads: std::sync::atomic::AtomicUsize::new(0),
+        stall_change_read: std::sync::atomic::AtomicBool::new(false),
+        change_read_entered: tokio::sync::Notify::new(),
+        release_change_read: tokio::sync::Notify::new(),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -347,9 +474,14 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
     ledger
         .accrue()
         .ingest_debt_only(&report, crate::cursor::WalkGeneration::for_test(1), 1);
+    let fence = store
+        .inner
+        .claim_attachment(&AccountId("acct".into()))
+        .await
+        .expect("claim seed ownership");
     store
         .inner
-        .put_ledger(&AccountId("acct".into()), ledger)
+        .put_ledger(&AccountId("acct".into()), fence, ledger)
         .await
         .expect("seed debt");
     store
@@ -385,6 +517,7 @@ async fn a_refused_barrier_write_leaves_no_incident_in_the_writer() {
         scope: scope.clone(),
         fence: coverage.scope_fence(&scope),
         backfill_floor: None,
+        lane_generation: None,
     };
     let (tx, task) = start_flaky_writer_on(Arc::clone(&store), coverage);
     let writer = WriterHandle::new(tx);
@@ -439,6 +572,7 @@ async fn provisional_ack_abort_case(case: &str) {
     let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"provisional"),
@@ -473,7 +607,26 @@ async fn provisional_ack_abort_case(case: &str) {
     } else {
         Checkpoint::Change(cursor)
     };
+    let generation = match &checkpoint {
+        Checkpoint::Backfill(_) => {
+            store
+                .inner
+                .read_backfill_lane(&account, &email_scope())
+                .await
+                .expect("read authority")
+                .generation
+        }
+        _ => {
+            store
+                .inner
+                .read_change_lane(&account, &email_scope())
+                .await
+                .expect("read authority")
+                .generation
+        }
+    };
     let empty_claim = || crate::cursor::CoverageClaim {
+        lane_generation: Some(generation),
         reports: Vec::new(),
         generation: crate::cursor::WalkGeneration::for_test(0),
     };
@@ -538,9 +691,16 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
     let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
 
     let checkpoint = Checkpoint::Change(change_cursor(b"acked"));
+    let generation = store
+        .inner
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let publication = coverage.register(
         checkpoint.clone(),
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -562,6 +722,7 @@ async fn a_reattach_insert_keeps_a_row_acknowledged_during_its_setup() {
 
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(72),
         cursor: change_cursor(b"replacement"),
@@ -603,6 +764,7 @@ async fn a_reattach_commit_deletes_only_its_own_unadmitted_rows() {
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(81),
         cursor: change_cursor(b"unadmitted"),
@@ -648,8 +810,15 @@ async fn a_reattach_commit_deletes_only_its_own_unadmitted_rows() {
     );
 
     // An admitted row is promoted: a later abort of its attempt spares it.
+    let generation = store
+        .inner
+        .read_change_metadata(&account, &email_scope())
+        .await
+        .unwrap()
+        .generation;
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation,
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(83),
         cursor: change_cursor(b"admitted"),
@@ -684,9 +853,18 @@ async fn a_claim_across_a_retirement_does_not_adopt_an_aborting_row() {
     let epoch = crate::cursor::LifecycleEpoch::for_test(0);
     let insert = |attempt| {
         let tx = tx.clone();
+        let store = Arc::clone(&store);
+        let account = account.clone();
         async move {
+            let generation = store
+                .inner
+                .read_change_metadata(&account, &email_scope())
+                .await
+                .unwrap()
+                .generation;
             let (done, wait) = oneshot::channel();
             tx.send(WriterRequest::ReattachInsert {
+                generation,
                 epoch,
                 attempt: crate::engine::ReattachAttempt::for_test(attempt),
                 cursor: change_cursor(b"aborting"),
@@ -868,6 +1046,7 @@ async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(91),
         cursor: change_cursor(b"refused"),
@@ -909,6 +1088,7 @@ async fn a_refused_row_survives_its_commit_unpromoted_and_unread() {
 async fn insert_reattach_row(tx: &mpsc::Sender<WriterRequest>, attempt: u64) {
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(attempt),
         cursor: change_cursor(b"condemned"),
@@ -1051,7 +1231,13 @@ fn spawn_flaky_writer_task(
         bandwidth,
         Arc::clone(&coverage),
     );
-    tokio::spawn(ack_writer(account, store, control, coverage, inbox))
+    tokio::spawn(ack_writer(
+        account,
+        store as Arc<DynCheckpointStore>,
+        control,
+        coverage,
+        inbox,
+    ))
 }
 
 #[tokio::test]
@@ -1061,6 +1247,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
@@ -1091,6 +1278,7 @@ async fn a_live_read_neither_sees_nor_adopts_an_unsettled_reattach_row() {
     tx.send(WriterRequest::PersistEstablished {
         cursor: change_cursor(b"live"),
         stamp: None,
+        generation: crate::LaneGeneration::default(),
         done,
     })
     .await
@@ -1124,6 +1312,7 @@ async fn a_live_read_alone_leaves_an_aborted_reattach_row_to_its_rollback() {
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::ReattachInsert {
+        generation: crate::LaneGeneration::default(),
         epoch: crate::cursor::LifecycleEpoch::for_test(0),
         attempt: crate::engine::ReattachAttempt::for_test(71),
         cursor: change_cursor(b"never-live"),
@@ -1345,6 +1534,12 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
     let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
     let coverage = PendingCoverage::new();
     let checkpoint = Checkpoint::Change(change_cursor(b"proof"));
+    let generation = store
+        .inner
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let publication = coverage.register(
         checkpoint.clone(),
         crate::cursor::CoverageClaim::new(
@@ -1352,7 +1547,8 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
                 email_scope(),
             )),
             crate::cursor::WalkGeneration::for_test(2),
-        ),
+        )
+        .with_test_generation(generation),
     );
     let request = AckRequest {
         scope: email_scope(),
@@ -1362,7 +1558,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
         complete: None,
     };
     let shared = Arc::clone(&store);
-    let erased: Arc<DynCheckpointStore> = shared;
+    let erased = Arc::new(FencedStore::claim(shared, &account).await.expect("claim"));
     store
         .fail_transitions
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1373,7 +1569,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &coverage,
             &mut ledger,
             &request,
-            &mut HashSet::new(),
+            &mut HashMap::new(),
             &mut super::BackfillPermits::default(),
             &mut HashMap::new(),
         )
@@ -1381,6 +1577,10 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
         .is_err()
     );
     assert_eq!(ledger.open_debt().count(), 1);
+    erased
+        .reconcile_ledger(&account, &mut ledger)
+        .await
+        .expect("reconcile the refused acknowledgement");
     super::persist_ledger_only(&account, &erased, &ledger)
         .await
         .expect("unrelated ledger write");
@@ -1404,7 +1604,7 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
             &coverage,
             &mut ledger,
             &request,
-            &mut HashSet::new(),
+            &mut HashMap::new(),
             &mut super::BackfillPermits::default(),
             &mut HashMap::new(),
         )
@@ -1755,10 +1955,14 @@ fn resume_selection_must_not_hide_a_known_completion() {
 #[tokio::test]
 async fn writer_refuses_a_partial_resume_after_completion_and_forgets_it_on_reset() {
     let store = seeded_store().await;
+    let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
-    let scope = email_scope();
-    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .get_backfill(scope.clone())
+        .await
+        .expect("observe the completion");
     store
         .wrong_backfill_selection
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1784,11 +1988,15 @@ async fn writer_refuses_a_partial_resume_after_completion_and_forgets_it_on_rese
 async fn refused_marker_ack_preserves_completion_selection_guard() {
     for rejected in [false, true] {
         let store = seeded_store().await;
-        let (tx, task) = start_flaky_writer(Arc::clone(&store));
-        let writer = WriterHandle::new(tx.clone());
         let scope = email_scope();
         let checkpoint = completion_row(&scope);
-        seed_completion(&store, &writer, checkpoint.clone()).await;
+        seed_completion(&store, checkpoint.clone()).await;
+        let (tx, task) = start_flaky_writer(Arc::clone(&store));
+        let writer = WriterHandle::new(tx.clone());
+        writer
+            .get_backfill(scope.clone())
+            .await
+            .expect("observe the completion");
         // Either a token from another lane (rejected), or this marker's own
         // publication minted by a prior attachment (withheld `Unvouchable`).
         let claim = crate::cursor::CoverageClaim::new(
@@ -1859,25 +2067,28 @@ fn completion_row(scope: &CursorScope) -> BackfillCheckpoint {
 
 /// A durable completion the writer has observed, written straight to the store:
 /// the seeded ledger owes debt on this scope, so no writer path would land it.
-async fn seed_completion(store: &FlakyLedgerStore, writer: &WriterHandle, row: BackfillCheckpoint) {
+async fn seed_completion(store: &FlakyLedgerStore, row: BackfillCheckpoint) {
     let account = AccountId("acct".into());
     let ledger = store.inner.get_ledger(&account).await.expect("ledger");
-    let scope = row.scope.clone();
+    let fence = store
+        .inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     store
         .inner
         .apply_transition(
             &account,
+            fence,
             CheckpointTransition {
+                row_tag: None,
+                expected_generation: None,
                 checkpoint: Checkpoint::Backfill(row),
                 ledger,
             },
         )
         .await
         .expect("seed completion");
-    writer
-        .get_backfill(scope)
-        .await
-        .expect("the writer observes the completion");
 }
 
 /// A consumer backfill attempt must not write into the state a reset left.
@@ -2013,9 +2224,13 @@ async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands()
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
-    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .get_backfill(scope.clone())
+        .await
+        .expect("observe the completion");
     writer
         .persist_established(change_cursor(b"deleted-folder"))
         .await
@@ -2289,9 +2504,14 @@ async fn a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation() {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let scope = email_scope();
+    let fence = store
+        .inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     store
         .inner
-        .put_change_cursor(&account, change_cursor(b"condemned"))
+        .put_change_cursor(&account, fence, change_cursor(b"condemned"))
         .await
         .expect("seed row");
     store.fail_reads.store(true, Ordering::SeqCst);
@@ -2378,9 +2598,13 @@ async fn a_deletion_whose_ledger_write_fails_still_deletes_both_rows() {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
-    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .get_backfill(scope.clone())
+        .await
+        .expect("observe the completion");
     writer
         .persist_established(change_cursor(b"deleted-folder"))
         .await
@@ -2486,9 +2710,13 @@ async fn an_unloaded_writer_refuses_the_cursor_read_and_still_deletes_a_deleted_
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
-    seed_completion(&store, &writer, completion_row(&scope)).await;
+    writer
+        .get_backfill(scope.clone())
+        .await
+        .expect("observe the completion");
     writer
         .persist_established(change_cursor(b"deleted-folder"))
         .await
@@ -2711,9 +2939,14 @@ async fn an_account_clear_drops_barrier_resume_positions_and_keeps_the_block() {
         resume_from: Some(Checkpoint::Backfill(backfill_row(&scope, b"page:0:10", 10))),
     });
     assert!(ledger.block(&key));
+    let fence = store
+        .inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     store
         .inner
-        .put_ledger(&account, ledger)
+        .put_ledger(&account, fence, ledger)
         .await
         .expect("seed");
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
@@ -2799,7 +3032,14 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
     use bifrost_types::{CoverageDomain, InventoryCoverageReport, ObligationKey};
 
     let account = AccountId("acct".into());
-    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
     let scope = email_scope();
     let domain = CoverageDomain::full(scope.clone());
     let mut ledger = DebtLedger::default();
@@ -2809,13 +3049,19 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
         1,
     );
 
+    let generation = store
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let coverage = PendingCoverage::new();
     coverage.register(
         Checkpoint::Change(change_cursor(b"older-proof")),
         CoverageClaim::new(
             InventoryCoverageReport::complete(domain.clone()),
             WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     let checkpoint = Checkpoint::Change(change_cursor(b"survivor"));
     let publication = coverage.register(
@@ -2823,7 +3069,8 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
         CoverageClaim::new(
             InventoryCoverageReport::degraded(domain, vec![unrepresentable("survivor-gap")]),
             WalkGeneration::for_test(3),
-        ),
+        )
+        .with_test_generation(generation),
     );
 
     let outcome = persist_ack_request(
@@ -2838,13 +3085,16 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
             admitted_whole: false,
             complete: None,
         },
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
     )
     .await
     .expect("acknowledge survivor");
-    assert_eq!(outcome, super::acknowledge::AckPersistOutcome::Committed);
+    assert_eq!(
+        outcome,
+        super::acknowledge::AckPersistOutcome::Committed(None)
+    );
 
     let durable = store
         .get_ledger(&account)
@@ -2901,7 +3151,11 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
     let key = bifrost_types::ObligationKey(b"owed".to_vec());
-    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let erased = Arc::new(
+        FencedStore::claim(Arc::clone(&store) as Arc<DynCheckpointStore>, &account)
+            .await
+            .expect("claim"),
+    );
     let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
     let planned = ledger.entry(&key).expect("owed").observations()[0].repair_binding();
     let generation = ledger.entry(&key).expect("owed").generation;
@@ -2978,7 +3232,11 @@ async fn a_repair_result_never_closes_evidence_it_was_not_planned_against() {
 async fn a_failed_result_for_a_taken_over_member_spares_its_automatic_siblings() {
     let store = seeded_store().await;
     let account = AccountId("acct".into());
-    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let erased = Arc::new(
+        FencedStore::claim(Arc::clone(&store) as Arc<DynCheckpointStore>, &account)
+            .await
+            .expect("claim"),
+    );
     let replayable = |key: &str| bifrost_types::InventoryObligation::Region {
         key: bifrost_types::ObligationKey(key.as_bytes().to_vec()),
         failure_label: "truncated".into(),
@@ -3100,7 +3358,11 @@ async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
     use crate::cursor::LedgerEntry;
     let store = seeded_store().await;
     let account = AccountId("acct".into());
-    let erased: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let erased = Arc::new(
+        FencedStore::claim(Arc::clone(&store) as Arc<DynCheckpointStore>, &account)
+            .await
+            .expect("claim"),
+    );
     let mut ledger = store.inner.get_ledger(&account).await.expect("seeded");
 
     let prior = PendingCoverage::new();
@@ -3134,7 +3396,7 @@ async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
             admitted_whole: false,
             complete: None,
         },
-        &mut HashSet::new(),
+        &mut HashMap::new(),
         &mut super::BackfillPermits::default(),
         &mut HashMap::new(),
     )
@@ -3349,7 +3611,11 @@ async fn a_persist_queued_behind_a_retirement_is_refused() {
             coverage.raise_scope_fence(&email_scope());
         }
         let answer = handle
-            .persist_established_at(change_cursor(b"retired"), Some(stamp))
+            .persist_established_at(
+                change_cursor(b"retired"),
+                Some(stamp),
+                crate::LaneGeneration::default(),
+            )
             .await;
         assert!(
             matches!(answer, Err(Error::Superseded)),
@@ -3443,4 +3709,649 @@ async fn a_stale_owners_confirmation_does_not_arm_a_claimed_row() {
             .is_none(),
         "the unconfirmed claimed row is condemned"
     );
+}
+
+#[tokio::test]
+async fn an_establishment_cannot_write_under_a_replacement_lane_generation() {
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let staged = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .expect("read establishment authority");
+    writer
+        .reset_scope_for_restart(scope.clone())
+        .await
+        .expect("retire change lane");
+    let replacement = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .expect("read replacement authority");
+    assert_ne!(staged.generation, replacement.generation);
+
+    let result = writer
+        .persist_established_at(change_cursor(b"stale"), None, staged.generation)
+        .await;
+    assert!(matches!(result, Err(Error::Superseded)), "{result:?}");
+    writer
+        .persist_established_at(change_cursor(b"fresh"), None, replacement.generation)
+        .await
+        .expect("current authority writes");
+    let saved = writer
+        .get_change_cursor(scope, None)
+        .await
+        .expect("read")
+        .expect("current row");
+    assert_eq!(saved.server_state.bytes, b"fresh");
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
+#[tokio::test]
+async fn a_staged_reattach_insert_cannot_adopt_the_replacement_lane_generation() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    let staged = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .unwrap();
+    writer.reset_scope_for_restart(scope.clone()).await.unwrap();
+
+    let attempt = crate::engine::ReattachAttempt::for_test(91);
+    let epoch = crate::cursor::LifecycleEpoch::for_test(0);
+    let result = writer
+        .reattach_insert_at(
+            attempt,
+            epoch,
+            change_cursor(b"stale"),
+            None,
+            staged.generation,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Superseded)), "{result:?}");
+    assert!(!change_mark_durable(&store).await);
+    let replacement = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    assert!(!replacement.present);
+    assert_ne!(replacement.generation, staged.generation);
+
+    writer
+        .reattach_insert_at(
+            attempt,
+            epoch,
+            change_cursor(b"fresh"),
+            None,
+            replacement.generation,
+        )
+        .await
+        .expect("current authority inserts");
+    assert!(change_mark_durable(&store).await);
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_l2b_old_abort_spares_an_equal_bytes_establishment_with_lost_reply() {
+    use std::sync::atomic::Ordering;
+
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    let writer = WriterHandle::new(tx);
+    let birth = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap()
+        .tag;
+
+    store.lose_transition_reply.store(true, Ordering::SeqCst);
+    let cursor = change_cursor(b"condemned");
+    assert!(matches!(
+        writer.persist_established(cursor.clone()).await,
+        Err(Error::CheckpointStore(_))
+    ));
+
+    writer
+        .reattach_abort(crate::engine::ReattachAttempt::for_test(91))
+        .await;
+    let replacement = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    assert_ne!(birth, replacement.tag);
+    assert_eq!(
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .unwrap(),
+        Some(cursor)
+    );
+    assert!(!change_mark_durable(&store).await);
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_l2b_abort_retires_a_provisional_row_carried_by_keep_begin() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    insert_reattach_row(&tx, 91).await;
+    let writer = WriterHandle::new(tx);
+    let birth = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    let selected = store
+        .inner
+        .read_change_lane(&account, &scope)
+        .await
+        .unwrap();
+    writer
+        .begin_lineage(
+            scope.clone(),
+            bifrost_types::IdentityGeneration(vec![1]),
+            false,
+            coverage.scope_fence(&scope),
+            Some(crate::engine::writer::LineageAuthority {
+                generations: selected.generations(),
+                change_row: Some(selected.row_identity()),
+            }),
+        )
+        .await
+        .unwrap();
+    let carried = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap();
+    assert_ne!(birth.generation, carried.generation);
+    assert!(carried.present);
+
+    writer
+        .reattach_abort(crate::engine::ReattachAttempt::for_test(91))
+        .await;
+    assert!(
+        !store
+            .inner
+            .read_change_metadata(&account, &scope)
+            .await
+            .unwrap()
+            .present
+    );
+    assert!(!change_mark_durable(&store).await);
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_l2b_insert_with_lost_reply_keeps_its_mark_through_the_next_write() {
+    use std::sync::atomic::Ordering;
+
+    let store = seeded_store().await;
+    let scope = email_scope();
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    store.lose_transition_reply.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer
+            .reattach_insert(
+                crate::engine::ReattachAttempt::for_test(91),
+                change_cursor(b"condemned"),
+                None,
+            )
+            .await,
+        Err(Error::CheckpointStore(_))
+    ));
+    assert!(change_mark_durable(&store).await);
+    let report = bifrost_types::InventoryCoverageReport::degraded(
+        bifrost_types::CoverageDomain::full(scope),
+        vec![unrepresentable("next-write")],
+    );
+    let generation = crate::cursor::WalkGeneration::for_test(2);
+    store.fail_reads.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer
+            .record_debt(report.clone(), generation)
+            .await
+            .unwrap(),
+        Err(Error::CheckpointStore(_))
+    ));
+    assert!(change_mark_durable(&store).await);
+    store.fail_reads.store(false, Ordering::SeqCst);
+    writer
+        .record_debt(report, generation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(change_mark_durable(&store).await);
+
+    // The next ambiguous insert leaves the purge bit unchanged. The birth
+    // tag alone tells us which attempt owns the row.
+    let replacement = change_cursor(b"replacement");
+    let old = crate::engine::ReattachAttempt::for_test(91);
+    let current = crate::engine::ReattachAttempt::for_test(92);
+    store.lose_transition_reply.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer
+            .reattach_insert(current, replacement.clone(), None)
+            .await,
+        Err(Error::CheckpointStore(_))
+    ));
+    writer.reattach_abort(old).await;
+    let account = AccountId("acct".into());
+    assert_eq!(
+        store
+            .inner
+            .get_change_cursor(&account, &email_scope())
+            .await
+            .unwrap(),
+        Some(replacement)
+    );
+    assert!(change_mark_durable(&store).await);
+    writer.reattach_abort(current).await;
+    assert!(
+        !store
+            .inner
+            .read_change_metadata(&account, &email_scope())
+            .await
+            .unwrap()
+            .present
+    );
+    assert!(!change_mark_durable(&store).await);
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_l2b_detach_does_not_restore_a_released_mark_after_a_lost_reply() {
+    use std::sync::atomic::Ordering;
+
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    insert_reattach_row(&tx, 91).await;
+    store.lose_ledger_reply.store(true, Ordering::SeqCst);
+    commit_reattach(&tx, 91, true).await;
+    drop(tx);
+    task.await.unwrap();
+    assert!(!change_mark_durable(&store).await);
+    assert_eq!(
+        store
+            .inner
+            .get_change_cursor(&AccountId("acct".into()), &email_scope())
+            .await
+            .unwrap(),
+        Some(change_cursor(b"condemned"))
+    );
+}
+
+#[tokio::test]
+async fn a_classified_read_cannot_adopt_a_new_generation_after_retirement() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let fence = store.claim_attachment(&account).await.unwrap();
+    let original = store.read_change_lane(&account, &scope).await.unwrap();
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = control.publication_ledger();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let writer = WriterHandle::new(tx);
+    let backend: Arc<crate::cursor::DynCheckpointStore> = Arc::clone(&store) as _;
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        FencedStore::new(backend, fence),
+        control.clone(),
+        coverage,
+        rx,
+    ));
+
+    store
+        .stall_change_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempt = tokio::spawn({
+        let writer = writer.clone();
+        let scope = scope.clone();
+        async move { writer.get_change_cursor_classified(scope, None).await }
+    });
+    store.change_read_entered.notified().await;
+    let scopes = std::slice::from_ref(&scope);
+    let lanes = [PurgeLane::Change];
+    let op = crate::RetirementOp::new(fence, 1);
+    let retirements = control.lane_retirements();
+    retirements.register(&control, op, scopes, &lanes);
+    store
+        .invalidate_scope(&account, fence, op, scopes, &lanes)
+        .await
+        .unwrap();
+    // Model resolution before the read returns to isolate the revision check
+    // from the pending gate.
+    retirements.resolve(op);
+    store.release_change_read.notify_one();
+
+    assert!(matches!(
+        attempt.await.unwrap(),
+        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending))
+    ));
+    let blocked = crate::RetirementOp::new(fence, 2);
+    retirements.register(&control, blocked, scopes, &lanes);
+    assert!(matches!(
+        writer
+            .get_change_cursor_classified(scope.clone(), None)
+            .await,
+        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending))
+    ));
+    assert_eq!(
+        store
+            .change_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "a pending retirement must refuse admission before reading the store"
+    );
+    assert!(writer.read_backfill_lane(scope.clone()).await.is_ok());
+    retirements.resolve(blocked);
+    let fresh = writer
+        .get_change_cursor_classified(scope, None)
+        .await
+        .unwrap();
+    assert_ne!(fresh.generations().change, original.generations().change);
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_committed_ack_cannot_publish_a_retired_lane_to_the_snapshot() {
+    use crate::Control;
+
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let fence = store.claim_attachment(&account).await.unwrap();
+    let original = store.read_change_lane(&account, &scope).await.unwrap();
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = control.publication_ledger();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let writer = WriterHandle::new(tx);
+    let backend: Arc<crate::cursor::DynCheckpointStore> = Arc::clone(&store) as _;
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        FencedStore::new(backend, fence),
+        control.clone(),
+        coverage,
+        rx,
+    ));
+
+    let checkpoint = Checkpoint::Change(change_cursor(b"retired-commit"));
+    let publication = control.publication_ledger().register(
+        checkpoint,
+        crate::cursor::CoverageClaim {
+            lane_generation: Some(original.generations().change),
+            reports: Vec::new(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
+    store
+        .stall_transition_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ack = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.ack(publication).await }
+    });
+    store.transition_committed.notified().await;
+    let op = crate::RetirementOp::new(fence, 1);
+    let scopes = std::slice::from_ref(&scope);
+    let lanes = [PurgeLane::Change];
+    let retirements = control.lane_retirements();
+    retirements.register(&control, op, scopes, &lanes);
+    store
+        .invalidate_scope(&account, fence, op, scopes, &lanes)
+        .await
+        .unwrap();
+    store.release_transition_reply.notify_one();
+
+    assert_eq!(ack.await.unwrap().unwrap(), AckOutcome::Durable);
+    assert!(control.pause().await.unwrap().checkpoints().is_empty());
+    drop(writer);
+    task.await.unwrap();
+}
+
+async fn retirement_writer(
+    store: &Arc<FlakyLedgerStore>,
+    account: &AccountId,
+) -> (
+    crate::AttachmentFence,
+    SyncControl,
+    WriterHandle,
+    tokio::task::JoinHandle<()>,
+) {
+    let fence = store.claim_attachment(account).await.unwrap();
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let (tx, rx) = mpsc::channel(4);
+    let backend: Arc<DynCheckpointStore> = Arc::clone(store) as _;
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        FencedStore::new(backend, fence),
+        control.clone(),
+        control.publication_ledger(),
+        rx,
+    ));
+    (fence, control, WriterHandle::new(tx), task)
+}
+
+#[tokio::test]
+async fn ckpt_resolution_spares_replacement_when_ingress_arrives_late() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fence, control, writer, task) = retirement_writer(&store, &account).await;
+    writer
+        .persist_established(change_cursor(b"deleted"))
+        .await
+        .unwrap();
+    let op = crate::RetirementOp::new(fence, 1);
+    let lanes = vec![PurgeLane::Change];
+    let scopes = vec![scope.clone()];
+    control
+        .lane_retirements()
+        .post(&control, op, scopes.clone(), lanes.clone());
+
+    // The writer wake runs without a supervisor request. The queued read
+    // resumes only after the writer drains that posted retirement.
+    let replacement = writer.read_change_lane(scope.clone()).await.unwrap();
+    assert!(
+        replacement.checkpoint.is_none(),
+        "writer did not apply the retirement"
+    );
+    let cursor = change_cursor(b"replacement");
+    writer
+        .persist_established_at(cursor.clone(), None, replacement.generation)
+        .await
+        .unwrap();
+
+    store
+        .invalidate_scope(&account, fence, op, &scopes, &lanes)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_change_cursor(&account, &scope).await.unwrap(),
+        Some(cursor),
+        "delayed ingress retired the replacement",
+    );
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_resolution_holds_gate_until_fallback_mark_is_durable() {
+    use std::sync::atomic::Ordering;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fence, control, writer, task) = retirement_writer(&store, &account).await;
+    let op = crate::RetirementOp::new(fence, 1);
+    store.fail_invalidations.store(true, Ordering::SeqCst);
+    store.fail_writes.store(true, Ordering::SeqCst);
+    control
+        .lane_retirements()
+        .post(&control, op, vec![scope.clone()], vec![PurgeLane::Change]);
+    assert!(matches!(
+        writer.read_change_lane(scope.clone()).await,
+        Err(Error::LaneRetirementPending)
+    ));
+    assert_eq!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .owed_retirement(&scope, PurgeLane::Change),
+        None
+    );
+
+    store.fail_writes.store(false, Ordering::SeqCst);
+    drop(writer);
+    task.await.unwrap();
+    assert_eq!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .owed_retirement(&scope, PurgeLane::Change),
+        Some(op)
+    );
+
+    let (_, _, writer, task) = retirement_writer(&store, &account).await;
+    assert!(writer.read_change_lane(scope.clone()).await.is_err());
+    store.fail_invalidations.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .read_change_lane(scope.clone())
+            .await
+            .unwrap()
+            .checkpoint
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .owed_retirement(&scope, PurgeLane::Change),
+        None
+    );
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_resolution_reconciles_a_fallback_mark_with_a_lost_reply() {
+    use std::sync::atomic::Ordering;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fence, control, writer, task) = retirement_writer(&store, &account).await;
+    writer
+        .persist_established(change_cursor(b"deleted"))
+        .await
+        .unwrap();
+    let op = crate::RetirementOp::new(fence, 1);
+    store.fail_invalidations.store(true, Ordering::SeqCst);
+    store.lose_ledger_reply.store(true, Ordering::SeqCst);
+    control
+        .lane_retirements()
+        .post(&control, op, vec![scope.clone()], vec![PurgeLane::Change]);
+
+    assert_eq!(
+        writer
+            .get_ledger()
+            .await
+            .unwrap()
+            .owed_retirement(&scope, PurgeLane::Change),
+        Some(op)
+    );
+    assert!(
+        control
+            .lane_retirements()
+            .admit(&scope, &[PurgeLane::Change])
+            .is_ok()
+    );
+    store.fail_invalidations.store(false, Ordering::SeqCst);
+    assert!(
+        writer
+            .read_change_lane(scope.clone())
+            .await
+            .unwrap()
+            .checkpoint
+            .is_none()
+    );
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ckpt_resolution_refuses_a_watermarked_replay_after_store_retirement() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fence, control, writer, task) = retirement_writer(&store, &account).await;
+    let lane = writer.read_change_lane(scope.clone()).await.unwrap();
+    let coverage = control.publication_ledger();
+    let publication = coverage.register(
+        Checkpoint::Change(change_cursor(b"before-retirement")),
+        crate::cursor::CoverageClaim {
+            lane_generation: Some(lane.generation),
+            reports: Vec::new(),
+            generation: coverage.next_generation(),
+        },
+    );
+    assert_eq!(
+        writer.ack(publication.clone()).await.unwrap(),
+        AckOutcome::Durable
+    );
+    assert_eq!(
+        writer.ack(publication.clone()).await.unwrap(),
+        AckOutcome::Durable
+    );
+    store
+        .invalidate_scope(
+            &account,
+            fence,
+            crate::RetirementOp::new(fence, 1),
+            std::slice::from_ref(&scope),
+            &[PurgeLane::Change],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.ack(publication).await.unwrap(),
+        AckOutcome::Withheld(CompletionRefusal::Unvouchable),
+    );
+    drop(writer);
+    task.await.unwrap();
 }

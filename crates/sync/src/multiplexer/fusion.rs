@@ -73,9 +73,12 @@ pub struct InventoryFusion {
     pub cursors: Arc<CursorRegistry>,
     pub publisher: super::PagePublisher,
     pub generation: crate::cursor::WalkGeneration,
+    /// Both lane generations from the read that classified this walk.
+    pub lane_generations: crate::ScopeGenerations,
     /// The fence this walk's lineage begin minted, if it began one (see
     /// [`InventoryFusion::adopted_fence`]). Start it empty.
-    pub adopted: std::sync::Mutex<Option<crate::cursor::ScopeFence>>,
+    pub adopted:
+        std::sync::Mutex<Option<(crate::cursor::ScopeFence, Option<crate::ScopeGenerations>)>>,
 }
 
 impl InventoryFusion {
@@ -86,6 +89,12 @@ impl InventoryFusion {
     /// no cursor and no retry queued.
     #[must_use]
     pub fn adopted_fence(&self) -> Option<crate::cursor::ScopeFence> {
+        self.adopted_lineage().map(|(fence, _)| fence)
+    }
+
+    pub(crate) fn adopted_lineage(
+        &self,
+    ) -> Option<(crate::cursor::ScopeFence, Option<crate::ScopeGenerations>)> {
         *self
             .adopted
             .lock()
@@ -211,6 +220,7 @@ impl InventoryFusion {
         resumed: Option<&bifrost_types::ChangeCursor>,
         stamp: Option<&bifrost_types::IdentityGeneration>,
         fence: &mut crate::cursor::ScopeFence,
+        lane_generations: &mut crate::ScopeGenerations,
     ) -> Result<Result<Option<bifrost_types::IdentityGeneration>, FusionOutcome>, Error> {
         if crate::cursor::lineage::announced_membership(scope).is_none() {
             return Ok(Ok(None));
@@ -257,17 +267,27 @@ impl InventoryFusion {
                 match self
                     .publisher
                     .writer
-                    .begin_lineage(scope.clone(), generation.clone(), true, *fence)
+                    .begin_lineage(
+                        scope.clone(),
+                        generation.clone(),
+                        true,
+                        *fence,
+                        Some(crate::engine::writer::LineageAuthority {
+                            generations: *lane_generations,
+                            change_row: None,
+                        }),
+                    )
                     .await
                 {
-                    Ok((_, minted)) => {
+                    Ok((_, minted, generations)) => {
                         *fence = minted;
-                        self.adopt(minted);
+                        *lane_generations = generations;
+                        self.adopt(minted, Some(generations));
                         Ok(Ok(Some(generation)))
                     }
                     Err(failure) => {
                         if let Some(minted) = failure.minted {
-                            self.adopt(minted);
+                            self.adopt(minted, None);
                         }
                         match failure.error {
                             Error::Superseded => {
@@ -282,11 +302,15 @@ impl InventoryFusion {
         }
     }
 
-    fn adopt(&self, fence: crate::cursor::ScopeFence) {
+    fn adopt(
+        &self,
+        fence: crate::cursor::ScopeFence,
+        generations: Option<crate::ScopeGenerations>,
+    ) {
         *self
             .adopted
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fence, generations));
     }
 
     fn identity_contract(&self, scope: &CursorScope) -> FusionOutcome {
@@ -346,12 +370,18 @@ impl InventoryFusion {
         // The walk's fence. It starts as the owner's and moves exactly once if
         // this walk begins a new lineage, to the fence that begin minted.
         let mut fence = self.expected_fence;
+        let mut lane_generations = self.lane_generations;
+        let mut publisher = self
+            .publisher
+            .clone()
+            .with_lane_generation(lane_generations.change);
         // The generation this walk announces, decided by its first stamp.
         let mut decided: Option<Option<bifrost_types::IdentityGeneration>> = None;
         let mut stamp = crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
             fence,
             backfill_floor: None,
+            lane_generation: None,
         };
         loop {
             // The shutdown arm wraps the provider poll and nothing else. Every
@@ -399,12 +429,14 @@ impl InventoryFusion {
                                 resumed,
                                 completion.identity.as_ref(),
                                 &mut fence,
+                                &mut lane_generations,
                             )
                             .await?
                         {
                             Ok(generation) => decided = Some(generation),
                             Err(outcome) => return Ok(outcome),
                         }
+                        publisher = publisher.with_lane_generation(lane_generations.change);
                         stamp.fence = fence;
                         self.publisher.coverage.open_establishment(&scope);
                     }
@@ -464,6 +496,7 @@ impl InventoryFusion {
                             identity: announced.clone(),
                         };
                         match self.forward_inventory_batch(
+                            &publisher,
                             &scope,
                             &empty,
                             None,
@@ -512,7 +545,7 @@ impl InventoryFusion {
                         // successor, confirms the establishment window; an
                         // earlier page's row certifies only its own prefix.
                         self.publisher.coverage.arm_establishment_terminal(&scope);
-                        match self.publisher.publish_page_claimed(
+                        match publisher.publish_page_claimed(
                             &scope,
                             me,
                             claim,
@@ -531,7 +564,9 @@ impl InventoryFusion {
                             }
                         }
                     }
-                    let outcome = self.finalize(scope.clone(), checkpoint, fence).await?;
+                    let outcome = self
+                        .finalize(scope.clone(), checkpoint, fence, lane_generations.change)
+                        .await?;
                     if matches!(outcome, FusionOutcome::Invalidated) {
                         Self::warn_invalidated(&scope, delivery);
                     }
@@ -580,12 +615,14 @@ impl InventoryFusion {
                                 resumed,
                                 batch.identity.as_ref(),
                                 &mut fence,
+                                &mut lane_generations,
                             )
                             .await?
                         {
                             Ok(generation) => decided = Some(generation),
                             Err(outcome) => return Ok(outcome),
                         }
+                        publisher = publisher.with_lane_generation(lane_generations.change);
                         stamp.fence = fence;
                         // After the lineage decision (a begin moves the scope
                         // fence, which clears any window) and before this
@@ -617,6 +654,7 @@ impl InventoryFusion {
                     };
                     if verdict == PageVerdict::Stop {
                         match self.forward_inventory_batch(
+                            &publisher,
                             &scope,
                             &batch,
                             None,
@@ -653,6 +691,7 @@ impl InventoryFusion {
                     }
                     walk.accept(checkpoint.clone());
                     match self.forward_inventory_batch(
+                        &publisher,
                         &scope,
                         &batch,
                         checkpoint,
@@ -766,6 +805,7 @@ impl InventoryFusion {
     /// take a withheld position.
     fn forward_inventory_batch(
         &self,
+        publisher: &super::PagePublisher,
         scope: &CursorScope,
         batch: &bifrost_types::InventoryBatch,
         checkpoint: Option<Checkpoint>,
@@ -780,7 +820,7 @@ impl InventoryFusion {
         if self.publisher.coverage.establishment_disturbed(scope) {
             return Ok(Forwarded::Undelivered);
         }
-        self.publisher.publish_inventory(
+        publisher.publish_inventory(
             scope,
             batch,
             batch.items.iter().map(|entry| &entry.id),
@@ -802,6 +842,7 @@ impl InventoryFusion {
         expected_scope: CursorScope,
         checkpoint: Option<Checkpoint>,
         fence: crate::cursor::ScopeFence,
+        lane_generation: crate::LaneGeneration,
     ) -> Result<FusionOutcome, Error> {
         let Some(Checkpoint::Change(cursor)) = checkpoint else {
             return Ok(FusionOutcome::NoCursor);
@@ -822,7 +863,7 @@ impl InventoryFusion {
         // this walk and refuses the installed drive's next publication, which
         // restarts the scope.
         let mut disturbed = false;
-        if !self.cursors.put_if(cursor, || {
+        if !self.cursors.put_if(cursor, lane_generation, || {
             disturbed = self
                 .publisher
                 .coverage
@@ -948,6 +989,7 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                 ),
                 generation: crate::cursor::WalkGeneration::for_test(1),
+                lane_generations: crate::ScopeGenerations::default(),
                 adopted: std::sync::Mutex::new(None),
             },
             delivery,
@@ -1216,6 +1258,7 @@ mod tests {
                         b"done"
                     ))),
                     fusion.expected_fence,
+                    fusion.lane_generations.change,
                 )
                 .await
                 .expect("finalize"),

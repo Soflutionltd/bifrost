@@ -67,8 +67,64 @@ impl Writer {
         generation: bifrost_types::IdentityGeneration,
         delete_change_cursor: bool,
         expected_fence: crate::cursor::ScopeFence,
-        done: oneshot::Sender<Result<(ScopeLineage, crate::cursor::ScopeFence), BeginFailure>>,
+        authority: Option<LineageAuthority>,
+        done: oneshot::Sender<Result<LineageStarted, BeginFailure>>,
     ) {
+        let retirements = self.control.lane_retirements();
+        let admission = match retirements.admit(&scope, &PurgeLane::ALL) {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = done.send(Err(error.into()));
+                return;
+            }
+        };
+        for lane in PurgeLane::ALL {
+            let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+            if ledger.owed_retirement(&scope, lane).is_some() {
+                let settled = super::reset::settle_purge(
+                    &self.account_id,
+                    &self.store,
+                    ledger,
+                    &mut self.completed_backfills,
+                    &mut self.provisional.rows,
+                    &scope,
+                    lane,
+                )
+                .await;
+                let _ = done.send(Err(settled.err().unwrap_or(Error::Superseded).into()));
+                return;
+            }
+        }
+        // A begin that keeps the change row adopts it into the new lane
+        // generation. A change-lane mark other than a provisional row's own
+        // birth mark condemns that row (a restart's, a deletion's, a refused
+        // verdict's), and the row the caller classified was read before the
+        // mark: adopting it would carry a condemned cursor into an authority
+        // nothing condemns. Settle the mark first and answer `Superseded`, so
+        // the establishment rereads the lane and finds it absent.
+        if !delete_change_cursor {
+            let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+            if ledger.purge_owed(&scope, PurgeLane::Change)
+                && !super::provisional::born_only(&self.provisional.rows, &scope)
+            {
+                let settled = super::reset::settle_purge(
+                    &self.account_id,
+                    &self.store,
+                    ledger,
+                    &mut self.completed_backfills,
+                    &mut self.provisional.rows,
+                    &scope,
+                    PurgeLane::Change,
+                )
+                .await;
+                let _ = done.send(Err(settled.err().unwrap_or(Error::Superseded).into()));
+                return;
+            }
+        }
+        let (expected_generations, expected_change_row) = authority
+            .map_or((None, None), |authority| {
+                (Some(authority.generations), authority.change_row)
+            });
         let Some((debt, minted)) = self.coverage.open_lineage_begin(&scope, expected_fence) else {
             let _ = done.send(Err(Error::Superseded.into()));
             return;
@@ -91,12 +147,12 @@ impl Writer {
             id: crate::cursor::LineageId::mint(),
             generation,
         };
-        // A begin that deletes the change row releases the lane's mark in the
-        // same atomic write: the mark asks for exactly that delete, and a
-        // provisional row's birth mark (see `ProvisionalRows`) would otherwise
-        // outlive its row and gate the new lineage's first write. A begin that
-        // keeps the row keeps its mark and its ownership.
+        // Every begin retires the backfill lane. Release its mark in that
+        // transaction so the next resume read keeps the generation this begin
+        // returned. Apply the same rule to a deleted change row; keeping that
+        // row keeps its birth mark and its ownership.
         let mut staged = ledger.stage();
+        staged.settle_purge(&scope, PurgeLane::Backfill);
         if delete_change_cursor {
             staged.settle_purge(&scope, PurgeLane::Change);
         }
@@ -104,6 +160,8 @@ impl Writer {
             .begin_scope_lineage(
                 &account_id,
                 crate::cursor::LineageBegin {
+                    expected_change_row,
+                    expected_generations,
                     scope: scope.clone(),
                     lineage: lineage.clone(),
                     delete_change_cursor,
@@ -112,22 +170,25 @@ impl Writer {
             )
             .await;
         match written {
-            Ok(()) => {
+            Ok(generations) => {
                 staged.commit(ledger);
                 self.lineages.insert(scope.clone(), Some(lineage.clone()));
                 self.completed_backfills.remove(&scope);
                 if delete_change_cursor {
                     self.provisional.rows.remove(&scope);
+                } else if let Some(row) = self.provisional.rows.get_mut(&scope) {
+                    row.generation = generations.change;
                 }
+                let admitted = retirements.validate(&scope, &admission);
                 let current = self.coverage.close_lineage_begin(
                     &scope,
                     LineageGate::Present(lineage.clone()),
                     minted,
                 );
-                let _ = done.send(if current {
-                    Ok((lineage, minted))
-                } else {
-                    Err(Error::Superseded.into())
+                let _ = done.send(match admitted {
+                    Err(error) => Err(error.into()),
+                    Ok(_guard) if current => Ok((lineage, minted, generations)),
+                    Ok(_guard) => Err(Error::Superseded.into()),
                 });
             }
             Err(error) => {
@@ -144,7 +205,15 @@ impl Writer {
                 // or the next resume read reports the honest empty answer as a
                 // hidden completion. Forgetting it is the safe direction.
                 self.completed_backfills.remove(&scope);
-                if let Err(ledger_error) = persist_ledger_only(&account_id, &store, ledger).await {
+                if let Err(ledger_error) = async {
+                    self.reconcile_checkpoint_write().await?;
+                    if let Some(ledger) = &self.ledger {
+                        persist_ledger_only(&account_id, &store, ledger).await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await
+                {
                     tracing::warn!(
                         target: "bifrost.sync.changes",
                         account = ?account_id,

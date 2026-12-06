@@ -16,8 +16,11 @@ fn retiring_a_deleted_scope_revokes_its_producers_before_its_cursor() {
     let epoch = cursors.lifecycle_epoch(&cursor.scope);
     retire_deleted_scope(&cursors, &control, &cursor.scope);
     assert!(
-        !cursors.put_if(cursor.clone(), || coverage.scope_fence(&cursor.scope)
-            == old)
+        !cursors.put_if(
+            cursor.clone(),
+            crate::LaneGeneration::default(),
+            || coverage.scope_fence(&cursor.scope) == old
+        )
     );
     assert!(cursors.snapshot(&cursor.scope).is_none());
     assert!(cursors.lifecycle_epoch(&cursor.scope) > epoch);
@@ -620,4 +623,58 @@ fn lifecycle_non_reopen_directives_reconnect_instead_of_parking() {
         lifecycle_termination(&revoked),
         LifecycleTermination::ForwardAndReconnect
     );
+}
+
+#[tokio::test]
+async fn deletion_ingress_retires_both_lanes_before_a_cancelled_send() {
+    use crate::CheckpointStore;
+
+    let control = lag_test_control();
+    let account = AccountId("lag".into());
+    let store = Arc::new(crate::InMemoryCheckpointStore::new());
+    let backend: Arc<crate::cursor::store::DynCheckpointStore> =
+        Arc::<crate::InMemoryCheckpointStore>::clone(&store);
+    let fenced = crate::engine::writer::FencedStore::claim(backend, &account)
+        .await
+        .unwrap();
+    let fenced = Arc::new(fenced);
+    control.bind_retirement_store(&fenced);
+    let cursors = CursorRegistry::new();
+    let folder = bifrost_types::FolderId("gone".into());
+    let membership = bifrost_types::MembershipScope::Folder(folder.clone());
+    let scopes = [
+        CursorScope::Folder(folder.clone()),
+        CursorScope::Folder(bifrost_types::FolderId("alias".into())),
+    ];
+    for scope in &scopes {
+        put_folder_cursor(&cursors, scope);
+        cursors.link_membership(membership.clone(), scope.clone());
+    }
+    let before = store.read_change_lane(&account, &scopes[0]).await.unwrap();
+    let deletions = Arc::new(PendingDeletions::default());
+    let (tx, _rx) = mpsc::channel(1);
+    let _occupied = tx.try_reserve().unwrap();
+    let reopen = ReopenSender::supervisor_with_deletions(tx.clone(), Arc::clone(&deletions));
+    let tokens = scope_tokens();
+    {
+        let transition = apply_lifecycle_transition(
+            &cursors,
+            &control,
+            &tokens,
+            &reopen,
+            ScopeLifecycle::Deleted(membership),
+        );
+        tokio::pin!(transition);
+        assert!(futures::poll!(transition).is_pending());
+    }
+    for scope in &scopes {
+        assert!(!deletions.pending(scope), "send was cancelled");
+        let after = store.read_change_lane(&account, scope).await.unwrap();
+        assert_ne!(after.generation, before.generation);
+        assert_ne!(after.backfill_generation, before.backfill_generation);
+    }
+    let work = control.lane_retirements().pending();
+    assert_eq!(work.len(), 1, "one operation for the provider event");
+    assert_eq!(work[0].1.scopes.len(), scopes.len());
+    assert!(control.lane_retirements().confirmed(work[0].0, &work[0].1));
 }

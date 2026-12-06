@@ -250,6 +250,7 @@ fn carries_retirement(event: &MultiplexerEvent) -> bool {
 /// served by an in-process test double; omission never selects weaker safety.
 #[derive(Debug, Clone)]
 pub struct PagePublisher {
+    pub(crate) lane_generation: Option<crate::LaneGeneration>,
     pub(crate) delivery: Arc<ChangeDelivery>,
     pub(crate) control: crate::control::SyncControl,
     pub(crate) coverage: Arc<crate::cursor::PendingCoverage>,
@@ -374,6 +375,7 @@ impl PagePublisher {
         if checkpoint.is_none() && self.coverage.scope_fence(scope) != fence {
             return Ok(InventoryPublication::Refused(
                 crate::cursor::CoverageClaim {
+                    lane_generation: None,
                     reports: Vec::new(),
                     generation,
                 },
@@ -433,6 +435,7 @@ impl PagePublisher {
             }
         } else {
             let empty = crate::cursor::CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation,
             };
@@ -474,8 +477,22 @@ impl PagePublisher {
             control,
             coverage,
             writer: writer.into(),
+            lane_generation: None,
             shutdown,
         }
+    }
+
+    /// Stamp every position this publisher mints with the lane generation the
+    /// producer's input was read under. The generation must come from the same
+    /// read as the position the walk resumes (or, for a fresh walk, the read
+    /// that found the lane empty): `BackfillCheckpointWriter::lane_generation`
+    /// for the backfill lane. The writer compares it with the stored lane, so a
+    /// position of a lane retired since (a provider deletion, a discard, an
+    /// account reset) is refused rather than resurrected.
+    #[must_use]
+    pub fn with_lane_generation(mut self, generation: crate::LaneGeneration) -> Self {
+        self.lane_generation = Some(generation);
+        self
     }
 
     #[must_use]
@@ -522,10 +539,12 @@ impl PagePublisher {
         if !self.delivery.claim_ledger(&self.coverage) {
             return false;
         }
-        let Ok(id) = self
-            .control
-            .publish_walk_marker_if_fence(checkpoint, watermark, fence)
-        else {
+        let Ok(id) = self.control.publish_walk_marker_if_fence(
+            checkpoint,
+            watermark,
+            fence,
+            self.lane_generation,
+        ) else {
             return false;
         };
         event.publication = Some(id.clone());
@@ -639,6 +658,8 @@ impl PagePublisher {
         if !self.delivery.claim_ledger(&self.coverage) {
             return PagePublish::LedgerMismatch(claim);
         }
+        let mut claim = claim;
+        claim.lane_generation = self.lane_generation;
         let generation = claim.generation;
         let id = match self.control.publish_checkpoint_if_fence(
             checkpoint,
@@ -680,6 +701,7 @@ impl PagePublisher {
             // Retirement carried the claim's debt on this ledger; handing the
             // claim back as well would record it twice.
             return PagePublish::LedgerMismatch(crate::cursor::CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation,
             });

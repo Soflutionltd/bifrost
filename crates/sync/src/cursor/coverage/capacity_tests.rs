@@ -57,6 +57,7 @@ impl Harness {
         let id = self.coverage.register(
             checkpoint.clone(),
             CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation: crate::cursor::WalkGeneration::for_test(0),
             },
@@ -202,6 +203,7 @@ async fn an_abandonment_records_only_the_pages_it_had_sent() {
     h.coverage.register(
         page(&scope_a(), "page:10:20", 1),
         CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -270,6 +272,7 @@ async fn an_abandonment_judges_each_subsumed_page_by_its_own_stamp() {
     h.coverage.register(
         page(&scope_a(), "page:0:10", 2),
         CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -364,6 +367,7 @@ async fn a_page_not_yet_sent_is_never_swept() {
     let id = h.coverage.register(
         page(&scope_a(), "page:0:10", 1),
         CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },

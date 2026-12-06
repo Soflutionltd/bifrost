@@ -63,6 +63,19 @@ pub(crate) struct AckRequest {
     pub complete: Option<oneshot::Sender<Result<crate::AckOutcome, Error>>>,
 }
 
+/// Authority captured with the change position the walk classified.
+#[derive(Debug)]
+pub(crate) struct LineageAuthority {
+    pub generations: crate::ScopeGenerations,
+    pub change_row: Option<crate::ChangeRowIdentity>,
+}
+
+pub(crate) type LineageStarted = (
+    crate::ScopeLineage,
+    crate::cursor::ScopeFence,
+    crate::ScopeGenerations,
+);
+
 /// Why a change-cursor read failed, as [`WriterRequest::GetChangeCursorClassified`]
 /// answers it.
 #[derive(Debug)]
@@ -71,6 +84,8 @@ pub(crate) enum ChangeRead {
     /// restart's) and the store refused to complete it; the mark still stands,
     /// so the row is never handed out. A fault of this one scope's rows: the
     /// ledger loaded, and it says nothing about the account's other scopes.
+    /// A concurrent lane retirement also uses this lane to park a scope
+    /// until a fresh classified read can safely hand out authority.
     PurgeBlocked(Error),
     /// Anything else: an unloadable ledger, or the row read itself failing.
     Failed(Error),
@@ -205,6 +220,7 @@ pub(crate) enum WriterRequest {
     /// under. The row keeps it, and a later attempt's claiming read made under
     /// another epoch never adopts the row (see `ReattachClaim`).
     ReattachInsert {
+        generation: crate::LaneGeneration,
         attempt: crate::engine::ReattachAttempt,
         epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
@@ -230,9 +246,8 @@ pub(crate) enum WriterRequest {
         generation: bifrost_types::IdentityGeneration,
         delete_change_cursor: bool,
         expected_fence: crate::cursor::ScopeFence,
-        done: oneshot::Sender<
-            Result<(crate::cursor::ScopeLineage, crate::cursor::ScopeFence), BeginFailure>,
-        >,
+        authority: Option<LineageAuthority>,
+        done: oneshot::Sender<Result<LineageStarted, BeginFailure>>,
     },
     /// The named reattach attempt aborted: delete the rows IT owns that are
     /// STILL provisional. A scope whose checkpoint was acknowledged in the
@@ -287,7 +302,7 @@ pub(crate) enum WriterRequest {
     GetChangeCursorClassified {
         scope: CursorScope,
         claim_for: Option<ReattachClaim>,
-        done: oneshot::Sender<Result<Option<ChangeCursor>, ChangeRead>>,
+        done: oneshot::Sender<Result<crate::ChangeLaneRead, ChangeRead>>,
     },
     /// Read the authoritative ledger, including debt retained after a failed write.
     GetLedger {
@@ -296,7 +311,7 @@ pub(crate) enum WriterRequest {
     /// Read resume progress in order with resets and discards.
     GetBackfill {
         scope: CursorScope,
-        done: oneshot::Sender<Result<Option<bifrost_types::BackfillCheckpoint>, Error>>,
+        done: oneshot::Sender<Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>>,
     },
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
@@ -305,6 +320,7 @@ pub(crate) enum WriterRequest {
         /// boundary. `None` only for initial attach, which persists before
         /// any producer that could retire a scope runs.
         stamp: Option<EstablishedStamp>,
+        generation: crate::LaneGeneration,
         done: oneshot::Sender<Result<(), Error>>,
     },
     /// Issue a permit for one consumer backfill attempt on `scope`, together

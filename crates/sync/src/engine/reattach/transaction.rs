@@ -351,8 +351,8 @@ pub(in crate::engine) async fn reattach_phased(
             if !visited.insert(scope.clone()) {
                 continue;
             }
-            if let Some(existing) = ctx.cursors.snapshot(scope) {
-                staged.put(existing);
+            if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
+                staged.put_registered(existing);
                 carried.insert(scope.clone());
                 continue;
             }
@@ -377,8 +377,8 @@ pub(in crate::engine) async fn reattach_phased(
                     () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
                     owner = owner.acquire_preempting() => owner,
                 };
-                if let Some(existing) = ctx.cursors.snapshot(scope) {
-                    staged.put(existing);
+                if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
+                    staged.put_registered(existing);
                     carried.insert(scope.clone());
                 } else if ctx.cursors.lifecycle_epoch(scope) == epoch {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));
@@ -506,10 +506,10 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 if purge == PurgeEvidence::Failed {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
-                } else if let Some(existing) = ctx.cursors.snapshot(scope) {
+                } else if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
                     // The old deferred-attach worker installed the scope while
                     // the owner was free: carry its cursor through the swap.
-                    staged.put(existing);
+                    staged.put_registered(existing);
                     carried.insert(scope.clone());
                     held_owners.push(owner);
                 } else {
@@ -523,15 +523,15 @@ pub(in crate::engine) async fn reattach_phased(
                     // Only a fresh `Ready` cursor is written here. A cursor a
                     // walk produced becomes durable through the consumer's
                     // acknowledgement of the walk's terminal page, as on
-                    // every establishment path: see `Established::insert_owed`.
-                    if established.insert_owed
+                    // every establishment path: see `Established::insert_generation`.
+                    if let Some(generation) = established.insert_generation
                         && let Some(cursor) = staged.snapshot(scope)
                     {
                         // The lineage the cursor was established under, read
                         // while that establishment still owned the scope,
                         // rides the insert, which the writer refuses if
                         // another establishment has begun a newer one since.
-                        newly_established.push((cursor, established.lineage, epoch));
+                        newly_established.push((cursor, established.lineage, epoch, generation));
                     }
                     held_owners.push(established.owner);
                 }
@@ -541,8 +541,8 @@ pub(in crate::engine) async fn reattach_phased(
                     // installed it, moving its fence with a lineage begin.
                     // Carry that live cursor into the staged topology, or the
                     // cutover would drop a healthy scope nothing re-establishes.
-                    if let Some(existing) = ctx.cursors.snapshot(scope) {
-                        staged.put(existing);
+                    if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
+                        staged.put_registered(existing);
                         carried.insert(scope.clone());
                         continue;
                     }
@@ -837,7 +837,7 @@ pub(in crate::engine) async fn reattach_phased(
             // retired under a staged cursor anyway, the cursor still cuts over,
             // its live drive announces a generation the gate no longer admits,
             // publishes nothing, and asks for the restart that walks it afresh.
-            for (cursor, lineage, epoch) in &newly_established {
+            for (cursor, lineage, epoch, generation) in &newly_established {
                 // Skip scopes retired since establishment. If retirement
                 // lands after this check, cutover checks the epoch again and
                 // the writer checks it before pardoning the row. The insert
@@ -849,8 +849,13 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 tokio::time::timeout_at(
                     insert_deadline,
-                    ctx.writer
-                        .reattach_insert_at(attempt, *epoch, cursor.clone(), *lineage),
+                    ctx.writer.reattach_insert_at(
+                        attempt,
+                        *epoch,
+                        cursor.clone(),
+                        *lineage,
+                        *generation,
+                    ),
                 )
                 .await
                 .map_err(|_| {

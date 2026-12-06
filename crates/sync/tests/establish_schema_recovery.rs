@@ -79,14 +79,19 @@ async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
     let closed = Arc::new(AtomicUsize::new(0));
 
     let absent = CursorScope::Type(bifrost_types::ObjectType::Contact);
+    let fence = store
+        .claim_attachment(&account_id)
+        .await
+        .expect("seed ownership");
     for scope in [&healthy, &absent] {
         store
-            .put_change_cursor(&account_id, cursor_for(scope, b"old"))
+            .put_change_cursor(&account_id, fence, cursor_for(scope, b"old"))
             .await
             .expect("seed");
         store
             .put_backfill(
                 &account_id,
+                fence,
                 BackfillCheckpoint {
                     scope: scope.clone(),
                     partition: bifrost_sync::backfill::partitioner::completion_partition(),
@@ -111,7 +116,7 @@ async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
     ledger.ingest_debt_only(&report, walk_generation(1), 1);
     let ledger_bytes = bifrost_sync::cursor::encode_ledger(&ledger);
     store
-        .put_ledger(&account_id, ledger)
+        .put_ledger(&account_id, fence, ledger)
         .await
         .expect("seed ledger");
     let engine = SyncEngine::builder()

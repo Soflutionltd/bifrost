@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 mod acknowledge;
+mod fenced;
 mod handle;
 mod ledger_ops;
 mod lineage;
@@ -17,15 +18,17 @@ mod protocol;
 mod provisional;
 mod repair;
 mod reset;
+mod retirements;
 use crate::{AckOutcome, AckRejection, CompletionRefusal};
 
+pub(crate) use fenced::{FencedStore, WriterStore};
 pub(crate) use handle::WeakWriter;
 pub use handle::WriterHandle;
 pub(crate) use handle::WriterInbox;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
-    AckRequest, BeginFailure, ChangeRead, DiscardReply, EstablishedStamp, OperatorDecision,
-    ReattachClaim, ScopeReset, WriterRequest,
+    AckRequest, BeginFailure, ChangeRead, DiscardReply, EstablishedStamp, LineageAuthority,
+    LineageStarted, OperatorDecision, ReattachClaim, ScopeReset, WriterRequest,
 };
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
@@ -69,7 +72,7 @@ pub(crate) async fn restore_proof_order(
 /// boundary. Exits when the channel closes (slot detach).
 pub(crate) async fn ack_writer(
     account_id: AccountId,
-    store: Arc<DynCheckpointStore>,
+    store: impl Into<WriterStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
     inbox: impl Into<WriterInbox>,
@@ -79,6 +82,22 @@ pub(crate) async fn ack_writer(
         verdicts,
         registry,
     } = inbox.into();
+    // Claimed before the first request is served, so nothing this writer does
+    // runs without the fence. A store that refuses the claim leaves the writer
+    // with no authority; dropping the inbox answers every caller
+    // `ShuttingDown`.
+    let store = match store.into() {
+        WriterStore::Claimed(store) => store,
+        WriterStore::Unclaimed(store) => match FencedStore::claim(store, &account_id).await {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                tracing::error!(target: "bifrost.sync.changes", account = ?account_id,
+                    error = %error, "the checkpoint store refused the writer's attachment claim");
+                return;
+            }
+        },
+    };
+    let retirement_control = control.clone();
     let mut writer = Writer {
         account_id,
         store,
@@ -89,7 +108,7 @@ pub(crate) async fn ack_writer(
         repairs: RepairPairing::default(),
         ledger: None,
         pending_debt: Vec::new(),
-        completed_backfills: HashSet::new(),
+        completed_backfills: HashMap::new(),
         backfill_permits: BackfillPermits::default(),
         latched_purges: HashSet::new(),
         lineages: HashMap::new(),
@@ -100,6 +119,14 @@ pub(crate) async fn ack_writer(
     loop {
         let request = tokio::select! {
             biased;
+            () = retirement_control.lane_retirements().posted() => {
+                writer.drain_retirements().await;
+                if writer.store.displaced() {
+                    writer.stand_down();
+                    return;
+                }
+                continue;
+            },
             request = rx.recv() => match request {
                 Some(request) => request,
                 None => break,
@@ -115,14 +142,39 @@ pub(crate) async fn ack_writer(
             }
         };
         writer.dispatch(request).await;
+        if writer.store.displaced() {
+            writer.stand_down();
+            return;
+        }
     }
     while let Some(request) = verdicts.take() {
         writer.dispatch(request).await;
+        if writer.store.displaced() {
+            writer.stand_down();
+            return;
+        }
+    }
+    writer.drain_retirements().await;
+    if writer.store.displaced() {
+        writer.stand_down();
+        return;
     }
     writer.flush_owed_purges().await;
 }
 
 impl Writer {
+    /// A later attachment claimed the account: this writer's authority is
+    /// over. It returns without its drain or its purge flush (both would be
+    /// refused, and its cached ledger must not be written into the
+    /// successor's state). Dropping the inbox with the task answers every
+    /// queued and later caller `ShuttingDown`. What it had not made durable is
+    /// the successor's to rediscover, exactly as after a crash: the fence
+    /// orders owners, it does not hand work over.
+    fn stand_down(&self) {
+        tracing::error!(target: "bifrost.sync.changes", account = ?self.account_id,
+            "a later attachment claimed this account in the checkpoint store; the writer stops");
+    }
+
     /// One last attempt, after the queue drained, to make every purge mark
     /// this writer knows of durable before the attachment ends.
     ///
@@ -143,17 +195,7 @@ impl Writer {
                 return;
             }
             match self.store.get_ledger(&self.account_id).await {
-                Ok(mut ledger) => {
-                    // The same union `dispatch` makes at the first load.
-                    for (scope, lane) in self.latched_purges.drain() {
-                        ledger.owe_purge(&scope, lane);
-                    }
-                    let now = jiff::Timestamp::now().as_second();
-                    for (report, generation) in self.pending_debt.drain(..) {
-                        ledger.accrue().ingest_debt_only(&report, generation, now);
-                    }
-                    self.ledger = Some(ledger);
-                }
+                Ok(ledger) => self.ledger = Some(ledger),
                 Err(error) => {
                     tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                         error = %error, "detach: the debt ledger still cannot load; owed purges are lost");
@@ -161,13 +203,18 @@ impl Writer {
                 }
             }
         }
+        if let Err(error) = self.reconcile_checkpoint_write().await {
+            tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
+                error = %error, "detach: could not reconcile the last checkpoint write");
+            return;
+        }
+        self.merge_deferred_ledger_intent();
         let Some(ledger) = self.ledger.as_ref() else {
             return;
         };
-        if PurgeLane::ALL
-            .iter()
-            .all(|lane| ledger.purges_owed(*lane).is_empty())
-        {
+        if PurgeLane::ALL.iter().all(|lane| {
+            ledger.purges_owed(*lane).is_empty() && ledger.retirements_owed(*lane).is_empty()
+        }) {
             return;
         }
         if let Err(error) = persist_ledger_only(&self.account_id, &self.store, ledger).await {
@@ -228,11 +275,22 @@ pub(crate) struct BackfillPermit {
     pub(crate) account: AccountId,
     scope: CursorScope,
     issued: u64,
+    generation: crate::LaneGeneration,
     /// The scope's undelivered-page watermark the resume position was
     /// validated against. A loss recorded after it condemns the rows the
     /// attempt read, so a persist under a permit whose watermark moved is
     /// refused, as a walk whose baseline moved is poisoned.
     loss_baseline: crate::cursor::UndeliveredMark,
+}
+
+impl BackfillPermit {
+    pub(crate) fn generation(&self) -> crate::LaneGeneration {
+        self.generation
+    }
+
+    pub(crate) fn loss_baseline(&self) -> crate::cursor::UndeliveredMark {
+        self.loss_baseline
+    }
 }
 
 /// Which consumer backfill permits are still current.
@@ -262,11 +320,13 @@ impl BackfillPermits {
         account: AccountId,
         scope: CursorScope,
         loss_baseline: crate::cursor::UndeliveredMark,
+        generation: crate::LaneGeneration,
     ) -> BackfillPermit {
         BackfillPermit {
             account,
             scope,
             issued: self.issued,
+            generation,
             loss_baseline,
         }
     }
@@ -298,7 +358,7 @@ impl BackfillPermits {
 /// The sole custodian of an attachment's durable ledger and row ownership.
 struct Writer {
     account_id: AccountId,
-    store: Arc<DynCheckpointStore>,
+    store: Arc<FencedStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
     /// The attachment's live cursor registry, the source of each scope's
@@ -309,12 +369,12 @@ struct Writer {
     provisional: ProvisionalRows,
     repairs: RepairPairing,
     ledger: Option<crate::cursor::DebtLedger>,
-    // Positive evidence only, forgotten after rows are successfully deleted. Lets a
-    // resume read detect a broken store ordering without another store read.
-    completed_backfills: HashSet<CursorScope>,
+    // Positive evidence for the generation that earned it. A resume read
+    // can detect broken ordering without another store read.
+    completed_backfills: HashMap<CursorScope, crate::LaneGeneration>,
     backfill_permits: BackfillPermits,
-    /// Provider deletions dequeued before the ledger loaded, owed into it at
-    /// the first successful load, one entry per lane still owed. See
+    /// Purges dequeued while the ledger is unavailable, owed into it after
+    /// load or reconciliation, one entry per lane still owed. See
     /// `DebtLedger::purges_owed`.
     latched_purges: HashSet<(CursorScope, PurgeLane)>,
     /// Durable scope lineages this writer has read or begun, mirrored into
@@ -338,58 +398,77 @@ impl Writer {
             })
     }
 
-    async fn dispatch(&mut self, request: WriterRequest) {
-        if self.ledger.is_none() {
-            // A provider deletion dequeued while the ledger cannot be read is
-            // rejected below, but what it revokes and owes is latched now: the
-            // attempts that read the deleted folder's rows are stale whatever
-            // the store answers, and the purge is owed from the moment the
-            // deletion is known.
-            if let WriterRequest::ResetScope {
-                scope,
-                kind: ScopeReset::Deletion,
-                ..
-            } = &request
-            {
+    fn latch_purge(&mut self, request: &WriterRequest) {
+        if let WriterRequest::ResetScope { scope, kind, .. } = request {
+            if *kind == ScopeReset::Deletion {
                 self.backfill_permits.revoke_scope(scope);
-                for lane in PurgeLane::ALL {
-                    self.latched_purges.insert((scope.clone(), lane));
-                }
+                self.latched_purges
+                    .insert((scope.clone(), PurgeLane::Backfill));
             }
-            // A restart refused here condemned its change row all the same.
-            // Latched so the first load carries the mark: otherwise a later
-            // ledger write of this attachment would land without it, and a
-            // detach before the restart's retry would hand the next attachment
-            // the row to resume.
-            if let WriterRequest::ResetScope {
-                scope,
-                kind: ScopeReset::Restart,
-                ..
-            } = &request
-            {
+            if *kind != ScopeReset::Disable {
                 self.latched_purges
                     .insert((scope.clone(), PurgeLane::Change));
             }
+        }
+    }
+
+    fn merge_deferred_ledger_intent(&mut self) {
+        let Some(ledger) = self.ledger.as_mut() else {
+            return;
+        };
+        for (scope, lane) in self.latched_purges.drain() {
+            ledger.owe_purge(&scope, lane);
+            if lane == PurgeLane::Change
+                && let Some(row) = self.provisional.rows.get_mut(&scope)
+            {
+                row.refused = true;
+                row.reset_condemned = true;
+            }
+        }
+        if self.pending_debt.is_empty() {
+            return;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        for (report, generation) in self.pending_debt.drain(..) {
+            ledger.accrue().ingest_debt_only(&report, generation, now);
+        }
+    }
+
+    async fn refuse_without_ledger(&mut self, request: WriterRequest, error: Error) {
+        if let WriterRequest::Ack(req) = request {
+            // A valid ack releases its boundary even when the ledger cannot
+            // be used. Validate before retiring: a sibling token owns no part
+            // of this request's boundary.
+            let answer = match acknowledge::validate_ack_request(&self.coverage, &req) {
+                Err(rejection) => rejection,
+                Ok(()) => {
+                    self.control.retire_publication(req.publication);
+                    Error::AckStore(Box::new(error))
+                }
+            };
+            if let Some(done) = req.complete {
+                let _ = done.send(Err(answer));
+            }
+        } else {
+            request.reject_unloaded(error, &mut self.pending_debt).await;
+        }
+    }
+
+    async fn dispatch(&mut self, request: WriterRequest) {
+        if self.ledger.is_none() {
+            // A deletion or restart still owes a purge when the ledger
+            // cannot load. Its intent follows the first successful load.
+            self.latch_purge(&request);
             match self.store.get_ledger(&self.account_id).await {
-                Ok(mut ledger) => {
-                    // A union: the latch adds what this attachment owes, and
-                    // an absent latch entry is no authority to clear a mark
-                    // the loaded ledger already holds durably.
-                    for (scope, lane) in self.latched_purges.drain() {
-                        ledger.owe_purge(&scope, lane);
-                    }
-                    for (report, generation) in self.pending_debt.drain(..) {
-                        ledger.accrue().ingest_debt_only(
-                            &report,
-                            generation,
-                            jiff::Timestamp::now().as_second(),
-                        );
-                    }
+                Ok(ledger) => {
+                    self.ledger = Some(ledger);
+                    self.merge_deferred_ledger_intent();
                     // Standalone controls start with a fresh allocator. Walks
                     // issued after this load must be able to settle restored debt.
-                    self.coverage
-                        .raise_generation_floor(ledger.latest_generation());
-                    self.ledger = Some(ledger);
+                    if let Some(ledger) = &self.ledger {
+                        self.coverage
+                            .raise_generation_floor(ledger.latest_generation());
+                    }
                 }
                 Err(error) => {
                     tracing::error!(target: "bifrost.sync.changes", account = ?self.account_id,
@@ -407,7 +486,7 @@ impl Writer {
                     {
                         if self
                             .store
-                            .delete_backfill(&self.account_id, scope)
+                            .retire_current(&self.account_id, scope, PurgeLane::Backfill)
                             .await
                             .is_ok()
                         {
@@ -417,7 +496,7 @@ impl Writer {
                         }
                         if self
                             .store
-                            .delete_change_cursor(&self.account_id, scope)
+                            .retire_current(&self.account_id, scope, PurgeLane::Change)
                             .await
                             .is_ok()
                         {
@@ -425,35 +504,21 @@ impl Writer {
                                 .remove(&(scope.clone(), PurgeLane::Change));
                         }
                     }
-                    // An acknowledgement that names its publication is a
-                    // valid ack whose write failed, so it retires that
-                    // publication exactly as `Writer::ack` does on a store
-                    // failure: the consumer took delivery, and leaving it
-                    // pending would gate every later pause / checkpoint_now on
-                    // a ledger that may never load. Validation comes first, so
-                    // a receipt naming a sibling is rejected and retires
-                    // nothing; retirement precedes the reply.
-                    if let WriterRequest::Ack(req) = request {
-                        let answer = match acknowledge::validate_ack_request(&self.coverage, &req) {
-                            Err(rejection) => rejection,
-                            Ok(()) => {
-                                self.control.retire_publication(req.publication);
-                                Error::AckStore(Box::new(error))
-                            }
-                        };
-                        if let Some(done) = req.complete {
-                            let _ = done.send(Err(answer));
-                        }
-                        return;
-                    }
-                    request.reject_unloaded(error, &mut self.pending_debt).await;
+                    self.refuse_without_ledger(request, error).await;
                     return;
                 }
             }
         }
+        if let Err(error) = self.reconcile_checkpoint_write().await {
+            self.latch_purge(&request);
+            self.refuse_without_ledger(request, error).await;
+            return;
+        }
+        self.merge_deferred_ledger_intent();
         match request {
             WriterRequest::Ack(req) => self.ack(req).await,
             WriterRequest::ReattachInsert {
+                generation,
                 attempt,
                 epoch,
                 cursor,
@@ -463,7 +528,8 @@ impl Writer {
                 if let Some(refusal) = self.lineage_mismatch(&cursor.scope, lineage).await {
                     let _ = done.send(Err(refusal));
                 } else {
-                    self.reattach_insert(attempt, epoch, cursor, done).await;
+                    self.reattach_insert(attempt, epoch, cursor, generation, done)
+                        .await;
                 }
             }
             WriterRequest::LoadLineage { scope, done } => {
@@ -474,6 +540,7 @@ impl Writer {
                 generation,
                 delete_change_cursor,
                 expected_fence,
+                authority,
                 done,
             } => {
                 self.begin_lineage(
@@ -481,6 +548,7 @@ impl Writer {
                     generation,
                     delete_change_cursor,
                     expected_fence,
+                    authority,
                     done,
                 )
                 .await;
@@ -544,7 +612,10 @@ impl Writer {
                 done,
             } => {
                 let read = self.get_change_cursor(scope, claim_for).await;
-                let _ = done.send(read.map_err(ChangeRead::into_error));
+                let _ = done.send(
+                    read.map(|lane| lane.checkpoint)
+                        .map_err(ChangeRead::into_error),
+                );
             }
             WriterRequest::GetChangeCursorClassified {
                 scope,
@@ -556,9 +627,11 @@ impl Writer {
             WriterRequest::PersistEstablished {
                 cursor,
                 stamp,
+                generation,
                 done,
             } => {
-                self.persist_established(cursor, stamp, done).await;
+                self.persist_established(cursor, stamp, generation, done)
+                    .await;
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;

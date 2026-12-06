@@ -22,21 +22,32 @@ use bifrost_types::{AccountId, BackfillCheckpoint, BackfillProgress, CursorScope
 async fn an_external_consumer_can_still_build_and_use_the_writer() {
     let store: Arc<DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
     let account = AccountId("external".into());
+    let fence = store.claim_attachment(&account).await.expect("claim");
 
+    let scope = CursorScope::Account;
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .unwrap()
+        .generation;
     // Constructor route.
     let writer = BackfillCheckpointWriter::new(
         account.clone(),
-        BackfillCheckpointTarget::direct(Arc::clone(&store)),
+        BackfillCheckpointTarget::direct(Arc::clone(&store), fence, scope.clone(), generation),
     );
     // Struct-literal route: the fields are still public, and the target is
-    // built from exactly what the old field took.
+    // built from what an outside caller holds: a store and its own claim.
     let literal = BackfillCheckpointWriter {
         account_id: account.clone(),
-        store: BackfillCheckpointTarget::direct(Arc::clone(&store)),
+        store: BackfillCheckpointTarget::direct(
+            Arc::clone(&store),
+            fence,
+            scope.clone(),
+            generation,
+        ),
     };
     assert_eq!(literal.account_id, account);
 
-    let scope = CursorScope::Account;
     let outcome = writer
         .persist(BackfillCheckpoint {
             scope: scope.clone(),
@@ -58,4 +69,40 @@ async fn an_external_consumer_can_still_build_and_use_the_writer() {
         .expect("store read")
         .expect("a checkpoint was written");
     assert_eq!(persisted.progress.items_done, 50);
+
+    store
+        .invalidate_scope(
+            &account,
+            fence,
+            bifrost_sync::RetirementOp::new(fence, 1),
+            std::slice::from_ref(&scope),
+            &[bifrost_sync::PurgeLane::Backfill],
+        )
+        .await
+        .expect("retire");
+    assert!(matches!(
+        writer.persist(persisted.clone()).await,
+        Err(bifrost_sync::Error::Superseded)
+    ));
+    let retired = store.read_backfill_lane(&account, &scope).await.unwrap();
+    assert!(retired.checkpoint.is_none());
+
+    // A later claim (an engine attaching) ends the direct route's authority.
+    store.claim_attachment(&account).await.expect("claim");
+    let refused = writer
+        .persist(BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: Partition(b"page:50:100".to_vec()),
+            progress_marker: None,
+            progress: BackfillProgress {
+                items_done: 50,
+                items_estimated: None,
+            },
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+        })
+        .await;
+    assert!(matches!(
+        refused,
+        Err(bifrost_sync::Error::AttachmentFenced(_))
+    ));
 }

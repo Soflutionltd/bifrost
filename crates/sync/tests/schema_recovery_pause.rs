@@ -628,13 +628,18 @@ async fn schema_recovery_clears_the_completion_marker_of_an_unregistered_scope()
     let id = AccountId("schema-unregistered".into());
     let store = Arc::new(InMemoryCheckpointStore::new());
     let absent = CursorScope::Type(ObjectType::Contact);
+    let fence = store
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     store
-        .put_change_cursor(&id, common::cursor_for(&absent, b"old"))
+        .put_change_cursor(&id, fence, common::cursor_for(&absent, b"old"))
         .await
         .expect("seed");
     store
         .put_backfill(
             &id,
+            fence,
             bifrost_types::BackfillCheckpoint {
                 scope: absent.clone(),
                 partition: bifrost_sync::backfill::partitioner::completion_partition(),
@@ -685,11 +690,12 @@ struct FlakyClearStore {
     fail: std::sync::atomic::AtomicBool,
 }
 impl CheckpointStore for FlakyClearStore {
-    bifrost_sync::delegate_scope_lineage!(inner);
+    bifrost_sync::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::cursor::DebtLedger,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
@@ -699,27 +705,29 @@ impl CheckpointStore for FlakyClearStore {
                 Err(bifrost_sync::Error::CheckpointStore("clear refused".into()))
             });
         }
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         transition: bifrost_sync::CheckpointTransition,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::cursor::DebtLedger,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -750,39 +758,35 @@ impl CheckpointStore for FlakyClearStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, bifrost_sync::Error>,
+                    Output = Result<
+                        bifrost_sync::LaneRead<bifrost_types::BackfillCheckpoint>,
+                        bifrost_sync::Error,
+                    >,
                 > + Send
                 + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         scope: &'a CursorScope,
+        lane: bifrost_sync::PurgeLane,
+        expect: bifrost_sync::RetireExpect,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<bool, bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
-    > {
-        self.inner.delete_backfill(account, scope)
+        self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 /// An account clear that fails through the whole retry budget pauses the

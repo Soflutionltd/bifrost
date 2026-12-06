@@ -279,6 +279,8 @@ impl Ord for AckToken {
 /// What a publication will make durable once acknowledged.
 #[derive(Debug, Clone)]
 pub struct CoverageClaim {
+    /// Durable authority of the publishing walk. Folding keeps the survivor's authority.
+    pub(crate) lane_generation: Option<crate::LaneGeneration>,
     /// The coverage reports this acknowledgement makes safe to persist.
     ///
     /// A `Vec`, not one report, because supersession FOLDS: when a newer
@@ -318,12 +320,19 @@ impl std::ops::Deref for StampedReport {
 }
 
 impl CoverageClaim {
+    #[cfg(test)]
+    pub(crate) fn with_test_generation(mut self, generation: crate::LaneGeneration) -> Self {
+        self.lane_generation = Some(generation);
+        self
+    }
+
     #[must_use]
     pub(crate) fn new(
         report: InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
     ) -> Self {
         Self {
+            lane_generation: None,
             reports: vec![StampedReport { report, generation }],
             generation,
         }
@@ -427,6 +436,7 @@ enum PublicationStream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublicationStreamKind {
     Backfill,
+    Change,
     Other,
 }
 
@@ -434,13 +444,8 @@ impl PublicationStream {
     fn kind(&self) -> PublicationStreamKind {
         match self {
             Self::Backfill(..) => PublicationStreamKind::Backfill,
-            // Everything that is not a backfill publication. Only `Backfill` is
-            // ever asked for by name, so the others share one answer; the day a
-            // second family needs narrowing, it gets its own variant and this
-            // match tells the compiler where to look.
-            Self::Change(_) | Self::UnkeyedCheckpoint | Self::Repair => {
-                PublicationStreamKind::Other
-            }
+            Self::Change(_) => PublicationStreamKind::Change,
+            Self::UnkeyedCheckpoint | Self::Repair => PublicationStreamKind::Other,
         }
     }
 
@@ -715,16 +720,15 @@ struct Ledger {
     ring: RingCharge,
     fences: Fences,
     mint: PublicationMint,
-    /// Highest BACKFILL publication id this ledger has ever minted, per scope.
+    /// Highest backfill publication id minted per scope and lane generation.
     ///
     /// Survives the publication itself: the entry is removed on acknowledgement,
     /// retirement or invalidation, so "is anything of a newer attempt still
     /// outstanding" cannot be asked of `boundaries`. What a ceilinged discard
     /// needs to know is whether a NEWER attempt exists at all - an attempt whose
     /// rows a whole-scope `delete_backfill` would take with it - and that
-    /// question is about what was minted, not about what is still in flight. One
-    /// entry per scope, so it stays bounded exactly as `fenced` does.
-    last_backfill_mint: HashMap<CursorScope, PublicationNumber>,
+    /// question is about what was minted, not about what is still in flight.
+    last_backfill_mint: HashMap<(CursorScope, Option<crate::LaneGeneration>), PublicationNumber>,
     /// The writer's lineage of every scope it has loaded or begun, mirrored
     /// here so a publication is admitted against it under this guard. See
     /// `crate::cursor::lineage`.
@@ -738,23 +742,21 @@ struct Claims {
     /// Debt rescued from publications nobody can acknowledge, waiting for the
     /// next publication that someone can.
     carried: Option<CoverageClaim>,
-    /// Highest PERSISTED publication per stream. This is the bounded replacement
-    /// for a per-publication tombstone set: within a stream, publications are
+    /// Highest persisted publication per stream and lane generation. Within
+    /// that authority, publications are
     /// sequential and supersession folds older claims into newer ones, so a
     /// persisted id at or above `id` means everything `id` proved is durable.
-    /// One entry per stream bounds this by the account's scope count, where a
-    /// tombstone per acknowledgement grew for the life of the attachment.
-    persisted: HashMap<PublicationStream, AckToken>,
-    /// Highest publication per stream whose claim was FOLDED into a successor.
+    /// Full lane retirements drop its watermarks together with its claims.
+    persisted: HashMap<(PublicationStream, Option<crate::LaneGeneration>), AckToken>,
+    /// Highest publication per stream and lane generation folded into a successor.
     ///
     /// A superseded publication's claim moves to the survivor so coarse acking
     /// ("persist N batches, ack the last") cannot strand it. But the consumer
     /// may still acknowledge the superseded batch - it really received it, and
     /// producers routinely run ahead of consumers - and that acknowledgement
     /// must persist its checkpoint while ingesting nothing, because its
-    /// coverage now rides the survivor. One entry per stream, so this stays
-    /// bounded where a per-publication record would not.
-    folded: HashMap<PublicationStream, AckToken>,
+    /// coverage now rides the survivor.
+    folded: HashMap<(PublicationStream, Option<crate::LaneGeneration>), AckToken>,
 }
 
 impl Claims {
@@ -852,6 +854,8 @@ struct Fences {
     /// untouched by any of it and stay acknowledgeable. One entry per scope, so
     /// it stays bounded exactly as `fenced` does.
     fenced_backfill: HashMap<CursorScope, ScopeFence>,
+    fenced_change: HashMap<CursorScope, ScopeFence>,
+    fenced_backfill_generations: HashMap<(CursorScope, crate::LaneGeneration), ScopeFence>,
     /// Inventory-fusion establishment windows: which change publications a
     /// delivery disturbance has voided. See `cursor::establishment`. Kept with
     /// the fences because it is one: a reset or lineage begin that raises a
@@ -879,6 +883,14 @@ impl Fences {
         self.establishments.clear_all();
     }
 
+    fn excludes_backfill_generation(&self, scope: &CursorScope, id: &AckToken) -> bool {
+        id.1.claim.lane_generation.is_some_and(|generation| {
+            self.fenced_backfill_generations
+                .get(&(scope.clone(), generation))
+                .is_some_and(|fence| fence.excludes(id))
+        })
+    }
+
     fn raise_backfill(&mut self, scope: &CursorScope, watermark: ScopeFence) {
         let entry = self
             .fenced_backfill
@@ -894,6 +906,8 @@ impl Default for Fences {
             fenced: HashMap::new(),
             fenced_account: PendingCoverage::initial_fence(),
             fenced_backfill: HashMap::new(),
+            fenced_change: HashMap::new(),
+            fenced_backfill_generations: HashMap::new(),
             establishments: super::establishment::Establishments::default(),
         }
     }
@@ -1021,6 +1035,7 @@ pub struct PendingCoverage {
 pub(crate) struct OwnPublication {
     number: PublicationNumber,
     issuer: u128,
+    generation: Option<crate::LaneGeneration>,
 }
 
 /// Attachment and reset ownership captured when a loss requests deletion.
@@ -1059,6 +1074,7 @@ pub(crate) struct WalkStamp {
     pub(crate) scope: CursorScope,
     pub(crate) fence: ScopeFence,
     pub(crate) backfill_floor: Option<ScopeFence>,
+    pub(crate) lane_generation: Option<crate::LaneGeneration>,
 }
 
 /// Loss recording takes the primary ledger lock before these locks, so reset
@@ -1299,6 +1315,7 @@ impl PendingCoverage {
         generation: crate::cursor::WalkGeneration,
     ) -> AckToken {
         self.publish(CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation,
         })
@@ -1448,7 +1465,7 @@ impl PendingCoverage {
         if let PublicationStream::Backfill(scope, _) = &stream {
             let mint = ledger
                 .last_backfill_mint
-                .entry(scope.clone())
+                .entry((scope.clone(), claim.lane_generation))
                 .or_insert(id.0);
             if *mint < id.0 {
                 *mint = id.0;
@@ -1470,12 +1487,14 @@ impl PendingCoverage {
                 .partition(|report| stream.scope() == Some(&report.domain.scope));
             if !mine.is_empty() {
                 claim.absorb(CoverageClaim {
+                    lane_generation: None,
                     reports: mine,
                     generation: carried.generation,
                 });
             }
             if !theirs.is_empty() {
                 ledger.claims.carried = Some(CoverageClaim {
+                    lane_generation: None,
                     reports: theirs,
                     generation: carried.generation,
                 });
@@ -1499,11 +1518,9 @@ impl PendingCoverage {
         let mut subsumed = Vec::new();
         let charged = matches!(stream, PublicationStream::Backfill(..));
         if stream.supersedes()
-            && let Some(index) = ledger
-                .ring
-                .boundaries
-                .iter()
-                .position(|entry| entry.stream == stream)
+            && let Some(index) = ledger.ring.boundaries.iter().position(|entry| {
+                entry.stream == stream && entry.id.1.claim.lane_generation == claim.lane_generation
+            })
         {
             let previous = ledger.ring.boundaries.remove(index);
             let superseded = previous.id.clone();
@@ -1537,7 +1554,7 @@ impl PendingCoverage {
                 let mark = ledger
                     .claims
                     .folded
-                    .entry(stream.clone())
+                    .entry((stream.clone(), claim.lane_generation))
                     .or_insert(superseded.clone());
                 if *mark < superseded {
                     *mark = superseded;
@@ -1794,6 +1811,16 @@ impl PendingCoverage {
         let mut ledger = self.guard();
         let fence = self.burn_fence(&mut ledger);
         ledger.fences.raise_account(fence);
+        ledger
+            .claims
+            .persisted
+            .retain(|(stream, _), _| stream.scope().is_none());
+        ledger
+            .claims
+            .folded
+            .retain(|(stream, _), _| stream.scope().is_none());
+        ledger.last_backfill_mint.clear();
+        ledger.fences.fenced_backfill_generations.clear();
         drop(ledger);
         self.wake_capacity();
     }
@@ -1900,6 +1927,7 @@ impl PendingCoverage {
             .boundaries
             .retain(|entry| entry.stream.scope().is_none());
         let mut debt = ledger.claims.carried.take().unwrap_or(CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation: crate::cursor::PendingCoverage::initial_generation(),
         });
@@ -1967,6 +1995,7 @@ impl PendingCoverage {
         self.minted_here(id).then_some(OwnPublication {
             number: id.0,
             issuer: self.issuer,
+            generation: id.1.claim.lane_generation,
         })
     }
 
@@ -2446,6 +2475,7 @@ impl PendingCoverage {
         // may already have removed it, without making a current loss harmless.
         if !self.minted_here(id)
             || ledger.fences.scope_fence(scope).excludes(id)
+            || ledger.fences.excludes_backfill_generation(scope, id)
             || ledger
                 .fences
                 .fenced_backfill
@@ -2568,6 +2598,13 @@ impl PendingCoverage {
                     .fenced_backfill
                     .get(&stamp.scope)
                     .is_none_or(|fence| *fence <= floor)
+                    && stamp.lane_generation.is_none_or(|generation| {
+                        ledger
+                            .fences
+                            .fenced_backfill_generations
+                            .get(&(stamp.scope.clone(), generation))
+                            .is_none_or(|fence| *fence <= floor)
+                    })
             })
     }
 
@@ -2681,11 +2718,12 @@ impl PendingCoverage {
                 .iter()
                 .find(|entry| entry.id == *id)?;
             if matches!(entry.stream, PublicationStream::Backfill(..))
-                && ledger
-                    .fences
-                    .fenced_backfill
-                    .get(scope)
-                    .is_some_and(|fence| fence.excludes(id))
+                && (ledger.fences.excludes_backfill_generation(scope, id)
+                    || ledger
+                        .fences
+                        .fenced_backfill
+                        .get(scope)
+                        .is_some_and(|fence| fence.excludes(id)))
             {
                 return None;
             }
@@ -2789,6 +2827,19 @@ impl PendingCoverage {
         count
     }
 
+    /// Retire one lane while the writer holds its retirement admission closed.
+    pub(crate) fn retire_lane_publications(
+        &self,
+        scope: &CursorScope,
+        lane: crate::PurgeLane,
+    ) -> CoverageClaim {
+        let kind = match lane {
+            crate::PurgeLane::Backfill => PublicationStreamKind::Backfill,
+            crate::PurgeLane::Change => PublicationStreamKind::Change,
+        };
+        self.invalidate_in(scope, Some(kind), None, lane == crate::PurgeLane::Backfill)
+    }
+
     /// Retire every checkpoint publication for one scope, fence late
     /// acknowledgements of them, and return the debt that must survive the
     /// invalidation - as ONE operation under the ledger lock.
@@ -2830,7 +2881,6 @@ impl PendingCoverage {
         scope: &CursorScope,
         through: Option<OwnPublication>,
     ) -> CoverageClaim {
-        let through = through.map(|ceiling| self.own_number(ceiling));
         self.invalidate_in(scope, Some(PublicationStreamKind::Backfill), through, false)
     }
 
@@ -2838,10 +2888,9 @@ impl PendingCoverage {
     ///
     /// The question a ceilinged discard has to ask before it deletes rows.
     /// `invalidate_scope_backfill`'s bound stops the RETIREMENT at the refused
-    /// marker, but `CheckpointStore::delete_backfill` takes every row of the
-    /// scope and knows nothing of publication ids - so a delayed acknowledgement
-    /// of an old walk's marker would delete the rows, up to and including the
-    /// durable completion, that a later attempt legitimately earned. Answered
+    /// marker. Within the same lane generation the store has no publication
+    /// order, so a delayed acknowledgement of an old walk's marker could
+    /// delete rows a later attempt earned, including durable completion. Answered
     /// from `last_backfill_mint` rather than from the live entries, because the
     /// later attempt's own publications are gone the moment they are
     /// acknowledged, which is exactly the case that has rows worth protecting.
@@ -2850,11 +2899,11 @@ impl PendingCoverage {
         scope: &CursorScope,
         ceiling: OwnPublication,
     ) -> bool {
-        let ceiling = self.own_number(ceiling);
+        let number = self.own_number(ceiling);
         self.guard()
             .last_backfill_mint
-            .get(scope)
-            .is_some_and(|mint| *mint > ceiling)
+            .get(&(scope.clone(), ceiling.generation))
+            .is_some_and(|mint| *mint > number)
     }
 
     /// Retire the final discard window and settle its request under the same
@@ -2866,7 +2915,6 @@ impl PendingCoverage {
         through: Option<OwnPublication>,
         succeeded: bool,
     ) -> CoverageClaim {
-        let through = through.map(|ceiling| self.own_number(ceiling));
         self.invalidate_in(
             scope,
             Some(PublicationStreamKind::Backfill),
@@ -2879,7 +2927,7 @@ impl PendingCoverage {
         &self,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<PublicationNumber>,
+        through: Option<OwnPublication>,
         settle_discard: bool,
     ) -> CoverageClaim {
         let mut ledger = self.guard();
@@ -2897,9 +2945,11 @@ impl PendingCoverage {
         ledger: &mut Ledger,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<PublicationNumber>,
+        through: Option<OwnPublication>,
         settle_discard: bool,
     ) -> CoverageClaim {
+        let limit = through.map(|ceiling| self.own_number(ceiling));
+        let generation = through.and_then(|ceiling| ceiling.generation);
         let mut ids: Vec<AckToken> = Vec::new();
         // Removing the ENTRY is what frees the capacity - including the pages it
         // subsumed, which is the whole reason the charge lives on the entry
@@ -2925,7 +2975,8 @@ impl PendingCoverage {
                 // windows anyway.
                 // Every ring entry was minted here, and so was the ceiling
                 // (`OwnPublication`), so the numbers share one order.
-                && through.is_none_or(|ceiling| entry.id.0 <= ceiling)
+                && limit.is_none_or(|ceiling| entry.id.0 <= ceiling)
+                && through.is_none_or(|ceiling| entry.id.1.claim.lane_generation == ceiling.generation)
             {
                 ids.push(entry.id.clone());
                 ids.extend(entry.subsumed.iter().map(|page| page.id.clone()));
@@ -2935,6 +2986,7 @@ impl PendingCoverage {
             }
         });
         let mut carried = CoverageClaim {
+            lane_generation: None,
             reports: Vec::new(),
             generation: crate::cursor::PendingCoverage::initial_generation(),
         };
@@ -2960,12 +3012,14 @@ impl PendingCoverage {
                 .partition(|report| report.domain.scope == *scope);
             for report in mine {
                 carried.absorb(CoverageClaim {
+                    lane_generation: None,
                     reports: vec![report],
                     generation: pending.generation,
                 });
             }
             if !theirs.is_empty() {
                 ledger.claims.carried = Some(CoverageClaim {
+                    lane_generation: None,
                     reports: theirs,
                     generation: pending.generation,
                 });
@@ -2974,14 +3028,44 @@ impl PendingCoverage {
         // The fence is an EXCLUSIVE bound, so a bounded invalidation fences one
         // past the ceiling: everything the old attempt minted, and nothing the
         // retry will.
-        let watermark = through.map_or_else(|| self.burn_fence(ledger), ScopeFence::after_number);
+        let watermark = limit.map_or_else(|| self.burn_fence(ledger), ScopeFence::after_number);
         match stream_kind {
             // No narrowing: the whole scope is invalidated, every stream with it.
             None | Some(PublicationStreamKind::Other) => {
                 ledger.fences.raise_scope(scope, watermark);
             }
+            Some(PublicationStreamKind::Change) => {
+                ledger.fences.fenced_change.insert(scope.clone(), watermark);
+                ledger.fences.establishments.clear(scope);
+            }
             Some(PublicationStreamKind::Backfill) => {
-                ledger.fences.raise_backfill(scope, watermark);
+                if let Some(generation) = generation {
+                    let fence = ledger
+                        .fences
+                        .fenced_backfill_generations
+                        .entry((scope.clone(), generation))
+                        .or_insert(watermark);
+                    *fence = (*fence).max(watermark);
+                } else {
+                    ledger.fences.raise_backfill(scope, watermark);
+                }
+            }
+        }
+        if through.is_none() {
+            let keep = |stream: &PublicationStream| {
+                !stream.belongs_to(scope) || stream_kind.is_some_and(|kind| stream.kind() != kind)
+            };
+            ledger
+                .claims
+                .persisted
+                .retain(|(stream, _), _| keep(stream));
+            ledger.claims.folded.retain(|(stream, _), _| keep(stream));
+            if stream_kind.is_none_or(|kind| kind == PublicationStreamKind::Backfill) {
+                ledger.last_backfill_mint.retain(|(key, _), _| key != scope);
+                ledger
+                    .fences
+                    .fenced_backfill_generations
+                    .retain(|(key, _), _| key != scope);
             }
         }
         if settle_discard {
@@ -3045,7 +3129,11 @@ impl PendingCoverage {
             return;
         };
         if let Some(new) = ledger.claims.pending.get_mut(&survivor) {
-            new.claim.absorb(old.claim);
+            if new.claim.lane_generation == old.claim.lane_generation {
+                new.claim.absorb(old.claim);
+            } else {
+                ledger.claims.pending.insert(superseded, old);
+            }
         } else {
             // The survivor is gone or already persisted, so folding has nowhere
             // to land. Put the claim back rather than dropping it on the floor.
@@ -3109,11 +3197,8 @@ impl PendingCoverage {
     /// acknowledgement (`AckRequest::admitted_whole`): a publication that was
     /// not void then is not refused for a disturbance since. The disturbance
     /// still retired its claim, so the lookup answers it from the receipt or
-    /// the folded watermark. When the lookup answers `AlreadyPersisted` (a
-    /// later row of the scope already landed past it), the number is
-    /// remembered as landed, under the same guard, so an exact retry - judged
-    /// at its own submission, after the disturbance - is answered durable as
-    /// this one is.
+    /// the folded watermark. The writer confirms a replay only after
+    /// checking the lane generation and retirement admission.
     pub(crate) fn claim_checkpoint_unless_void(
         &self,
         id: AckToken,
@@ -3157,18 +3242,10 @@ impl PendingCoverage {
             }
             _ => None,
         };
-        let Some(scope) = void_scope else {
-            return Some(self.claim_locked(&mut ledger, id, stream));
-        };
-        if void_check == VoidCheck::Refuse {
+        if void_scope.is_some() && void_check == VoidCheck::Refuse {
             return None;
         }
-        let number = id.0;
-        let lookup = self.claim_locked(&mut ledger, id, stream);
-        if matches!(lookup, ClaimLookup::AlreadyPersisted) {
-            ledger.fences.establishments.committed(&scope, number);
-        }
-        Some(lookup)
+        Some(self.claim_locked(&mut ledger, id, stream))
     }
 
     fn claim_locked(
@@ -3188,16 +3265,24 @@ impl PendingCoverage {
                 watermark.excludes(&id) || (watermark.is_raised() && !self.minted_here(&id))
             });
             let stream_wide = stream.kind() == PublicationStreamKind::Backfill
-                && ledger
-                    .fences
-                    .fenced_backfill
-                    .get(scope)
-                    .is_some_and(|watermark| {
-                        watermark.excludes(&id) || (watermark.is_raised() && !self.minted_here(&id))
-                    });
+                && (ledger.fences.excludes_backfill_generation(scope, &id)
+                    || ledger
+                        .fences
+                        .fenced_backfill
+                        .get(scope)
+                        .is_some_and(|watermark| {
+                            watermark.excludes(&id)
+                                || (watermark.is_raised() && !self.minted_here(&id))
+                        }));
             let account_wide = ledger.fences.fenced_account.excludes(&id)
                 || (ledger.fences.fenced_account.is_raised() && !self.minted_here(&id));
-            account_wide || scope_wide || stream_wide
+            let change_wide = stream.kind() == PublicationStreamKind::Change
+                && ledger
+                    .fences
+                    .fenced_change
+                    .get(scope)
+                    .is_some_and(|watermark| watermark.excludes(&id) || !self.minted_here(&id));
+            account_wide || scope_wide || stream_wide || change_wide
         });
         if fenced_out {
             // Nothing is dropped here: `invalidate_scope` runs twice around the
@@ -3236,18 +3321,19 @@ impl PendingCoverage {
                 // so the only honest reading of a foreign id is "no watermark of
                 // mine describes it".
                 let mine = self.minted_here(&id);
+                let key = (stream.clone(), id.1.claim.lane_generation);
                 if mine
                     && ledger
                         .claims
                         .persisted
-                        .get(stream)
+                        .get(&key)
                         .is_some_and(|watermark| *watermark >= id)
                 {
                     ClaimLookup::AlreadyPersisted
                 } else if ledger
                     .claims
                     .folded
-                    .get(stream)
+                    .get(&key)
                     .is_some_and(|watermark| mine && *watermark >= id)
                 {
                     // Superseded, and its coverage moved to a successor that is
@@ -3316,7 +3402,11 @@ impl PendingCoverage {
         if let PublicationStream::Change(scope) = &stream {
             ledger.fences.establishments.committed(scope, id.0);
         }
-        let watermark = ledger.claims.persisted.entry(stream).or_insert(id.clone());
+        let watermark = ledger
+            .claims
+            .persisted
+            .entry((stream, id.1.claim.lane_generation))
+            .or_insert(id.clone());
         if *watermark < id {
             *watermark = id;
         }
@@ -3449,6 +3539,7 @@ mod tests {
         let id = pending.register(
             backfill_checkpoint(b"page"),
             CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation: pending.next_generation(),
             },
@@ -4735,6 +4826,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut claim = CoverageClaim {
+            lane_generation: None,
             reports: stamp(vec![
                 clean(),
                 degraded("a"),
@@ -4745,6 +4837,7 @@ mod tests {
             generation,
         };
         claim.absorb(CoverageClaim {
+            lane_generation: None,
             reports: stamp(vec![clean(), clean()]),
             generation,
         });
@@ -4895,3 +4988,120 @@ mod tests {
 
 #[cfg(test)]
 mod capacity_tests;
+
+#[cfg(test)]
+mod retirement_generation_tests {
+    use super::*;
+
+    fn backfill(scope: &CursorScope, items: u64) -> Checkpoint {
+        Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: bifrost_types::Partition(b"partition".to_vec()),
+            progress_marker: None,
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+            progress: bifrost_types::BackfillProgress {
+                items_done: items,
+                ..Default::default()
+            },
+        })
+    }
+
+    fn claim(coverage: &PendingCoverage, lane: u64) -> CoverageClaim {
+        CoverageClaim {
+            lane_generation: Some(crate::LaneGeneration {
+                account_reset: 0,
+                lane,
+            }),
+            reports: Vec::new(),
+            generation: coverage.next_generation(),
+        }
+    }
+
+    #[test]
+    fn ckpt_resolution_bounded_discard_preserves_replacement_boundary() {
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let replacement = backfill(&scope, 2);
+        let current = coverage.register(replacement.clone(), claim(&coverage, 2));
+        let old = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
+        assert_eq!(
+            coverage.pending_checkpoints(),
+            2,
+            "old generation folded away the replacement"
+        );
+        let ceiling = coverage.own_publication(&old).unwrap();
+        coverage.invalidate_scope_backfill(&scope, Some(ceiling));
+        coverage.finish_backfill_discard(&scope, Some(ceiling), true);
+        assert_eq!(
+            coverage.pending_checkpoints(),
+            1,
+            "old discard retired the replacement"
+        );
+        assert!(matches!(
+            coverage.claim_checkpoint(current, &replacement),
+            ClaimLookup::Apply(_)
+        ));
+    }
+
+    #[test]
+    fn ckpt_resolution_discard_fences_only_its_generation_of_walk() {
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let (fence, backfill_floor) = coverage.backfill_walk_start(&scope);
+        let walk = |lane| WalkStamp {
+            scope: scope.clone(),
+            fence,
+            backfill_floor: Some(backfill_floor),
+            lane_generation: claim(&coverage, lane).lane_generation,
+        };
+        let old = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
+        let ceiling = coverage.own_publication(&old).unwrap();
+        coverage.invalidate_scope_backfill(&scope, Some(ceiling));
+        assert!(
+            !coverage.walk_is_current(&walk(1)),
+            "old walk still owns the lane"
+        );
+        assert!(
+            coverage.walk_is_current(&walk(2)),
+            "old discard fenced the replacement walk"
+        );
+    }
+
+    #[test]
+    fn ckpt_resolution_replay_watermarks_are_lane_generation_specific() {
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let old_position = backfill(&scope, 1);
+        let old = coverage.register(old_position.clone(), claim(&coverage, 1));
+        assert!(matches!(
+            coverage.claim_checkpoint(old.clone(), &old_position),
+            ClaimLookup::Apply(_)
+        ));
+        coverage.acknowledge_publication(old.clone());
+
+        let newer = backfill(&scope, 2);
+        let current = coverage.register(newer.clone(), claim(&coverage, 2));
+        assert!(matches!(
+            coverage.claim_checkpoint(current.clone(), &newer),
+            ClaimLookup::Apply(_)
+        ));
+        let folded = coverage.register(newer.clone(), claim(&coverage, 2));
+        coverage.register(backfill(&scope, 3), claim(&coverage, 2));
+        assert!(matches!(
+            coverage.claim_checkpoint(folded, &newer),
+            ClaimLookup::Folded(_)
+        ));
+        assert!(
+            matches!(
+                coverage.claim_checkpoint(old.clone(), &old_position),
+                ClaimLookup::Apply(_)
+            ),
+            "replacement fold covered the old generation"
+        );
+        coverage.settle_checkpoint(current, &newer);
+        assert!(matches!(
+            coverage.claim_checkpoint(old, &old_position),
+            ClaimLookup::Apply(_)
+        ));
+    }
+}

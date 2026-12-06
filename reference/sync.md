@@ -334,10 +334,15 @@ before, so an immediate retry never sees a spurious refusal. Stream workers keep
 abort-and-move-on: they reach the store only through the writer, whose drain
 ends only once their senders are gone, and joining them could deadlock detach
 against a consumer holding a `push_health` watch borrow while the push
-supervisor blocks in `send_replace`. Residue: a `CheckpointStore` that detaches
-its own work (`spawn_blocking`) can still land it after the future is dropped,
-which only a fence in the store could stop; and a writer whose poll never
-returns keeps the id reserved for as long as it does not.
+supervisor blocks in `send_replace`. A `CheckpointStore` that detaches its own
+work (`spawn_blocking`) can still land it after the future is dropped; the
+attachment fence stops that at the store: attach claims the account
+(`CheckpointStore::claim_attachment`) before seeding proof order, every write
+carries the claimed fence, and the store refuses one older than the latest
+claim (`Error::AttachmentFenced`), after which the displaced writer stops for
+good. The fence orders owners; it does not hand a displaced writer's unwritten
+work to its successor. Residue: a writer whose poll never returns keeps the id
+reserved for as long as it does not.
 
 `Account::close()` is clamped too, and every await in the teardown now is. Its
 budget is a FRESH `detach_timeout` rather than the remainder of the worker
@@ -481,14 +486,16 @@ Work already queued ahead of the deletion cannot tell from the epoch whether
 it is handled, so the reader also marks each deletion pending before it bumps
 any epoch (`PendingDeletions` in `multiplexer/deletions.rs`). The mark travels
 inside the engine-private `SupervisorRequest::Deletion` envelope and is
-released by the listener under the reopen lock once the deletion is purged, or
-dropped with the request when the send is refused or cancelled. A reattach
+released by the listener under the reopen lock after it retires obsolete
+topology, or dropped with the request when the send is refused or cancelled. A reattach
 never cancels a send already under way: the reader notices a new generation
-only when it next pulls its stream. The send is cancelled when the multiplexer
-exits at detach or shutdown, and refused once the listener's queue has closed.
-Either way the request never reaches the writer, so the deletion's durable
-purge is lost, exactly as it is for a deletion still queued, not yet
-dispatched, when the listener stops.
+only when it next pulls its stream. Before the first send, the reader
+registers one retirement op for all affected scopes and both lanes, removes
+their durable snapshots, and asks the store to invalidate those lanes. The
+writer can resolve that same op through an independent wake and at detach.
+A cancelled send or an undispatched request therefore leaves the writer
+responsible for making the retirement durable. The listener still orders parked repairs and
+topology changes and releases the mark under the reopen lock.
 
 The mark gates establishment decisions; it is not a publication barrier. What
 orders a scope's retirement against publication is the scope fence raise,
@@ -496,8 +503,8 @@ which `PendingCoverage::with_scope_fence` serializes against every
 fence-guarded send under the coverage lock. A send that wins that lock is
 ordered before the retirement even if the reader has already taken the mark,
 and is indistinguishable from one admitted a moment before the mark: the
-provider deletion had already happened either way, and the retirement and the
-listener's purge follow it as they follow any established folder. A send
+provider deletion had already happened either way, and ingress retires its
+checkpoints as it does for any established folder. A send
 holding the retired fence that loses the race is refused. Advisory sends that
 take no fence (warnings, terminations) are outside this ordering.
 
@@ -908,6 +915,12 @@ superseded, skipped or cursorless establishment) - since the installed
 topology does not stand behind it. A later attempt inserting the same scope
 takes ownership.
 
+A fresh Ready cursor staged for reattach carries the change-lane generation
+from its establishment read, even when that read found no row.
+`ReattachInsert` compares it atomically with the write. Retirement during
+staging forces a fresh establishment, so a replacement folder cannot resume
+from a cursor staged for an earlier incarnation.
+
 Every provisional row is born condemned. `ReattachInsert` writes the row and
 the scope's change-lane purge mark in one atomic transition, and only a commit
 releases the mark ("pardons" the row): one that admitted the scope, for an
@@ -1174,12 +1187,15 @@ that fence), which the writer checks before its purge settle and again at the
 store write, reading the epoch after the fence, so one queued behind a
 retirement is refused `Superseded` and writes nothing (pinned by
 `a_persist_queued_behind_a_retirement_is_refused`). An acknowledgement whose
-claim lookup runs after the retirement is fenced there too. Not closed: a
-retirement landing while a live write (a persist, an acknowledgement's, a
-commit's pardon) is in the store leaves a durable unmarked row until the
-retirement's queued purge removes it, so a process exit first keeps it; no
-durable ordering point exists against it under the current retirement
-ordering. A retirement whose epoch bump precedes `run_establish`'s sample but
+claim lookup runs after the retirement is fenced there too. For an
+engine-observed provider deletion, the store orders a live write against the
+ingress retirement. A write that commits first is masked by the retirement,
+and an older generation cannot write a position after it. The registry also
+suppresses local bookkeeping for a write that committed before retirement
+and replied afterwards. If the process exits before either the invalidation
+or its fallback mark is durable, the next attachment may find the old row.
+A plain deletion request from a consumer-built reader still depends on
+delivery to the supervisor. A retirement whose epoch bump precedes `run_establish`'s sample but
 whose fence raise lags past the write passes both stamp checks; for a
 provider deletion the lifecycle reader marks the scope pending before that
 bump, and nothing but the listener (under the reopen lock every caller of
@@ -1234,9 +1250,7 @@ order the acknowledged write ahead of an unconditional delete and faithfully
 destroy it. The writer therefore tracks which scopes are still PROVISIONAL -
 inserted by an uncommitted reattach and not since claimed by an
 acknowledgement - and an abort deletes exactly those. That makes the rollback a
-conditional delete implemented in the engine, where there is one
-implementation, rather than a compare-and-swap every `CheckpointStore` backend
-would have to get right. The order also runs the other way: an
+conditional delete implemented in the engine's single writer. The order also runs the other way: an
 acknowledgement can commit the scope's row BEFORE the insert reaches the
 writer. The insert therefore reads the row in its own writer turn, and a row
 no attempt owns is kept, left unmarked, and answered `Ok` - the staged cursor
@@ -1249,9 +1263,9 @@ one that succeeded; it runs after the generation bump because the lifecycle
 reader is waiting on that watch and no await belongs between the topology swap
 and the bump that publishes it.
 
-A compare-and-swap primitive on `CheckpointStore` would remove the class
-outright. It was considered and deliberately not taken - it is a published trait
-change, so it is an owner-level proposal rather than hardening work.
+The store's attachment fence rejects writes from a displaced writer. Within
+one attachment, ownership of provisional rows is ordered by the writer and
+its reattach-attempt bookkeeping.
 
 Attach starts the ack writer before cursor discovery and establishment, after
 restoring the durable coverage proof order. Its cursor reads, schema reset and
@@ -1380,39 +1394,21 @@ record. A record left by a walk that installed first is inert while the scope
 is registered and is discharged by its next committed restart. Pinned by
 `a_declined_restart_condemns_only_under_the_establishment_owner`.
 
-The slot record is memory, so across a detach the condemnation rides the
-writer's ledger instead. `reset_scope_for_restart` owes the scope a
-change-lane purge mark (the table a provider deletion uses, below) before its
-first ledger write, deletes the change cursor, and releases the mark with a
-second ledger write. The restart answers `Ok` only when the delete and the
-release both landed. A refused release answers `Err` even though the row is
-gone, so the slot record and its retry wake stay armed until the lane is usable.
-A refused delete leaves the mark durable: the next attachment's first read of
-the lane (attach's preflight, a reattach resume read) purges the row before
-reading. A refused first ledger write fails the restart before the delete; the
-mark then stays in the writer's ledger, so every change read of the attachment
-settles it first and any later ledger write makes it durable. A restart
-dequeued while the ledger cannot be loaded is refused but latches the mark,
-which the first successful load adopts. A store that keeps refusing that
-delete blocks only that scope at the next attach, as a refused deletion purge
-does: the scope is parked for a restart instead of resumed, and its siblings
-attach (see the provider-deletion paragraph below). The writer's drain makes
-one last write of any mark still owed. What stays open: a restart whose
-ledger never became durable before a detach (the drain's write included), and
-a parked `Restart` that never ran before a detach, are forgotten, and the next
-attachment resumes the row. The parked case cannot simply send the writer a
-mark today: `ScopeCreated` reaches the same parked `Restart` through
-`establish_if_absent` without condemning anything, so a durable mark there
-would delete a row whose classification may be the evidence an account
-schema reset needs. The mark's settle deletes without classifying the
-envelope. That is the same unprobed delete a successful restart performs, so a
-deferred delete across an envelope-moving upgrade destroys no evidence a timely
-one would have kept. `reset_scope_for_disable` owes no change-lane mark: it is
-also the cleanup of scopes that vanished from a reattach's discovery, and a
-surviving row of such a scope is valid to resume. The one exception on either
-row-preserving reset is a recorded backfill loss: its discard request would go
-stale under the reset's fence, so the reset takes it after each invalidation
-pass and owes a BACKFILL purge mark instead (see the discard request below).
+Once recovery classifies a restart, it revokes publication authority and
+registers a change-lane retirement before awaiting the store. The writer
+resolves the same op, persisting it in the ledger if invalidation is refused.
+A fresh establishment first settles any outstanding op. The writer carries a
+recorded backfill loss across the restart's scope fence as a backfill purge
+mark so the user can replay missing mail. A classified restart otherwise
+preserves backfill progress. A parked `Restart` that never ran still relies
+on the slot record. `ScopeCreated` can reach the same parked intent before
+classifying the row, so retiring it at that point could delete evidence that
+would have triggered an account schema reset.
+
+`reset_scope_for_disable` also cleans up scopes that vanished from a
+reattach's discovery. A surviving row is valid to resume, so disable owes no
+change-lane mark. Like restart, it carries a recorded backfill loss as a
+backfill purge mark when its scope fence makes the discard request stale.
 Pinned by
 `a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed`,
 `a_purge_record_is_owed_only_at_its_epoch_and_until_discharged`,
@@ -1470,9 +1466,9 @@ with no capacity recheck of its own (`park_until_run`). It does not replace a
 capacity-parked `Restart` of the same scope, epoch and incarnation already
 pending, whose recheck then still applies.
 
-`CheckpointStore` remains a published consumer-implemented trait; ownership is
-enforced by which internal engine type can reach its `Arc`, not by hiding the
-trait. `BackfillCheckpointWriter` is also published, but its `store` field is an
+`CheckpointStore` remains a published consumer-implemented trait; the store fence
+enforces attachment ownership, and the engine routes an attachment's durable
+mutations through its single writer. `BackfillCheckpointWriter` is also published, but its `store` field is an
 account-owned `BackfillCheckpointTarget`, not a store `Arc`.
 `SyncEngine::backfill_checkpoint_writer(account, scope)` is async: in one
 writer turn (`WriterRequest::IssueBackfillPermit`) it issues a permit for ONE
@@ -1486,9 +1482,9 @@ The permit is what a reset revokes. The writer records, when it ADMITS each
 operation that deletes a scope's backfill rows (`reset_scope_for_deletion`, a
 lost-page discard that actually deletes, the account clear), that permits
 issued before it are stale, whatever the store then answers; a later `persist`
-on such a permit answers `Error::Superseded` and writes nothing. Fence readings
-cannot carry this: they are publication cutoffs, and a bounded discard's two
-passes can leave the backfill fence where it was across a real delete. A
+on such a permit answers `Error::Superseded` and writes nothing. The attachment fence protects ownership across attachments. Within an
+attachment, publication fences act as cutoffs. A bounded discard's two passes
+can leave the backfill publication fence where it was across a real delete. A
 change-cursor restart deletes no backfill rows and revokes nothing, unless it
 carries a recorded backfill loss into a purge mark.
 
@@ -1502,7 +1498,8 @@ publishes concurrently with the writer, and an unbounded discard run from the
 permit turn would retire a page registered before either of its fences without
 counting it lost, so a page a departing receiver never read would leave no
 trace and a walk settled on an unchanged watermark would never rerun. Otherwise
-it issues the permit and reads. A watermark that moved by the end of the read answers
+it reads the position and durable lane generation together and issues a permit
+for that generation. A watermark that moved by the end of the read answers
 `Error::Superseded` instead of the position, and a `persist` under a permit
 whose watermark has since moved answers `Error::Superseded` and writes
 nothing: a user whose backfill lost a page expects it replayed, not resumed
@@ -1536,14 +1533,13 @@ holds its strong sender until it is polled or dropped. Pinned by
 `engine::reattach_tests::a_retained_backfill_helper_does_not_hold_detach_open`
 and `a_standalone_backfill_helper_does_not_keep_its_writer_alive`.
 
-The target is a shape change, not a removal: `BackfillCheckpointTarget::direct`
-takes exactly the `Arc<DynCheckpointStore>` the field used to be, so code that
-built the writer by hand still can, and `BackfillCheckpointWriter::new` gives it
-a constructor. That route performs the read-modify-write it always did and is
-documented as carrying the race; the attached route is the one without it. The
-direct route is also the consumer-assertion route for resets: with no engine
-and no compare-and-swap on `CheckpointStore`, nothing can tell that a reset
-deleted the rows the caller's position came from, so a stale position lands.
+`BackfillCheckpointTarget::direct(store, fence, scope, generation)` takes the
+caller's attachment fence and the generation returned by `read_backfill_lane`
+at the start of the attempt. Claim ownership before reading the position and
+serialize writes made under that fence. Both routes compare the attempt's
+generation when the store writes. A write under a retired generation returns
+`Error::Superseded`. The direct route also settles any owed purge marks for
+the scope and returns `Error::Superseded`. Begin a new attempt from a fresh read.
 
 A `SyncEngine::reattach` call or an engine-initiated reopen queues behind `Pause` and runs after
 resume: pause is a quiescence boundary, not permission to open a
@@ -1648,6 +1644,16 @@ wider scope is evidence and nothing more. For a folder scope:
   item). A failed begin leaves the lineage unknown until it is read again. An
   account clear drops every mirrored lineage, so a scope whose provider has no
   generations keeps publishing and an announcing walk re-reads its lineage.
+- A stored Ready cursor bootstraps its lineage using the snapshot the engine
+  classified. `read_change_lane` returns the cursor and its row tag together
+  with both lane generations. The backfill generation requires no backfill
+  payload decode, so a bootstrap can discard obsolete backfill data even if
+  that data is unreadable. The store compares both generations and the
+  classified row identity before adopting the cursor, and the writer returns
+  both new generations with the new fence. A same-generation write can
+  replace a row with byte-identical cursor data, so a tagged row is compared
+  by tag. This keeps a stale bootstrap from adopting the replacement or
+  deleting backfill progress from a newer lane.
 - Every acknowledgement receipt carries the lineage it was admitted under (ack
   token version 4), and the writer refuses one of another lineage before it
   reads a claim or the ledger, with `AckRejection::RetiredLineage`. A lineage
@@ -1896,9 +1902,8 @@ under the same write lock.
    events have no token.
 4. The per-account writer task (one per slot, reached through the slot's
    `WriterHandle`) receives an `AckRequest`,
-   writes to `CheckpointStore`, then fires
-   `SyncControl::record_checkpoint` to wake `pause` /
-   `checkpoint_now` waiters. The returned `DurableCheckpointSet`
+   writes to `CheckpointStore`, announces the commit if the lane is current,
+   and releases the publication to wake `pause` / `checkpoint_now` waiters. The returned `DurableCheckpointSet`
    contains the latest durable checkpoint for every change scope and
    backfill partition; it is empty when the account is safely idle
    without any durable checkpoint yet.
@@ -2077,23 +2082,20 @@ and the accompanying warning is what tells the consumer to reconcile.
   replacements, with wide shapes never suppressing per-folder ones - so a
   deletion reaches a scope whose establishment is queued or parked though
   no cursor of its shape is registered. It cancels the per-scope token, drops
-  the in-memory cursor, and raises `ReopenRequest::ScopeDeleted`, on
-  which the engine's reopen listener purges the scope's durable rows in
-  full - change cursor and backfill rows, completion marker included
-  (`reset_scope_for_deletion`). The listener holds the reopen lock across
-  its retirement and writer reply, preventing a concurrent reattach from
-  installing replacement progress between those operations. Lifecycle deletion
-  is an ordered server fact, so it intentionally retires a cursor established
-  by an earlier queued create, rather than adopting an old walk's discard stamp.
-  The marker must go: the consumer
-  plausibly purged the folder's data on `Deleted`, so a marker surviving
-  into a folder recreated under the same id would skip the new
-  incarnation's entire cold-start walk.
-  A store that refuses a delete does not leave that row readable. The
-  deletion owes a purge of each lane, recorded per lane in the ledger
-  (`DebtLedger::purges_owed`, `PurgeLane::Backfill` and `PurgeLane::Change`),
-  in the same ledger write that carries the retired debt. Every writer path
-  that reads or writes a lane's rows settles that lane's purge first. The
+  the in-memory cursor, and registers an op covering the change and backfill
+  lanes of every affected scope. Invalidation removes the change cursor and
+  all backfill rows, including completion, before the lifecycle reader sends
+  `ScopeDeleted` to the reopen listener. The listener cancels obsolete
+  repairs under the reopen lock. The op-bearing request leaves durable
+  cleanup to the writer, so its later dispatch cannot purge replacement
+  progress. A user who discarded the deleted folder's data expects a
+  recreated folder to receive a full baseline.
+  If the store refuses invalidation, the writer records the original op
+  under each affected lane in the ledger. A pending retirement gates new
+  authority until its store invalidation or fallback mark is durable. A
+  later settle replays the original op, so a delayed retry preserves progress
+  written after the retirement. Every writer path that reads or writes a
+  lane's rows first settles any legacy bare purge mark on that lane. The
   backfill lane: `get_backfill`, permit issue, consumer `persist`, and a
   backfill acknowledgement. The change lane: the change-cursor read,
   `PersistEstablished`, `ReattachInsert`, and a change acknowledgement. A
@@ -2128,7 +2130,8 @@ and the accompanying warning is what tells the consumer to reconcile.
   replacement and spending the account's restart budget, and a scoped recovery
   owes the purge as a parked restart. Pinned by
   `a_refused_purge_at_a_reattach_stages_only_its_own_folder`.
-  The deletion attempts both deletes whatever the ledger write and the other
+  A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
+  deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
   delete landed and keeping the rest owed; that write is also the second
   attempt at marks the first write could not make durable. A deletion
@@ -2144,10 +2147,8 @@ and the accompanying warning is what tells the consumer to reconcile.
   so a store that recovered before the detach still receives a mark the
   reset's own writes could not land. Pinned by
   `a_writer_drain_makes_a_refused_deletion_mark_durable`.
-  What stays open. A mark that no ledger write makes durable is lost with the
-  attachment: a store refusing both ledger writes, a delete and the drain's
-  write hands the next attachment the surviving row. Closing it needs a
-  durable record outside the ledger write path. A recreated folder whose
+  A process exit before any durable invalidation or fallback mark can still
+  lose the retirement. A recreated folder whose
   establishment exhausts its bounded reads while the store refuses the settle
   is not stranded: `establish_if_absent` parks a capacity-recheck restart
   that retries it. A change receipt the deleted folder's consumer retained cannot
@@ -2534,9 +2535,8 @@ apart between them. A read failure routes through `walk_from_scratch`, which
 is defined as the no-checkpoint answer rather than a second code path.
 
 Pause and checkpoint waiters observe backfill boundaries through the
-ack writer: it calls `SyncControl::record_publication` after the
-consumer-acked write commits, so waiters wake on a durable,
-consumer-acknowledged boundary - identical to the change-cursor path.
+ack writer, which announces the committed checkpoint under the lane
+retirement registry lock before releasing its publication boundary.
 
 ### Backfill flow control
 
@@ -2928,7 +2928,7 @@ pages" row, a new `CheckpointStore` method every downstream store implements,
 bought for a consumer already outside the persist-then-acknowledge contract.
 The drain of discard requests recorded BEFORE teardown still runs, with both
 its writer awaits clamped to the writer phase's own fresh `detach_timeout`
-deadline, so a store that hangs in `delete_backfill` or `put_ledger`
+deadline, so a store that hangs in `retire_lane` or `put_ledger`
 cannot hang `detach`. A `pause` or `checkpoint_now` waiter parked on a
 registration that detach has made unacknowledgeable (the public ack sender
 goes at the top of `detach`) ends with an error when the boundary reads
@@ -3015,9 +3015,14 @@ exact bytes of an earlier one. A backfill row is the position the next walk
 begins at, so replaying one a discard removed would resume past a hole; a
 marker would land a completion no ledger can vouch for, and discarding on one
 would delete a completion an earlier attachment earned. What a late
-acknowledgement loses beyond that debt is progress only: the fresh attachment
-re-reads from the row it holds, which an enterprise user does not see, where a rewound cursor
-shows a deleted contact that never goes away. `Unvouchable` also covers the
+acknowledgement loses is the newer position: the fresh attachment re-reads
+from the older row it holds. That is user-visible in one window. On a
+snapshot-diff provider an object the consumer committed after that row's
+snapshot and the server deleted before the next diff is in neither snapshot,
+so its deletion is never reported - the window a crash before the ack also
+leaves. A rewound cursor would open the same window over every position this
+attachment made durable since. Letting an eligible late acknowledgement become
+durable again is an open proposal, not a guarantee. `Unvouchable` also covers the
 no-publication case above. The consumer's acknowledgement succeeds, and only
 the durable row is refused.
 
@@ -3099,13 +3104,11 @@ had genuinely received. The ack-time discard is ceilinged at the refused
 marker's id, the newest id its attempt minted, so a delayed acknowledgement of
 an old walk's marker cannot retire a retry that is already publishing.
 
-**The ceiling bounds the retirement; it cannot bound the delete.**
-`CheckpointStore::delete_backfill` takes every row of the scope and knows
-nothing of publication ids, so the same delayed acknowledgement that must not
-retire a later attempt's publications must not delete its ROWS either - the
-resume position it has already earned, and with it everything that attempt has
-offered so far. A ceilinged discard therefore performs the fence and skips the
-delete once the scope has minted a backfill publication above the ceiling
+A ceilinged discard compares the receipt's lane generation at the store.
+A mismatch leaves replacement rows, permits and completion evidence intact.
+Within the same generation, the ceiling protects the resume position earned
+by a later walk. A ceilinged discard performs the fence and skips the
+retirement once the scope has minted a backfill publication above the ceiling
 (`PendingCoverage::backfill_minted_after`, answered from a per-scope
 highest-minted record rather than from the live entries, because a later
 attempt's publications are gone the moment they are acknowledged). The request
@@ -3175,10 +3178,14 @@ walk legitimately earned - a full re-walk on the next attach, once per flaky
 partition. Reopening it at the rescan makes the retry restart from scratch, and
 that retry's pre-retry discard is what settles the request.
 
-A restart-from-scratch does not read `get_backfill` at all: the stored
-checkpoint has already been ruled out as a resume position, so reading it costs
-a round trip whose answer is discarded and whose failure logged a "resume read
-failed" degrade for a walk that was starting over regardless.
+The engine reads the backfill lane when each walk starts, including a restart
+from scratch. The backend returns the current generation even when the lane
+is empty. A restart ignores the stored position and keeps the generation
+from that same read. If the writer cannot read the lane, the scanner retries
+before opening a provider stream: the walk needs durable authority to record
+its pages and completion marker. A parked walk retains that authority when
+it resumes. Its acknowledgements compare the captured generation in the
+checkpoint transaction, so a retired walk cannot restore a position.
 
 Two consumer-visible answers describe one durable outcome: an acknowledgement
 that lands after the pre-retry discard is refused as an unknown publication,
@@ -4299,13 +4306,13 @@ Pinned by `a_paused_saturated_listener_does_not_hold_a_campaign_hand_off`.
 Other producers (the deferred-attach worker's `EstablishIfAbsent`, the
 lifecycle reader) are worker tasks with no caller waiting on them, and wait on
 the channel: that bounded wait is the chosen behaviour, not a gap. The channel
-is the one ordered ingress; a dropped `ScopeDeleted` or `EstablishIfAbsent`
-would lose an obligation, and an unbounded buffer would be a second queue
-ordered against nothing. Neither producer holds admission, activity or a lease
+orders lifecycle and establishment requests. A dropped `EstablishIfAbsent`
+can lose its repair. A deletion's durable retirement is registered before
+enqueue and drained independently. Neither producer holds admission, activity or a lease
 across the send, so the wait cannot keep a pause from completing; the deferred
 worker selects shutdown, and the lifecycle reader is aborted with the
 multiplexer. What the wait costs is delay: the deferred walk's remaining
-inventory, a durable purge, and lifecycle observation (the reader cannot see a
+inventory and lifecycle observation (the reader cannot see a
 replacement or reconnect while a send waits, and its bounded reopen wait starts
 only after the request is enqueued).
 Detach cancellation interrupts admission, readiness waits, mutation
@@ -4605,21 +4612,22 @@ with only one of them.
 An entry leaves the pending set by one of these, and every broadcast hits
 one of them:
 
-- `record_publication`, fired by the ack writer when
-  `persist_ack_request` answers `Committed`: the checkpoint's store
-  transition (`CheckpointStore::apply_transition`, row and ledger
-  together) landed for this `AckRequest`. The writer settles the
-  checkpoint on its ledger, then `record_publication` removes the entry
-  by PUBLICATION identity and refreshes the durable snapshot before the
-  broadcast is released. Both change-cursor and backfill paths are
-  consumer-ack-deferred. (`record_checkpoint` is a value-identified
-  form kept for standalone callers that hold only a checkpoint; the
-  engine's ack writer never uses it.)
-- `release_replayed`, when `persist_ack_request` answers
+- After `persist_ack_request` answers `Committed`, the writer settles the
+  replay watermark and announces the checkpoint under the lane retirement
+  registry lock before releasing the publication. A retirement registered
+  before bookkeeping suppresses the snapshot, watermark, completion evidence
+  and provisional promotion. The writer still releases the publication and
+  answers `AckOutcome::Durable`. That answer certifies the store commit and
+  the lane can already have retired by the time the answer arrives.
+  `record_checkpoint` is a value-identified form for standalone callers
+  that hold only a checkpoint. It publishes without lane authority.
+- `release_acknowledged`, when `persist_ack_request` answers
   `AlreadyPersisted`: the lane's watermark already covers this
-  publication - an earlier acknowledgement wrote it, or acknowledged a
-  later publication on the same lane that superseded it - so nothing is
-  written now and the entry is released without touching the snapshot.
+  publication under the same lane generation. An earlier acknowledgement
+  wrote it or acknowledged a later publication that superseded it. The
+  writer checks that the generation is still current and has no owed
+  retirement. It releases the entry without writing a row or changing
+  the snapshot.
   The consumer sees `AckOutcome::Durable` for both this and
   `Committed`.
 - `retire_publication`, fired when the ack was processed but produced
@@ -4653,7 +4661,7 @@ one of them:
   the other. This bounds the set by the account's scope and partition
   count instead of by how many batches a consumer left unacked, and lets
   a consumer that acks coarsely (persist N batches, ack the last
-  checkpoint) still reach a boundary. `record_publication` removes by
+  checkpoint) still reach a boundary. The writer releases by
   publication identity rather than by lane or by checkpoint value, so
   acking an OLD checkpoint never retires a newer outstanding one.
 
@@ -5126,8 +5134,8 @@ proofs the new stamp over the old domain.
 
 ### One atomic transition
 
-`CheckpointStore::apply_transition` is the only mutating operation, taking the
-checkpoint and the resulting ledger together. They cannot be two calls: checkpoint
+`CheckpointStore::apply_transition` advances the checkpoint and writes the
+resulting ledger together under the attachment fence. They cannot be two calls: checkpoint
 first loses the debt, ledger first records debt for progress that never
 committed. `put_change_cursor` / `put_backfill` remain as conveniences for writes
 that carry NO coverage report, and they read the ledger and write it back
@@ -5169,7 +5177,7 @@ succeeds; the marker simply does not become durable, so the next attach re-walks
 
 A withheld sentinel is NOT reported as a durable checkpoint. `persist_ack_request`
 answers `Committed`, `AlreadyPersisted` or `Withheld`, and the withheld arm skips both
-`PendingCoverage::settle_checkpoint` and `SyncControl::record_publication`,
+`PendingCoverage::settle_checkpoint` and durable snapshot publication,
 RETIRING the publication instead - the same treatment a failed store write gets.
 Settling would let a retried acknowledgement answer `AlreadyPersisted` for a row
 the store never accepted, and announcing would put the backfill-complete boundary
@@ -6040,8 +6048,16 @@ older row decodes as one sighting at its stored stamp, and sightings an older
 binary had already rebound over are not in the row to recover. Version 23
 appends unsupported-reason tag 19, `IdentityListingTooLarge`; the decoder
 accepts a reason tag only from the version that introduced it, so a row
-claiming an older version that carries it is rejected rather than read. The
-versions between, and any later one, are
+claiming an older version that carries it is rejected rather than read.
+Version 24 adds a separate retirement-op table for each lane before the
+optional reasons. Each entry carries the scope and the original attachment
+epoch and operation sequence. Older ledger rows have empty op tables.
+A bare purge settlement, lineage begin or account clear does not discharge
+these entries. Only a successful replay of the same or a later op for that
+lane discharges them. The direct backfill writer replays owed ops before
+accepting a write, then returns `Superseded` so the caller reads fresh
+authority. A replay that already landed leaves the replacement's progress
+intact. The versions between, and any later one, are
 listed beside `LEDGER_ENVELOPE_VERSION` in `cursor/ledger_envelope.rs`; the
 readable window runs from `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
@@ -6057,16 +6073,40 @@ this engine wrote, never by asserting one.
 
 ```rust
 pub trait CheckpointStore: Send + Sync {
+    fn claim_attachment<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentFence, Error>> + Send + 'a>>;
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    fn invalidate_scope<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: AttachmentFence,
+        op: RetirementOp,
+        scopes: &'a [CursorScope],
+        lanes: &'a [PurgeLane],
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeLaneRead, Error>> + Send + 'a>>;
+    fn read_backfill_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<Box<dyn Future<Output = Result<LaneRead<BackfillCheckpoint>, Error>> + Send + 'a>>;
     fn get_change_cursor<'a>(
         &'a self,
         account: &'a AccountId,
@@ -6080,6 +6120,7 @@ pub trait CheckpointStore: Send + Sync {
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
     fn get_ledger<'a>(
@@ -6089,23 +6130,28 @@ pub trait CheckpointStore: Send + Sync {
     fn put_change_cursor<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         cursor: ChangeCursor,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
     fn put_backfill<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         checkpoint: BackfillCheckpoint,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
-    fn delete_change_cursor<'a>(
+    fn read_change_metadata<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
-    fn delete_backfill<'a>(
+    ) -> Pin<Box<dyn Future<Output = Result<ChangeRowMetadata, Error>> + Send + 'a>>;
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+        lane: PurgeLane,
+        expect: RetireExpect,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>;
     fn get_scope_lineage<'a>(
         &'a self,
         account: &'a AccountId,
@@ -6114,32 +6160,172 @@ pub trait CheckpointStore: Send + Sync {
     fn begin_scope_lineage<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: AttachmentFence,
         begin: LineageBegin,
         ledger: DebtLedger,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ScopeGenerations, Error>> + Send + 'a>>;
 }
 ```
 
-The two lineage methods are required. `begin_scope_lineage` is one atomic
-operation: store `begin.lineage` as the scope's lineage, persist `ledger`, delete
-every backfill row of `begin.scope` (completion marker included) and, when
-`begin.delete_change_cursor`, its change cursor. A crash between the lineage
-write and the deletes would leave a cursor of the old generation beside a lineage
-of the new one, which a later return to the old generation would adopt.
-`clear_account_checkpoints` deletes the account's lineages with its other rows.
-A store wrapping another can implement both with
-`bifrost_sync::delegate_scope_lineage!(field)`. The engine assumes one attached
-engine per account and store; the lineage is not a cross-process fence.
+Each account has a durable, strictly increasing attachment epoch.
+`claim_attachment` advances it atomically and returns an `AttachmentFence`.
+Use `AttachmentFence::new` to wrap the persisted epoch and `epoch()` to
+compare it at the backend. Every write checks ownership in the same
+transaction or lock as its effect. A fence older than the latest claim for
+that account returns `Error::AttachmentFenced` without changing any row.
+Keep the epoch across `clear_account_checkpoints`. Reads are unfenced.
+
+A mutation is terminal when its future returns. A backend may report an error
+after commit if it lost the reply. It must ensure no part of that invocation,
+including internal retries, can take effect after returning. A dropped future
+can still leave work in progress under its original attachment fence. After an
+ambiguous ledger write, the writer blocks further account-wide ledger
+replacements until it reconciles the changed purge marks with the store.
+It also checks row tags for provisional ownership and the lineage id for
+a failed lineage begin. An unresolved write blocks the detach flush too.
+
+Attach claims before restoring proof order. An in-slot reattach keeps the
+existing writer and its fence. A standalone writer claims before its first
+request. When the store fences a writer, that writer permanently stops
+serving requests and skips the drain and purge flush. Later callers receive
+`Error::ShuttingDown`. Uncommitted work is left for the successor to rediscover,
+as after a crash. Consumers should arrange one active owner per account and
+store.
+
+A lane's identity is the pair of account reset generation and scope lane
+generation. Read both counters and the optional row in the same backend
+snapshot. `invalidate_scope` increments each named lane once, even when
+empty, and makes its old rows unreadable in a single transaction across all
+named scopes. The in-memory store deletes those rows in that transaction.
+Each call names its retirement with a `RetirementOp` (the attachment epoch it
+was registered under, then a per-attachment sequence; totally ordered per
+account). The store keeps the highest op applied per lane, durably and across
+`clear_account_checkpoints`, and in the same transaction skips every lane whose
+recorded op is equal or higher; the call still succeeds. One retirement can
+then be submitted by more than one party, or land late, and take effect once:
+a delayed submission never retires a lane re-established after it. The fence
+is the caller's current authority; the op may have been born under an earlier
+attachment, which is how a successor settles a durable mark.
+
+The writer drains registered retirements on a dedicated wake and again on
+close. It reuses the registered op, or uses the confirmed store result when
+that op already landed. It retires the affected lanes' publication boundaries,
+carries their debt and revokes the local authority they earned before opening
+the gate. If the store refuses invalidation, the writer can open the gate
+after durably marking the same op in the ledger. The next authority read
+settles that mark by applying the original op. A lost ledger-write reply is
+reconciled against the durable op table, and an unresolved ledger load leaves
+the op registered for the close drain.
+
+Folding and replay watermarks use both publication stream and lane generation.
+A ceilinged backfill discard also limits its retirement and fence to the
+receipt's generation. A delayed marker can therefore release its old
+boundaries without displacing a replacement that already published on the
+same scope and partition.
+
+`retire_lane` advances one lane and removes its rows without decoding them.
+`RetireExpect::Current` retires the current lane, including an empty lane.
+`Generation` compares lane authority and `Row` compares a change row's tag
+across generations. A mismatch returns `Ok(false)` without changing the lane.
+This operation preserves the ledger and carries no retirement op.
+`clear_account_checkpoints` advances the reset generation and may drop the
+individual counters. Legacy rows start at generation zero.
+
+A transition with an expected generation compares it at the point of effect.
+On mismatch the store returns `Error::Superseded` and leaves checkpoint and
+ledger untouched. Success preserves the generation, so two ordered advances
+from one walk can both commit. Consumer backfill writes carry this expectation.
+A fresh live establishment also compares the generation from its original
+change-lane read, including an empty read. Initial attach reads the new lane
+generation after a schema clear and before asking the provider to establish.
+A folder retired while the provider prepares a fresh cursor must establish again
+under its replacement generation.
+
+The writer has an attachment-local lane retirement gate. Registry
+registration is currently exercised by in-process tests. A classified change read needs both lane revisions
+because it supplies both generations to a possible lineage begin. Backfill
+reads and permits need only the backfill revision. The writer checks those
+revisions again before adopting the result of a store call. Even a store
+read that observes the replacement generation must be retried if the
+operation began before retirement. The writer answers
+`Error::LaneRetirementPending`, and classified change reads route that
+answer through the scope's purge retry path.
+
+Deferred inventory keeps both lane generations from attach's classified read,
+including when the row is absent. Scoped establishment passes the generations
+from its own classified read into fusion. A deleting lineage begin compares
+both before retiring either and hands the walk its replacement authority.
+Fusion's page and terminal receipts carry that change generation, or the
+original read's generation when no begin was needed. A deferred retry after
+a deleting begin starts at the beginning under the returned generations.
+The begin retired its old resume row. Replaying the prefix protects users
+from skipping mail after an interrupted inventory.
+
+Ready establishment and fusion install the cursor with its change lane
+generation. Live drives carry that generation on their receipts and preserve
+it as they advance the in-memory cursor. Reattach cutover copies the position
+and its generation together. When cutover retains a live cursor over a staged
+cursor, it retains the live cursor's generation as well. The store can
+therefore refuse a live receipt after its lane is retired, even while the
+attachment still owns the writer.
+
+Every writer requires a position acknowledgement to carry its lane generation.
+An unversioned receipt that otherwise passes admission persists admissible debt
+and answers `Withheld(Unvouchable)`. It cannot advance a position, apply proof,
+confirm an establishment, or reuse a persisted-position reply. Checkpoint-free
+repair acknowledgements follow their existing rules.
+
+Custom change producers read the cursor and generation together via
+`SyncEngine::read_change_lane` or `WriterHandle::read_change_lane`. The writer
+settles owed purges and checks retirement admission before returning authority,
+including for an empty lane. Install that generation with
+`CursorRegistry::put_with_generation`, `Multiplexer::register_cursor`, or
+`Multiplexer::fuse_inventory_done` as appropriate. When driving changes
+directly, pass the cursor and drive generation supplied by the same
+`CursorRegistry::with_drive` invocation to `drive_changes_stream`.
+
+Custom backfill producers obtain the resume row and permit through
+`backfill_checkpoint_writer`. Stamp the permit's `lane_generation()` on the
+`PagePublisher` with `with_lane_generation` and pass its `loss_baseline()` as
+`undelivered_before` for the whole `BackfillRunner::run_partition` walk.
+A custom producer must capture authority before starting the work that
+creates the position. A later read can belong to a replacement lane.
+
+A writer-minted `RowTag` identifies a change write by attachment epoch and
+sequence. Store it atomically with the row and clear it on an untagged write.
+`read_change_metadata` reports presence, tag and generation without decoding
+the cursor. A provisional rollback retires only the row with its birth tag.
+This lets a live establishment keep its progress even when it writes the same
+cursor bytes and its commit reply is lost.
+
+The two lineage methods are required. `begin_scope_lineage` atomically compares
+supplied authorities, installs the lineage and ledger, advances both lane
+generations, and deletes the backfill rows. It deletes the change cursor when
+requested, or adopts it under the returned change generation and preserves its
+tag. When a retaining begin supplies a row identity, compare it before
+adoption. For a legacy row the comparison is an absent tag and equal cursor.
+A begin settles the scope's backfill purge mark in the same transaction
+that retires the backfill lane. The next resume read keeps the generation
+returned by the begin, so fresh backfill progress remains usable.
+A crash between
+the lineage write and the deletes would leave a cursor of the old generation
+beside a lineage of the new one. `clear_account_checkpoints` deletes lineages
+with the account's other rows. A wrapping store can delegate the claim,
+invalidation, change-lane read and metadata, and lineage methods with
+`bifrost_sync::delegate_store_bookkeeping!(field)`.
 
 `get_backfill` implementations MUST select rows with
 `backfill_checkpoint_is_later`, including when maintaining a latest-row index.
 Selecting the greatest `items_done` violates the contract: those are honest
 counts, and completion can tie or have fewer items than a partial row. A proven
 completion outranks partial rows independently of counts. The writer remembers
-completion rows it has read or successfully written in this attachment. A later
-resume read that hides such a completion fails with `CheckpointStore` in every
-build, without an extra store read. This evidence is forgotten only after the
-writer successfully deletes backfill rows. Rejected or withheld acknowledgements
+completion rows it has read or successfully written in this attachment, keyed
+by the lane generation. A later resume read within that generation that hides
+its completion fails with `CheckpointStore`. A replacement generation can
+start a fresh walk even when retirement has reached the store ahead of writer
+cleanup. A completion acknowledgement supplies the generation captured by its
+walk. Writer cleanup drops the evidence when it successfully retires the lane.
+Rejected or withheld acknowledgements
 that leave those rows intact, stale discard requests, and bounded discards that
 protect a newer walk retain the evidence. A cold attachment cannot detect an unobserved
 hidden row: the trait offers selection, not row enumeration.
@@ -6154,20 +6340,20 @@ repair target ids, operator decisions, retry history and audits survive. Later
 coverage discharges debt only when generation and domain comparison allow it;
 an incomparable re-walk can leave debt open and completion blocked. An unreadable
 ledger, including nested barrier checkpoints, fails rather than becoming empty.
-`delete_change_cursor` is required because
-`RecoveryClass::Engine(EngineDirective::RestartScope)` must drop the durable
-cursor so the next establish re-runs; a no-op delete would silently preserve
-the stale cursor. `delete_backfill` serves provider deletion and backfill
-discard, while ordinary restart and disable deliberately preserve backfill
-state - re-walking a completed backfill after every cursor invalidation would
-re-hydrate the scope for no reason. A store that no-ops
+A scope restart retires the change lane so the next establishment starts
+fresh. Provider deletion retires both lanes. A backfill discard retires
+the backfill lane, including any completion row. Ordinary restart and disable
+preserve backfill state so a cursor invalidation does not rehydrate the scope. A store that no-ops
 `clear_account_checkpoints` strands the account on rows it cannot read and
 pins the consumer to ids the protocol has disowned.
 
 A store that decodes durable bytes must surface a schema it cannot
-read as `Error::SchemaIncompatible` from `get_change_cursor`; that is
-the signal both establish paths key on. Any other error is treated as
-a store failure and propagates.
+read as `Error::SchemaIncompatible` from `read_change_lane`; that is
+the signal both establish paths key on. A wrapping store that changes the
+versioned read can use
+`bifrost_sync::delegate_store_bookkeeping!(field, custom_change_read)` and
+supply its own atomic change-lane read. Any other error is treated as a store
+failure and propagates.
 
 The same applies to the ledger. `get_ledger` returns a `DebtLedger` by value and
 `apply_transition` / `put_ledger` take one, so a durable backend needs a
@@ -6213,7 +6399,7 @@ semantics, just as it specifies atomicity; external backends remain responsible
 for honoring them and the public resume comparison helper.
 Because a proven completion outranks every partition row, every path that must
 re-walk a scope deletes the marker first. A provider-deleted scope does this
-through `reset_scope_for_deletion` (`delete_backfill`), and schema recovery
+through `reset_scope_for_deletion`, and schema recovery
 through `clear_account_checkpoints`. A routine restart and a disable keep the
 marker deliberately, so an ordinary cursor invalidation never costs a full
 historical walk.
@@ -6314,6 +6500,7 @@ Engine-side `Error` (distinct from `bifrost-types::AccountError`):
 - `EstablishCursorFailed(EstablishFailure)`
 - `EstablishCursorTerminated(#[source] bifrost_types::AccountError)`
 - `CheckpointStore(String)`
+- `AttachmentFenced(AccountId)`
 - `SchemaIncompatible`
 - `ShuttingDown`
 - `Paused`
@@ -7433,8 +7620,9 @@ Cursor and backfill inspection contracts:
   Acknowledgement token format version 2 authenticates this account id,
   version 3 adds the signing key's id, and version 4 adds the scope lineage the
   publication was admitted under, and version 5 adds the random issuer
-  identity of the ledger that minted it. The decode window is versions 2 to
-  5: a version 2 token names no key and is tried against every keyring key, a
+  identity of the ledger that minted it. Version 6 authenticates the
+  optional durable lane generation captured by the walk. The decode window
+  is versions 2 to 6: a version 2 token names no key and is tried against every keyring key, a
   version 2 or 3 token decodes with no lineage, which the writer refuses for a
   scope that has one (`RetiredLineage`), and a version 2 to 4 token decodes
   with no issuer, which makes it foreign to every live ledger.

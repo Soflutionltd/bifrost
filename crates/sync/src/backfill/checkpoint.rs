@@ -7,24 +7,20 @@
 
 use std::sync::Arc;
 
-use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
+use crate::cursor::store::{AttachmentFence, CheckpointTransition, DynCheckpointStore};
 use crate::engine::writer::{BackfillPermit, WeakWriter};
 use crate::error::Error;
 use crate::{AckOutcome, CompletionRefusal};
-use bifrost_types::{AccountId, BackfillCheckpoint, Checkpoint};
+use bifrost_types::{AccountId, BackfillCheckpoint, Checkpoint, CursorScope};
 
 /// Where a `BackfillCheckpointWriter` sends its durable writes.
 ///
-/// Two routes, and the difference is not cosmetic. `attached` funnels the write
-/// through the account's single writer task, which owns the authoritative debt
-/// ledger in memory; that is the only route with no lost update, because a
-/// helper that reads the ledger itself, awaits, and writes it back will clobber
-/// whatever the writer committed in between. It is also the only route a
-/// reset can revoke: it carries a writer-issued permit for ONE backfill attempt
-/// on ONE scope. `direct` is the older read-modify-write shape against a bare
-/// store, preserved because it is what externally-constructed writers had
-/// before the writer task existed - it carries that race, no reset can revoke
-/// it, and it is not what an attached engine should use.
+/// `attached` sends writes through the task that owns the account's debt
+/// ledger. Its permit covers one attempt on one scope and records both local
+/// revocation and the durable generation of the resume position.
+/// `direct` uses the caller's attachment fence and the generation the caller
+/// read before starting its attempt. The caller owns the ledger writes and
+/// serializes them under that fence.
 #[derive(Clone)]
 pub struct BackfillCheckpointTarget {
     inner: TargetRoute,
@@ -33,7 +29,12 @@ pub struct BackfillCheckpointTarget {
 #[derive(Clone)]
 enum TargetRoute {
     Writer(WeakWriter, BackfillPermit),
-    Store(Arc<DynCheckpointStore>),
+    Store(
+        Arc<DynCheckpointStore>,
+        AttachmentFence,
+        CursorScope,
+        crate::LaneGeneration,
+    ),
 }
 
 impl BackfillCheckpointTarget {
@@ -46,30 +47,30 @@ impl BackfillCheckpointTarget {
         }
     }
 
-    /// Route writes straight at a checkpoint store, read-modify-write.
+    /// Route writes straight at a checkpoint store, read-modify-write, under
+    /// `fence` (from `CheckpointStore::claim_attachment` for the account).
     ///
-    /// Prefer `SyncEngine::backfill_checkpoint_writer`: this route cannot see
-    /// the writer task's in-memory ledger and can therefore overwrite debt the
-    /// writer raised concurrently.
+    /// For a caller with no attached engine. The fence makes it the account's
+    /// sole writer: a later claim (an engine attaching) refuses its writes
+    /// with `Error::AttachmentFenced`, and its own claim refuses an earlier
+    /// owner's, so the read-modify-write cannot interleave with another
+    /// writer's ledger. With an engine attached, use
+    /// `SyncEngine::backfill_checkpoint_writer` instead; claiming here would
+    /// end that engine's writer.
     ///
-    /// The race is disclosed rather than closed, on purpose. Every engine path
-    /// routes through the single account writer; this constructor exists so
-    /// external code can still build the type from what it can actually
-    /// supply: a `CheckpointStore` is consumer-implemented, so an outside
-    /// caller holds a store and nothing else. Closing the race properly means
-    /// a compare-and-swap on the `CheckpointStore` TRAIT, which is a change to
-    /// a published consumer-implemented interface and therefore the repository
-    /// owner's call, not a fix to make here. Do not re-file the
-    /// read-modify-write as an unnoticed defect.
-    ///
-    /// The same missing primitive makes this the consumer-assertion route for
-    /// resets: nothing here can tell that an account or scope reset deleted the
-    /// rows the caller's position was derived from, so a stale position lands.
-    /// A completion partition is still refused against the ledger it reads.
+    /// Supply the scope and generation captured by `CheckpointStore::read_backfill_lane`
+    /// when the attempt began. Retirement after that read makes a write return
+    /// `Error::Superseded`. A completion partition is still refused against
+    /// the ledger it reads.
     #[must_use]
-    pub fn direct(store: Arc<DynCheckpointStore>) -> Self {
+    pub fn direct(
+        store: Arc<DynCheckpointStore>,
+        fence: AttachmentFence,
+        scope: CursorScope,
+        generation: crate::LaneGeneration,
+    ) -> Self {
         Self {
-            inner: TargetRoute::Store(store),
+            inner: TargetRoute::Store(store, fence, scope, generation),
         }
     }
 }
@@ -86,6 +87,34 @@ impl BackfillCheckpointWriter {
     #[must_use]
     pub fn new(account_id: AccountId, store: BackfillCheckpointTarget) -> Self {
         Self { account_id, store }
+    }
+
+    /// The backfill lane generation this helper's resume position was read
+    /// under, captured in the same writer turn (or, for the direct route,
+    /// supplied by the caller from its own read). A caller that publishes its
+    /// pages itself stamps this onto its publisher
+    /// (`PagePublisher::with_lane_generation`); a position acknowledged with
+    /// no lane generation is never written.
+    #[must_use]
+    pub fn lane_generation(&self) -> crate::LaneGeneration {
+        match &self.store.inner {
+            TargetRoute::Writer(_, permit) => permit.generation(),
+            TargetRoute::Store(_, _, _, generation) => *generation,
+        }
+    }
+
+    /// The scope's undelivered-page watermark the resume position was
+    /// validated against, for the attached route. A caller driving
+    /// `BackfillRunner::run_partition` passes this as its `undelivered_before`
+    /// for the whole walk, never a watermark sampled later: a loss recorded
+    /// after the read condemns the row the walk resumes from. `None` on the
+    /// direct route, which tracks no delivery loss.
+    #[must_use]
+    pub fn loss_baseline(&self) -> Option<crate::cursor::UndeliveredMark> {
+        match &self.store.inner {
+            TargetRoute::Writer(_, permit) => Some(permit.loss_baseline()),
+            TargetRoute::Store(..) => None,
+        }
     }
 
     /// Persist `checkpoint`, PRESERVING the account's debt ledger.
@@ -119,8 +148,52 @@ impl BackfillCheckpointWriter {
             TargetRoute::Writer(writer, permit) => {
                 writer.persist_backfill(permit.clone(), checkpoint).await
             }
-            TargetRoute::Store(store) => {
-                let ledger = store.get_ledger(&self.account_id).await?;
+            TargetRoute::Store(store, fence, scope, generation) => {
+                if &checkpoint.scope != scope {
+                    return Err(Error::CursorScopeMismatch {
+                        expected: scope.clone(),
+                        actual: checkpoint.scope,
+                    });
+                }
+                let mut ledger = store.get_ledger(&self.account_id).await?;
+                let mut settled = false;
+                for lane in crate::PurgeLane::ALL {
+                    if let Some(op) = ledger
+                        .retirements_owed(lane)
+                        .iter()
+                        .find(|(owed, _)| owed == scope)
+                        .map(|(_, op)| *op)
+                    {
+                        store
+                            .invalidate_scope(
+                                &self.account_id,
+                                *fence,
+                                op,
+                                std::slice::from_ref(scope),
+                                &[lane],
+                            )
+                            .await?;
+                        ledger.settle_retirement(scope, lane, op);
+                        settled = true;
+                    }
+                    if ledger.purge_owed(scope, lane) {
+                        store
+                            .retire_lane(
+                                &self.account_id,
+                                *fence,
+                                scope,
+                                lane,
+                                crate::RetireExpect::Current,
+                            )
+                            .await?;
+                        ledger.settle_purge(scope, lane);
+                        settled = true;
+                    }
+                }
+                if settled {
+                    store.put_ledger(&self.account_id, *fence, ledger).await?;
+                    return Err(Error::Superseded);
+                }
                 if crate::backfill::marker::BackfillKey::decode(&checkpoint.partition)
                     .is_completion()
                     && !ledger.completion_permitted(&checkpoint.scope)
@@ -130,7 +203,10 @@ impl BackfillCheckpointWriter {
                 store
                     .apply_transition(
                         &self.account_id,
+                        *fence,
                         CheckpointTransition {
+                            row_tag: None,
+                            expected_generation: Some(*generation),
                             checkpoint: Checkpoint::Backfill(checkpoint),
                             ledger,
                         },
@@ -139,5 +215,154 @@ impl BackfillCheckpointWriter {
                 Ok(AckOutcome::Durable)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CheckpointStore, InMemoryCheckpointStore, PurgeLane};
+
+    #[tokio::test]
+    async fn ckpt_l2b_direct_write_settles_a_mark_and_requires_a_new_read() {
+        let account = AccountId("direct-purge".into());
+        let scope = CursorScope::Account;
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let fence = store.claim_attachment(&account).await.unwrap();
+        let checkpoint = BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: bifrost_types::Partition(b"page:0:10".to_vec()),
+            progress_marker: None,
+            progress: bifrost_types::BackfillProgress {
+                items_done: 10,
+                items_estimated: None,
+            },
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+        };
+        let mut ledger = crate::DebtLedger::default();
+        ledger.owe_purge(&scope, PurgeLane::Backfill);
+        store
+            .apply_transition(
+                &account,
+                fence,
+                CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: None,
+                    checkpoint: Checkpoint::Backfill(checkpoint.clone()),
+                    ledger,
+                },
+            )
+            .await
+            .unwrap();
+        let lane = store.read_backfill_lane(&account, &scope).await.unwrap();
+        let writer = BackfillCheckpointWriter::new(
+            account.clone(),
+            BackfillCheckpointTarget::direct(
+                Arc::clone(&store) as Arc<DynCheckpointStore>,
+                fence,
+                scope.clone(),
+                lane.generation,
+            ),
+        );
+        assert!(matches!(
+            writer.persist(checkpoint).await,
+            Err(Error::Superseded)
+        ));
+        assert!(
+            store
+                .read_backfill_lane(&account, &scope)
+                .await
+                .unwrap()
+                .checkpoint
+                .is_none()
+        );
+        assert!(
+            !store
+                .get_ledger(&account)
+                .await
+                .unwrap()
+                .purge_owed(&scope, PurgeLane::Backfill)
+        );
+    }
+
+    #[tokio::test]
+    async fn ckpt_direct_replays_owed_retirement_without_deleting_replacement() {
+        let account = AccountId("direct-retirement".into());
+        let scope = CursorScope::Account;
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let original = store.claim_attachment(&account).await.unwrap();
+        let op = crate::RetirementOp::new(original, 1);
+        let pending = crate::RetirementOp::new(original, 2);
+        store
+            .invalidate_scope(
+                &account,
+                original,
+                op,
+                std::slice::from_ref(&scope),
+                &[PurgeLane::Backfill],
+            )
+            .await
+            .unwrap();
+        let fence = store.claim_attachment(&account).await.unwrap();
+        let generation = store
+            .read_backfill_lane(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let change_generation = store
+            .read_change_metadata(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let checkpoint = BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: bifrost_types::Partition(b"page:0:10".to_vec()),
+            progress_marker: None,
+            progress: bifrost_types::BackfillProgress {
+                items_done: 10,
+                items_estimated: None,
+            },
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+        };
+        let mut ledger = crate::DebtLedger::default();
+        ledger.owe_retirement(scope.clone(), PurgeLane::Backfill, op);
+        ledger.owe_retirement(scope.clone(), PurgeLane::Change, pending);
+        store
+            .apply_transition(
+                &account,
+                fence,
+                CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: Some(generation),
+                    checkpoint: Checkpoint::Backfill(checkpoint.clone()),
+                    ledger,
+                },
+            )
+            .await
+            .unwrap();
+
+        let writer = BackfillCheckpointWriter::new(
+            account.clone(),
+            BackfillCheckpointTarget::direct(
+                Arc::clone(&store) as Arc<DynCheckpointStore>,
+                fence,
+                scope.clone(),
+                generation,
+            ),
+        );
+        let mut progress = checkpoint;
+        progress.progress.items_done = 20;
+        assert!(matches!(
+            writer.persist(progress).await,
+            Err(Error::Superseded)
+        ));
+        let row = store.read_backfill_lane(&account, &scope).await.unwrap();
+        assert_eq!(row.generation, generation);
+        assert_eq!(row.checkpoint.unwrap().progress.items_done, 10);
+        let change_after = store.read_change_metadata(&account, &scope).await.unwrap();
+        assert_ne!(change_after.generation, change_generation);
+        let ledger = store.get_ledger(&account).await.unwrap();
+        assert!(ledger.retirements_owed(PurgeLane::Backfill).is_empty());
+        assert!(ledger.retirements_owed(PurgeLane::Change).is_empty());
     }
 }

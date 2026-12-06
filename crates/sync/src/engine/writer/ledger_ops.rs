@@ -162,7 +162,7 @@ impl Writer {
 /// Write the ledger with no checkpoint advance.
 pub(super) async fn persist_ledger_only(
     account_id: &AccountId,
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<super::FencedStore>,
     ledger: &crate::cursor::DebtLedger,
 ) -> Result<(), Error> {
     store.put_ledger(account_id, ledger.clone()).await

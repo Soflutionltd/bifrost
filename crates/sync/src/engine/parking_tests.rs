@@ -116,7 +116,10 @@ impl Harness {
             while let Some(request) = writer_rx.recv().await {
                 match request {
                     WriterRequest::GetBackfill { done, .. } => {
-                        let _ = done.send(Ok(None));
+                        let _ = done.send(Ok(crate::LaneRead {
+                            checkpoint: None,
+                            generation: crate::LaneGeneration::default(),
+                        }));
                     }
                     WriterRequest::ScopeBarrierBlocked { done, .. } => {
                         let _ = done.send(Ok(false));

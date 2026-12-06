@@ -1,7 +1,7 @@
 //! Scope restart, establish-if-absent and quarantine.
 
 use super::{pacing::*, *};
-use crate::engine::establish::{PurgeEvidence, run_establish};
+use crate::engine::establish::{PurgeEvidence, retire_for_classified_restart, run_establish};
 
 /// The `EstablishIfAbsent` arm, called under the reopen lock: establish
 /// `scope` unless it is registered or a provider deletion moved its lifecycle
@@ -166,7 +166,7 @@ async fn purge_for_restart(
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
 ) -> bool {
-    match ctx.writer.reset_scope_for_restart(scope.clone()).await {
+    match retire_for_classified_restart(&ctx.control, ctx.writer, scope).await {
         Ok(()) => {
             ctx.deferred_repairs.discharge_purge(scope, epoch);
             true

@@ -69,10 +69,20 @@ fn writer_harness_observed() -> (
     tokio::task::JoinHandle<()>,
     crate::control::SyncControl,
 ) {
-    use crate::cursor::InMemoryCheckpointStore;
+    writer_harness_with_store(Arc::new(crate::cursor::InMemoryCheckpointStore::new()))
+}
 
+fn writer_harness_with_store(
+    inner: Arc<crate::cursor::InMemoryCheckpointStore>,
+) -> (
+    bifrost_types::AccountId,
+    Arc<crate::cursor::InMemoryCheckpointStore>,
+    Arc<crate::cursor::PendingCoverage>,
+    mpsc::Sender<WriterRequest>,
+    tokio::task::JoinHandle<()>,
+    crate::control::SyncControl,
+) {
     let account = bifrost_types::AccountId("acct".into());
-    let inner = Arc::new(InMemoryCheckpointStore::new());
     let store: Arc<DynCheckpointStore> = Arc::clone(&inner) as Arc<DynCheckpointStore>;
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let (tx, rx) = mpsc::channel::<WriterRequest>(16);
@@ -127,6 +137,8 @@ fn publish_a_marker(
     let id = coverage.register_walk_marker(
         checkpoint.clone(),
         crate::cursor::CoverageClaim {
+            // These fixtures mint markers on a fresh backfill lane.
+            lane_generation: Some(crate::LaneGeneration::default()),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -143,6 +155,17 @@ fn publish_a_page(
     checkpoint: &bifrost_types::Checkpoint,
 ) -> crate::cursor::AckToken {
     let id = control.publish_checkpoint_without_report(checkpoint.clone());
+    coverage.mark_delivered(&id, crate::delivery::ReceiverSequence::for_test(1));
+    id
+}
+
+fn publish_versioned_page(
+    control: &crate::control::SyncControl,
+    coverage: &crate::cursor::PendingCoverage,
+    checkpoint: &bifrost_types::Checkpoint,
+    generation: crate::LaneGeneration,
+) -> crate::cursor::AckToken {
+    let id = control.publish_checkpoint_with_test_generation(checkpoint.clone(), Some(generation));
     coverage.mark_delivered(&id, crate::delivery::ReceiverSequence::for_test(1));
     id
 }
@@ -204,7 +227,12 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
     let (account, store, coverage, tx, writer, control) = writer_harness_observed();
     let scope = CursorScope::Account;
     let checkpoint = lane_page(&scope, "page:10:20", 5);
-    let publication = publish_a_page(&control, &coverage, &checkpoint);
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
 
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::DiscardBackfillProgress {
@@ -249,33 +277,57 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
     let _ = writer.await;
 }
 
-/// An acknowledgement on a scope that still owes a provider-deletion purge
-/// settles the purge first, and its own write does not put the purge mark
-/// back: the mark would make the next settle delete the very row the consumer
-/// was just told is durable.
+/// Settling an owed deletion retires the authority a staged ack carries.
+/// A fresh walk can then read authority and acknowledge its replacement row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ack_settles_an_owed_deletion_purge_and_keeps_its_own_row() {
+async fn settling_an_owed_deletion_purge_requires_a_fresh_walk() {
     use crate::cursor::CheckpointStore;
-    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
+    let account = bifrost_types::AccountId("acct".into());
+    let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
     let scope = email_scope();
     let bifrost_types::Checkpoint::Backfill(stale) = lane_page(&scope, "page:0:90", 90) else {
         unreachable!("backfill fixture");
     };
     let mut owed = crate::cursor::DebtLedger::default();
     owed.owe_deletion_purge(&scope);
+    let fence = store
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     store
         .apply_transition(
             &account,
+            fence,
             crate::cursor::store::CheckpointTransition {
+                row_tag: None,
+                expected_generation: None,
                 checkpoint: bifrost_types::Checkpoint::Backfill(stale),
                 ledger: owed,
             },
         )
         .await
         .expect("seed a deleted folder's row with its purge owed");
+    let (account, store, coverage, tx, writer, control) = writer_harness_with_store(store);
+
+    let retired = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read before purge settlement")
+        .generation;
+    let old = lane_page(&scope, "page:0:91", 91);
+    let publication = publish_versioned_page(&control, &coverage, &old, retired);
+    assert!(matches!(
+        ack(&tx, old, publication).await,
+        Err(Error::AckStore(error)) if matches!(*error, Error::Superseded)
+    ));
 
     let fresh = lane_page(&scope, "page:0:10", 10);
-    let publication = publish_a_page(&control, &coverage, &fresh);
+    let generation = WriterHandle::new(tx.clone())
+        .read_backfill_lane(scope.clone())
+        .await
+        .expect("settle purge before issuing authority")
+        .generation;
+    let publication = publish_versioned_page(&control, &coverage, &fresh, generation);
     assert_eq!(
         ack(&tx, fresh.clone(), publication)
             .await
@@ -326,9 +378,20 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
         envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
     };
     let live_checkpoint = bifrost_types::Checkpoint::Change(live);
-    let live_publication = control.publish_checkpoint_without_report(live_checkpoint.clone());
+    let change_generation = store
+        .read_change_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let live_publication = control
+        .publish_checkpoint_with_test_generation(live_checkpoint.clone(), Some(change_generation));
     let page = lane_page(&scope, "page:10:20", 5);
-    let page_publication = publish_a_page(&control, &coverage, &page);
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let page_publication = publish_versioned_page(&control, &coverage, &page, generation);
 
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::DiscardBackfillProgress {
@@ -412,12 +475,18 @@ async fn a_marker_ack_retried_after_a_store_failure_keeps_the_scopes_rows() {
     let (account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
     let scope = email_scope();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     // A page of the walk, acknowledged and durable.
     let page = backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec()));
     let page_publication = register(
         &coverage,
         &page,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -490,6 +559,11 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
     let (account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
     let scope = email_scope();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     // A page of the walk, acknowledged and durable: the resume position that must
     // not survive.
     let page = backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec()));
@@ -497,6 +571,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         &coverage,
         &page,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -513,6 +588,7 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         &coverage,
         &backfill_checkpoint(bifrost_types::Partition(b"page:10:20".to_vec())),
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -578,10 +654,16 @@ async fn a_marker_ack_replayed_after_reattach_leaves_the_durable_marker() {
     // ALREADY DURABLE, which is the case this test is about. Starting from an
     // empty store would let the replay's own write satisfy the assertion, which
     // is the opposite of what is being pinned.
-    let (account, store, coverage, tx, writer) = writer_harness();
+    let account = bifrost_types::AccountId("acct".into());
+    let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let fence = store
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     store
         .put_backfill(
             &account,
+            fence,
             match &marker {
                 bifrost_types::Checkpoint::Backfill(backfill) => backfill.clone(),
                 other => panic!("the marker is a backfill checkpoint: {other:?}"),
@@ -589,6 +671,7 @@ async fn a_marker_ack_replayed_after_reattach_leaves_the_durable_marker() {
         )
         .await
         .expect("seed the durable marker an earlier attachment earned");
+    let (account, store, coverage, tx, writer, _control) = writer_harness_with_store(store);
     assert_eq!(
         coverage.undelivered_watermark(&scope),
         crate::cursor::UndeliveredMark::for_test(0)
@@ -795,7 +878,12 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
     // W2's resume position, and it is the only thing standing between the next
     // attach and a re-walk of everything W2 has already offered.
     let retry_page = lane_page(&scope, "page:0:10", 5);
-    let retry_publication = publish_a_page(&control, &coverage, &retry_page);
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let retry_publication = publish_versioned_page(&control, &coverage, &retry_page, generation);
     assert_eq!(
         ack(&tx, retry_page, retry_publication)
             .await
@@ -851,12 +939,22 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
 /// all" arm, which refuses nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
-    let (_account, _store, coverage, tx, writer, control) = writer_harness_observed();
+    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
     let scope = CursorScope::Account;
 
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
     // The old walk: a page, then its marker, published under a watermark that
     // then moves - a page of that walk reached nobody.
-    publish_a_page(&control, &coverage, &lane_page(&scope, "page:0:10", 1));
+    publish_versioned_page(
+        &control,
+        &coverage,
+        &lane_page(&scope, "page:0:10", 1),
+        generation,
+    );
     let marker = bifrost_types::Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
         scope: scope.clone(),
         partition: crate::backfill::partitioner::completion_partition(),
@@ -875,7 +973,7 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
     // registered and tagged - both of which the stale acknowledgement must leave
     // exactly as it found them.
     let retry_page = lane_page(&scope, "page:20:30", 2);
-    let retry_publication = publish_a_page(&control, &coverage, &retry_page);
+    let retry_publication = publish_versioned_page(&control, &coverage, &retry_page, generation);
     let retry_marker = bifrost_types::Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
         scope: scope.clone(),
         partition: crate::backfill::partitioner::completion_partition(),
@@ -967,6 +1065,11 @@ async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
 async fn open_debt_does_not_mask_the_discard_a_lost_walk_needs() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     // A degraded page, acknowledged: that is BOTH the scope's open debt and the
     // durable row this walk leaves behind.
     let page = backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec()));
@@ -979,7 +1082,8 @@ async fn open_debt_does_not_mask_the_discard_a_lost_walk_needs() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(&tx, page, page_publication)
@@ -1209,7 +1313,7 @@ async fn a_rejected_acknowledgement_frees_no_capacity() {
 /// nothing became durable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_store_write_still_frees_the_bound() {
-    let store: Arc<DynCheckpointStore> = Arc::new(FailingTransitionStore);
+    let store: Arc<DynCheckpointStore> = Arc::new(FailingTransitionStore::default());
     let account = bifrost_types::AccountId("acct".into());
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let (tx, rx) = mpsc::channel::<WriterRequest>(16);
@@ -1224,6 +1328,11 @@ async fn a_failed_store_write_still_frees_the_bound() {
         Arc::clone(&coverage),
     );
     let observed = control.clone();
+    let generation = store
+        .read_backfill_lane(&account, &CursorScope::Account)
+        .await
+        .expect("read authority")
+        .generation;
     let writer = tokio::spawn(ack_writer(
         account.clone(),
         store,
@@ -1239,11 +1348,12 @@ async fn a_failed_store_write_still_frees_the_bound() {
     // because removing the survivor's entry takes the whole charge with it; only
     // an acknowledgement of the subsumed page can tell the two apart.
     let first = lane_page(&CursorScope::Account, "p", 1);
-    let first_id = publish_a_page(&observed, &coverage, &first);
-    publish_a_page(
+    let first_id = publish_versioned_page(&observed, &coverage, &first, generation);
+    publish_versioned_page(
         &observed,
         &coverage,
         &lane_page(&CursorScope::Account, "p", 2),
+        generation,
     );
     assert_eq!(coverage.backfill_in_flight(), 2);
 
@@ -1274,9 +1384,26 @@ async fn a_failed_store_write_still_frees_the_bound() {
 
 /// A store whose `apply_transition` always fails, so a test can separate "the
 /// acknowledgement was refused" from "the write did not land".
-struct FailingTransitionStore;
+#[derive(Default)]
+struct FailingTransitionStore {
+    inner: crate::InMemoryCheckpointStore,
+}
 
 impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
+    crate::delegate_store_generations!(inner);
+    fn claim_attachment<'a>(
+        &'a self,
+        _account: &'a bifrost_types::AccountId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::cursor::AttachmentFence, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(crate::cursor::AttachmentFence::new(1)) })
+    }
+
     fn get_scope_lineage<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
@@ -1294,15 +1421,19 @@ impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
     fn begin_scope_lineage<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _begin: crate::cursor::LineageBegin,
         _ledger: crate::cursor::DebtLedger,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<crate::ScopeGenerations, Error>> + Send + 'a>,
+    > {
         Box::pin(async { Err(Error::CheckpointStore("store is down".into())) })
     }
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
@@ -1311,6 +1442,7 @@ impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
     fn put_change_cursor<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _cursor: bifrost_types::ChangeCursor,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Err(Error::CheckpointStore("store is down".into())) })
@@ -1333,45 +1465,47 @@ impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
     fn put_backfill<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _checkpoint: bifrost_types::BackfillCheckpoint,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Err(Error::CheckpointStore("store is down".into())) })
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
         _scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, Error>,
+                    Output = Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>,
                 > + Send
                 + 'a,
         >,
     > {
-        Box::pin(async { Ok(None) })
+        Box::pin(async {
+            Ok(crate::LaneRead {
+                generation: crate::LaneGeneration::default(),
+                checkpoint: None,
+            })
+        })
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        _account: &'a bifrost_types::AccountId,
-        _scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
+        _lane: crate::PurgeLane,
+        _expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn apply_transition<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _transition: crate::cursor::store::CheckpointTransition,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Err(Error::CheckpointStore("store is down".into())) })
@@ -1380,6 +1514,7 @@ impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
     fn put_ledger<'a>(
         &'a self,
         _account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         _ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
@@ -1403,11 +1538,12 @@ struct FailingDeleteStore {
 }
 
 impl CheckpointStore for FailingDeleteStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        _fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         let _ = (account, ledger);
@@ -1417,9 +1553,10 @@ impl CheckpointStore for FailingDeleteStore {
     fn apply_transition<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn get_change_cursor<'a>(
@@ -1432,27 +1569,28 @@ impl CheckpointStore for FailingDeleteStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, Error>,
+                    Output = Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>,
                 > + Send
                 + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -1464,20 +1602,20 @@ impl CheckpointStore for FailingDeleteStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        _account: &'a bifrost_types::AccountId,
-        _scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) })
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            crate::PurgeLane::Change => self.inner.retire_lane(account, fence, scope, lane, expect),
+            crate::PurgeLane::Backfill => {
+                Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) })
+            }
+        }
     }
 }
 
@@ -1491,19 +1629,21 @@ struct FailingOnceStore {
 }
 
 impl CheckpointStore for FailingOnceStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if self
@@ -1519,7 +1659,7 @@ impl CheckpointStore for FailingOnceStore {
                 Err(Error::CheckpointStore("transient store failure".into()))
             });
         }
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn get_change_cursor<'a>(
@@ -1532,27 +1672,28 @@ impl CheckpointStore for FailingOnceStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, Error>,
+                    Output = Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>,
                 > + Send
                 + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -1564,20 +1705,15 @@ impl CheckpointStore for FailingOnceStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a bifrost_types::AccountId,
-        scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_backfill(account, scope)
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 
@@ -1609,11 +1745,12 @@ impl GatedDeleteStore {
 }
 
 impl CheckpointStore for GatedDeleteStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(async move {
@@ -1622,16 +1759,19 @@ impl CheckpointStore for GatedDeleteStore {
             if self.fail_clear.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::CheckpointStore("clear refused".into()));
             }
-            self.inner.clear_account_checkpoints(account, ledger).await
+            self.inner
+                .clear_account_checkpoints(account, fence, ledger)
+                .await
         })
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn get_change_cursor<'a>(
@@ -1644,24 +1784,25 @@ impl CheckpointStore for GatedDeleteStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, Error>,
+                    Output = Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>,
                 > + Send
                 + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if self.fail_ledger.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1672,7 +1813,7 @@ impl CheckpointStore for GatedDeleteStore {
                 self.entered.add_permits(1);
                 self.release.acquire().await.expect("ledger gate").forget();
             }
-            self.inner.put_ledger(account, ledger).await
+            self.inner.put_ledger(account, fence, ledger).await
         })
     }
 
@@ -1685,34 +1826,36 @@ impl CheckpointStore for GatedDeleteStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(async move {
-            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(Error::CheckpointStore("cursor delete refused".into()));
-            }
-            self.entered.add_permits(1);
-            let permit = self.release.acquire().await.expect("gate open");
-            permit.forget();
-            self.inner.delete_change_cursor(account, scope).await
-        })
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a bifrost_types::AccountId,
-        scope: &'a CursorScope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(async move {
-            if self.gate_backfill.load(std::sync::atomic::Ordering::SeqCst) {
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            crate::PurgeLane::Change => Box::pin(async move {
+                if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(Error::CheckpointStore("cursor delete refused".into()));
+                }
                 self.entered.add_permits(1);
-                self.release.acquire().await.expect("delete gate").forget();
-            }
-            self.inner.delete_backfill(account, scope).await
-        })
+                let permit = self.release.acquire().await.expect("gate open");
+                permit.forget();
+                self.inner
+                    .retire_lane(account, fence, scope, lane, expect)
+                    .await
+            }),
+            crate::PurgeLane::Backfill => Box::pin(async move {
+                if self.gate_backfill.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.entered.add_permits(1);
+                    self.release.acquire().await.expect("delete gate").forget();
+                }
+                self.inner
+                    .retire_lane(account, fence, scope, lane, expect)
+                    .await
+            }),
+        }
     }
 }
 
@@ -1813,6 +1956,37 @@ fn register(
     coverage.register(checkpoint.clone(), claim)
 }
 
+#[tokio::test]
+async fn an_unversioned_position_ack_is_withheld_but_persists_debt() {
+    let (account, store, coverage, tx, task, control) = writer_harness_observed();
+    let scope = email_scope();
+    let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"unversioned"));
+    let publication = register(&coverage, &checkpoint, degraded_claim("unversioned-gap"));
+
+    assert_eq!(
+        ack(&tx, checkpoint, publication).await.expect("ack"),
+        crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable)
+    );
+    let ledger = store.get_ledger(&account).await.expect("ledger read");
+    assert!(
+        ledger
+            .entry(&bifrost_types::ObligationKey(b"unversioned-gap".to_vec()))
+            .is_some_and(crate::cursor::LedgerEntry::is_open)
+    );
+    assert!(
+        store
+            .get_change_cursor(&account, &scope)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(control.durable_snapshot().checkpoints().is_empty());
+    assert_eq!(coverage.pending_checkpoints(), 0);
+
+    drop(tx);
+    task.await.expect("writer exits");
+}
+
 /// An acknowledged DEGRADED backfill page must leave its obligations in the
 /// durable ledger.
 ///
@@ -1828,6 +2002,11 @@ fn register(
 async fn an_acknowledged_degraded_page_persists_its_debt() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let checkpoint = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let publication = register(
         &coverage,
@@ -1838,7 +2017,8 @@ async fn an_acknowledged_degraded_page_persists_its_debt() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(&tx, checkpoint, publication)
@@ -1880,12 +2060,16 @@ async fn a_restart_reset_preserves_completed_backfill() {
     else {
         panic!("backfill checkpoint");
     };
+    let fence = inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_backfill(&account, marker)
+        .put_backfill(&account, fence, marker)
         .await
         .expect("backfill row seeded");
     inner
-        .put_change_cursor(&account, change_cursor(b"live"))
+        .put_change_cursor(&account, fence, change_cursor(b"live"))
         .await
         .expect("cursor seeded");
 
@@ -1948,8 +2132,12 @@ async fn an_account_schema_reset_deletes_every_scope_and_its_completion_markers(
     );
     ledger.block(&bifrost_types::ObligationKey(b"old-blocked".to_vec()));
     let bytes = crate::cursor::encode_ledger(&ledger);
+    let fence = inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_ledger(&account, ledger)
+        .put_ledger(&account, fence, ledger)
         .await
         .expect("seed ledger");
     let scopes = [
@@ -1960,7 +2148,7 @@ async fn an_account_schema_reset_deletes_every_scope_and_its_completion_markers(
         let mut cursor = change_cursor(b"old");
         cursor.scope = scope.clone();
         inner
-            .put_change_cursor(&account, cursor)
+            .put_change_cursor(&account, fence, cursor)
             .await
             .expect("seed cursor");
         let bifrost_types::Checkpoint::Backfill(mut marker) =
@@ -1970,7 +2158,7 @@ async fn an_account_schema_reset_deletes_every_scope_and_its_completion_markers(
         };
         marker.scope = scope.clone();
         inner
-            .put_backfill(&account, marker)
+            .put_backfill(&account, fence, marker)
             .await
             .expect("seed marker");
     }
@@ -2068,6 +2256,11 @@ async fn debt_published_during_a_scope_reset_survives_it() {
 async fn each_partition_acknowledges_its_own_coverage() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let page_a = backfill_checkpoint(bifrost_types::Partition(b"page-a".to_vec()));
     let page_b = backfill_checkpoint(bifrost_types::Partition(b"page-b".to_vec()));
     let first = register(
@@ -2079,7 +2272,8 @@ async fn each_partition_acknowledges_its_own_coverage() {
                 vec![unrepresentable("from-partition-a")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     // Partition B publishes AFTER A, and reports a clean walk.
     let _second = register(
@@ -2090,7 +2284,8 @@ async fn each_partition_acknowledges_its_own_coverage() {
                 email_scope(),
             )),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
 
     assert_eq!(
@@ -2120,6 +2315,11 @@ async fn each_partition_acknowledges_its_own_coverage() {
 async fn the_completion_sentinel_is_withheld_over_open_debt() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let page = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let debt = register(
         &coverage,
@@ -2130,7 +2330,8 @@ async fn the_completion_sentinel_is_withheld_over_open_debt() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(&tx, page, debt).await.expect("ack persisted"),
@@ -2207,8 +2408,13 @@ async fn a_recovery_backoff_is_cut_short_by_shutdown() {
 /// failed store write does, instead of recording it.
 #[tokio::test]
 async fn a_withheld_completion_sentinel_is_not_announced_durable() {
-    let (_account, _store, coverage, tx, writer, control) = writer_harness_observed();
+    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let page = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let debt = register(
         &coverage,
@@ -2219,7 +2425,8 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(&tx, page.clone(), debt).await.expect("ack lands"),
@@ -2232,6 +2439,7 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
         &coverage,
         &completion,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(1),
         },
@@ -2268,6 +2476,11 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
 async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let page = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let debt = register(
         &coverage,
@@ -2278,7 +2491,8 @@ async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(&tx, page, debt).await.expect("ack persisted"),
@@ -2351,6 +2565,11 @@ async fn seed_debt(
     coverage: &crate::cursor::PendingCoverage,
     key: &str,
 ) {
+    let generation = WriterHandle::new(tx.clone())
+        .read_backfill_lane(email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let page = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let publication = register(
         coverage,
@@ -2361,7 +2580,8 @@ async fn seed_debt(
                 vec![unrepresentable(key)],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
     assert_eq!(
         ack(tx, page, publication).await.expect("ack persisted"),
@@ -2515,6 +2735,11 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
 async fn a_repair_acknowledgement_cannot_consume_a_checkpoint_publication() {
     let (account, store, coverage, tx, writer) = writer_harness();
 
+    let generation = store
+        .read_backfill_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let checkpoint = backfill_checkpoint(bifrost_types::Partition(b"page-0".to_vec()));
     let publication = register(
         &coverage,
@@ -2525,7 +2750,8 @@ async fn a_repair_acknowledgement_cannot_consume_a_checkpoint_publication() {
                 vec![unrepresentable("broken")],
             ),
             crate::cursor::WalkGeneration::for_test(1),
-        ),
+        )
+        .with_test_generation(generation),
     );
 
     let (done, wait) = oneshot::channel();
@@ -2784,6 +3010,7 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
     for name in ["acked", "orphan"] {
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::ReattachInsert {
+            generation: crate::LaneGeneration::default(),
             attempt: crate::engine::ReattachAttempt::for_test(1),
             epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: cursor(name),
@@ -2798,10 +3025,16 @@ async fn an_aborted_reattach_spares_a_cursor_an_ack_has_claimed() {
     // A consumer acknowledges one of them - exactly what a replacement
     // inventory pass makes possible before the cutover.
     let (done, wait) = oneshot::channel();
+    let generation = store
+        .read_change_lane(&account, &cursor("acked").scope)
+        .await
+        .expect("read authority")
+        .generation;
     let publication = register(
         &coverage,
         &Checkpoint::Change(cursor("acked")),
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -2900,6 +3133,7 @@ impl ProvisionalWriter {
         let (done, wait) = oneshot::channel();
         self.tx
             .send(WriterRequest::ReattachInsert {
+                generation: crate::LaneGeneration::default(),
                 attempt,
                 epoch: crate::cursor::LifecycleEpoch::for_test(0),
                 cursor: ChangeCursor {
@@ -3591,16 +3825,24 @@ async fn account_clear_carries_backfill_loss(fail_clear: bool) {
     let gate = Arc::new(GatedDeleteStore::new(Arc::clone(&inner)));
     gate.fail_clear
         .store(fail_clear, std::sync::atomic::Ordering::SeqCst);
-    let (account, coverage, tx, writer) =
-        writer_harness_over(Arc::clone(&gate) as Arc<DynCheckpointStore>);
+    let account = bifrost_types::AccountId("acct".into());
     let before = CursorScope::Folder(FolderId("lost-before-the-clear".into()));
     let during = CursorScope::Folder(FolderId("lost-during-the-clear".into()));
+    let fence = inner
+        .claim_attachment(&account)
+        .await
+        .expect("seed ownership");
     for scope in [&before, &during] {
         let bifrost_types::Checkpoint::Backfill(row) = lane_page(scope, "past-the-hole", 3) else {
             unreachable!("backfill fixture");
         };
-        inner.put_backfill(&account, row).await.expect("row seeded");
+        inner
+            .put_backfill(&account, fence, row)
+            .await
+            .expect("row seeded");
     }
+    let (account, coverage, tx, writer) =
+        writer_harness_over(Arc::clone(&gate) as Arc<DynCheckpointStore>);
     coverage.note_undelivered(&before, 1);
 
     let handle = WriterHandle::new(tx.clone());
@@ -3898,15 +4140,10 @@ async fn a_successful_scope_reset_releases_ownership_before_reestablishment() {
         .reset_scope_for_restart(email_scope())
         .await
         .expect("reset");
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::PersistEstablished {
-        cursor: change_cursor(b"reestablished"),
-        stamp: None,
-        done,
-    })
-    .await
-    .expect("writer alive");
-    wait.await.expect("answered").expect("persisted");
+    handle
+        .persist_established(change_cursor(b"reestablished"))
+        .await
+        .expect("persisted");
     handle
         .reattach_abort(crate::engine::ReattachAttempt::for_test(7))
         .await;
@@ -4105,6 +4342,7 @@ async fn mismatched_ack_scopes_preserve_provisional_ownership_and_checkpoint_row
         let provisional_cursor = change_cursor(b"provisional");
         let (done, wait) = oneshot::channel();
         tx.send(WriterRequest::ReattachInsert {
+            generation: crate::LaneGeneration::default(),
             attempt: crate::engine::ReattachAttempt::for_test(1),
             epoch: crate::cursor::LifecycleEpoch::for_test(0),
             cursor: provisional_cursor.clone(),
@@ -4291,31 +4529,29 @@ async fn a_failed_rollback_is_purged_not_taken_over_by_a_later_claim() {
 // wrote nothing and promotes nothing: even a byte-equal row stays abort-owned,
 // so the attempt's abort (or a cutover verdict) still deletes it. Production
 // cannot reach a provisional row under such a replay (see `Writer::ack`); the
-// row here is deleted behind the writer to force one.
+// test seeds the corresponding receipt watermark directly.
 #[tokio::test]
 async fn an_already_persisted_change_ack_promotes_no_provisional_row() {
     let (account, store, coverage, tx, writer) = writer_harness();
+    let generation = store
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"acked"));
     let publication = register(
         &coverage,
         &checkpoint,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
-    assert_eq!(
-        ack(&tx, checkpoint.clone(), publication.clone())
-            .await
-            .expect("first ack"),
-        crate::AckOutcome::Durable,
-    );
-    // The row is gone before the insert, so the insert writes and marks one
-    // (an insert over a row still in place keeps it and marks nothing).
-    store
-        .delete_change_cursor(&account, &email_scope())
-        .await
-        .expect("drop the acknowledged row");
+    // Model an already-persisted receipt with its row missing. The engine
+    // cannot reach that state normally, since resets also retire the receipt.
+    coverage.abandon([publication.clone()]);
+    coverage.settle_checkpoint(publication.clone(), &checkpoint);
     let handle = WriterHandle::new(tx.clone());
     handle
         .reattach_insert(
@@ -4347,35 +4583,31 @@ async fn an_already_persisted_change_ack_promotes_no_provisional_row() {
     writer.await.expect("writer");
 }
 
-/// A replay answered `AlreadyPersisted` after a reattach overwrote the
-/// acknowledged row with a different cursor wrote nothing, and is no evidence
-/// about the replacement: the abort must still delete it, or the next attach
+/// A replay answered `AlreadyPersisted` writes nothing about the replacement
+/// cursor. The abort must still delete that cursor, or the next attach
 /// resumes from a position no acknowledgement ever confirmed.
 #[tokio::test]
 async fn a_replayed_ack_does_not_promote_a_replacement_row() {
     let (account, store, coverage, tx, writer) = writer_harness();
+    let generation = store
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"acked"));
     let publication = register(
         &coverage,
         &checkpoint,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
     );
-    assert_eq!(
-        ack(&tx, checkpoint.clone(), publication.clone())
-            .await
-            .expect("first ack"),
-        crate::AckOutcome::Durable,
-    );
-    // The acknowledged row is gone before the insert (a purge, say), so the
-    // insert writes a real replacement. Had it still been there, the insert
-    // would have kept it rather than overwrite it.
-    store
-        .delete_change_cursor(&account, &email_scope())
-        .await
-        .expect("drop the acknowledged row");
+    // Model an already-persisted receipt with its row missing. The engine
+    // cannot reach that state normally, since resets also retire the receipt.
+    coverage.abandon([publication.clone()]);
+    coverage.settle_checkpoint(publication.clone(), &checkpoint);
     let handle = WriterHandle::new(tx.clone());
     handle
         .reattach_insert(
@@ -4430,11 +4662,17 @@ async fn a_prior_attachments_change_receipt_does_not_rewind_the_durable_cursor()
     );
 
     let (account, store, coverage, tx, writer) = writer_harness();
+    let generation = store
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
     let newer = bifrost_types::Checkpoint::Change(change_cursor(b"p2"));
     let own = register(
         &coverage,
         &newer,
         crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
             reports: Vec::new(),
             generation: crate::cursor::WalkGeneration::for_test(0),
         },
@@ -4734,13 +4972,19 @@ async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
                 }
             }
 
+            let generation = writer
+                .read_backfill_lane(scope.clone())
+                .await
+                .expect("read replacement authority")
+                .generation;
             let checkpoint = lane_page(&scope, "replacement", 11);
-            let publication = publish_a_page(&control, &coverage, &checkpoint);
+            let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
             let _ = ack(&tx, checkpoint.clone(), publication)
                 .await
                 .expect("replacement ack");
             let pending_checkpoint = lane_page(&scope, "replacement-next", 12);
-            let pending_publication = publish_a_page(&control, &coverage, &pending_checkpoint);
+            let pending_publication =
+                publish_versioned_page(&control, &coverage, &pending_checkpoint, generation);
             coverage.note_undelivered(&scope, 1);
             queued_rx.recv().await.expect("remove queue filler");
             // Poll once to admit the request; it then waits for the writer reply.
@@ -4790,7 +5034,12 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
     let writer = WriterHandle::new(tx.clone());
     let scope = email_scope();
     let checkpoint = lane_page(&scope, "current", 4);
-    let publication = publish_a_page(&control, &coverage, &checkpoint);
+    let generation = store
+        .read_backfill_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
     let _ = ack(&tx, checkpoint, publication).await.expect("page ack");
     coverage.note_undelivered(&scope, 1);
     let request = coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
@@ -4886,4 +5135,34 @@ async fn discard_retains_loss_recorded_during_final_ledger_write() {
     );
     drop(handle);
     writer.await.unwrap();
+}
+
+/// Displacement is terminal even when an old caller keeps the writer handle.
+#[tokio::test]
+async fn a_fenced_writer_shuts_down_after_refusal() {
+    let (account, store, _coverage, tx, task) = writer_harness();
+    let writer = WriterHandle::new(tx);
+    writer
+        .persist_established(change_cursor(b"before"))
+        .await
+        .expect("old writer owns store");
+    let successor = store
+        .claim_attachment(&account)
+        .await
+        .expect("successor claim");
+
+    assert!(matches!(
+        writer.persist_established(change_cursor(b"stale")).await,
+        Err(Error::AttachmentFenced(id)) if id == account
+    ));
+    assert!(matches!(
+        writer.get_backfill(email_scope()).await,
+        Err(Error::ShuttingDown)
+    ));
+    task.await
+        .expect("displaced writer exits with a live handle");
+    store
+        .put_change_cursor(&account, successor, change_cursor(b"successor"))
+        .await
+        .expect("the old writer never reclaims");
 }

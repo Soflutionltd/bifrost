@@ -149,7 +149,13 @@ pub async fn drive_changes_stream(
             actual: cursor.scope,
         });
     }
-    let from_registry = cursors.snapshot(&scope).as_ref() == Some(&cursor);
+    let registered = cursors
+        .snapshot_registered(&scope)
+        .filter(|entry| entry.cursor == cursor);
+    let from_registry = registered.is_some();
+    let lane_generation = registry_generation
+        .and(registered)
+        .and_then(|entry| entry.lane_generation);
     // A deferred turn returns before the establishment-window check below, on
     // purpose: a scope whose window was voided is restarted by its first
     // undeferred turn, not by a deferred one. On IMAP, the only provider that
@@ -478,8 +484,12 @@ pub async fn drive_changes_stream(
             }
             let expected = match (&control, &checkpoint) {
                 (Some(control), Some(checkpoint)) => {
-                    let publication =
-                        control.publish_live_checkpoint(checkpoint.clone(), *fence, &lineage)?;
+                    let publication = control.publish_live_checkpoint(
+                        checkpoint.clone(),
+                        *fence,
+                        &lineage,
+                        lane_generation,
+                    )?;
                     me.publication = Some(publication.clone());
                     Some(publication)
                 }
@@ -512,7 +522,10 @@ pub async fn drive_changes_stream(
         };
         let published = match registry_generation {
             Some(generation) => cursors.publish_if_drive_generation_gated(
-                change_cursor,
+                change_cursor.map(|cursor| crate::cursor::RegisteredCursor {
+                    cursor,
+                    lane_generation,
+                }),
                 &scope,
                 generation,
                 publish,

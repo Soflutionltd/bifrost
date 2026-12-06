@@ -1369,6 +1369,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
             let fence = h.coverage.scope_fence(&scope);
             let checkpoint = Delivery::backfill_page("registered");
             let claim = crate::cursor::CoverageClaim {
+                lane_generation: None,
                 reports: Vec::new(),
                 generation: h.coverage.next_generation(),
             };
@@ -1378,6 +1379,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                         checkpoint.clone(),
                         h.coverage.undelivered_watermark(&scope),
                         fence,
+                        None,
                     )
                     .expect("marker registered")
             } else {
@@ -1434,6 +1436,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
     let fence = h.coverage.scope_fence(&scope);
     let checkpoint = account_change_checkpoint(b"inventory");
     let claim = || crate::cursor::CoverageClaim {
+        lane_generation: None,
         reports: Vec::new(),
         generation: h.coverage.next_generation(),
     };

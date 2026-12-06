@@ -43,6 +43,17 @@ async fn aborted_reattach_preserves_preexisting_cursor_for_rediscovered_scope() 
         opens: AtomicUsize::new(0),
     });
     let store = Arc::new(InMemoryCheckpointStore::new());
+    // The prior session's row: durable, valid, not in the live registry.
+    let prior = cursor_for(&rediscovered, b"prior-session");
+    let fence = store
+        .claim_attachment(&account_id)
+        .await
+        .expect("claim seed ownership");
+    store
+        .put_change_cursor(&account_id, fence, prior.clone())
+        .await
+        .expect("seed prior-session cursor");
+
     let engine = SyncEngine::builder()
         .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
@@ -57,13 +68,6 @@ async fn aborted_reattach_preserves_preexisting_cursor_for_rediscovered_scope() 
         .subscribe_push(&account_id, std::slice::from_ref(&live_scope))
         .await
         .expect("subscribe");
-
-    // The prior session's row: durable, valid, not in the live registry.
-    let prior = cursor_for(&rediscovered, b"prior-session");
-    store
-        .put_change_cursor(&account_id, prior.clone())
-        .await
-        .expect("seed prior-session cursor");
 
     assert!(
         matches!(engine.reattach(&account_id).await, Err(Error::Account(_))),
@@ -100,30 +104,33 @@ struct FlakyGetStore {
 }
 
 impl CheckpointStore for FlakyGetStore {
-    bifrost_sync::delegate_scope_lineage!(inner);
+    bifrost_sync::delegate_store_bookkeeping!(inner, custom_change_read);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -139,6 +146,20 @@ impl CheckpointStore for FlakyGetStore {
         scope: &'a CursorScope,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<ChangeCursor>, Error>> + Send + 'a>>
     {
+        Box::pin(async move { Ok(self.read_change_lane(account, scope).await?.checkpoint) })
+    }
+
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = Result<bifrost_sync::ChangeLaneRead, Error>>
+                + Send
+                + 'a,
+        >,
+    > {
         {
             let mut scripted = self.fail_get_for.lock().expect("flaky get lock");
             if scripted.as_ref() == Some(scope) {
@@ -148,35 +169,33 @@ impl CheckpointStore for FlakyGetStore {
                 });
             }
         }
-        self.inner.get_change_cursor(account, scope)
+        self.inner.read_change_lane(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<
         Box<
-            dyn std::future::Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a,
+            dyn std::future::Future<
+                    Output = Result<bifrost_sync::LaneRead<BackfillCheckpoint>, Error>,
+                > + Send
+                + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_backfill(account, scope)
+        lane: bifrost_sync::PurgeLane,
+        expect: bifrost_sync::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 
@@ -209,6 +228,16 @@ async fn transient_get_failure_cannot_demote_preexisting_cursor_to_created() {
         inner: Arc::clone(&inner),
         fail_get_for: Mutex::new(None),
     });
+    let prior = cursor_for(&rediscovered, b"prior-session");
+    let fence = inner
+        .claim_attachment(&account_id)
+        .await
+        .expect("claim seed ownership");
+    inner
+        .put_change_cursor(&account_id, fence, prior.clone())
+        .await
+        .expect("seed prior-session cursor");
+
     let engine = SyncEngine::builder()
         .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
@@ -224,17 +253,15 @@ async fn transient_get_failure_cannot_demote_preexisting_cursor_to_created() {
         .await
         .expect("subscribe");
 
-    let prior = cursor_for(&rediscovered, b"prior-session");
-    inner
-        .put_change_cursor(&account_id, prior.clone())
-        .await
-        .expect("seed prior-session cursor");
     // Arm the transient failure only now, so it hits the reopen's
     // classification read for the rediscovered scope and nothing else.
     *store.fail_get_for.lock().expect("flaky get lock") = Some(rediscovered.clone());
 
     assert!(
-        engine.reattach(&account_id).await.is_err(),
+        matches!(
+            engine.reattach(&account_id).await,
+            Err(Error::CheckpointStore(_))
+        ),
         "a failed classification read must abort the swap"
     );
     let survived = inner
@@ -250,31 +277,28 @@ async fn transient_get_failure_cannot_demote_preexisting_cursor_to_created() {
     engine.detach(&account_id).await.expect("detach");
 }
 
-/// Store wrapper that records every change-cursor mutation and, on the
-/// first put, first writes a scripted "concurrent ack" row into the inner
-/// store - a deterministic stand-in for the old account's ack writer
-/// persisting a newer checkpoint in the middle of a reattach, at the worst
-/// possible interleaving point for any snapshot-and-restore scheme.
-struct AckRacingStore {
+/// Records which change scopes the writer mutates during rollback.
+struct RecordingStore {
     inner: Arc<InMemoryCheckpointStore>,
     mutated_scopes: Mutex<Vec<CursorScope>>,
-    side_write: Mutex<Option<(AccountId, ChangeCursor)>>,
 }
 
-impl CheckpointStore for AckRacingStore {
-    bifrost_sync::delegate_scope_lineage!(inner);
+impl CheckpointStore for RecordingStore {
+    bifrost_sync::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::cursor::DebtLedger,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         transition: CheckpointTransition,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if let Checkpoint::Change(cursor) = &transition.checkpoint {
@@ -283,29 +307,16 @@ impl CheckpointStore for AckRacingStore {
                 .expect("mutations lock")
                 .push(cursor.scope.clone());
         }
-        let side = self.side_write.lock().expect("side write lock").take();
-        Box::pin(async move {
-            if let Some((ack_account, ack_cursor)) = side {
-                self.inner
-                    .apply_transition(
-                        &ack_account,
-                        CheckpointTransition {
-                            checkpoint: Checkpoint::Change(ack_cursor),
-                            ledger: DebtLedger::default(),
-                        },
-                    )
-                    .await?;
-            }
-            self.inner.apply_transition(account, transition).await
-        })
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -324,36 +335,42 @@ impl CheckpointStore for AckRacingStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> Pin<
         Box<
-            dyn std::future::Future<Output = Result<Option<BackfillCheckpoint>, Error>> + Send + 'a,
+            dyn std::future::Future<
+                    Output = Result<bifrost_sync::LaneRead<BackfillCheckpoint>, Error>,
+                > + Send
+                + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.mutated_scopes
-            .lock()
-            .expect("mutations lock")
-            .push(scope.clone());
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.delete_backfill(account, scope)
+        lane: bifrost_sync::PurgeLane,
+        expect: bifrost_sync::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            bifrost_sync::PurgeLane::Change => {
+                self.mutated_scopes
+                    .lock()
+                    .expect("mutations lock")
+                    .push(scope.clone());
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            bifrost_sync::PurgeLane::Backfill => {
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            _ => unreachable!("unknown purge lane"),
+        }
     }
 }
 
@@ -370,33 +387,67 @@ async fn aborted_reattach_cannot_clobber_concurrently_acked_vanished_cursor() {
     let live_scope = CursorScope::Account;
     let vanished = CursorScope::Type(bifrost_types::ObjectType::Mailbox);
     let fresh = CursorScope::Type(bifrost_types::ObjectType::Contact);
-    let factory = Arc::new(RotatingFactory {
-        scopes: Mutex::new(VecDeque::from([
-            vec![live_scope.clone(), vanished.clone()],
-            vec![live_scope.clone(), fresh.clone()],
-        ])),
-        established: Arc::new(Mutex::new(Vec::new())),
-        closed: Arc::new(AtomicUsize::new(0)),
-        closed_generations: Arc::new(Mutex::new(Vec::new())),
-        subscribed: Arc::new(Mutex::new(Vec::new())),
-        unsubscribed: Arc::new(Mutex::new(Vec::new())),
-        unsubscribe_failures: Arc::new(AtomicUsize::new(1)),
-        lifecycle_calls: Arc::new(Mutex::new(Vec::new())),
-        opens: AtomicUsize::new(0),
-    });
     let inner = Arc::new(InMemoryCheckpointStore::new());
     let newer_ack = cursor_for(&vanished, b"newer-acked-checkpoint");
-    let store = Arc::new(AckRacingStore {
+    let store = Arc::new(RecordingStore {
         inner: Arc::clone(&inner),
         mutated_scopes: Mutex::new(Vec::new()),
-        side_write: Mutex::new(None),
     });
+    let mut initial = common::StubAccount::new(vec![live_scope.clone(), vanished.clone()]);
+    initial.caps.push = bifrost_types::PushCapability::Webhook;
+    initial.push_lane_specs = common::StubAccount::registration_lanes();
+    initial.lanes.push.push_subscribe = Some(Arc::new(|scopes| {
+        let scopes = scopes.to_vec();
+        Box::pin(async move {
+            Ok(bifrost_types::PushSubscription::all_succeeded(
+                bifrost_types::SubscriptionHandle("old".into()),
+                &scopes,
+            )
+            .expect("subscription"))
+        })
+    }));
+    let teardown_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    initial.lanes.push.push_unsubscribe = Some(Arc::new(move |_| {
+        let fail = !teardown_failed.swap(true, Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                return Err(common::unsupported(
+                    bifrost_types::AccountOperation::PushUnsubscribe,
+                ));
+            }
+            Ok(())
+        })
+    }));
+    let publish = Arc::new(tokio::sync::Notify::new());
+    initial.lanes.changes.changes_stream = Some(Arc::new({
+        let newer_ack = newer_ack.clone();
+        let publish = Arc::clone(&publish);
+        move |cursor| {
+            let newer_ack = newer_ack.clone();
+            let publish = Arc::clone(&publish);
+            Box::pin(futures::stream::once(async move {
+                if cursor.scope != newer_ack.scope {
+                    return std::future::pending().await;
+                }
+                publish.notified().await;
+                bifrost_types::SyncEvent::Done(Some(Checkpoint::Change(newer_ack)))
+            }))
+        }
+    }));
+    let replacement = common::StubAccount::new(vec![live_scope.clone(), fresh.clone()]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (probe, parked, _) = common::StallProbe::install();
+    *replacement.memberships_stall.lock().expect("stall lock") =
+        Some((Arc::clone(&gate), Some(probe)));
+    let factory_trait: Arc<dyn AccountFactory> = Arc::new(common::StubFactory::queue(vec![
+        Arc::new(initial),
+        Arc::new(replacement),
+    ]));
     let engine = SyncEngine::builder()
         .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
-    let factory_trait: Arc<dyn AccountFactory> = factory;
-
+    let engine = Arc::new(engine);
     engine
         .attach(account_id.clone(), factory_trait)
         .await
@@ -405,14 +456,33 @@ async fn aborted_reattach_cannot_clobber_concurrently_acked_vanished_cursor() {
         .subscribe_push(&account_id, std::slice::from_ref(&live_scope))
         .await
         .expect("subscribe");
-    *store.side_write.lock().expect("side write") = Some((account_id.clone(), newer_ack.clone()));
-    // Attach persisted both live scopes; only the reopen's mutations are
-    // under scrutiny. The scripted side write fires on the reopen's first
-    // put, so it lands mid-reattach by construction.
+    let mut stream = engine.account_changes_stream(&account_id).expect("changes");
+    publish.notify_one();
+    let token = loop {
+        let event = stream.recv().await.expect("published event");
+        if matches!(&event.checkpoint, Some(Checkpoint::Change(cursor)) if cursor.server_state.bytes == newer_ack.server_state.bytes)
+        {
+            break event.ack_token().expect("checkpoint token").clone();
+        }
+    };
+    let reattach = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let account_id = account_id.clone();
+        async move { engine.reattach(&account_id).await }
+    });
+    parked.await.expect("replacement is reading memberships");
+    assert_eq!(
+        engine.ack(&account_id, token).await.expect("ack"),
+        bifrost_sync::AckOutcome::Durable
+    );
+    // Only mutations after the live ack can clobber its durable position.
     store.mutated_scopes.lock().expect("mutations lock").clear();
-
+    gate.notify_waiters();
     assert!(
-        matches!(engine.reattach(&account_id).await, Err(Error::Account(_))),
+        matches!(
+            reattach.await.expect("reattach task"),
+            Err(Error::Account(_))
+        ),
         "the old-handle teardown failure must abort the swap"
     );
     let survived = inner

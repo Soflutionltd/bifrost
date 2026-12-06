@@ -246,7 +246,9 @@ const ACKED_STATE: &[u8] = b"consumer-acked";
 /// worker phase ends" is staged. The writer picks the ack up, enters the store,
 /// and is still inside it when `detach` reaches its writer phase.
 struct StallingAckStore {
-    inner: InMemoryCheckpointStore,
+    inner: Arc<InMemoryCheckpointStore>,
+    detached_result:
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), bifrost_sync::Error>>>>,
     gate: Arc<tokio::sync::Notify>,
     /// Bumped when the gated write is ENTERED, before the park, so the test can
     /// wait for the writer to really be inside the store.
@@ -259,7 +261,8 @@ struct StallingAckStore {
 impl StallingAckStore {
     fn new(gate: Arc<tokio::sync::Notify>) -> Self {
         Self {
-            inner: InMemoryCheckpointStore::default(),
+            inner: Arc::new(InMemoryCheckpointStore::default()),
+            detached_result: std::sync::Mutex::new(None),
             gate,
             entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             released: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -276,27 +279,47 @@ impl StallingAckStore {
 }
 
 impl CheckpointStore for StallingAckStore {
-    bifrost_sync::delegate_scope_lineage!(inner);
+    bifrost_sync::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::cursor::DebtLedger,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         transition: bifrost_sync::CheckpointTransition,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
     > {
         if !Self::is_gated(&transition) {
-            return self.inner.apply_transition(account, transition);
+            return self.inner.apply_transition(account, fence, transition);
+        }
+        let detached_result = self.detached_result.lock().expect("result lock").take();
+        if let Some(done) = detached_result {
+            let inner = Arc::clone(&self.inner);
+            let gate = Arc::clone(&self.gate);
+            let account = account.clone();
+            let entered = Arc::clone(&self.entered);
+            // Model a backend queue whose work survives the caller's future.
+            let work = tokio::spawn(async move {
+                entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                gate.notified().await;
+                let result = inner.apply_transition(&account, fence, transition).await;
+                let _ = done.send(result);
+            });
+            return Box::pin(async move {
+                work.await.expect("backend work");
+                unreachable!("the old writer was detached before release")
+            });
         }
         let gate = Arc::clone(&self.gate);
         let entered = Arc::clone(&self.entered);
@@ -309,7 +332,9 @@ impl CheckpointStore for StallingAckStore {
             entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             parked.await;
             released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.apply_transition(account, transition).await
+            self.inner
+                .apply_transition(account, fence, transition)
+                .await
         })
     }
 
@@ -328,29 +353,33 @@ impl CheckpointStore for StallingAckStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::BackfillCheckpoint>, bifrost_sync::Error>,
+                    Output = Result<
+                        bifrost_sync::LaneRead<bifrost_types::BackfillCheckpoint>,
+                        bifrost_sync::Error,
+                    >,
                 > + Send
                 + 'a,
         >,
     > {
-        self.inner.get_backfill(account, scope)
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         ledger: bifrost_sync::DebtLedger,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -366,24 +395,17 @@ impl CheckpointStore for StallingAckStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: bifrost_sync::cursor::AttachmentFence,
         scope: &'a CursorScope,
+        lane: bifrost_sync::PurgeLane,
+        expect: bifrost_sync::RetireExpect,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<bool, bifrost_sync::Error>> + Send + 'a>,
     > {
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
-    > {
-        self.inner.delete_backfill(account, scope)
+        self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 
@@ -659,4 +681,95 @@ async fn a_parked_inventory_walk_is_dropped_at_detach_not_at_the_deadline() {
          deadline: the stream was destroyed {:?} after detach began",
         destroyed_at.duration_since(started)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_backend_work_cannot_overwrite_a_successor_checkpoint() {
+    use bifrost_types::{Checkpoint, SyncEvent};
+    use std::sync::atomic::Ordering;
+
+    let account_id = AccountId("detach-backend-work".into());
+    let scope = CursorScope::Account;
+    let mut initial = common::StubAccount::new(vec![scope.clone()]);
+    initial.changes_hook = Some(Arc::new(|cursor| {
+        vec![SyncEvent::Done(Some(Checkpoint::Change(
+            common::cursor_for(&cursor.scope, ACKED_STATE),
+        )))]
+    }));
+    initial.changes_stall = Some(Arc::new(tokio::sync::Notify::new()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(StallingAckStore::new(Arc::clone(&gate)));
+    let (done, finished) = tokio::sync::oneshot::channel();
+    *store.detached_result.lock().expect("result lock") = Some(done);
+    let engine = Arc::new(
+        SyncEngine::builder()
+            .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+            .build()
+            .expect("engine"),
+    );
+    engine
+        .attach(
+            account_id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(initial)])),
+        )
+        .await
+        .expect("initial attach");
+    let mut subscriber = engine.account_changes_stream(&account_id).expect("changes");
+    let token = loop {
+        let event = subscriber.recv().await.expect("published event");
+        if matches!(&event.checkpoint, Some(Checkpoint::Change(cursor)) if cursor.server_state.bytes == ACKED_STATE)
+        {
+            break event.ack_token().expect("token").clone();
+        }
+    };
+    let ack = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let account_id = account_id.clone();
+        async move { engine.ack(&account_id, token).await }
+    });
+    while store.entered.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    engine.detach(&account_id).await.expect("detach");
+    assert!(
+        ack.await.expect("ack task").is_err(),
+        "the ack did not drain"
+    );
+
+    let successor = SyncEngine::builder()
+        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("successor engine");
+    let replacement = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    successor
+        .attach(
+            account_id.clone(),
+            Arc::new(common::StubFactory::queue(vec![replacement])),
+        )
+        .await
+        .expect("successor attach");
+    let durable = store
+        .get_change_cursor(&account_id, &scope)
+        .await
+        .expect("read");
+    assert!(
+        durable
+            .as_ref()
+            .is_some_and(|row| row.server_state.bytes != ACKED_STATE)
+    );
+
+    gate.notify_one();
+    assert!(matches!(finished.await.expect("backend completed"),
+        Err(bifrost_sync::Error::AttachmentFenced(id)) if id == account_id));
+    assert_eq!(
+        store
+            .get_change_cursor(&account_id, &scope)
+            .await
+            .expect("read"),
+        durable
+    );
+    successor
+        .detach(&account_id)
+        .await
+        .expect("successor detach");
 }

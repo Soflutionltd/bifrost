@@ -63,6 +63,7 @@ fn empty_walk(tag: u8, done: &[u8]) -> bifrost_types::AccountStream<InventoryEve
 
 struct Harness {
     account: bifrost_types::AccountId,
+    fence: crate::AttachmentFence,
     store: Arc<InMemoryCheckpointStore>,
     coverage: Arc<crate::cursor::PendingCoverage>,
     control: SyncControl,
@@ -86,10 +87,17 @@ impl Harness {
             id: LineageId::mint(),
             generation: generation(G),
         };
+        let fence = store
+            .claim_attachment(&account)
+            .await
+            .expect("claim seed ownership");
         store
             .begin_scope_lineage(
                 &account,
+                fence,
                 LineageBegin {
+                    expected_change_row: None,
+                    expected_generations: None,
                     scope: scope(),
                     lineage: l1.clone(),
                     delete_change_cursor: false,
@@ -99,17 +107,17 @@ impl Harness {
             .await
             .expect("seed lineage");
         store
-            .put_change_cursor(&account, cursor(b"G1"))
+            .put_change_cursor(&account, fence, cursor(b"G1"))
             .await
             .expect("seed cursor");
         store
-            .put_backfill(&account, completion_row())
+            .put_backfill(&account, fence, completion_row())
             .await
             .expect("seed completion");
-        (Self::over(account, store), l1)
+        (Self::over(account, store).await, l1)
     }
 
-    fn over(account: bifrost_types::AccountId, store: Arc<InMemoryCheckpointStore>) -> Self {
+    async fn over(account: bifrost_types::AccountId, store: Arc<InMemoryCheckpointStore>) -> Self {
         let coverage = Arc::new(crate::cursor::PendingCoverage::new());
         let (boundary, view) = crate::cancel::Boundary::new();
         let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
@@ -124,9 +132,13 @@ impl Harness {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let dyn_store: Arc<crate::cursor::DynCheckpointStore> =
             Arc::<InMemoryCheckpointStore>::clone(&store);
+        let fence = store
+            .claim_attachment(&account)
+            .await
+            .expect("claim writer");
         tokio::spawn(crate::engine::writer::ack_writer(
             account.clone(),
-            dyn_store,
+            crate::engine::writer::FencedStore::new(dyn_store, fence),
             control.clone(),
             Arc::clone(&coverage),
             rx,
@@ -136,6 +148,7 @@ impl Harness {
         let receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
         Self {
             account,
+            fence,
             store,
             coverage,
             control,
@@ -146,7 +159,12 @@ impl Harness {
         }
     }
 
-    fn fusion(&self) -> InventoryFusion {
+    async fn fusion(&self) -> InventoryFusion {
+        let lane = self
+            .store
+            .read_change_lane(&self.account, &scope())
+            .await
+            .unwrap();
         InventoryFusion {
             expected_fence: self.coverage.scope_fence(&scope()),
             account_id: self.account.clone(),
@@ -158,6 +176,7 @@ impl Harness {
                 tokio_util::sync::CancellationToken::new(),
             ),
             generation: self.coverage.next_generation(),
+            lane_generations: lane.generations(),
             adopted: std::sync::Mutex::new(None),
         }
     }
@@ -174,6 +193,7 @@ impl Harness {
                 Checkpoint::Change(cursor(state)),
                 self.coverage.scope_fence(&scope()),
                 &crate::cursor::coverage::LineageClaim::Announcing(Some(generation(G))),
+                None,
             )
             .expect("current lineage admits the live publication")
     }
@@ -226,6 +246,7 @@ async fn an_empty_renumbered_folder_announces_its_generation_and_retires_the_old
 
     let outcome = h
         .fusion()
+        .await
         .run_stream(scope(), empty_walk(H, b"H1"))
         .await
         .expect("walk");
@@ -295,6 +316,176 @@ async fn an_empty_renumbered_folder_announces_its_generation_and_retires_the_old
     );
 }
 
+#[tokio::test]
+async fn ckpt_fusion_deleting_begin_compares_both_classified_lanes() {
+    for lane in crate::PurgeLane::ALL {
+        let (mut h, original) = Harness::seeded().await;
+        let fusion = h.fusion().await;
+        assert!(
+            h.store
+                .retire_lane(
+                    &h.account,
+                    h.fence,
+                    &scope(),
+                    lane,
+                    crate::RetireExpect::Current
+                )
+                .await
+                .expect("retire one lane without moving the coverage fence")
+        );
+        let outcome = fusion
+            .run_stream(scope(), empty_walk(H, b"H1"))
+            .await
+            .expect("walk");
+        assert!(
+            matches!(outcome, FusionOutcome::Invalidated),
+            "{lane:?}: {outcome:?}"
+        );
+        assert_eq!(h.lineage().await, Some(original));
+        assert!(h.drain().iter().all(|event| event.ack_token().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn ckpt_fusion_pages_and_done_use_the_adopted_change_lane() {
+    let (mut h, _) = Harness::seeded().await;
+    let fusion = h.fusion().await;
+    let mut page = bifrost_types::InventoryBatch::try_new(
+        Vec::new(),
+        bifrost_types::PageBoundary::Page,
+        std::time::Duration::ZERO,
+        0,
+        Some(Checkpoint::Change(cursor(b"H1"))),
+        bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+            scope(),
+        )),
+    )
+    .expect("page");
+    page.identity = Some(generation(H));
+    let stream =
+        futures::stream::once(async { InventoryEvent::Batch(page) }).chain(empty_walk(H, b"H2"));
+    let outcome = fusion
+        .run_stream(scope(), Box::pin(stream))
+        .await
+        .expect("walk");
+    assert!(matches!(outcome, FusionOutcome::Established), "{outcome:?}");
+
+    let current = h
+        .store
+        .read_change_lane(&h.account, &scope())
+        .await
+        .unwrap()
+        .generation;
+    assert_ne!(current, fusion.lane_generations.change);
+    let receipts: Vec<_> = h
+        .drain()
+        .into_iter()
+        .filter_map(|event| event.ack_token().cloned())
+        .collect();
+    assert_eq!(receipts.len(), 2, "page and terminal receipts");
+    for receipt in &receipts {
+        assert_eq!(receipt.1.claim.lane_generation, Some(current));
+    }
+
+    assert!(
+        h.store
+            .retire_lane(
+                &h.account,
+                h.fence,
+                &scope(),
+                crate::PurgeLane::Change,
+                crate::RetireExpect::Current
+            )
+            .await
+            .expect("retire the change lane without moving the coverage fence")
+    );
+    let terminal = receipts.into_iter().last().unwrap();
+    let result = h.writer.ack(terminal).await;
+    assert!(
+        matches!(&result, Err(Error::AckStore(error)) if matches!(**error, Error::Superseded)),
+        "{result:?}"
+    );
+    assert!(
+        h.store
+            .get_change_cursor(&h.account, &scope())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn ckpt_live_drive_keeps_fusion_authority_through_cutover() {
+    let (mut h, _) = Harness::seeded().await;
+    let fusion = h.fusion().await;
+    let outcome = fusion
+        .run_stream(scope(), empty_walk(H, b"H1"))
+        .await
+        .expect("walk");
+    assert!(matches!(outcome, FusionOutcome::Established));
+    h.drain();
+
+    // Cutover overlays the live cursor and its authority as one entry.
+    let replacement = CursorRegistry::new();
+    replacement.put_registered(crate::cursor::RegisteredCursor {
+        cursor: cursor(b"H1"),
+        lane_generation: Some(fusion.lane_generations.change),
+    });
+    fusion
+        .cursors
+        .replace_topology_preserving_cursors(&replacement);
+
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Done(Some(Checkpoint::Change(cursor(b"H2"))))]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    for input in [b"H1", b"H2"] {
+        crate::multiplexer::changes::drive_changes_stream(
+            &account,
+            scope(),
+            cursor(input),
+            Arc::clone(&fusion.cursors),
+            Arc::clone(&h.delivery),
+            view.clone(),
+            Some(h.control.clone()),
+            Some(fusion.cursors.drive_generation(&scope())),
+        )
+        .await
+        .expect("live drive");
+    }
+    let receipt = h
+        .drain()
+        .into_iter()
+        .rev()
+        .find_map(|event| event.ack_token().cloned())
+        .expect("live receipt");
+    let current = h
+        .store
+        .read_change_lane(&h.account, &scope())
+        .await
+        .unwrap();
+    assert_ne!(current.generation, fusion.lane_generations.change);
+    assert_eq!(receipt.1.claim.lane_generation, Some(current.generation));
+
+    h.store
+        .retire_lane(
+            &h.account,
+            h.fence,
+            &scope(),
+            crate::PurgeLane::Change,
+            crate::RetireExpect::Generation(current.generation),
+        )
+        .await
+        .expect("retire change lane");
+    let result = h.writer.ack(receipt).await;
+    assert!(
+        matches!(&result, Err(Error::AckStore(error)) if matches!(**error, Error::Superseded)),
+        "{result:?}"
+    );
+}
+
 /// A walk that finds the generation the lineage already names is a
 /// same-identity repair: nothing begins, the lineage id and the completed
 /// backfill survive, and the announcement repeats G, which sweeps nothing.
@@ -303,6 +494,7 @@ async fn a_same_generation_repair_keeps_the_lineage_and_its_rows() {
     let (mut h, l1) = Harness::seeded().await;
     let outcome = h
         .fusion()
+        .await
         .run_stream(scope(), empty_walk(G, b"G5"))
         .await
         .expect("walk");
@@ -326,6 +518,7 @@ async fn a_return_to_an_earlier_generation_does_not_revive_its_writes() {
     for (tag, done) in [(H, b"H1"), (G, b"G9")] {
         let outcome = h
             .fusion()
+            .await
             .run_stream(scope(), empty_walk(tag, done))
             .await
             .expect("walk");
@@ -371,6 +564,7 @@ async fn a_resumed_walk_proves_nothing() {
         let mut account = crate::test_common::StubAccount::new(vec![scope()]);
         account.cursor_identity = Some(classify);
         h.fusion()
+            .await
             .run_stream_with(
                 Some(&account),
                 scope(),
@@ -403,6 +597,7 @@ async fn a_resumed_walk_selecting_another_generation_publishes_nothing() {
     let resumed = cursor(b"G3");
     let outcome = h
         .fusion()
+        .await
         .run_stream_with(
             Some(&account),
             scope(),
@@ -439,6 +634,7 @@ async fn a_resume_never_begins_over_a_present_lineage() {
     let retained = cursor(b"H0");
     let outcome = h
         .fusion()
+        .await
         .run_stream_with(
             Some(&account),
             scope(),
@@ -511,6 +707,7 @@ async fn a_live_drive_announces_its_input_generation_and_stops_after_a_begin() {
             generation(H),
             true,
             h.coverage.scope_fence(&scope()),
+            None,
         )
         .await
         .expect("begin");
@@ -600,6 +797,7 @@ async fn an_account_clear_does_not_stall_a_scope_without_generations() {
                 Checkpoint::Change(crate::test_common::cursor_for(&plain, b"after")),
                 h.coverage.scope_fence(&plain),
                 &crate::cursor::coverage::LineageClaim::Announcing(None),
+                None,
             )
             .is_some(),
         "a scope that never announces must not wait on a lineage read"
@@ -629,7 +827,7 @@ async fn a_failed_walk_hands_back_the_fence_its_begin_minted() {
         scope(),
         bifrost_types::AccountOperation::SyncInventory,
     );
-    let fusion = h.fusion();
+    let fusion = h.fusion().await;
     let before = fusion.expected_fence;
     let outcome = fusion
         .run_stream(
@@ -740,6 +938,7 @@ async fn the_public_page_door_refuses_a_caller_built_retirement() {
                 &plain,
                 event,
                 crate::cursor::CoverageClaim {
+                    lane_generation: None,
                     reports: Vec::new(),
                     generation: h.coverage.next_generation(),
                 },
@@ -913,6 +1112,7 @@ async fn a_page_checkpoint_of_another_generation_is_refused_at_the_page() {
     page.identity = Some(generation(H));
     let outcome = h
         .fusion()
+        .await
         .run_stream_with(
             Some(&account),
             scope(),
@@ -978,6 +1178,7 @@ async fn a_fusion_checkpoint_naming_another_scope_is_refused_before_anything() {
         };
         let outcome = h
             .fusion()
+            .await
             .run_stream(scope(), Box::pin(futures::stream::iter(vec![event])))
             .await
             .expect("walk");
@@ -1108,6 +1309,7 @@ async fn the_public_page_door_refuses_a_checkpoint_of_another_scope() {
                     under,
                     event,
                     crate::cursor::CoverageClaim {
+                        lane_generation: None,
                         reports: Vec::new(),
                         generation: h.coverage.next_generation(),
                     },
@@ -1168,9 +1370,9 @@ async fn the_writer_mirrors_the_lineage_it_reads_and_begins() {
     h.writer.load_lineage(scope()).await.expect("read");
     assert_eq!(h.coverage.lineage(&scope()), Some(LineageGate::Present(l1)));
     let fence = h.coverage.scope_fence(&scope());
-    let (l2, minted) = h
+    let (l2, minted, _) = h
         .writer
-        .begin_lineage(scope(), generation(H), true, fence)
+        .begin_lineage(scope(), generation(H), true, fence, None)
         .await
         .expect("begin");
     assert_ne!(minted, fence, "a begin moves the fence its owner adopts");
@@ -1179,7 +1381,7 @@ async fn the_writer_mirrors_the_lineage_it_reads_and_begins() {
     // hands back no fence: it never opened, so it moved nothing.
     assert!(matches!(
         h.writer
-            .begin_lineage(scope(), generation(G), true, fence)
+            .begin_lineage(scope(), generation(G), true, fence, None)
             .await,
         Err(crate::engine::writer::BeginFailure {
             error: Error::Superseded,

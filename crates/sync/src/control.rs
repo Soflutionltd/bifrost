@@ -106,12 +106,15 @@ struct SyncControlInner {
     /// registrations, supersession, lag abandonment and retirement, in
     /// one place under one lock. At most one boundary per publication stream (a
     /// scope's changes stream, or one backfill partition of a scope).
-    /// Every entry leaves through `record_publication` (acked and
+    /// Every entry leaves through `release_acknowledged` (acked and
     /// durable), `retire_publication` (ack processed but not durable,
     /// or never delivered), abandonment after a subscriber lag, or
     /// supersession by a newer broadcast in the same stream - so an
     /// unacked batch can never wedge boundary waiters indefinitely.
     publications: Arc<crate::cursor::PendingCoverage>,
+    retirements: crate::cursor::retirements::LaneRetirements,
+    // A retained control must not keep the attachment's store alive.
+    retirement_store: std::sync::OnceLock<std::sync::Weak<crate::engine::writer::FencedStore>>,
     priority: watch::Sender<Priority>,
     bandwidth_cap: watch::Sender<Option<bifrost_types::BandwidthCap>>,
     bandwidth_observed: AtomicU64,
@@ -132,6 +135,40 @@ impl SyncControl {
             bandwidth_cap,
             Arc::new(crate::cursor::PendingCoverage::new()),
         )
+    }
+
+    pub(crate) fn lane_retirements(&self) -> &crate::cursor::retirements::LaneRetirements {
+        &self.inner.retirements
+    }
+
+    pub(crate) fn bind_retirement_store(&self, store: &Arc<crate::engine::writer::FencedStore>) {
+        assert!(
+            self.inner
+                .retirement_store
+                .set(Arc::downgrade(store))
+                .is_ok()
+        );
+    }
+
+    pub(crate) async fn retire_at_ingress(
+        &self,
+        scopes: &[bifrost_types::CursorScope],
+        lanes: &[crate::PurgeLane],
+    ) -> Option<crate::RetirementOp> {
+        let store = self.inner.retirement_store.get()?.upgrade()?;
+        if scopes.is_empty() {
+            return None;
+        }
+        let registry = self.lane_retirements();
+        let op = registry.post_ingress(self, store.fence(), scopes, lanes);
+        if store
+            .invalidate_scope(&self.inner.account, op, scopes, lanes)
+            .await
+            .is_ok()
+        {
+            registry.landed(op);
+        }
+        Some(op)
     }
 
     pub(crate) fn publication_ledger(&self) -> Arc<crate::cursor::PendingCoverage> {
@@ -163,6 +200,8 @@ impl SyncControl {
                 generation: AtomicU64::new(0),
                 active: AtomicU64::new(0),
                 publications,
+                retirements: Default::default(),
+                retirement_store: Default::default(),
                 priority,
                 bandwidth_cap,
                 bandwidth_observed: AtomicU64::new(0),
@@ -312,7 +351,7 @@ impl SyncControl {
     /// refreshes the latest durable snapshot.
     ///
     /// Value-identified form, for a caller that holds only a
-    /// checkpoint. Engine paths call `record_publication` instead:
+    /// checkpoint. The writer releases by publication identity:
     /// equal checkpoint VALUES legitimately describe different
     /// publications, so a value search can release a boundary that
     /// belongs to a different, still in-flight broadcast.
@@ -328,32 +367,10 @@ impl SyncControl {
         self.publish_boundary_progress();
     }
 
-    /// Engine-side hook called after the checkpoint store COMMITTED a
-    /// consumer ack's write, identifying the broadcast by PUBLICATION.
-    ///
-    /// Release is by publication identity, never by supersession key:
-    /// acking an older checkpoint says nothing about a newer
-    /// outstanding one on the same scope, and claiming otherwise would
-    /// report a safe boundary the consumer has not actually reached.
-    /// Supersession in `register` is what keeps the set bounded.
-    ///
-    /// The snapshot moves BEFORE the release, so a waiter that observes the
-    /// quiescence this release makes possible already reads the write.
-    pub(crate) async fn record_publication(
-        &self,
-        publication: crate::cursor::AckToken,
-        checkpoint: Checkpoint,
-    ) {
-        self.announce_durable(checkpoint);
-        self.release_replayed(publication);
-    }
-
-    /// Release a broadcast whose acknowledgement wrote nothing because an
-    /// earlier acknowledgement of the same publication already did
-    /// (`AlreadyPersisted`). The durable snapshot is NOT touched: the lane
-    /// may have committed a later write since, and replaying this one into
-    /// the snapshot would report a row the store no longer holds.
-    pub(crate) fn release_replayed(&self, publication: crate::cursor::AckToken) {
+    /// Release the exact acknowledged publication and wake boundary waiters.
+    /// The writer publishes any current committed snapshot before this release.
+    /// A replay leaves the snapshot as it was.
+    pub(crate) fn release_acknowledged(&self, publication: crate::cursor::AckToken) {
         self.inner.publications.acknowledge_publication(publication);
         self.publish_boundary_progress();
     }
@@ -371,7 +388,7 @@ impl SyncControl {
     ///
     /// Only the checkpoints field is written, so this never races a
     /// quiescence publication into an older generation or flag.
-    fn announce_durable(&self, checkpoint: Checkpoint) {
+    pub(crate) fn announce_durable(&self, checkpoint: Checkpoint) {
         let mut durable = self
             .inner
             .durable
@@ -476,7 +493,7 @@ impl SyncControl {
     ///
     /// Called BEFORE broadcasting the batch. Quiescence cannot satisfy
     /// a boundary waiter until a matching consumer ack reaches
-    /// `record_publication`, or the broadcast is retired as never-acked.
+    /// `release_acknowledged`, or the broadcast is retired as never-acked.
     /// A newer broadcast in the same LANE supersedes the older one and
     /// folds its claim in, so the set is bounded by the account's scope
     /// and partition count rather than by how many batches a consumer
@@ -517,10 +534,12 @@ impl SyncControl {
         checkpoint: Checkpoint,
         walk_watermark: crate::cursor::UndeliveredMark,
         expected_fence: crate::cursor::ScopeFence,
+        lane_generation: Option<crate::LaneGeneration>,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
         self.inner.publications.register_if_fence(
             checkpoint,
             crate::cursor::CoverageClaim {
+                lane_generation,
                 reports: Vec::new(),
                 generation: crate::cursor::PendingCoverage::initial_generation(),
             },
@@ -544,6 +563,7 @@ impl SyncControl {
         checkpoint: Checkpoint,
         expected_fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
+        lane_generation: Option<crate::LaneGeneration>,
     ) -> Option<crate::cursor::AckToken> {
         let generation = self.inner.publications.next_generation();
         self.inner
@@ -551,6 +571,7 @@ impl SyncControl {
             .register_if_fence(
                 checkpoint,
                 crate::cursor::CoverageClaim {
+                    lane_generation,
                     reports: Vec::new(),
                     generation,
                 },
@@ -569,12 +590,22 @@ impl SyncControl {
         &self,
         checkpoint: Checkpoint,
     ) -> crate::cursor::AckToken {
+        self.publish_checkpoint_with_test_generation(checkpoint, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_checkpoint_with_test_generation(
+        &self,
+        checkpoint: Checkpoint,
+        lane_generation: Option<crate::LaneGeneration>,
+    ) -> crate::cursor::AckToken {
         // A report-less publication still takes its generation from the
         // coverage owner, never from a bare integer.
         let generation = self.inner.publications.next_generation();
         self.inner.publications.register(
             checkpoint,
             crate::cursor::CoverageClaim {
+                lane_generation,
                 reports: Vec::new(),
                 generation,
             },
@@ -618,7 +649,7 @@ impl SyncControl {
     ///
     /// Retiring an entry whose batch is still in the ring is safe: the
     /// consumer will still receive it and may still ack it, and an ack the
-    /// writer commits (`record_publication`) advances the durable snapshot
+    /// writer commits (`announce_durable`) advances the durable snapshot
     /// for a checkpoint it no longer tracks as pending, releasing nothing.
     /// The cost is that a
     /// `pause` between the lag and that ack reports the previous
@@ -1320,12 +1351,10 @@ mod tests {
         let account_publication = control.expect_checkpoint(account_checkpoint.clone());
         let type_publication = control.expect_checkpoint(type_checkpoint.clone());
 
-        control
-            .record_publication(account_publication, account_checkpoint.clone())
-            .await;
-        control
-            .record_publication(type_publication, type_checkpoint.clone())
-            .await;
+        control.announce_durable(account_checkpoint.clone());
+        control.release_acknowledged(account_publication);
+        control.announce_durable(type_checkpoint.clone());
+        control.release_acknowledged(type_publication);
 
         let boundary = control.pause().await.expect("pause");
         assert_eq!(boundary.checkpoints().len(), 2);
@@ -1346,10 +1375,10 @@ mod tests {
         let older_publication = control.expect_checkpoint(older.clone());
         let newer_publication = control.expect_checkpoint(newer.clone());
 
-        control.record_publication(newer_publication, newer).await;
-        control
-            .record_publication(older_publication, older.clone())
-            .await;
+        control.announce_durable(newer);
+        control.release_acknowledged(newer_publication);
+        control.announce_durable(older.clone());
+        control.release_acknowledged(older_publication);
 
         assert_eq!(control.pause().await.expect("pause"), durable(older));
     }
@@ -1365,10 +1394,9 @@ mod tests {
         let replayed_publication = control.expect_checkpoint(replayed);
         let committed_publication = control.expect_checkpoint(committed.clone());
 
-        control
-            .record_publication(committed_publication, committed.clone())
-            .await;
-        control.release_replayed(replayed_publication);
+        control.announce_durable(committed.clone());
+        control.release_acknowledged(committed_publication);
+        control.release_acknowledged(replayed_publication);
 
         assert_eq!(pending_len(&control), 0);
         assert_eq!(control.pause().await.expect("pause"), durable(committed));

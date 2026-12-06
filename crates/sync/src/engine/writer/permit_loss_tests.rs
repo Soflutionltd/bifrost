@@ -31,6 +31,7 @@ fn backfill_row(scope: &CursorScope, partition: &[u8]) -> BackfillCheckpoint {
 
 struct Harness {
     account: AccountId,
+    fence: crate::AttachmentFence,
     store: Arc<InMemoryCheckpointStore>,
     coverage: Arc<PendingCoverage>,
     writer: WriterHandle,
@@ -41,9 +42,19 @@ struct Harness {
     ),
 }
 
-fn harness() -> Harness {
+async fn harness(seed: Option<BackfillCheckpoint>) -> Harness {
     let account = AccountId("permit-loss".into());
     let store = Arc::new(InMemoryCheckpointStore::new());
+    let fence = store
+        .claim_attachment(&account)
+        .await
+        .expect("claim ownership");
+    if let Some(seed) = seed {
+        store
+            .put_backfill(&account, fence, seed)
+            .await
+            .expect("row seeded");
+    }
     let dyn_store: Arc<crate::cursor::DynCheckpointStore> =
         Arc::clone(&store) as Arc<crate::cursor::DynCheckpointStore>;
     let coverage = Arc::new(PendingCoverage::new());
@@ -60,13 +71,14 @@ fn harness() -> Harness {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     tokio::spawn(crate::engine::ack_writer(
         account.clone(),
-        dyn_store,
+        super::FencedStore::new(dyn_store, fence),
         control,
         Arc::clone(&coverage),
         rx,
     ));
     Harness {
         account,
+        fence,
         store,
         coverage,
         writer: WriterHandle::new(tx),
@@ -83,12 +95,8 @@ fn harness() -> Harness {
 /// `issue_backfill_permit` answers the seeded row.
 #[tokio::test]
 async fn a_permit_issued_after_a_loss_does_not_resume_past_it() {
-    let h = harness();
     let scope = folder("inbox");
-    h.store
-        .put_backfill(&h.account, backfill_row(&scope, b"past-the-hole"))
-        .await
-        .expect("row seeded");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
     h.coverage.note_undelivered(&scope, 1);
 
     let refused = h.writer.issue_backfill_permit(scope.clone()).await;
@@ -128,13 +136,9 @@ async fn a_permit_issued_after_a_loss_does_not_resume_past_it() {
 /// writes the attempt's row.
 #[tokio::test]
 async fn a_persist_after_a_later_loss_is_superseded() {
-    let h = harness();
     let scope = folder("inbox");
     let row = backfill_row(&scope, b"page");
-    h.store
-        .put_backfill(&h.account, row.clone())
-        .await
-        .expect("row seeded");
+    let h = harness(Some(row.clone())).await;
     let (permit, resume) = h
         .writer
         .issue_backfill_permit(scope.clone())
@@ -155,5 +159,91 @@ async fn a_persist_after_a_later_loss_is_superseded() {
             .expect("read"),
         Some(row),
         "nothing was written"
+    );
+}
+
+#[tokio::test]
+async fn a_permit_cannot_advance_a_durably_retired_lane_before_writer_dispatch() {
+    let scope = folder("inbox");
+    let row = backfill_row(&scope, b"first-attempt");
+    let h = harness(Some(row.clone())).await;
+    let (old, resume) = h.writer.issue_backfill_permit(scope.clone()).await.unwrap();
+    assert_eq!(resume, Some(row));
+
+    // Retire at the store without dispatching a reset to the writer. The
+    // writer's local permit counter and the attachment fence still match.
+    h.store
+        .invalidate_scope(
+            &h.account,
+            h.fence,
+            crate::RetirementOp::new(h.fence, 1),
+            std::slice::from_ref(&scope),
+            &[crate::PurgeLane::Backfill],
+        )
+        .await
+        .unwrap();
+    let (fresh, resume) = h.writer.issue_backfill_permit(scope.clone()).await.unwrap();
+    assert!(resume.is_none());
+
+    let current = backfill_row(&scope, b"replacement-attempt");
+    assert_eq!(
+        h.writer
+            .persist_backfill(fresh, current.clone())
+            .await
+            .unwrap(),
+        crate::AckOutcome::Durable,
+    );
+    let stale_completion = backfill_row(&scope, b"complete:v2");
+    assert!(matches!(
+        h.writer.persist_backfill(old, stale_completion).await,
+        Err(Error::Superseded),
+    ));
+    assert_eq!(
+        h.store.get_backfill(&h.account, &scope).await.unwrap(),
+        Some(current)
+    );
+}
+
+#[tokio::test]
+async fn completion_evidence_does_not_follow_a_retired_backfill_generation() {
+    let scope = folder("inbox");
+    let h = harness(None).await;
+    let (permit, resume) = h.writer.issue_backfill_permit(scope.clone()).await.unwrap();
+    assert!(resume.is_none());
+    let completion = backfill_row(&scope, b"complete:v2");
+    assert_eq!(
+        h.writer
+            .persist_backfill(permit, completion.clone())
+            .await
+            .unwrap(),
+        crate::AckOutcome::Durable,
+    );
+    assert_eq!(
+        h.writer.get_backfill(scope.clone()).await.unwrap(),
+        Some(completion),
+    );
+
+    // Ingress can retire the lane while the writer still remembers completion.
+    h.store
+        .invalidate_scope(
+            &h.account,
+            h.fence,
+            crate::RetirementOp::new(h.fence, 1),
+            std::slice::from_ref(&scope),
+            &[crate::PurgeLane::Backfill],
+        )
+        .await
+        .unwrap();
+    let (permit, resume) = h.writer.issue_backfill_permit(scope.clone()).await.unwrap();
+    assert!(
+        resume.is_none(),
+        "the replacement lane must start a fresh walk"
+    );
+    assert_eq!(
+        h.writer
+            .persist_backfill(permit, backfill_row(&scope, b"replacement"))
+            .await
+            .unwrap(),
+        crate::AckOutcome::Durable,
     );
 }

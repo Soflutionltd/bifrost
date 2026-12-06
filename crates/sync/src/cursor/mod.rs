@@ -18,6 +18,7 @@ mod establishment;
 pub mod ledger;
 pub mod ledger_envelope;
 pub mod lineage;
+pub(crate) mod retirements;
 pub mod store;
 
 use std::collections::HashMap;
@@ -49,8 +50,9 @@ pub use ledger_envelope::{
 };
 pub use lineage::{LineageId, ScopeLineage};
 pub use store::{
-    CheckpointStore, CheckpointTransition, DynCheckpointStore, InMemoryCheckpointStore,
-    LineageBegin,
+    AttachmentFence, ChangeLaneRead, ChangeRowIdentity, ChangeRowMetadata, CheckpointStore,
+    CheckpointTransition, DynCheckpointStore, InMemoryCheckpointStore, LaneGeneration, LaneRead,
+    LineageBegin, RetireExpect, RetirementOp, RowTag, ScopeGenerations,
 };
 
 /// In-memory cursor registry. Holds the latest known `ChangeCursor`
@@ -59,7 +61,7 @@ pub use store::{
 /// uses the side index to enumerate `scopes_for_hint`).
 #[derive(Debug, Default, Clone)]
 struct RegistryState {
-    cursors: HashMap<CursorScope, ChangeCursor>,
+    cursors: HashMap<CursorScope, RegisteredCursor>,
     membership_index: HashMap<MembershipScope, Vec<CursorScope>>,
     incarnations: HashMap<CursorScope, ScopeIncarnation>,
     /// Per-scope publication fence, bumped by `delete`. Kept separate
@@ -99,6 +101,12 @@ struct RegistryState {
     /// cursor of its shape is registered, and an establishment raised under an
     /// earlier model can still be outstanding after a reattach.
     reach: ScopeShapes,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredCursor {
+    pub(crate) cursor: ChangeCursor,
+    pub(crate) lane_generation: Option<LaneGeneration>,
 }
 
 pub(crate) use bifrost_types::ScopeShapes;
@@ -221,12 +229,17 @@ impl CursorRegistry {
 
     /// Insert only while `admit` holds, evaluated under the registry write lock.
     /// Lock order is registry then coverage, as for live drive publication.
-    pub(crate) fn put_if(&self, cursor: ChangeCursor, admit: impl FnOnce() -> bool) -> bool {
+    pub(crate) fn put_if(
+        &self,
+        cursor: ChangeCursor,
+        lane_generation: LaneGeneration,
+        admit: impl FnOnce() -> bool,
+    ) -> bool {
         let mut guard = self.state.write().expect("poisoned");
         if !admit() {
             return false;
         }
-        self.put_locked(&mut guard, cursor);
+        self.put_locked(&mut guard, cursor, Some(lane_generation));
         true
     }
 
@@ -265,11 +278,34 @@ impl CursorRegistry {
     /// knows how to recover from at the seams. Aborting the process for it
     /// would trade a recoverable resync for an outage.
     pub fn put(&self, cursor: ChangeCursor) {
-        let mut guard = self.state.write().expect("poisoned");
-        self.put_locked(&mut guard, cursor);
+        self.put_registered(RegisteredCursor {
+            cursor,
+            lane_generation: None,
+        });
     }
 
-    fn put_locked(&self, guard: &mut RegistryState, cursor: ChangeCursor) {
+    /// [`Self::put`] carrying the change-lane generation `cursor` was read or
+    /// established under, from the same read. A live drive stamps it onto the
+    /// positions it publishes; a position published from a value-only entry
+    /// carries no lane authority and is not made durable.
+    pub fn put_with_generation(&self, cursor: ChangeCursor, lane_generation: LaneGeneration) {
+        self.put_registered(RegisteredCursor {
+            cursor,
+            lane_generation: Some(lane_generation),
+        });
+    }
+
+    pub(crate) fn put_registered(&self, registered: RegisteredCursor) {
+        let mut guard = self.state.write().expect("poisoned");
+        self.put_locked(&mut guard, registered.cursor, registered.lane_generation);
+    }
+
+    fn put_locked(
+        &self,
+        guard: &mut RegistryState,
+        cursor: ChangeCursor,
+        lane_generation: Option<LaneGeneration>,
+    ) {
         debug_assert!(
             cursor.validate_envelope().is_ok(),
             "CursorRegistry received an unsupported ChangeCursor envelope version"
@@ -287,7 +323,13 @@ impl CursorRegistry {
                 .scope_cancels
                 .insert(cursor.scope.clone(), CancellationToken::new());
         }
-        guard.cursors.insert(cursor.scope.clone(), cursor);
+        guard.cursors.insert(
+            cursor.scope.clone(),
+            RegisteredCursor {
+                cursor,
+                lane_generation,
+            },
+        );
     }
 
     /// Record the scopes an account's discovery advertised as shapes of the
@@ -326,7 +368,7 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor);
+            self.put_locked(&mut guard, cursor, None);
         }
         Some(result)
     }
@@ -380,8 +422,16 @@ impl CursorRegistry {
     /// Read a snapshot of the cursor for a scope.
     #[must_use]
     pub fn snapshot(&self, scope: &CursorScope) -> Option<ChangeCursor> {
-        let guard = self.state.read().expect("poisoned");
-        guard.cursors.get(scope).cloned()
+        self.snapshot_registered(scope).map(|entry| entry.cursor)
+    }
+
+    pub(crate) fn snapshot_registered(&self, scope: &CursorScope) -> Option<RegisteredCursor> {
+        self.state
+            .read()
+            .expect("poisoned")
+            .cursors
+            .get(scope)
+            .cloned()
     }
 
     /// Register a membership -> cursor-scope edge. Called when the
@@ -666,7 +716,7 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor);
+            self.put_locked(&mut guard, cursor, None);
         }
         Some(result)
     }
@@ -677,7 +727,7 @@ impl CursorRegistry {
     /// consumer was sent would skip its changes.
     pub(crate) fn publish_if_drive_generation_gated<R>(
         &self,
-        cursor: Option<ChangeCursor>,
+        cursor: Option<RegisteredCursor>,
         scope: &CursorScope,
         generation: DriveGeneration,
         publish: impl FnOnce() -> Option<R>,
@@ -701,7 +751,7 @@ impl CursorRegistry {
         if result.is_some()
             && let Some(cursor) = cursor
         {
-            self.put_locked(&mut guard, cursor);
+            self.put_locked(&mut guard, cursor.cursor, cursor.lane_generation);
         }
         Some(result)
     }
@@ -761,7 +811,7 @@ impl CursorRegistry {
             "every registered cursor carries a liveness token"
         );
         let generation = guard.drive_generation();
-        let driving = drive(cursor, generation);
+        let driving = drive(cursor.cursor, generation);
         let Some(cancel) = cancel else {
             return Some(driving.await);
         };

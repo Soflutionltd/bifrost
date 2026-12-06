@@ -35,6 +35,11 @@
 //! - `(lineage key, attempts u32, exhausted u8)` rows, the per-lineage retry
 //!   budgets (since version 3).
 //!
+//! Version 24 adds two counted retirement tables after the bare purge
+//! tables, backfill first. Each row is a length-prefixed scope, a u64
+//! attachment epoch and a u64 sequence. Earlier versions owe no retirement
+//! ops.
+//!
 //! Version 15 may append a `u32` reason count and `(record kind u8, key bytes,
 //! reason tag u8)` rows. This table is omitted when every reason is unknown.
 //! The payload must be consumed exactly; trailing bytes are refused.
@@ -140,7 +145,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // as one observation at its stored stamp. Unsupported reasons for entries
 // move to record 2, keyed by entry and observation position.
 // Version 23 adds the IdentityListingTooLarge unsupported-reason tag (19).
-pub const LEDGER_ENVELOPE_VERSION: u32 = 23;
+// Version 24 adds the per-lane retirement op tables before optional reasons.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 24;
+const RETIREMENT_OPS_VERSION: u32 = 24;
 /// First ledger version whose reason table may carry tag 19.
 const IDENTITY_LISTING_REASON_VERSION: u32 = 23;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VOCABULARY_VERSION);
@@ -287,6 +294,17 @@ fn encode_ledger_layout(
         write_count(&mut out, purges.len(), "purges owed");
         for scope in purges {
             write_bytes(&mut out, &encode_scope(scope));
+        }
+    }
+    if !single_domain {
+        for lane in crate::PurgeLane::ALL {
+            let owed = ledger.retirements_owed(lane);
+            write_count(&mut out, owed.len(), "retirements owed");
+            for (scope, op) in owed {
+                write_bytes(&mut out, &encode_scope(scope));
+                out.extend_from_slice(&op.epoch().to_le_bytes());
+                out.extend_from_slice(&op.sequence().to_le_bytes());
+            }
         }
     }
     // Optional v15 extension, keyed by record identity so historical digest
@@ -458,6 +476,23 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
         backfill_purges_owed.clone()
     };
 
+    let mut retirements = Vec::new();
+    if version >= RETIREMENT_OPS_VERSION {
+        for lane in crate::PurgeLane::ALL {
+            let count = reader.u32()?;
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..count {
+                let scope = decode_scope(&reader.bytes()?)?;
+                if !seen.insert(scope.clone()) {
+                    return Err(duplicate("retirement owed"));
+                }
+                let fence = crate::AttachmentFence::new(reader.u64()?);
+                let op = crate::RetirementOp::new(fence, reader.u64()?);
+                retirements.push((scope, lane, op));
+            }
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -521,7 +556,7 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
-    let ledger = migrate_ledger(
+    let mut ledger = migrate_ledger(
         version,
         DebtLedger::from_parts(
             entries,
@@ -533,6 +568,9 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
             change_purges_owed,
         ),
     );
+    for (scope, lane, op) in retirements {
+        ledger.owe_retirement(scope, lane, op);
+    }
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1080,6 +1118,44 @@ mod tests {
         assert!(restored.is_empty());
         assert_eq!(restored.entries().count(), 0);
         assert_eq!(restored.barriers().count(), 0);
+    }
+
+    #[test]
+    fn ckpt_retirement_ops_round_trip_and_survive_bare_purge_cleanup() {
+        use crate::{AttachmentFence, PurgeLane, RetirementOp};
+        let scope = CursorScope::Account;
+        let older = RetirementOp::new(AttachmentFence::new(4), 12);
+        let newer = RetirementOp::new(AttachmentFence::new(5), 1);
+        let mut ledger =
+            refusal_ledger(Some(bifrost_types::UnsupportedReason::ForeignScheduledSend));
+        ledger.owe_deletion_purge(&scope);
+        ledger.owe_retirement(scope.clone(), PurgeLane::Backfill, older);
+        ledger.owe_retirement(scope.clone(), PurgeLane::Change, newer);
+        ledger.owe_retirement(scope.clone(), PurgeLane::Change, older);
+        let encoded = encode_ledger(&ledger);
+        let mut restored = decode_ledger(&encoded).expect("retirement ops decode");
+        assert_eq!(encode_ledger(&restored), encoded);
+        restored.settle_retirement(&scope, PurgeLane::Change, older);
+        restored.settle_purge(&scope, PurgeLane::Change);
+        restored.forget_cleared_rows();
+        assert_eq!(
+            restored.retirements_owed(PurgeLane::Backfill),
+            &[(scope.clone(), older)]
+        );
+        assert_eq!(
+            restored.retirements_owed(PurgeLane::Change),
+            &[(scope, newer)]
+        );
+    }
+
+    #[test]
+    fn ckpt_v23_ledger_reads_without_retirement_ops() {
+        let bytes = [
+            0xB6, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let ledger = decode_ledger(&bytes).expect("a version-23 ledger decodes");
+        assert!(ledger.is_empty());
     }
 
     /// An owed deletion purge outlives the attachment, so it must outlive the

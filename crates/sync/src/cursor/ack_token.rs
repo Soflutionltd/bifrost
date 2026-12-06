@@ -29,6 +29,7 @@ const V2: u8 = 2;
 const V3: u8 = 3;
 const V4: u8 = 4;
 const V5: u8 = 5;
+const V6: u8 = 6;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -122,7 +123,7 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V5);
+    out.push(V6);
     out.push(key.id);
     encode_body(&mut out, token);
     match token.1.lineage {
@@ -137,6 +138,14 @@ pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
         Some(issuer) => {
             out.push(1);
             out.extend_from_slice(&issuer.to_le_bytes());
+        }
+    }
+    match token.1.claim.lane_generation {
+        None => out.push(0),
+        Some(generation) => {
+            out.push(1);
+            out.extend_from_slice(&generation.account_reset.to_le_bytes());
+            out.extend_from_slice(&generation.lane.to_le_bytes());
         }
     }
     let tag = authenticate(&key.secret, &out);
@@ -218,7 +227,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     }
     let version = reader.byte()?;
     match version {
-        V3 | V4 | V5 => {
+        V3 | V4 | V5 | V6 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -240,7 +249,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
         }
         _ => return Err(Error::SchemaIncompatible),
     }
-    decode_body(reader, version >= V4, version >= V5)
+    decode_body(reader, version)
 }
 
 fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
@@ -252,11 +261,7 @@ fn tag_matches(secret: &[u8; 32], payload: &[u8], supplied: &[u8]) -> bool {
         == 0
 }
 
-fn decode_body(
-    mut reader: Reader<'_>,
-    carries_lineage: bool,
-    carries_issuer: bool,
-) -> Result<AckToken, Error> {
+fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
     let account = match reader.byte()? {
         0 => None,
         1 => Some(bifrost_types::AccountId(
@@ -281,7 +286,7 @@ fn decode_body(
     for _ in 0..count {
         reports.push(decode_ledger(reader.blob()?)?);
     }
-    let lineage = if carries_lineage {
+    let lineage = if version >= V4 {
         match reader.byte()? {
             0 => None,
             1 => Some(crate::cursor::LineageId(
@@ -292,12 +297,24 @@ fn decode_body(
     } else {
         None
     };
-    let issuer = if carries_issuer {
+    let issuer = if version >= V5 {
         match reader.byte()? {
             0 => None,
             1 => Some(u128::from_le_bytes(
                 reader.take(16)?.try_into().map_err(|_| invalid())?,
             )),
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
+    let lane_generation = if version >= V6 {
+        match reader.byte()? {
+            0 => None,
+            1 => Some(crate::LaneGeneration {
+                account_reset: reader.u64()?,
+                lane: reader.u64()?,
+            }),
             _ => return Err(invalid()),
         }
     } else {
@@ -312,6 +329,7 @@ fn decode_body(
             account,
             checkpoint,
             claim: CoverageClaim {
+                lane_generation,
                 reports: Vec::new(),
                 generation,
             },
@@ -456,6 +474,7 @@ mod tests {
         let token = issuing.register(
             checkpoint(b"saved"),
             CoverageClaim {
+                lane_generation: None,
                 reports: reports
                     .iter()
                     .map(|report| crate::cursor::coverage::StampedReport {

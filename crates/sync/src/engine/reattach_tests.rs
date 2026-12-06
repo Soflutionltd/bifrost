@@ -67,11 +67,33 @@ impl Fixture {
         .await
     }
     async fn with_config(factory: Arc<dyn AccountFactory>, config: crate::EngineConfig) -> Self {
+        Self::with_seed(factory, config, []).await
+    }
+    async fn with_seed(
+        factory: Arc<dyn AccountFactory>,
+        config: crate::EngineConfig,
+        cursors: impl IntoIterator<Item = bifrost_types::ChangeCursor>,
+    ) -> Self {
         let engine = SyncEngine::builder()
             .config(config)
             .build()
             .expect("engine");
         let id = AccountId("repair".into());
+        let mut cursors = cursors.into_iter().peekable();
+        if cursors.peek().is_some() {
+            let fence = engine
+                .checkpoints
+                .claim_attachment(&id)
+                .await
+                .expect("seed ownership");
+            for cursor in cursors {
+                engine
+                    .checkpoints
+                    .put_change_cursor(&id, fence, cursor)
+                    .await
+                    .expect("seed cursor");
+            }
+        }
         engine.attach(id.clone(), factory).await.expect("attach");
         let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
         Self { engine, slot, id }
@@ -622,7 +644,13 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
     // whole 300s allowance on its own to exhaust it.
     fixture.hold(if exhaust { 350 } else { 20 });
     let stored = stored_inventory.then(|| common::cursor_for(&SCOPE, b"inventory"));
-    done.send(Ok(stored)).expect("answer cursor read");
+    done.send(Ok(crate::ChangeLaneRead {
+        backfill_generation: crate::LaneGeneration::default(),
+        row_tag: None,
+        generation: crate::LaneGeneration::default(),
+        checkpoint: stored,
+    }))
+    .expect("answer cursor read");
     tokio::select! { biased; _ = &mut establish => panic!("writer response bypassed new hold"), () = turns() => {} }
     assert_eq!(calls(&account), 0);
     assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
@@ -698,7 +726,13 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         claim_for,
         Some(crate::engine::writer::ReattachClaim::for_test(44))
     );
-    done.send(Ok(Some(invalid))).expect("answer cursor read");
+    done.send(Ok(crate::ChangeLaneRead {
+        backfill_generation: crate::LaneGeneration::default(),
+        row_tag: None,
+        generation: crate::LaneGeneration::default(),
+        checkpoint: Some(invalid),
+    }))
+    .expect("answer cursor read");
 
     let result = establish.await;
     let Err(Error::Account(error)) = result else {
@@ -1340,14 +1374,13 @@ async fn a_deferred_walk_recovery_is_stamped_with_the_incarnation_it_walked() {
 #[tokio::test(start_paused = true)]
 async fn a_declined_schema_reset_keeps_the_scopes_it_owes() {
     let account = Arc::new(account());
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![account]))).await;
     let seeded = CursorScope::Type(ObjectType::Contact);
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, common::cursor_for(&seeded, b"seeded"))
-        .await
-        .expect("seed");
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![account])),
+        crate::EngineConfig::default(),
+        [common::cursor_for(&seeded, b"seeded")],
+    )
+    .await;
     fixture.slot.control.pause().await.expect("pause");
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
@@ -1441,9 +1474,8 @@ async fn a_parked_schema_reset_after_a_completed_one_only_establishes() {
     .await;
     let absent = CursorScope::Type(ObjectType::Contact);
     fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, common::cursor_for(&absent, b"preserve"))
+        .writer()
+        .persist_established(common::cursor_for(&absent, b"preserve"))
         .await
         .expect("seed");
     let writer = fixture.writer();
@@ -1732,25 +1764,18 @@ async fn detach_closes_control_streams_with_a_retained_slot_and_control_clone() 
 
 #[tokio::test]
 async fn a_created_scope_classifies_a_preexisting_row_before_deleting_it() {
-    let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
-        account(),
-    )])))
-    .await;
     let sibling = CursorScope::Type(ObjectType::Contact);
     let mut unreadable = common::cursor_for(&SCOPE, b"unreadable");
     unreadable.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, unreadable)
-        .await
-        .expect("seed");
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, common::cursor_for(&sibling, b"old sibling"))
-        .await
-        .expect("seed sibling");
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![Arc::new(account())])),
+        crate::EngineConfig {
+            detach_timeout: Duration::from_secs(3600),
+            ..crate::EngineConfig::default()
+        },
+        [unreadable, common::cursor_for(&sibling, b"old sibling")],
+    )
+    .await;
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
     let epoch = ctx.cursors.lifecycle_epoch(&SCOPE);
@@ -1789,10 +1814,8 @@ async fn queued_schema_directives_share_one_account_reset() {
     );
     handle_account_error(&ctx, None, error.clone()).await;
     let sibling = CursorScope::Type(ObjectType::Contact);
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, common::cursor_for(&sibling, b"post reset"))
+    writer
+        .persist_established(common::cursor_for(&sibling, b"post reset"))
         .await
         .expect("seed post-reset row");
     handle_account_error(&ctx, None, error).await;
@@ -1828,7 +1851,7 @@ async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
     handle_schema_incompatible(&ctx, HashMap::new()).await;
     let checkpoint = bifrost_types::BackfillCheckpoint {
         scope: SCOPE,
-        partition: crate::backfill::partitioner::completion_partition(),
+        partition: bifrost_types::Partition(b"page:0:10".to_vec()),
         progress_marker: None,
         progress: bifrost_types::BackfillProgress {
             items_done: 0,
@@ -1836,12 +1859,17 @@ async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
         },
         envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
     };
-    fixture
-        .engine
-        .checkpoints
-        .put_backfill(&fixture.id, checkpoint.clone())
+    let (permit, _) = writer
+        .issue_backfill_permit(SCOPE)
         .await
-        .expect("new walk");
+        .expect("fresh walk permit");
+    assert_eq!(
+        writer
+            .persist_backfill(permit, checkpoint.clone())
+            .await
+            .expect("new walk"),
+        crate::AckOutcome::Durable
+    );
     drop(lock);
     drop(writer);
     fixture.detach_promptly().await;
@@ -1922,18 +1950,14 @@ async fn a_standalone_backfill_helper_does_not_keep_its_writer_alive() {
 
 #[tokio::test(start_paused = true)]
 async fn a_scoped_establishment_escalates_schema_failure_without_scope_retries() {
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
-        account(),
-    )])))
-    .await;
     let mut unreadable = common::cursor_for(&SCOPE, b"unreadable");
     unreadable.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, unreadable)
-        .await
-        .expect("seed");
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![Arc::new(account())])),
+        crate::EngineConfig::default(),
+        [unreadable],
+    )
+    .await;
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
     let lock = ctx.reopen_lock.lock().await;
@@ -2388,9 +2412,14 @@ async fn deferred_attach_capacity_wait_preserves_resume_and_serves_its_sibling()
     let engine = SyncEngine::builder().build().expect("engine");
     let id = AccountId("capacity-resume".into());
     let saved = common::cursor_for(&waiting, b"saved");
+    let fence = engine
+        .checkpoints
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     engine
         .checkpoints
-        .put_change_cursor(&id, saved.clone())
+        .put_change_cursor(&id, fence, saved.clone())
         .await
         .expect("seed resume");
     engine
@@ -2514,23 +2543,21 @@ async fn reattach_capacity_wait_resumes_saved_position_and_retires_stale_obligat
     });
     let next = Arc::new(next);
     let last = Arc::new(account());
-    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
-        initial,
-        Arc::clone(&next),
-        Arc::clone(&last),
-    ])))
+    let saved = common::cursor_for(&waiting, b"saved");
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![
+            initial,
+            Arc::clone(&next),
+            Arc::clone(&last),
+        ])),
+        crate::EngineConfig::default(),
+        [saved.clone()],
+    )
     .await;
     let _consumer = fixture
         .engine
         .account_changes_stream(&fixture.id)
         .expect("subscribe");
-    let saved = common::cursor_for(&waiting, b"saved");
-    fixture
-        .engine
-        .checkpoints
-        .put_change_cursor(&fixture.id, saved.clone())
-        .await
-        .expect("seed resume");
     let retained_cursor = fixture
         .slot
         .cursors
@@ -3003,22 +3030,24 @@ struct RefusingDeleteStore {
 }
 
 impl crate::cursor::CheckpointStore for RefusingDeleteStore {
-    crate::delegate_scope_lineage!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.clear_account_checkpoints(account, ledger)
+        self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         transition: crate::cursor::store::CheckpointTransition,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.apply_transition(account, transition)
+        self.inner.apply_transition(account, fence, transition)
     }
 
     fn get_change_cursor<'a>(
@@ -3029,20 +3058,21 @@ impl crate::cursor::CheckpointStore for RefusingDeleteStore {
         self.inner.get_change_cursor(account, scope)
     }
 
-    fn get_backfill<'a>(
+    fn read_backfill_lane<'a>(
         &'a self,
         account: &'a AccountId,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<Option<bifrost_types::BackfillCheckpoint>, Error>> {
-        self.inner.get_backfill(account, scope)
+    ) -> StoreFuture<'a, Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.read_backfill_lane(account, scope)
     }
 
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.put_ledger(account, ledger)
+        self.inner.put_ledger(account, fence, ledger)
     }
 
     fn get_ledger<'a>(
@@ -3052,23 +3082,27 @@ impl crate::cursor::CheckpointStore for RefusingDeleteStore {
         self.inner.get_ledger(account)
     }
 
-    fn delete_change_cursor<'a>(
+    fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(Error::CheckpointStore("delete refused".into())) });
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>> {
+        match lane {
+            crate::PurgeLane::Change => {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Err(Error::CheckpointStore("delete refused".into()))
+                    });
+                }
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
+            crate::PurgeLane::Backfill => {
+                self.inner.retire_lane(account, fence, scope, lane, expect)
+            }
         }
-        self.inner.delete_change_cursor(account, scope)
-    }
-
-    fn delete_backfill<'a>(
-        &'a self,
-        account: &'a AccountId,
-        scope: &'a CursorScope,
-    ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.delete_backfill(account, scope)
     }
 }
 
@@ -3086,13 +3120,20 @@ async fn a_refused_purge_at_a_reattach_stages_only_its_own_folder() {
     let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let id = AccountId("repair".into());
+    let fence = inner
+        .claim_attachment(&id)
+        .await
+        .expect("claim seed ownership");
     inner
-        .put_change_cursor(&id, common::cursor_for(&blocked, b"condemned"))
+        .put_change_cursor(&id, fence, common::cursor_for(&blocked, b"condemned"))
         .await
         .expect("seed row");
     let mut ledger = inner.get_ledger(&id).await.expect("ledger");
     ledger.owe_purge(&blocked, crate::cursor::PurgeLane::Change);
-    inner.put_ledger(&id, ledger).await.expect("seed mark");
+    inner
+        .put_ledger(&id, fence, ledger)
+        .await
+        .expect("seed mark");
 
     let walking = |scopes: Vec<CursorScope>| {
         let mut account = common::StubAccount::new(scopes);

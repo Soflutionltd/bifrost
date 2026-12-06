@@ -33,6 +33,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct ProvisionalRows {
     pub(super) rows: ProvisionalMap,
+    pending_insert: Option<(CursorScope, ProvisionalRow)>,
 }
 
 pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
@@ -67,6 +68,8 @@ pub(super) fn born_only(provisional: &ProvisionalMap, scope: &CursorScope) -> bo
 /// wrote nothing and promotes nothing (see `Writer::ack`).
 pub(super) struct ProvisionalRow {
     pub(super) attempt: crate::engine::ReattachAttempt,
+    pub(super) birth_tag: crate::RowTag,
+    pub(super) generation: crate::LaneGeneration,
     /// The scope's lifecycle epoch the row was established under. A claiming
     /// read made under another epoch never adopts the row (`ReattachClaim`).
     pub(super) epoch: crate::cursor::LifecycleEpoch,
@@ -77,6 +80,8 @@ pub(super) struct ProvisionalRow {
     /// read or write of the lane, in this attachment or a later one, settles
     /// the purge before anything else touches the row.
     pub(super) refused: bool,
+    /// A reset owes its own purge even if the provisional birth row is gone.
+    pub(super) reset_condemned: bool,
     /// The owning attempt's cutover would install this very row, so a commit
     /// admitting the scope may pardon it. Set by `ReattachInsert` (the insert
     /// writes the cursor the cutover stages) and by `ReattachConfirm`; every
@@ -93,11 +98,57 @@ pub(super) struct ProvisionalRow {
 }
 
 impl Writer {
+    /// Resolve a terminal reply before dispatch can use a cached mark.
+    /// Check row ownership separately because replacing a provisional row can
+    /// commit without changing the ledger's purge bits.
+    pub(super) async fn reconcile_checkpoint_write(&mut self) -> Result<(), Error> {
+        if !self.store.ledger_uncertain() {
+            return Ok(());
+        }
+        let mut metadata = HashMap::new();
+        let provisional = &mut self.provisional;
+        for scope in provisional
+            .rows
+            .keys()
+            .chain(provisional.pending_insert.iter().map(|(scope, _)| scope))
+        {
+            if self.store.change_row_uncertain(scope) && !metadata.contains_key(scope) {
+                metadata.insert(
+                    scope.clone(),
+                    self.store
+                        .read_change_metadata(&self.account_id, scope)
+                        .await?,
+                );
+            }
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before a write");
+        self.store
+            .reconcile_ledger(&self.account_id, ledger)
+            .await?;
+        provisional.rows.retain(|scope, row| {
+            let owns_row = metadata.get(scope).is_none_or(|current| {
+                row.generation = current.generation;
+                current.tag == Some(row.birth_tag)
+            });
+            owns_row && ledger.purge_owed(scope, PurgeLane::Change)
+        });
+        if let Some((scope, mut row)) = provisional.pending_insert.take()
+            && let Some(current) = metadata.get(&scope)
+            && current.tag == Some(row.birth_tag)
+            && ledger.purge_owed(&scope, PurgeLane::Change)
+        {
+            row.generation = current.generation;
+            provisional.rows.insert(scope, row);
+        }
+        Ok(())
+    }
+
     pub(super) async fn reattach_insert(
         &mut self,
         attempt: crate::engine::ReattachAttempt,
         epoch: crate::cursor::LifecycleEpoch,
         cursor: ChangeCursor,
+        generation: crate::LaneGeneration,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let account_id = self.account_id.clone();
@@ -106,6 +157,14 @@ impl Writer {
         let provisional = &mut self.provisional.rows;
 
         let scope = cursor.scope.clone();
+        let retirements = self.control.lane_retirements();
+        let admission = match retirements.admit(&scope, &[PurgeLane::Change]) {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        };
         // An owed change-lane purge first: the ledger written below carries
         // the mark, and a later settle would delete this cursor. An earlier
         // attempt's unrefused row keeps its birth mark here (`born_only`): the
@@ -139,17 +198,33 @@ impl Writer {
         // race. A row an unsettled earlier attempt still owns is overwritten
         // and taken over, as before. The writer is the scope's only writer,
         // so nothing moves the row between this read and the write below.
-        match store.get_change_cursor(&account_id, &scope).await {
-            Ok(Some(_)) if !provisional.contains_key(&scope) => {
-                let _ = done.send(Ok(()));
-                return;
-            }
-            Ok(_) => {}
+        let metadata = match store.read_change_metadata(&account_id, &scope).await {
+            Ok(metadata) => metadata,
             Err(error) => {
                 let _ = done.send(Err(error));
                 return;
             }
+        };
+        let admitted = match retirements.validate(&scope, &admission) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        };
+        // A newer generation cannot validate the staged cursor, even if it
+        // already has a durable row. Let the transition refuse stale authority
+        // atomically with the position and birth mark.
+        if metadata.generation == generation
+            && metadata.present
+            && !provisional
+                .get(&scope)
+                .is_some_and(|row| Some(row.birth_tag) == metadata.tag)
+        {
+            let _ = done.send(Ok(()));
+            return;
         }
+        drop(admitted);
         // Carries NO coverage report, which means "leave the ledger
         // unchanged" - emphatically not "coverage is complete". A
         // reattach writes a cursor it obtained from establishment; it
@@ -164,28 +239,37 @@ impl Writer {
         // for a row it never wrote.
         let mut written = ledger.stage();
         written.owe_purge(&scope, PurgeLane::Change);
+        let birth_tag = store.mint_row_tag();
         let result = store
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
+                    row_tag: Some(birth_tag),
+                    expected_generation: Some(generation),
                     checkpoint: Checkpoint::Change(cursor),
                     ledger: (*written).clone(),
                 },
             )
             .await;
+        let row = ProvisionalRow {
+            attempt,
+            birth_tag,
+            generation,
+            epoch,
+            refused: false,
+            reset_condemned: false,
+            pardonable: true,
+        };
         if result.is_ok() {
             written.commit(ledger);
-            provisional.insert(
-                scope,
-                ProvisionalRow {
-                    attempt,
-                    epoch,
-                    refused: false,
-                    pardonable: true,
-                },
-            );
+            provisional.insert(scope.clone(), row);
+        } else if store.ledger_uncertain() {
+            self.provisional.pending_insert = Some((scope.clone(), row));
         }
-        let _ = done.send(result);
+        let _ = done.send(result.and_then(|()| {
+            let _admitted = retirements.validate(&scope, &admission)?;
+            Ok(())
+        }));
     }
     pub(super) async fn reattach_abort(
         &mut self,
@@ -254,10 +338,25 @@ impl Writer {
         }
         let mut deleted = Vec::new();
         for scope in condemned {
-            match store.delete_change_cursor(&account_id, &scope).await {
-                Ok(()) => {
-                    self.provisional.rows.remove(&scope);
-                    deleted.push(scope);
+            let tag = self.provisional.rows[&scope].birth_tag;
+            match store
+                .retire_lane(
+                    &account_id,
+                    &scope,
+                    PurgeLane::Change,
+                    crate::RetireExpect::Row(tag),
+                )
+                .await
+            {
+                Ok(_) => {
+                    let row = self
+                        .provisional
+                        .rows
+                        .remove(&scope)
+                        .expect("condemned provisional row");
+                    if !row.reset_condemned {
+                        deleted.push(scope);
+                    }
                 }
                 // Left provisional and refused, its mark owed: nothing
                 // promotes it, no read is handed it, and the next read or
@@ -271,6 +370,15 @@ impl Writer {
                     failure
                 ),
             }
+        }
+        if let Err(error) = store.reconcile_ledger(&account_id, ledger).await {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?account_id,
+                error = %error,
+                "could not reconcile the purge marks of condemned reattach cursors"
+            );
+            return;
         }
         let mut settled = ledger.stage();
         for scope in &deleted {
@@ -365,6 +473,14 @@ impl Writer {
     /// cost of a store that refuses writes is a re-establishment, never a
     /// resumed cursor whose confirmation never became durable.
     async fn pardon_rows(&mut self, pardoned: Vec<CursorScope>) {
+        let retirements = self.control.lane_retirements();
+        let pardoned: Vec<_> = pardoned
+            .into_iter()
+            .filter_map(|scope| {
+                let admission = retirements.admit(&scope, &[PurgeLane::Change]).ok()?;
+                Some((scope, admission))
+            })
+            .collect();
         if pardoned.is_empty() {
             return;
         }
@@ -372,14 +488,16 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let mut released = ledger.stage();
-        for scope in &pardoned {
+        for (scope, _) in &pardoned {
             released.settle_purge(scope, PurgeLane::Change);
         }
         match persist_ledger_only(&account_id, &store, &released).await {
             Ok(()) => {
                 released.commit(ledger);
-                for scope in &pardoned {
-                    self.provisional.rows.remove(scope);
+                for (scope, admission) in &pardoned {
+                    if let Ok(_admitted) = retirements.validate(scope, admission) {
+                        self.provisional.rows.remove(scope);
+                    }
                 }
             }
             Err(error) => tracing::warn!(
@@ -395,7 +513,11 @@ impl Writer {
         &mut self,
         scope: CursorScope,
         claim_for: Option<super::ReattachClaim>,
-    ) -> Result<Option<ChangeCursor>, super::ChangeRead> {
+    ) -> Result<crate::ChangeLaneRead, super::ChangeRead> {
+        let retirements = self.control.lane_retirements();
+        let admission = retirements
+            .admit(&scope, &PurgeLane::ALL)
+            .map_err(super::ChangeRead::PurgeBlocked)?;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -423,7 +545,30 @@ impl Writer {
         {
             return Err(super::ChangeRead::PurgeBlocked(purge_read_error(error)));
         }
-        let mut result = store.get_change_cursor(&account_id, &scope).await;
+        // The classified read also hands out backfill generation authority.
+        // Replay an op before exposing that generation, while preserving the
+        // existing independent treatment of legacy bare backfill marks.
+        if ledger
+            .owed_retirement(&scope, PurgeLane::Backfill)
+            .is_some()
+        {
+            super::reset::settle_purge(
+                &account_id,
+                &store,
+                ledger,
+                &mut self.completed_backfills,
+                provisional,
+                &scope,
+                PurgeLane::Backfill,
+            )
+            .await
+            .map_err(|error| super::ChangeRead::PurgeBlocked(purge_read_error(error)))?;
+        }
+        let result = store.read_change_lane(&account_id, &scope).await;
+        let _admitted = retirements
+            .validate(&scope, &admission)
+            .map_err(super::ChangeRead::PurgeBlocked)?;
+        let mut lane = result.map_err(super::ChangeRead::Failed)?;
         // A reattach's own resume read (`claim_for`) takes over a row an
         // earlier attempt inserted and has not settled, so that
         // attempt's delayed abort cannot delete a row the resuming
@@ -445,35 +590,47 @@ impl Writer {
         // mark, so the late abort cannot delete the live row. An
         // enterprise user pays one re-inventory in this window rather
         // than silently missing mail.
-        if matches!(&result, Ok(Some(_)))
+        if lane.checkpoint.is_some()
             && let Some(row) = provisional.get_mut(&scope)
         {
             match claim_for {
                 // A refused row is one no installed topology stands behind:
                 // never resumed.
-                _ if row.refused => result = Ok(None),
+                _ if row.refused => lane.checkpoint = None,
                 // A row of a lifecycle retired since it was written: seen as
                 // absent and left with its owner, whose settlement (or the
                 // retirement's purge, or this attempt's own insert) removes it.
-                Some(claim) if claim.epoch != row.epoch => result = Ok(None),
+                Some(claim) if claim.epoch != row.epoch => lane.checkpoint = None,
                 // The row is unchanged; only its owner moves, and the new
                 // owner has yet to show its cutover installs it as read.
                 Some(claim) => {
                     row.attempt = claim.attempt;
                     row.pardonable = false;
                 }
-                None => result = Ok(None),
+                None => lane.checkpoint = None,
             }
         }
-        result.map_err(super::ChangeRead::Failed)
+        if lane.checkpoint.is_none() {
+            lane.row_tag = None;
+        }
+        Ok(lane)
     }
     pub(super) async fn persist_established(
         &mut self,
         cursor: ChangeCursor,
         stamp: Option<super::EstablishedStamp>,
+        generation: crate::LaneGeneration,
         done: oneshot::Sender<Result<(), Error>>,
     ) {
         let scope = cursor.scope.clone();
+        let retirements = self.control.lane_retirements();
+        let admission = match retirements.admit(&scope, &[PurgeLane::Change]) {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        };
         // Before the settle below too: a stale persist must not delete a row
         // and then answer `Superseded`.
         if !stamp_current(&self.coverage, self.registry.as_deref(), &scope, stamp) {
@@ -512,6 +669,10 @@ impl Writer {
             let _ = done.send(Err(Error::Superseded));
             return;
         }
+        if let Err(error) = retirements.validate(&scope, &admission) {
+            let _ = done.send(Err(error));
+            return;
+        }
         // A mark still owed after the settle is a provisional row's birth mark
         // (`born_only`); this write replaces that row, so it releases the mark
         // in the same atomic transition.
@@ -521,6 +682,8 @@ impl Writer {
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
+                    row_tag: Some(store.mint_row_tag()),
+                    expected_generation: Some(generation),
                     checkpoint: Checkpoint::Change(cursor),
                     ledger: (*written).clone(),
                 },
@@ -528,8 +691,11 @@ impl Writer {
             .await;
         if result.is_ok() {
             written.commit(ledger);
-            provisional.remove(&scope);
         }
-        let _ = done.send(result);
+        let _ = done.send(result.and_then(|()| {
+            let _admitted = retirements.validate(&scope, &admission)?;
+            provisional.remove(&scope);
+            Ok(())
+        }));
     }
 }

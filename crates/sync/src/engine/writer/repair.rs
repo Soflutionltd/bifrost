@@ -213,7 +213,7 @@ pub(super) fn park_pending_repair(
 /// attempt count nothing.
 pub(super) async fn apply_repair_resolutions(
     account_id: &AccountId,
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<super::FencedStore>,
     coverage: &crate::cursor::PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     resolutions: Vec<crate::repair::RepairResolution>,

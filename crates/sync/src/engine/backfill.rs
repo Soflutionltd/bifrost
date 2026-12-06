@@ -134,6 +134,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             }
             let parked = scan.take_parked(&incarnation_key);
             let (
+                lane_generation,
                 mut driver,
                 mut pending_partition,
                 undelivered_before,
@@ -153,6 +154,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     continue;
                 }
                 (
+                    parked.lane_generation,
                     parked.driver,
                     Some(parked.pending),
                     parked.undelivered_before,
@@ -285,12 +287,21 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         DiscardOutcome::Failed => backfill_floor = coverage.backfill_floor(),
                     }
                 }
-                // The stored checkpoint is read only when it can decide anything. A
-                // restart-from-scratch has already ruled it out as a resume position,
-                // so reading it costs a store round trip whose answer is discarded -
-                // and its failure logged "resume read failed" for a walk that was
-                // starting over either way, which reads as a degrade where nothing
-                // degraded.
+                // The backend returns authority even for a walk starting from
+                // scratch. Every publication keeps that identity through a park.
+                let selected = match writer_tx.read_backfill_lane(scope.clone()).await {
+                    Ok(selected) => selected,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.backfill",
+                            scope = ?scope,
+                            error = %err,
+                            "{}", labels.resume_read_failed
+                        );
+                        scan.record_attempt(incarnation_key, false);
+                        continue;
+                    }
+                };
                 let resume = if restart_whole {
                     tracing::debug!(
                         target: "bifrost.sync.backfill",
@@ -301,21 +312,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     );
                     plan.walk_from_scratch()
                 } else {
-                    match writer_tx.get_backfill(scope.clone()).await {
-                        Ok(stored) => plan.resume(stored.as_ref()),
-                        Err(err) => {
-                            // A read failure is not authoritative; fall back to a
-                            // full walk rather than risk skipping unpersisted
-                            // pages.
-                            tracing::warn!(
-                                target: "bifrost.sync.backfill",
-                                scope = ?scope,
-                                error = %err,
-                                "{}", labels.resume_read_failed
-                            );
-                            plan.walk_from_scratch()
-                        }
-                    }
+                    plan.resume(selected.checkpoint.as_ref())
                 };
                 // Skip a scope whose backfill already reached a durable
                 // conclusion on a prior run. `get_backfill` only ever returns
@@ -337,6 +334,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // behind it, and a window whose ids all vanished between listing
                 // and hydration is empty with more behind it.
                 (
+                    selected.generation,
                     driver,
                     None,
                     undelivered_before,
@@ -368,6 +366,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     fence_at_walk_start,
                     backfill_floor,
                     undelivered_before,
+                    lane_generation,
                     &cursors,
                     incarnation,
                     &mut held,
@@ -378,6 +377,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         scan.park(
                             incarnation_key.clone(),
                             ParkedWalk {
+                                lane_generation,
                                 driver,
                                 pending: partition,
                                 fence_at_walk_start,
@@ -470,7 +470,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 match emit_backfill_complete(
                     &scope,
                     driver.total_seen(),
-                    &publisher,
+                    &publisher.clone().with_lane_generation(lane_generation),
                     &backfill_bound,
                     undelivered_before,
                     fence_at_walk_start,
@@ -619,6 +619,7 @@ async fn run_backfill_partition_at_boundary(
     fence_at_walk_start: crate::cursor::ScopeFence,
     backfill_floor: crate::cursor::ScopeFence,
     undelivered_before: crate::cursor::UndeliveredMark,
+    lane_generation: crate::LaneGeneration,
     cursors: &CursorRegistry,
     incarnation: crate::cursor::ScopeIncarnation,
     // Report a scope-local hold without retaining admission or a provider stream.
@@ -701,7 +702,8 @@ async fn run_backfill_partition_at_boundary(
             control.admitted_by(&activity),
             writer_tx.clone(),
             shutdown.clone(),
-        );
+        )
+        .with_lane_generation(lane_generation);
         let result = BackfillRunner::run_partition(
             current.as_ref().as_ref(),
             scope.clone(),

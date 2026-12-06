@@ -6,21 +6,23 @@ impl Writer {
     pub(super) async fn get_backfill(
         &mut self,
         scope: CursorScope,
-        done: oneshot::Sender<Result<Option<BackfillCheckpoint>, Error>>,
+        done: oneshot::Sender<Result<crate::LaneRead<BackfillCheckpoint>, Error>>,
     ) {
-        let _ = done.send(self.read_backfill(scope).await);
+        let _ = done.send(self.read_backfill(&scope).await);
     }
 
     async fn read_backfill(
         &mut self,
-        scope: CursorScope,
-    ) -> Result<Option<BackfillCheckpoint>, Error> {
+        scope: &CursorScope,
+    ) -> Result<crate::LaneRead<BackfillCheckpoint>, Error> {
+        let retirements = self.control.lane_retirements();
+        let admission = retirements.admit(scope, &[PurgeLane::Backfill])?;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         // The settle below deletes the lane: out of the pause snapshot first.
-        if ledger.purge_owed(&scope, PurgeLane::Backfill) {
-            self.control.forget_lanes_durable(&scope, false, true);
+        if ledger.purge_owed(scope, PurgeLane::Backfill) {
+            self.control.forget_lanes_durable(scope, false, true);
         }
         settle_purge(
             &account_id,
@@ -28,30 +30,35 @@ impl Writer {
             ledger,
             &mut self.completed_backfills,
             &mut self.provisional.rows,
-            &scope,
+            scope,
             PurgeLane::Backfill,
         )
         .await?;
 
         store
-            .get_backfill(&account_id, &scope)
+            .read_backfill_lane(&account_id, scope)
             .await
             .and_then(|selected| {
+                let _admitted = retirements.validate(scope, &admission)?;
                 validate_backfill_selection(
-                    &scope,
-                    self.completed_backfills.contains(&scope),
-                    selected.as_ref(),
+                    scope,
+                    self.completed_backfills.get(scope) == Some(&selected.generation),
+                    selected.checkpoint.as_ref(),
                 )?;
-                if selected.as_ref().is_some_and(proves_backfill_completion) {
-                    self.completed_backfills.insert(scope);
+                if selected
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(proves_backfill_completion)
+                {
+                    self.completed_backfills
+                        .insert(scope.clone(), selected.generation);
                 }
                 Ok(selected)
             })
     }
 
-    /// Issue the permit before the read, in the same writer turn: nothing can
-    /// be ordered between them, so the permit is never newer than the position
-    /// handed out with it.
+    /// Issue the permit in the same writer turn as the read. The backend
+    /// returns the position and its generation in one snapshot.
     ///
     /// The resume position is validated the way a walk's is
     /// (`BackfillScan::begin_walk`): stored rows are not a valid resume
@@ -86,14 +93,29 @@ impl Writer {
             let _ = done.send(Err(Error::Superseded));
             return;
         }
-        let permit = self
-            .backfill_permits
-            .issue(self.account_id.clone(), scope.clone(), baseline);
-        let result = match self.read_backfill(scope.clone()).await {
+        let control = self.control.clone();
+        let retirements = control.lane_retirements();
+        let admission = match retirements.admit(&scope, &[PurgeLane::Backfill]) {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        };
+        let result = match self.read_backfill(&scope).await {
             Ok(_) if self.coverage.undelivered_watermark(&scope) != baseline => {
                 Err(Error::Superseded)
             }
-            read => read.map(|resume| (permit, resume)),
+            read => read.and_then(|lane| {
+                let _admitted = retirements.validate(&scope, &admission)?;
+                let permit = self.backfill_permits.issue(
+                    self.account_id.clone(),
+                    scope.clone(),
+                    baseline,
+                    lane.generation,
+                );
+                Ok((permit, lane.checkpoint))
+            }),
         };
         let _ = done.send(result);
     }
@@ -129,6 +151,14 @@ impl Writer {
             let _ = done.send(Err(Error::Superseded));
             return;
         }
+        let retirements = self.control.lane_retirements();
+        let admission = match retirements.admit(&checkpoint.scope, &[PurgeLane::Backfill]) {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = done.send(Err(error));
+                return;
+            }
+        };
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -161,25 +191,27 @@ impl Writer {
             let _ = done.send(Ok(crate::AckOutcome::Withheld(CompletionRefusal::OpenDebt)));
             return;
         }
-        // This write replaces the partition's row and may compact its siblings,
-        // so the snapshot's entries for the scope's backfill lanes stop being
-        // what the store holds. They are dropped, not replaced: this write was
-        // never broadcast, and `pause` reports only rows the store still holds.
-        self.control
-            .forget_lanes_durable(&checkpoint.scope, false, true);
+        let scope = checkpoint.scope.clone();
         let result = store
             .apply_transition(
                 &account_id,
                 CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: Some(permit.generation),
                     checkpoint: Checkpoint::Backfill(checkpoint),
                     ledger: ledger.clone(),
                 },
             )
             .await;
         if result.is_ok()
-            && let Some(scope) = complete_scope
+            && let Ok(_admitted) = retirements.validate(&scope, &admission)
         {
-            self.completed_backfills.insert(scope);
+            // The successful write can replace or compact snapshot entries.
+            // A rejected generation did not remove any of those rows.
+            self.control.forget_lanes_durable(&scope, false, true);
+            if let Some(scope) = complete_scope {
+                self.completed_backfills.insert(scope, permit.generation);
+            }
         }
         let _ = done.send(result.map(|()| crate::AckOutcome::Durable));
     }
@@ -240,6 +272,7 @@ impl Writer {
             ledger,
             &scope,
             None,
+            crate::RetireExpect::Current,
             &mut self.completed_backfills,
             &mut self.backfill_permits,
         )
@@ -257,7 +290,6 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
-        let provisional = &mut self.provisional.rows;
         self.backfill_permits.revoke_account();
         // The clear deletes every row the snapshot names, or may have: out of
         // it before the first invalidation can release a pause waiter.
@@ -303,16 +335,19 @@ impl Writer {
         // so nothing announces until its scope's lineage is read again.
         self.lineages.clear();
         coverage.forget_lineages();
-        // Only a committed clear removed the provisional rows. A failed
-        // clear left them in place, and a delayed `ReattachAbort` must
-        // still find its ownership to delete them.
+        // A confirmed clear removed the provisional rows. After an error
+        // reconciliation preserves any birth rows that survived the call.
         if cleared.is_ok() {
             self.completed_backfills.clear();
-            provisional.clear();
+            self.provisional.rows.clear();
         }
         // Pass 2 closes the window the clear's await opened: anything
         // registered meanwhile is retired, fenced and its debt carried.
         let debt = coverage.invalidate_account();
+        // Reconcile before adding new loss marks so an earlier clear cannot
+        // release a mark owed for a publication that raced with it.
+        let reconciled = self.reconcile_checkpoint_write().await;
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let carried = !debt.reports.is_empty();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
@@ -336,7 +371,10 @@ impl Writer {
         // (`cleared` is already `Err`); a pass-2 failure after a
         // committed clear does, so the caller retries.
         let second = if cleared.is_err() || carried {
-            persist_ledger_only(&account_id, &store, ledger).await
+            match reconciled {
+                Ok(()) => persist_ledger_only(&account_id, &store, ledger).await,
+                Err(error) => Err(error),
+            }
         } else {
             Ok(())
         };
@@ -397,6 +435,7 @@ impl Writer {
             && let Some(row) = provisional.get_mut(&scope)
         {
             row.refused = true;
+            row.reset_condemned = true;
         }
         let mut cursor_gone = false;
         // Every kind deletes the change row, and a deletion the backfill rows:
@@ -444,7 +483,9 @@ impl Writer {
                 // mark) is durable before the delete, and a refused ledger
                 // write leaves the row for the retry.
                 persist_ledger_only(&account_id, &store, ledger).await?;
-                let deleted = store.delete_change_cursor(&account_id, &scope).await;
+                let deleted = store
+                    .retire_current(&account_id, &scope, PurgeLane::Change)
+                    .await;
                 cursor_gone = deleted.is_ok();
                 if kind != ScopeReset::Restart || deleted.is_err() {
                     return deleted;
@@ -471,12 +512,21 @@ impl Writer {
             // the others answer, for the same reason.
             // Its answer is not needed: the write after the deletes carries
             // everything it would have, and is the one whose failure counts.
-            let _ = persist_ledger_only(&account_id, &store, ledger).await;
-            let backfill = store.delete_backfill(&account_id, &scope).await;
+            if persist_ledger_only(&account_id, &store, ledger)
+                .await
+                .is_err()
+            {
+                let _ = store.reconcile_ledger(&account_id, ledger).await;
+            }
+            let backfill = store
+                .retire_current(&account_id, &scope, PurgeLane::Backfill)
+                .await;
             if backfill.is_ok() {
                 self.completed_backfills.remove(&scope);
             }
-            let cursor = store.delete_change_cursor(&account_id, &scope).await;
+            let cursor = store
+                .retire_current(&account_id, &scope, PurgeLane::Change)
+                .await;
             cursor_gone = cursor.is_ok();
             // One more ledger write, whatever happened above: it releases the
             // lanes whose rows are confirmed gone and keeps the others owed. It
@@ -584,7 +634,7 @@ impl Writer {
 ///
 /// Not covered: a request the detach drain took out of the map before this
 /// reset's turn reaches the writer after it, stale, and is refused.
-fn carry_backfill_loss(
+pub(super) fn carry_backfill_loss(
     coverage: &PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     control: &crate::control::SyncControl,
@@ -623,13 +673,31 @@ fn carry_backfill_loss(
 /// change row's provisional ownership, which has no row left to roll back.
 pub(super) async fn settle_purge(
     account_id: &AccountId,
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<super::FencedStore>,
     ledger: &mut crate::cursor::DebtLedger,
-    completed_backfills: &mut HashSet<CursorScope>,
+    completed_backfills: &mut HashMap<CursorScope, crate::LaneGeneration>,
     provisional: &mut ProvisionalMap,
     scope: &CursorScope,
     lane: PurgeLane,
 ) -> Result<(), Error> {
+    if let Some(op) = ledger.owed_retirement(scope, lane) {
+        store
+            .invalidate_scope(account_id, op, std::slice::from_ref(scope), &[lane])
+            .await?;
+        match lane {
+            PurgeLane::Backfill => {
+                completed_backfills.remove(scope);
+            }
+            PurgeLane::Change => {
+                provisional.remove(scope);
+            }
+        }
+        let mut settled = ledger.stage();
+        settled.settle_retirement(scope, lane, op);
+        settled.settle_purge(scope, lane);
+        persist_ledger_only(account_id, store, &settled).await?;
+        settled.commit(ledger);
+    }
     if !ledger.purge_owed(scope, lane) {
         return Ok(());
     }
@@ -643,11 +711,15 @@ pub(super) async fn settle_purge(
     persist_ledger_only(account_id, store, ledger).await?;
     match lane {
         PurgeLane::Backfill => {
-            store.delete_backfill(account_id, scope).await?;
+            store
+                .retire_current(account_id, scope, PurgeLane::Backfill)
+                .await?;
             completed_backfills.remove(scope);
         }
         PurgeLane::Change => {
-            store.delete_change_cursor(account_id, scope).await?;
+            store
+                .retire_current(account_id, scope, PurgeLane::Change)
+                .await?;
             provisional.remove(scope);
         }
     }
@@ -672,12 +744,13 @@ pub(super) async fn settle_purge(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn discard_backfill(
     account_id: &AccountId,
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<super::FencedStore>,
     coverage: &PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     scope: &CursorScope,
     through: Option<crate::cursor::coverage::OwnPublication>,
-    completed_backfills: &mut HashSet<CursorScope>,
+    expect: crate::RetireExpect,
+    completed_backfills: &mut HashMap<CursorScope, crate::LaneGeneration>,
     permits: &mut super::BackfillPermits,
 ) -> Result<(), Error> {
     // The BACKFILL half only. Fencing the whole scope refused a replacement
@@ -685,16 +758,8 @@ pub(super) async fn discard_backfill(
     // `Unknown` no retry could ever satisfy and no instruction to reconcile -
     // after which the live cursor advances past changes nothing replayed. The
     // discard is about this scope's backfill rows and about nothing else.
-    // The ceiling bounds the ledger retirement; it cannot bound the DELETE.
-    // `CheckpointStore::delete_backfill` takes every row of the scope and knows
-    // nothing of publication ids, so a delayed acknowledgement of an old walk's
-    // marker - refused, correctly, as `WalkNotWhole` - would delete the rows a
-    // LATER attempt earned, up to and including a durable completion its consumer
-    // had already acknowledged. When a newer attempt exists, the fence is the
-    // whole of what this discard may safely do: the old attempt stops being
-    // acknowledgeable, the request stays outstanding (a ceilinged discard never
-    // takes it), and the newer attempt's own repair - the rescan's reopen and its
-    // unbounded pre-retry discard - is what removes rows if they need removing.
+    // The ceiling bounds publication retirement within one lane generation.
+    // The store comparison protects replacement rows across generations.
     // A newer walk that has READ the rows but not yet minted is invisible to
     // this check. Sparing rows read after the ceiling's mint (a floor stamped
     // at `get_backfill`) was considered and refused: a read carries no
@@ -713,7 +778,7 @@ pub(super) async fn discard_backfill(
     // Decided before the first await, so a consumer attempt that read the rows
     // this discard deletes is revoked even if the delete then fails. The branch
     // that protects a newer attempt deletes nothing and revokes nothing.
-    if !rows_belong_to_a_newer_attempt {
+    if expect == crate::RetireExpect::Current && !rows_belong_to_a_newer_attempt {
         permits.revoke_scope(scope);
     }
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
@@ -735,7 +800,13 @@ pub(super) async fn discard_backfill(
             );
             return Ok(());
         }
-        store.delete_backfill(account_id, scope).await?;
+        let retired = store
+            .retire_lane(account_id, scope, PurgeLane::Backfill, expect)
+            .await?;
+        if !retired {
+            return Ok(());
+        }
+        permits.revoke_scope(scope);
         // Only a successful delete invalidates observed completion. A refused
         // receipt or a bounded discard protecting a newer walk must preserve it:
         // users still expect a bad resume selection to fail rather than lose mail.

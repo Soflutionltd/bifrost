@@ -16,6 +16,7 @@ const BACKFILL_BACKOFF: bifrost_types::BackoffPolicy =
 
 // Owns sequencing and totals, but no admission, activity guard or provider stream.
 pub(crate) struct ParkedWalk {
+    pub(crate) lane_generation: crate::LaneGeneration,
     pub(crate) driver: crate::backfill::ScopeWalkDriver,
     pub(crate) pending: InventoryPartition,
     pub(crate) fence_at_walk_start: crate::cursor::ScopeFence,

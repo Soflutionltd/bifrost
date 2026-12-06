@@ -259,6 +259,15 @@ impl SyncEngine {
         // Load before publishing registrations or spawning producers. Failure
         // unwinds the opened account without leaving a running unseeded lane.
         // The same lifecycle guard excludes the preceding attachment's writer.
+        //
+        // The attachment claims the account in the store first, so the ledger
+        // read below, and every write of the writer spawned after it, belongs
+        // to this attachment: work an earlier owner handed off and the store
+        // lands later is refused at its point of effect. Inside the lifecycle
+        // reservation, so an abandoned claim of this engine can never overtake
+        // a retry; a failed attach's cleanup writes only under this fence.
+        let fenced =
+            Arc::new(writer::FencedStore::claim(Arc::clone(&self.checkpoints), &account_id).await?);
         let pending_coverage =
             Arc::new(writer::restore_proof_order(&account_id, self.checkpoints.as_ref()).await?);
 
@@ -279,6 +288,7 @@ impl SyncEngine {
         );
 
         control.bind_control_events(account_control_tx);
+        control.bind_retirement_store(&fenced);
 
         let (ack_tx, ack_rx) = mpsc::channel::<WriterRequest>(256);
         let writer = WriterHandle::new(ack_tx)
@@ -286,7 +296,7 @@ impl SyncEngine {
             .with_registry(Arc::clone(&cursors));
         cleanup.writer = Some(tokio::spawn(ack_writer(
             account_id.clone(),
-            Arc::clone(&self.checkpoints),
+            writer::WriterStore::Claimed(fenced),
             control.clone(),
             Arc::clone(&pending_coverage),
             writer.inbox(ack_rx),
@@ -338,19 +348,20 @@ impl SyncEngine {
                 .get_change_cursor_classified(scope.clone(), None)
                 .await
             {
-                Ok(Some(cursor))
-                    if crate::engine_errors::classify_envelope(
-                        &cursor,
-                        crate::engine_errors::CursorOrigin::Stored,
-                        bifrost_types::AccountOperation::EstablishCursor,
-                        scope,
-                    )
-                    .is_ok() =>
-                {
-                    stored.insert(scope.clone(), cursor);
+                Ok(lane) => {
+                    if lane.checkpoint.as_ref().is_some_and(|cursor| {
+                        crate::engine_errors::classify_envelope(
+                            cursor,
+                            crate::engine_errors::CursorOrigin::Stored,
+                            bifrost_types::AccountOperation::EstablishCursor,
+                            scope,
+                        )
+                        .is_err()
+                    }) {
+                        unreadable = true;
+                    }
+                    stored.insert(scope.clone(), lane);
                 }
-                Ok(None) => {}
-                Ok(Some(_)) => unreadable = true,
                 Err(ChangeRead::PurgeBlocked(error)) => {
                     tracing::warn!(
                         target: "bifrost.sync.attach",
@@ -387,16 +398,25 @@ impl SyncEngine {
             if blocked.contains_key(&scope) {
                 continue;
             }
-            let established = self
-                .establish_one(
-                    &writer,
-                    opened.as_ref(),
-                    scope.clone(),
-                    stored.remove(&scope),
-                    Arc::clone(&cursors),
-                    pending_coverage.scope_fence(&scope),
-                )
-                .await;
+            let lane = match stored.remove(&scope) {
+                Some(lane) => lane,
+                // The schema clear advanced the generation, even for lanes
+                // that were empty during preflight.
+                None => writer
+                    .get_change_cursor_classified(scope.clone(), None)
+                    .await
+                    .map_err(ChangeRead::into_error)?,
+            };
+            let established = Self::establish_one(
+                &control,
+                &writer,
+                opened.as_ref(),
+                scope.clone(),
+                lane,
+                Arc::clone(&cursors),
+                pending_coverage.scope_fence(&scope),
+            )
+            .await;
             match established {
                 Ok(Established::Scope(InitialScope::Ready)) => {}
                 Ok(Established::PurgeBlocked(epoch)) => {
@@ -812,16 +832,16 @@ impl SyncEngine {
     /// one unreadable row requires an account-wide reset before any scope starts.
     /// Inventory is deferred until subscription so cold-start mail is delivered.
     async fn establish_one(
-        &self,
+        control: &SyncControl,
         writer: &WriterHandle,
         account: &dyn Account,
         scope: CursorScope,
-        stored: Option<ChangeCursor>,
+        mut lane: crate::ChangeLaneRead,
         cursors: Arc<CursorRegistry>,
         fence: crate::cursor::ScopeFence,
     ) -> Result<Established, Error> {
-        let fresh = stored.is_none();
-        match super::establish::establishment(account, &scope, stored).await? {
+        let fresh = lane.checkpoint.is_none();
+        match super::establish::establishment(account, &scope, lane.checkpoint.clone()).await? {
             super::establish::Establishment::Ready(cursor) => {
                 // Nothing publishes yet, so no establishment owner is needed:
                 // the lineage judgement runs before any producer exists.
@@ -835,7 +855,7 @@ impl SyncEngine {
                 // needs no carrying here.
                 let mut fence = fence;
                 match super::establish::ready_lineage(
-                    account, writer, &scope, &cursor, origin, &mut fence,
+                    account, writer, &scope, &cursor, origin, &mut fence, &mut lane,
                 )
                 .await?
                 {
@@ -850,7 +870,11 @@ impl SyncEngine {
                         // preflight it blocks this scope only: the scope goes
                         // to a parked restart and the account attaches.
                         let epoch = cursors.lifecycle_epoch(&scope);
-                        match writer.reset_scope_for_restart(scope.clone()).await {
+                        match super::establish::retire_for_classified_restart(
+                            control, writer, &scope,
+                        )
+                        .await
+                        {
                             Ok(()) => {}
                             Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
                             Err(error) => {
@@ -864,8 +888,16 @@ impl SyncEngine {
                                 return Ok(Established::PurgeBlocked(epoch));
                             }
                         }
+                        let lane = writer
+                            .get_change_cursor_classified(scope.clone(), None)
+                            .await
+                            .map_err(|read| match read {
+                                super::writer::ChangeRead::PurgeBlocked(error)
+                                | super::writer::ChangeRead::Failed(error) => error,
+                            })?;
                         return Ok(Established::Scope(InitialScope::DeferredInventory(
                             DeferredInventory {
+                                lane_generations: lane.generations(),
                                 epoch,
                                 fence: crate::cursor::PendingCoverage::initial_fence(),
                                 kind: DeferredKind::Start(scope),
@@ -877,13 +909,19 @@ impl SyncEngine {
                     // No coverage claim: the single writer preserves debt.
                     // Unstamped: initial attach runs before any producer that
                     // could retire a scope, so nothing can be queued ahead.
-                    writer.persist_established_at(cursor.clone(), None).await?;
+                    writer
+                        .persist_established_at(cursor.clone(), None, lane.generation)
+                        .await?;
                 }
-                cursors.put(cursor);
+                cursors.put_registered(crate::cursor::RegisteredCursor {
+                    cursor,
+                    lane_generation: Some(lane.generation),
+                });
                 Ok(Established::Scope(InitialScope::Ready))
             }
             super::establish::Establishment::Resume { cursor, .. } => Ok(Established::Scope(
                 InitialScope::DeferredInventory(DeferredInventory {
+                    lane_generations: lane.generations(),
                     epoch: cursors.lifecycle_epoch(&scope),
                     fence: crate::cursor::PendingCoverage::initial_fence(),
                     kind: DeferredKind::Resume(cursor),
@@ -891,6 +929,7 @@ impl SyncEngine {
             )),
             super::establish::Establishment::Inventory => Ok(Established::Scope(
                 InitialScope::DeferredInventory(DeferredInventory {
+                    lane_generations: lane.generations(),
                     epoch: cursors.lifecycle_epoch(&scope),
                     fence: crate::cursor::PendingCoverage::initial_fence(),
                     kind: DeferredKind::Start(scope),
@@ -1155,6 +1194,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                     walk.clone(),
                 ),
                 generation: coverage.next_generation(),
+                lane_generations: inventory.lane_generations,
                 adopted: std::sync::Mutex::new(None),
             };
             let result = match &inventory.kind {
@@ -1168,8 +1208,14 @@ pub(super) async fn run_deferred_inventory_establishment(
             provenance = walked_generation;
             // A lineage begin by this walk moved the fence itself; the queued
             // retry continues under it rather than reading it as a reset.
-            if let Some(adopted) = fusion.adopted_fence() {
-                inventory.fence = adopted;
+            if let Some((fence, generations)) = fusion.adopted_lineage() {
+                inventory.fence = fence;
+                if let Some(generations) = generations {
+                    // A deleting begin retired the stored resume row. On a
+                    // retry, enumerate the prefix again under the new lineage.
+                    inventory.lane_generations = generations;
+                    inventory.kind = DeferredKind::Start(scope.clone());
+                }
             }
             drop(admitted);
             if matches!(result, Err(Error::Paused)) {
@@ -1194,7 +1240,7 @@ pub(super) async fn run_deferred_inventory_establishment(
         };
         match outcome {
             Ok(crate::multiplexer::FusionOutcome::Undelivered) => {
-                // Preserve Start versus Resume and the fence. If a reset or
+                // Keep the queued walk authority. If a reset or
                 // deletion superseded this walk, the next queue turn hands it
                 // to the listener instead of resurrecting an obsolete cursor.
                 queue.push_back((
@@ -1513,20 +1559,23 @@ mod tests {
         let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
         let cursor = common::cursor_for(&scope, b"inventory-page");
         let store = Arc::new(InMemoryCheckpointStore::new());
+        let fence = store
+            .claim_attachment(&account_id)
+            .await
+            .expect("claim seed ownership");
         store
             .apply_transition(
                 &account_id,
+                fence,
                 CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: None,
                     checkpoint: Checkpoint::Change(cursor.clone()),
                     ledger: crate::cursor::DebtLedger::default(),
                 },
             )
             .await
             .expect("seed stored cursor");
-        let engine = SyncEngine::builder()
-            .checkpoints(store)
-            .build()
-            .expect("engine");
         let mut account = common::StubAccount::new(Vec::new());
         account.resume_inventory = true;
         account.resume_inventory_classifier = Some(false);
@@ -1534,17 +1583,22 @@ mod tests {
 
         let (writer_tx, _writer_rx) = mpsc::channel(1);
         let writer = WriterHandle::new(writer_tx);
-        let established = engine
-            .establish_one(
-                &writer,
-                &account,
-                scope.clone(),
-                Some(cursor.clone()),
-                Arc::clone(&cursors),
-                crate::cursor::PendingCoverage::initial_fence(),
-            )
-            .await
-            .expect("stored cursor is deferred for the resume guard");
+        let established = SyncEngine::establish_one(
+            &crate::delivery::tests::lag_test_control(),
+            &writer,
+            &account,
+            scope.clone(),
+            crate::ChangeLaneRead {
+                backfill_generation: crate::LaneGeneration::default(),
+                row_tag: None,
+                generation: crate::LaneGeneration::default(),
+                checkpoint: Some(cursor.clone()),
+            },
+            Arc::clone(&cursors),
+            crate::cursor::PendingCoverage::initial_fence(),
+        )
+        .await
+        .expect("stored cursor is deferred for the resume guard");
 
         let Established::Scope(InitialScope::DeferredInventory(DeferredInventory {
             kind: DeferredKind::Resume(resumed),

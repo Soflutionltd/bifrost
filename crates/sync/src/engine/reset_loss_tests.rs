@@ -40,9 +40,19 @@ struct Harness {
     ),
 }
 
-fn harness() -> Harness {
+async fn harness(seed: Option<BackfillCheckpoint>) -> Harness {
     let account = AccountId("reset-loss".into());
     let store = Arc::new(InMemoryCheckpointStore::new());
+    if let Some(seed) = seed {
+        let fence = store
+            .claim_attachment(&account)
+            .await
+            .expect("seed ownership");
+        store
+            .put_backfill(&account, fence, seed)
+            .await
+            .expect("row seeded");
+    }
     let dyn_store: Arc<crate::cursor::DynCheckpointStore> =
         Arc::clone(&store) as Arc<crate::cursor::DynCheckpointStore>;
     let coverage = Arc::new(PendingCoverage::new());
@@ -84,12 +94,8 @@ fn harness() -> Harness {
 #[tokio::test]
 async fn a_row_preserving_reset_carries_a_recorded_loss_as_a_purge() {
     for disable in [false, true] {
-        let h = harness();
         let scope = folder("inbox");
-        h.store
-            .put_backfill(&h.account, backfill_row(&scope, b"past-the-hole"))
-            .await
-            .expect("row seeded");
+        let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
         h.coverage.note_undelivered(&scope, 1);
         assert!(h.coverage.backfill_loss_outstanding(&scope));
 
@@ -128,13 +134,9 @@ async fn a_row_preserving_reset_carries_a_recorded_loss_as_a_purge() {
 /// incarnation is entitled to resume from.
 #[tokio::test]
 async fn a_row_preserving_reset_without_a_loss_keeps_the_resume_row() {
-    let h = harness();
     let scope = folder("inbox");
     let row = backfill_row(&scope, b"page");
-    h.store
-        .put_backfill(&h.account, row.clone())
-        .await
-        .expect("row seeded");
+    let h = harness(Some(row.clone())).await;
     h.writer
         .reset_scope_for_disable(scope.clone())
         .await
@@ -160,7 +162,7 @@ fn lanes(control: &SyncControl) -> Vec<Checkpoint> {
 /// `reset_scope` leaves the change lane in the snapshot after the restart.
 #[tokio::test]
 async fn reset_paths_drop_the_lanes_they_delete_from_the_snapshot() {
-    let h = harness();
+    let h = harness(None).await;
     let inbox = folder("inbox");
     let other = folder("other");
     let change = Checkpoint::Change(crate::test_common::cursor_for(&inbox, b"G1"));

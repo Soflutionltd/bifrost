@@ -25,6 +25,23 @@ impl Writer {
             }
             return;
         }
+        let control = self.control.clone();
+        let retirements = control.lane_retirements();
+        let lane = match &req.checkpoint {
+            Checkpoint::Change(_) => PurgeLane::Change,
+            Checkpoint::Backfill(_) => PurgeLane::Backfill,
+            _ => unreachable!("checkpoint kind validated before admission"),
+        };
+        let admission = match retirements.admit(&req.scope, &[lane]) {
+            Ok(admission) => admission,
+            Err(error) => {
+                self.control.retire_publication(req.publication);
+                if let Some(done) = req.complete {
+                    let _ = done.send(Err(Error::AckStore(Box::new(error))));
+                }
+                return;
+            }
+        };
         // A publication of a retired lineage is refused before anything reads
         // its claim or the ledger, whether it was minted by this attachment or
         // replayed from an earlier one: its position describes rows a lineage
@@ -67,13 +84,12 @@ impl Writer {
         }
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
-        let control = self.control.clone();
         let coverage = Arc::clone(&self.coverage);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let provisional = &mut self.provisional.rows;
         // No lane bookkeeping here, deliberately. Backfill capacity IS the
         // publication's boundary registration, so each arm below frees it by
-        // doing what it already does to the ledger: `record_publication`
+        // doing what it already does to the ledger: `release_acknowledged`
         // acknowledges, `retire_publication` retires. An unconditional release
         // beside them was a defect rather than a shortcut - it fired on the
         // REJECTED arm too, where the consumer's token named a different lane
@@ -93,69 +109,42 @@ impl Writer {
         .await;
         match result {
             Ok(AckPersistOutcome::Withheld(reason)) => {
-                // The completion sentinel was deliberately NOT written: the
-                // scope still carries open debt, so only the ledger landed.
-                // Nothing durable was created for this publication, so the
-                // watermark must not move (a retried ack has to be
-                // re-evaluated from its receipt, never `AlreadyPersisted`) and
-                // the boundary must not be announced durable - the store holds
-                // no such row and the next attach re-walks. The publication is
-                // retired instead, exactly as a failed write retires it, so
-                // boundary waiters stop being gated. The consumer's ack itself
-                // succeeded: its batch was empty and was honoured.
+                // Only the ledger may have landed. Retire the boundary so
+                // waiters can proceed without announcing or settling the position.
                 control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Withheld(reason)));
                 }
             }
-            Ok(outcome @ (AckPersistOutcome::Committed | AckPersistOutcome::AlreadyPersisted)) => {
-                if let Checkpoint::Backfill(checkpoint) = &req.checkpoint
-                    && proves_backfill_completion(checkpoint)
-                {
-                    self.completed_backfills.insert(req.scope.clone());
-                }
-                // Only a change cursor this acknowledgement WROTE promotes the
-                // provisional row. Rejected, withheld and failed writes leave
-                // it abort-owned; a backfill write does not commit the change
-                // cursor at all.
-                //
-                // A replay answered `AlreadyPersisted` wrote nothing and
-                // promotes nothing. Its watermark only says a write at or past
-                // this publication landed (a later one may have folded it), so
-                // even byte equality with the row would not show the row is
-                // that write, and stripping ownership on its word would keep a
-                // pending cutover verdict or an abort from deleting a row its
-                // cutover never installed. Nothing is lost by refusing: the
-                // watermark moved because a committed change write of this
-                // scope landed, which already promoted the row; a later
-                // reattach insert keeps an unowned row; and every writer delete
-                // of an unowned row is a reset, purge or lineage begin behind a
-                // fence raise, which answers this replay `Unknown` before it
-                // reaches `AlreadyPersisted`. A provisional row under an
-                // `AlreadyPersisted` replay therefore arises only from a store
-                // mutated behind the writer.
-                if matches!(&req.checkpoint, Checkpoint::Change(_))
-                    && outcome == AckPersistOutcome::Committed
-                {
-                    provisional.remove(&req.scope);
-                }
-                // Notify pause / checkpoint_now waiters AFTER the
-                // durable write lands - the contract is that the
-                // returned checkpoint has been persisted. The
-                // watermark moves here for the same reason: a retried
-                // acknowledgement may only report "already persisted"
-                // for a write that actually landed.
-                // Only a committed write replaces the lane's durable snapshot;
-                // a replay of an already-persisted publication releases its
-                // broadcast and leaves the snapshot to whatever the lane last
-                // committed.
-                if outcome == AckPersistOutcome::Committed {
+            Ok(
+                outcome @ (AckPersistOutcome::Committed(_) | AckPersistOutcome::AlreadyPersisted),
+            ) => {
+                // A store commit answers the consumer even if ingress retired the
+                // lane before the reply. Only current lanes may publish that
+                // commit to the boundary or advance their local evidence.
+                let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
                     coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
-                    control
-                        .record_publication(req.publication, req.checkpoint)
-                        .await;
+                    if let AckPersistOutcome::Committed(completion) = outcome {
+                        if let Some(generation) = completion {
+                            self.completed_backfills
+                                .insert(req.scope.clone(), generation);
+                        }
+                        // A replay wrote nothing and cannot promote an abort-owned row.
+                        if matches!(&req.checkpoint, Checkpoint::Change(_)) {
+                            provisional.remove(&req.scope);
+                        }
+                        control.announce_durable(req.checkpoint);
+                    }
+                    true
                 } else {
-                    control.release_replayed(req.publication);
+                    false
+                };
+                // Release after the registry lock, once the snapshot reflects
+                // whichever of the commit or the retirement won locally.
+                if current {
+                    control.release_acknowledged(req.publication);
+                } else {
+                    control.retire_publication(req.publication);
                 }
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Durable));
@@ -234,8 +223,9 @@ pub(super) fn validate_ack_request(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AckPersistOutcome {
-    /// This acknowledgement's write committed: the store now holds its row.
-    Committed,
+    /// This acknowledgement's write committed. A completed backfill carries
+    /// the generation compared at commit.
+    Committed(Option<crate::LaneGeneration>),
     /// An earlier acknowledgement of this exact publication already wrote it.
     /// Still durable to the consumer, but nothing was written now, so the lane's
     /// durable snapshot - which may hold a later write - is not replaced.
@@ -356,8 +346,7 @@ impl CompletionRefusal {
                 "the walk that produced this publication did not reach a consumer with every page"
             }
             Self::Unvouchable => {
-                "this ledger cannot judge the walk behind the marker: its publication was \
-                 minted by a prior attachment"
+                "the publication does not establish authority for the completion position"
             }
         }
     }
@@ -379,18 +368,18 @@ impl CompletionRefusal {
 /// 3. The checkpoint and the resulting ledger land in ONE store operation.
 ///
 /// The outcome distinguishes "the checkpoint is durable" from "only the ledger
-/// was written because the completion sentinel was withheld". The caller must
+/// was written because the position was withheld". The caller must
 /// not settle the watermark or announce a durable boundary for the latter.
 // A free function for the reason `discard_backfill` is one: the writer state it
 // updates is borrowed piecewise, and each argument is a distinct piece of it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_ack_request(
     account_id: &AccountId,
-    store: &Arc<DynCheckpointStore>,
+    store: &Arc<super::FencedStore>,
     coverage: &PendingCoverage,
     ledger: &mut crate::cursor::DebtLedger,
     req: &AckRequest,
-    completed_backfills: &mut HashSet<CursorScope>,
+    completed_backfills: &mut HashMap<CursorScope, crate::LaneGeneration>,
     permits: &mut BackfillPermits,
     provisional: &mut ProvisionalMap,
 ) -> Result<AckPersistOutcome, AckFailure> {
@@ -468,6 +457,7 @@ pub(super) async fn persist_ack_request(
             .map_err(AckFailure::Store)?;
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
     };
+    let lane_generation = req.publication.1.claim.lane_generation;
     let mut candidate = ledger.stage();
     match lookup {
         ClaimLookup::Apply(claim) => {
@@ -507,7 +497,36 @@ pub(super) async fn persist_ack_request(
         // make a successful ack non-idempotent. Answered durable to the
         // consumer; nothing was written NOW, so the caller promotes no
         // provisional row on this path.
-        ClaimLookup::AlreadyPersisted => return Ok(AckPersistOutcome::AlreadyPersisted),
+        ClaimLookup::AlreadyPersisted if lane_generation.is_some() => {
+            let lane = match &req.checkpoint {
+                Checkpoint::Backfill(_) => PurgeLane::Backfill,
+                _ => PurgeLane::Change,
+            };
+            if ledger.owed_retirement(&req.scope, lane).is_some() {
+                return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+            }
+            let current = match lane {
+                PurgeLane::Backfill => store
+                    .read_backfill_lane(account_id, &req.scope)
+                    .await
+                    .map(|read| read.generation),
+                PurgeLane::Change => store
+                    .read_change_metadata(account_id, &req.scope)
+                    .await
+                    .map(|read| read.generation),
+            }
+            .map_err(AckFailure::Store)?;
+            if Some(current) != lane_generation {
+                return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+            }
+            return Ok(AckPersistOutcome::AlreadyPersisted);
+        }
+        ClaimLookup::AlreadyPersisted => {
+            ledger.accrue().admit_folded_debt(
+                &crate::cursor::coverage::receipt_debt(&req.publication),
+                jiff::Timestamp::now().as_second(),
+            );
+        }
         // A receipt bound to this checkpoint of this account that another
         // attachment minted resolves `Unknown` only behind a reset or discard
         // fence. Its DEBT is imported all the same, as for an unfenced one, and
@@ -535,6 +554,68 @@ pub(super) async fn persist_ack_request(
             )));
         }
     }
+
+    // A change acknowledgement whose publication this ledger did not mint
+    // writes no position. The receipt travels with the id the consumer
+    // persisted, so it can replay across a detach, and by then this attachment
+    // may already have made a LATER position of the same scope durable. The
+    // write carries no order against that row: a change cursor written back
+    // over it rewinds the scope, and a snapshot-diff provider (CardDAV, CalDAV
+    // without a sync token, the IMAP known-UID diff) then diffs the server
+    // against the older snapshot - an object the consumer committed in between
+    // and the server has since deleted is in neither, so its deletion is never
+    // reported. Comparing against the stored row cannot tell which is newer
+    // either: a snapshot cursor can return to the exact bytes of an earlier one.
+    // A backfill row is worse still (it is the position the next WALK begins
+    // at, so replaying one a discard removed resumes past a hole), and was
+    // withheld before the lookup. The window is ordinary: the orchestrator
+    // parks on the subscriber gate at attach, which is exactly when a
+    // returning consumer flushes what it never got to acknowledge.
+    //
+    // What a late acknowledgement loses is the newer position: the fresh
+    // attachment re-reads from the older row it holds. That is not always
+    // invisible. On a snapshot-diff provider an object the consumer committed
+    // after that row's snapshot and the server deleted before the next diff is
+    // in neither snapshot, so its deletion is never reported - the same window
+    // a crash before the ack leaves. A rewound cursor would be worse: it opens
+    // that window over every position this attachment has made durable since.
+    // Answered `Ok` with nothing durable, as `Unvouchable` is: the
+    // consumer did receive that batch, and the engine has nothing to reproach
+    // it with.
+    //
+    // For a change receipt, after the claim lookup, deliberately. The arms
+    // above already put the receipt's DEBT into the live ledger, fenced or not
+    // (never its proof, which stays in the dropped candidate): a receipt can be the only surviving record of a
+    // repair obligation - an object a reattach inventory could not fetch - and
+    // withholding the position must not forgive it. The imported debt can be
+    // stamped with a generation this attachment's walks have not reached, so
+    // the allocator is raised past it, or no walk of this attachment could
+    // discharge it. Only for a receipt bound to this exact checkpoint of this
+    // account (`validate_ack_request`): any other is evidence about the caller.
+    if !coverage.minted_here(&req.publication) {
+        coverage.raise_generation_floor(ledger.latest_generation());
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?account_id,
+            scope = ?req.scope,
+            "withholding a position acknowledged from a prior attachment's \
+             publication; this attachment cannot order it against what it \
+             has made durable since"
+        );
+        persist_ledger_only(account_id, store, ledger)
+            .await
+            .map_err(AckFailure::Store)?;
+        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+    }
+
+    // An unversioned position cannot identify the lane that issued it.
+    // Keep its debt so the user can still receive any missing objects.
+    let Some(generation) = lane_generation else {
+        persist_ledger_only(account_id, store, ledger)
+            .await
+            .map_err(AckFailure::Store)?;
+        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
+    };
 
     // A backfill page of a walk that has lost a page since it began writes no
     // row and proves nothing, whichever lookup arm answered. Every arm above
@@ -572,55 +653,6 @@ pub(super) async fn persist_ack_request(
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
     }
 
-    // A change acknowledgement whose publication this ledger did not mint
-    // writes no position. The receipt travels with the id the consumer
-    // persisted, so it can replay across a detach, and by then this attachment
-    // may already have made a LATER position of the same scope durable. The
-    // write carries no order against that row: a change cursor written back
-    // over it rewinds the scope, and a snapshot-diff provider (CardDAV, CalDAV
-    // without a sync token, the IMAP known-UID diff) then diffs the server
-    // against the older snapshot - an object the consumer committed in between
-    // and the server has since deleted is in neither, so its deletion is never
-    // reported. Comparing against the stored row cannot tell which is newer
-    // either: a snapshot cursor can return to the exact bytes of an earlier one.
-    // A backfill row is worse still (it is the position the next WALK begins
-    // at, so replaying one a discard removed resumes past a hole), and was
-    // withheld before the lookup. The window is ordinary: the orchestrator
-    // parks on the subscriber gate at attach, which is exactly when a
-    // returning consumer flushes what it never got to acknowledge.
-    //
-    // What a late acknowledgement loses is only progress: the fresh attachment
-    // re-reads from the row it holds, which an Outlook user sees as nothing at
-    // all, where a rewound cursor shows them a deleted contact that never goes
-    // away. Answered `Ok` with nothing durable, as `Unvouchable` is: the
-    // consumer did receive that batch, and the engine has nothing to reproach
-    // it with.
-    //
-    // For a change receipt, after the claim lookup, deliberately. The arms
-    // above already put the receipt's DEBT into the live ledger, fenced or not
-    // (never its proof, which stays in the dropped candidate): a receipt can be the only surviving record of a
-    // repair obligation - an object a reattach inventory could not fetch - and
-    // withholding the position must not forgive it. The imported debt can be
-    // stamped with a generation this attachment's walks have not reached, so
-    // the allocator is raised past it, or no walk of this attachment could
-    // discharge it. Only for a receipt bound to this exact checkpoint of this
-    // account (`validate_ack_request`): any other is evidence about the caller.
-    if !coverage.minted_here(&req.publication) {
-        coverage.raise_generation_floor(ledger.latest_generation());
-        tracing::warn!(
-            target: "bifrost.sync.changes",
-            account = ?account_id,
-            scope = ?req.scope,
-            "withholding a position acknowledged from a prior attachment's \
-             publication; this attachment cannot order it against what it \
-             has made durable since"
-        );
-        persist_ledger_only(account_id, store, ledger)
-            .await
-            .map_err(AckFailure::Store)?;
-        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
-    }
-
     // An owed deletion purge of this acknowledgement's lane is settled before
     // it writes a row of that lane, or a later settle would delete the row the
     // consumer was told is durable. After the claim lookup, so a receipt that
@@ -641,7 +673,8 @@ pub(super) async fn persist_ack_request(
         Checkpoint::Backfill(_) => PurgeLane::Backfill,
         _ => PurgeLane::Change,
     };
-    if ledger.purge_owed(&req.scope, lane) {
+    let retirement = ledger.owed_retirement(&req.scope, lane);
+    if retirement.is_some() || ledger.purge_owed(&req.scope, lane) {
         super::reset::settle_purge(
             account_id,
             store,
@@ -654,6 +687,9 @@ pub(super) async fn persist_ack_request(
         .await
         .map_err(AckFailure::Store)?;
         candidate.settle_purge(&req.scope, lane);
+        if let Some(op) = retirement {
+            candidate.settle_retirement(&req.scope, lane, op);
+        }
     }
 
     if let Checkpoint::Backfill(b) = &req.checkpoint
@@ -701,6 +737,7 @@ pub(super) async fn persist_ack_request(
                 ledger,
                 &b.scope,
                 Some(ceiling),
+                crate::RetireExpect::Generation(generation),
                 completed_backfills,
                 permits,
             )
@@ -715,10 +752,17 @@ pub(super) async fn persist_ack_request(
         return Ok(AckPersistOutcome::Withheld(reason));
     }
 
+    let completion_generation =
+        matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row))
+            .then_some(generation);
+
     store
         .apply_transition(
             account_id,
             CheckpointTransition {
+                row_tag: matches!(req.checkpoint, Checkpoint::Change(_))
+                    .then(|| store.mint_row_tag()),
+                expected_generation: Some(generation),
                 checkpoint: req.checkpoint.clone(),
                 ledger: (*candidate).clone(),
             },
@@ -726,5 +770,5 @@ pub(super) async fn persist_ack_request(
         .await
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
-    Ok(AckPersistOutcome::Committed)
+    Ok(AckPersistOutcome::Committed(completion_generation))
 }

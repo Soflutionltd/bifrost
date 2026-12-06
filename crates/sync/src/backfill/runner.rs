@@ -17,10 +17,8 @@
 //! calls `SyncEngine::ack` with the page's acknowledgement token;
 //! the per-account ack writer, for an acknowledgement that advances the
 //! durable checkpoint, writes it through `CheckpointStore::apply_transition`
-//! and wakes pause / checkpoint waiters on that durable boundary with
-//! `SyncControl::record_publication` (the publication-identified door; the
-//! value-identified `record_checkpoint` is the public one engine paths do not
-//! use).
+//! and wakes pause / checkpoint waiters after publishing the durable boundary
+//! and releasing the acknowledgement by publication identity.
 //!
 //! This closes the at-least-once gap an eager engine-side write would
 //! open: a crash between broadcast and the consumer's write re-walks the
@@ -354,6 +352,7 @@ impl BackfillRunner {
             scope: scope.clone(),
             fence: walk_fence,
             backfill_floor,
+            lane_generation: publisher.lane_generation,
         };
         let mint = PageMint {
             scope: scope.clone(),

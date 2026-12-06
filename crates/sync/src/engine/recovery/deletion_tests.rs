@@ -69,6 +69,7 @@ async fn a_create_queued_between_two_deletions_establishes_nothing() {
         SupervisorRequest::Deletion {
             scope: gone.clone(),
             mark: first,
+            retirement: None,
         },
     )
     .await;
@@ -82,6 +83,7 @@ async fn a_create_queued_between_two_deletions_establishes_nothing() {
         SupervisorRequest::Deletion {
             scope: gone.clone(),
             mark: second,
+            retirement: None,
         },
     )
     .await;
@@ -210,4 +212,44 @@ async fn a_restart_of_a_folder_whose_deletion_is_pending_does_nothing() {
     assert_eq!(slot.deferred_repairs.parked_repair(&gone), None);
     drop(mark);
     engine.detach(&id).await.expect("detach");
+}
+
+#[tokio::test]
+async fn dispatched_ingress_deletion_preserves_replacement_rows() {
+    let scope = folder("recreated");
+    let (engine, slot, id, _rx) = attach("deletion-ingress-replay", vec![scope.clone()]).await;
+    let mark = reader_deletes(&slot, &scope);
+    let retirement = slot
+        .control
+        .retire_at_ingress(std::slice::from_ref(&scope), &crate::PurgeLane::ALL)
+        .await;
+    assert!(retirement.is_some());
+    let replacement = common::cursor_for(&scope, b"replacement");
+    slot.writer()
+        .persist_established(replacement.clone())
+        .await
+        .unwrap();
+    let before = engine
+        .checkpoints
+        .read_change_lane(&id, &scope)
+        .await
+        .unwrap();
+    dispatch(
+        &slot,
+        SupervisorRequest::Deletion {
+            scope: scope.clone(),
+            mark,
+            retirement,
+        },
+    )
+    .await;
+    let after = engine
+        .checkpoints
+        .read_change_lane(&id, &scope)
+        .await
+        .unwrap();
+
+    assert_eq!(after.checkpoint, Some(replacement));
+    assert_eq!(after.generations(), before.generations());
+    engine.detach(&id).await.unwrap();
 }

@@ -919,6 +919,9 @@ pub struct DebtLedger {
     /// cost that recreated folder one re-establishment, never a resume from
     /// the deleted folder.
     change_purges_owed: Vec<CursorScope>,
+    // Separate from bare marks so clears and lineage begins cannot discharge
+    // an ingress retirement whose store operation still needs to land.
+    retirements_owed: [Vec<(CursorScope, crate::RetirementOp)>; 2],
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -934,6 +937,13 @@ pub enum PurgeLane {
 }
 
 impl PurgeLane {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Backfill => 0,
+            Self::Change => 1,
+        }
+    }
+
     /// Both lanes, in a fixed order.
     pub const ALL: [PurgeLane; 2] = [PurgeLane::Backfill, PurgeLane::Change];
 }
@@ -1081,6 +1091,7 @@ impl DebtLedger {
             lineages,
             backfill_purges_owed,
             change_purges_owed,
+            retirements_owed: Default::default(),
         }
     }
 
@@ -1125,6 +1136,46 @@ impl DebtLedger {
         for lane in PurgeLane::ALL {
             self.owe_purge(scope, lane);
         }
+    }
+
+    /// Ingress retirements still owed on this lane, in durable order.
+    pub fn retirements_owed(&self, lane: PurgeLane) -> &[(CursorScope, crate::RetirementOp)] {
+        &self.retirements_owed[lane.index()]
+    }
+
+    pub(crate) fn owed_retirement(
+        &self,
+        scope: &CursorScope,
+        lane: PurgeLane,
+    ) -> Option<crate::RetirementOp> {
+        self.retirements_owed(lane)
+            .iter()
+            .find_map(|(owed, op)| (owed == scope).then_some(*op))
+    }
+
+    pub(crate) fn owe_retirement(
+        &mut self,
+        scope: CursorScope,
+        lane: PurgeLane,
+        op: crate::RetirementOp,
+    ) {
+        let owed = &mut self.retirements_owed[lane.index()];
+        if let Some((_, current)) = owed.iter_mut().find(|(existing, _)| *existing == scope) {
+            // Applying the newer op also satisfies the older one at the store.
+            *current = (*current).max(op);
+        } else {
+            owed.push((scope, op));
+        }
+    }
+
+    /// Release only intent covered by the successful store operation.
+    pub(crate) fn settle_retirement(
+        &mut self,
+        scope: &CursorScope,
+        lane: PurgeLane,
+        applied: crate::RetirementOp,
+    ) {
+        self.retirements_owed[lane.index()].retain(|(owed, op)| owed != scope || *op > applied);
     }
 
     pub(crate) fn settle_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
@@ -1266,6 +1317,7 @@ impl DebtLedger {
             && self.lineages.is_empty()
             && self.backfill_purges_owed.is_empty()
             && self.change_purges_owed.is_empty()
+            && self.retirements_owed.iter().all(Vec::is_empty)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
