@@ -3165,6 +3165,7 @@ struct SendTransport {
     identity_rows: Option<serde_json::Value>,
     /// The `maxObjectsInGet` an `ids: null` Identity/get is held to.
     identity_limit: Option<usize>,
+    drop_mailbox_get: bool,
     /// Replace the `Identity/get` rows of one account, over `identity_rows`.
     identity_rows_for: HashMap<&'static str, serde_json::Value>,
 }
@@ -3206,6 +3207,7 @@ impl SendTransport {
             uploads: Arc::new(std::sync::Mutex::new(Vec::new())),
             identity_rows: None,
             identity_limit: None,
+            drop_mailbox_get: false,
             identity_rows_for: HashMap::new(),
         }
     }
@@ -3266,6 +3268,9 @@ impl crate::test_wire::ServerDouble for SendTransport {
             let method = call[0].as_str().expect("method name");
             let args = &call[1];
             let call_id = call[2].as_str().expect("call id").to_string();
+            if method == "Mailbox/get" && self.drop_mailbox_get {
+                return Err(crate::test_wire::Refused::lost("scripted role lookup drop"));
+            }
             if method == "EmailSubmission/set" {
                 self.submission_seen
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3850,6 +3855,27 @@ async fn keyword_patch_avoids_an_account_wide_state_probe_and_precondition() {
         state_cache::guard(&states, "primary").await.as_deref(),
         Some("cached-state")
     );
+}
+
+#[tokio::test]
+async fn send_mailbox_preflight_retries_after_connection_drop() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.drop_mailbox_get = true;
+    let submission =
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap();
+
+    let error = send_message(submission, 3600, None, basic_send_request())
+        .await
+        .expect_err("the mailbox lookup lost its response");
+
+    assert_eq!(error.operation(), Some(AccountOperation::Send));
+    assert!(
+        matches!(error.recovery(), bifrost_types::RecoveryClass::Retry(_)),
+        "{error:?}"
+    );
+    assert_eq!(transport.method_sequence(), ["Identity/get", "Mailbox/get"]);
 }
 
 #[tokio::test]

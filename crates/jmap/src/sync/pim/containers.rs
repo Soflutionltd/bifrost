@@ -216,7 +216,20 @@ pub(super) async fn role_mailboxes(
     op: AccountOperation,
 ) -> Result<HashMap<FolderRole, MailboxId>, AccountError> {
     let mut found = HashMap::new();
-    for mut mailbox in fetch_mailboxes(mail, op).await? {
+    let mailboxes = fetch_mailboxes(mail, op).await.map_err(|error| {
+        if matches!(op, AccountOperation::Send | AccountOperation::DraftSend) {
+            // This lookup precedes any send write. An Outlook user expects a
+            // transient failure here to retry without checking for a sent message.
+            error
+                .into_builder()
+                .idempotency_override(true)
+                .try_build()
+                .expect("valid send mailbox preflight error")
+        } else {
+            error
+        }
+    })?;
+    for mut mailbox in mailboxes {
         let Some(role) = map_role(mailbox.role()) else {
             continue;
         };

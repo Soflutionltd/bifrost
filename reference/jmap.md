@@ -1475,6 +1475,12 @@ confirmed chunk is an effectless ParseFailed barrier with committed ids, hence
 terminal ProviderContractViolation; a later retryable refusal remains retryable.
 Two-leg thread membership operations accumulate both legs and attach once.
 
+The Drafts and Sent role lookup uses a preflight `Mailbox/get` before any
+write on structured send, raw send and draft send. Errors keep the public
+send operation and the read's transmission evidence, with an idempotent
+override. An Outlook user expects a transient lookup failure to retry
+without having to check whether the message was sent.
+
 A scheduled send validates the created EmailSubmission id. Missing usable Email
 or submission ids after acknowledged creation are committed unidentified
 Blocking effects with an effectless extraction primary, not uncertain commits.
