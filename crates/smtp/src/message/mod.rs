@@ -200,7 +200,7 @@
 //! ```
 //! </details>
 
-use std::{io::Write, iter, time::SystemTime};
+use std::{borrow::Cow, io::Write, iter, time::SystemTime};
 
 // pub: users attach files and inline parts through the message builder.
 pub use attachment::Attachment;
@@ -389,8 +389,8 @@ impl MessageBuilder {
 
     /// Override the domain used by a requested generated Message-ID.
     ///
-    /// This does not itself request an id. Invalid dot-atom domains are
-    /// rejected at build time when generation is requested.
+    /// Call `message_id(None)` to request generation. The override must be
+    /// usable under [`bifrost_mime::message_id_domain`].
     pub fn message_id_domain(mut self, domain: String) -> Self {
         self.message_id_domain = Some(domain);
         self
@@ -518,18 +518,12 @@ impl MessageBuilder {
             // A shared mailbox owns its identity even with a delegate Sender.
             // Multiple authors instead need Sender to select one domain. Never
             // substitute an envelope override or a machine hostname.
-            // An internationalized domain is spelled in its A-label form, so
-            // the id stays a plain dot-atom for every relay; the A-label is
-            // then judged by the shared Message-ID domain rule.
-            let usable = |domain: &str| {
-                idna::domain_to_ascii(domain)
-                    .ok()
-                    .filter(|ascii| bifrost_mime::message_id_domain(ascii).is_some())
-            };
+            // Use the same lossless A-label conversion as the MIME renderer
+            // to keep that identity in an ASCII Message-ID for every relay.
             let domain = match res.message_id_domain.as_deref() {
                 // An explicit override is a caller instruction: an unusable
                 // one is the caller's error, not something to paper over.
-                Some(domain) => usable(domain).ok_or_else(|| {
+                Some(domain) => bifrost_mime::message_id_domain(domain).ok_or_else(|| {
                     EmailError::InvalidInput(
                         "the Message-ID domain override is not a usable dot-atom domain".into(),
                     )
@@ -539,7 +533,8 @@ impl MessageBuilder {
                 // shared generator does once its candidates run out: the
                 // builder has no account default, and a send should not
                 // fail over a correlation header.
-                None => usable(author.email.domain()).unwrap_or_else(|| "localhost".to_owned()),
+                None => bifrost_mime::message_id_domain(author.email.domain())
+                    .unwrap_or(Cow::Borrowed("localhost")),
             };
             // The shared writer refuses an id too long for one line.
             res.headers.set(header::MessageId::from(format!(
@@ -1450,6 +1445,41 @@ mod test {
                     .contains(&format!("@{expected}>"))
             );
         }
+    }
+
+    #[test]
+    fn generated_id_internationalized_domain_requires_an_exact_round_trip() {
+        let builder = |author: &str| {
+            Message::builder()
+                .from(author.parse().unwrap())
+                .to("recipient@example.com".parse().unwrap())
+                .message_id(None)
+        };
+        for (author, expected) in [
+            ("author@b\u{fc}cher.test", "@xn--bcher-kva.test>"),
+            ("author@B\u{fc}cher.test", "@localhost>"),
+        ] {
+            let message = builder(author).body(String::new()).unwrap();
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            assert!(raw.contains(expected), "{author}: {raw}");
+        }
+        let builder = builder("author@example.com");
+        let message = builder
+            .clone()
+            .message_id_domain("b\u{fc}cher.test".into())
+            .body(String::new())
+            .unwrap();
+        assert!(
+            String::from_utf8(message.formatted())
+                .unwrap()
+                .contains("@xn--bcher-kva.test>")
+        );
+        assert!(matches!(
+            builder
+                .message_id_domain("b\u{fc}\u{ad}cher.test".into())
+                .body(String::new()),
+            Err(EmailError::InvalidInput(_))
+        ));
     }
 
     #[test]

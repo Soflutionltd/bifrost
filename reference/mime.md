@@ -176,12 +176,15 @@ final lone CR as the separator (and reporting `MissingHeaderSeparator`).
 for composed messages, IMAP `draft_send` finalization's for a draft carrying
 none, JMAP's draft replacement, and IMAP's local correlation token. It takes
 candidate addresses in preference order (the author, then the account
-default) and uses the first that parses as one addr-spec whose domain is
-`dot-atom-text` as written, else `localhost`. A domain is never filtered into
-shape: an address literal or a stray character would yield a domain nobody
-owns, so such an author falls through to the account default. That
-usability test is `message_id_domain`, which bifrost-smtp's builder applies
-too (to an A-label; see `reference/smtp.md`). The left-hand
+default) and uses the first that parses as one addr-spec and has a usable
+domain, else `localhost`. The shared `message_id_domain` rule accepts an
+ASCII `dot-atom-text` unchanged. It accepts a non-ASCII domain as its IDNA
+A-label spelling only when conversion succeeds, the result is ASCII
+`dot-atom-text`, and decoding it reproduces the original domain exactly.
+This keeps the selected mailbox's identity in a relay-safe identifier.
+An address literal or a spelling that needs case folding, character removal,
+or other mapping falls through to the next candidate. The SMTP builder
+applies the same rule. The left-hand
 side is 128 random bits, so clients sharing a mailbox domain, or falling back
 to `localhost`, do not collide.
 

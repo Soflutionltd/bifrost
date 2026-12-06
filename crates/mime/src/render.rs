@@ -42,6 +42,8 @@ use bifrost_types::error::{
     AccountError, AccountErrorBuilder, AccountOperation, DiagnosticText, PrimaryCause, RequestCause,
 };
 
+use std::borrow::Cow;
+
 /// Bifrost's own reverse-path / recipient pair, in `Address` space.
 ///
 /// Distinct from any protocol `Envelope`: the consuming crate converts
@@ -603,11 +605,8 @@ fn push_address_header(
 ///
 /// The right-hand side is the domain of the first of `candidates` (in
 /// preference order: the author, then the account default) that parses as
-/// one addr-spec whose domain is `dot-atom-text` exactly as written; with
-/// none, `localhost`. A domain is used as written or not at all: filtering
-/// characters out of one (an address literal `[IPv6:2001:db8::1]`, a stray
-/// space) would invent a domain nobody owns, so such an author yields to
-/// the account default. The left-hand side is 128 bits from the operating
+/// one addr-spec with a usable [`message_id_domain`]; with none,
+/// `localhost`. The left-hand side is 128 bits from the operating
 /// system's random source, so two clients minting under one shared-mailbox
 /// domain, or under `localhost`, do not collide.
 pub fn generate_message_id(candidates: &[&Address]) -> String {
@@ -618,7 +617,7 @@ pub fn generate_message_id(candidates: &[&Address]) -> String {
             crate::parse_addr_spec(&candidate.address)
                 .and_then(|spec| message_id_domain(spec.domain))
         })
-        .unwrap_or("localhost");
+        .unwrap_or(Cow::Borrowed("localhost"));
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).expect("operating system random source is unavailable");
     let mut id = String::with_capacity(8 + random.len() * 2 + 1 + domain.len());
@@ -628,21 +627,32 @@ pub fn generate_message_id(candidates: &[&Address]) -> String {
         id.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     id.push('@');
-    id.push_str(domain);
+    id.push_str(&domain);
     id
 }
 
-/// The one rule for whether a domain can stand on the right of a minted
-/// `Message-ID`, applied to its final wire spelling: `dot-atom-text` of
-/// ASCII `atext` exactly as given, borrowed back unchanged, else `None`.
-/// Nothing is filtered or repaired, so an address literal, a stray space or
-/// a U-label is unusable. What a caller falls back to differs by caller:
-/// [`generate_message_id`] walks its candidates to `localhost`, and
-/// bifrost-smtp's builder A-labels an inferred author first and falls back
-/// to `localhost`, but refuses an unusable explicit override.
+/// Return the ASCII dot-atom spelling of a domain for a minted `Message-ID`.
+/// ASCII dot-atoms are borrowed unchanged. An internationalized domain
+/// uses its IDNA A-label spelling if decoding it reproduces the input exactly.
+/// This preserves the selected mailbox's identity in a relay-safe identifier.
+/// [`generate_message_id`] walks its candidates to `localhost`. The SMTP
+/// builder falls back to `localhost` for an unusable author domain and
+/// refuses an unusable explicit override.
 #[must_use]
-pub fn message_id_domain(domain: &str) -> Option<&str> {
-    is_dot_atom_text(domain).then_some(domain)
+pub fn message_id_domain(domain: &str) -> Option<Cow<'_, str>> {
+    if domain.is_ascii() {
+        return is_dot_atom_text(domain).then_some(Cow::Borrowed(domain));
+    }
+
+    let ascii = idna::domain_to_ascii(domain).ok()?;
+    if !is_dot_atom_text(&ascii) {
+        return None;
+    }
+    // IDNA also maps case, separators and ignored characters. A user who
+    // selected this author expects its own domain in the correlation header.
+    let (decoded, status) = idna::domain_to_unicode(&ascii);
+    status.ok()?;
+    (decoded == domain).then_some(Cow::Owned(ascii))
 }
 
 /// RFC 5322 `dot-atom-text`: non-empty `atext` runs joined by single dots.
@@ -973,6 +983,20 @@ mod tests {
             generate_message_id(&[&author]),
             generate_message_id(&[&author])
         );
+    }
+
+    #[test]
+    fn message_id_internationalized_author_requires_an_exact_round_trip() {
+        let default = addr(None, "me@default.test");
+        for (author, expected) in [
+            ("a@b\u{fc}cher.test", "@xn--bcher-kva.test"),
+            ("a@B\u{fc}cher.test", "@default.test"),
+            ("a@b\u{fc}\u{ad}cher.test", "@default.test"),
+            ("a@b\u{fc}cher\u{3002}test", "@default.test"),
+        ] {
+            let id = generate_message_id(&[&addr(None, author), &default]);
+            assert!(id.ends_with(expected), "{author}: {id}");
+        }
     }
 
     #[test]

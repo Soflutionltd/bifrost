@@ -20,6 +20,7 @@ base64 = { workspace = true }
 encoding_rs = { workspace = true }
 email-encoding = "0.4"
 getrandom = { workspace = true }
+idna = "1"
 quoted_printable = "0.5"
 jiff = { workspace = true }
 bytes = { workspace = true }
