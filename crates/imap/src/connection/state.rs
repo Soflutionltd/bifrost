@@ -63,6 +63,133 @@ pub(crate) struct ProtocolState {
     /// UNAUTHENTICATE transition; taken by the driver, which owes that
     /// transition its capability refresh before it answers.
     transition: Option<SessionTransition>,
+    /// The current selection's identity and announced counts, for response
+    /// provenance and the EXISTS/RECENT guard (`connection/evidence.rs`).
+    selection: Option<Selection>,
+    /// A SELECT or EXAMINE in flight, from arming to its tagged completion.
+    opening: Option<Opening>,
+    /// How the last untagged response read was attributed.
+    frame: FrameAttribution,
+    /// Set by the tagged completion of an opening; taken by the driver to
+    /// attribute the events the SELECT consumer reclassifies at finalize.
+    finished_opening: Option<FinishedOpening>,
+}
+
+/// The selected mailbox as far as response attribution is concerned.
+#[derive(Debug, Clone)]
+struct Selection {
+    mailbox: MailboxName,
+    uidvalidity: Option<u32>,
+    /// False when the selection reported UIDNOTSTICKY, or when its SELECT
+    /// answer failed validation: the server selected the mailbox but its
+    /// UIDs are not taken at face value.
+    uids_attributable: bool,
+    /// The message count as the server last announced it, adjusted in wire
+    /// order for every EXPUNGE and live VANISHED. `None` when unknown.
+    exists: Option<u32>,
+    /// The last RECENT count reported. A removal says nothing about RECENT.
+    recent: Option<u32>,
+}
+
+impl Selection {
+    fn provenance(&self) -> crate::connection::evidence::Provenance {
+        use crate::connection::evidence::Provenance;
+        match self.uidvalidity {
+            Some(uidvalidity) if self.uids_attributable => Provenance::Selection {
+                mailbox: self.mailbox.clone(),
+                uidvalidity,
+            },
+            _ => Provenance::Folder(self.mailbox.clone()),
+        }
+    }
+
+    /// Apply one untagged response to the counts; true when an EXISTS or
+    /// RECENT differs from the count already known (the guard: a server that
+    /// repeats the same EXISTS on every command never reads as news, and an
+    /// unknown baseline is never news).
+    fn count(&mut self, u: &UntaggedResponse) -> bool {
+        match u {
+            UntaggedResponse::Exists(n) => {
+                let news = self.exists.is_some_and(|known| known != *n);
+                self.exists = Some(*n);
+                news
+            }
+            UntaggedResponse::Recent(n) => {
+                let news = self.recent.is_some_and(|known| known != *n);
+                self.recent = Some(*n);
+                news
+            }
+            UntaggedResponse::Expunge(_) => {
+                self.exists = self.exists.map(|n| n.saturating_sub(1));
+                false
+            }
+            UntaggedResponse::Vanished {
+                earlier: false,
+                uids,
+            } => {
+                // A `*` bound names no countable set: the count is unknown
+                // until the server announces it again.
+                let removed = uids.iter().try_fold(0u32, |total, range| {
+                    range.is_numeric().then(|| {
+                        let span = range.end().unwrap_or(range.start()) - range.start() + 1;
+                        total.saturating_add(span)
+                    })
+                });
+                self.exists = match removed {
+                    Some(removed) => self.exists.map(|n| n.saturating_sub(removed)),
+                    None => None,
+                };
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A SELECT or EXAMINE between arming and its tagged completion.
+#[derive(Debug)]
+struct Opening {
+    tag: String,
+    /// The selection being opened, built up in wire order.
+    target: Selection,
+    /// The selection in place when the command was armed.
+    prior: Option<Selection>,
+    /// `* OK [CLOSED]` was read: every later response is the target's.
+    closed_seen: bool,
+    /// The server must send `[CLOSED]` when it closes the prior selection
+    /// (RFC 7162 Section 3.2.11 for CONDSTORE and QRESYNC servers, RFC 9051
+    /// Section 7.1 for IMAP4rev2), so a response before it is the prior's.
+    closed_guaranteed: bool,
+    /// A response arrived that may belong to either mailbox.
+    ambiguous: bool,
+}
+
+/// How responses of an opening that the driver emits only after its tagged
+/// completion are attributed (`ProtocolState::take_finished_opening`).
+#[derive(Debug, Clone)]
+pub(in crate::connection) struct FinishedOpening {
+    /// For a validated selection result.
+    pub(in crate::connection) validated: crate::connection::evidence::Provenance,
+    /// For a refused SELECT, or one whose answer failed validation.
+    pub(in crate::connection) unvalidated: crate::connection::evidence::Provenance,
+    /// For the responses before `[CLOSED]` (`Finalized::prior_selection_events`)
+    /// that were not already published when read: the delimiter arrived on a
+    /// server not obliged to send it, or the reopen was of the same mailbox.
+    /// `Unknown` when they were published at ingress, or no `[CLOSED]` came.
+    pub(in crate::connection) prior: crate::connection::evidence::Provenance,
+}
+
+/// Attribution of one untagged response, read by `ReadLoop`.
+#[derive(Debug, Clone, Default)]
+pub(in crate::connection) struct FrameAttribution {
+    /// Stamp for the event emissions this response causes.
+    pub(in crate::connection) stamp: crate::connection::evidence::Provenance,
+    /// Publish this response as evidence now, under this provenance: a
+    /// pre-`[CLOSED]` response of the prior selection, which the SELECT
+    /// consumer always holds back until finalize.
+    pub(in crate::connection) ingress: Option<crate::connection::evidence::Provenance>,
+    /// The count guard found news: publish a folder change.
+    pub(in crate::connection) count_news: Option<crate::connection::evidence::Provenance>,
 }
 
 /// Foreign completions cannot consume these; every own completion consumes one.
@@ -107,7 +234,131 @@ impl ProtocolState {
             mailbox_selected: false,
             pending: std::collections::HashMap::new(),
             transition: None,
+            selection: None,
+            opening: None,
+            frame: FrameAttribution::default(),
+            finished_opening: None,
         }
+    }
+
+    /// How the last untagged response read was attributed.
+    pub(in crate::connection) fn frame_attribution(&self) -> &FrameAttribution {
+        &self.frame
+    }
+
+    /// Where a response read now, outside any opening, belongs.
+    pub(in crate::connection) fn current_provenance(
+        &self,
+    ) -> crate::connection::evidence::Provenance {
+        self.selection
+            .as_ref()
+            .map(Selection::provenance)
+            .unwrap_or_default()
+    }
+
+    /// Taken by the driver after an opening's tagged completion.
+    pub(in crate::connection) fn take_finished_opening(&mut self) -> Option<FinishedOpening> {
+        self.finished_opening.take()
+    }
+
+    /// The server completed a SELECT whose answer the client rejected: the
+    /// mailbox is selected, but nothing it reports is attributed by UID.
+    pub(in crate::connection) fn withhold_selection_uids(&mut self) {
+        if let Some(selection) = &mut self.selection {
+            selection.uids_attributable = false;
+        }
+    }
+
+    /// The selection's UIDVALIDITY when its UIDs are attributable.
+    pub(in crate::connection) fn selection_uidvalidity(&self) -> Option<u32> {
+        self.selection
+            .as_ref()
+            .filter(|selection| selection.uids_attributable)
+            .and_then(|selection| selection.uidvalidity)
+    }
+
+    /// Attribute one untagged response and apply it to the counts. Runs for
+    /// every untagged response, in wire order, before it is routed.
+    fn attribute(&mut self, u: &UntaggedResponse) {
+        use crate::connection::evidence::Provenance;
+        let is_closed = matches!(
+            u,
+            UntaggedResponse::Status {
+                status: UntaggedStatus::Ok,
+                code: Some(ResponseCode::Closed),
+                ..
+            }
+        );
+        let Some(opening) = &mut self.opening else {
+            let mut frame = FrameAttribution::default();
+            if let Some(selection) = &mut self.selection {
+                frame.stamp = selection.provenance();
+                if selection.count(u) {
+                    frame.count_news = Some(frame.stamp.clone());
+                }
+            }
+            self.frame = frame;
+            return;
+        };
+        if is_closed {
+            opening.closed_seen = true;
+            // Whatever was read before it was the previous mailbox's, as the
+            // SELECT result reads it: the target starts over.
+            let target = &mut opening.target;
+            target.uidvalidity = None;
+            target.uids_attributable = true;
+            target.exists = None;
+            target.recent = None;
+            self.frame = FrameAttribution::default();
+            return;
+        }
+        let prior_phase = !opening.closed_seen
+            && opening
+                .prior
+                .as_ref()
+                .is_some_and(|prior| prior.mailbox != opening.target.mailbox);
+        if prior_phase && opening.closed_guaranteed {
+            // The prior mailbox's data: the server has not closed it yet.
+            let prior = opening.prior.as_mut().expect("prior phase has a prior");
+            let provenance = prior.provenance();
+            let news = prior.count(u);
+            self.frame = FrameAttribution {
+                stamp: Provenance::Unknown,
+                ingress: Some(provenance.clone()),
+                count_news: news.then_some(provenance),
+            };
+            return;
+        }
+        if prior_phase || (!opening.closed_seen && opening.prior.is_some()) {
+            // Without a `[CLOSED]` delimiter a response may be either
+            // mailbox's. The SELECT result still reads it as the target's, so
+            // the counts follow it, but nothing is published from it.
+            opening.ambiguous = true;
+        }
+        let target = &mut opening.target;
+        match u {
+            UntaggedResponse::Status {
+                code: Some(ResponseCode::UidValidity(value)),
+                status: UntaggedStatus::Ok,
+                ..
+            } if *value != 0 => target.uidvalidity = Some(*value),
+            UntaggedResponse::Status {
+                code: Some(ResponseCode::UidNotSticky),
+                ..
+            } => target.uids_attributable = false,
+            _ => {}
+        }
+        // An opening's counts are its baseline, never news.
+        let _ = target.count(u);
+        self.frame = FrameAttribution {
+            stamp: if prior_phase {
+                Provenance::Unknown
+            } else {
+                Provenance::Folder(target.mailbox.clone())
+            },
+            ingress: None,
+            count_news: None,
+        };
     }
 
     /// Take the transition the last tagged OK completed, if any.
@@ -163,6 +414,7 @@ impl ProtocolState {
             session: std::sync::Arc::clone(&self.session),
             mailbox_selected: self.mailbox_selected,
             selected: self.selected.clone(),
+            selected_uidvalidity: self.selection_uidvalidity(),
         }
     }
 
@@ -227,6 +479,7 @@ impl ProtocolState {
     pub(in crate::connection) fn apply_infrastructure_failure(&mut self) {
         self.state = SessionState::Logout;
         self.pending.clear();
+        self.opening = None;
     }
 
     /// Replace the cached capability set (RFC 3501 Section7.2.1).
@@ -244,6 +497,25 @@ impl ProtocolState {
             Command::Logout => PendingEffect::Logout,
             Command::Login { .. } | Command::Authenticate { .. } => PendingEffect::Authenticate,
             Command::Select { mailbox, .. } | Command::Examine { mailbox, .. } => {
+                use crate::types::Capability;
+                let caps = &self.session.capabilities;
+                self.opening = Some(Opening {
+                    tag: tag.to_owned(),
+                    target: Selection {
+                        mailbox: mailbox.clone(),
+                        uidvalidity: None,
+                        uids_attributable: true,
+                        exists: None,
+                        recent: None,
+                    },
+                    prior: self.selection.clone(),
+                    closed_seen: false,
+                    closed_guaranteed: self.session.qresync_enabled()
+                        || self.session.imap4rev2_active()
+                        || caps.contains(&Capability::Condstore)
+                        || caps.contains(&Capability::QResync),
+                    ambiguous: false,
+                });
                 PendingEffect::Select(mailbox.clone())
             }
             Command::Close | Command::Unselect => PendingEffect::Close,
@@ -260,6 +532,9 @@ impl ProtocolState {
     /// NO/BAD must retain SELECT's legitimate deselection behavior.
     pub(in crate::connection) fn disarm_effect(&mut self, tag: &str) {
         self.pending.remove(tag);
+        if self.opening.as_ref().is_some_and(|o| o.tag == tag) {
+            self.opening = None;
+        }
     }
 
     /// Overflow cancels registrations, never unrelated session transitions.
@@ -312,6 +587,8 @@ impl ProtocolState {
             self.state = SessionState::Logout;
             digest.had_bye = true;
         }
+
+        self.attribute(u);
 
         match u {
             // RFC 3501 Section7.2.1: server MAY send unsolicited
@@ -405,23 +682,49 @@ impl ProtocolState {
                 });
             }
             PendingEffect::Select(mailbox) => {
+                let opening = self.opening.take().filter(|opening| opening.tag == t.tag);
+                let closed_seen = opening.as_ref().is_some_and(|o| o.closed_seen);
+                if let Some(opening) = &opening {
+                    self.finished_opening = Some(finish_opening(opening, t));
+                }
                 if ok {
                     self.state = SessionState::Selected;
                     self.selected = Some(mailbox);
                     self.mailbox_selected = true;
-                } else if t.status == crate::types::response::StatusKind::No {
-                    // RFC 3501 Section 6.3.1: NO deselects, BAD does not.
+                    self.selection = opening.map(|opening| {
+                        let mut target = opening.target;
+                        apply_tagged_selection_code(&mut target, t);
+                        target
+                    });
+                } else if t.status == crate::types::response::StatusKind::No || closed_seen {
+                    // RFC 3501 Section 6.3.1: NO deselects, BAD does not -
+                    // unless the server already announced `[CLOSED]`, after
+                    // which the prior mailbox cannot still be selected.
                     self.state = SessionState::Authenticated;
                     self.selected = None;
+                    self.selection = None;
+                } else if let Some(opening) = opening {
+                    // The prior selection survives a BAD, with the counts its
+                    // own responses moved during the command; a response that
+                    // may have been either mailbox's leaves them unknown.
+                    self.selection = opening.prior.map(|mut prior| {
+                        if opening.ambiguous {
+                            prior.exists = None;
+                            prior.recent = None;
+                        }
+                        prior
+                    });
                 }
             }
             PendingEffect::Close if ok => {
                 self.state = SessionState::Authenticated;
                 self.selected = None;
+                self.selection = None;
             }
             PendingEffect::Unauthenticate if ok => {
                 self.state = SessionState::NotAuthenticated;
                 self.selected = None;
+                self.selection = None;
                 self.mailbox_selected = false;
                 self.notify = NotifyFlags::default();
                 std::sync::Arc::make_mut(&mut self.session).enabled.clear();
@@ -432,6 +735,57 @@ impl ProtocolState {
             }
             PendingEffect::Notify(flags) if ok => self.notify = flags,
             _ => {}
+        }
+    }
+}
+
+/// The tagged OK of a SELECT may carry its UIDVALIDITY or UIDNOTSTICKY.
+fn apply_tagged_selection_code(target: &mut Selection, t: &TaggedResponse) {
+    match &t.code {
+        Some(ResponseCode::UidValidity(value)) if *value != 0 => {
+            target.uidvalidity = Some(*value);
+        }
+        Some(ResponseCode::UidNotSticky) => target.uids_attributable = false,
+        _ => {}
+    }
+}
+
+/// How an opening's finalize-time events are attributed. Responses after
+/// `[CLOSED]`, or with nothing selected before, are the target's; with a prior
+/// selection and no delimiter they are the target's only when it is the same
+/// mailbox, and then by folder alone.
+fn finish_opening(opening: &Opening, t: &TaggedResponse) -> FinishedOpening {
+    use crate::connection::evidence::Provenance;
+    let mut target = opening.target.clone();
+    apply_tagged_selection_code(&mut target, t);
+    let folder = Provenance::Folder(target.mailbox.clone());
+    let target_known = opening.closed_seen || opening.prior.is_none();
+    let same_mailbox = opening
+        .prior
+        .as_ref()
+        .is_some_and(|prior| prior.mailbox == target.mailbox);
+    let published_at_ingress = opening.closed_guaranteed && !same_mailbox;
+    let prior = match &opening.prior {
+        Some(prior) if opening.closed_seen && !published_at_ingress => prior.provenance(),
+        _ => Provenance::Unknown,
+    };
+    if target_known {
+        FinishedOpening {
+            validated: target.provenance(),
+            unvalidated: folder,
+            prior,
+        }
+    } else if same_mailbox {
+        FinishedOpening {
+            validated: folder.clone(),
+            unvalidated: folder,
+            prior,
+        }
+    } else {
+        FinishedOpening {
+            validated: Provenance::Unknown,
+            unvalidated: Provenance::Unknown,
+            prior,
         }
     }
 }

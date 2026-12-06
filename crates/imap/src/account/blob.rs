@@ -314,7 +314,7 @@ async fn run_fetch_walk(
         tx,
         walk,
         op,
-        observer: account.observer(folder),
+        observer: account.observer(folder, conn.connection()),
     };
     match mode {
         RawReadMode::Whole => read.whole().await,
@@ -664,7 +664,7 @@ impl CommandRead<'_> {
                     // UID is another client's change in this folder.
                     match fetch.uid {
                         None => observed.unattributed = true,
-                        Some(_) => observer.wakes.observed(observer.folder),
+                        Some(_) => observer.row(&fetch),
                     }
                     continue;
                 }

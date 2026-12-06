@@ -563,7 +563,7 @@ async fn fetch_full_message(
     // another UID is another client's change there: it wakes the folder and
     // is never the draft.
     account
-        .observer(&decoded.folder)
+        .observer(&decoded.folder, conn.connection())
         .fetches(&responses, uids.as_sequence_set());
     responses
         .into_iter()

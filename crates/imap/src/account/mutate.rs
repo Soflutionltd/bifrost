@@ -740,7 +740,7 @@ async fn run_folder_mutation_with(
                         // it did not cause are another client's, as are
                         // FETCH rows the no-MOVE fallback's STORE returned
                         // for a message outside the operand.
-                        let observer = account.observer(folder);
+                        let observer = account.observer(folder, conn.connection());
                         observer.removals(&moved.expunged, uid_set.as_sequence_set());
                         observer.fetches(&moved.fetches, uid_set.as_sequence_set());
                         StoreWireOutcome::Applied
@@ -769,8 +769,17 @@ async fn run_folder_mutation_with(
                 crate::Error::MoveFallbackIncomplete {
                     copy,
                     stored_deleted,
+                    fetches,
                     ..
                 } => {
+                    // The STORE succeeded before the move failed: its rows for
+                    // a message outside the move are another client's change,
+                    // whatever the move's own outcome.
+                    if let Some(uid_set) = target_batch.uid_set() {
+                        account
+                            .observer(folder, conn.connection())
+                            .fetches(fetches, uid_set.as_sequence_set());
+                    }
                     let mut copy = copy.clone();
                     // A destination whose UIDs are not sticky names no
                     // message a later selection could find (RFC 4315
@@ -897,7 +906,7 @@ async fn run_destroy_mutation_groups(
         let outcome = match store {
             Ok(result) => {
                 account
-                    .observer(folder)
+                    .observer(folder, conn.connection())
                     .fetches(&result.fetches, uid_set.as_sequence_set());
                 if let Some(error) = store_permission_error(&result, operation) {
                     let error =
@@ -1025,7 +1034,7 @@ async fn run_flag_mutation_groups(
         }
         let outcome = apply_flag_op(
             conn,
-            account.observer(folder),
+            account.observer(folder, conn.connection()),
             uid_set.as_sequence_set(),
             op,
             unchanged_since,
@@ -1090,7 +1099,7 @@ async fn run_patch_mutation_group(
         .uid_set()
         .cloned()
         .expect("a two-sided patch group always has at least one target");
-    let observer = account.observer(folder);
+    let observer = account.observer(folder, conn.connection());
     let first = match store_flags(
         conn,
         observer,
@@ -1503,7 +1512,7 @@ pub(super) async fn expunge_uids_or_fall_back(
     expunge_uids: &[u32],
 ) -> Result<(), crate::Error> {
     let timeout = account.command_timeout();
-    let observer = account.observer(folder);
+    let observer = account.observer(folder, conn.connection());
     match conn.connection().uid_expunge(expunge_set, timeout).await {
         Ok(removed) => {
             observer.removals(&removed, expunge_set);

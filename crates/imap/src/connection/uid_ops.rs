@@ -369,6 +369,7 @@ impl ImapConnection {
                 .map_err(|source| Error::MoveFallbackIncomplete {
                     copy: Box::new(copy_result.clone()),
                     stored_deleted: false,
+                    fetches: Vec::new(),
                     source: Box::new(source),
                 })?;
             let (expunged, expunge_code) = self
@@ -377,6 +378,7 @@ impl ImapConnection {
                 .map_err(|source| Error::MoveFallbackIncomplete {
                     copy: Box::new(copy_result.clone()),
                     stored_deleted: true,
+                    fetches: stored.fetches.clone(),
                     source: Box::new(source),
                 })?;
             // `code` mirrors the native path, where it is the MOVE's tagged

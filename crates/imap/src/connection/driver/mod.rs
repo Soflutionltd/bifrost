@@ -239,6 +239,7 @@ where
                 .output
                 .map(|value| Box::new(value) as Box<dyn std::any::Any + Send>),
             reclassified_as_events: finalized.reclassified_as_events,
+            prior_selection_events: finalized.prior_selection_events,
         }
     }
 }
@@ -373,6 +374,9 @@ pub(super) struct ConnectionStateSnapshot {
     pub mailbox_selected: bool,
     /// Mailbox selected by the last successful SELECT or EXAMINE.
     pub selected: Option<crate::types::MailboxName>,
+    /// The selected mailbox's UIDVALIDITY when its UIDs may be attributed:
+    /// a validated, sticky selection (`connection/evidence.rs`).
+    pub selected_uidvalidity: Option<u32>,
 }
 
 impl std::ops::Deref for ConnectionStateSnapshot {
@@ -389,6 +393,7 @@ impl Default for ConnectionStateSnapshot {
             session: crate::types::profile::SessionCapabilities::new(Vec::new(), Vec::new()),
             mailbox_selected: false,
             selected: None,
+            selected_uidvalidity: None,
         }
     }
 }
@@ -895,6 +900,10 @@ async fn dispatch_response_loop(
     cmd_target: Option<MailboxName>,
     mut consumer: DriverConsumer,
 ) -> Result<Box<dyn std::any::Any + Send>, Error> {
+    // An opening completed on another path (a SELECT refused while its
+    // literal waited for a continuation never reaches this loop's finalize)
+    // must not attribute this command's events.
+    let _ = state.take_finished_opening();
     // After a successful send, any transport failure is InFlight: the
     // command bytes crossed the side-effect boundary.
     let mut continuation_error = None;
@@ -930,6 +939,26 @@ async fn dispatch_response_loop(
                 // Acknowledged so recovery can distinguish them from
                 // in-flight drops.
                 let finalized = consumer.finalize_erased(t, &ctx);
+                // An opening's finalize-time events are attributed by the
+                // opening's own outcome (`ProtocolState::finish_opening`): the
+                // selection result validated, or not. A tagged OK whose answer
+                // failed validation still selected the mailbox server-side;
+                // its UIDs are withheld from then on.
+                let finished = state.take_finished_opening();
+                let prior = finished
+                    .as_ref()
+                    .map(|finished| finished.prior.clone())
+                    .unwrap_or_default();
+                let opening = finished.map(|finished| {
+                    if finalized.output.is_ok() {
+                        finished.validated
+                    } else {
+                        if completion_ok {
+                            state.withhold_selection_uids();
+                        }
+                        finished.unvalidated
+                    }
+                });
                 // Re-emit any responses the consumer marked as events, on the
                 // FAILURE path as much as the success one. That ordering is the
                 // fix: finalization used to be able to return `Err` before this
@@ -939,9 +968,21 @@ async fn dispatch_response_loop(
                 // Skip those whose critical code (ALERT/NOTIFICATIONOVERFLOW)
                 // was already emitted in the pre-classification pass
                 //  -  re-emitting would double-deliver the alert.
+                for resp in finalized.prior_selection_events {
+                    if !has_critical_response_code(&resp) {
+                        // Published when read if the delimiter was
+                        // guaranteed (`prior` is then `Unknown`); otherwise
+                        // the `[CLOSED]` that arrived proves them the
+                        // previous selection's only now.
+                        let _ = event_sink.emit_with(resp.into(), &prior);
+                    }
+                }
                 for resp in finalized.reclassified_as_events {
                     if !has_critical_response_code(&resp) {
-                        let _ = event_sink.emit(resp.into());
+                        let _ = match &opening {
+                            Some(provenance) => event_sink.emit_with(resp.into(), provenance),
+                            None => event_sink.emit(resp.into()),
+                        };
                     }
                 }
                 let finalized_output = finalized.output;

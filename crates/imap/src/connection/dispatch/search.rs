@@ -231,6 +231,7 @@ impl<I: crate::types::search::SearchAddress> Consumer for SearchConsumer<I> {
             return Finalized {
                 output,
                 reclassified_as_events: Vec::new(),
+                prior_selection_events: Vec::new(),
             };
         }
 
@@ -240,6 +241,7 @@ impl<I: crate::types::search::SearchAddress> Consumer for SearchConsumer<I> {
             return Finalized {
                 output,
                 reclassified_as_events: Vec::new(),
+                prior_selection_events: Vec::new(),
             };
         }
 
@@ -323,6 +325,7 @@ impl Consumer for EsearchConsumer {
         Finalized {
             output,
             reclassified_as_events: buffered,
+            prior_selection_events: Vec::new(),
         }
     }
 }
@@ -369,6 +372,7 @@ impl Consumer for SearchSaveConsumer {
         Finalized {
             output: tagged.require_ok().map(|_| ()),
             reclassified_as_events: Vec::new(),
+            prior_selection_events: Vec::new(),
         }
     }
 }
@@ -694,6 +698,7 @@ impl Consumer for ExpungeWithCodeConsumer {
         Finalized {
             output: inner.output.map(|expunged| (expunged, code)),
             reclassified_as_events: inner.reclassified_as_events,
+            prior_selection_events: inner.prior_selection_events,
         }
     }
 }

@@ -41,6 +41,7 @@ mod config;
 pub(super) mod dispatch;
 pub(super) mod driver;
 mod ergonomics;
+pub(crate) mod evidence;
 mod extensions;
 mod helpers;
 mod idle;
@@ -110,6 +111,9 @@ pub(crate) struct ImapConnection {
     /// Receiver for asynchronous server events (ALERTs, EXISTS, etc.).
     /// Wrapped in `Mutex` so event consumption does not require `&mut self`.
     events_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<typed_event::TypedEvent>>,
+    /// Where the driver publishes evidence about the selection a declined or
+    /// unsolicited response belongs to (`evidence.rs`).
+    evidence: Arc<evidence::EvidenceSlot>,
     /// Shared owner of the driver task. The pool retains this separately
     /// from the weak connection reference so account close can join a
     /// healthy driver's detached graceful shutdown.
@@ -204,6 +208,33 @@ impl ImapConnection {
         InFlightGuard {
             flag: &self.abandoned,
             completed: false,
+        }
+    }
+
+    /// Route this session's response evidence to the account. Installed once,
+    /// by the pool, for every session it owns.
+    pub(crate) fn install_evidence_sink(&self, sink: Arc<dyn evidence::EvidenceSink>) {
+        self.evidence.install(sink);
+    }
+
+    /// The selected mailbox's UIDVALIDITY when its UIDs may be attributed.
+    pub(crate) fn attributable_uidvalidity(&self, folder: &MailboxName) -> Option<u32> {
+        let snapshot = self.state_rx.borrow();
+        if snapshot.selected.as_ref() == Some(folder) {
+            snapshot.selected_uidvalidity
+        } else {
+            None
+        }
+    }
+
+    /// Discard what has queued on a session whose queue nobody reads (a data
+    /// session at checkin). Its evidence already reached the account as each
+    /// response was read, and alerts were logged when emitted, so this only
+    /// keeps the queue from sitting full. Best effort: a held lock (a reader
+    /// active right now) leaves the queue to that reader.
+    pub(crate) fn discard_events(&self) {
+        if let Ok(mut rx) = self.events_rx.try_lock() {
+            while rx.try_recv().is_ok() {}
         }
     }
 
@@ -305,6 +336,7 @@ pub(crate) fn admit_for_encoding(
         }),
         mailbox_selected: false,
         selected: None,
+        selected_uidvalidity: None,
     };
     admission::admit(
         command,

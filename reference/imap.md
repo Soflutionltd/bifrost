@@ -622,20 +622,53 @@ event sequence it summarizes.
 
 ### Scope wakes from data commands
 
-Only push sessions read their event queue. The queue of a pooled data session
-or a retained selection is never drained, so what a consumer declines there
-fills the 256-slot channel and is then counted into a `QueueOverflow` marker
-nobody reads. That is deliberate for now: nothing records which selection a
-queued response belongs to, and a SELECT flattens the old mailbox's
-pre-`[CLOSED]` data (and, without QRESYNC, every pre-completion response) into
-the same queue as the new one's, so a drain at checkin would wake the wrong
-folder and miss the right one. Correct attribution needs per-response
-selection provenance at the driver's response router.
+Two routes feed `Account::scope_wakes` from data commands (`account/wakes.rs`).
 
-What a command's own consumer claims is read instead (`account/wakes.rs`).
-When a response inside a data command, on a session the operation itself
-selected on the folder, names a message outside the command's operand, the
-account wakes that folder through `Account::scope_wakes`:
+**Responses no command kept** (`connection/evidence.rs`). Only push sessions
+read their event queue, so a pooled data session or a retained selection
+publishes what reaches its event sink (a declined FETCH during a SEARCH, a
+FETCH during NOOP, what a failing consumer surrenders) as evidence instead,
+attributed per response at the read loop to the selection it belongs to.
+`ProtocolState` computes that provenance in wire order as it applies each
+untagged response; the driver publishes through an `EvidenceSink` the pool
+installs on every session it registers (the primed one included), so delivery
+does not depend on who holds the session or whether the command succeeds, and
+queue backpressure loses nothing. A checkin discards the queue's contents as
+hygiene (a data session's ALERTs had no reader before either; logging raw
+server text would bypass the diagnostics consent tiers). Provenance:
+
+- Outside a SELECT or EXAMINE, the current selection: by UID when it is
+  validated, sticky and its UIDVALIDITY known, otherwise by folder alone; with
+  nothing selected, nothing.
+- During one, a response after `* OK [CLOSED]`, or with nothing selected
+  before, is the target's, resolved at the tagged completion: by UID under the
+  validated selection when the result validated, by folder alone when the
+  SELECT was refused or its answer failed validation (the server may have
+  selected the mailbox, so its UIDs are withheld from then on). A response
+  before `[CLOSED]` is the previous selection's when the server must send the
+  delimiter (QRESYNC enabled, IMAP4rev2 active, or CONDSTORE/QRESYNC
+  advertised, RFC 7162 Section 3.2.11) and the target differs; it is published
+  when read, since the SELECT consumer reclassifies it only at finalize
+  (`Finalized::prior_selection_events`). Where the delimiter was not promised
+  (or the reopen is of the same mailbox) but arrives, the responses before it
+  are published at the completion under the previous selection. With a
+  previous selection and no `[CLOSED]` at all a response may be either
+  mailbox's and publishes nothing, except on a reopen of the same mailbox,
+  where it wakes that folder.
+  A BAD after an observed `[CLOSED]` deselects.
+- A FETCH row with a UID is evidence, and a flag check when it carries FLAGS;
+  a sequence EXPUNGE and a live VANISHED are evidence; a UID-less FETCH and
+  `VANISHED (EARLIER)` are not.
+- EXISTS and RECENT pass a count guard: each is news only when it differs from
+  the count the session already knows. The EXISTS baseline is the opening's
+  last EXISTS adjusted in wire order by every EXPUNGE and live VANISHED,
+  consumed ones included; RECENT is its own last-reported value. A server that
+  repeats the same EXISTS on every command never wakes, an unknown baseline is
+  never news, and our own APPEND or COPY into the selected folder wakes it once.
+
+**What a command's own consumer claims.** When a response inside a data
+command, on a session the operation itself selected on the folder, names a
+message outside the command's operand, the account wakes that folder:
 
 - a flag or destroy `UID STORE` answer with a FETCH row whose UID is outside
   the operand, read before any refusal is mapped, on tagged `OK` and guarded
@@ -662,22 +695,43 @@ account wakes that folder through `Account::scope_wakes`:
 that folder: the lease is bound to the mailbox and its registry incarnation, so
 its responses belong to the folder as surely as a fresh SELECT's.
 
-Evidence inside a command that ends in a tagged refusal is not read. A failing
-consumer (native `UID MOVE`, `UID EXPUNGE`) surrenders what it buffered to the
-session's undrained event queue, which is the attribution problem above; and
-when the no-MOVE fallback fails after its STORE succeeded,
-`Error::MoveFallbackIncomplete` does not carry the STORE's rows. These cases
-fall back to ordinary polling.
+A native `UID MOVE` or a `UID EXPUNGE` that ends in a tagged refusal still
+delivers its evidence: its consumer surrenders what it buffered to the event
+sink, which publishes it under the selection it was read in. A FETCH consumer
+that fails discards its buffered rows, so a refused hydration or draft FETCH
+still loses an out-of-operand row. When the
+no-MOVE fallback fails after its STORE succeeded,
+`Error::MoveFallbackIncomplete::fetches` carries the STORE's rows, which the
+account observes like a successful move's.
 
 A FETCH row without a UID is ambiguous (a target's answer with the UID left out
-reads the same) and wakes nothing. The wake carries no message state: no MODSEQ
-is recorded and no Basic `Updated` is built from this evidence, because a
-misattributed wake costs one poll while a misattributed cache entry or Basic UID
-corrupts a guard or invalidates a cursor. On CONDSTORE and QRESYNC folders the
-brought-forward changes pass reads the change. An ordinary Basic pass reads
-flags only from whatever FETCH rows its SELECT happens to carry, so there a
-wake reliably surfaces expunges and arrivals but not an arbitrary flag change
-(a retained selection's poll fetches and compares flags and does see it).
+reads the same) and wakes nothing. No MODSEQ is recorded from this evidence: a
+misattributed cache entry corrupts a guard. On CONDSTORE and QRESYNC folders
+the brought-forward changes pass reads the change. A Basic pass reads flags
+only from whatever FETCH rows its SELECT happens to carry, so a FETCH row
+outside the operand that carries FLAGS, on an attributable selection, also
+leaves a **pending flag check** (folder, UIDVALIDITY, UID), recorded before the
+wake is sent. Both Basic runners (the Basic walk and the NOMODSEQ downgrade)
+take the folder's checks under the UIDVALIDITY their own SELECT returned and
+report `Updated` for each UID in both the baseline and the live set, once per
+pass alongside SELECT's rows; any other UID (expunged since, or an arrival the
+diff reports `Added`) is dropped, never the cursor invalidation an unlisted
+SELECT row causes. No `UID FETCH FLAGS` is issued: `Updated` carries no flags
+and asks the consumer to rehydrate, and membership is the pass's live set. The
+checks are keyed by name and UIDVALIDITY rather than registry incarnation,
+since IMAP never lets one `(mailbox, UIDVALIDITY, UID)` name two messages.
+A pass takes the checks of its own UIDVALIDITY once its SELECT is validated
+(another UIDVALIDITY's are left for the epoch that owns them, since a delayed
+pass must not erase a newer one's); checks recorded later stay pending; a
+failed or cancelled pass returns what it took; a completed pass spends them
+once its terminal checkpoint is enqueued, which is best effort like every wake.
+QRESYNC and CONDSTORE passes spend theirs unread (their SELECT's HIGHESTMODSEQ
+covers every change recorded before it); not-sticky folders never get them (a
+retained selection's poll fetches and compares flags itself). Beyond 4096 UIDs
+per folder the UID hint is lost and only the wake remains; a 257th folder
+evicts another folder's checks.
+An enterprise Outlook user who marks a message read on their phone expects the
+desktop to show it read, even against a server without CONDSTORE.
 Data-derived wakes of one folder are spaced by `OBSERVED_WAKE_INTERVAL` (30 s),
 counted from the last wake delivered to a subscriber, because the sync engine treats a hint that arrives during a pass
 as a reason to skip the next wait and steady evidence would otherwise defeat
@@ -1465,7 +1519,7 @@ the engine does not yet turn them into a retirement.
 
 - `QResync { uidvalidity, modseq, known_uids, known_uids_complete }`: the QRESYNC SELECT supplies VANISHED and changed-FETCH data since the cached MODSEQ. No second `UID FETCH ... CHANGEDSINCE ... VANISHED` is issued. Because the known-UID parameter can restrict SELECT responses to the old baseline (RFC 7162 Section 3.2.5.1), a live UID count that disagrees with EXISTS triggers `UID SEARCH ALL` and a membership diff before checkpointing. A failed SEARCH cannot advance the cursor; a successful reconciliation retains SELECT's HIGHESTMODSEQ so concurrent changes remain eligible for the next poll. VANISHED ranges are subtracted from the live known set before removals are emitted, so unknown UIDs and coalesced holes produce no membership changes.
 - `Condstore { uidvalidity, modseq, known_uids }`: bounded streaming flag diff via `CHANGEDSINCE`; expunge detection via UID-list diff against `known_uids`. `CHANGEDSINCE` returns arrivals as well as updates, so a UID absent from `known_uids` is not emitted as `Updated` - the baseline diff reports it as `Added`, once. The QRESYNC path guards the same hazard through `record_fetch_change` / `fetch_change_seen`. A UID is announced `Updated` once per pass, across flushed pages: an unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives as a second row in the same stream, and every row still records its MODSEQ.
-- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped. Server-authored `changed_messages` UIDs are classified against both sets before they can become changes: a UID in the baseline is `Updated` (once per pass, however many rows name it), a UID that is only in the live snapshot is an arrival and is left to the diff's `Added` lane so it is never announced twice, and a UID in neither set is contradictory and invalidates the cursor. The last case is also what makes the UIDNEXT/EXISTS skip safe, since there the live snapshot is the baseline. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; flag changes on an existing UID can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
+- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped. Server-authored `changed_messages` UIDs are classified against both sets before they can become changes: a UID in the baseline is `Updated` (once per pass, however many rows name it), a UID that is only in the live snapshot is an arrival and is left to the diff's `Added` lane so it is never announced twice, and a UID in neither set is contradictory and invalidates the cursor. The last case is also what makes the UIDNEXT/EXISTS skip safe, since there the live snapshot is the baseline. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
 
 All three strategies emit at most `BATCH_ITEMS` changes per page. CONDSTORE
 drives its bounded FETCH receiver and command future together, and treats the

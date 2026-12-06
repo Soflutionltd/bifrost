@@ -662,7 +662,9 @@ pub struct MoveResult {
     /// `STORE +FLAGS.SILENT (\Deleted)` returned. `.SILENT` suppresses the
     /// echo for the moved messages, so a row here is usually another
     /// client's change in the source mailbox. Always empty on the native
-    /// MOVE path, whose untagged FETCH responses reach the event queue.
+    /// MOVE path, whose untagged FETCH responses reach the driver's event
+    /// sink and are published as evidence for the selection they were read
+    /// in (`connection/evidence.rs`).
     pub fetches: Vec<FetchResponse>,
 }
 

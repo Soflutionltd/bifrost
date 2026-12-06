@@ -73,7 +73,27 @@ impl ReadLoop {
                 state.disarm_effect(&t.tag);
             }
         }
+        // A tagged completion's own effect (a SELECT installing its target, a
+        // CLOSE ending the selection) does not move the attribution of the
+        // events the command emits at finalize: they belong to the selection
+        // the command ran in. The opening's finalize events are stamped
+        // explicitly by the driver.
+        let before = state.current_provenance();
         let digest = state.apply_side_effects(&response);
+        match &response {
+            Response::Untagged(u) => {
+                let frame = state.frame_attribution().clone();
+                if let Some(provenance) = &frame.ingress {
+                    events.evidence().response(u, provenance);
+                }
+                if let Some(provenance) = &frame.count_news {
+                    events.evidence().changed(provenance);
+                }
+                events.set_stamp(frame.stamp);
+            }
+            Response::Tagged(_) => events.set_stamp(before),
+            _ => {}
+        }
         let had_bye = digest.had_bye();
         let mut code_emitted = false;
         match &response {

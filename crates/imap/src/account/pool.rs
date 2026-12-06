@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::connection::evidence::EvidenceSink;
 use crate::connection::{DriverTask, ImapConnection};
 use crate::error::Error;
 use crate::types::MailboxName;
@@ -201,6 +202,9 @@ struct PoolInner {
     cancel_dials: tokio_util::sync::CancellationToken,
     close_completion:
         std::sync::OnceLock<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>,
+    /// The account's `scope_wakes` and pending flag checks, installed as the
+    /// evidence sink of every session this pool registers.
+    wakes: Arc<super::wakes::ScopeWakes>,
 }
 
 impl Pool {
@@ -246,6 +250,10 @@ impl Pool {
         let long_lived = incarnations.long_lived_slots(&sessions);
         let utf8_view = Utf8View::of(&primed.server_profile());
         let primed = Arc::new(primed);
+        // The primed session is registered below without `register`, so it
+        // gets the account's evidence sink here.
+        let wakes = Arc::new(super::wakes::ScopeWakes::new());
+        primed.install_evidence_sink(Arc::clone(&wakes) as Arc<dyn EvidenceSink>);
         let primed_weak = Arc::downgrade(&primed);
         let primed_driver = primed.driver_task();
         Self {
@@ -275,8 +283,14 @@ impl Pool {
                 dials: tokio::sync::RwLock::new(()),
                 cancel_dials: tokio_util::sync::CancellationToken::new(),
                 close_completion: std::sync::OnceLock::new(),
+                wakes,
             }),
         }
+    }
+
+    /// The account's scope wakes, which every session of this pool feeds.
+    pub(crate) fn wakes(&self) -> Arc<super::wakes::ScopeWakes> {
+        Arc::clone(&self.inner.wakes)
     }
 
     /// The account's QRESYNC policy. See `ImapAccount::qresync_enabled`.
@@ -980,6 +994,7 @@ impl PoolInner {
             return false;
         }
         sessions.retain(|session| !session.driver.is_finished());
+        conn.install_evidence_sink(Arc::clone(&self.wakes) as Arc<dyn EvidenceSink>);
         sessions.push(SessionRegistration {
             connection: Arc::downgrade(conn),
             driver: conn.driver_task(),
@@ -1241,7 +1256,9 @@ impl PooledConn {
     }
 
     pub(crate) fn discard(&mut self) {
-        self.member.take();
+        if let Some(member) = self.member.take() {
+            member.conn.discard_events();
+        }
     }
 }
 
@@ -1250,6 +1267,9 @@ impl Drop for PooledConn {
         let Some(member) = self.member.take() else {
             return;
         };
+        // Nobody reads a data session's event queue; its evidence already
+        // reached the account as each response was read.
+        member.conn.discard_events();
         if self.lease.is_some() {
             // The retained owner keeps the session; only the lease goes.
             return;

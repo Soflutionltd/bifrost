@@ -16,6 +16,9 @@ pub(crate) enum Error {
     MoveFallbackIncomplete {
         copy: Box<crate::types::CopyResult>,
         stored_deleted: bool,
+        /// The FETCH rows the fallback's STORE returned, when it succeeded:
+        /// out-of-operand evidence the failed move must not lose.
+        fetches: Vec<crate::types::FetchResponse>,
 
         source: Box<Error>,
     },
@@ -353,10 +356,12 @@ impl Error {
             Self::MoveFallbackIncomplete {
                 copy,
                 stored_deleted,
+                fetches,
                 source,
             } => Self::MoveFallbackIncomplete {
                 copy,
                 stored_deleted,
+                fetches,
                 source: Box::new(source.with_attempt(state)),
             },
             Self::Transport { kind, .. } => Self::Transport {

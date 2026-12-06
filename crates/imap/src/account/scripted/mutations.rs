@@ -910,10 +910,98 @@ async fn a_move_fallback_store_row_naming_another_message_wakes_the_folder() {
     assert!(!move_fallback_wakes("* 3 FETCH (UID 3 FLAGS (\\Deleted))\r\n").await);
 }
 
+/// The fallback's STORE succeeded and its `UID EXPUNGE` was refused: the
+/// STORE's row for another message still wakes the folder, carried out of the
+/// failed move in `MoveFallbackIncomplete`.
+#[tokio::test]
+async fn a_failed_move_fallback_keeps_its_store_rows() {
+    assert!(
+        move_fallback_wakes_on(
+            "* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n",
+            "TAG NO [CANNOT] refused\r\n"
+        )
+        .await
+    );
+    assert!(
+        !move_fallback_wakes_on(
+            "* 3 FETCH (UID 3 FLAGS (\\Deleted))\r\n",
+            "TAG NO [CANNOT] refused\r\n"
+        )
+        .await
+    );
+}
+
+/// A native `UID MOVE` that reports a removal and is then refused surrenders
+/// the removal; the driver attributes it to the selection it was read in, so
+/// the folder is still woken.
+#[tokio::test]
+async fn a_refused_native_move_still_wakes_on_its_removals() {
+    use bifrost_types::{Account, SyncEvent};
+    use futures::{FutureExt, StreamExt};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 MOVE UIDPLUS")).await;
+    let account = scripted_account(conn, 1);
+    let mut wakes = account
+        .scope_wakes()
+        .expect("IMAP always offers scope wakes");
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(&mut server, &format!(
+            "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
+            tag_of(&select),
+        )).await;
+        let moving = read_line(&mut server).await;
+        assert!(
+            moving.contains("UID MOVE 3 "),
+            "expected MOVE, got {moving}"
+        );
+        respond(
+            &mut server,
+            &format!("* 5 EXPUNGE\r\n{} NO [CANNOT] refused\r\n", tag_of(&moving)),
+        )
+        .await;
+        server
+    });
+    let mut output = crate::account::mutate::mutation_stream(
+        account.clone(),
+        Box::pin(futures::stream::iter(vec![
+            crate::account::encode_object_id(
+                &crate::types::MailboxName::new("INBOX").unwrap(),
+                crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                crate::types::Uid::new(3).unwrap(),
+            ),
+        ])),
+        crate::account::mutate::MutationKind::Move(bifrost_types::MembershipScope::Folder(
+            bifrost_types::FolderId("Archive".into()),
+        )),
+    );
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
+        .await
+        .expect("stream must make progress")
+    {
+        if matches!(event, SyncEvent::Done(_)) {
+            break;
+        }
+    }
+    let _server = script.await.unwrap();
+    assert_eq!(
+        wakes.next().now_or_never(),
+        Some(Some(crate::account::folder_scope(
+            &crate::types::MailboxName::new("INBOX").unwrap()
+        )))
+    );
+}
+
 /// Moves INBOX UID 3 to Archive on a UIDPLUS server without MOVE, answering
 /// the fallback's STORE with `untagged` before its tagged OK; reports whether
 /// INBOX was woken.
 async fn move_fallback_wakes(untagged: &'static str) -> bool {
+    move_fallback_wakes_on(untagged, "* 3 EXPUNGE\r\nTAG OK done\r\n").await
+}
+
+/// As `move_fallback_wakes`, with the fallback's `UID EXPUNGE` answered by
+/// `expunged` (`TAG` stands for its tag).
+async fn move_fallback_wakes_on(untagged: &'static str, expunged: &'static str) -> bool {
     use bifrost_types::{Account, SyncEvent};
     use futures::{FutureExt, StreamExt};
 
@@ -950,11 +1038,7 @@ async fn move_fallback_wakes(untagged: &'static str) -> bool {
             expunge.contains("UID EXPUNGE 3"),
             "expected UID EXPUNGE, got {expunge}"
         );
-        respond(
-            &mut server,
-            &format!("* 3 EXPUNGE\r\n{} OK done\r\n", tag_of(&expunge)),
-        )
-        .await;
+        respond(&mut server, &expunged.replace("TAG", tag_of(&expunge))).await;
         server
     });
     let mut output = crate::account::mutate::mutation_stream(

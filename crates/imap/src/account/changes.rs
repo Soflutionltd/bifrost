@@ -524,6 +524,9 @@ async fn run_qresync_walk(
         )
         .await;
     }
+    // Checks recorded before this SELECT name changes at or below its
+    // HIGHESTMODSEQ, which this pass reads; later ones stay pending.
+    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let mut live_uids = known_uids.clone();
     let mut fetch_change_seen = BTreeSet::new();
     let mut removed_seen = BTreeSet::new();
@@ -582,7 +585,11 @@ async fn run_qresync_walk(
     warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
     let next = account.cursor_from_select(&selected.mailbox, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await
+    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    // MODSEQ covers every flag change up to the SELECT's HIGHESTMODSEQ, so
+    // the checks taken then are spent unread (`wakes.rs`).
+    flag_checks.spend();
+    Ok(())
 }
 
 async fn run_condstore(
@@ -709,6 +716,9 @@ async fn run_condstore_from_selected(
         known_uids,
         selected,
     } = baseline;
+    // Checks recorded before this SELECT name changes at or below its
+    // HIGHESTMODSEQ, which this pass reads; later ones stay pending.
+    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let all_uids = UidSetExpr::all();
     let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_changed_since_stream(
         all_uids.as_sequence_set(),
@@ -767,7 +777,11 @@ async fn run_condstore_from_selected(
     }
     let next = account.cursor_from_select(&selected, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await
+    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    // MODSEQ covers every flag change up to the SELECT's HIGHESTMODSEQ, so
+    // the checks taken then are spent unread (`wakes.rs`).
+    flag_checks.spend();
+    Ok(())
 }
 
 async fn run_basic(
@@ -814,6 +828,7 @@ async fn run_basic_walk(
         UidSet::from_numbers(search_all(&account, conn.connection()).await?)
     };
     warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
+    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -835,6 +850,17 @@ async fn run_basic_walk(
             }
         }
     }
+    for change in flag_check_changes(
+        &folder,
+        uidvalidity,
+        &flag_checks,
+        &known_uids,
+        &live_set,
+        &mut announced,
+    ) {
+        changes.push(change);
+        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+    }
     for uid in diff.added {
         changes.push(added_change(&folder, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
@@ -850,7 +876,33 @@ async fn run_basic_walk(
         known_uids: live_set,
     };
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await
+    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    flag_checks.spend();
+    Ok(())
+}
+
+/// `Updated` for the pending flag checks of a Basic pass (`wakes.rs`): another
+/// client changed these UIDs' flags, which a pass without CONDSTORE cannot see
+/// otherwise. Only a UID in both the baseline and the live set is reported; any
+/// other is dropped silently. Unlike a SELECT row, a check is a hint recorded
+/// earlier, so a UID it no longer finds (expunged since, or new and reported
+/// `Added` by the diff) is no contradiction and never invalidates the cursor.
+fn flag_check_changes(
+    folder: &MailboxName,
+    uidvalidity: crate::types::UidValidity,
+    checks: &super::wakes::FlagChecks,
+    known_uids: &UidSet,
+    live_uids: &UidSet,
+    announced: &mut BTreeSet<u32>,
+) -> Vec<Change> {
+    checks
+        .uids()
+        .iter()
+        .copied()
+        .filter(|uid| known_uids.contains(*uid) && live_uids.contains(*uid))
+        .filter(|uid| announced.insert(*uid))
+        .map(|uid| updated_change(folder, uidvalidity, uid))
+        .collect()
 }
 
 async fn run_basic_from_selected(
@@ -867,6 +919,7 @@ async fn run_basic_from_selected(
     let live = search_all(&account, conn.connection()).await?;
     let live_set = UidSet::from_numbers(live);
     warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
+    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -888,6 +941,17 @@ async fn run_basic_from_selected(
             }
         }
     }
+    for change in flag_check_changes(
+        &folder,
+        uidvalidity,
+        &flag_checks,
+        &known_uids,
+        &live_set,
+        &mut announced,
+    ) {
+        changes.push(change);
+        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+    }
     for uid in diff.added {
         changes.push(added_change(&folder, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
@@ -903,7 +967,9 @@ async fn run_basic_from_selected(
         known_uids: live_set,
     };
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await
+    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    flag_checks.spend();
+    Ok(())
 }
 
 async fn search_all(

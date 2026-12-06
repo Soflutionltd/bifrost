@@ -6,9 +6,11 @@
 //! for critical events.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use super::super::evidence::{EvidenceSlot, Provenance};
 use super::super::typed_event::{Priority, TypedEvent};
 
 /// Non-blocking event sink. The driver task cannot suspend on the
@@ -35,6 +37,10 @@ pub(in crate::connection) struct DriverEventSink {
     hard_cap: usize,
     /// Tracks how many events were dropped since the last successful drain.
     drop_stats: DropStats,
+    /// Where events emitted now are attributed; `ReadLoop` sets it per frame.
+    stamp: Provenance,
+    /// The account's evidence sink, once the pool installs it.
+    evidence: Arc<EvidenceSlot>,
 }
 
 /// Statistics about dropped events during back-pressure.
@@ -80,7 +86,23 @@ impl DriverEventSink {
             pending: VecDeque::new(),
             hard_cap: hard_cap.unwrap_or(DEFAULT_HARD_CAP).max(1),
             drop_stats: DropStats::default(),
+            stamp: Provenance::Unknown,
+            evidence: Arc::default(),
         }
+    }
+
+    /// The slot the connection handle shares, so the pool can install the
+    /// account's sink after the dial.
+    pub(in crate::connection) fn evidence_slot(&self) -> Arc<EvidenceSlot> {
+        Arc::clone(&self.evidence)
+    }
+
+    pub(in crate::connection::driver) fn evidence(&self) -> &EvidenceSlot {
+        &self.evidence
+    }
+
+    pub(in crate::connection::driver) fn set_stamp(&mut self, stamp: Provenance) {
+        self.stamp = stamp;
     }
 
     /// The ONLY publish operation. Never blocks. Never awaits.
@@ -90,7 +112,31 @@ impl DriverEventSink {
     /// events that remain pending if the receiver frees a slot during a
     /// drain. Critical events that exceed the buffer cap are counted for
     /// the loss marker.
+    ///
+    /// The event is first published as evidence under the current stamp, so
+    /// queue backpressure never loses it; nobody reads a data session's queue.
     pub(in crate::connection::driver) fn emit(
+        &mut self,
+        ev: TypedEvent,
+    ) -> Result<(), EventOverflow> {
+        let stamp = std::mem::take(&mut self.stamp);
+        let result = self.emit_with(ev, &stamp);
+        self.stamp = stamp;
+        result
+    }
+
+    /// `emit` under an explicit attribution (an opening's finalize-time events).
+    pub(in crate::connection::driver) fn emit_with(
+        &mut self,
+        ev: TypedEvent,
+        provenance: &Provenance,
+    ) -> Result<(), EventOverflow> {
+        self.evidence.event(&ev, provenance);
+        self.emit_unrecorded(ev)
+    }
+
+    /// Queue an event already published as evidence when it was read.
+    pub(in crate::connection::driver) fn emit_unrecorded(
         &mut self,
         ev: TypedEvent,
     ) -> Result<(), EventOverflow> {

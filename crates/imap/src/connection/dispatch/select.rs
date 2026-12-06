@@ -63,6 +63,28 @@ impl Consumer for SelectConsumer {
         tagged: TaggedResponse,
         ctx: &ConsumerContext,
     ) -> Finalized<SelectedMailbox> {
+        // Every response before the last `[CLOSED]` is the previous
+        // selection's and leads every event list below in wire order; the
+        // driver attributes those apart from the rest.
+        let prior = (self.responses.len()
+            - selected_mailbox_effective_responses(&self.responses).len())
+        .saturating_sub(1);
+        let split = |finalized: Finalized<SelectedMailbox>| {
+            let mut finalized = finalized;
+            let rest = finalized.reclassified_as_events.split_off(prior);
+            let before = std::mem::replace(&mut finalized.reclassified_as_events, rest);
+            finalized.with_prior_selection_events(before)
+        };
+        split(self.finalize_unsplit(tagged, ctx))
+    }
+}
+
+impl SelectConsumer {
+    fn finalize_unsplit(
+        self,
+        tagged: TaggedResponse,
+        ctx: &ConsumerContext,
+    ) -> Finalized<SelectedMailbox> {
         match tagged.status {
             // NO / BAD: reclassify all accumulated responses as events.
             // They may be legitimate unsolicited updates for the previously
@@ -596,8 +618,11 @@ mod tests {
         responses.extend(mandatory());
         let done = run(responses, ok(), false);
         assert!(!done.output.expect("selection succeeds").uid_not_sticky);
+        // Before `[CLOSED]` it is the previous mailbox's, kept apart for the
+        // driver's attribution.
+        assert!(done.reclassified_as_events.is_empty());
         assert_eq!(
-            done.reclassified_as_events,
+            done.prior_selection_events,
             vec![not_sticky(UntaggedStatus::No)]
         );
 

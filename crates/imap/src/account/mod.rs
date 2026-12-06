@@ -488,7 +488,9 @@ impl ImapAccount {
                 .min(shared_headroom)
         };
         let push = push::PushState::new(parts.supports_notify, push_capacity);
-        let wakes = Arc::new(wakes::ScopeWakes::new());
+        // The pool owns the wakes: it installs them as every session's
+        // evidence sink (`connection/evidence.rs`).
+        let wakes = parts.pool.wakes();
         // Retained selections never take the last data session.
         let retained = retained::RetainedSelections::new(
             parts
@@ -553,10 +555,15 @@ impl ImapAccount {
 
     /// Out-of-operand evidence from a command this operation ran on
     /// `folder`, which it selected itself (`wakes.rs`).
-    pub(crate) fn observer<'a>(&'a self, folder: &'a MailboxName) -> wakes::Observer<'a> {
+    pub(crate) fn observer<'a>(
+        &'a self,
+        folder: &'a MailboxName,
+        conn: &crate::ImapConnection,
+    ) -> wakes::Observer<'a> {
         wakes::Observer {
             wakes: &self.wakes,
             folder,
+            uidvalidity: conn.attributable_uidvalidity(folder),
         }
     }
 

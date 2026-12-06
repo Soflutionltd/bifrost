@@ -10,22 +10,28 @@
 //! desktop is moving mail in the same folder expects the desktop to show it
 //! promptly, not at the folder's next backed-off poll.
 //!
-//! Only evidence whose folder is exact is taken: rows inside a command's own
-//! response, on a session the operation itself selected on that folder. The
-//! typed event queue of a data session is not drained: nothing records which
-//! selection a queued response belongs to, and a SELECT flattens the old
-//! mailbox's pre-`[CLOSED]` data with the new one's, so a drain at checkin
-//! would wake the wrong folder and miss the right one.
+//! Only evidence whose folder is exact is taken. Two routes deliver it: rows
+//! inside a command's own response, on a session the operation itself selected
+//! on that folder (`Observer`); and every response no command kept, which the
+//! driver attributes to its selection in wire order as it reads it, `[CLOSED]`
+//! boundary included, and publishes through this type's `EvidenceSink` impl
+//! (`connection/evidence.rs`) whoever holds the session. The second route
+//! replaced the never-read event queue of pooled and retained sessions, and
+//! catches what a failing command (a native MOVE or UID EXPUNGE ending in a
+//! tagged NO) surrenders.
 //!
-//! A wake carries no message state. A misattributed or redundant wake costs one
-//! poll; a MODSEQ or Basic `Updated` built from the same evidence could corrupt
-//! a cache or invalidate a cursor, so none is built. Without CONDSTORE an
-//! ordinary pass reads flags only from what its SELECT happens to carry, so a
-//! wake cannot reliably surface a flag change there, which stays the
-//! documented Basic limitation.
+//! A wake carries no message state, and no MODSEQ is recorded from it: a
+//! misattributed MODSEQ could corrupt a guard. A FETCH row carrying FLAGS for
+//! a UID of an attributable selection (validated, sticky, its UIDVALIDITY
+//! known) also leaves a pending flag check, which the folder's next Basic pass
+//! reports as `Updated` if the UID is in both its baseline and its live set,
+//! and otherwise drops: never the cursor invalidation an unlisted UID causes
+//! on the SELECT path. Without CONDSTORE that is the only way such a pass sees
+//! a flag change another client made; MODSEQ passes discard the checks, and
+//! not-sticky folders never get them (their retained pass compares flags).
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bifrost_types::{AccountStream, CursorScope};
@@ -56,7 +62,20 @@ struct State {
     /// does not move the window, so steady evidence still wakes once per
     /// interval.
     observed: HashMap<MailboxName, Instant>,
+    /// UIDs whose flags another client changed, per folder and UIDVALIDITY,
+    /// waiting for the folder's next Basic changes pass. Keyed by name and
+    /// UIDVALIDITY rather than registry incarnation: IMAP never lets one
+    /// `(mailbox, UIDVALIDITY, UID)` name two messages, so a stale key only
+    /// names UIDs the pass no longer finds, and a harmless re-list cannot
+    /// erase the only hint of a real change.
+    flag_checks: HashMap<(MailboxName, u32), BTreeSet<u32>>,
 }
+
+/// Bounds on pending flag checks. Past them a change still wakes its folder;
+/// only the UID hint is lost, which leaves the documented Basic limitation for
+/// that message until re-inventory.
+const FLAG_CHECK_UIDS: usize = 4096;
+const FLAG_CHECK_FOLDERS: usize = 256;
 
 impl ScopeWakes {
     pub(crate) fn new() -> Self {
@@ -64,7 +83,77 @@ impl ScopeWakes {
             state: Mutex::new(State {
                 tx: Some(broadcast::channel(64).0),
                 observed: HashMap::new(),
+                flag_checks: HashMap::new(),
             }),
+        }
+    }
+
+    /// Record a UID whose flags changed. Recorded before the folder's wake is
+    /// sent, so the pass the wake brings forward finds it.
+    fn flag_check(&self, folder: &MailboxName, uidvalidity: u32, uid: u32) {
+        let mut state = self.lock();
+        if state.tx.is_none() {
+            return;
+        }
+        let key = (folder.clone(), uidvalidity);
+        if !state.flag_checks.contains_key(&key) && state.flag_checks.len() >= FLAG_CHECK_FOLDERS {
+            // Full, likely with keys of deleted folders or superseded
+            // UIDVALIDITY that no pass will take: give one up rather than
+            // refuse every new folder for the account's lifetime.
+            let evicted = state.flag_checks.keys().next().cloned();
+            if let Some(evicted) = evicted {
+                state.flag_checks.remove(&evicted);
+            }
+        }
+        let uids = state.flag_checks.entry(key).or_default();
+        if uids.len() < FLAG_CHECK_UIDS {
+            uids.insert(uid);
+        }
+    }
+
+    /// Take the pending flag checks of `folder` under `uidvalidity` for one
+    /// Basic pass. Checks recorded while the pass runs stay pending; the
+    /// taken ones return unless the pass reports them spent.
+    pub(crate) fn take_flag_checks(
+        self: &Arc<Self>,
+        folder: &MailboxName,
+        uidvalidity: u32,
+    ) -> FlagChecks {
+        // Checks under another UIDVALIDITY of this folder are left alone: a
+        // delayed pass of an old epoch must not erase a newer epoch's. Stale
+        // keys leave by eviction when the table is full (`flag_check`).
+        let uids = self
+            .lock()
+            .flag_checks
+            .remove(&(folder.clone(), uidvalidity))
+            .unwrap_or_default();
+        FlagChecks {
+            wakes: Arc::clone(self),
+            folder: folder.clone(),
+            uidvalidity,
+            uids,
+            spent: false,
+        }
+    }
+
+    fn restore_flag_checks(&self, folder: MailboxName, uidvalidity: u32, uids: BTreeSet<u32>) {
+        if uids.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        if state.tx.is_none() {
+            return;
+        }
+        let key = (folder, uidvalidity);
+        if !state.flag_checks.contains_key(&key) && state.flag_checks.len() >= FLAG_CHECK_FOLDERS {
+            return;
+        }
+        let pending = state.flag_checks.entry(key).or_default();
+        for uid in uids {
+            if pending.len() >= FLAG_CHECK_UIDS {
+                break;
+            }
+            pending.insert(uid);
         }
     }
 
@@ -126,6 +215,54 @@ impl ScopeWakes {
         let mut state = self.lock();
         state.tx = None;
         state.observed.clear();
+        state.flag_checks.clear();
+    }
+}
+
+/// Evidence the driver attributed to a selection as it read a response no
+/// command kept (`connection/evidence.rs`): it reaches this account whoever
+/// held the session, and whether or not the command then succeeded.
+impl crate::connection::evidence::EvidenceSink for ScopeWakes {
+    fn observed(&self, folder: &MailboxName, flag_check: Option<(u32, u32)>) {
+        if let Some((uidvalidity, uid)) = flag_check {
+            self.flag_check(folder, uidvalidity, uid);
+        }
+        ScopeWakes::observed(self, folder);
+    }
+}
+
+/// A Basic pass's share of the pending flag checks. Dropped unspent (the pass
+/// failed or was cancelled), it returns its UIDs to the pending set.
+pub(crate) struct FlagChecks {
+    wakes: Arc<ScopeWakes>,
+    folder: MailboxName,
+    uidvalidity: u32,
+    uids: BTreeSet<u32>,
+    spent: bool,
+}
+
+impl FlagChecks {
+    pub(crate) fn uids(&self) -> &BTreeSet<u32> {
+        &self.uids
+    }
+
+    /// The pass completed: its terminal checkpoint was enqueued. Spending is
+    /// best effort past that point, like every scope wake: a consumer that
+    /// drops the stream later loses the hint and keeps ordinary polling.
+    pub(crate) fn spend(mut self) {
+        self.spent = true;
+    }
+}
+
+impl Drop for FlagChecks {
+    fn drop(&mut self) {
+        if !self.spent {
+            self.wakes.restore_flag_checks(
+                self.folder.clone(),
+                self.uidvalidity,
+                std::mem::take(&mut self.uids),
+            );
+        }
     }
 }
 
@@ -136,17 +273,43 @@ impl ScopeWakes {
 pub(crate) struct Observer<'a> {
     pub(crate) wakes: &'a ScopeWakes,
     pub(crate) folder: &'a MailboxName,
+    /// The selection's UIDVALIDITY when its UIDs may be attributed (sticky,
+    /// validated); `None` makes evidence a wake only.
+    pub(crate) uidvalidity: Option<u32>,
 }
 
 impl Observer<'_> {
     /// FETCH rows a command over `operand` returned. An operand with a
-    /// wildcard is no finite target set, so nothing is outside it.
+    /// wildcard is no finite target set, so nothing is outside it. A row
+    /// outside the operand that carries FLAGS also leaves its UID for the
+    /// folder's next Basic pass to report.
     pub(crate) fn fetches(&self, rows: &[FetchResponse], operand: &crate::types::SequenceSet) {
-        if let Some(operand) = UidSet::from_expression(operand)
-            && fetches_outside(rows, &operand)
-        {
-            self.wakes.observed(self.folder);
+        let Some(operand) = UidSet::from_expression(operand) else {
+            return;
+        };
+        if !fetches_outside(rows, &operand) {
+            return;
         }
+        if let Some(uidvalidity) = self.uidvalidity {
+            for row in rows {
+                if let Some(uid) = row.uid
+                    && row.flags.is_some()
+                    && !operand.contains(uid)
+                {
+                    self.wakes.flag_check(self.folder, uidvalidity, uid);
+                }
+            }
+        }
+        self.wakes.observed(self.folder);
+    }
+
+    /// One row the caller already knows is outside its request: wakes the
+    /// folder, and leaves a flag check when the row carries FLAGS.
+    pub(crate) fn row(&self, row: &FetchResponse) {
+        if let (Some(uidvalidity), Some(uid), Some(_)) = (self.uidvalidity, row.uid, &row.flags) {
+            self.wakes.flag_check(self.folder, uidvalidity, uid);
+        }
+        self.wakes.observed(self.folder);
     }
 
     /// Removals a MOVE or an EXPUNGE over `operand` reported.
@@ -252,6 +415,32 @@ mod tests {
             }]),
             &operand
         ));
+    }
+
+    /// A row outside the request leaves a flag check only when it carries
+    /// FLAGS on an attributable selection; every such row wakes.
+    #[test]
+    fn an_outside_row_with_flags_leaves_a_flag_check() {
+        let wakes = Arc::new(ScopeWakes::new());
+        let inbox = folder("INBOX");
+        let flagged = FetchResponse {
+            uid: Some(9),
+            flags: Some(Vec::new()),
+            ..FetchResponse::default()
+        };
+        let observer = |uidvalidity| Observer {
+            wakes: &wakes,
+            folder: &inbox,
+            uidvalidity,
+        };
+        observer(Some(5)).row(&row(Some(4)));
+        observer(None).row(&flagged);
+        observer(Some(5)).row(&flagged);
+        let checks = wakes.take_flag_checks(&inbox, 5);
+        assert_eq!(checks.uids().iter().copied().collect::<Vec<_>>(), vec![9]);
+        // Unspent, they return for the next pass.
+        drop(checks);
+        assert_eq!(wakes.take_flag_checks(&inbox, 5).uids().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

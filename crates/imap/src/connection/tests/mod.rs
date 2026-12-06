@@ -80,6 +80,7 @@ async fn make_driver_test_pair() -> (ImapConnection, tokio::io::DuplexStream) {
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),
+        evidence: std::sync::Arc::default(),
         driver_handle: std::sync::Arc::new(driver_task),
         tls_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         abandoned: std::sync::atomic::AtomicBool::new(false),
@@ -224,6 +225,8 @@ mod auth;
 mod dispatch_policy;
 
 mod events;
+
+mod evidence;
 
 mod fetch;
 

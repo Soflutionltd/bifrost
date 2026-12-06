@@ -1513,3 +1513,76 @@ async fn a_share_deleted_mid_walk_still_quarantines_only_that_folder() {
     );
     let _server = script.await.unwrap();
 }
+
+/// A Basic pass reports `Updated` for a UID whose flags another client changed
+/// (a pending flag check, `wakes.rs`), which its own SELECT never shows. Only
+/// a UID in both the baseline and the live set is reported; a check for a UID
+/// gone since or for an arrival is dropped without touching the cursor, a
+/// check under another UIDVALIDITY is left pending, and a completed pass
+/// spends what it took.
+#[tokio::test]
+async fn basic_pass_reports_pending_flag_checks_for_listed_uids() {
+    use crate::connection::evidence::EvidenceSink;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    for (uidvalidity, uid) in [(3, 2), (3, 9), (3, 5), (4, 1)] {
+        EvidenceSink::observed(account.wakes.as_ref(), &inbox, Some((uidvalidity, uid)));
+    }
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}* 3 EXISTS\r\n* OK [UIDVALIDITY 3] ok\r\n\
+                 * OK [UIDNEXT 10] ok\r\n{} OK [READ-ONLY] EXAMINE done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let search = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* SEARCH 1 2 5\r\n{} OK UID SEARCH done\r\n",
+                tag_of(&search)
+            ),
+        )
+        .await;
+        server
+    });
+    let events = collect_changes(
+        account.clone(),
+        cursor_for(&FolderCursor::Basic {
+            uidvalidity: crate::types::UidValidity::new(3).expect("nonzero epoch"),
+            uidnext: crate::types::Uid::new(5),
+            known_uids: UidSet::from_numbers([1, 2, 9]),
+        }),
+    )
+    .await;
+    let three = crate::types::UidValidity::new(3).expect("nonzero epoch");
+    assert_eq!(
+        change_labels(&events),
+        vec![
+            (id(three, 2), "updated"),
+            (id(three, 5), "added"),
+            (id(three, 9), "removed"),
+        ],
+        "{events:?}"
+    );
+    assert!(account.wakes.take_flag_checks(&inbox, 3).uids().is_empty());
+    // A check under another UIDVALIDITY is not this pass's to spend: a
+    // delayed pass of an old epoch must not erase a newer one's.
+    assert_eq!(
+        account
+            .wakes
+            .take_flag_checks(&inbox, 4)
+            .uids()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    let _server = script.await.unwrap();
+}

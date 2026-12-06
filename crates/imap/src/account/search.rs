@@ -69,7 +69,7 @@ pub(crate) fn search(
                             tree,
                             universe,
                             timeout,
-                            Some(account.observer(&folder)),
+                            Some(account.observer(&folder, conn.connection())),
                         )
                         .await
                         .map_err(err)?;
@@ -177,7 +177,7 @@ pub(crate) fn search_messages(
                         tree,
                         universe,
                         account.command_timeout(),
-                        Some(account.observer(&folder)),
+                        Some(account.observer(&folder, conn.connection())),
                     )
                     .await
                     .map_err(err)?

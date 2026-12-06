@@ -131,6 +131,12 @@ pub(crate) struct Finalized<T> {
     /// solicited result. Dispatcher re-emits these to the event sink.
     /// Usually empty: ordinary declines already reached the driver at receipt.
     pub reclassified_as_events: Vec<UntaggedResponse>,
+    /// SELECT and EXAMINE only: the responses read before the `[CLOSED]`
+    /// that ended the previous selection. They are that selection's data,
+    /// which the driver may already have published as evidence when it read
+    /// them, so they reach the event queue only. Wire order is kept within
+    /// each list; these precede every `reclassified_as_events` entry.
+    pub prior_selection_events: Vec<UntaggedResponse>,
 }
 
 impl<T> Finalized<T> {
@@ -139,7 +145,13 @@ impl<T> Finalized<T> {
         Self {
             output: Ok(value),
             reclassified_as_events,
+            prior_selection_events: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_prior_selection_events(mut self, events: Vec<UntaggedResponse>) -> Self {
+        self.prior_selection_events = events;
+        self
     }
 
     /// The command failed, and these are the responses that survive it.
@@ -152,6 +164,7 @@ impl<T> Finalized<T> {
         Self {
             output: Err(error),
             reclassified_as_events,
+            prior_selection_events: Vec::new(),
         }
     }
 }

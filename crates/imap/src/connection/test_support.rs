@@ -117,6 +117,7 @@ pub(crate) fn detached(
         ),
         mailbox_selected: session_state == SessionState::Selected,
         selected: None,
+        selected_uidvalidity: None,
     };
 
     // Dropping the command receiver makes any accidental wire call fail
@@ -134,6 +135,7 @@ pub(crate) fn detached(
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),
+        evidence: std::sync::Arc::default(),
         driver_handle: std::sync::Arc::new(crate::connection::DriverTask::absent()),
         host: "test.invalid".to_owned(),
         tls_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -196,6 +198,7 @@ async fn driver_pair_with_capacity_and_budget(
 
     let (events_tx, events_rx) = tokio::sync::mpsc::channel::<typed_event::TypedEvent>(256);
     let event_sink = driver::event_sink::DriverEventSink::new(events_tx, None);
+    let evidence = event_sink.evidence_slot();
 
     let parsed = wire_reader.read_greeting().await.unwrap();
     if let Response::Greeting(ref g) = parsed {
@@ -222,6 +225,7 @@ async fn driver_pair_with_capacity_and_budget(
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),
+        evidence,
         driver_handle: std::sync::Arc::new(driver_task),
         host: "test.invalid".to_owned(),
         tls_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

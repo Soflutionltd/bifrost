@@ -257,14 +257,15 @@ async fn fetch_attachments(
                         let fetch = fetch?;
                         // Unsolicited or out-of-set responses are not
                         // observations of what was asked for. One naming
-                        // another UID only wakes the folder; a UID-less one
+                        // another UID wakes the folder (and leaves a flag
+                        // check when it carries FLAGS); a UID-less one
                         // is ambiguous and is nothing.
                         let Some(uid) = fetch.uid else {
                             continue;
                         };
                         if chunk.binary_search(&uid).is_err() {
                             if let Some(observer) = observer {
-                                observer.wakes.observed(observer.folder);
+                                observer.row(&fetch);
                             }
                             continue;
                         }

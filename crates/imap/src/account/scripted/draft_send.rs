@@ -78,6 +78,28 @@ async fn draft_send_save_to_sent_overrides_the_account_default() {
     }
 }
 
+/// The draft FETCH answer naming another message in Drafts is another
+/// client's change there: the folder is woken, once despite the later
+/// commands on it; a FETCH carrying only the draft wakes nothing.
+#[tokio::test]
+async fn draft_send_fetch_naming_another_draft_wakes_drafts() {
+    let woken = draft_send_through(DraftScript {
+        fetch_extra: "* 2 FETCH (UID 4 FLAGS (\\Seen))\r\n",
+        ..DraftScript::plain(SENT_DRAFT.to_owned())
+    })
+    .await;
+    woken.outcome.expect("the send succeeds");
+    assert_eq!(
+        woken.wakes,
+        vec![crate::account::folder_scope(
+            &crate::types::MailboxName::new("Drafts").unwrap()
+        )]
+    );
+    let quiet = draft_send_through(DraftScript::plain(SENT_DRAFT.to_owned())).await;
+    quiet.outcome.expect("the send succeeds");
+    assert!(quiet.wakes.is_empty(), "{:?}", quiet.wakes);
+}
+
 #[tokio::test]
 async fn draft_send_stamps_the_queued_origination_instant() {
     draft_send_scripted_saving(

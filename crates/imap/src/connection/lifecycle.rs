@@ -83,6 +83,8 @@ impl ImapConnection {
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+        let event_sink = driver::event_sink::DriverEventSink::new(events_tx, None);
+        let evidence = event_sink.evidence_slot();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
         let (state_tx, state_rx) = tokio::sync::watch::channel(Default::default());
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -102,7 +104,7 @@ impl ImapConnection {
                 },
                 cmd_rx,
                 state_tx,
-                driver::event_sink::DriverEventSink::new(events_tx, None),
+                event_sink,
                 ready_tx,
             ),
             inbound_bytes,
@@ -113,6 +115,7 @@ impl ImapConnection {
             cmd_tx,
             state_rx,
             events_rx: tokio::sync::Mutex::new(events_rx),
+            evidence,
             driver_handle: driver_task,
             #[cfg(test)]
             host: host.to_owned(),

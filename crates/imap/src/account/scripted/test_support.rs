@@ -238,6 +238,8 @@ pub(super) struct DraftScript {
     pub(super) rcpts: &'static [&'static str],
     pub(super) sent_append: Option<&'static str>,
     pub(super) mint: fn(&[&bifrost_types::Address]) -> String,
+    /// Untagged lines the draft FETCH answer carries before the draft's own.
+    pub(super) fetch_extra: &'static str,
 }
 
 impl DraftScript {
@@ -258,6 +260,7 @@ impl DraftScript {
             rcpts: &["to@example.com"],
             sent_append: None,
             mint: |_| panic!("a draft carrying a Message-ID needs none minted"),
+            fetch_extra: "",
         }
     }
 }
@@ -267,6 +270,8 @@ pub(super) struct DraftSent {
     pub(super) outcome: Result<bifrost_types::SendReceipt, bifrost_types::AccountError>,
     /// The Sent APPEND literal, when the script asked for one.
     pub(super) appended: Option<Vec<u8>>,
+    /// Every scope wake raised while the send ran.
+    pub(super) wakes: Vec<bifrost_types::CursorScope>,
 }
 
 pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
@@ -286,6 +291,7 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         rcpts,
         sent_append,
         mint,
+        fetch_extra,
     } = script;
     let transcripts: Arc<std::sync::Mutex<Vec<Transcript>>> = Arc::default();
     let dialed = Arc::clone(&transcripts);
@@ -328,6 +334,8 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     }
     parts.submission = Some(Arc::new(submission));
     let account = ImapAccount::new(parts);
+    let mut wake_stream =
+        bifrost_types::Account::scope_wakes(&account).expect("IMAP always offers scope wakes");
     let script = tokio::spawn(async move {
         let selected = |tag: &str| {
             format!(
@@ -343,7 +351,7 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         respond(
             &mut server,
             &format!(
-                "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
+                "{fetch_extra}* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
                 saved.len(),
                 tag_of(&line)
             ),
@@ -437,7 +445,17 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
     let transcripts = transcripts.lock().unwrap();
     assert_eq!(transcripts.len(), 1, "one SMTP session");
     transcripts[0].assert_exhausted();
-    DraftSent { outcome, appended }
+    let mut wakes = Vec::new();
+    while let Some(Some(scope)) =
+        futures::FutureExt::now_or_never(futures::StreamExt::next(&mut wake_stream))
+    {
+        wakes.push(scope);
+    }
+    DraftSent {
+        outcome,
+        appended,
+        wakes,
+    }
 }
 
 pub(super) fn assert_discard_failure(

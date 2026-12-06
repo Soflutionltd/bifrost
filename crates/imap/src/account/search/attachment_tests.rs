@@ -68,6 +68,7 @@ async fn negated_has_complements_within_the_surviving_universe() {
     let observer = crate::account::wakes::Observer {
         wakes: &wakes,
         folder: &inbox,
+        uidvalidity: None,
     };
     let result = matching_uids(&conn, Surface::Messages, &not_has, &all, T, Some(observer))
         .await
@@ -258,6 +259,7 @@ async fn server_subtrees_are_searched_once_and_composed_with_has() {
     let observer = crate::account::wakes::Observer {
         wakes: &wakes,
         folder: &inbox,
+        uidvalidity: None,
     };
     let result = matching_uids(
         &conn,
