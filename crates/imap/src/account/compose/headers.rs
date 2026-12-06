@@ -64,17 +64,64 @@ pub(super) fn parse_draft_for_submission(
     })
 }
 
-/// Reassemble the message bytes with every `Bcc:` header line removed so
-/// blind recipients are not disclosed in the transmitted message.
+/// Reassemble the message bytes with every `Bcc:` field removed so blind
+/// recipients are not disclosed in the transmitted message, together with
+/// every `DKIM-Signature` field that carries a copy of a `Bcc` field in its
+/// `z=` tag (RFC 6376 section 3.5), which would disclose the same addresses.
+///
+/// Bcc is stripped even from a DKIM-signed message whose signature covers
+/// it (`h=` lists `bcc`), which invalidates that signature. An enterprise
+/// Outlook user expects blind recipients to stay blind, always; a failing
+/// signature is evaluated as no signature (RFC 6376 section 6.1), and the
+/// submission relay usually signs for the domain anyway. Every alternative
+/// either discloses blind recipients (sending the field intact, or giving
+/// the blind recipients an intact copy that names each other) or refuses
+/// to send a message the user wrote over a signer defect they cannot see.
+/// A signature that lists `bcc` in `h=` over a message that had no `Bcc`
+/// when signed is restored, not broken, by the strip. Signatures are
+/// otherwise kept byte for byte; one that covers a removed `DKIM-Signature`
+/// field stops verifying, a cost accepted for the same reason.
 ///
 /// Byte-exact: header and body octets are copied verbatim (no UTF-8
 /// round-trip), so an 8-bit / binary body survives unchanged. Only the
-/// dropped `Bcc:` lines and the synthesized header/body separator touch
+/// dropped fields and the synthesized header/body separator touch
 /// line endings; the separator matches the header block's own ending
 /// (CRLF unless the draft is bare-LF) so a uniform-LF draft is not
 /// emitted with a mixed CRLF separator.
 fn strip_bcc_header(header_block: &[u8], body: &[u8]) -> Vec<u8> {
-    rewrite_header_block(header_block, body, &[b"bcc"], &[])
+    rewrite_fields(header_block, body, &[], |field| {
+        let line = trim_leading_crlf(field);
+        header_name_is(line, b"bcc")
+            || (header_name_is(line, b"dkim-signature") && dkim_signature_copies_bcc(line))
+    })
+}
+
+/// True when a complete (possibly folded) `DKIM-Signature` field carries a
+/// `z=` tag with a copied header whose name is `Bcc`. Every `z` tag is
+/// scanned, since a duplicate still discloses what it copies. The value is
+/// dkim-quoted-printable only after the name's colon, so the name is
+/// compared literally once folding whitespace is removed.
+fn dkim_signature_copies_bcc(field: &[u8]) -> bool {
+    let Some(colon) = field.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let value: Vec<u8> = field[colon + 1..]
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    value.split(|&b| b == b';').any(|tag| {
+        let Some(eq) = tag.iter().position(|&b| b == b'=') else {
+            return false;
+        };
+        tag[..eq] == *b"z"
+            && tag[eq + 1..].split(|&b| b == b'|').any(|copied| {
+                copied
+                    .iter()
+                    .position(|&b| b == b':')
+                    .is_some_and(|c| copied[..c].eq_ignore_ascii_case(b"bcc"))
+            })
+    })
 }
 
 /// Reassemble a message with every field named in `drop` (case-insensitive,
@@ -87,6 +134,21 @@ fn rewrite_header_block(
     drop: &[&[u8]],
     prepend: &[String],
 ) -> Vec<u8> {
+    rewrite_fields(header_block, body, prepend, |field| {
+        let line = trim_leading_crlf(field);
+        drop.iter().any(|name| header_name_is(line, name))
+    })
+}
+
+/// Reassemble a message, removing every complete field (its first line and
+/// continuation lines, passed to `drop` as one slice) that `drop` selects,
+/// with the lines in `prepend` inserted first.
+fn rewrite_fields(
+    header_block: &[u8],
+    body: &[u8],
+    prepend: &[String],
+    drop: impl Fn(&[u8]) -> bool,
+) -> Vec<u8> {
     let uses_crlf = header_block.windows(2).any(|w| w == b"\r\n") || !header_block.contains(&b'\n');
     let sep: &[u8] = if uses_crlf { b"\r\n" } else { b"\n" };
 
@@ -95,17 +157,26 @@ fn rewrite_header_block(
         kept.extend_from_slice(field.as_bytes());
         kept.extend_from_slice(sep);
     }
-    let mut skipping = false;
+    // Group lines into fields: a field starts at a non-continuation line
+    // and runs up to the next one. Continuation lines opening the block
+    // belong to no field and are kept.
+    let mut start = 0;
+    let flush = |field: &[u8], kept: &mut Vec<u8>| {
+        let orphan = matches!(field.first(), Some(b' ' | b'\t'));
+        if orphan || !drop(field) {
+            kept.extend_from_slice(field);
+        }
+    };
+    let mut offset = 0;
     for line in split_inclusive_lf(header_block) {
-        let trimmed = trim_leading_crlf(line);
         let is_continuation = line.first() == Some(&b' ') || line.first() == Some(&b'\t');
         if !is_continuation {
-            skipping = drop.iter().any(|name| header_name_is(trimmed, name));
+            flush(&header_block[start..offset], &mut kept);
+            start = offset;
         }
-        if !skipping {
-            kept.extend_from_slice(line);
-        }
+        offset += line.len();
     }
+    flush(&header_block[start..offset], &mut kept);
     // Ensure the header block ends with a line terminator, then add the
     // blank-line separator, then the verbatim body.
     if !kept.ends_with(b"\n") {

@@ -1830,13 +1830,22 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   derive from those bytes. Finalization leaves a draft carrying
   `DKIM-Signature` verbatim, keeping its own `Date` and `Message-ID` (or
   their absence, which a signature can cover), because rewriting it would
-  break the signature; the SMTP copy still has its Bcc stripped like any
-  other, which breaks a signature that covers a present Bcc field. A
+  break the signature. The SMTP copy of every draft and raw send still has
+  its `Bcc` stripped, even when a DKIM signature's `h=` covers it, which
+  breaks that signature; every `DKIM-Signature` whose `z=` tag copies a
+  `Bcc` field is dropped from the SMTP copy too, since it would disclose the
+  same addresses. Other signatures are kept byte for byte. An enterprise
+  Outlook user expects blind recipients to stay blind on every message; a
+  failing signature counts as none at verifiers, while every alternative
+  (sending the field, a separate intact copy for the blind recipients, or
+  refusing the send) discloses them or stops a message the user wrote over
+  a signer defect they cannot see. The Sent copy keeps all of it. A
   header block that opens with a continuation line, a malformed header line
   (which the rewrite could otherwise drop as a `Date` or `Message-ID` field
   and so hide from submission's own refusal), or a `Message-ID` field holding
   invalid UTF-8, is `Request(Malformed)`. `send_raw_message`
-  never restamps: caller-supplied raw bytes are sent as given.
+  never restamps: caller-supplied raw bytes are sent as given, less the
+  `Bcc` stripping above, and APPENDed to Sent verbatim.
 - Sent-copy Bcc retention: the SMTP body strips `Bcc:` but the Sent APPEND
   retains it. `send_message` uses the assembler's `sent_copy` variant (Bcc-bearing,
   only when the request has a Bcc); `draft_send` APPENDs the saved-draft octets,

@@ -446,6 +446,29 @@ fn strip_bcc_drops_the_folded_continuation_lines_too() {
     assert!(text.ends_with("\r\n\r\nbody"));
 }
 
+/// Blind recipients stay blind even when a signature covers `Bcc`: the
+/// field goes, the signature over it is kept (and fails), and a signature
+/// whose `z=` copies the `Bcc` field goes with it, folded or not.
+#[test]
+fn strip_bcc_drops_signatures_that_copy_bcc_and_keeps_the_rest() {
+    let header = b"DKIM-Signature: v=1; d=a.test; h=from:to:bcc; b=x\r\n\
+DKIM-Signature: v=1; d=b.test; h=from;\r\n z=From:a@b.test|\r\n\tbCc :=20hidden@y.test; b=y\r\n\
+DKIM-Signature: v=1; d=c.test; h=from; z=From:bcc@y.test|To:a@b.test; b=z\r\n\
+From: a@b.test\r\nTo: a@b.test\r\nBcc: hidden@y.test\r\n";
+    let out = String::from_utf8(strip_bcc_header(header, b"body")).expect("ascii");
+    assert!(!out.contains("hidden"), "{out}");
+    assert!(
+        out.contains("d=a.test"),
+        "a signature over Bcc is kept: {out}"
+    );
+    assert!(
+        out.contains("d=c.test"),
+        "a Bcc lookalike value is not a copy: {out}"
+    );
+    assert!(!out.contains("d=b.test"), "{out}");
+    assert!(out.ends_with("To: a@b.test\r\n\r\nbody"), "{out}");
+}
+
 #[test]
 fn draft_send_collects_folded_repeated_headers_in_order() {
     let raw = b"To: a@b.test,\r\n  c@d.test\r\nTo: e@f.test\r\n\r\nbody";
