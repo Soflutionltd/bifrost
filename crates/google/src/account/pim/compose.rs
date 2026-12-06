@@ -37,6 +37,11 @@ pub(crate) fn send_message(
             return Err(err);
         }
         let date = request.resolve_origination_date(bifrost_types::Protocol::Gmail)?;
+        bifrost_types::message_id::validate_references(
+            &request.references,
+            bifrost_types::Protocol::Gmail,
+            bifrost_types::AccountOperation::Send,
+        )?;
         let doc = MailDocument::from_send(request, &default_address);
         let raw = render_message(&doc, &default_address, Some(date))?;
         let message = client
@@ -85,6 +90,11 @@ pub(crate) fn draft_create(
     patch: DraftPatch,
 ) -> AccountFuture<Result<bifrost_types::Created<DraftHandle>, AccountError>> {
     Box::pin(async move {
+        bifrost_types::message_id::validate_references(
+            patch.references.as_deref().unwrap_or_default(),
+            bifrost_types::Protocol::Gmail,
+            bifrost_types::AccountOperation::DraftCreate,
+        )?;
         let doc = MailDocument::from_draft_patch(patch, &default_address);
         let raw = render_message(&doc, &default_address, None)?;
         let draft = client
@@ -113,6 +123,14 @@ pub(crate) fn draft_update(
     patch: DraftPatch,
 ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
     Box::pin(async move {
+        // Checked before the draft is fetched: a refused References edit is
+        // the caller's, whatever the network does. Stored entries come back
+        // split on whitespace, so only the patch's own entries can fail here.
+        bifrost_types::message_id::validate_references(
+            patch.references.as_deref().unwrap_or_default(),
+            bifrost_types::Protocol::Gmail,
+            bifrost_types::AccountOperation::DraftUpdate,
+        )?;
         let ctx = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
         let existing = client
             .get_draft(&draft.0, "full")
@@ -1016,6 +1034,30 @@ mod tests {
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, reqwest::Method::GET);
+    }
+
+    #[tokio::test]
+    async fn draft_update_refuses_a_references_entry_holding_whitespace_before_any_request() {
+        let (client, script) = scripted_client(vec![]);
+        let mut patch = DraftPatch::default();
+        patch.references = Some(vec!["<a@b>".into(), "<c d@e>".into()]);
+        let error = draft_update(
+            client,
+            "sender@example.test".to_string(),
+            DraftHandle("draft-1".to_string()),
+            patch,
+        )
+        .await
+        .expect_err("an entry holding whitespace would read back as two ids");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        );
+        assert_eq!(
+            error.operation(),
+            Some(bifrost_types::AccountOperation::DraftUpdate)
+        );
+        assert!(script.requests().is_empty());
     }
 
     #[test]

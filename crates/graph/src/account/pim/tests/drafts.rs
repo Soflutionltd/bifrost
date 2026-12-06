@@ -248,6 +248,25 @@ async fn a_threading_id_with_a_control_character_is_refused_before_any_write() {
     assert!(client.take_rest_requests().is_empty());
 }
 
+// The joined value is split on whitespace by every reader, so ["a b"] would
+// read back as two ids.
+#[tokio::test]
+async fn a_references_entry_holding_whitespace_is_refused_before_any_write() {
+    let client = GraphClient::new("token");
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let error = draft_update(
+        account,
+        bifrost_types::DraftHandle("draft".into()),
+        draft_patch(|patch| {
+            patch.references = Some(vec!["<a@b>".into(), "<c d@e>".into()]);
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.operation(), Some(AccountOperation::DraftUpdate));
+    assert!(client.take_rest_requests().is_empty());
+}
+
 #[tokio::test]
 async fn a_threading_clear_deletes_the_properties_after_the_patch() {
     use reqwest::StatusCode;

@@ -1756,6 +1756,11 @@ fetchable content. The `inline` marker reads only the leading
 `Content-Disposition` token, case-insensitively; parameter text such as a
 filename containing `inline` does not make an attachment inline. Draft re-render
 uses the same disposition and Content-ID helpers as attachment hydration.
+Send, draft create and draft update refuse a caller References entry that is
+blank, only brackets, or holds whitespace or a control character, before any
+request, as `InvalidArgument` field `references` (the entry rule every
+provider's References writer shares, `bifrost_types::message_id`; the shared
+renderer joins the entries and every reader splits on whitespace).
 Inventory and message hydration share References parsing, stripping brackets
 and discarding empty tokens.
 Full message hydration and draft rendering adapt Gmail's MIME tree to the shared

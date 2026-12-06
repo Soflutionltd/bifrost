@@ -47,6 +47,11 @@ pub(crate) fn draft_create(
     patch: DraftPatch,
 ) -> AccountFuture<Result<bifrost_types::Created<DraftHandle>, AccountError>> {
     Box::pin(async move {
+        bifrost_types::message_id::validate_references(
+            patch.references.as_deref().unwrap_or_default(),
+            bifrost_types::Protocol::Imap,
+            AccountOperation::DraftCreate,
+        )?;
         super::containers::reconcile_if_stale(&account, AccountOperation::DraftCreate).await?;
         let drafts = account
             .folders
@@ -160,6 +165,11 @@ where
         if let Some(err) = send_as_guard(&request) {
             return Err(err);
         }
+        bifrost_types::message_id::validate_references(
+            &request.references,
+            bifrost_types::Protocol::Imap,
+            AccountOperation::Send,
+        )?;
         let Some(submission) = account.submission.clone() else {
             return Err(super::error::unsupported(AccountOperation::Send));
         };

@@ -101,9 +101,11 @@ pub(super) fn written_header_fields(
         fields.push(write_header("In-Reply-To", Value::MessageIds(&id))?);
     }
     if let Some(references) = &patch.references {
+        // Entries were checked by `draft_update` before any read, so each is
+        // one id with no whitespace; none reduces to nothing.
         let ids = references
             .iter()
-            .filter_map(|id| bracketed(id))
+            .map(|entry| format!("<{}>", bifrost_types::message_id::reference_id(entry)))
             .collect::<Vec<_>>()
             .join(" ");
         if !ids.is_empty() {

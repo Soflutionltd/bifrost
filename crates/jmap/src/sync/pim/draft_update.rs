@@ -56,6 +56,14 @@ pub(crate) fn draft_update(
 ) -> AccountFuture<Result<DraftUpdated, AccountError>> {
     Box::pin(async move {
         let source = EmailId::new(mail.family_wire(&draft.0, OP)?);
+        // Before any read or staged upload. An entry the shared rule refuses
+        // would otherwise split on read-back or be dropped, turning a
+        // non-empty References edit into a clear.
+        bifrost_types::message_id::validate_references(
+            patch.references.as_deref().unwrap_or_default(),
+            bifrost_types::Protocol::Jmap,
+            OP,
+        )?;
         let patch = apply_draft_identity(&mail, patch, OP).await?;
         let header_only = draft_edit::is_header_only(&patch);
         let empty = header_only && draft_edit::patched_header_names(&patch).is_empty();
@@ -503,14 +511,13 @@ fn write_patched_properties(create: &mut crate::email::EmailCreate, patch: &Draf
     {
         create.in_reply_to([id]);
     }
-    if let Some(references) = &patch.references {
-        let ids = references
-            .iter()
-            .filter_map(|id| draft_edit::bare_message_id(id))
-            .collect::<Vec<_>>();
-        if !ids.is_empty() {
-            create.references(ids);
-        }
+    // Entries were checked at entry, so none reduces to nothing here.
+    if let Some(references) = patch.references.as_ref().filter(|list| !list.is_empty()) {
+        create.references(
+            references
+                .iter()
+                .map(|entry| bifrost_types::message_id::reference_id(entry).to_string()),
+        );
     }
 }
 

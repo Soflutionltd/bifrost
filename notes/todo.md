@@ -72,8 +72,6 @@ Specific rulings:
 These began as leanings and the 2026-12-06 ruling above makes them binding.
 Re-verify each item against the code as usual.
 
-- **BUG-683:** refuse a References entry containing whitespace, on every
-  provider's References writer, not only Graph's.
 - **BUG-743:** skipped, still open.
 - **JMAP `draft_send` declined Sent copy:** deferred.
 - **Graph scheduled-send cancel/reschedule (and BUG-262):** deferred.

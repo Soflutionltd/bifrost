@@ -307,6 +307,21 @@ fn written_fields_follow_the_patch_and_write_nothing_for_a_clear() {
     );
 }
 
+// Each entry is bracketed by stripping exactly the one pair the shared entry
+// rule judged, so "<<a>>" keeps an id rather than vanishing into a clear.
+#[test]
+fn written_references_bracket_each_entry_once() {
+    let mut patch = DraftPatch::default();
+    patch.references = Some(vec!["<a@x>".into(), "b@x".into(), "<<c@x>>".into()]);
+    let fields =
+        written_header_fields(&patch, "new@example.test", "Thu, 3 Dec 2026 10:00:00 +0000")
+            .unwrap();
+    assert_eq!(
+        fields.last().map(String::as_str),
+        Some("References: <a@x> <b@x> <<c@x>>")
+    );
+}
+
 #[test]
 fn a_structured_replacement_carries_unpatched_top_level_fields_raw() {
     let stored = [

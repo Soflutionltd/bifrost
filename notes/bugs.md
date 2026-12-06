@@ -554,17 +554,6 @@ the hydration follow-up's query shape (a refusal fails every draft reopen),
 and that Graph omits the expansion only when nothing matched rather than
 ever dropping it silently, since an omission reads as a clear.
 
-## BUG-683 - A Graph References entry holding whitespace splits on read-back
-
-**Reported by:** codex spar of T-gthread, lateral.
-
-The draft writer (`crates/graph/src/account/pim/drafts.rs`) joins References
-entries with one space and refuses only blank entries and control characters,
-so `["a b"]` and `["a", "b"]` serialize identically and every reader (headers
-or property) splits the first into two. Refusing whitespace inside an entry
-is a grammar check the T-gdraft ruling declined; needs a ruling on whether an
-internal-whitespace refusal is in or out of that.
-
 ## BUG-684 - Graph public-folder messages never report reply threading
 
 **Reported by:** scout of T-gthread, lateral.

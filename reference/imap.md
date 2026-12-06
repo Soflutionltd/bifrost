@@ -1741,7 +1741,12 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   `SendRequest::origination_date` (the moment the user pressed Send, so an
   offline outbox's message keeps it, as Outlook does) or the submission
   second; a saved draft carries
-  its save time as a provisional `Date`.
+  its save time as a provisional `Date`. `send_message` and `draft_create`
+  refuse a References entry that is blank, only brackets, or holds whitespace
+  or a control character before any I/O, as `InvalidArgument` field
+  `references` (the entry rule every provider's References writer shares,
+  `bifrost_types::message_id`), since the renderer joins entries and every
+  reader splits on whitespace.
 - Draft submission splits with `bifrost_mime::split_header_block` and reads
   its header block through `HeaderMap::parse`, with
   shared address-list parsing (quoted-pairs and RFC 2047 display names) and

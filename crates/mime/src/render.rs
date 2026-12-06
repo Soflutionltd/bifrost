@@ -286,6 +286,17 @@ fn render_headers(msg: &ComposedMessage<'_>) -> Result<Vec<String>, AccountError
         )?);
     }
     if !msg.references.is_empty() {
+        // The join erases entry boundaries, so an entry holding whitespace
+        // (CR and LF included, which the writer would turn into spaces) would
+        // read back as several ids. Provider boundaries refuse it first with
+        // their operation; this is the backstop for direct renderer callers.
+        if let Some(fault) = msg
+            .references
+            .iter()
+            .find_map(|entry| bifrost_types::message_id::reference_entry_fault(entry))
+        {
+            return Err(malformed(fault));
+        }
         headers.push(write_header(
             "References",
             HeaderValue::MessageIds(&msg.references.join(" ")),

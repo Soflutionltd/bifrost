@@ -2878,8 +2878,12 @@ renders into those headers (`String 0x1042` PidTagInReplyToId, `String 0x1039`
 PidTagInternetReferences, per MS-OXCMAIL), because Graph refuses standard
 headers in `internetMessageHeaders` and `createReply` needs a parent Graph id
 the request does not carry. Values go out verbatim, References joined by one
-space; a blank id or one holding a control character is refused before any
-write. A send's create carries them in the same POST as its lookup token, so a
+space; a blank In-Reply-To or one holding a control character is refused
+before any write, and a References entry is held to the entry rule every
+provider's References writer shares (`bifrost_types::message_id`: no
+whitespace, no control character, an id inside any brackets), refused as
+`InvalidArgument` field `references`, since `["a b"]` and `["a", "b"]` would
+otherwise join identically and read back as two ids. A send's create carries them in the same POST as its lookup token, so a
 resumed draft is already threaded. A `draft_update` clear PATCHes first, then
 DELETEs the property; a 404 there is already clear only once a GET shows the
 draft still exists. A DELETE failing after the PATCH carries a partial-commit

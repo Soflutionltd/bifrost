@@ -73,6 +73,11 @@ pub(super) async fn build_email_create_from_draft(
     mailbox: MailboxId,
     op: AccountOperation,
 ) -> Result<crate::email::EmailCreate, AccountError> {
+    bifrost_types::message_id::validate_references(
+        patch.references.as_deref().unwrap_or_default(),
+        bifrost_types::Protocol::Jmap,
+        op,
+    )?;
     let mut create = crate::email::EmailCreate::new(None);
     let body_patch = patch.clone();
     create.mailbox_ids([mailbox]);
@@ -101,7 +106,13 @@ pub(super) async fn build_email_create_from_draft(
         create.in_reply_to([in_reply_to]);
     }
     if let Some(references) = patch.references {
-        create.references(references);
+        // JMAP carries bare ids; the server renders the array into one
+        // whitespace-separated header, hence the entry rule above.
+        create.references(
+            references
+                .iter()
+                .map(|entry| bifrost_types::message_id::reference_id(entry).to_string()),
+        );
     }
     apply_body_to_create(mail, &mut create, body_patch, op).await?;
     Ok(create)

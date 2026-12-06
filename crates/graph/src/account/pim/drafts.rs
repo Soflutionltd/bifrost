@@ -359,10 +359,12 @@ pub(super) const REFERENCES_PROPERTY_ID: &str = "String 0x1039";
 /// dropping the headers is the one wrong outcome.
 ///
 /// Values go out verbatim (References joined by one space, order kept). A
-/// blank id or one holding a control character (CR and LF included) is
-/// refused before any write, since Exchange would render it raw; no message-id
-/// grammar is imposed, as the MIME renderer other providers send through
-/// imposes none either. A clear emits nothing here; `draft_update` deletes
+/// blank In-Reply-To or one holding a control character (CR and LF included)
+/// is refused before any write, since Exchange would render it raw. A
+/// References entry is held to the rule every provider's References writer
+/// shares (`bifrost_types::message_id`): no whitespace, no control character,
+/// an id inside any brackets, since the joined value is split on whitespace
+/// by every reader. No message-id grammar is imposed beyond that. A clear emits nothing here; `draft_update` deletes
 /// the property after its PATCH, since an empty value would still be a value.
 fn threading_properties(
     patch: &DraftPatch,
@@ -374,7 +376,17 @@ fn threading_properties(
         properties.push(json!({ "id": IN_REPLY_TO_PROPERTY_ID, "value": value }));
     }
     if let Some(references) = patch.references.as_ref().filter(|r| !r.is_empty()) {
-        let value = threading_value(references, "references", operation)?;
+        if let Some(fault) = references
+            .iter()
+            .find_map(|id| bifrost_types::message_id::reference_entry_fault(id))
+        {
+            return Err(crate::account::graph_error::invalid_argument_account_error(
+                operation,
+                "references",
+                fault,
+            ));
+        }
+        let value = references.join(" ");
         properties.push(json!({ "id": REFERENCES_PROPERTY_ID, "value": value }));
     }
     Ok(properties)

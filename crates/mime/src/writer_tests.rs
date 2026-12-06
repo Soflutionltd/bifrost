@@ -125,6 +125,22 @@ fn writer_renderer_refuses_indivisible_structured_tokens() {
     );
 }
 
+// A joined References value is split on whitespace by every reader, so an
+// entry holding whitespace (a CRLF included) or no id at all is refused
+// rather than written as several ids or none.
+#[test]
+fn renderer_refuses_a_references_entry_that_is_not_one_id() {
+    let mut request = request();
+    for bad in ["<a b@c>", "<a@b>\r\n<c@d>", "", "<>"] {
+        request.references = vec!["<ok@x>".into(), bad.into()];
+        let error = render(&request).expect_err(bad);
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed)
+        );
+    }
+}
+
 #[test]
 fn writer_text_encoding_and_structured_token_limits() {
     let text = "a".repeat(2000);

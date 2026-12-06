@@ -1396,6 +1396,16 @@ internally. JMAP ids are server-assigned and bifrost holds no durable id map,
 so a replacement's id can only reach the consumer through the return value.
 Graph and Gmail edit in place and return the same handle.
 
+References entries on `send_message`, `draft_create` and `draft_update` are
+held to the entry rule every provider's References writer shares
+(`bifrost_types::message_id`): an entry that is blank, only brackets, or holds
+whitespace or a control character is refused as `InvalidArgument` field
+`references` before any read, upload or write, since the server renders the
+array into one header every reader splits on whitespace, and a dropped entry
+would turn a non-empty edit into a clear. Each entry then loses exactly one
+optional bracket pair (`reference_id`) for the bare-id property, or keeps it
+for a header-only splice; an empty list is the clear.
+
 The flow:
 
 1. Read the stored draft and the Email state. Refuse a message that has lost
