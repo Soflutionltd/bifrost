@@ -1,114 +1,19 @@
 //! Backfill capacity and scheduler admission for cold-start producers.
 //!
-//! # Why a bound at all
+//! Backfill has its own budget for unread registered pages, within the
+//! numbered delivery queue shared by all data producers. A smaller lane
+//! budget limits how many queue slots backfill occupies. The producer checks
+//! it after reading a provider page and before registering the publication.
 //!
-//! The per-account `changes_tx` is a `tokio::broadcast` with
-//! `MultiplexerConfig::changes_capacity` slots (default 256) and NO
-//! producer-side backpressure. That is the right shape for live changes -
-//! several subscribers, each with its own cursor into one ring - and the wrong
-//! shape for cold-start bulk delivery: a backfill of a large mailbox outruns a
-//! consumer trivially, the ring overwrites unread pages, and the lag-abandonment
-//! machinery fires as a matter of routine rather than as an exception. Every
-//! abandonment costs a re-read from the last durable checkpoint.
+//! Each page's reader set lives on the boundary registration and carries
+//! through supersession with the page it describes. The last eligible
+//! reader's receipt or departure releases the charge. Settling the
+//! registration also frees the lane charge, while shared queue capacity
+//! remains charged until every unread copy is dequeued or dropped.
 //!
-//! A bounded `mpsc` for the backfill stream was considered and NOT taken.
-//! `account_changes_stream` hands every caller its own receiver and several live
-//! subscribers are a supported shape; an `mpsc` is single-consumer, so backfill
-//! pages would reach one of them and silently vanish for the rest. So the flow
-//! control sits on the PRODUCER: before publishing a page, backfill waits until
-//! the account has fewer than `BackfillConfig::lane_capacity` published-but-
-//! UNREAD backfill batches.
-//!
-//! # Read, not acknowledged
-//!
-//! The permit is the consumer's RECEIPT of the page, recorded from
-//! `ChangesReceiver`'s read path for numbered receivers. What overruns a ring is
-//! pages nobody has taken out of it; an acknowledgement is a promise about the
-//! consumer's own durability, made on whatever schedule the consumer likes, and
-//! binding the producer to it deadlocked a consumer that batches its
-//! acknowledgements against a producer parked here. The producer now runs
-//! exactly as far ahead as the consumer reads. An acknowledgement still retires
-//! the registration - and with it the boundary waiter and the coverage claim -
-//! but for a page already read it frees no further capacity.
-//!
-//! With several numbered receivers the permit is the SLOWEST of them. A page is
-//! still occupying the ring while any live receiver numbered below its
-//! `delivered_at` has not read it, and a departing receiver stops charging the
-//! pages it was holding. Following the fastest reader instead reproduced the very
-//! overrun the bound exists to prevent: an observer that reads at once frees the
-//! producer, the acknowledger that persists as it goes falls `changes_capacity`
-//! events behind, lags, and the lag abandons every outstanding page.
-//!
-//! # Where the capacity actually lives, and why this module is thin
-//!
-//! In `PendingCoverage`, on the boundary registration itself. This module owns
-//! no ledger of its own.
-//!
-//! That is the second design, and the reason for it is worth keeping. The first
-//! kept a separate map of capacity permits beside the publications ledger, keyed
-//! and released separately. Two consecutive cold reviews found nine defects
-//! between them, and the same four-of-nine were all one mistake: the two
-//! registries disagreed about what was in flight. A reset retired a publication
-//! whose permit had not been inserted yet; supersession removed a record whose
-//! permit the reset then could not name; an acknowledgement released capacity
-//! the ledger had refused; a rejected acknowledgement released a different
-//! stream's. Every one of those is a seam between two structures that must agree,
-//! and the fix for each was another rule at another call site.
-//!
-//! `PendingCoverage::boundaries` already answers, exactly, "which publications
-//! has the engine broadcast that the consumer has not answered for". So capacity
-//! is a property of that entry - a set of reader sequences on the entry and on
-//! each page it subsumed - and supersession, acknowledgement, retirement,
-//! abandonment and scope invalidation each free capacity because they already
-//! mutate it. There is no separate release call site to forget: the only thing
-//! that ever RECORDS a release sits on the receiver's read path
-//! (`ChangesReceiver::note_receipt`), and every other path frees capacity as a
-//! side effect of the ledger mutation it was already making.
-//!
-//! **One point where the literal rule needed correcting**, and only one:
-//! supersession removes the older entry deliberately - it is what lets a
-//! consumer persist N batches of one partition, acknowledge only the last, and
-//! still reach a boundary, for any N below the capacity. Under the bare rule
-//! that would release capacity, and a single
-//! partition could publish unboundedly many pages while never holding more than
-//! one live record, so the bound would not bind at all. The survivor therefore
-//! inherits the charge of what it superseded (`BoundaryEntry::subsumed`), each
-//! folded page keeping its own reader set, and an acknowledgement of a
-//! superseded id releases exactly that one page's worth. What the survivor
-//! RETAINS is no longer bounded by the capacity, since a fully-read page carries
-//! no charge - see `BoundaryEntry::subsumed` for what that costs and why the
-//! pages cannot simply be dropped.
-//!
-//! # What the bound asks of the consumer
-//!
-//! Every receiver `account_changes_stream` hands out is NUMBERED, and a numbered
-//! receiver that is held but never polled charges up to `lane_capacity` pages for
-//! as long as it lives - parking cold start for the rest of the attachment. So
-//! every numbered receiver MUST be polled or dropped. Nothing else reports that
-//! stall: the departure warning fires on drop and the lag warning on poll, and a
-//! receiver that does neither produces neither. [`BackfillBound::wait_for_capacity`]
-//! therefore warns when it parks, naming the account, the scopes and the receiver
-//! sequences holding the charge. A receiver that only watches should be an
-//! observer (`SyncEngine::account_changes_observer`, `ChangeDelivery::observe`),
-//! which is unnumbered, counts for neither the subscriber gate nor the bound,
-//! and carries no such obligation.
-//!
-//! # Fairness, and what a parked producer must not be holding
-//!
-//! Both producers send into the same ring, so delivery order is send order; the
-//! bound is consulted only before a backfill send and never by a change drive.
-//! When both have a batch ready, both send and neither waits. There is no merge
-//! point and therefore no arbiter.
-//!
-//! That is only true if a parked backfill holds nothing the live work needs. It
-//! used to hold the account's SCHEDULER ADMISSION across the park, which with a
-//! minimal budget (`per_account = 2`, the mutation share leaving one sync
-//! permit) meant polling and push reconciliation could not be admitted until a
-//! backfill acknowledgement arrived - the live work starving on the very
-//! mechanism that exists to protect it. [`BackfillAdmission`] is what this
-//! module is actually for: the fast path keeps the permit, a park gives it up
-//! and re-takes it on the wake, and the completion sentinel - which does no wire
-//! work at all - never takes one.
+//! A parked backfill producer releases its scheduler admission. It reacquires
+//! before resuming provider work. A completion marker requires no wire
+//! admission. A receiver that only watches can use the observer stream.
 
 use std::sync::{Arc, Mutex};
 
@@ -123,9 +28,7 @@ use crate::scheduler::{BudgetPermit, Scheduler, WorkKind};
 /// How many backfill pages may be outstanding (published, unread) before the
 /// producer parks.
 ///
-/// Deliberately far below `MultiplexerConfig::changes_capacity` (256): the bound
-/// is what keeps a cold start from overrunning the shared ring, so it has to
-/// leave room for live traffic in the same ring.
+/// Below the default numbered queue capacity to limit backfill occupancy.
 pub const DEFAULT_BACKFILL_CAPACITY: usize = 64;
 
 /// How often one gate repeats its park warning.
@@ -144,26 +47,38 @@ const PARK_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3
 #[must_use = "retain admission for the partition pass"]
 pub struct BackfillAdmission<'a> {
     bound: &'a BackfillBound,
-    permit: BudgetPermit,
+    permit: Option<BudgetPermit>,
 }
 
-impl<'a> BackfillAdmission<'a> {
+impl BackfillAdmission<'_> {
     #[must_use]
     pub fn bound(&self) -> &BackfillBound {
         self.bound
     }
 
-    /// Move admission through the wait. A park drops the old permit before
-    /// awaiting capacity; a successful wake returns the newly acquired permit.
-    pub async fn wait_for_capacity(self) -> Result<Self, WaitFailed> {
-        let permit = self
-            .bound
-            .wait_for_capacity_holding_admission(self.permit)
-            .await?;
-        Ok(Self {
-            bound: self.bound,
-            permit,
-        })
+    /// Move admission through the walk's acknowledgement-bound wait.
+    pub async fn wait_for_capacity(mut self) -> Result<Self, WaitFailed> {
+        if let Some(permit) = self.permit.take() {
+            self.permit = Some(
+                self.bound
+                    .wait_for_capacity_holding_admission(permit)
+                    .await?,
+            );
+        } else {
+            self.bound.wait_for_capacity().await?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn release(&mut self) {
+        drop(self.permit.take());
+    }
+
+    pub(crate) async fn resume(&mut self) -> Result<(), WaitFailed> {
+        if self.permit.is_none() {
+            self.permit = Some(self.bound.acquire().await?);
+        }
+        Ok(())
     }
 }
 
@@ -275,7 +190,7 @@ impl BackfillBound {
     pub(super) fn hold_admission(&self, permit: BudgetPermit) -> BackfillAdmission<'_> {
         BackfillAdmission {
             bound: self,
-            permit,
+            permit: Some(permit),
         }
     }
 
@@ -331,11 +246,8 @@ impl BackfillBound {
     /// Name the stall, at most once per [`PARK_WARN_INTERVAL`].
     ///
     /// A numbered receiver that is held but never polled parks cold start for the
-    /// life of the attachment and reports nothing on its own - it never drops, so
-    /// no departure warning, and it never polls, so no lag warning. The receiver
-    /// SEQUENCES are the diagnosable part: they say which of the consumer's
-    /// receivers is the one that stopped reading, which "backfill is stuck" alone
-    /// does not.
+    /// life of the attachment. Naming its receiver sequence identifies which
+    /// stream the consumer must poll or drop.
     fn warn_parked(&self, in_flight: usize) {
         let now = tokio::time::Instant::now();
         {

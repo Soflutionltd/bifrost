@@ -5,8 +5,8 @@
 //! with no checkpoint, so they are never registered and their loss is recorded
 //! nowhere. Its terminal `Done` carries the change cursor, which the walk
 //! installs in memory at once; live changes then publish successors that fold
-//! the `Done` claim. If a receiver that held part of that prefix departs, or the
-//! acknowledging receiver lags over it, an acknowledgement of `Done` or of any
+//! the `Done` claim. If a receiver that held part of that prefix departs, a later
+//! acknowledgement of `Done` or of any
 //! successor would make a cursor durable past pages the acknowledger never
 //! persisted - and a clean lost page owes no debt, so nothing would re-walk it.
 //!
@@ -14,8 +14,7 @@
 //! fence the walk's own lineage begin moved) and stays open until a change row
 //! of the scope numbered at or above the walk's terminal `Done` is durably
 //! written while the window is undisturbed: the consumer persists in order, so
-//! that write certifies the whole prefix. A disturbance - any numbered
-//! receiver's departure, any controlled receiver's lag - while the window is
+//! that write certifies the whole prefix. A numbered receiver's departure while the window is
 //! open voids every change publication of the scope numbered from the window's
 //! opening up to the disturbance, retires their registrations (debt carried,
 //! nothing left to fold into a later token) and refuses every later change
@@ -23,8 +22,8 @@
 //! clears it. A void acknowledgement writes no row and proves nothing.
 //!
 //! A receiver JOINING is not a disturbance: the receiver already holding the
-//! prefix is still live, and it departing is what loses the prefix. Two live
-//! acknowledgers are outside the one-acknowledger contract.
+//! prefix is still live. Acknowledging a cursor certifies the whole prefix in
+//! the account's shared durable state.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +42,7 @@ struct ScopeState {
     /// would give it.
     void: Vec<(PublicationNumber, PublicationNumber)>,
     /// Void publications answered durable anyway: the disturbance closed
-    /// while the store write was pending (the ruled one-acknowledger window),
+    /// while the store write was pending,
     /// or after the acknowledgement was submitted whole. A retry of that exact
     /// acknowledgement is answered durable, as its first answer was.
     committed: HashSet<PublicationNumber>,

@@ -65,89 +65,6 @@ pub(crate) fn account_change_checkpoint(state: &[u8]) -> Checkpoint {
     })
 }
 
-/// `try_recv` reports a broadcast lag the same way `recv` does: as an event,
-/// a `ChangeStreamLagged` warning, after abandoning the control's pending
-/// checkpoints.
-#[tokio::test]
-async fn try_recv_takes_the_same_lag_recovery_path() {
-    let (tx, sentinel) = broadcast::channel(1);
-    let control = lag_test_control();
-    let mut receiver = ChangesReceiver::new(tx.subscribe(), Some(control.clone()), None);
-    control.expect_checkpoint(account_change_checkpoint(b"lost"));
-    tx.send(warning_event("overwritten"))
-        .expect("receivers live");
-    tx.send(warning_event("retained")).expect("receivers live");
-
-    let lag = receiver.try_recv().expect("lag becomes an event");
-    assert!(matches!(
-        lag.event.as_ref(),
-        SyncEvent::Warning(warning)
-            if warning.kind == bifrost_types::WarningKind::ChangeStreamLagged
-    ));
-    assert!(
-        control.abandon_pending_checkpoints() == 0,
-        "try_recv's lag must already have abandoned the registration"
-    );
-    drop(sentinel);
-}
-
-/// The lag path's OTHER half, and it has to be exercised through
-/// `ChangesReceiver` rather than by calling the ledger directly - the wiring
-/// is the thing that can go missing.
-///
-/// The reasoning it pins: abandonment retires every outstanding
-/// registration, so no acknowledgement can arrive for them - and backfill
-/// capacity IS those registrations. Leaving them charged converts the
-/// in-session loss the warning reports into a cold-start producer that never
-/// runs again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lag_frees_the_backfill_bound() {
-    let (tx, sentinel) = broadcast::channel(1);
-    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
-    let control = lag_test_control_over(Arc::clone(&coverage));
-    let mut receiver = ChangesReceiver::new(
-        tx.subscribe(),
-        Some(control.clone()),
-        Some(Arc::clone(&coverage)),
-    );
-
-    // One outstanding backfill publication, charged exactly as the runner
-    // would have left it.
-    let checkpoint = Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
-        scope: CursorScope::Account,
-        partition: bifrost_types::Partition(b"page:0:10".to_vec()),
-        progress_marker: None,
-        progress: bifrost_types::BackfillProgress::default(),
-        envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
-    });
-    control.expect_checkpoint(checkpoint);
-    assert_eq!(coverage.backfill_in_flight(), 1);
-
-    // Overflow the one-slot ring under the receiver.
-    for state in [b"a".as_slice(), b"b".as_slice()] {
-        let _ = tx.send(MultiplexerEvent::unacked(
-            EventScope::Account,
-            Arc::new(SyncEvent::Warning(bifrost_types::Warning::user_safe(
-                bifrost_types::WarningKind::Other,
-                String::from_utf8_lossy(state).into_owned(),
-            ))),
-        ));
-    }
-
-    let lag = receiver.recv().await.expect("lag becomes an event");
-    assert!(matches!(
-        lag.event.as_ref(),
-        SyncEvent::Warning(warning)
-            if warning.kind == bifrost_types::WarningKind::ChangeStreamLagged
-    ));
-    assert_eq!(
-        coverage.backfill_in_flight(),
-        0,
-        "a lag abandons the registration, and the registration is the capacity"
-    );
-    drop(sentinel);
-}
-
 /// A backfill delivery harness that publishes exactly the way the runner
 /// does - register the publication, then `publish_backfill` to send and stamp
 /// under the delivery lock. Nothing here stamps by hand, so the tests below
@@ -164,7 +81,7 @@ fn delivery_harness(capacity: usize) -> Delivery {
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let control = lag_test_control_over(Arc::clone(&coverage));
     Delivery {
-        delivery: Arc::new(ChangeDelivery::new(tx)),
+        delivery: Arc::new(ChangeDelivery::with_numbered_capacity(tx, capacity)),
         coverage,
         control,
         _sentinel: sentinel,
@@ -220,13 +137,13 @@ fn an_unreachable_page_is_retired_and_records_the_walk_loss() {
     );
 }
 
-/// Exercise both refusal callers through registration and the guarded send.
-/// Moving loss attribution into the send callback would re-enter the ledger's
-/// synchronous mutex and hang this test.
+/// An already reserved marker and a new page must both refuse a closed gate
+/// before registering or recording loss for an event that never existed.
 #[test]
-fn closed_delivery_records_page_and_marker_loss_without_reentering_coverage() {
+fn closed_delivery_refuses_page_and_marker_before_minting() {
     for marker in [false, true] {
         let h = delivery_harness(4);
+        let reservation = h.delivery.try_reserve().unwrap();
         let _receiver = h.subscribe();
         h.delivery.close();
         let (writer_tx, writer_rx) = mpsc::channel(4);
@@ -248,7 +165,7 @@ fn closed_delivery_records_page_and_marker_loss_without_reentering_coverage() {
             publication: None,
         };
         let reached = if marker {
-            publisher.publish_marker(event, before, fence)
+            publisher.publish_marker(reservation, event, before, fence)
         } else {
             publisher
                 .publish_page(
@@ -262,11 +179,11 @@ fn closed_delivery_records_page_and_marker_loss_without_reentering_coverage() {
                     ),
                     fence,
                 )
-                .expect("current fence")
+                .unwrap_or(false)
         };
         assert!(!reached);
         assert_eq!(h.coverage.pending_checkpoints(), 0);
-        assert_ne!(h.coverage.undelivered_watermark(&scope), before);
+        assert_eq!(h.coverage.undelivered_watermark(&scope), before);
     }
 }
 
@@ -312,6 +229,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
         });
         let result = publisher
             .publish_inventory(
+                publisher.delivery.try_reserve().unwrap(),
                 &scope,
                 &batch,
                 ids,
@@ -333,6 +251,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
         // Refusal must release both locks and leave the replacement walk usable.
         let result = publisher
             .publish_inventory(
+                publisher.delivery.try_reserve().unwrap(),
                 &scope,
                 &batch,
                 [&id],
@@ -375,7 +294,7 @@ async fn numbered_subscribers_cannot_split_between_coverage_ledgers() {
 /// A numbered subscription whose control publishes to ledger A but names
 /// ledger B is refused on an open, unbound gate, and the refusal binds
 /// nothing: the same gate still accepts A's matched pair, and B is still free
-/// for a second gate. Accepting the pair let the receiver's lag abandon A
+/// for a second gate. Accepting the pair let the receiver's departure affect A
 /// while its receipts and departure ran on B.
 ///
 /// Ablation: dropping the control check numbers the first receiver (and binds
@@ -464,7 +383,12 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
     assert_eq!(h.coverage.pending_checkpoints(), 0, "nothing minted on A");
 
     let watermark = h.coverage.undelivered_watermark(&scope);
-    assert!(!publisher.publish_marker(page("marker"), watermark, fence));
+    assert!(!publisher.publish_marker(
+        publisher.delivery.try_reserve().unwrap(),
+        page("marker"),
+        watermark,
+        fence
+    ));
     assert_nothing_sent(&mut receiver);
     assert_eq!(h.coverage.pending_checkpoints(), 0);
 
@@ -483,6 +407,7 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
     let id = bifrost_types::ObjectId("item".into());
     let result = publisher
         .publish_inventory(
+            publisher.delivery.try_reserve().unwrap(),
             &scope,
             &batch,
             [&id],
@@ -551,6 +476,7 @@ fn only_a_terminal_page_claim_carries_proof() {
     ] {
         let result = publisher
             .publish_inventory(
+                publisher.delivery.try_reserve().unwrap(),
                 &scope,
                 &batch,
                 [],
@@ -659,7 +585,7 @@ fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
 
 /// The pairing is claimed by the producer, whether or not delivery is open:
 /// a closed, never subscribed gate claims a fresh ledger, its page takes the
-/// existing closed path (nothing pending, the walk loss recorded), and a
+/// closed path without minting a receipt or recording walk loss, and a
 /// later gate on that ledger is refused like any second pairing.
 #[test]
 fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
@@ -682,10 +608,10 @@ fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
                 full_account_claim(&h.coverage),
                 h.coverage.scope_fence(&CursorScope::Account),
             )
-            .expect("current fence")
+            .unwrap_or(false)
     );
     assert_eq!(h.coverage.pending_checkpoints(), 0);
-    assert_ne!(
+    assert_eq!(
         h.coverage.undelivered_watermark(&CursorScope::Account),
         before
     );
@@ -801,7 +727,7 @@ impl Delivery {
 /// FINDINGS 3, 4 and 5 at the seam that has to notice, and all three are one
 /// ordering question. Receiver A takes delivery of two pages, B subscribes
 /// afterwards, A drops. The subscriber COUNT never reaches zero, and B joined
-/// at the ring's tail beyond A's pages, so nothing can ever acknowledge them
+/// with an empty queue beyond A's pages, so nothing can ever acknowledge them
 /// and the producer would park for the life of the attachment.
 ///
 /// Every step goes through the real path - `ChangeDelivery::publish_backfill`
@@ -838,7 +764,7 @@ async fn an_overlapping_receiver_replacement_frees_pages_nobody_can_reach() {
     assert_eq!(
         h.coverage.backfill_in_flight(),
         0,
-        "B joined at the ring's tail and can never receive A's pages, so their \
+        "B joined with an empty queue and can never receive A's pages, so their \
              capacity must come back when A leaves"
     );
 }
@@ -863,7 +789,7 @@ async fn a_numbered_receivers_read_frees_capacity_without_an_acknowledgement() {
     assert_eq!(
         h.coverage.backfill_in_flight(),
         1,
-        "reading a page takes it out of the ring, so its capacity comes back"
+        "reading a page takes it out of the queue, so its capacity comes back"
     );
     a.try_recv().expect("the second page");
     assert_eq!(h.coverage.backfill_in_flight(), 0);
@@ -885,22 +811,9 @@ async fn a_numbered_receivers_read_frees_capacity_without_an_acknowledgement() {
     );
 }
 
-/// The bound follows the SLOWEST live numbered reader, not the fastest.
-///
-/// Every receiver `account_changes_stream` hands out is numbered, and several
-/// live subscribers with exactly one acknowledging is a supported and
-/// documented shape. While the receipt was a single bit, the first read by ANY
-/// of them freed the producer: the fast observer B empties the ring, cold start
-/// runs on, the acknowledger A - slower because it persists as it goes - falls
-/// `changes_capacity` events behind, lags, and `on_lag` abandons every
-/// outstanding backfill page and withholds the walk's marker. That is the
-/// overrun the bound exists to prevent, reproduced BY the bound, and it repeats
-/// for as long as B stays faster.
-///
-/// The two halves are one property: the fast reader must not advance the
-/// producer past the slow one, and the slow one's DEPARTURE must advance it at
-/// once - a departed reader that still parked the producer would trade this
-/// failure for the stall the departure sweep exists to prevent.
+/// The backfill bound stays charged while the slowest numbered reader holds
+/// an unread page. Its departure releases the charge for pages the other
+/// numbered readers have already received.
 ///
 /// Ablation: with first-read semantics the first assertion reads 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -917,7 +830,7 @@ async fn the_bound_follows_the_slowest_live_numbered_reader() {
     assert_eq!(
         h.coverage.backfill_in_flight(),
         2,
-        "both pages are still in the ring as far as the slow reader is concerned, \
+        "both pages are still in the queue as far as the slow reader is concerned, \
              so the fast one's reads must buy the producer nothing"
     );
 
@@ -925,7 +838,7 @@ async fn the_bound_follows_the_slowest_live_numbered_reader() {
     assert_eq!(
         h.coverage.backfill_in_flight(),
         1,
-        "the page every eligible reader has now taken out of the ring is the only \
+        "the page every eligible reader has now taken out of the queue is the only \
              one released"
     );
 
@@ -935,7 +848,7 @@ async fn the_bound_follows_the_slowest_live_numbered_reader() {
     assert_eq!(
         h.coverage.backfill_in_flight(),
         0,
-        "a departed reader can no longer be holding anything in the ring; the \
+        "a departed reader can no longer be holding anything in the queue; the \
              departure has to recompute its charge, not only sweep what nobody can \
              reach"
     );
@@ -974,7 +887,7 @@ async fn reading_a_superseded_page_frees_the_charge_it_left_on_its_survivor() {
 ///
 /// The bound follows the reader that can acknowledge. A reader the delivery
 /// gate never numbered is by construction not that one, and letting its read
-/// free the producer would let a walk run a whole ring ahead of the consumer
+/// free the producer would let a walk run a queue ahead of the consumer
 /// who does answer for the pages - the overrun the bound exists to prevent.
 /// This is also the condition the ruled observer subscription rests on.
 ///
@@ -1089,28 +1002,16 @@ async fn an_observer_counts_for_neither_the_gate_nor_the_delivery() {
     drop(acker);
 }
 
-/// An observer's lag is its own problem. The registrations belong to the
-/// acknowledger, and abandoning them because a UI reader fell behind voided
-/// every in-flight walk on the account - `on_lag` used to abandon for any
-/// receiver that carried a control handle, and the old unnumbered observer
-/// carried one.
-///
-/// The acknowledger lagging on the same ring still abandons, which is the
-/// ablation's other half: the difference is the receiver's role, not the
-/// ring.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Observer overflow leaves numbered data and its backfill charge intact.
+#[tokio::test]
 async fn an_observers_lag_abandons_nothing() {
     let h = delivery_harness(1);
     let mut acker = h.subscribe();
     let mut observer = h.delivery.observe();
-    h.control
-        .expect_checkpoint(account_change_checkpoint(b"registered"));
-    assert_eq!(h.coverage.pending_checkpoints(), 1);
-
-    // Overflow the one-slot ring under both receivers.
-    for text in ["overwritten", "retained"] {
-        let _ = h.delivery.publish_unacked(warning_event(text));
-    }
+    let page = h.publish("page:0:10");
+    let _ = h
+        .delivery
+        .publish_unacked(warning_event("overwrites observer page"));
 
     let lag = observer.try_recv().expect("lag becomes an event");
     assert!(matches!(
@@ -1118,24 +1019,14 @@ async fn an_observers_lag_abandons_nothing() {
         SyncEvent::Warning(warning)
             if warning.kind == bifrost_types::WarningKind::ChangeStreamLagged
     ));
+    assert_eq!(h.coverage.pending_checkpoints(), 1);
+    assert_eq!(h.coverage.backfill_in_flight(), 1);
     assert_eq!(
-        h.coverage.pending_checkpoints(),
-        1,
-        "an observer falling behind says nothing about whether the acknowledger \
-             can still answer for the registration"
+        acker.try_recv().expect("numbered page").publication,
+        Some(page)
     );
-
-    let lag = acker.try_recv().expect("the acknowledger lags too");
-    assert!(matches!(
-        lag.event.as_ref(),
-        SyncEvent::Warning(warning)
-            if warning.kind == bifrost_types::WarningKind::ChangeStreamLagged
-    ));
-    assert_eq!(
-        h.coverage.pending_checkpoints(),
-        0,
-        "the acknowledger's lag is the one that abandons"
-    );
+    assert_eq!(h.coverage.backfill_in_flight(), 0);
+    assert_eq!(h.coverage.pending_checkpoints(), 1);
 }
 
 /// Once teardown has begun, a departing receiver's sweep is inert: no loss
@@ -1267,45 +1158,11 @@ async fn a_receiver_drop_sweep_wakes_a_boundary_waiter() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn broadcast_lag_releases_boundary_waiters_that_can_never_be_acked() {
-    use crate::Control as _;
-
-    let (tx, sentinel) = broadcast::channel(1);
-    let control = lag_test_control();
-    let mut receiver = ChangesReceiver::new(tx.subscribe(), Some(control.clone()), None);
-    control.expect_checkpoint(account_change_checkpoint(b"lost"));
-    tx.send(warning_event("overwritten"))
-        .expect("receivers live");
-    tx.send(warning_event("retained")).expect("receivers live");
-
-    let pause = tokio::spawn({
-        let control = control.clone();
-        async move { control.pause().await }
-    });
-    tokio::task::yield_now().await;
-    assert!(
-        !pause.is_finished(),
-        "the outstanding registration must gate the boundary before the lag is observed"
-    );
-
-    let _lag = receiver.recv().await.expect("lag becomes an event");
-    // Bounded so the regression reports as a failure rather than a
-    // hung test: the defect this pins IS an unbounded wait.
-    let released = tokio::time::timeout(std::time::Duration::from_secs(5), pause)
-        .await
-        .expect("a lost batch's registration must stop gating the boundary");
-    assert_eq!(
-        released.expect("pause task").expect("pause"),
-        crate::DurableCheckpointSet::default()
-    );
-    drop(sentinel);
-}
-
 #[tokio::test]
 async fn changes_receiver_surfaces_broadcast_lag_as_lag_warning() {
     let (tx, sentinel) = broadcast::channel(1);
-    let mut receiver = ChangesReceiver::new(tx.subscribe(), None, None);
+    let delivery = ChangeDelivery::new(tx.clone());
+    let mut receiver = delivery.observe();
     tx.send(warning_event("overwritten"))
         .expect("receivers live");
     tx.send(warning_event("retained")).expect("receivers live");
@@ -1390,6 +1247,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                         fence,
                         &crate::cursor::coverage::LineageClaim::Announcing(None),
                         None,
+                        false,
                     )
                     .expect("page registered")
             };
@@ -1448,6 +1306,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
             None,
+            false,
         )
         .expect("inventory registered");
     let live = h
@@ -1458,6 +1317,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
             None,
+            false,
         )
         .expect("live publication supersedes inventory");
     assert_ne!(inventory, live);
@@ -1492,4 +1352,150 @@ fn a_superseded_change_inventory_page_is_still_sent() {
     assert!(matches!(received.event.as_ref(), SyncEvent::Batch(batch) if batch.items.len() == 1));
     assert_eq!(received.checkpoint, Some(checkpoint));
     assert_eq!(received.ack_token(), Some(&inventory));
+}
+
+#[tokio::test]
+async fn numbered_queue_fanout_follows_the_slowest_reader() {
+    let (tx, _) = broadcast::channel(1);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let mut fast = delivery.subscribe(None, Arc::clone(&coverage));
+    let mut observer = delivery.observe();
+    let reservation = delivery.reserve().await.expect("empty queue");
+    // Eligibility is decided at commit, including a subscriber that joined
+    // after capacity was acquired.
+    let mut slow = delivery.subscribe(None, coverage);
+    let page = MultiplexerEvent::unacked(EventScope::Account, Arc::new(SyncEvent::Done(None)));
+    assert_eq!(
+        reservation.admit(|admission| admission.publish_acknowledgeable(page.clone())),
+        Some(true)
+    );
+    assert!(matches!(
+        fast.try_recv().expect("fast copy").event.as_ref(),
+        SyncEvent::Done(None)
+    ));
+
+    let mut next = std::pin::pin!(delivery.reserve());
+    assert!(matches!(
+        futures::poll!(&mut next),
+        std::task::Poll::Pending
+    ));
+    assert!(matches!(
+        slow.recv().await.expect("slow copy").event.as_ref(),
+        SyncEvent::Done(None)
+    ));
+    let std::task::Poll::Ready(Some(next)) = futures::poll!(&mut next) else {
+        panic!("the last dequeue must release capacity");
+    };
+    assert_eq!(
+        next.admit(|admission| admission.publish_acknowledgeable(page)),
+        Some(true)
+    );
+    assert!(matches!(
+        observer.try_recv().expect("observer sees lag").event.as_ref(),
+        SyncEvent::Warning(warning) if warning.kind == bifrost_types::WarningKind::ChangeStreamLagged
+    ));
+    assert!(matches!(
+        fast.recv().await.expect("second fast copy").event.as_ref(),
+        SyncEvent::Done(None)
+    ));
+    assert!(delivery.try_admit().is_none());
+    drop(slow);
+    assert!(delivery.try_admit().is_some());
+}
+
+#[tokio::test]
+async fn numbered_queue_keeps_a_lead_and_done_in_one_slot() {
+    use crate::cursor::lineage::{LineageGate, LineageId, ScopeLineage};
+
+    let (tx, _) = broadcast::channel(1);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let mut reader = delivery.subscribe(None, Arc::clone(&coverage));
+    let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let generation = bifrost_types::IdentityGeneration(vec![1]);
+    let lead = crate::cursor::lineage::announcement(&scope, &generation).expect("folder lineage");
+    coverage.set_lineage(
+        &scope,
+        LineageGate::Present(ScopeLineage {
+            id: LineageId([1; 16]),
+            generation: generation.clone(),
+        }),
+    );
+    let marker = MultiplexerEvent::unacked(
+        EventScope::Cursor(scope.clone()),
+        Arc::new(SyncEvent::Done(None)),
+    );
+    let reservation = delivery.reserve().await.expect("empty queue");
+    assert_eq!(
+        reservation.admit(|admission| admission.publish_inventory_if_fence(
+            marker,
+            &coverage,
+            &scope,
+            coverage.scope_fence(&scope),
+            &crate::cursor::coverage::LineageClaim::Announcing(Some(generation)),
+            Some(lead),
+        )),
+        Some(FencedSend::Sent(true))
+    );
+    assert!(matches!(
+        reader.try_recv().expect("lead").event.as_ref(),
+        SyncEvent::Batch(batch)
+            if matches!(batch.items.as_slice(), [bifrost_types::Change::MembershipGeneration(_)])
+    ));
+    assert!(
+        delivery.try_admit().is_none(),
+        "the marker still occupies the unit"
+    );
+    assert!(matches!(
+        reader.recv().await.expect("marker").event.as_ref(),
+        SyncEvent::Done(None)
+    ));
+    let reserved = delivery.reserve().await.expect("both events were read");
+    delivery.close();
+    assert!(
+        reserved
+            .admit::<()>(|_| panic!("closed gate admitted a publication"))
+            .is_none(),
+        "close invalidates even an acquired reservation"
+    );
+    assert!(delivery.reserve().await.is_none());
+    assert!(matches!(
+        reader.recv().await,
+        Err(broadcast::error::RecvError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn a_termination_reaches_a_numbered_reader_whose_advisory_allowance_is_spent() {
+    use bifrost_types::{
+        AccountErrorBuilder, AccountOperation, AttemptCause, Cause, PrimaryCause, ServerCause,
+        TransmissionState,
+    };
+    let (tx, _) = broadcast::channel(1);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let mut reader = delivery.subscribe(None, coverage);
+    // One unread warning spends the whole advisory allowance.
+    delivery.publish_warning(
+        EventScope::Account,
+        bifrost_types::Warning::user_safe(bifrost_types::WarningKind::Other, "w"),
+    );
+    let error = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+        throttle: Default::default(),
+        retry_hint: None,
+    }))
+    .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::Unsent)))
+    .operation(AccountOperation::SyncChanges)
+    .try_build()
+    .expect("valid");
+    delivery.publish_terminated(EventScope::Account, error);
+    assert!(matches!(
+        reader.recv().await.expect("warning").event.as_ref(),
+        SyncEvent::Warning(_)
+    ));
+    assert!(matches!(
+        reader.recv().await.expect("termination").event.as_ref(),
+        SyncEvent::Terminated(_)
+    ));
 }

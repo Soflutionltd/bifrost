@@ -87,8 +87,11 @@ pub struct MultiplexerConfig {
     /// Distinct hinted scopes and memberships retained before collapsing
     /// into one full reconcile.
     pub watch_capacity: usize,
-    /// Bound on the per-account broadcast carrying the unified
-    /// `account_changes_stream` payload.
+    /// Per-account capacity for unread numbered data publications and the
+    /// requested observer ring size. An announcement and its terminal event
+    /// occupy one numbered slot. Producers wait for all eligible numbered
+    /// readers to dequeue or leave. Advisory events have a separate bounded
+    /// allowance, and observer overflow is reported locally.
     pub changes_capacity: usize,
 }
 
@@ -121,68 +124,19 @@ pub struct BackfillConfig {
     /// rather than backfill policy. See `reference/sync.md` (backfill planning)
     /// for why an HTTP `Date` header alone is not an adequate measurement.
     pub clock_skew_warn: Duration,
-    /// How many backfill pages may be published but UNREAD before the
-    /// cold-start producer parks.
+    /// Upper bound on registered backfill pages that eligible numbered
+    /// receivers have yet to read. A value of zero is floored to one.
     ///
-    /// The bound that makes backfill flow-controlled instead of
-    /// loss-and-reconcile. Backfill and live changes share one broadcast ring
-    /// (`MultiplexerConfig::changes_capacity`, default 256) with no
-    /// producer-side backpressure of its own, so a large mailbox's cold start
-    /// used to outrun a consumer as a matter of routine, overwrite unread
-    /// pages, and trigger lag abandonment plus a re-read from the last durable
-    /// checkpoint. A backfill producer takes one permit per published page and
-    /// returns it once every eligible live numbered receiver READS that page.
+    /// Receipt releases this charge once all eligible readers have read the
+    /// page. Settling the registration also releases its charge. The shared
+    /// numbered queue independently holds unread copies until dequeue or
+    /// departure, even after a page is acknowledged. Set this below
+    /// `changes_capacity` to limit backfill's share of those slots.
     ///
-    /// Reading, not acknowledging. What overruns a ring is pages nobody has
-    /// taken out of it, while an acknowledgement is a promise about the
-    /// consumer's own durability, made on whatever schedule the consumer likes -
-    /// so this is a knob and not a contract on the consumer's acknowledgement
-    /// window. A consumer may batch its acknowledgements as coarsely as it
-    /// wishes; the producer follows its reads - or, with several receivers, the
-    /// slowest of them, since the ring is shared and a page it has not read is
-    /// still occupying a slot.
-    ///
-    /// What it does not bound is the consumer's unpersisted backlog, exactly as
-    /// on any other channel, and coarse acknowledgement is not free even though
-    /// the producer no longer waits for it. Until a page is acknowledged the
-    /// engine keeps its publication record alive - including, for a page a later
-    /// page of the same partition superseded, its receipt and the coverage claim
-    /// on it, folded into the survivor - so an account's retained ledger grows
-    /// with the unacknowledged run of each partition rather than with this bound.
-    /// And a live-lane burst that lags such a consumer abandons every one of
-    /// those read-but-unacknowledged pages at once, costing a re-walk of all of
-    /// them; acknowledging while the producer is parked has neither cost.
-    ///
-    /// That retained history is unbounded PER PARTITION, and the `Full` plan
-    /// (which is what JMAP Email uses) has one partition per scope, so there it
-    /// is unbounded over the whole scope's backfill.
-    ///
-    /// **Every numbered receiver must be polled or dropped.** Every receiver
-    /// `SyncEngine::account_changes_stream` hands out is numbered, and the bound
-    /// follows the slowest of them, so a receiver that is held and never polled -
-    /// a second stream opened for a UI, say - holds up to this many pages unread
-    /// for the life of the attachment and parks cold start permanently. It
-    /// reports nothing on its own: the departure warning fires on drop and the lag
-    /// warning on poll, and such a receiver does neither, so the engine warns from
-    /// the park instead (`bifrost.sync.backfill`, naming the holding sequences).
-    /// A receiver that only watches should come from
-    /// `SyncEngine::account_changes_observer` instead: an observer counts for
-    /// neither the subscriber gate nor the bound and carries no such obligation.
-    ///
-    /// Capacity returns once every eligible live numbered receiver has READ
-    /// the page; no acknowledgement is required. The bound follows those reads
-    /// only while the publication remains registered: removing its registration
-    /// also removes any remaining charge for every receiver. With
-    /// two numbered receivers where the ACKNOWLEDGER is the faster one, its
-    /// acknowledgements can therefore run the producer past the slower numbered
-    /// receiver until it lags. Two acknowledging receivers are not a supported
-    /// shape for this engine in any case, and an observer is unnumbered, so the
-    /// case does not arise for it.
-    ///
-    /// Keep it well under `changes_capacity`: the point of the bound is that a
-    /// cold start cannot overrun the ring by itself, which needs room in the
-    /// same ring for live traffic. A value of 0 is floored to 1, because a
-    /// zero-permit lane is a permanently parked cold start.
+    /// Consumers can batch acknowledgements and read through completion.
+    /// Until acknowledged, publication history may grow with the number of
+    /// pages a consumer has read. Every numbered receiver must read or drop
+    /// its stream. A reader that only watches can use the observer stream.
     pub lane_capacity: usize,
 }
 

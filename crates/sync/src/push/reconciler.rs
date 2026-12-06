@@ -20,7 +20,7 @@ use crate::control::SyncControl;
 use crate::cursor::CursorRegistry;
 use crate::delivery::ChangeDelivery;
 use crate::error::Error;
-use crate::multiplexer::{ChangesEvent, drive_changes_stream};
+use crate::multiplexer::ChangesEvent;
 
 pub struct Reconciler {
     pub account_id: AccountId,
@@ -310,15 +310,21 @@ impl Reconciler {
                         let final_keys = crate::throttle::declared_keys(
                             account, &account_id, bifrost_types::ThrottleWork::Scope(&scope),
                         );
-                        let outcome = drive_changes_stream(
+                        let outcome = crate::multiplexer::changes::drive_changes_stream_admitted(
                             account,
                             scope,
                             cursor,
                             cursors,
                             delivery,
                             boundary,
-                            Some(control),
+                            Some(control.clone()),
                             Some(registry_generation),
+                            Some(crate::engine::drive_start::StreamAdmission {
+                                scheduler: &scheduler,
+                                account_id: &account_id,
+                                control: &control,
+                                permit: Some(admitted.permit),
+                            }),
                         )
                         .await;
                         // The keys travel back with the outcome: whether a

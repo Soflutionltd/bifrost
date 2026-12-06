@@ -532,37 +532,9 @@ struct BoundaryEntry {
     /// unnumbered reader never acknowledges, so its read must not free the
     /// producer to run further ahead of the one that does.
     ///
-    /// A SET of receiver sequences rather than a single bit, because the ring is
-    /// one ring and its pressure is set by the SLOWEST reader of it. Several
-    /// numbered receivers are a supported shape, and while a bit recorded "some
-    /// numbered receiver read this" the bound followed the FASTEST of them: an
-    /// observer that reads at once frees the producer, the acknowledger that
-    /// persists as it goes falls `changes_capacity` events behind, lags, and
-    /// `on_lag` abandons every outstanding page - the exact cold-start overrun
-    /// this bound exists to prevent, repeating for the life of the attachment.
-    /// A page is therefore charged while any live receiver numbered below its
-    /// `delivered_at` is absent from this list; see
-    /// [`BoundaryEntry::page_unread`].
-    ///
-    /// Receipt by every eligible live numbered receiver returns capacity;
-    /// acknowledgement is not required. The bound follows the slowest reader
-    /// only while the publication remains registered: removing the registration
-    /// removes any remaining reader charge too. This list lives on the entry,
-    /// so every path that resolves the publication - `acknowledge_publication`,
-    /// `acknowledge_checkpoint`, `retire_publication`, and the supersession fold
-    /// in `register_in` when the survivor's page is later acknowledged - takes
-    /// the reader set with the record, including the evidence that some slower
-    /// receiver had not read it. The failure that leaves: if the ACKNOWLEDGER is
-    /// faster than a numbered observer, its acknowledgements free the bound at
-    /// the acknowledger's pace, the producer runs on, and the slower observer is
-    /// overwritten in the ring and lags - after which `on_lag` abandons every
-    /// outstanding registration of the account, including pages the acknowledger
-    /// read but had not yet answered for. Closing that needs a residual record of
-    /// a page that left the ledger still unread, which is filed and not built;
-    /// the observer subscription (`ChangeDelivery::observe`) is unnumbered and
-    /// never enters this set, so the case where the slow receiver is an observer
-    /// does not arise, and what remains is two ACKNOWLEDGING receivers, which
-    /// this engine already documents as unsupported.
+    /// A page charges the backfill bound while an eligible live numbered
+    /// reader has yet to receive it. Settling a registration removes its reader
+    /// set and charge. The delivery queue independently tracks any unread copies.
     ///
     /// Read and acknowledged free different things: a read returns stream
     /// capacity, an acknowledgement retires the registration (and with it the
@@ -625,7 +597,7 @@ struct BoundaryEntry {
     /// number of receivers the account had ever handed out by then.
     ///
     /// Only receivers created BEFORE that point can have received this batch: a
-    /// `tokio::broadcast` receiver joins at the ring's tail. So if every live
+    /// numbered receiver starts with an empty queue. If every live
     /// receiver was created at or after this sequence, nothing can ever
     /// acknowledge this publication and its capacity must come back. `None`
     /// until the send has actually happened, which is what stops a receiver that
@@ -768,7 +740,7 @@ impl Claims {
     /// batch nobody received proved CLEAN must not discharge anything.
     ///
     /// Every caller (a disturbance of an establishment window, a departure's
-    /// `release_undelivered`, a lag's `abandon_checkpoints`) retires an id the
+    /// `release_undelivered`) retires an id the
     /// consumer may still acknowledge: `claim_locked` answers a retired id
     /// from its receipt, so that acknowledgement can land and discharge the
     /// entry while this carried copy is later ingested by a same-scope
@@ -1360,8 +1332,15 @@ impl PendingCoverage {
     /// after which one acknowledgement discharges only one of them.
     #[cfg(test)]
     pub(crate) fn register(&self, checkpoint: Checkpoint, claim: CoverageClaim) -> AckToken {
-        self.register_in(checkpoint, claim, None, None, &LineageClaim::Unchecked)
-            .expect("unconditional registration")
+        self.register_in(
+            checkpoint,
+            claim,
+            None,
+            None,
+            &LineageClaim::Unchecked,
+            false,
+        )
+        .expect("unconditional registration")
     }
 
     /// Register a backfill COMPLETION marker, stamping the walk's undelivered
@@ -1380,6 +1359,7 @@ impl PendingCoverage {
             Some(walk_watermark),
             None,
             &LineageClaim::Unchecked,
+            false,
         )
         .expect("unconditional registration")
     }
@@ -1391,6 +1371,7 @@ impl PendingCoverage {
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         expected_fence: Option<crate::cursor::ScopeFence>,
         lineage: &LineageClaim,
+        terminal: bool,
     ) -> Result<AckToken, CoverageClaim> {
         let stream = PublicationStream::of(&checkpoint);
         self.register_stream_in(
@@ -1400,9 +1381,11 @@ impl PendingCoverage {
             expected_fence,
             stream,
             lineage,
+            terminal,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_stream_in(
         &self,
         checkpoint: Checkpoint,
@@ -1411,6 +1394,7 @@ impl PendingCoverage {
         expected_fence: Option<crate::cursor::ScopeFence>,
         stream: PublicationStream,
         lineage: &LineageClaim,
+        terminal: bool,
     ) -> Result<AckToken, CoverageClaim> {
         let mut ledger = self.guard();
         // The fence comparison is the first step under the SAME guard as the
@@ -1460,6 +1444,11 @@ impl PendingCoverage {
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
         if let PublicationStream::Change(scope) = &stream {
+            // A reset must never let an old Done arm the replacement window.
+            // Mark this publication while the registration fence still holds.
+            if terminal {
+                ledger.fences.establishments.arm_terminal(scope);
+            }
             ledger.fences.establishments.registered(scope, id.0);
         }
         if let PublicationStream::Backfill(scope, _) = &stream {
@@ -1654,6 +1643,7 @@ impl PendingCoverage {
         expected_fence: crate::cursor::ScopeFence,
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
         lineage: &LineageClaim,
+        terminal: bool,
     ) -> Result<AckToken, CoverageClaim> {
         self.register_in(
             checkpoint,
@@ -1661,6 +1651,7 @@ impl PendingCoverage {
             walk_watermark,
             Some(expected_fence),
             lineage,
+            terminal,
         )
     }
 
@@ -1844,6 +1835,7 @@ impl PendingCoverage {
     /// The fusion walk is about to register its terminal publication: the next
     /// change registration of `scope` is the one whose durable write confirms
     /// the window.
+    #[cfg(test)]
     pub(crate) fn arm_establishment_terminal(&self, scope: &CursorScope) {
         self.guard().fences.establishments.arm_terminal(scope);
     }
@@ -1879,9 +1871,8 @@ impl PendingCoverage {
         self.guard().fences.establishments.void(&cursor.scope, id.0)
     }
 
-    /// A numbered receiver departed or a controlled receiver lagged: some
-    /// receiver may have lost pages of an establishment in flight, and nothing
-    /// records which (its checkpoint-free pages are never registered). Every
+    /// A numbered receiver departed while an establishment was in flight.
+    /// The ledger cannot tell which pages the receiver was holding (its checkpoint-free pages are never registered). Every
     /// open window is voided, and each voided scope's outstanding change
     /// registrations from the window's opening on are retired with their debt
     /// carried, so none can fold into a later token. Returns how many were
@@ -2186,10 +2177,8 @@ impl PendingCoverage {
     /// `account_changes_stream` hands out is numbered, so a consumer that opens a
     /// second receiver for a UI and then stops polling it holds
     /// `BackfillConfig::lane_capacity`
-    /// pages unread for the life of the attachment. Nothing else reports that -
-    /// the departure warning fires on drop and the lag warning on poll, and this
-    /// receiver does neither - so the stream's park warning names the sequences
-    /// instead of leaving the stall silent.
+    /// pages unread for the life of the attachment. The park warning names the
+    /// sequences so the consumer can identify the stalled streams.
     ///
     /// Both lists are deduplicated and ordered; an entry not yet sent has no
     /// eligible reader and contributes only its scope.
@@ -2290,11 +2279,11 @@ impl PendingCoverage {
     }
 
     /// Retire every published backfill boundary that no live receiver can still
-    /// acknowledge, carrying its debt forward exactly as a lag does.
+    /// acknowledge, carrying its debt forward.
     ///
     /// `min_live` is the lowest subscriber sequence still holding a receiver, or
-    /// `None` when the account has no real subscriber. A `tokio::broadcast`
-    /// receiver joins at the ring's tail, so a batch broadcast before every
+    /// `None` when the account has no numbered subscriber. A new queue starts
+    /// empty, so a batch published before every
     /// living receiver existed can never reach one - and therefore can never be
     /// acknowledged. Subscriber COUNT cannot answer this: a consumer replaced by
     /// an OVERLAPPING successor never lets the count reach zero while leaving
@@ -2387,15 +2376,9 @@ impl PendingCoverage {
                     retired.push(entry.id.clone());
                     retired.extend(entry.subsumed.iter().map(|page| page.id.clone()));
                     if let Some(scope) = entry.stream.scope() {
-                        // Only pages that were actually SENT, exactly as the
-                        // per-page pass above and `abandon_checkpoints` count
-                        // them. An unsent page is not one anybody failed to
-                        // receive; whoever subscribes next takes delivery of it.
-                        // Unreachable while a survivor is only undeliverable once
-                        // its own send is beyond every live reader - but a rule
-                        // that holds in two of three places and not the third is
-                        // the shape that starts judging walks holed over pages
-                        // that arrived.
+                        // Count only pages sent to the departing readers. A
+                        // folded page without a stamp can still reach the next
+                        // subscriber if its producer publishes it.
                         let sent = 1 + entry
                             .subsumed
                             .iter()
@@ -2638,6 +2621,16 @@ impl PendingCoverage {
             .unwrap_or_else(Self::initial_undelivered_mark)
     }
 
+    pub(crate) async fn fence_moved(&self, scope: &CursorScope, fence: ScopeFence) {
+        loop {
+            let wake = self.capacity.notified();
+            if self.scope_fence(scope) != fence {
+                return;
+            }
+            wake.await;
+        }
+    }
+
     /// Wake anything parked on backfill capacity.
     pub(crate) fn wake_capacity(&self) {
         self.capacity.notify_waiters();
@@ -2749,82 +2742,6 @@ impl PendingCoverage {
         }
         drop(ledger);
         self.wake_capacity();
-    }
-
-    /// Abandon every outstanding boundary registration after a subscriber lag.
-    ///
-    /// Their batches were destroyed in the ring, so no acknowledgement can ever
-    /// arrive and boundary waiters would wait forever. The DEBT each claim
-    /// carried survives into the next acknowledgeable publication; what it
-    /// PROVED CLEAN does not, because discharging obligations on the strength
-    /// of a batch nobody received is the silent loss this ledger exists to
-    /// prevent.
-    ///
-    /// Returns how many registrations were abandoned.
-    pub(crate) fn abandon_checkpoints(&self) -> usize {
-        // Boundary removal and debt extraction as ONE transition, for the reason
-        // spelled out on `release_undelivered`.
-        // Abandoned BACKFILL pages, per scope. An abandonment is a page the
-        // consumer will never answer for, which is the same fact the drop sweep
-        // and the retire-on-sentinel-only path record - and it was the one
-        // producer of that fact which did not. A live-stream burst overwriting
-        // unread backfill pages therefore left the walk's watermark untouched,
-        // and its completion marker became durable over pages nobody read.
-        let mut by_scope: HashMap<CursorScope, usize> = HashMap::new();
-        let count = {
-            let mut ledger = self.guard();
-            // A lag destroyed pages in the ring, and an establishment's pages
-            // are mostly checkpoint-free, so finding nothing registered proves
-            // nothing about them: every open establishment window is voided,
-            // registrations or not.
-            let voided = self.disturb_establishments(&mut ledger);
-            let ids: Vec<_> = ledger
-                .ring
-                .boundaries
-                .drain(..)
-                .flat_map(|entry| {
-                    // Only pages that were actually SENT, and judged ONE BY ONE.
-                    //
-                    // An entry registered but not yet broadcast is not a page
-                    // anybody failed to receive: the producer publishes it
-                    // moments later, the consumer takes delivery and
-                    // acknowledges it, and counting it would judge the walk holed
-                    // over a page that arrived intact. And the survivor's stamp
-                    // answers only for the survivor - an unsent entry can carry
-                    // SENT pages it superseded, and gating the whole entry on its
-                    // own stamp loses exactly those, so a page really lost to the
-                    // lag goes unrecorded and the marker becomes durable over it.
-                    // `release_undelivered` judges per page for the same reason.
-                    if let (PublicationStream::Backfill(..), Some(scope)) =
-                        (&entry.stream, entry.stream.scope())
-                    {
-                        let sent = usize::from(entry.delivered_at.is_some())
-                            + entry
-                                .subsumed
-                                .iter()
-                                .filter(|page| page.delivered_at.is_some())
-                                .count();
-                        if sent > 0 {
-                            *by_scope.entry(scope.clone()).or_insert(0) += sent;
-                        }
-                    }
-                    std::iter::once(entry.id).chain(entry.subsumed.into_iter().map(|page| page.id))
-                })
-                .collect();
-            let count = ids.len();
-            ledger.claims.carry_and_forget(ids);
-            for (scope, abandoned) in &by_scope {
-                self.loss.record(
-                    scope,
-                    *abandoned,
-                    self.segment,
-                    ledger.fences.scope_fence(scope),
-                );
-            }
-            count + voided
-        };
-        self.wake_capacity();
-        count
     }
 
     /// Retire one lane while the writer holds its retirement admission closed.
@@ -2997,8 +2914,7 @@ impl PendingCoverage {
         }
         // Also take this scope's share of the CARRY-FORWARD slot.
         //
-        // Debt rescued from a publication nobody could acknowledge - a lag, a
-        // receiver-drop sweep - lives there rather than on any boundary, waiting
+        // Debt rescued from a publication nobody could acknowledge lives there rather than on any boundary, waiting
         // for the next publication anyone can acknowledge. A reset that looked
         // only at boundary-associated claims walked straight past it, and if no
         // later publication ever arrives on that scope (a reset that preserves
@@ -3461,7 +3377,7 @@ impl PendingCoverage {
     }
 
     /// Drop a publication that can never be acknowledged: it reached no real
-    /// subscriber, its subscriber lagged out, or the account detached.
+    /// subscriber, its subscriber departed, or the account detached.
     ///
     /// Releases the boundary and carries debt, just like `retire_publication`.
     /// A lost delivery must not erase obligations from an earlier publication.
@@ -3630,6 +3546,7 @@ mod tests {
             Some(PendingCoverage::initial_fence()),
             PublicationStream::UnkeyedCheckpoint,
             &super::LineageClaim::Unchecked,
+            false,
         );
         let claim = result.expect_err("an unkeyed stream cannot pass a scope fence");
         assert_eq!(claim.reports.len(), 1);
@@ -3664,6 +3581,7 @@ mod tests {
                 old,
                 None,
                 &super::LineageClaim::Unchecked,
+                false,
             )
             .expect_err("stale");
         assert_eq!(refused.generation, claim.generation);
@@ -3683,6 +3601,7 @@ mod tests {
                 p.scope_fence(&scope()),
                 None,
                 &super::LineageClaim::Unchecked,
+                false,
             )
             .is_ok()
         );
@@ -3797,8 +3716,8 @@ mod tests {
             )
         };
         let (cp, claim) = on(CursorScope::Account, "carried");
-        p.register(cp, claim);
-        p.abandon_checkpoints();
+        let retired = p.register(cp, claim);
+        p.retire_publication(retired);
         for (scope, key) in [
             (scope(), "a"),
             (CursorScope::Type(ObjectType::Contact), "b"),
@@ -4868,22 +4787,22 @@ mod tests {
         assert!(matches!(pending.claim(older), ClaimLookup::Apply(_)));
     }
 
-    /// Ring overflow destroys a batch. Its DEBT must survive into the next
-    /// publication anyone can acknowledge, or a degraded page destroyed by the
-    /// ring produces no obligation at all - the under-reporting that costs
-    /// objects nobody ever sees again.
+    /// Debt from a page stranded by a departure follows the next publication.
     #[test]
-    fn lagged_publication_claims_are_carried_to_the_next_acknowledgeable_batch() {
+    fn departed_publication_claims_are_carried_to_the_next_acknowledgeable_batch() {
         let pending = PendingCoverage::new();
-        pending.register(
-            checkpoint(b"lost"),
+        let reader = crate::delivery::ReceiverSequence::for_test(0);
+        pending.receiver_joined(reader);
+        let stranded = pending.register(
+            backfill_checkpoint(b"page:0:10"),
             CoverageClaim::new(degraded("lost"), crate::cursor::WalkGeneration::for_test(1)),
         );
 
-        assert_eq!(pending.abandon_checkpoints(), 1);
+        pending.mark_delivered(&stranded, crate::delivery::ReceiverSequence::for_test(1));
+        assert_eq!(pending.receiver_departed(reader), 1);
         assert_eq!(pending.outstanding(), 0);
 
-        let next = checkpoint(b"retained");
+        let next = backfill_checkpoint(b"page:0:10");
         let survivor = pending.register(
             next.clone(),
             CoverageClaim::new(
@@ -4907,17 +4826,20 @@ mod tests {
     /// of an enumeration the consumer never received - the same silent loss,
     /// arriving through the fix for it.
     #[test]
-    fn a_lagged_complete_report_does_not_discharge_anything() {
+    fn a_departed_publications_complete_report_does_not_discharge_anything() {
         let pending = PendingCoverage::new();
         let clean = InventoryCoverageReport::complete(CoverageDomain::full(scope()));
-        pending.register(
-            checkpoint(b"lost"),
+        let reader = crate::delivery::ReceiverSequence::for_test(0);
+        pending.receiver_joined(reader);
+        let stranded = pending.register(
+            backfill_checkpoint(b"page:0:10"),
             CoverageClaim::new(clean, crate::cursor::WalkGeneration::for_test(1)),
         );
 
-        assert_eq!(pending.abandon_checkpoints(), 1);
+        pending.mark_delivered(&stranded, crate::delivery::ReceiverSequence::for_test(1));
+        assert_eq!(pending.receiver_departed(reader), 1);
 
-        let next = checkpoint(b"next");
+        let next = backfill_checkpoint(b"page:0:10");
         let survivor = pending.register(
             next.clone(),
             CoverageClaim::new(degraded("owed"), crate::cursor::WalkGeneration::for_test(2)),

@@ -28,7 +28,7 @@
 //! - `context` - the account slot and its owned resources, which workers
 //!   share.
 //! - `lane` - the bounded backfill lane: producer-side flow control so a
-//!   cold start cannot outrun a consumer into the broadcast ring.
+//!   cold start has a separate budget within numbered delivery.
 //!
 //! Public entry points stay on `SyncEngine`; worker implementations own
 //! their protocols and state beneath this module.
@@ -1263,7 +1263,7 @@ impl SyncEngine {
             // Caller-driven: wait out a pause or checkpoint barrier.
             wait_for_run: true,
         };
-        let (account, _activity, _admission, ledger) = loop {
+        let (account, _activity, admission, ledger) = loop {
             let ledger = writer_tx.get_ledger().await?;
             if max_requests == 0 || ledger.repairable().next().is_none() {
                 return Ok(0);
@@ -1323,6 +1323,7 @@ impl SyncEngine {
                 account.as_ref().as_ref(), account_id, &ledger,
                 Some(&slot.delivery), &writer, max_requests,
                 Some(&observe),
+                Some((admission, &slot.control)),
             ) => result,
         }
     }
@@ -1816,18 +1817,11 @@ impl SyncEngine {
         Ok(skips.clone())
     }
 
-    /// Subscribe to the per-account unified change stream as the ACKNOWLEDGING
-    /// consumer. Each subscriber gets its own broadcast receiver; missed events
-    /// (slow consumer) are dropped per `tokio::sync::broadcast`'s
-    /// lagging semantics.
+    /// Subscribe to the per-account unified change stream with a numbered queue.
     ///
-    /// The receiver this hands out is NUMBERED: it opens the subscriber gate
-    /// that cold-start producers park on, its reads hold and release the
-    /// backfill bound, its departure sweeps what nobody else can acknowledge,
-    /// and its lag abandons the account's outstanding registrations. Every one
-    /// of those follows from "this receiver may acknowledge", so it MUST be
-    /// polled or dropped. A reader that only watches wants
-    /// [`Self::account_changes_observer`] instead.
+    /// Poll or drop each numbered receiver. Unread data holds queue capacity
+    /// until all eligible numbered readers dequeue it or depart. A reader that
+    /// only watches can use [`Self::account_changes_observer`].
     pub fn account_changes_stream(
         &self,
         account_id: &AccountId,
@@ -1836,12 +1830,8 @@ impl SyncEngine {
             .accounts
             .get(account_id)
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
-        // Subscribing and numbering happen together inside the delivery gate. A
-        // `tokio::broadcast` receiver joins at the ring's TAIL, so it can never
-        // take delivery of - and therefore never acknowledge - anything broadcast
-        // before this moment; the number is what lets the engine say so later,
-        // and it is exact only because no backfill send can interleave between
-        // the subscribe and the numbering.
+        // Subscribing and numbering share the publication cut. A new queue
+        // starts empty, so its number identifies the first send it can receive.
         let receiver = slot
             .delivery
             .subscribe(Some(slot.control.clone()), Arc::clone(&slot.coverage));
@@ -1854,8 +1844,8 @@ impl SyncEngine {
     /// Observe the per-account unified change stream without ever
     /// acknowledging on it.
     ///
-    /// The observer sees every event the acknowledging receiver sees, and the
-    /// engine never waits on it: it does not open the subscriber gate, a page
+    /// The observer reads from a best-effort ring, and the engine never waits
+    /// on it: it does not open the subscriber gate, a page
     /// delivered to it alone counts as delivered to nobody, its reads neither
     /// hold nor release the backfill bound, its departure sweeps nothing, and
     /// its lag is reported to the observer alone without abandoning any

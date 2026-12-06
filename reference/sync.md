@@ -1619,7 +1619,7 @@ wider scope is evidence and nothing more. For a folder scope:
   carries `Change::MembershipGeneration` at its head. Every live batch repeats
   the INPUT cursor's generation, and a checkpoint-bearing live `Done` is
   preceded by an announcement-only page, so a consumer that missed the
-  establishment's announcement (a lag, a restart) learns it from the next live
+  establishment's announcement (for example, after a restart) learns it from the next live
   publication. Backfill pages announce their stamp's generation.
 - Announcing is destructive, so its authority is durable: a **scope lineage**
   (`ScopeLineage { id, generation }`, `CheckpointStore::begin_scope_lineage`).
@@ -1702,18 +1702,11 @@ wider scope is evidence and nothing more. For a folder scope:
   so no begin can retire a staged cursor's lineage before its cutover; should
   one be retired anyway, its first live publication is refused by the gate and
   restarts the scope, so nothing of it reaches the consumer.
-- The announcement before a terminal checkpoint rides its own page. On a live
-  drive the two go out in one fenced send under one delivery lock
-  (`ChangeDelivery::publish_inventory_if_fence` with an announcement), so they
-  share one admission and one reach answer and no gate-managed receiver can
-  subscribe between them. Two records remain separable all the same: a
-  receiver that lags can lose the announcement off the ring and still read the
-  checkpoint, and fusion's terminal pair is still two sends, so a receiver
-  joining between them can acknowledge the checkpoint without the
-  announcement (the same prefix gap any checkpoint-free page has across a
-  receiver replacement). Every later live publication of the scope repeats the
-  announcement, which is what closes it. Only a terminal record that carries
-  items would make the pair indivisible.
+- The terminal event and its announcement share one admission in both
+  live and fusion sends. A numbered receiver receives the announcement first
+  and retains the shared slot through dequeue of the terminal event. An
+  observer can lose the announcement to ring overflow. Every later live
+  publication of the scope repeats the announcement.
 - Only an engine-owned live drive announces: `drive_changes_stream` with a
   control and a registry generation, whose input is the registry's current
   cursor (checked, not inferred from the generation). A drive without a
@@ -1805,7 +1798,7 @@ register the publication and then use the unstamped change delivery, so an entry
 there is never stamped with a delivery, and an unsent stamp is deliberately
 never swept. A `PublicationStream::Backfill` entry minted that way would sit
 charged against
-the account's backfill bound until an acknowledgement, a lag or a reset freed
+the account's backfill bound until an acknowledgement, departure or reset freed
 it: a permanent slot of the bound spent per scope. No provider in this workspace
 attaches one, so refusing costs nothing real. Fusion fails the inventory pass,
 which is retried; the live driver terminates the scope as a contract violation
@@ -1934,42 +1927,24 @@ registry.
 `ChangesEvent` is the per-batch outcome returned by the driver:
 `Advanced` / `Done` / `Stopped` / `Paused` / `Terminated(AccountError)`.
 
-`account_changes_stream` returns `ChangesReceiver`, which preserves the
-ordinary broadcast `recv` / `try_recv` shape but converts ring overflow
-into a synthetic account-scoped `ChangeStreamLagged` warning. The
-warning carries the overwritten batch count and directs the consumer to
-reconcile from its last acknowledged checkpoint; retained ring entries
-remain readable afterward. The engine cannot replay the overwritten
-batches in-session, but it never presents that loss as success.
-`account_changes_observer` returns the same type in its observer role: same
-events, same lag warning shape, but the engine never waits on it and its lag
-abandons nothing (see the consumer contract under "Backfill flow control").
+`account_changes_stream` returns a numbered `ChangesReceiver` with
+`recv` and `try_recv`. Data publications, including pages without checkpoints,
+use bounded queues. A publication reserves one unit for its entire numbered
+fan-out. Under the delivery lock it rechecks membership and publication
+authority, queues the event, and stamps its delivery. Producers advance their
+cursor only after publication. A membership generation announcement and its
+terminal event share one unit, so a queue of capacity one can accept both.
 
-Observing a lag on the ACKNOWLEDGING receiver also abandons the account's
-outstanding checkpoint publications through the per-account `PendingCoverage`
-ledger, and the warning's `next_action` reports how many. This is load-bearing, not
-tidy-up: registration runs before the send and an entry leaves
-only through a matching consumer ack, so a registration whose batch the
-ring destroyed can never be retired and would gate every later `pause` /
-`checkpoint_now` on the account forever. The ledger folds what every abandoned
-coverage claim OWED into the next publication rather than discarding it, so a
-degraded page lost to the ring still raises its durable debt when the consumer
-next acknowledges progress. What an abandoned claim proved CLEAN does not
-travel: a `Complete` report discharges obligations on the strength of an
-enumeration the consumer took delivery of, and folding it forward would
-discharge debt against a batch the ring destroyed. Under-reporting coverage
-costs a re-walk; over-reporting it loses objects nobody sees again.
-Surfacing lag without this
-would turn silent in-session loss into a permanent hang. Abandonment is also
-what frees the account's backfill bound, because that bound IS the set of
-outstanding boundary registrations (see "Backfill flow control"); no second
-step is needed here, and an earlier revision that kept a separate permit map did
-need one. The cost is
-bounded and disclosed: a registration whose batch is still in the ring
-is also abandoned, so a boundary wait taken between the lag and that
-batch's ack reports the previous durable checkpoint rather than the
-newer one. Nothing durable is invented - the snapshot is not advanced -
-and the accompanying warning is what tells the consumer to reconcile.
+A unit stays charged until the last eligible receiver dequeues it or departs.
+Acknowledgements settle shared durable state. Multiple numbered receivers may
+read and acknowledge the same feed, and a repeated acknowledgement uses the
+shared publication watermark. Each acknowledgement certifies the whole prefix
+in that durable state.
+
+`account_changes_observer` uses the same receive API over a best-effort
+broadcast ring. Overflow yields an account-scoped `ChangeStreamLagged` warning
+with the skipped count, followed by retained events. Observer overflow leaves
+the numbered queues, checkpoints and walks intact.
 
 ## Multiplexer
 
@@ -2540,39 +2515,22 @@ retirement registry lock before releasing its publication boundary.
 
 ### Backfill flow control
 
-Backfill publications are flow controlled; live changes are not. Before
-publishing a page the runner waits until the account has fewer than
-`BackfillConfig::lane_capacity` (default 64) published-but-UNREAD backfill
-batches. The wait sits after the page is read off the provider stream
-and before its publication is registered, so a parked producer is not asked for
-the next page either. Keeping the bound well under `changes_capacity` (default
-256) is what stops a cold start overrunning the shared ring on its own. A
-live-lane burst still can, and that case keeps the lag-abandonment machinery
-above exactly as it was. Both producers send into the same ring and the bound
-is consulted only before a backfill send, so there is no fairness arbiter: when
-both have a batch ready, both send.
-
-**The consumer contract this rests on.** There are two subscriptions, and they
-are two roles. `account_changes_stream` hands out the ACKNOWLEDGING receiver,
-NUMBERED by the delivery gate; `account_changes_observer` hands out an
-OBSERVER, unnumbered, that sees the same events and is never waited on. Exactly
-one acknowledger is supported: the boundary ledger keeps one entry per lane and
-releases it on the first acknowledgement, so a second acknowledger's own
-registration is settled out from under it. Several numbered receivers are
-still admitted and the RING is followed by the slowest of them, not the
-fastest: a page charges the lane while any live numbered receiver that could
-hold it has not read it. Following the fastest reader instead reproduced the
-overrun the bound exists to prevent - the fast reader frees the producer, the
-acknowledger falls `changes_capacity` events behind and lags, `on_lag`
-abandons the walk's pages and withholds its marker, and the cycle repeats for
-the life of the attachment.
+Live changes, inventory and repair share the numbered data budget
+(`MultiplexerConfig::changes_capacity`, default 256). Advisory traffic has
+its own bounded allowance and uses immediate admission, except a termination,
+which grows the allowance by one when it is spent so that a consumer draining
+its queue always learns the scope stopped. Backfill also checks
+`BackfillConfig::lane_capacity` (default 64) before registering a page, limiting
+the share of queue capacity a cold start occupies. Producers waiting for
+numbered capacity give back scheduler admission. Repair reserves capacity
+before entering the writer turn, so it can still handle control and persistence
+requests while delivery is full.
 
 `ChangeDelivery` privately owns the raw broadcast sender. Slot, recovery,
-multiplexer and backfill wiring carry no parallel sender. `new` takes the
-sender from its caller, so this holds only because the caller keeps no clone
+multiplexer and backfill wiring carry no parallel sender. `new` and `with_numbered_capacity` take the
+sender from the caller, so this holds only because the caller keeps no clone
 to send on: attach keeps only the channel's sentinel receiver. Status
-publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses
-checkpoint-bearing events. Observers subscribe through `observe`.
+publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses data events, including checkpoint-free pages. Observers subscribe through `observe`.
 
 `PagePublisher` supplies each inventory walk with required delivery, control,
 writer and shutdown services. It obtains coverage from the control's own ledger,
@@ -2601,7 +2559,7 @@ An observer counts for nothing, and each of the three places that used to read
 a raw receiver count now asks the gate instead. The subscriber gate
 (`wait_for_real_subscriber`) asks `ChangeDelivery::has_numbered_subscriber`,
 so an observer that arrives first no longer opens it and takes delivery of
-pages the acknowledger - joining at the ring's tail - can never see; that was
+pages the acknowledger - joining with an empty queue - can never see; that was
 the failure shape before the bound existed, when a walk ran into the observer
 and settled, and it is why the acknowledger once had to subscribe first, which
 it no longer must. A publication that expects an acknowledgement is sent
@@ -2627,33 +2585,18 @@ site flip one into the other. Pinned by
 **Every numbered receiver MUST be polled or dropped.** Every receiver
 `account_changes_stream` hands out is numbered, so a consumer that opens a
 second such receiver for a UI and stops polling it holds up to `lane_capacity`
-pages unread for the life of the attachment and parks cold start permanently.
-That stall reports nothing on its own - the departure warning fires on drop and
-the lag warning on poll, and this receiver does neither - so `BackfillBound` warns on
+pages unread for the life of the attachment and can also fill the shared data
+queue. `BackfillBound` warns on
 `bifrost.sync.backfill` when a park BEGINS, at most once per 30s per account,
 naming the account, the charged scopes and the receiver sequences holding the
 charge (`PendingCoverage::backfill_charge_holders`). A receiver that only
 watches should be an observer, which carries no such obligation.
 
-**The precise guarantee, which is narrower than "the slowest reader".** The
-bound charges each registered page until every eligible live numbered receiver
-has RECEIVED it; acknowledgement is not required to return capacity. Removing
-the registration also removes any remaining charge for every receiver. The reader
-set lives on the boundary entry, so every path that resolves the publication -
-`acknowledge_publication`, `acknowledge_checkpoint`, `retire_publication`, and
-the supersession fold in `register_in` - removes the record together with the
-evidence that a slower receiver had not read it. What that leaves: with two
-numbered receivers where the ACKNOWLEDGER is the faster, its acknowledgements
-free the bound at its own pace, the producer runs on, and the slower numbered
-observer is overwritten in the ring and lags - after which `on_lag` abandons
-every outstanding registration of the account, including pages the acknowledger
-read but had not answered for, the marker is withheld and the walk restarts.
-The structural close is a residual `(id, delivered_at, readers)` record kept
-when an entry leaves the ledger still unread by an eligible live receiver; it
-is filed as a residual and deliberately not built here. The observer
-subscription removes the case where the slow receiver is an observer - an
-observer is unnumbered and never in the reader set - and what remains is two
-ACKNOWLEDGING receivers, which the contract above already declares unsupported.
+The backfill bound tracks unread registered pages. Settling a registration
+removes its lane charge. The delivery queue still retains any unread copies
+and holds their shared slot until the last eligible numbered reader dequeues
+or departs. A fast acknowledger therefore cannot run past a slower numbered
+receiver's queue capacity.
 
 **The permit is the RECEIPT, not the acknowledgement.** A page charges the lane
 from its publication until every eligible NUMBERED receiver has read it off the
@@ -2662,7 +2605,7 @@ stream (`ChangesReceiver::recv` / `try_recv` call
 the capacity wake); the entry and each page it subsumed carry their own set of
 reader sequences, and `backfill_in_flight` counts a page while any live receiver
 numbered below its `delivered_at` is absent from that set. Eligibility is the
-numbering, because a broadcast receiver joins at the ring's TAIL: a later
+numbering, because a numbered receiver starts with an empty queue. A later
 subscriber never held the page and can never re-charge it, and a departing
 receiver stops charging what it was holding
 (`PendingCoverage::receiver_departed`, which is also the departure sweep,
@@ -2675,8 +2618,7 @@ different things: a read returns lane capacity, an acknowledgement retires the
 registration, its boundary waiter and its coverage claim. Acknowledging a page
 already read frees no further capacity, because the read already did.
 
-The bound is protection for the shared broadcast ring, and what overruns a ring
-is pages nobody has taken out of it. Binding it to the acknowledgement - a
+Binding queue and lane capacity to the acknowledgement - a
 promise about the CONSUMER's durability - deadlocked a consumer that batches
 acknowledgements against the parked producer, since nothing broke the wait but
 an acknowledgement the consumer was holding. What the receipt bound gives up is
@@ -2748,7 +2690,6 @@ doing, pulsing one `Notify`:
   mismatched receipt names, which is refused as `UnknownPublication`;
 - a send that reached only the slot's sentinel receiver is retired by the
   runner, as it always was;
-- a subscriber lag (`abandon_checkpoints`) drains every registration;
 - a durable scope reset (`invalidate_scope`, on both of the writer's passes)
   removes the scope's entries, subsumed pages included, and also extracts that
   scope's share of the carry-forward slot, so debt rescued by a sweep reaches
@@ -2794,8 +2735,8 @@ start a new drive or load a replacement account. Its low-level refused
 re-admission remains a partition failure, distinct from drive-start refusal.
 
 **Which receivers can still acknowledge a page is tracked per receiver.** A
-`tokio::broadcast` receiver joins at the ring's tail, so it can never take
-delivery of a batch broadcast before it subscribed. A receiver holding
+new numbered receiver starts with an empty queue, so it can receive only
+batches published after it subscribes. A receiver holding
 unacknowledged pages that departs while a replacement is already subscribed
 leaves pages nobody can answer for, and a subscriber count never sees it. So
 `ChangeDelivery` numbers every receiver it hands out, stamps each backfill
@@ -2804,8 +2745,8 @@ receiver's drop retires every entry, and every subsumed page, whose stamp is at
 or beyond the lowest live number (`PendingCoverage::receiver_departed`, which
 removes the departing number and sweeps against the ledger's own live set in
 one ledger transition). The retirement
-carries the pages' debt forward exactly as a lag does, in the same ledger
-transition that removes the entries, and announces the same
+carries the pages' debt forward in the same ledger transition that removes
+the entries, and announces a
 `ChangeStreamLagged` warning on the stream. A page registered but not yet sent
 is never swept, since a receiver subscribing in that window really does receive
 it. One mutex orders a send with its stamp, a subscribe with its number, and a
@@ -2844,7 +2785,7 @@ re-checks that the incarnation it is about to walk is still live.
 Pinned by `tests/backfill_lane_flow_control.rs` (the stall at the bound on pages
 held UNREAD, the release a single read buys and the further release an
 acknowledgement of that same page does NOT buy, live
-changes on a one-permit budget, no loss or duplication through an 8-slot ring, a
+changes on a one-permit budget, no loss or duplication through an eight-slot queue, a
 completed walk not stranding admission, the eager-acker bound-of-one walk,
 detach while parked, the receiver replaced while parked, the retained receiver
 seeing `Closed`, and the live driver's refusal of a backfill checkpoint), the
@@ -2878,12 +2819,10 @@ durable completion marker, or a durable resume position, over pages nobody
 received. A receiver that departs holding unacknowledged pages strands them -
 read or unread alike, since the sweep does not consult the receipt bit: freeing
 lane capacity and answering for a page are different questions -
-because its replacement joined at the ring's tail. Left alone, the walk
+because its replacement joined with an empty queue. Left alone, the walk
 completes, the replacement acknowledges the completion marker in good faith,
 and every later attach answers `Skip` with the stranded pages never offered
-again. The guarantee holds for one acknowledging receiver under the contract
-above, and it costs re-walks in the direction that is safe: under-reporting
-coverage re-walks, over-reporting it loses objects nobody sees again.
+again. The engine re-walks to ensure those objects are offered again.
 
 **The guarantee ends where the attachment does.** A page delivered but
 unacknowledged at `detach` is the consumer's to have persisted or to forfeit,
@@ -2938,10 +2877,9 @@ departure sweep that used to wake such a waiter by accident is inert.
 
 **Every page that reaches nobody is recorded, per scope.** `PendingCoverage`
 keeps a monotonic undelivered counter keyed by scope
-(`undelivered_watermark`, bumped by `note_undelivered_publication`). Three
-paths feed it: the runner's send that reached only the sentinel receiver, the
-receiver-drop sweep (`receiver_departed`, attributing each retired entry
-through its own lane), and a lag abandonment (`abandon_checkpoints`). The last two judge one
+(`undelivered_watermark`, bumped by `note_undelivered_publication`). Two paths feed it: a send reaching no numbered receiver and the departure
+sweep (`receiver_departed`, attributing each retired entry through its own
+lane). The sweep judges one
 page at a time and count only pages that were actually sent, since a survivor
 can be unsent while the pages folded into it were delivered, and an unsent
 page is about to reach whoever subscribes next. Keyed by scope rather than
@@ -3200,8 +3138,7 @@ withheld marker not abandoning the account's other scopes, the runner's own
 sentinel-only recording, the ack-time refusal reopening the incarnation and
 the next attach, the loss with no walk running settled by detach, the detach
 between a loss and the walk's end, the page acknowledgement replayed across a
-detach, the walk-end drain deleting only its own scope's rows, and pages lost
-to a lag withholding the marker. Pinned at the writer in `engine/tests.rs` by
+detach, the walk-end drain deleting only its own scope's rows, and observer overflow during a walk that completes on its first pass. Pinned at the writer in `engine/tests.rs` by
 the discard fence, its confinement to the backfill lane, the marker retried
 after a store failure and after a loss, the marker replayed after reattach in
 both directions, the failed and the ceilinged discard leaving the request
@@ -3233,16 +3170,11 @@ consumer-acked pages.
 Populating it from `drive_changes_stream` looks obvious and is
 wrong, for two independent reasons:
 
-- **Broadcasting is not receiving.** The per-account channel is a
-  `tokio::broadcast`. The slot's sentinel receiver makes `send`
-  report success with no consumer attached, a subscriber that
-  attaches later starts at the ring's tail, and a lagging
-  subscriber has values overwritten out from under it. `ChangesReceiver`
-  surfaces the skipped count but the crate still cannot replay those
-  entries. Recording on `send`
-  records ids the consumer will never see, and suppressing the
-  inventory copy of one of those loses that object for the session,
-  since the in-memory cursor has already advanced.
+- **Publication is not receipt.** With no numbered reader a live batch
+  can still reach the observer ring. Even if a numbered reader was present,
+  it can depart before applying the batch, and its replacement starts with
+  an empty queue. Recording on publication could suppress the inventory
+  copy of an object the consumer never applied.
 - **Selection and publication are separate operations.** The runner
   decides to keep an entry and broadcasts it later; the live feed
   records and broadcasts separately. These are distinct spawned
@@ -4642,14 +4574,11 @@ one of them:
   the consumer learns of a failed write from `ack`'s own
   `Result`. Leaving it pending instead would wedge every later
   `pause` / `checkpoint_now` on the account for the process lifetime.
-- Receiver loss: a numbered receiver's departure (`ChangeDelivery::depart`)
-  retires every published backfill batch no remaining receiver can
-  reach, and a numbered receiver that lags past the ring abandons every
-  outstanding registration (`abandon_pending_checkpoints`), so a
-  delivered page whose acknowledger went away stops gating waiters too.
-  Both also disturb every open establishment window (see the ESTABLISHMENT
-  WINDOW rules below), voiding its change publications. Neither judges an
-  ordinary live change batch.
+- Receiver departure (`ChangeDelivery::depart`) retires published backfill
+  batches no remaining receiver can reach, releasing their boundary waits.
+  It also disturbs open establishment windows and voids their change
+  publications. Ordinary live change publications outside those windows
+  are outside the departure sweep.
 - Supersession: a newer broadcast on the same LANE replaces the older
   one, folding its coverage claim in. A lane is one scope's changes
   stream, or one backfill partition of one scope. The shared per-scope
@@ -5035,7 +4964,7 @@ acknowledgement of a write that failed replays from its receipt; it is never
 reported already persisted for a checkpoint no store accepted.
 
 Checkpoint registration, its coverage claim, boundary gating, supersession,
-lag abandonment, retirement, and claim consumption are owned by that one
+retirement and claim consumption are owned by that one
 ledger, under one lock. The whole registration transition - carry-forward,
 supersession lookup, removal, folding, and insertion of the survivor and its
 boundary - is atomic, because two backfill partitions of one scope are in flight
@@ -5651,8 +5580,8 @@ the registration cap is counted as lost, because the departure sweep can no
 longer see it. `BackfillScan::begin_walk` re-checks the previous attempt's
 baseline, so a loss landing between selection and the next walk restarts that
 walk from scratch rather than becoming its baseline. A loss recorded while the
-writer awaits the store, after its check, is the one-acknowledger contract
-window ruled for the completion marker: the walk's discard removes the row, but
+writer awaits the store, after its check, is handled by the completion
+marker discard: the walk's discard removes the row, but
 the proof stands. Pinned by `a_walk_that_lost_a_page_neither_writes_its_row_nor_proves`,
 `a_fold_across_walk_watermarks_keeps_debt_and_drops_proof`,
 `an_evicted_backfill_page_counts_as_lost`,
@@ -5665,14 +5594,11 @@ cursor, which a proof check alone would not withhold. It runs inside an
 ESTABLISHMENT WINDOW instead (`cursor::establishment`, held with the fences on
 `PendingCoverage`). The walk opens it after its lineage decision and before its
 first send; opening over an undisturbed, unconfirmed window extends it back
-over the previous attempt. Any numbered receiver's departure and any controlled
-receiver's lag (even one that abandoned nothing) while a window is open
+over the previous attempt. Any numbered receiver's departure while a window is open
 DISTURBS it, in one ledger transition: every change publication of the scope
 from the window's opening up to then becomes void, and its outstanding change
 registrations are retired with their debt carried, so none can fold into a
-later token. A receiver joining is not a disturbance: the receiver holding the
-prefix is still live, and two live acknowledgers are outside the
-one-acknowledger contract. Then:
+later token. Joining leaves the receiver holding the prefix in place. Then:
 
 - a change registration of a disturbed scope is refused before the mint: the
   walk answers `FusionOutcome::Undelivered` (the owner retries), and an
@@ -5699,12 +5625,9 @@ one-acknowledger contract. Then:
   sole consumer that acknowledges `Done` and then drops its receiver during a
   detach keeps the position (once the writer settles the request) instead of
   paying the next attachment a re-walk. Its retired claim is answered from the
-  receipt or the folded watermark. Under the one-acknowledger contract only an
-  acknowledgement submitted after the departure can be a successor's past a
-  prefix the departed receiver held; admission carries no receiver identity,
-  so a replacement that acknowledges while the previous acknowledger is still
-  live is outside that contract and is admitted. Each request is judged on its
-  own, so a retry submitted later is judged again. An admitted acknowledgement
+  receipt or the folded watermark. Admission carries no receiver identity.
+  Overlapping numbered receivers that acknowledge certify the prefix in one
+  shared consumer state. Each retry is judged at its own submission. An admitted acknowledgement
   answered `AlreadyPersisted` (a later row landed first, its own exact cursor
   possibly never) is remembered as landed, so its retry gets the same answer;
   a void publication can therefore now be written or answered durable when the
@@ -5717,8 +5640,7 @@ one-acknowledger contract. Then:
 - the window closes only when a change row numbered at or above the walk's
   terminal `Done` is durably written undisturbed. An intermediate page's row
   certifies only its own prefix. A void publication whose write landed anyway
-  (the disturbance closed while it awaited the store, the ruled
-  one-acknowledger window) is remembered, so a retry is answered durable as
+  (the disturbance landed while the write was pending) is remembered, so a retry is answered durable as
   before;
 - a reset, lineage begin or account reset clears the scope's state.
 
@@ -5742,8 +5664,7 @@ and the void window still blocks its acknowledgements. Pinned by
 `a_drive_starting_on_a_voided_window_restarts_without_polling`,
 `another_scopes_disturbance_leaves_the_drive_running`,
 `a_receiver_departing_mid_walk_voids_the_establishment`,
-`a_lag_after_done_voids_its_acknowledgement`,
-`a_departure_before_the_terminal_row_voids_it`,
+`a_departure_after_done_voids_its_acknowledgement`,
 `an_undisturbed_walk_commits_and_is_then_confirmed`,
 `a_void_write_that_landed_is_not_void_on_retry` and the
 `cursor::establishment` tests. An ordinary live change batch has the same
@@ -6899,7 +6820,7 @@ outside the error model (advisory only, never aborts streams).
 
 `delivery` owns the consumer output port independently of polling. Backfill,
 repair, live changes and push publish through the same gate. Its receiver
-numbering, publication stamps, departure sweeps and lag treatment retain one
+numbering, admission, publication stamps and departure sweeps share one
 lock and one publication ledger. `multiplexer::lifecycle::LifecycleWorker`
 owns lifecycle observation; the multiplexer holds its abort-on-drop guard so
 extracting the worker does not let a blocked reopen send survive teardown.
@@ -7133,7 +7054,8 @@ no in-engine caller - teardown pulses the slot's
 `PendingCoverage::wake_capacity` directly, having the coverage and no gate - and
 is kept as published surface rather than removed, the same standing as
 `SyncControl::record_checkpoint`. `ChangeDelivery` is public from `delivery`
-(`new`, `observe`, `publish_backfill`, `subscribe`, `min_live`).
+(`new`, `with_numbered_capacity`, `reserve`, `observe`, `publish_backfill`,
+`subscribe`, `min_live`).
 `PendingCoverage` is the sole name for the publication ledger; the `Publications`
 alias is removed. Its guarded state separates `Claims` (pending claims,
 carry-forward and persisted/folded watermarks), `RingCharge` (boundary entries
@@ -7291,13 +7213,12 @@ requests remain outstanding. Terminal inventory debt store refusals are logged;
 writer departure during that diagnostic wait is ordinary teardown.
 
 `PendingCoverage` owns the single live numbered-receiver set. `ChangeDelivery`
-queries it for subscriber admission, delivery and departure sweeps instead of
-mirroring membership. `subscribe` requires an `Arc<PendingCoverage>`; the first
+queries it for subscriber admission and departure sweeps. The delivery lock
+keeps the numbered queue handles in step with that membership. `subscribe` requires an `Arc<PendingCoverage>`; the first
 numbered subscription binds the ledger and later subscriptions must use that
 same Arc. A `control` passed alongside must publish to that same ledger; one
-over another ledger is refused before anything is bound, since its lag would
-abandon a different ledger from the one the receiver's receipts and departure
-use. Unnumbered observers remain available through `observe`. The delivery
+over another ledger is refused before binding. Departure wakes must reach the
+same control that waits on the receiver's ledger. Unnumbered observers remain available through `observe`. The delivery
 lock still orders subscribe, send/stamp and departure, with delivery-to-coverage
 lock order. Receivers retain a weak delivery handle so they cannot keep the
 broadcast sender alive after detach; the ledger retains only the bound gate's
@@ -7343,7 +7264,7 @@ holds and the cumulative wait allowance.
 `MultiplexerEvent::scope` and `MultiplexerEvent::unacked` use the published
 `EventScope::{Account, Cursor(CursorScope)}`, also re-exported at the crate root.
 `Account` means attachment-wide status: lifecycle termination, account restart
-exhaustion, campaign and passthrough diagnostics, push status, receiver lag and
+exhaustion, campaign and passthrough diagnostics, push status, observer lag and
 retirement. `Cursor(scope)` names an actual cursor for changes, inventory,
 backfill, repair and scoped recovery. In particular,
 `Cursor(CursorScope::Account)` is a real account cursor and is distinct from
@@ -7528,9 +7449,10 @@ may carry no delta because the replacement snapshot is not available yet.
 Bandwidth control watches and snapshots carry `Option<BandwidthCap>` throughout;
 only application to the shared net budget extracts the positive numeric rate.
 
-Delivery owns its broadcast sender in the subscriber mutex. `ChangeDelivery::close`
-synchronously takes that sender, so retained delivery or slot Arcs cannot keep
-it open. Existing receivers drain buffered events before observing closure;
+Delivery owns the observer broadcast sender and numbered queue handles in the
+subscriber mutex. `ChangeDelivery::close` drops those senders and closes the
+capacity gate, waking parked producers. Existing receivers drain buffered
+events before observing closure;
 subscriptions after close are immediately closed and sends reach nobody.
 Detach calls it exactly once, in `DetachingAccount::begin`, after
 `begin_teardown` makes the departure sweep inert and before `SyncControl::stop`
@@ -7749,13 +7671,12 @@ when advice carries no hint. The lane takes the maximum of this delay and its
 consecutive-failure reconnect backoff, rather than sleeping twice. Users expect
 a disconnected transport to retry with pacing even without a provider hint.
 
-`ChangeDelivery::publish_unacked` returns `UnackedPublication`: `Refused` for
-checkpoint or publication evidence, `NoReceivers` for an empty broadcast, or
-`Published(count)` for broadcast acceptance. The count does not certify numbered
-receiver delivery. Refusal still logs and sends nothing. Warning, termination,
-push status and checkpoint-free barrier callers intentionally discard the
-outcome: these advisory events cannot carry acknowledgement evidence and never
-advance a cursor or complete a barrier walk based on broadcast acceptance.
+`ChangeDelivery::publish_unacked` accepts advisory events. It returns
+`Refused` for data or acknowledgement evidence, `NoReceivers` if neither
+transport accepted the event, or `Published(count)` for advisory acceptance
+across both transports, including the broadcast sentinel. Warning,
+termination and push status callers can discard the count. Checkpoint-free
+barrier pages use reserved data delivery.
 
 ## Direct-call scope recovery and inventory warning ordering
 

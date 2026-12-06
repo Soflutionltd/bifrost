@@ -666,15 +666,21 @@ async fn spawn_scope_poll_inner(
                     }
                     let acc_arc = &admitted.incarnation;
                     let acc: &dyn Account = acc_arc.as_ref().as_ref();
-                    let outcome = drive_changes_stream(
+                    let outcome = crate::multiplexer::changes::drive_changes_stream_admitted(
                         acc,
                         scope,
                         cursor,
                         drive_cursors,
                         delivery,
                         boundary,
-                        Some(control),
+                        Some(control.clone()),
                         Some(registry_generation),
+                            Some(crate::engine::drive_start::StreamAdmission {
+                                scheduler: &scheduler,
+                                account_id: &account_id,
+                                control: &control,
+                                permit: Some(admitted.permit),
+                            }),
                     )
                     .await;
                     // Read the post-drive cursor while the lease is still

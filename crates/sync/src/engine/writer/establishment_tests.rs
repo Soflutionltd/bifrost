@@ -1,5 +1,5 @@
 //! An inventory-fusion walk's change positions are durable only when no
-//! numbered receiver departed and no controlled receiver lagged while the walk's
+//! numbered receiver departed while the walk's
 //! prefix was in flight (`cursor::establishment`).
 
 use super::acknowledge::{AckPersistOutcome, persist_ack_request};
@@ -84,15 +84,13 @@ async fn acknowledge(
     .expect("the acknowledgement is honoured")
 }
 
-/// The acknowledging receiver lagged over a checkpoint-free page of the walk
-/// after `Done` was sent, then read the retained `Done`. The lag abandoned the
-/// registration, but its receipt would still resolve, commit the cursor past
-/// the lost page and discharge the debt with the walk's proof. Neither lands.
+/// A numbered reader departs after Done was sent. Its replacement cannot
+/// certify the prefix, advance the durable cursor or discharge the walk's debt.
 ///
 /// Ablation: removing the `establishment_void` arm from `persist_ack_request`
 /// commits the row and discharges the debt.
 #[tokio::test]
-async fn a_lag_after_done_voids_its_acknowledgement() {
+async fn a_departure_after_done_voids_its_acknowledgement() {
     let account = AccountId("acct".into());
     let store = Arc::new(
         FencedStore::claim(
@@ -102,7 +100,7 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
         .await
         .expect("claim"),
     );
-    let coverage = PendingCoverage::new();
+    let coverage = departing_receivers();
     let mut ledger = owed_ledger();
     let generation = store
         .read_change_lane(&account, &scope())
@@ -110,7 +108,7 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
         .expect("read authority")
         .generation;
     let publication = terminal(&coverage, generation);
-    coverage.abandon_checkpoints();
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
 
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication).await;
     assert_eq!(
@@ -149,40 +147,9 @@ async fn a_lag_after_done_voids_its_acknowledgement() {
                 PendingCoverage::initial_fence(),
                 None,
                 &crate::cursor::coverage::LineageClaim::Announcing(None),
+                false,
             )
             .is_err()
-    );
-}
-
-/// A numbered receiver that held part of the prefix departs before `Done` is
-/// acknowledged: same answer.
-#[tokio::test]
-async fn a_departure_before_the_terminal_row_voids_it() {
-    let account = AccountId("acct".into());
-    let store = Arc::new(
-        FencedStore::claim(
-            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
-            &account,
-        )
-        .await
-        .expect("claim"),
-    );
-    let coverage = PendingCoverage::new();
-    coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(0));
-    coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(1));
-    let mut ledger = owed_ledger();
-    let generation = store
-        .read_change_lane(&account, &scope())
-        .await
-        .expect("read authority")
-        .generation;
-    let publication = terminal(&coverage, generation);
-    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
-
-    let outcome = acknowledge(&store, &coverage, &mut ledger, publication).await;
-    assert_eq!(
-        outcome,
-        AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole)
     );
 }
 
@@ -200,7 +167,7 @@ async fn an_undisturbed_walk_commits_and_is_then_confirmed() {
         .await
         .expect("claim"),
     );
-    let coverage = PendingCoverage::new();
+    let coverage = departing_receivers();
     let mut ledger = owed_ledger();
     let generation = store
         .read_change_lane(&account, &scope())
@@ -212,7 +179,7 @@ async fn an_undisturbed_walk_commits_and_is_then_confirmed() {
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication.clone()).await;
     assert_eq!(outcome, AckPersistOutcome::Committed(None));
     coverage.settle_checkpoint(publication.clone(), &done());
-    coverage.abandon_checkpoints();
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
     assert!(!coverage.establishment_void(&publication));
     assert!(!coverage.establishment_disturbed(&scope()));
 }
@@ -411,9 +378,9 @@ async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
 /// store write was pending) is answered durable when retried, as it first was.
 #[test]
 fn a_void_write_that_landed_is_not_void_on_retry() {
-    let coverage = PendingCoverage::new();
+    let coverage = departing_receivers();
     let publication = terminal(&coverage, crate::LaneGeneration::default());
-    coverage.abandon_checkpoints();
+    coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
     assert!(coverage.establishment_void(&publication));
     coverage.settle_checkpoint(publication.clone(), &done());
     assert!(!coverage.establishment_void(&publication));

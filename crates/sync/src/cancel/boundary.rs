@@ -257,6 +257,20 @@ impl BoundaryView {
         *self.rx.borrow()
     }
 
+    /// Interrupt a producer that is waiting before admitting a publication.
+    pub(crate) async fn publication_interrupted(&mut self) -> crate::Error {
+        loop {
+            match self.peek() {
+                BoundaryRequest::Pause => return crate::Error::Paused,
+                BoundaryRequest::Stop => return crate::Error::ShuttingDown,
+                BoundaryRequest::Run | BoundaryRequest::CheckpointNow => {}
+            }
+            if self.changed().await.is_none() {
+                return crate::Error::ShuttingDown;
+            }
+        }
+    }
+
     /// Park until the request changes. Returns the new request or
     /// `None` if every sender has dropped (engine teardown).
     pub async fn changed(&mut self) -> Option<BoundaryRequest> {

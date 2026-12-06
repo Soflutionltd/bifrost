@@ -174,6 +174,7 @@ pub async fn run_repair_pass(
         writer_tx,
         max_requests,
         None,
+        None,
     )
     .await
 }
@@ -188,12 +189,20 @@ pub(crate) async fn run_repair_pass_observed(
     writer_tx: &crate::engine::writer::WriterHandle,
     max_requests: usize,
     observe: Option<&(dyn Fn(&bifrost_types::AccountError) + Sync)>,
+    admission: Option<(crate::scheduler::BudgetPermit, &crate::SyncControl)>,
 ) -> Result<usize, Error> {
     let planned = plan_requests(ledger, max_requests);
     if planned.is_empty() {
         return Ok(0);
     }
 
+    let coverage = writer_tx.publication_ledger();
+    let fences = planned
+        .iter()
+        .filter_map(|request| {
+            coverage.map(|coverage| (request.scope.clone(), coverage.scope_fence(&request.scope)))
+        })
+        .collect::<HashMap<_, _>>();
     let mut outstanding: HashMap<RepairAttemptId, PlannedRequest> = planned
         .iter()
         .map(|planned| (planned.request.attempt, planned.clone()))
@@ -342,6 +351,11 @@ pub(crate) async fn run_repair_pass_observed(
         }
     }
 
+    // All provider work is complete. The remaining fan-out and writer work
+    // needs no wire admission, even if a numbered reader stalls.
+    drop(stream);
+    let control = admission.map(|(_, control)| control);
+
     // Requests the account never answered. A LOCAL deferral: the engine records
     // that an attempt happened and produced nothing, without claiming the
     // account reached any conclusion about it.
@@ -387,11 +401,32 @@ pub(crate) async fn run_repair_pass_observed(
         // The writer mints, broadcasts and parks in one turn (see
         // `publish_recovered`), so the pass never holds a token the consumer
         // can acknowledge before the resolutions it pairs with are parked.
-        let publication = delivery.map(|delivery| RepairPublication {
-            delivery: Arc::clone(delivery),
-            scope,
-            ids,
-        });
+        let publication = match delivery.filter(|_| !ids.is_empty()) {
+            Some(delivery) => {
+                let fence = fences.get(&scope).copied();
+                let (_standalone_boundary, standalone_view) = crate::cancel::Boundary::new();
+                let mut boundary =
+                    control.map_or(standalone_view, crate::SyncControl::drive_boundary);
+                let reservation = delivery
+                    .reserve_until(
+                        &mut boundary,
+                        coverage
+                            .zip(fence)
+                            .map(|(coverage, fence)| (coverage, &scope, fence)),
+                        None,
+                        || {},
+                    )
+                    .await?;
+                Some(RepairPublication {
+                    reservation,
+                    scope,
+                    ids,
+                    fence,
+                    boundary: control.map(crate::SyncControl::drive_boundary),
+                })
+            }
+            None => None,
+        };
         resolved += writer_tx.apply_repair(resolutions, publication).await?;
     }
     Ok(resolved)
@@ -524,7 +559,9 @@ fn validate_object_recovery(
 /// One scope's recovered ids, handed to the writer to publish.
 #[derive(Debug)]
 pub(crate) struct RepairPublication {
-    pub(crate) delivery: Arc<ChangeDelivery>,
+    pub(crate) reservation: crate::delivery::DeliveryReservation,
+    pub(crate) fence: Option<crate::cursor::ScopeFence>,
+    pub(crate) boundary: Option<crate::cancel::BoundaryView>,
     pub(crate) scope: CursorScope,
     pub(crate) ids: Vec<bifrost_types::ObjectId>,
 }
@@ -557,15 +594,15 @@ pub(crate) struct RepairPublication {
 /// spending the obligations' repair budget on a wiring fault would leave them
 /// unavailable to automatic repair once the wiring is fixed.
 pub(crate) fn publish_recovered(
-    delivery: &ChangeDelivery,
+    admission: crate::delivery::DeliveryAdmission<'_>,
     coverage: &crate::cursor::PendingCoverage,
     scope: &CursorScope,
     recovered: &[bifrost_types::ObjectId],
+    fence: Option<crate::cursor::ScopeFence>,
 ) -> Result<Option<crate::cursor::AckToken>, crate::Error> {
     if recovered.is_empty() {
         return Ok(None);
     }
-    let scope = scope.clone();
     let changes: Vec<Change> = crate::inventory_walk::created(recovered).collect();
     // Carries no coverage report: a repair proves things about specific
     // obligations, not about a region of an enumeration, so it must not touch
@@ -580,12 +617,33 @@ pub(crate) fn publish_recovered(
         checkpoint: None,
     };
     let event = MultiplexerEvent {
-        scope: EventScope::Cursor(scope),
+        scope: EventScope::Cursor(scope.clone()),
         event: Arc::new(SyncEvent::Batch(batch)),
         checkpoint: None,
         publication: Some(publication.clone()),
     };
-    match delivery.publish_acknowledgeable_on(event, coverage) {
+    let sent = match fence {
+        Some(fence) => match admission.publish_inventory_if_fence(
+            event,
+            coverage,
+            scope,
+            fence,
+            &crate::cursor::coverage::LineageClaim::Current,
+            None,
+        ) {
+            crate::delivery::FencedSend::Sent(true) => crate::delivery::LedgerPublish::Delivered,
+            crate::delivery::FencedSend::Sent(false) => crate::delivery::LedgerPublish::Undelivered,
+            crate::delivery::FencedSend::LedgerMismatch => {
+                crate::delivery::LedgerPublish::LedgerMismatch
+            }
+            crate::delivery::FencedSend::Refused | crate::delivery::FencedSend::Closed => {
+                coverage.retire(publication);
+                return Err(Error::Superseded);
+            }
+        },
+        None => admission.publish_acknowledgeable_on(event, coverage),
+    };
+    match sent {
         crate::delivery::LedgerPublish::Delivered => Ok(Some(publication)),
         crate::delivery::LedgerPublish::Undelivered => {
             // No numbered receiver can acknowledge it, so nothing may be

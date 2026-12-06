@@ -81,6 +81,10 @@ impl Harness {
     /// A store holding the G-era rows a consumer could have built on: lineage
     /// L1 at G, a G cursor and a completed backfill.
     async fn seeded() -> (Self, ScopeLineage) {
+        Self::seeded_with_capacity(64).await
+    }
+
+    async fn seeded_with_capacity(capacity: usize) -> (Self, ScopeLineage) {
         let account = bifrost_types::AccountId("lineage".into());
         let store = Arc::new(InMemoryCheckpointStore::new());
         let l1 = ScopeLineage {
@@ -114,10 +118,14 @@ impl Harness {
             .put_backfill(&account, fence, completion_row())
             .await
             .expect("seed completion");
-        (Self::over(account, store).await, l1)
+        (Self::over(account, store, capacity).await, l1)
     }
 
-    async fn over(account: bifrost_types::AccountId, store: Arc<InMemoryCheckpointStore>) -> Self {
+    async fn over(
+        account: bifrost_types::AccountId,
+        store: Arc<InMemoryCheckpointStore>,
+        capacity: usize,
+    ) -> Self {
         let coverage = Arc::new(crate::cursor::PendingCoverage::new());
         let (boundary, view) = crate::cancel::Boundary::new();
         let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
@@ -144,7 +152,7 @@ impl Harness {
             rx,
         ));
         let (broadcast, _) = tokio::sync::broadcast::channel(64);
-        let delivery = Arc::new(ChangeDelivery::new(broadcast));
+        let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(broadcast, capacity));
         let receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
         Self {
             account,
@@ -239,7 +247,7 @@ fn announced(event: &MultiplexerEvent) -> Option<IdentityGeneration> {
 /// through the token wire - is refused and restores nothing.
 #[tokio::test]
 async fn an_empty_renumbered_folder_announces_its_generation_and_retires_the_old_lineage() {
-    let (mut h, l1) = Harness::seeded().await;
+    let (mut h, l1) = Harness::seeded_with_capacity(1).await;
     let held = h.live_receipt(b"G2").await;
     let keys = crate::cursor::AckKeyring::single(crate::cursor::AckKey::new(1, [7; 32]));
     let persisted = crate::cursor::encode_ack_token(&held, &keys);
@@ -1330,7 +1338,7 @@ async fn the_public_page_door_refuses_a_checkpoint_of_another_scope() {
 /// to take the delivery lock the send holds.
 #[tokio::test]
 async fn a_live_done_checkpoint_follows_its_announcement() {
-    let (mut h, _) = Harness::seeded().await;
+    let (mut h, _) = Harness::seeded_with_capacity(1).await;
     h.writer.load_lineage(scope()).await.expect("lineage read");
     let mut account = crate::test_common::StubAccount::new(vec![scope()]);
     account.cursor_identity = Some(classify);

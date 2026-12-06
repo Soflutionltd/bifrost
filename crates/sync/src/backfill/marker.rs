@@ -223,7 +223,18 @@ pub(crate) async fn emit_backfill_complete(
         checkpoint: Some(expected),
         publication: None,
     };
-    if !publisher.publish_marker(event, undelivered_before, fence_at_walk_start) {
+    let reservation = match publisher
+        .reserve_page(scope, fence_at_walk_start, || {})
+        .await
+    {
+        Ok(reservation) => reservation,
+        Err(crate::Error::ShuttingDown) => return MarkerOutcome::ShuttingDown,
+        Err(_) => return MarkerOutcome::Withheld,
+    };
+    if bound.coverage().undelivered_watermark(scope) != undelivered_before {
+        return MarkerOutcome::Withheld;
+    }
+    if !publisher.publish_marker(reservation, event, undelivered_before, fence_at_walk_start) {
         // `publish_marker` answers false both for a fence refusal at the mint
         // and for a marker that reached no receiver. A fence that no longer
         // equals the walk's is the refusal (the fence only moves forward, so

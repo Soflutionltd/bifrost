@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+mod queue;
+use queue::{NumberedQueues, QueueReader, QueuedPublication};
+
 /// Whether an event concerns the whole attachment or one real cursor.
 /// An account cursor is distinct from attachment-wide engine diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -71,38 +74,17 @@ impl MultiplexerEvent {
     }
 }
 
-/// Consumer-facing receiver that turns broadcast ring overflow into an
-/// observable event. The overwritten batches cannot be replayed in-session,
-/// but loss is never presented as an ordinary successful receive.
+/// A numbered change receiver or a best-effort observer.
 ///
-/// The receiver also owns the recovery half of a lag. Batches destroyed by
-/// ring overflow had their checkpoints registered as expected before the
-/// send, and only a consumer ack retires such a registration - so a lag
-/// that merely warned would leave `pause` and `checkpoint_now` waiting for
-/// acks the consumer can no longer produce. Surfacing lag without doing
-/// this would convert in-session data loss into a permanent hang. The
-/// receiver therefore abandons the account's outstanding registrations at
-/// the moment it observes the gap, and reports the count in the warning.
-///
-/// # Two roles, two constructors
-///
-/// A NUMBERED receiver ([`ChangeDelivery::subscribe`], handed out by
-/// `SyncEngine::account_changes_stream`) is one that may acknowledge. It counts
-/// for the subscriber gate, its reads hold and release the backfill bound, its
-/// departure is swept, and its lag abandons the account's registrations.
-///
-/// An OBSERVER ([`ChangeDelivery::observe`], handed out by
-/// `SyncEngine::account_changes_observer`) never acknowledges and the engine
-/// never waits on it: it counts for nothing, its reads free nothing, its
-/// departure is unremarkable, and its lag is a warning to itself alone. It
-/// carries no control handle and no coverage handle, which is what makes each
-/// of those true without a per-path check on the receiver's kind.
+/// Numbered subscriptions receive data through bounded queues and participate
+/// in receipt and departure accounting. Data producers wait for the slowest
+/// eligible reader. Observers read the broadcast ring and get a local
+/// `ChangeStreamLagged` warning when it overwrites unread events.
 pub struct ChangesReceiver {
-    /// `Option` only so `Drop` can hand the underlying receiver to
-    /// [`ChangeDelivery::depart`], which destroys it under the delivery lock
-    /// before deciding what is still reachable. `Some` for the whole of a
-    /// receiver's usable life.
+    /// Observers use the broadcast receiver. Numbered subscriptions use the queue.
+    /// Drop takes the active transport to unregister it under the delivery lock.
     inner: Option<broadcast::Receiver<MultiplexerEvent>>,
+    numbered: Option<QueueReader>,
     control: Option<crate::control::SyncControl>,
     /// This receiver's number and the account's delivery gate, so its DEPARTURE
     /// is observable.
@@ -120,7 +102,7 @@ pub struct ChangesReceiver {
     /// left to sweep.
     subscription: Option<(std::sync::Weak<ChangeDelivery>, ReceiverSequence)>,
     /// The account's publication ledger, which is also its backfill capacity
-    /// ledger. Needed on the lag and drop paths.
+    /// ledger. Used to record numbered receipts.
     coverage: Option<Arc<crate::cursor::PendingCoverage>>,
 }
 
@@ -129,25 +111,21 @@ impl Drop for ChangesReceiver {
         let Some((delivery, seq)) = self.subscription.take() else {
             return;
         };
-        let Some(inner) = self.inner.take() else {
-            return;
-        };
         let Some(delivery) = delivery.upgrade() else {
             // The account is already torn down. Nothing to sweep, nobody to tell.
             return;
         };
         // Destroy, unregister and sweep as one step under the delivery lock.
         // Anything this receiver was the last possible reader of can never be
-        // acknowledged now, so retiring it here carries its debt forward exactly
-        // as a lag does and returns its capacity - a cold-start producer parked
+        // acknowledged now, so retiring it here carries its debt forward
+        // and returns its capacity - a cold-start producer parked
         // behind a consumer that walked away resumes at once instead of stalling
         // for the life of the attachment.
-        let retired = delivery.depart(seq, inner);
+        let retired = delivery.depart(seq, self.numbered.take());
         if retired == 0 {
             return;
         }
-        // Tell whoever is still attached, on the stream, exactly what the lag
-        // path tells them. A log line does not reach a consumer.
+        // Tell whoever is still attached. A log line does not reach a consumer.
         delivery.announce_retirement(retired);
         // Retiring the last outstanding registration can make the account
         // quiescent, and a `pause` or `checkpoint_now` is waiting on the
@@ -167,18 +145,13 @@ impl Drop for ChangesReceiver {
     }
 }
 
-/// The account's change broadcast, plus the numbering that says which live
-/// receivers can still reach a given batch.
+/// The account's numbered change queues and observer broadcast.
 ///
-/// # Why the two are one type
+/// A numbered receiver starts with an empty queue. A publication committed
+/// when `n` numbers had been issued can reach only receivers numbered below
+/// `n`. This lets the departure sweep find batches no reader can still reach.
 ///
-/// `tokio::broadcast` cannot answer "can this receiver still get that batch": it
-/// exposes a COUNT and nothing else. But a receiver joins at the ring's TAIL, so
-/// the question reduces to one the engine can answer if it NUMBERS the receivers
-/// it hands out - a batch broadcast when `n` receivers had ever been issued can
-/// be read only by a receiver numbered below `n`.
-///
-/// A count, or a "has anyone left" epoch, answers correctly only when the
+////// A count, or a "has anyone left" epoch, answers correctly only when the
 /// account passes through zero subscribers, and a consumer replaced by an
 /// OVERLAPPING successor never does: A holds unacknowledged pages, B subscribes,
 /// A drops, the count goes 1 -> 2 -> 1 without reaching zero, and B started
@@ -187,7 +160,7 @@ impl Drop for ChangesReceiver {
 /// # Why one mutex, and what it orders
 ///
 /// The numbering is only exact if a batch's send and its stamp, a receiver's
-/// broadcast subscribe and its number, and a departing receiver's unregister and
+/// queue subscription and its number, and a departing receiver's unregister and
 /// its sweep are each ATOMIC with respect to the others. Three separate defects
 /// came from approximating that:
 ///
@@ -207,8 +180,8 @@ impl Drop for ChangesReceiver {
 /// coverage and never the reverse, because nothing in `PendingCoverage` reaches
 /// back here.
 ///
-/// Live changes do NOT go through [`ChangeDelivery::publish_backfill`]: they
-/// consume no capacity and are never swept, so they are never stamped. A live
+/// Live changes use the shared numbered queue without charging the backfill
+/// lane. Their publications need no backfill departure stamp. A live
 /// publication sent by `PagePublisher` uses the coverage-guarded inventory
 /// send, including checkpoint-free pages whose prefix Done will certify.
 /// So does a live drive with a control, and a repair batch uses the
@@ -228,6 +201,7 @@ impl Drop for ChangesReceiver {
 #[derive(Debug)]
 pub struct ChangeDelivery {
     state: StdMutex<SubscriberState>,
+    queues: NumberedQueues,
 }
 
 /// Whether a caller-built event carries a `Change::MembershipGeneration` of its
@@ -327,6 +301,20 @@ pub(crate) enum PageClaim<'a> {
 }
 
 impl PageClaim<'_> {
+    pub(crate) fn coverage_claim(
+        self,
+        page: &bifrost_types::InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+    ) -> crate::cursor::CoverageClaim {
+        let (report, proves) = match self {
+            Self::Debt => (page, false),
+            Self::Terminal(report) => (report, true),
+            Self::TerminalDebt(report) => (report, false),
+        };
+        let claim = crate::cursor::CoverageClaim::new(report.clone(), generation);
+        if proves { claim } else { claim.debt_only() }
+    }
+
     /// Whether this page ends its walk's window.
     pub(crate) fn closes_window(self) -> bool {
         matches!(self, Self::Terminal(_) | Self::TerminalDebt(_))
@@ -334,6 +322,22 @@ impl PageClaim<'_> {
 }
 
 impl PagePublisher {
+    pub(crate) async fn reserve_page(
+        &self,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        release: impl FnOnce(),
+    ) -> Result<DeliveryReservation, crate::Error> {
+        self.delivery
+            .reserve_until(
+                &mut self.control.drive_boundary(),
+                Some((&self.coverage, scope, fence)),
+                Some(&self.shutdown),
+                release,
+            )
+            .await
+    }
+
     /// Both inventory front ends use this projection and fence-before-forward
     /// rule. The caller supplies only its accepted or minted checkpoint.
     ///
@@ -361,6 +365,7 @@ impl PagePublisher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_inventory<'a>(
         &self,
+        reservation: DeliveryReservation,
         scope: &CursorScope,
         batch: &bifrost_types::InventoryBatch,
         ids: impl IntoIterator<Item = &'a bifrost_types::ObjectId>,
@@ -409,23 +414,14 @@ impl PagePublisher {
         };
         let reached = if checkpoint.is_some() {
             match self.register_and_send(
+                Some(reservation),
                 scope,
                 event,
-                match claim {
-                    PageClaim::Debt => {
-                        crate::cursor::CoverageClaim::new(batch.coverage.clone(), generation)
-                            .debt_only()
-                    }
-                    PageClaim::Terminal(report) => {
-                        crate::cursor::CoverageClaim::new(report.clone(), generation)
-                    }
-                    PageClaim::TerminalDebt(report) => {
-                        crate::cursor::CoverageClaim::new(report.clone(), generation).debt_only()
-                    }
-                },
+                claim.coverage_claim(&batch.coverage, generation),
                 fence,
                 &lineage,
                 walk_watermark,
+                None,
             ) {
                 PagePublish::Sent(reached) => reached,
                 PagePublish::Refused(claim) => return Ok(InventoryPublication::Refused(claim)),
@@ -441,14 +437,19 @@ impl PagePublisher {
             };
             // This page belongs to the prefix Done would certify, even though
             // it has no standalone acknowledgement. Fusion must retry if lost.
-            match self.delivery.publish_inventory_if_fence(
-                event,
-                &self.coverage,
-                scope,
-                fence,
-                &lineage,
-                None,
-            ) {
+            match reservation
+                .admit(|admission| {
+                    admission.publish_inventory_if_fence(
+                        event,
+                        &self.coverage,
+                        scope,
+                        fence,
+                        &lineage,
+                        None,
+                    )
+                })
+                .unwrap_or(FencedSend::Closed)
+            {
                 FencedSend::Sent(reached) => reached,
                 FencedSend::Closed => false,
                 FencedSend::Refused => return Ok(InventoryPublication::Refused(empty)),
@@ -518,6 +519,7 @@ impl PagePublisher {
 
     pub(crate) fn publish_marker(
         &self,
+        reservation: DeliveryReservation,
         mut event: MultiplexerEvent,
         watermark: crate::cursor::UndeliveredMark,
         fence: crate::cursor::ScopeFence,
@@ -539,31 +541,35 @@ impl PagePublisher {
         if !self.delivery.claim_ledger(&self.coverage) {
             return false;
         }
-        let Ok(id) = self.control.publish_walk_marker_if_fence(
-            checkpoint,
-            watermark,
-            fence,
-            self.lane_generation,
-        ) else {
-            return false;
-        };
-        event.publication = Some(id.clone());
-        let reached = matches!(
-            self.delivery.publish_inventory_if_fence(
-                event,
-                &self.coverage,
-                &scope,
-                fence,
-                &crate::cursor::coverage::LineageClaim::Current,
-                None,
-            ),
-            FencedSend::Sent(true)
-        );
-        if !reached {
-            self.coverage.note_undelivered_publication(&id);
-            self.control.retire_publication(id);
-        }
-        reached
+        reservation
+            .admit(|admission| {
+                let Ok(id) = self.control.publish_walk_marker_if_fence(
+                    checkpoint,
+                    watermark,
+                    fence,
+                    self.lane_generation,
+                ) else {
+                    return false;
+                };
+                event.publication = Some(id.clone());
+                let reached = matches!(
+                    admission.publish_inventory_if_fence(
+                        event,
+                        &self.coverage,
+                        &scope,
+                        fence,
+                        &crate::cursor::coverage::LineageClaim::Current,
+                        None,
+                    ),
+                    FencedSend::Sent(true)
+                );
+                if !reached {
+                    self.coverage.note_undelivered_publication(&id);
+                    self.control.retire_publication(id);
+                }
+                reached
+            })
+            .unwrap_or(false)
     }
 
     /// Register against the walk's original fence, recheck under the send guard,
@@ -601,6 +607,7 @@ impl PagePublisher {
             claim,
             fence,
             &crate::cursor::coverage::LineageClaim::Announcing(None),
+            None,
         ) {
             PagePublish::Sent(reached) => Ok(reached),
             PagePublish::Refused(claim) | PagePublish::LedgerMismatch(claim) => Err(claim),
@@ -616,20 +623,27 @@ impl PagePublisher {
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
+        reserved: Option<(DeliveryReservation, Option<bifrost_types::Change>)>,
     ) -> PagePublish {
-        self.register_and_send(scope, event, claim, fence, lineage, None)
+        let (reservation, lead) = reserved.map_or((None, None), |(reservation, lead)| {
+            (Some(reservation), lead)
+        });
+        self.register_and_send(reservation, scope, event, claim, fence, lineage, None, lead)
     }
 
     /// [`Self::publish_page_claimed`] with the walk's undelivered watermark
     /// stamped into the receipt (see [`Self::publish_inventory`]).
+    #[allow(clippy::too_many_arguments)]
     fn register_and_send(
         &self,
+        reservation: Option<DeliveryReservation>,
         scope: &CursorScope,
         mut event: MultiplexerEvent,
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
         walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        lead: Option<bifrost_types::Change>,
     ) -> PagePublish {
         let Some(checkpoint) = event.checkpoint.clone() else {
             tracing::error!("refusing page without checkpoint");
@@ -658,55 +672,66 @@ impl PagePublisher {
         if !self.delivery.claim_ledger(&self.coverage) {
             return PagePublish::LedgerMismatch(claim);
         }
+        let terminal = reservation.is_some() && matches!(event.event.as_ref(), SyncEvent::Done(_));
+        let Some(reservation) = reservation.or_else(|| self.delivery.try_reserve()) else {
+            return PagePublish::Refused(claim);
+        };
         let mut claim = claim;
         claim.lane_generation = self.lane_generation;
         let generation = claim.generation;
-        let id = match self.control.publish_checkpoint_if_fence(
-            checkpoint,
-            claim,
-            fence,
-            lineage,
-            walk_watermark,
-        ) {
-            Ok(id) => id,
-            Err(claim) => return PagePublish::Refused(claim),
-        };
-        event.publication = Some(id.clone());
-        let sent = self.delivery.publish_inventory_if_fence(
-            event,
-            &self.coverage,
-            scope,
-            fence,
-            lineage,
-            None,
-        );
-        let reached = sent == FencedSend::Sent(true);
-        if !reached {
-            // Keep the discard even if detach just closed delivery. Closing
-            // delivery does not fence acknowledgements of already sent pages
-            // or prove retained resume rows stop before this unsent page.
-            // Retiring only its receipt cannot establish that proof. Users
-            // expect a replay rather than a resume that could skip messages.
-            // A close landing between the claim and this send is not ordered
-            // against registration, and need not be: a same-stream page this
-            // one folded stays acknowledgeable, and its acknowledgement commits
-            // its own prefix's debt (`ClaimLookup::Folded`), so retiring here
-            // loses only proof, which costs a re-walk.
-            if backfill {
-                self.coverage.note_undelivered_publication(&id);
-            }
-            self.control.retire_publication(id);
-        }
-        if sent == FencedSend::LedgerMismatch {
-            // Retirement carried the claim's debt on this ledger; handing the
-            // claim back as well would record it twice.
-            return PagePublish::LedgerMismatch(crate::cursor::CoverageClaim {
-                lane_generation: None,
-                reports: Vec::new(),
-                generation,
-            });
-        }
-        PagePublish::Sent(reached)
+        let mut claim = Some(claim);
+        reservation
+            .admit(|admission| {
+                let claim = claim.take().expect("admit runs once");
+                let id = match self.control.publish_checkpoint_if_fence(
+                    checkpoint,
+                    claim,
+                    fence,
+                    lineage,
+                    walk_watermark,
+                    terminal,
+                ) {
+                    Ok(id) => id,
+                    Err(claim) => return PagePublish::Refused(claim),
+                };
+                event.publication = Some(id.clone());
+                let sent = admission.publish_inventory_if_fence(
+                    event,
+                    &self.coverage,
+                    scope,
+                    fence,
+                    lineage,
+                    lead,
+                );
+                let reached = sent == FencedSend::Sent(true);
+                if !reached {
+                    // Keep the discard even if detach just closed delivery. Closing
+                    // delivery does not fence acknowledgements of already sent pages
+                    // or prove retained resume rows stop before this unsent page.
+                    // Retiring only its receipt cannot establish that proof. Users
+                    // expect a replay rather than a resume that could skip messages.
+                    // A close landing between the claim and this send is not ordered
+                    // against registration, and need not be: a same-stream page this
+                    // one folded stays acknowledgeable, and its acknowledgement commits
+                    // its own prefix's debt (`ClaimLookup::Folded`), so retiring here
+                    // loses only proof, which costs a re-walk.
+                    if backfill {
+                        self.coverage.note_undelivered_publication(&id);
+                    }
+                    self.control.retire_publication(id);
+                }
+                if sent == FencedSend::LedgerMismatch {
+                    // Retirement carried the claim's debt on this ledger; handing the
+                    // claim back as well would record it twice.
+                    return PagePublish::LedgerMismatch(crate::cursor::CoverageClaim {
+                        lane_generation: None,
+                        reports: Vec::new(),
+                        generation,
+                    });
+                }
+                PagePublish::Sent(reached)
+            })
+            .unwrap_or_else(|| PagePublish::Refused(claim.expect("closed before admission")))
     }
 }
 
@@ -729,6 +754,7 @@ impl ReceiverSequence {
 #[derive(Debug)]
 struct SubscriberState {
     tx: Option<broadcast::Sender<MultiplexerEvent>>,
+    numbered: std::collections::BTreeMap<ReceiverSequence, queue::QueueSender>,
     /// How many consumer receivers this account has ever handed out.
     next: ReceiverSequence,
     /// Bound by the first numbered subscription; this ledger alone owns membership.
@@ -739,6 +765,7 @@ impl Default for SubscriberState {
     fn default() -> Self {
         Self {
             tx: None,
+            numbered: Default::default(),
             next: ReceiverSequence(0),
             coverage: None,
         }
@@ -755,6 +782,27 @@ impl SubscriberState {
             .is_some_and(|bound| !std::ptr::eq(Arc::as_ptr(bound), coverage))
     }
 
+    fn enqueue(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        lead: Option<&MultiplexerEvent>,
+        event: &MultiplexerEvent,
+    ) {
+        if self.numbered.is_empty() {
+            return;
+        }
+        let permit = Arc::new(permit);
+        for sender in self.numbered.values() {
+            sender
+                .send(QueuedPublication::new(
+                    lead.cloned(),
+                    event.clone(),
+                    Arc::clone(&permit),
+                ))
+                .expect("numbered receiver drops under the delivery lock");
+        }
+    }
+
     fn min_live(&self) -> Option<ReceiverSequence> {
         self.coverage
             .as_ref()
@@ -763,23 +811,39 @@ impl SubscriberState {
 }
 
 /// Outcome of a publication that carries no acknowledgement obligation.
-/// Receiver counts are broadcast counts, not proof of numbered delivery.
+/// The count includes observer and sentinel receivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use]
 pub enum UnackedPublication {
-    /// The broadcast accepted the event for this many receivers.
+    /// Delivery accepted the event for this many receivers.
     Published(usize),
-    /// No broadcast receiver was present.
+    /// No receiver accepted the event.
     NoReceivers,
-    /// The event carried checkpoint or publication evidence and was not sent.
+    /// The event carried evidence or data that requires a guarded send.
     Refused,
 }
 
 impl ChangeDelivery {
+    /// Use the default numbered capacity with the supplied observer sender.
     #[must_use]
     pub fn new(tx: broadcast::Sender<MultiplexerEvent>) -> Self {
+        Self::with_numbered_capacity(tx, crate::MultiplexerConfig::default().changes_capacity)
+    }
+
+    /// Use a lossless numbered queue of exactly `capacity` publication units.
+    /// An announcement and the terminal event it precedes share one unit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if capacity is zero or exceeds Tokio's semaphore limit.
+    #[must_use]
+    pub fn with_numbered_capacity(
+        tx: broadcast::Sender<MultiplexerEvent>,
+        capacity: usize,
+    ) -> Self {
         Self {
+            queues: NumberedQueues::new(capacity),
             state: StdMutex::new(SubscriberState {
                 tx: Some(tx),
                 ..SubscriberState::default()
@@ -791,7 +855,10 @@ impl ChangeDelivery {
     /// Buffered events remain readable; subsequent subscriptions are closed.
     /// Call synchronously when detach removes the slot, before worker teardown.
     pub fn close(&self) {
-        self.guard().tx.take();
+        let mut state = self.guard();
+        state.tx.take();
+        state.numbered.clear();
+        self.queues.close();
     }
 
     /// Whether [`Self::close`] has run. A point-in-time read: the fenced send
@@ -816,10 +883,10 @@ impl ChangeDelivery {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Publish data or status that carries no acknowledgement obligation.
-    /// A producer cannot bypass registration by smuggling a checkpoint here.
-    /// Returns refusal, absence of receivers, or broadcast acceptance. Acceptance
-    /// does not certify numbered delivery and cannot justify cursor advancement.
+    /// Publish status that carries no acknowledgement obligation. Advisory
+    /// traffic has a separate bounded allowance at numbered receivers.
+    /// Data requires a reserved publication.
+    /// Acceptance cannot justify cursor advancement.
     pub fn publish_unacked(&self, event: MultiplexerEvent) -> UnackedPublication {
         let payload_unacked = match event.event.as_ref() {
             SyncEvent::Batch(batch) => batch.checkpoint.is_none(),
@@ -834,13 +901,52 @@ impl ChangeDelivery {
         if carries_retirement(&event) {
             return UnackedPublication::Refused;
         }
+        self.send_unacked(&self.guard(), event)
+    }
+
+    pub(crate) fn publish_status_if_fence(
+        &self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+    ) -> bool {
         let state = self.guard();
+        state.tx.is_some()
+            && !state.bound_elsewhere(coverage)
+            && coverage
+                .with_scope_fence(scope, fence, None, lineage, || {
+                    self.send_unacked(&state, event)
+                })
+                .is_some()
+    }
+
+    fn send_unacked(&self, state: &SubscriberState, event: MultiplexerEvent) -> UnackedPublication {
         let Some(tx) = &state.tx else {
             return UnackedPublication::NoReceivers;
         };
-        match tx.send(event) {
-            Ok(receivers) => UnackedPublication::Published(receivers),
-            Err(_) => UnackedPublication::NoReceivers,
+        // Data needs a reservation even when it carries no checkpoint.
+        if matches!(
+            event.event.as_ref(),
+            SyncEvent::Batch(_) | SyncEvent::Done(_)
+        ) {
+            return UnackedPublication::Refused;
+        }
+        let permit = if matches!(event.event.as_ref(), SyncEvent::Terminated(_)) {
+            self.queues.force_advisory()
+        } else {
+            self.queues.try_advisory()
+        };
+        let numbered = permit.map_or(0, |permit| {
+            state.enqueue(permit, None, &event);
+            state.numbered.len()
+        });
+        let accepted = numbered + tx.send(event).unwrap_or_default();
+        if accepted == 0 {
+            UnackedPublication::NoReceivers
+        } else {
+            UnackedPublication::Published(accepted)
         }
     }
 
@@ -919,8 +1025,80 @@ impl ChangeDelivery {
         admitted
     }
 
-    /// Broadcast a backfill batch and stamp its publication with the receiver
-    /// numbering as of the send, as ONE step.
+    /// Wait for space in the whole fan-out. Dropping the wait or the returned
+    /// reservation leaves no registration or cursor behind.
+    pub async fn reserve(self: &Arc<Self>) -> Option<DeliveryReservation> {
+        let permit = self.queues.reserve().await?;
+        Some(DeliveryReservation {
+            delivery: Arc::clone(self),
+            permit,
+        })
+    }
+
+    pub(crate) async fn reserve_until(
+        self: &Arc<Self>,
+        boundary: &mut crate::cancel::BoundaryView,
+        fence: Option<(
+            &crate::cursor::PendingCoverage,
+            &CursorScope,
+            crate::cursor::ScopeFence,
+        )>,
+        shutdown: Option<&CancellationToken>,
+        release: impl FnOnce(),
+    ) -> Result<DeliveryReservation, crate::Error> {
+        use crate::Error;
+        tokio::select! {
+            biased;
+            () = async {
+                match shutdown {
+                    Some(shutdown) => shutdown.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(Error::ShuttingDown),
+            error = boundary.publication_interrupted() => Err(error),
+            () = async {
+                match fence {
+                    Some((coverage, scope, fence)) => coverage.fence_moved(scope, fence).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(Error::Superseded),
+            reserved = async {
+                if let Some(reserved) = self.try_reserve() {
+                    return Some(reserved);
+                }
+                release();
+                self.reserve().await
+            } => reserved.ok_or(Error::ShuttingDown),
+        }
+    }
+
+    /// Reserve without parking, so a producer can keep its scheduler admission
+    /// when the fan-out has space.
+    #[must_use]
+    pub fn try_reserve(self: &Arc<Self>) -> Option<DeliveryReservation> {
+        let permit = self.queues.try_reserve()?;
+        Some(DeliveryReservation {
+            delivery: Arc::clone(self),
+            permit,
+        })
+    }
+
+    fn try_admit(&self) -> Option<DeliveryAdmission<'_>> {
+        self.admit(self.queues.try_reserve()?)
+    }
+
+    fn admit(&self, permit: tokio::sync::OwnedSemaphorePermit) -> Option<DeliveryAdmission<'_>> {
+        let state = self.guard();
+        state.tx.as_ref()?;
+        Some(DeliveryAdmission {
+            state,
+            permit: Some(permit),
+        })
+    }
+
+    /// Immediately attempt to queue and stamp a backfill batch in one step.
+    /// If the queue is full, returns `false`. Producers that must wait for
+    /// space use [`Self::reserve`] before minting the publication.
     ///
     /// Returns whether a NUMBERED receiver took delivery - see
     /// [`Self::publish_acknowledgeable`] for why that, and not the broadcast's
@@ -941,47 +1119,15 @@ impl ChangeDelivery {
         event: MultiplexerEvent,
         coverage: &crate::cursor::PendingCoverage,
     ) -> bool {
-        // An unadmitted retirement is refused (answered as reaching nobody).
-        if carries_retirement(&event) {
-            return false;
-        }
-        let publication = event.publication.clone();
-        let publication = publication.as_ref();
-        if publication.is_some_and(|id| !coverage.minted_here(id)) {
-            tracing::error!("refusing a backfill publication not minted by the supplied ledger");
-            return false;
-        }
-        let state = self.guard();
-        if state.bound_elsewhere(coverage) {
-            drop(state);
-            tracing::error!("refusing a publication minted on a different coverage ledger");
-            return false;
-        }
-        // Every receiver that can possibly hold this batch is numbered below
-        // `state.next`, and no `subscribe` and no departing receiver's sweep can
-        // interleave, because both want this same lock. That is what makes the
-        // stamp exact rather than an approximation - and it is a STRUCTURAL
-        // guarantee, not a tested one: the interleaving it rules out cannot be
-        // staged from a test, because any hook placed between the send and the
-        // stamp would have to take this lock to subscribe and would simply
-        // deadlock. The guarded inventory send uses the same delivery lock
-        // around its send and stamp.
-        let issued = state.next;
-        let Some(tx) = &state.tx else {
+        let Some(admission) = self.try_admit() else {
             return false;
         };
-        let _ = tx.send(event);
-        if let Some(id) = publication {
-            coverage.mark_delivered(id, issued);
-        }
-        let reached = state.min_live().is_some();
-        drop(state);
-        reached
+        admission.publish_backfill(event, coverage)
     }
 
-    /// Broadcast a token-free publication that consumes no backfill capacity -
-    /// a live change batch from a drive without a control - and say whether a
-    /// NUMBERED receiver took delivery. Every token-bearing publication goes
+    /// Immediately attempt to queue a token-free publication and report
+    /// whether it reached a numbered receiver. If the queue is full, returns
+    /// `false`. Use [`Self::reserve`] to wait for capacity. Every token-bearing publication goes
     /// through a door that names its minting ledger instead: inventory pages,
     /// markers and controlled live drives through the fenced send, repair
     /// batches through the repair send, backfill through
@@ -993,7 +1139,7 @@ impl ChangeDelivery {
     /// alone: a page it took delivery of was judged delivered, stayed
     /// registered, and could never be answered for once the acknowledger had
     /// gone. The live set here holds exactly the numbered receivers, and a
-    /// numbered receiver's underlying `broadcast::Receiver` is destroyed only
+    /// numbered receiver's queue is destroyed only
     /// under this lock ([`Self::depart`]), so a send made while the set is
     /// non-empty reached one of them - and a send made while it is empty
     /// reached nobody who can acknowledge, whatever else it reached.
@@ -1014,60 +1160,10 @@ impl ChangeDelivery {
     /// reaches an outside caller only on an event it received, and replaying
     /// that through another gate is exactly what is refused.
     pub fn publish_acknowledgeable(&self, event: MultiplexerEvent) -> bool {
-        // An unadmitted retirement is refused (answered as reaching nobody).
-        if carries_retirement(&event) {
-            return false;
-        }
-        if event.publication.is_some() {
-            tracing::error!("refusing a token-bearing publication on a door that names no ledger");
-            return false;
-        }
-        let state = self.guard();
-        let Some(tx) = &state.tx else {
+        let Some(admission) = self.try_admit() else {
             return false;
         };
-        let _ = tx.send(event);
-        let reached = state.min_live().is_some();
-        drop(state);
-        reached
-    }
-
-    /// [`Self::publish_acknowledgeable`] for a publication minted on
-    /// `coverage`, refused when this gate numbers its receivers against a
-    /// different ledger.
-    ///
-    /// `subscribe` binds the gate to the ledger its first numbered subscriber
-    /// supplied, but a producer handed a gate and a ledger separately can pair
-    /// ledger A with a gate bound to B. The send would then report a token A
-    /// minted as delivered on B's receiver count, so lag and departure act on
-    /// B while the claim lives on A. The check and the send share the delivery
-    /// lock, so a binding cannot appear between them. An unbound gate has no
-    /// numbered receiver and answers `Undelivered` like the plain publish.
-    pub(crate) fn publish_acknowledgeable_on(
-        &self,
-        event: MultiplexerEvent,
-        coverage: &crate::cursor::PendingCoverage,
-    ) -> LedgerPublish {
-        if carries_retirement(&event) {
-            return LedgerPublish::Undelivered;
-        }
-        let state = self.guard();
-        if state.bound_elsewhere(coverage) {
-            drop(state);
-            tracing::error!("refusing a publication minted on a different coverage ledger");
-            return LedgerPublish::LedgerMismatch;
-        }
-        let Some(tx) = &state.tx else {
-            return LedgerPublish::Undelivered;
-        };
-        let _ = tx.send(event);
-        let reached = state.min_live().is_some();
-        drop(state);
-        if reached {
-            LedgerPublish::Delivered
-        } else {
-            LedgerPublish::Undelivered
-        }
+        admission.publish_acknowledgeable(event)
     }
 
     /// Order inventory pages, live changes and checkpoint markers with reset
@@ -1087,6 +1183,7 @@ impl ChangeDelivery {
     /// second, since departure needs this lock. It is a `Change`, not an
     /// event, so a caller cannot slip a second checkpoint or token past the
     /// admission that describes only `event`.
+    #[cfg(test)]
     pub(crate) fn publish_inventory_if_fence(
         &self,
         event: MultiplexerEvent,
@@ -1096,56 +1193,14 @@ impl ChangeDelivery {
         lineage: &crate::cursor::coverage::LineageClaim,
         announcement: Option<bifrost_types::Change>,
     ) -> FencedSend {
-        let lead = announcement.map(|head| {
-            MultiplexerEvent::unacked(
-                EventScope::Cursor(scope.clone()),
-                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
-                    items: vec![head],
-                    page_boundary: bifrost_types::PageBoundary::Page,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: None,
-                })),
-            )
-        });
-        // Membership always precedes coverage. The callback only sends: it
-        // neither re-enters coverage nor calls the writer. A reset that wins
-        // first refuses this old page; otherwise the send precedes the reset.
-        // Users must not see stale inventory newly published after a reset.
-        let state = self.guard();
-        if state.bound_elsewhere(coverage) {
-            drop(state);
-            tracing::error!("refusing a publication minted on a different coverage ledger");
-            return FencedSend::LedgerMismatch;
-        }
-        // min_live reads coverage too, so resolve it before taking the fence
-        // guard. Membership cannot change while `state` remains held.
-        let reached = state.min_live().is_some();
-        let publication = event.publication.clone();
-        let backfill = matches!(&event.checkpoint, Some(Checkpoint::Backfill(_)));
-        // Only a backfill receipt is rechecked for registration. A change-lane
-        // entry can be legitimately superseded by a concurrent live publication
-        // between registration and this send; its claim is folded into the
-        // survivor, so suppressing the page would certify items never sent.
-        let receipt = publication.as_ref().filter(|_| backfill);
-        let result =
-            coverage.with_scope_fence(scope, fence, receipt, lineage, || match &state.tx {
-                Some(tx) => {
-                    if let Some(lead) = lead {
-                        let _ = tx.send(lead);
-                    }
-                    FencedSend::Sent(tx.send(event).is_ok() && reached)
-                }
-                None => FencedSend::Closed,
-            });
-        if result == Some(FencedSend::Sent(true))
-            && backfill
-            && let Some(id) = &publication
-        {
-            coverage.mark_delivered(id, state.next);
-        }
-        drop(state);
-        result.unwrap_or(FencedSend::Refused)
+        let Some(admission) = self.try_admit() else {
+            return if self.is_closed() {
+                FencedSend::Closed
+            } else {
+                FencedSend::Refused
+            };
+        };
+        admission.publish_inventory_if_fence(event, coverage, scope, fence, lineage, announcement)
     }
 
     /// Whether any NUMBERED receiver is live: the subscriber gate's question.
@@ -1161,7 +1216,7 @@ impl ChangeDelivery {
     }
 
     /// Hand out an OBSERVER on the account's change stream: a receiver that
-    /// sees every event and is never waited on.
+    /// reads the best-effort broadcast ring and is never waited on.
     ///
     /// Unnumbered, so it is invisible to the subscriber gate, to the delivery
     /// decision above, and to the backfill bound; it carries no control handle,
@@ -1176,6 +1231,7 @@ impl ChangeDelivery {
     pub fn observe(&self) -> ChangesReceiver {
         ChangesReceiver {
             inner: Some(Self::receiver(&self.guard())),
+            numbered: None,
             control: None,
             subscription: None,
             coverage: None,
@@ -1207,6 +1263,7 @@ impl ChangeDelivery {
         if state.tx.is_none() {
             return ChangesReceiver {
                 inner: Some(Self::receiver(&state)),
+                numbered: None,
                 control: None,
                 subscription: None,
                 coverage: None,
@@ -1218,7 +1275,7 @@ impl ChangeDelivery {
         // binding is recorded: `bind_delivery` is permanent, so a mismatched
         // call that bound first would poison the gate for its real ledger and
         // the ledger for its real gate. A control over another ledger would
-        // make this receiver's lag abandon (and its departure wake) one ledger
+        // make this receiver's departure wake one ledger
         // while its receipts and departure accounting run on another.
         let control_mismatch = control
             .as_ref()
@@ -1237,7 +1294,7 @@ impl ChangeDelivery {
             None
         };
         if let Some(reason) = refusal {
-            // A substitute ledger or gate would route lag and departure accounting
+            // A substitute ledger or gate would route departure accounting
             // away from the publications actually delivered. Users expect
             // a refused stream, never acknowledgements against another account.
             tracing::error!("{reason}");
@@ -1245,6 +1302,7 @@ impl ChangeDelivery {
             drop(tx);
             return ChangesReceiver {
                 inner: Some(inner),
+                numbered: None,
                 control: None,
                 subscription: None,
                 coverage: None,
@@ -1253,13 +1311,15 @@ impl ChangeDelivery {
         // Subscribe INSIDE the lock: a receiver created here is numbered against
         // exactly the set of batches already sent, with no window in which a
         // send could slip between the two and be mis-attributed.
-        let inner = Self::receiver(&state);
         let seq = state.next;
+        let (sender, reader) = QueueReader::channel();
+        state.numbered.insert(seq, sender);
         state.next.admit();
         coverage.receiver_joined(seq);
         drop(state);
         ChangesReceiver {
-            inner: Some(inner),
+            inner: None,
+            numbered: Some(reader),
             control,
             subscription: Some((Arc::downgrade(self), seq)),
             coverage: Some(coverage),
@@ -1269,18 +1329,16 @@ impl ChangeDelivery {
     /// A receiver is gone: destroy it, unregister it, and retire every published
     /// backfill batch no remaining receiver can reach - all under one lock.
     ///
-    /// The inner `broadcast::Receiver` is dropped HERE, before the sweep decides.
-    /// Unregistering the number while the underlying receiver still existed left
-    /// a window in which the producer published, `broadcast` counted the doomed
-    /// receiver as a live one so the page stayed charged, and the receiver then
-    /// finished dropping with no further sweep to reconsider it. Registration and
-    /// destruction have to be ordered by the same mutex that orders sends.
+    /// Drop the transport here, before the sweep decides. This returns any
+    /// unread queue permits and prevents a publication from counting a departing
+    /// reader. Registration and destruction share the mutex that orders sends.
     ///
     /// Returns how many were retired, for the caller's warning.
-    fn depart(&self, seq: ReceiverSequence, inner: broadcast::Receiver<MultiplexerEvent>) -> usize {
-        let state = self.guard();
+    fn depart(&self, seq: ReceiverSequence, numbered: Option<QueueReader>) -> usize {
+        let mut state = self.guard();
+        state.numbered.remove(&seq);
+        drop(numbered);
         let coverage = state.coverage.as_deref();
-        drop(inner);
         // Recompute the charge for the departing sequence first. A page this
         // receiver read is settled by its departure; a page it never read stops
         // being charged to it, so a producer parked behind a slow reader that
@@ -1298,12 +1356,9 @@ impl ChangeDelivery {
     /// Announce, on the account's own stream, that batches were retired because
     /// their only possible reader left.
     ///
-    /// The same reconciliation instruction the LAG path delivers, and for the
-    /// same reason: a consumer still attached to this account has just had
-    /// unacknowledged batches abandoned out from under it, and a log line does
-    /// not reach it. An overlapping replacement receiver gets this; one that
-    /// subscribes later cannot, because it joins at the ring's tail - which is
-    /// itself why those batches were retired.
+    /// A replacement already subscribed can receive the warning. Later
+    /// subscribers start with an empty queue, which is why the batches
+    /// were retired.
     fn announce_retirement(&self, retired: usize) {
         let warning = bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::ChangeStreamLagged,
@@ -1350,82 +1405,224 @@ impl ChangeDelivery {
     }
 }
 
-impl ChangesReceiver {
-    /// An UNNUMBERED receiver with whatever handles the test wants on it.
-    /// Production receivers come from [`ChangeDelivery::subscribe`] (numbered)
-    /// or [`ChangeDelivery::observe`] (unnumbered, no handles); this exists so a
-    /// test can exercise one half of the wiring - the lag path's abandonment,
-    /// say - without the other.
-    #[cfg(test)]
-    pub(crate) fn new(
-        inner: broadcast::Receiver<MultiplexerEvent>,
-        control: Option<crate::control::SyncControl>,
-        coverage: Option<Arc<crate::cursor::PendingCoverage>>,
-    ) -> Self {
-        Self {
-            inner: Some(inner),
-            control,
-            subscription: None,
-            coverage,
+/// Space reserved for one publication across all eligible numbered readers.
+#[derive(Debug)]
+pub struct DeliveryReservation {
+    delivery: Arc<ChangeDelivery>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl DeliveryReservation {
+    /// Take the shared send/subscribe/drop/close cut. Call inside the drive
+    /// generation guard, before minting. A closed gate skips the callback.
+    pub fn admit<R>(self, publish: impl FnOnce(DeliveryAdmission<'_>) -> R) -> Option<R> {
+        self.delivery.admit(self.permit).map(publish)
+    }
+}
+
+/// An open delivery gate held for one synchronous publication.
+pub struct DeliveryAdmission<'a> {
+    state: std::sync::MutexGuard<'a, SubscriberState>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl DeliveryAdmission<'_> {
+    fn send(&mut self, lead: Option<MultiplexerEvent>, event: MultiplexerEvent) {
+        let permit = self.permit.take().expect("one send per admission");
+        self.state.enqueue(permit, lead.as_ref(), &event);
+        if let Some(tx) = &self.state.tx {
+            if let Some(lead) = lead {
+                let _ = tx.send(lead);
+            }
+            let _ = tx.send(event);
         }
     }
 
+    pub fn publish_backfill(
+        mut self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+    ) -> bool {
+        // An unadmitted retirement is refused (answered as reaching nobody).
+        if carries_retirement(&event) {
+            return false;
+        }
+        let publication = event.publication.clone();
+        let publication = publication.as_ref();
+        if publication.is_some_and(|id| !coverage.minted_here(id)) {
+            tracing::error!("refusing a backfill publication not minted by the supplied ledger");
+            return false;
+        }
+        if self.state.bound_elsewhere(coverage) {
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return false;
+        }
+        // Every receiver that can possibly hold this batch is numbered below
+        // `self.state.next`, and no `subscribe` and no departing receiver's sweep can
+        // interleave, because both want this same lock. That is what makes the
+        // stamp exact rather than an approximation - and it is a STRUCTURAL
+        // guarantee, not a tested one: the interleaving it rules out cannot be
+        // staged from a test, because any hook placed between the send and the
+        // stamp would have to take this lock to subscribe and would simply
+        // deadlock. The guarded inventory send uses the same delivery lock
+        // around its send and stamp.
+        let issued = self.state.next;
+        let reached = self.state.min_live().is_some();
+        self.send(None, event);
+        if let Some(id) = publication {
+            coverage.mark_delivered(id, issued);
+        }
+        reached
+    }
+
+    pub fn publish_acknowledgeable(mut self, event: MultiplexerEvent) -> bool {
+        // An unadmitted retirement is refused (answered as reaching nobody).
+        if carries_retirement(&event) {
+            return false;
+        }
+        if event.publication.is_some() {
+            tracing::error!("refusing a token-bearing publication on a door that names no ledger");
+            return false;
+        }
+        let reached = self.state.min_live().is_some();
+        self.send(None, event);
+        reached
+    }
+
+    pub(crate) fn publish_acknowledgeable_on(
+        mut self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+    ) -> LedgerPublish {
+        if carries_retirement(&event) {
+            return LedgerPublish::Undelivered;
+        }
+        if self.state.bound_elsewhere(coverage) {
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return LedgerPublish::LedgerMismatch;
+        }
+        let reached = self.state.min_live().is_some();
+        self.send(None, event);
+        if reached {
+            LedgerPublish::Delivered
+        } else {
+            LedgerPublish::Undelivered
+        }
+    }
+
+    pub(crate) fn publish_inventory_if_fence(
+        mut self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+        announcement: Option<bifrost_types::Change>,
+    ) -> FencedSend {
+        let lead = announcement.map(|head| {
+            MultiplexerEvent::unacked(
+                EventScope::Cursor(scope.clone()),
+                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                    items: vec![head],
+                    page_boundary: bifrost_types::PageBoundary::Page,
+                    server_latency: std::time::Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: None,
+                })),
+            )
+        });
+        // Membership always precedes coverage. The callback only sends: it
+        // neither re-enters coverage nor calls the writer. A reset that wins
+        // first refuses this old page; otherwise the send precedes the reset.
+        // Users must not see stale inventory newly published after a reset.
+        if self.state.bound_elsewhere(coverage) {
+            tracing::error!("refusing a publication minted on a different coverage ledger");
+            return FencedSend::LedgerMismatch;
+        }
+        // min_live reads coverage too, so resolve it before taking the fence
+        // guard. Membership cannot change while `state` remains held.
+        let reached = self.state.min_live().is_some();
+        let publication = event.publication.clone();
+        let backfill = matches!(&event.checkpoint, Some(Checkpoint::Backfill(_)));
+        // Only a backfill receipt is rechecked for registration. A change-lane
+        // entry can be legitimately superseded by a concurrent live publication
+        // between registration and this send; its claim is folded into the
+        // survivor, so suppressing the page would certify items never sent.
+        let receipt = publication.as_ref().filter(|_| backfill);
+        let issued = self.state.next;
+        let result = coverage.with_scope_fence(scope, fence, receipt, lineage, || {
+            self.send(lead, event);
+            FencedSend::Sent(reached)
+        });
+        if result == Some(FencedSend::Sent(true))
+            && backfill
+            && let Some(id) = &publication
+        {
+            coverage.mark_delivered(id, issued);
+        }
+        result.unwrap_or(FencedSend::Refused)
+    }
+}
+
+impl ChangesReceiver {
     pub async fn recv(&mut self) -> Result<MultiplexerEvent, broadcast::error::RecvError> {
+        if let Some(numbered) = &mut self.numbered {
+            let publication = numbered
+                .recv()
+                .await
+                .ok_or(broadcast::error::RecvError::Closed)?;
+            return Ok(self.receive_numbered(publication));
+        }
         let Some(inner) = self.inner.as_mut() else {
             return Err(broadcast::error::RecvError::Closed);
         };
         match inner.recv().await {
-            Ok(event) => {
-                self.note_receipt(&event);
-                Ok(event)
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => Ok(self.on_lag(skipped)),
+            Ok(event) => Ok(event),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => Ok(observer_lag_warning(skipped)),
             Err(error) => Err(error),
         }
     }
 
     pub fn try_recv(&mut self) -> Result<MultiplexerEvent, broadcast::error::TryRecvError> {
+        if let Some(numbered) = &mut self.numbered {
+            let publication = numbered.try_recv()?;
+            return Ok(self.receive_numbered(publication));
+        }
         let Some(inner) = self.inner.as_mut() else {
             return Err(broadcast::error::TryRecvError::Closed);
         };
         match inner.try_recv() {
-            Ok(event) => {
-                self.note_receipt(&event);
-                Ok(event)
+            Ok(event) => Ok(event),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                Ok(observer_lag_warning(skipped))
             }
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => Ok(self.on_lag(skipped)),
             Err(error) => Err(error),
         }
+    }
+
+    fn receive_numbered(&mut self, publication: QueuedPublication) -> MultiplexerEvent {
+        // Do not expose an item until the whole fan-out and its ledger stamp
+        // are committed. The weak gate also lets a detached receiver drain.
+        let delivery = self
+            .subscription
+            .as_ref()
+            .and_then(|(gate, _)| gate.upgrade());
+        let _cut = delivery.as_deref().map(ChangeDelivery::guard);
+        let event = self
+            .numbered
+            .as_mut()
+            .expect("numbered receiver")
+            .read(publication);
+        self.note_receipt(&event);
+        event
     }
 
     /// Record this receiver's read of the batch, so its backfill lane capacity
     /// comes back once every reader that could still be holding it has read it.
     ///
-    /// Reading is the permit, not acknowledging: the bound exists to stop a cold
-    /// start overrunning the shared broadcast ring, and a page every eligible
-    /// consumer has taken delivery of is no longer occupying it. The consumer's
-    /// durable write happens on whatever schedule it likes, and binding the
-    /// producer to THAT deadlocked a consumer batching its acknowledgements
-    /// against a producer parked on the bound.
-    ///
-    /// The receiver's own SEQUENCE goes with the receipt. Several numbered
-    /// receivers are a supported shape, and a bound that lifted on the first read
-    /// followed the fastest of them - so a fast observer freed the producer, the
-    /// slower acknowledger fell a whole ring behind and lagged, and `on_lag`
-    /// abandoned the walk's pages. The ledger judges the slowest live reader
-    /// instead.
-    ///
-    /// NUMBERED receivers only. A receiver with no subscription is one the
-    /// delivery gate never handed out and never sees depart, so it is by
-    /// construction not the acknowledger; letting its read free the producer
-    /// would let the walk run a whole ring ahead of whoever does acknowledge,
-    /// which is exactly the overrun this bound prevents. The engine's own
-    /// unnumbered readers, and the explicit observer subscription, are covered
-    /// by that one condition rather than by a second rule per reader kind.
-    ///
-    /// Only backfill publications carry a charge, and this runs for EVERY event
-    /// including every live-lane one, so the lane question is answered from the
-    /// event's own checkpoint before the ledger lock is taken at all.
+    /// This is separate from releasing the numbered queue slot. The ledger
+    /// charges a backfill page while any eligible numbered receiver still
+    /// needs to read it and its registration remains outstanding.
     fn note_receipt(&self, event: &MultiplexerEvent) {
         let Some((_, seq)) = &self.subscription else {
             return;
@@ -1436,24 +1633,6 @@ impl ChangesReceiver {
         if let (Some(coverage), Some(publication)) = (&self.coverage, &event.publication) {
             coverage.mark_received(publication, *seq);
         }
-    }
-
-    fn on_lag(&self, skipped: u64) -> MultiplexerEvent {
-        // An OBSERVER carries no control handle, and that is the whole of its
-        // lag handling: the registrations belong to the acknowledger, and an
-        // observer falling behind says nothing about whether the acknowledger
-        // can still answer for them. Abandoning on an observer's lag voided
-        // every in-flight walk on the account because a UI reader was slow.
-        let Some(control) = &self.control else {
-            return observer_lag_warning(skipped);
-        };
-        let abandoned = control.abandon_pending_checkpoints();
-        // Nothing further is needed for the backfill bound: abandonment removes
-        // the boundary registrations, and backfill capacity IS those
-        // registrations, so a parked producer is already free. That is the whole
-        // point of not keeping a second ledger - there is no second thing to
-        // remember here.
-        lag_warning(skipped, abandoned)
     }
 }
 
@@ -1467,27 +1646,6 @@ fn observer_lag_warning(skipped: u64) -> MultiplexerEvent {
          receiver is unaffected; what this observer missed is gone from its own view only.",
     ));
     MultiplexerEvent::unacked(EventScope::Account, Arc::new(SyncEvent::Warning(warning)))
-}
-
-fn lag_warning(skipped: u64, abandoned: usize) -> MultiplexerEvent {
-    let warning = bifrost_types::Warning::user_safe(
-        bifrost_types::WarningKind::ChangeStreamLagged,
-        format!(
-            "change stream lagged and lost {skipped} batches; reconcile from the last acknowledged checkpoint"
-        ),
-    )
-    .with_next_action(bifrost_types::DiagnosticText::user_safe(format!(
-        "{abandoned} outstanding checkpoint registrations were abandoned because their batches \
-         can no longer be delivered; re-read from the last durable checkpoint. Boundary waits \
-         (pause / checkpoint_now) stay usable, but the checkpoint they report may predate the \
-         batches that were lost."
-    )));
-    MultiplexerEvent {
-        scope: EventScope::Account,
-        event: Arc::new(SyncEvent::Warning(warning)),
-        checkpoint: None,
-        publication: None,
-    }
 }
 
 #[cfg(test)]

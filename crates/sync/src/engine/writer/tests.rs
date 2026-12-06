@@ -1887,7 +1887,9 @@ async fn stage_repair(
     tx.send(WriterRequest::ApplyRepair {
         resolutions,
         publication: Some(crate::repair::RepairPublication {
-            delivery: Arc::clone(delivery),
+            reservation: delivery.try_reserve().unwrap(),
+            fence: None,
+            boundary: None,
             scope: email_scope(),
             ids: vec![bifrost_types::ObjectId("recovered".into())],
         }),

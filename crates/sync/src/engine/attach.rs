@@ -230,7 +230,10 @@ impl SyncEngine {
         // is what makes "can any live receiver still reach this page" an exact
         // question rather than an approximate one. See
         // `delivery::ChangeDelivery`.
-        let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_numbered_capacity(
+            changes_tx,
+            self.config.multiplexer.changes_capacity,
+        ));
 
         // Per-account control broadcast. The engine publishes
         // `AccountControl::Pause(reason)` on this channel when it
@@ -1191,10 +1194,18 @@ pub(super) async fn run_deferred_inventory_establishment(
                 lane_generations: inventory.lane_generations,
                 adopted: std::sync::Mutex::new(None),
             };
+            let admission = Some(crate::engine::drive_start::StreamAdmission {
+                scheduler: &ctx.scheduler,
+                account_id: &account_id,
+                control: &control,
+                permit: Some(admitted.permit),
+            });
             let result = match &inventory.kind {
-                DeferredKind::Start(_) => fusion.run_with_broadcast(acc, scope.clone()).await,
+                DeferredKind::Start(_) => fusion.run_admitted(acc, scope.clone(), admission).await,
                 DeferredKind::Resume(cursor) => {
-                    fusion.run_resume_with_broadcast(acc, cursor.clone()).await
+                    fusion
+                        .run_resume_admitted(acc, cursor.clone(), admission)
+                        .await
                 }
             };
             // The item has walked: what it holds now is this incarnation's
@@ -1211,7 +1222,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                     inventory.kind = DeferredKind::Start(scope.clone());
                 }
             }
-            drop(admitted);
+            drop(admitted.activity);
             if matches!(result, Err(Error::Paused)) {
                 continue;
             }

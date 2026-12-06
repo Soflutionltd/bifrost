@@ -475,7 +475,7 @@ pub(in crate::engine) async fn run_establish(
             } => (Some(classified_as_inventory), stream, Some(cursor)),
             Establishment::Inventory => (None, None, None),
         };
-        let _admitted = pacing
+        let admitted = pacing
             .admit(ctx, control, Some(account), Some(&scope))
             .await?;
         if coverage.scope_fence(&scope) != *walk_fence {
@@ -495,6 +495,13 @@ pub(in crate::engine) async fn run_establish(
             lane_generations: lane.generations(),
             adopted: std::sync::Mutex::new(None),
         };
+        let admission = Some(crate::engine::drive_start::StreamAdmission {
+            scheduler: &ctx.scheduler,
+            account_id,
+            control,
+            permit: Some(admitted.permit),
+        });
+        let _activity = admitted.activity;
         let resuming = resumed.is_some();
         let outcome = match (classified_as_inventory, resumed) {
             (Some(classified), Some(resumed)) => {
@@ -505,10 +512,11 @@ pub(in crate::engine) async fn run_establish(
                         scope.clone(),
                         classified,
                         resume_stream,
+                        admission,
                     )
                     .await
             }
-            _ => fusion.run_with_broadcast(account, scope.clone()).await,
+            _ => fusion.run_admitted(account, scope.clone(), admission).await,
         };
         if let Some(adopted) = fusion.adopted_fence() {
             *walk_fence = adopted;

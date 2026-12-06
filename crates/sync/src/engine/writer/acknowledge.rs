@@ -634,11 +634,10 @@ pub(super) async fn persist_ack_request(
     // over a known hole. The completion marker is judged by
     // `completion_refusal`, against the same reading.
     //
-    // A loss recorded AFTER this check, while the write below awaits the
-    // store, is not caught: A still holding the page while B acknowledges is
-    // two live acknowledgers, outside the one-acknowledger contract (ruled
-    // 2026-09-06, close by contract, the same window the completion marker
-    // has). The walk's discard still removes the row; the proof stands.
+    // A loss recorded during the store write lands after this check, as for
+    // the completion marker. The walk's discard removes the row. Its proof
+    // stands because the acknowledgement certified the prefix in the shared
+    // consumer state when submitted.
     if !walk_whole(coverage, req) {
         tracing::warn!(
             target: "bifrost.sync.backfill",

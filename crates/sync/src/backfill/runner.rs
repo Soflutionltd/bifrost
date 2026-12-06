@@ -400,6 +400,16 @@ impl BackfillRunner {
             // withholds the completion marker.
             //
             // Teardown belongs to the walk, independently of flow control.
+            if let Some(pass) = &mut admission {
+                let mut boundary = publisher.control.drive_boundary();
+                tokio::select! {
+                    biased;
+                    () = publisher.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    error = boundary.publication_interrupted() => return Err(error),
+                    () = publisher.coverage.fence_moved(&scope, walk_fence) => return Err(Error::Superseded),
+                    resumed = pass.resume() => resumed.map_err(capacity_error)?,
+                }
+            }
             let next = tokio::select! {
                 biased;
                 () = publisher.shutdown.cancelled() => return Err(Error::ShuttingDown),
@@ -456,7 +466,10 @@ impl BackfillRunner {
                         .judge(&batch.coverage, publisher, generation, &stamp)
                         .await?;
                     if verdict == PageVerdict::Stop {
+                        let reservation =
+                            reserve_page(publisher, &scope, walk_fence, &mut admission).await?;
                         match publisher.publish_inventory(
+                            reservation,
                             &scope,
                             &batch,
                             kept.iter().map(|entry| &entry.id),
@@ -780,6 +793,19 @@ impl HeldPage {
                 }
             }
         }
+        let reservation =
+            match reserve_page(publisher, &mint.scope, mint.walk_fence, admission).await {
+                Ok(reservation) => reservation,
+                Err(Error::Superseded) => {
+                    record_refused_debt(
+                        publisher,
+                        claim.coverage_claim(&self.batch.coverage, mint.generation),
+                    )
+                    .await;
+                    return Err(Error::Superseded);
+                }
+                Err(error) => return Err(error),
+            };
         let (kept, kept_removed) =
             filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
         // Only the page carrying the completion's report was the partition's
@@ -804,6 +830,7 @@ impl HeldPage {
         let expected = Checkpoint::Backfill(bf);
         walk.accept(Some(expected.clone()));
         let refused = match publisher.publish_inventory(
+            reservation,
             &mint.scope,
             &self.batch,
             kept.iter().map(|entry| &entry.id),
@@ -824,15 +851,44 @@ impl HeldPage {
             }
         };
         if let Some((claim, error)) = refused {
-            if let Err(error) =
-                crate::inventory_walk::record_refused_debt(Some(&publisher.writer), claim).await
-            {
-                tracing::warn!(%error, "could not record refused page debt");
-            }
+            record_refused_debt(publisher, claim).await;
             return Err(error);
         }
         Ok(())
     }
+}
+
+async fn record_refused_debt(
+    publisher: &crate::delivery::PagePublisher,
+    claim: crate::cursor::CoverageClaim,
+) {
+    if let Err(error) =
+        crate::inventory_walk::record_refused_debt(Some(&publisher.writer), claim).await
+    {
+        tracing::warn!(%error, "could not record refused page debt");
+    }
+}
+
+fn capacity_error(error: crate::engine::backfill_bound::WaitFailed) -> Error {
+    match error {
+        crate::engine::backfill_bound::WaitFailed::ShuttingDown => Error::ShuttingDown,
+        crate::engine::backfill_bound::WaitFailed::Refused(error) => error,
+    }
+}
+
+async fn reserve_page(
+    publisher: &crate::delivery::PagePublisher,
+    scope: &CursorScope,
+    fence: crate::cursor::ScopeFence,
+    admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
+) -> Result<crate::delivery::DeliveryReservation, Error> {
+    publisher
+        .reserve_page(scope, fence, || {
+            if let Some(pass) = admission {
+                pass.release();
+            }
+        })
+        .await
 }
 
 /// Publish a held page debt-only on a path that is already failing the

@@ -223,3 +223,28 @@ impl crate::engine::context::AccountSlot {
         }
     }
 }
+
+/// A stream keeps its admission while it can make progress. Queue pressure
+/// releases it, and the producer reacquires before polling the provider again.
+pub(crate) struct StreamAdmission<'a> {
+    pub scheduler: &'a Scheduler,
+    pub account_id: &'a AccountId,
+    pub control: &'a SyncControl,
+    pub permit: Option<BudgetPermit>,
+}
+
+impl StreamAdmission<'_> {
+    pub async fn resume(&mut self) -> Result<(), Error> {
+        if self.permit.is_none() {
+            let mut boundary = self.control.drive_boundary();
+            self.permit = Some(tokio::select! {
+                biased;
+                error = boundary.publication_interrupted() => return Err(error),
+                permit = self.scheduler.admit(
+                    self.account_id.clone(), self.control.priority_snapshot(), WorkKind::Sync,
+                ) => permit?,
+            });
+        }
+        Ok(())
+    }
+}

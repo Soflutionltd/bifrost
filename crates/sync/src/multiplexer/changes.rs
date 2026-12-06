@@ -103,9 +103,34 @@ pub enum ChangesEvent {
 /// Takes the account's `ChangeDelivery` rather than its raw sender because a
 /// published checkpoint registers a claim that only a NUMBERED receiver can
 /// answer for, and only the delivery gate knows whether one took delivery.
-/// Events that expect no acknowledgement still go on the raw sender.
+/// Checkpoint-free data follows the same reservation path as checkpointed data.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_changes_stream(
+    account: &dyn Account,
+    scope: CursorScope,
+    cursor: ChangeCursor,
+    cursors: Arc<CursorRegistry>,
+    delivery: Arc<ChangeDelivery>,
+    boundary: BoundaryView,
+    control: Option<SyncControl>,
+    registry_generation: Option<crate::cursor::DriveGeneration>,
+) -> Result<ChangesEvent, Error> {
+    drive_changes_stream_admitted(
+        account,
+        scope,
+        cursor,
+        cursors,
+        delivery,
+        boundary,
+        control,
+        registry_generation,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn drive_changes_stream_admitted(
     account: &dyn Account,
     scope: CursorScope,
     cursor: ChangeCursor,
@@ -114,6 +139,7 @@ pub async fn drive_changes_stream(
     mut boundary: BoundaryView,
     control: Option<SyncControl>,
     registry_generation: Option<crate::cursor::DriveGeneration>,
+    mut admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
 ) -> Result<ChangesEvent, Error> {
     let _activity = match &control {
         Some(control) => match control.begin_activity() {
@@ -224,6 +250,29 @@ pub async fn drive_changes_stream(
     let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
     let mut stream = account.changes_stream(cursor);
     loop {
+        if let Some(admission) = &mut admission {
+            let resumed = tokio::select! {
+                biased;
+                () = async {
+                    match &gate {
+                        Some((coverage, fence)) => coverage.fence_moved(&scope, *fence).await,
+                        None => std::future::pending().await,
+                    }
+                } => return Ok(ChangesEvent::Done),
+                resumed = admission.resume() => resumed,
+            };
+            match resumed {
+                Ok(()) => {}
+                Err(Error::Paused) => return Ok(ChangesEvent::Paused),
+                Err(Error::ShuttingDown) => return Ok(ChangesEvent::Stopped),
+                Err(error) => return Err(error),
+            }
+        }
+        if registry_generation
+            .is_some_and(|generation| cursors.drive_generation(&scope) != generation)
+        {
+            return Ok(ChangesEvent::Done);
+        }
         let event = match poll_next_event(&mut stream, &mut boundary, disturbances.as_mut()).await {
             PolledEvent::Event(event) => event,
             PolledEvent::StreamEnded => return Ok(ChangesEvent::Done),
@@ -315,7 +364,7 @@ pub async fn drive_changes_stream(
         // through `publish_acknowledgeable`, which never stamps). An unsent stamp is
         // deliberately never swept, so a `PublicationStream::Backfill` entry minted here is
         // charged against the account's backfill bound until an acknowledgement,
-        // a lag or a reset frees it - a permanent slot of the bound spent per
+        // departure or reset frees it - a permanent slot of the bound spent per
         // scope. And if its partition happened to be the completion sentinel, its
         // acknowledgement would reach `Unvouchable` in this very attachment,
         // because no walk ever stamped it with a reading. Refusing is the safe
@@ -429,92 +478,109 @@ pub async fn drive_changes_stream(
         } else {
             None
         };
-        let mut me = MultiplexerEvent {
+        let me = MultiplexerEvent {
             scope: EventScope::Cursor(scope.clone()),
             event: Arc::new(event),
             checkpoint: checkpoint.clone(),
             publication: None,
         };
-        // Broadcast (item + checkpoint) together. Subscribers persist
-        // `(items, checkpoint)` atomically in their own store, then
-        // call `SyncEngine::ack` to durably advance the
-        // engine's cursor.
-        // Register the outstanding checkpoint BEFORE publishing it.
-        // A consumer that receives, persists and acks between the send
-        // and the registration would otherwise leave behind an entry
-        // no ack can ever match, permanently wedging boundary waiters.
-        //
-        // With a control, registration and send are both admitted against the
-        // fence and lineage this drive captured; a refusal sends nothing and
-        // installs no cursor. A drive without one (a standalone caller) has no
-        // coverage ledger to answer to and publishes as before.
-        // Set when the gate turned out to be bound to another ledger. The
-        // closure then answers `None`, so the registry installs no cursor,
-        // and the drive returns the wiring error instead of the restart the
-        // refusal would otherwise ask for: no `Terminated` goes out through a
-        // gate whose receivers belong to another ledger.
-        let mismatch = std::cell::Cell::new(false);
-        // Set when delivery was closed under the send (detach in flight). The
-        // closure then answers `None` like a refusal, so no cursor is installed
-        // for an event nobody was sent, and the drive ends with a quiet `Done`
-        // rather than the restart a refusal asks for: the account is going
-        // away and its feed is meant to end. An open gate with no numbered
-        // receiver is different and still installs, as before.
-        let closed = std::cell::Cell::new(false);
-        let mut publish = || {
-            let Some((coverage, fence)) = &gate else {
-                debug_assert!(lead.is_none(), "only a drive with a control announces");
-                return Some((delivery.publish_acknowledgeable(me.clone()), None));
-            };
-            // The claim before the stream opened already bound the pair, so
-            // this repeat only admits; it stays as the check nearest the mint,
-            // since a registration can supersede an entry already outstanding.
-            if !delivery.claim_ledger(coverage) {
-                mismatch.set(true);
-                return None;
-            }
-            // Minting can fold an earlier delivered checkpoint of this scope
-            // into the new token, and retiring an unsent token does not undo
-            // the fold, so a drive whose delivery is already closed mints
-            // nothing. A close landing after this read is still answered by
-            // the fenced send's `Closed`, as before the announcement shared it.
-            if delivery.is_closed() {
-                closed.set(true);
-                return None;
-            }
-            let expected = match (&control, &checkpoint) {
-                (Some(control), Some(checkpoint)) => {
-                    let publication = control.publish_live_checkpoint(
-                        checkpoint.clone(),
-                        *fence,
-                        &lineage,
-                        lane_generation,
-                    )?;
-                    me.publication = Some(publication.clone());
-                    Some(publication)
+        if matches!(
+            me.event.as_ref(),
+            SyncEvent::Progress(_) | SyncEvent::Warning(_) | SyncEvent::Terminated(_)
+        ) {
+            let publish = || {
+                if let Some((coverage, fence)) = &gate {
+                    delivery.publish_status_if_fence(me, coverage, &scope, *fence, &lineage)
+                } else {
+                    !matches!(
+                        delivery.publish_unacked(me),
+                        crate::delivery::UnackedPublication::NoReceivers
+                    )
                 }
-                _ => None,
             };
-            match delivery.publish_inventory_if_fence(
-                me.clone(),
-                coverage,
-                &scope,
-                *fence,
-                &lineage,
-                lead.clone(),
-            ) {
-                FencedSend::Sent(reached) => Some((reached, expected)),
-                refused @ (FencedSend::Refused
-                | FencedSend::LedgerMismatch
-                | FencedSend::Closed) => {
-                    if let (Some(control), Some(expected)) = (&control, expected) {
-                        control.retire_publication(expected);
+            let current = match registry_generation {
+                Some(generation) => {
+                    cursors.publish_if_drive_generation(None, &scope, generation, publish)
+                        == Some(true)
+                }
+                None => publish(),
+            };
+            if !current {
+                return Ok(ChangesEvent::Done);
+            }
+            if let Some(outcome) = published_outcome(terminated_error, boundary.peek(), false) {
+                return Ok(outcome);
+            }
+            continue;
+        }
+        let reservation = match delivery
+            .reserve_until(
+                &mut boundary,
+                gate.as_ref()
+                    .map(|(coverage, fence)| (coverage.as_ref(), &scope, *fence)),
+                None,
+                || {
+                    if let Some(admission) = &mut admission {
+                        drop(admission.permit.take());
                     }
-                    mismatch.set(refused == FencedSend::LedgerMismatch);
-                    closed.set(refused == FencedSend::Closed);
-                    None
-                }
+                },
+            )
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(Error::Paused) => return Ok(ChangesEvent::Paused),
+            Err(Error::ShuttingDown) => {
+                return Ok(if delivery.is_closed() {
+                    ChangesEvent::Done
+                } else {
+                    ChangesEvent::Stopped
+                });
             }
+            Err(Error::Superseded) => return Ok(ChangesEvent::Done),
+            Err(error) => return Err(error),
+        };
+        let closed = std::cell::Cell::new(false);
+        let mismatch = std::cell::Cell::new(false);
+        let interrupted = std::cell::Cell::new(None);
+        let publish = || {
+            let result = reservation.admit(|admission| {
+                let request = boundary.peek();
+                if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
+                    interrupted.set(Some(request));
+                    return None;
+                }
+                let Some((coverage, fence)) = &gate else {
+                    return Some((admission.publish_acknowledgeable(me), None));
+                };
+                let mut me = me;
+                let expected = match (&control, &checkpoint) {
+                    (Some(control), Some(checkpoint)) => {
+                        let id = control.publish_live_checkpoint(
+                            checkpoint.clone(),
+                            *fence,
+                            &lineage,
+                            lane_generation,
+                        )?;
+                        me.publication = Some(id.clone());
+                        Some(id)
+                    }
+                    _ => None,
+                };
+                match admission
+                    .publish_inventory_if_fence(me, coverage, &scope, *fence, &lineage, lead)
+                {
+                    FencedSend::Sent(reached) => Some((reached, expected)),
+                    refused => {
+                        if let (Some(control), Some(id)) = (&control, expected) {
+                            control.retire_publication(id);
+                        }
+                        mismatch.set(refused == FencedSend::LedgerMismatch);
+                        None
+                    }
+                }
+            });
+            closed.set(result.is_none());
+            result.flatten()
         };
         let change_cursor = match &checkpoint {
             Some(Checkpoint::Change(cursor)) => Some(cursor.clone()),
@@ -544,6 +610,9 @@ pub async fn drive_changes_stream(
             return Ok(ChangesEvent::Done);
         };
         let Some((reached, expected)) = published else {
+            if let Some(request) = interrupted.get() {
+                return Ok(refused_activity_outcome(request));
+            }
             if mismatch.get() {
                 return Err(Error::DeliveryLedgerMismatch);
             }

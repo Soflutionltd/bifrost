@@ -326,13 +326,17 @@ established. The same observation identity closes it.
 traced from source, not reproduced). Re-traced by T-live (codex spar
 01a23ed0), which refused the filed fix direction; needs an owner ruling.
 
-Receiver A takes live batch c1 and departs unacknowledged (or the acknowledger
-lags over it); B, subscribing later, acknowledges successor c2 and the durable
-cursor skips c1. A third face: a live batch sent while no numbered receiver is
+Two doors remain open. Receiver A takes live batch c1 and departs
+unacknowledged; B, subscribing later, acknowledges successor c2 and the
+durable cursor skips c1. And a live batch sent while no numbered receiver is
 live is retired but its cursor stays installed (`multiplexer/changes.rs`,
 the `!reached` arm), so the next acknowledger commits past it too. A
 departure that loses only live batches also warns nobody
 (`ChangesReceiver::drop` returns early when nothing was retired).
+
+The lag door is closed: numbered receivers get lossless bounded queues and a
+full queue backpressures the producer, so an acknowledger can no longer lag
+over a batch. Only observers lag.
 
 The filed direction (an establishment-window analogue: void the scope and
 restart it) is WORSE than today on `Ready`-establishing providers: the restart

@@ -35,13 +35,37 @@ impl Writer {
         // applied and no attempt is charged. A pass that spans several scopes
         // runs one turn per scope, so turns before the refused one keep what
         // they applied.
+        if done.is_closed() {
+            return;
+        }
         let token = match publication.map(|publication| {
-            crate::repair::publish_recovered(
-                &publication.delivery,
-                &self.coverage,
-                &publication.scope,
-                &publication.ids,
-            )
+            publication
+                .reservation
+                .admit(|admission| {
+                    if let Some(boundary) = publication.boundary {
+                        match boundary.peek() {
+                            crate::cancel::BoundaryRequest::Pause => return Err(Error::Paused),
+                            crate::cancel::BoundaryRequest::Stop => {
+                                return Err(Error::ShuttingDown);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if publication
+                        .fence
+                        .is_some_and(|fence| self.coverage.scope_fence(&publication.scope) != fence)
+                    {
+                        return Err(Error::Superseded);
+                    }
+                    crate::repair::publish_recovered(
+                        admission,
+                        &self.coverage,
+                        &publication.scope,
+                        &publication.ids,
+                        publication.fence,
+                    )
+                })
+                .unwrap_or(Err(Error::ShuttingDown))
         }) {
             Some(Err(error)) => {
                 let _ = done.send(Err(error));

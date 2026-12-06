@@ -2673,7 +2673,9 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
             binding: binding_of(&tx, &key).await,
         }],
         Some(crate::repair::RepairPublication {
-            delivery: Arc::clone(&delivery),
+            reservation: delivery.try_reserve().unwrap(),
+            fence: None,
+            boundary: None,
             scope: email_scope(),
             ids: vec![bifrost_types::ObjectId("broken".into())],
         }),

@@ -183,10 +183,9 @@ async fn retiring_a_superseded_page_frees_its_capacity() {
     );
 }
 
-/// An abandonment records the pages it drains as undelivered - but only the
-/// ones that were SENT.
+/// Departure records only the pages that were sent.
 ///
-/// The consumer will never answer for a page abandoned out from under it, so
+/// The consumer will never answer for a page stranded by departure, so
 /// the walk that published it is holed and must not settle. A page that was
 /// merely REGISTERED is a different thing entirely: the producer broadcasts
 /// it moments later, the consumer receives and acknowledges it, and counting
@@ -194,8 +193,10 @@ async fn retiring_a_superseded_page_frees_its_capacity() {
 /// the same care `release_undelivered` takes with an unsent stamp, and for
 /// the same reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_abandonment_records_only_the_pages_it_had_sent() {
+async fn a_departure_records_only_the_pages_it_had_sent() {
     let h = harness();
+    let reader = crate::delivery::ReceiverSequence::for_test(0);
+    h.coverage.receiver_joined(reader);
     let before = h.coverage.undelivered_watermark(&scope_a());
 
     // One page broadcast to receiver 0, one registered and not yet sent.
@@ -210,7 +211,12 @@ async fn an_abandonment_records_only_the_pages_it_had_sent() {
     );
     assert_eq!(h.coverage.backfill_in_flight(), 2);
 
-    assert_eq!(h.coverage.abandon_checkpoints(), 2, "both are drained");
+    assert_eq!(h.coverage.receiver_departed(reader), 1);
+    assert_eq!(
+        h.coverage.backfill_in_flight(),
+        1,
+        "the unsent page remains registered"
+    );
     assert_eq!(
         h.coverage.undelivered_watermark(&scope_a()),
         before.after_loss(1),
@@ -257,13 +263,15 @@ async fn a_walks_drain_takes_only_its_own_scopes_discard_request() {
 /// A survivor can be unsent while the pages folded into it were delivered -
 /// publish page A to the consumer, then register page B on the same partition
 /// before it goes out - and gating the whole entry on the survivor's stamp
-/// then records nothing at all. The page the consumer really lost to the lag
+/// then records nothing at all. The page the consumer really lost to the departure
 /// goes unrecorded, and the walk's completion marker becomes durable over it.
 /// `release_undelivered` asks the question once per page for this reason;
 /// this path now does too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_abandonment_judges_each_subsumed_page_by_its_own_stamp() {
+async fn a_departure_judges_each_subsumed_page_by_its_own_stamp() {
     let h = harness();
+    let reader = crate::delivery::ReceiverSequence::for_test(0);
+    h.coverage.receiver_joined(reader);
     let before = h.coverage.undelivered_watermark(&scope_a());
 
     // One page of a partition, sent; then a second on the SAME partition,
@@ -283,27 +291,30 @@ async fn an_abandonment_judges_each_subsumed_page_by_its_own_stamp() {
         "the survivor carries the sent page it superseded"
     );
 
-    assert_eq!(h.coverage.abandon_checkpoints(), 2);
+    assert_eq!(h.coverage.receiver_departed(reader), 1);
+    assert_eq!(h.coverage.retained_history(), 0);
     assert_eq!(
         h.coverage.undelivered_watermark(&scope_a()),
         before.after_loss(1),
-        "the SUBSUMED page was delivered and is lost with the abandonment; the \
+        "the SUBSUMED page was delivered and is lost with the departure; the \
          unsent survivor is not. Reading the survivor's stamp for both records \
          nothing and lets the marker stand over a page the consumer lost"
     );
 }
 
-/// Retirement, abandonment and scope invalidation each free capacity because
+/// Retirement, departure and scope invalidation each free capacity because
 /// they already remove the record. No release call site to forget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_ledger_retirement_frees_capacity() {
     let h = harness();
+    let reader = crate::delivery::ReceiverSequence::for_test(0);
+    h.coverage.receiver_joined(reader);
     let retired = h.publish(&page(&scope_a(), "page:0:10", 1), 1);
     h.coverage.retire_publication(retired);
     assert_eq!(h.coverage.backfill_in_flight(), 0);
 
     h.publish(&page(&scope_a(), "page:10:20", 1), 1);
-    assert_eq!(h.coverage.abandon_checkpoints(), 1);
+    assert_eq!(h.coverage.receiver_departed(reader), 1);
     assert_eq!(h.coverage.backfill_in_flight(), 0);
 
     // Two pages of ONE partition, so the survivor carries a subsumed page:

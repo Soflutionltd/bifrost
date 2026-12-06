@@ -1611,122 +1611,52 @@ async fn an_ack_time_refusal_reopens_the_incarnation_and_the_next_attach() {
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 
-/// The abandonment path records its losses too.
-///
-/// The bound stops a cold start overrunning the ring on its own, but both lanes
-/// share that ring and the live lane has no bound: a burst can still overrun a
-/// consumer holding backfill pages it has received and not yet acknowledged, and
-/// destroy the acknowledgeability of every registration on the account. When it
-/// does, `ChangesReceiver::recv` reports the lag
-/// and `abandon_checkpoints` drains the account's registrations - pages the
-/// consumer will never answer for, which is the same fact the drop sweep and the
-/// retire-on-sentinel-only path record. It was the one producer of that fact that
-/// did not record it, so a walk could lose pages this way and still hand its
-/// completion marker to the store.
+/// A stalled observer can lose backfill pages without invalidating the
+/// numbered consumer's walk or making it repeat a partition.
 #[tokio::test(start_paused = true)]
-async fn pages_lost_to_a_lag_withhold_the_completion_marker() {
-    let account_id = AccountId("lane-lag-withholds".to_owned());
+async fn observer_lag_does_not_withhold_the_completion_marker() {
+    let account_id = AccountId("lane-observer-lag".to_owned());
     let scope = CursorScope::Account;
-    let mut stub = paged_stub(&scope);
-    // A live batch on every poll: the burst that overruns the ring past the
-    // backfill pages the consumer received and never acknowledged.
-    stub.changes_hook = Some(Arc::new(|_cursor| {
-        vec![SyncEvent::Batch(Batch {
-            items: vec![Change::ObjectChange(bifrost_types::ObjectChange {
-                id: ObjectId("live".into()),
-                kind: bifrost_types::ObjectChangeKind::Updated,
-            })],
-            page_boundary: PageBoundary::Final,
-            server_latency: Duration::ZERO,
-            bytes_in: 0,
-            checkpoint: None,
-        })]
-    }));
-    let stub = Arc::new(stub);
+    let stub = Arc::new(paged_stub(&scope));
     let store = Arc::new(InMemoryCheckpointStore::default());
     let engine = attach(
         &account_id,
         Arc::clone(&stub),
         Arc::clone(&store),
-        config(Some(Duration::from_millis(50))),
+        config(None),
         None,
     )
     .await;
-
+    let mut observer = engine
+        .account_changes_observer(&account_id)
+        .expect("observer");
     let mut events = engine
         .account_changes_stream(&account_id)
-        .expect("attached account has a change stream");
-    // The consumer RECEIVES `LANE` pages and answers for none of them. They are
-    // read, not unread, and deliberately so: what makes them strandable is the
-    // missing acknowledgement, and the live burst below is what takes away any
-    // chance of one. Under the receipt bound the reading also frees the producer
-    // for a further `LANE` pages, which is immaterial here - the walk is not
-    // what this test measures.
-    let held = read_without_acknowledging(&mut events).await;
-    let stranded: HashSet<String> = held
-        .iter()
-        .map(|(_, checkpoint, _)| match checkpoint {
-            Checkpoint::Backfill(backfill) => String::from_utf8_lossy(&backfill.partition.0).into(),
-            other => panic!("backfill pages carry backfill checkpoints: {other:?}"),
-        })
-        .collect();
-    drop(held);
+        .expect("numbered stream");
 
-    // Now it stops reading entirely while the live lane keeps publishing. Paused
-    // time makes this exact rather than hopeful: each tick is one live batch, and
-    // the ring is `RING` slots.
-    tokio::time::sleep(Duration::from_millis(50 * (RING as u64 + 4))).await;
-
-    // Reading again reports the lag, which is what abandons the outstanding
-    // backfill registrations - the stranded pages among them.
-    let mut lagged = false;
-    let mut walked_at_completion = 0_usize;
-    let completed = tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            let event = events.recv().await.expect("the broadcast stays open");
-            if matches!(event.event.as_ref(), SyncEvent::Warning(w)
-                if w.kind == WarningKind::ChangeStreamLagged)
-            {
-                lagged = true;
-                continue;
-            }
+            let event = events.recv().await.expect("delivery stays open");
             let Some(checkpoint) = backfill_checkpoint(&event) else {
                 continue;
             };
             let completion = checkpoint.partition.0 == b"complete:v2";
             ack_page_or_fenced(&engine, &account_id, &event).await;
             if completion {
-                walked_at_completion = stub.walked_partitions().len();
-                return;
+                break;
             }
         }
     })
-    .await;
-    assert!(
-        lagged,
-        "the live burst must actually overrun the ring, or this test stages nothing"
-    );
-    assert!(
-        completed.is_ok(),
-        "the scope must reach a completion marker eventually; it walked {} partitions",
-        stub.walked_partitions().len()
-    );
+    .await
+    .expect("numbered walk completes");
 
-    // The measurement is the same one the other loss tests use: a marker earned
-    // by a single pass arrives at `PARTITIONS`, one earned by a re-walk beyond it.
-    // The pages this walk lost were lost to the ABANDONMENT, which is the one
-    // producer of that fact that used to stay silent.
-    assert!(
-        walked_at_completion > PARTITIONS as usize,
-        "pages abandoned to a lag reached nobody, so the walk that published them may not \
-         record a durable completion: the marker arrived after only {walked_at_completion} \
-         of {PARTITIONS} partitions, with {stranded:?} never re-offered"
-    );
-    assert!(
-        completion_recorded(&store, &account_id, &scope).await,
-        "and the re-walk that did deliver everything may record one"
-    );
-
+    let lag = observer
+        .try_recv()
+        .expect("stalled observer overran its ring");
+    assert!(matches!(lag.event.as_ref(), SyncEvent::Warning(w)
+        if w.kind == WarningKind::ChangeStreamLagged));
+    assert_eq!(stub.walked_partitions().len(), PARTITIONS as usize);
+    assert!(completion_recorded(&store, &account_id, &scope).await);
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 

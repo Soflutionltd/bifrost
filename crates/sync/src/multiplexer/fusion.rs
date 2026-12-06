@@ -12,9 +12,9 @@
 //! ack of the terminal checkpoint.
 //!
 //! Most pages carry no checkpoint and are never registered, so a page lost to
-//! a departing or lagging receiver is recorded nowhere. The walk therefore
+//! a departing receiver is recorded nowhere. The walk therefore
 //! runs inside an establishment window (`cursor::establishment`): any numbered
-//! receiver's departure or controlled receiver's lag before the terminal
+//! receiver's departure before the terminal
 //! position is durable voids the walk. A void walk installs nothing and
 //! answers `Undelivered`, its acknowledgements and those of the installed
 //! drive's successors write no row and prove nothing, and the drive's next
@@ -55,8 +55,8 @@ pub enum FusionOutcome {
     /// Inventory completed without yielding a cursor; the engine emits
     /// a Warning.
     NoCursor,
-    /// A page reached no numbered receiver, or a numbered receiver departed or
-    /// lagged while the walk was in flight (its establishment window was
+    /// A page reached no numbered receiver, or a numbered receiver departed
+    /// while the walk was in flight (its establishment window was
     /// voided). No terminal cursor was installed; the owner must arrange
     /// another establishment, not treat this as Done.
     Undelivered,
@@ -130,8 +130,17 @@ impl InventoryFusion {
         account: &dyn Account,
         scope: CursorScope,
     ) -> Result<FusionOutcome, Error> {
+        self.run_admitted(account, scope, None).await
+    }
+
+    pub(crate) async fn run_admitted(
+        &self,
+        account: &dyn Account,
+        scope: CursorScope,
+        admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
+    ) -> Result<FusionOutcome, Error> {
         let stream = account.inventory_stream(scope.clone());
-        self.run_stream_with(Some(account), scope, stream, None)
+        self.run_stream_admitted(Some(account), scope, stream, None, admission)
             .await
     }
 
@@ -143,6 +152,15 @@ impl InventoryFusion {
         account: &dyn Account,
         cursor: bifrost_types::ChangeCursor,
     ) -> Result<FusionOutcome, Error> {
+        self.run_resume_admitted(account, cursor, None).await
+    }
+
+    pub(crate) async fn run_resume_admitted(
+        &self,
+        account: &dyn Account,
+        cursor: bifrost_types::ChangeCursor,
+        admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
+    ) -> Result<FusionOutcome, Error> {
         let scope = cursor.scope.clone();
         let classified_as_inventory = account.is_inventory_cursor(&cursor);
         let stream = account.inventory_resume_stream(cursor.clone());
@@ -152,6 +170,7 @@ impl InventoryFusion {
             scope,
             classified_as_inventory,
             stream,
+            admission,
         )
         .await
     }
@@ -168,6 +187,7 @@ impl InventoryFusion {
         scope: CursorScope,
         classified_as_inventory: bool,
         stream: Option<bifrost_types::AccountStream<bifrost_types::InventoryEvent>>,
+        admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
     ) -> Result<FusionOutcome, Error> {
         let stream =
             match inventory_resume_stream_checked(scope.clone(), classified_as_inventory, stream) {
@@ -186,7 +206,7 @@ impl InventoryFusion {
         let Some(stream) = stream else {
             return Ok(FusionOutcome::NoCursor);
         };
-        self.run_stream_with(Some(account), scope, stream, Some(resumed))
+        self.run_stream_admitted(Some(account), scope, stream, Some(resumed), admission)
             .await
     }
 
@@ -199,7 +219,8 @@ impl InventoryFusion {
         scope: CursorScope,
         stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent>,
     ) -> Result<FusionOutcome, Error> {
-        self.run_stream_with(None, scope, stream, None).await
+        self.run_stream_admitted(None, scope, stream, None, None)
+            .await
     }
 
     /// Decide this walk's lineage from its first identity stamp, before its
@@ -350,12 +371,25 @@ impl InventoryFusion {
         Some(FusionOutcome::Terminated(error))
     }
 
+    #[cfg(test)]
     async fn run_stream_with(
+        &self,
+        account: Option<&dyn Account>,
+        scope: CursorScope,
+        stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent>,
+        resumed: Option<&bifrost_types::ChangeCursor>,
+    ) -> Result<FusionOutcome, Error> {
+        self.run_stream_admitted(account, scope, stream, resumed, None)
+            .await
+    }
+
+    async fn run_stream_admitted(
         &self,
         account: Option<&dyn Account>,
         scope: CursorScope,
         mut stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent>,
         resumed: Option<&bifrost_types::ChangeCursor>,
+        mut admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
     ) -> Result<FusionOutcome, Error> {
         let delivery = &self.publisher.delivery;
         let _activity = self
@@ -384,6 +418,14 @@ impl InventoryFusion {
             lane_generation: None,
         };
         loop {
+            if let Some(admission) = &mut admission {
+                tokio::select! {
+                    biased;
+                    () = publisher.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    () = publisher.coverage.fence_moved(&scope, fence) => return Ok(FusionOutcome::Invalidated),
+                    resumed = admission.resume() => resumed?,
+                }
+            }
             // The shutdown arm wraps the provider poll and nothing else. Every
             // other await in this loop - barrier recording, waived-barrier
             // crossing - runs inside an arm, and a select cannot destroy a
@@ -484,7 +526,7 @@ impl InventoryFusion {
                     // of its own, so even an empty folder - which yields no
                     // page at all - tells the consumer which generation it now
                     // holds before the terminal checkpoint lands.
-                    if announced.is_some() {
+                    if announced.is_some() && checkpoint.is_none() {
                         let empty = bifrost_types::InventoryBatch {
                             items: Vec::new(),
                             removed: Vec::new(),
@@ -495,7 +537,23 @@ impl InventoryFusion {
                             coverage: completion.coverage.clone(),
                             identity: announced.clone(),
                         };
+                        let reservation = match publisher
+                            .reserve_page(&scope, fence, || {
+                                if let Some(admission) = &mut admission {
+                                    drop(admission.permit.take());
+                                }
+                            })
+                            .await
+                        {
+                            Ok(reservation) => reservation,
+                            Err(Error::Superseded) => {
+                                Self::warn_invalidated(&scope, delivery);
+                                return Ok(FusionOutcome::Invalidated);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         match self.forward_inventory_batch(
+                            reservation,
                             &publisher,
                             &scope,
                             &empty,
@@ -544,13 +602,32 @@ impl InventoryFusion {
                         // Only a durable write of this publication, or of a live
                         // successor, confirms the establishment window; an
                         // earlier page's row certifies only its own prefix.
-                        self.publisher.coverage.arm_establishment_terminal(&scope);
+                        let reservation = match publisher
+                            .reserve_page(&scope, fence, || {
+                                if let Some(admission) = &mut admission {
+                                    drop(admission.permit.take());
+                                }
+                            })
+                            .await
+                        {
+                            Ok(reservation) => reservation,
+                            Err(Error::Superseded) => {
+                                return self.refused(&scope, delivery, claim).await;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         match publisher.publish_page_claimed(
                             &scope,
                             me,
                             claim,
                             fence,
                             &crate::cursor::coverage::LineageClaim::Announcing(announced.clone()),
+                            Some((
+                                reservation,
+                                announced.as_ref().and_then(|generation| {
+                                    crate::cursor::lineage::announcement(&scope, generation)
+                                }),
+                            )),
                         ) {
                             PagePublish::Sent(true) => {}
                             // Retiring a publication does not authorize installing its
@@ -652,29 +729,11 @@ impl InventoryFusion {
                         Ok(verdict) => verdict,
                         Err(error) => return Self::judge_failed(&scope, delivery, error),
                     };
-                    if verdict == PageVerdict::Stop {
-                        match self.forward_inventory_batch(
-                            &publisher,
-                            &scope,
-                            &batch,
-                            None,
-                            fence,
-                            announced.as_ref(),
-                        ) {
-                            Ok(Forwarded::Published) => {}
-                            Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
-                            Ok(Forwarded::Refused(claim)) => {
-                                return self.refused(&scope, delivery, claim).await;
-                            }
-                            Ok(Forwarded::LedgerMismatch(claim)) => {
-                                return self.ledger_mismatch(claim).await;
-                            }
-                            Err(error) => return Ok(FusionOutcome::Terminated(error)),
-                        }
-                        walk.warn_coverage(delivery, &scope, &batch.coverage, verdict, false);
-                        return Ok(FusionOutcome::NoCursor);
-                    }
-                    let checkpoint = batch.checkpoint.accepted(verdict.crossed()).cloned();
+                    let checkpoint = if verdict == PageVerdict::Stop {
+                        None
+                    } else {
+                        batch.checkpoint.accepted(verdict.crossed()).cloned()
+                    };
                     validate_checkpoint_envelope(checkpoint.as_ref())?;
                     // A page's own position is published with the page's
                     // lineage, and an acknowledgement can make it durable
@@ -689,8 +748,34 @@ impl InventoryFusion {
                     {
                         return Ok(self.identity_contract(&scope));
                     }
-                    walk.accept(checkpoint.clone());
+                    if verdict != PageVerdict::Stop {
+                        walk.accept(checkpoint.clone());
+                    }
+                    let reservation = match publisher
+                        .reserve_page(&scope, fence, || {
+                            if let Some(admission) = &mut admission {
+                                drop(admission.permit.take());
+                            }
+                        })
+                        .await
+                    {
+                        Ok(reservation) => reservation,
+                        Err(Error::Superseded) => {
+                            if checkpoint.is_some() {
+                                let claim = crate::cursor::CoverageClaim::new(
+                                    batch.coverage.clone(),
+                                    self.generation,
+                                )
+                                .debt_only();
+                                return self.refused(&scope, delivery, claim).await;
+                            }
+                            Self::warn_invalidated(&scope, delivery);
+                            return Ok(FusionOutcome::Invalidated);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     match self.forward_inventory_batch(
+                        reservation,
                         &publisher,
                         &scope,
                         &batch,
@@ -709,6 +794,9 @@ impl InventoryFusion {
                         Err(error) => return Ok(FusionOutcome::Terminated(error)),
                     }
                     walk.warn_coverage(delivery, &scope, &batch.coverage, verdict, false);
+                    if verdict == PageVerdict::Stop {
+                        return Ok(FusionOutcome::NoCursor);
+                    }
                 }
                 // A producer-emitted warning is forwarded, not absorbed. Graph
                 // announces its public-folder over-cap degrade this way (past
@@ -803,8 +891,10 @@ impl InventoryFusion {
     /// `checkpoint` is the position the caller ACCEPTED, passed separately from
     /// the batch so nothing here can read the batch's own `PageCheckpoint` and
     /// take a withheld position.
+    #[allow(clippy::too_many_arguments)]
     fn forward_inventory_batch(
         &self,
+        reservation: crate::delivery::DeliveryReservation,
         publisher: &super::PagePublisher,
         scope: &CursorScope,
         batch: &bifrost_types::InventoryBatch,
@@ -821,6 +911,7 @@ impl InventoryFusion {
             return Ok(Forwarded::Undelivered);
         }
         publisher.publish_inventory(
+            reservation,
             scope,
             batch,
             batch.items.iter().map(|entry| &entry.id),
@@ -887,7 +978,7 @@ impl InventoryFusion {
 /// admission. Sending a backfill checkpoint through the unstamped change path
 /// would leave it without a delivery stamp. A `PublicationStream::Backfill` entry whose
 /// `delivered_at` stays `None` for ever is charged against the account's backfill
-/// bound and can be freed only by an acknowledgement, a lag or a reset - the
+/// bound and can be freed only by an acknowledgement, departure or reset - the
 /// receiver-drop sweep will not touch it, because an unsent page is deliberately
 /// never swept. A provider that attached one to an inventory batch would quietly
 /// spend a permanent slot of the bound per scope.
@@ -1384,7 +1475,7 @@ mod tests {
     /// publishes it unstamped, so a `PublicationStream::Backfill` entry created here is never
     /// stamped with a delivery. An unsent stamp is deliberately never swept, so
     /// that entry is charged against the account's backfill bound until an
-    /// acknowledgement, a lag or a reset frees it - a permanent slot of the bound
+    /// acknowledgement, departure or reset frees it - a permanent slot of the bound
     /// spent per scope, narrowing every later cold start.
     #[test]
     fn a_fusion_batch_may_not_carry_a_backfill_checkpoint() {

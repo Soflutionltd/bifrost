@@ -106,14 +106,20 @@ async fn recovered_ids_are_published_under_their_own_scope() {
             {
                 // Publish exactly as the real writer's turn does.
                 let published = publication.is_some_and(|publication| {
-                    crate::repair::publish_recovered(
-                        &publication.delivery,
-                        &writer_coverage,
-                        &publication.scope,
-                        &publication.ids,
-                    )
-                    .expect("one ledger")
-                    .is_some()
+                    publication
+                        .reservation
+                        .admit(|admission| {
+                            crate::repair::publish_recovered(
+                                admission,
+                                &writer_coverage,
+                                &publication.scope,
+                                &publication.ids,
+                                publication.fence,
+                            )
+                        })
+                        .expect("open delivery")
+                        .expect("one ledger")
+                        .is_some()
                 });
                 let count = resolutions.len();
                 applied.push((count, published));
@@ -135,6 +141,7 @@ async fn recovered_ids_are_published_under_their_own_scope() {
         Some(&delivery),
         &WriterHandle::new(writer_tx.clone()),
         8,
+        None,
         None,
     )
     .await
@@ -246,6 +253,7 @@ async fn an_outcome_refused_before_publication_publishes_nothing() {
         &WriterHandle::new(writer_tx.clone()),
         8,
         None,
+        None,
     )
     .await
     .expect("repair pass runs");
@@ -281,12 +289,19 @@ async fn a_repair_publication_is_refused_by_a_gate_bound_to_another_ledger() {
     let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
     let mut consumer = delivery.subscribe(None, Arc::clone(&gate_ledger));
 
-    let refused = crate::repair::publish_recovered(
-        &delivery,
-        &writer_ledger,
-        &scope("scope-a"),
-        &[ObjectId("scope-a".into())],
-    );
+    let refused = delivery
+        .try_reserve()
+        .unwrap()
+        .admit(|admission| {
+            crate::repair::publish_recovered(
+                admission,
+                &writer_ledger,
+                &scope("scope-a"),
+                &[ObjectId("scope-a".into())],
+                None,
+            )
+        })
+        .unwrap();
     assert!(matches!(refused, Err(crate::Error::DeliveryLedgerMismatch)));
     assert!(
         consumer.try_recv().is_err(),
@@ -294,13 +309,20 @@ async fn a_repair_publication_is_refused_by_a_gate_bound_to_another_ledger() {
     );
 
     // The gate's own ledger still publishes through it.
-    let delivered = crate::repair::publish_recovered(
-        &delivery,
-        &gate_ledger,
-        &scope("scope-a"),
-        &[ObjectId("scope-a".into())],
-    )
-    .expect("same ledger");
+    let delivered = delivery
+        .try_reserve()
+        .unwrap()
+        .admit(|admission| {
+            crate::repair::publish_recovered(
+                admission,
+                &gate_ledger,
+                &scope("scope-a"),
+                &[ObjectId("scope-a".into())],
+                None,
+            )
+        })
+        .unwrap()
+        .expect("same ledger");
     assert!(delivered.is_some());
 }
 
@@ -311,4 +333,78 @@ fn walk_generation(value: u64) -> crate::cursor::WalkGeneration {
         let _ = coverage.next_generation();
     }
     coverage.next_generation()
+}
+
+#[tokio::test]
+async fn a_repair_waiting_for_delivery_does_not_hold_the_writer() {
+    let account_id = bifrost_types::AccountId("acct".into());
+    let account = StubAccount {
+        repair_hook: Some(Arc::new(|request| {
+            InventoryRepairEvent::Outcome(InventoryRepairOutcome::ObjectRecovered {
+                attempt: request.attempt,
+                entry: Box::new(entry(ObjectId(
+                    String::from_utf8(request.key.0.clone()).unwrap(),
+                ))),
+            })
+        })),
+        ..StubAccount::new(vec![scope("scope-a")])
+    };
+    let coverage = Arc::new(PendingCoverage::new());
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = crate::SyncControl::new_with_publications(
+        account_id.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let (writer, writer_task) = WriterHandle::spawn(
+        account_id.clone(),
+        Arc::new(crate::InMemoryCheckpointStore::default()),
+        control,
+        1,
+    );
+    let (changes_tx, _) = broadcast::channel(1);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_numbered_capacity(
+        changes_tx, 1,
+    ));
+    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+    assert!(delivery.publish_acknowledgeable(MultiplexerEvent {
+        scope: crate::EventScope::Cursor(scope("scope-a")),
+        event: Arc::new(SyncEvent::Done(None)),
+        checkpoint: None,
+        publication: None,
+    }));
+
+    let ledger = two_scope_ledger();
+    {
+        let repair = run_repair_pass_observed(
+            &account,
+            &account_id,
+            &ledger,
+            Some(&delivery),
+            &writer,
+            1,
+            None,
+            None,
+        );
+        tokio::pin!(repair);
+        assert!(futures::poll!(&mut repair).is_pending());
+        assert_eq!(
+            coverage.outstanding(),
+            0,
+            "waiting repair has issued no token"
+        );
+        writer
+            .get_ledger()
+            .await
+            .expect("writer serves requests while repair is parked");
+        assert!(consumer.try_recv().unwrap().ack_token().is_none());
+        assert_eq!(repair.await.expect("repair publishes"), 0);
+        assert!(consumer.try_recv().unwrap().ack_token().is_some());
+    }
+    drop(writer);
+    writer_task.await.expect("writer exits");
 }

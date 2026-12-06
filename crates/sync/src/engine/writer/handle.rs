@@ -376,6 +376,10 @@ impl WriterHandle {
         .await?
     }
 
+    pub(crate) fn publication_ledger(&self) -> Option<&crate::cursor::PendingCoverage> {
+        self.coverage.as_deref()
+    }
+
     pub(crate) async fn apply_repair(
         &self,
         resolutions: Vec<crate::repair::RepairResolution>,
