@@ -2901,9 +2901,12 @@ input window and the advertised batching maximum. Hydration retains its separate
 `deletion_check_interval` remain reserved hints: the account has no background
 polling scheduler. Explicit changes requests always check current state; delaying
 flag or deletion observations would leave stale mail visible. Polling cadence
-belongs to the engine. Priority is retained as a hint for IMAP (which owns no
-priority scheduler) and forwarded to composed DAV accounts, whose HTTP admission
-schedulers can apply it. No published knob is removed.
+belongs to the engine. `set_priority` is forwarded to composed DAV accounts,
+whose bifrost-net admission ranks requests by work class and account priority.
+IMAP mail itself does not rank: the session pool is FIFO and blind to work class
+and priority, so an open competes with a walk's checkouts on equal terms, and the
+engine's scheduler is the only ordering IMAP work gets. No published knob is
+removed.
 
 Role name fallback honors the LIST hierarchy delimiter exactly. A NIL delimiter
 means a flat namespace: `Projects/Sent` is an ordinary literal name and cannot

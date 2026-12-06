@@ -294,6 +294,41 @@ fn drain<E>(stream: AccountStream<E>) -> Vec<E> {
         .expect("stub streams are immediately ready")
 }
 
+/// The generated `ClassedAccount` forwarding runs an operation as the class
+/// installed when it was constructed, `Live` when none was, whatever class
+/// is installed by whoever later polls it.
+#[test]
+fn classed_account_keeps_the_construction_class_defaulting_to_live() {
+    use crate::WorkClass;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recording = |seen: &Arc<Mutex<Vec<WorkClass>>>| -> AccountStream<InventoryEvent> {
+        let seen = Arc::clone(seen);
+        Box::pin(futures::stream::poll_fn(move |_| {
+            seen.lock().expect("lock").push(WorkClass::current());
+            std::task::Poll::Ready(None)
+        }))
+    };
+    let stub = Arc::new(Stub::default());
+    let account = crate::ClassedAccount::wrap(Arc::clone(&stub) as Arc<dyn Account>);
+
+    *stub.inventory.lock().expect("stub lock") = Some(recording(&seen));
+    let engine = account.inventory_stream(CursorScope::Account);
+    let passthrough = {
+        let _class = WorkClass::Interactive.enter();
+        *stub.inventory.lock().expect("stub lock") = Some(recording(&seen));
+        account.inventory_stream(CursorScope::Account)
+    };
+    {
+        let _polled_by = WorkClass::Backfill.enter();
+        drain(engine);
+    }
+    drain(passthrough);
+    assert_eq!(
+        *seen.lock().expect("lock"),
+        [WorkClass::Live, WorkClass::Interactive]
+    );
+}
+
 #[test]
 fn a_future_built_before_close_and_polled_after_is_refused_without_reaching_the_provider() {
     let (stub, gate) = gate();

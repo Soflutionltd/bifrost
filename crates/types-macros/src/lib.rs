@@ -23,6 +23,11 @@
 //! - `#[admission(close)]` - closes admission synchronously, then calls the
 //!   provider's `close` synchronously and returns its future.
 //!
+//! The same walk generates `ClassedAccount`'s forwarding impl
+//! (`crate::work_class`): the gated and classifying methods - every method that
+//! starts provider work - run under the class current at construction; the
+//! exempt methods and `close` forward unchanged.
+//!
 //! The generated items live in the crate that declares the trait and refer to
 //! `crate::closing`, so this macro is only meaningful inside `bifrost-types`.
 
@@ -81,6 +86,7 @@ fn expand(item: &mut ItemTrait) -> syn::Result<TokenStream2> {
     let trait_ident = item.ident.clone();
     let mut methods = Vec::new();
     let mut exempt = Vec::new();
+    let mut classed = Vec::new();
     let mut errors: Option<syn::Error> = None;
     for trait_item in &mut item.items {
         let TraitItem::Fn(method) = trait_item else {
@@ -103,6 +109,7 @@ fn expand(item: &mut ItemTrait) -> syn::Result<TokenStream2> {
             Ok(tokens) => methods.push(tokens),
             Err(error) => combine(&mut errors, error),
         }
+        classed.push(forward_classed(&trait_ident, method, &policy));
     }
     if let Some(errors) = errors {
         return Err(errors);
@@ -119,6 +126,13 @@ fn expand(item: &mut ItemTrait) -> syn::Result<TokenStream2> {
             /// Every `Account` method the gate forwards unchanged after close,
             /// generated from the same trait walk as the forwarding impl.
             pub const EXEMPT_METHODS: &'static [&'static str] = &[#(#exempt),*];
+        }
+
+        impl<A> #trait_ident for crate::work_class::ClassedAccount<A>
+        where
+            A: #trait_ident + ?Sized + 'static,
+        {
+            #(#classed)*
         }
     })
 }
@@ -153,6 +167,63 @@ fn take_policy(attrs: &mut Vec<Attribute>, name: &Ident) -> syn::Result<Policy> 
             ),
         )
     })
+}
+
+/// The `ClassedAccount` forwarding method: every method that starts provider
+/// work (the gated and classifying ones) is called with the operation's class
+/// installed and returns a future or stream that installs it on every poll.
+/// Exempt methods and `close` forward unchanged. Signature errors are
+/// reported once, by `forward`.
+fn forward_classed(trait_ident: &Ident, method: &TraitItemFn, policy: &Policy) -> TokenStream2 {
+    let sig = &method.sig;
+    let name = &sig.ident;
+    let output = match &sig.output {
+        ReturnType::Default => quote!(),
+        ReturnType::Type(arrow, ty) => quote!(#arrow #ty),
+    };
+    let where_clause = &sig.generics.where_clause;
+    let mut inputs = sig.inputs.iter();
+    let Some(FnArg::Receiver(receiver)) = inputs.next() else {
+        return TokenStream2::new();
+    };
+    let (by_arc, receiver_tokens) = match &receiver.kind {
+        syn::ReceiverKind::Reference(..) => (false, quote!(&self)),
+        syn::ReceiverKind::Typed(_, ty) => (true, quote!(self: #ty)),
+        syn::ReceiverKind::Value => (true, quote!(self: Self)),
+        _ => return TokenStream2::new(),
+    };
+    let mut params = Vec::new();
+    let mut arg_names = Vec::new();
+    for (index, input) in inputs.enumerate() {
+        let FnArg::Typed(typed) = input else {
+            return TokenStream2::new();
+        };
+        let arg = format_ident!("__arg{index}");
+        let ty = &typed.ty;
+        params.push(quote!(#arg: #ty));
+        arg_names.push(arg);
+    }
+    let inner_ref = if by_arc {
+        quote!(::std::sync::Arc::clone(&self.inner))
+    } else {
+        quote!(&*self.inner)
+    };
+    let call = quote!(<A as #trait_ident>::#name(#inner_ref, #(#arg_names),*));
+    let body = match policy {
+        Policy::Exempt | Policy::Close => call,
+        Policy::Gate(_) | Policy::Classify(_) => quote! {
+            crate::work_class::classed(
+                crate::work_class::ClassedAccount::<A>::class(),
+                move || #call,
+            )
+        },
+    };
+    quote! {
+        #[inline]
+        fn #name(#receiver_tokens, #(#params),*) #output #where_clause {
+            #body
+        }
+    }
 }
 
 fn forward(

@@ -302,7 +302,7 @@ impl EwsRegistry {
                 claim,
                 done: Some(tx),
             };
-            tokio::spawn(async move {
+            tokio::spawn(bifrost_types::WorkClass::Live.scope(async move {
                 let result = releaser(settle.id.clone()).await;
                 settle.settle(&result);
                 if let Err(error) = result {
@@ -319,7 +319,7 @@ impl EwsRegistry {
                          later Subscribe or close to retry, unless Exchange denied ownership"
                     );
                 }
-            })
+            }))
         };
         // Ledger -> task registry is the lock order. The entry is marked
         // Releasing under the same ledger hold that publishes the task, so
@@ -425,7 +425,9 @@ fn ews_session_body<E: EwsExecute + Send + Sync + 'static>(
         let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
         let task = subscribe_task(account.clone(), std::sync::Arc::clone(&ews), stop.clone(), answer_tx, ack_rx);
-        if !account.push_tasks.admit(move || tokio::spawn(task)) { yield E::Ended(End::Stopped); return; }
+        // Push maintenance runs as live work: the caller's class does not
+        // cross the spawn, and unclassified work would rank as Interactive.
+        if !account.push_tasks.admit(move || tokio::spawn(bifrost_types::WorkClass::Live.scope(task))) { yield E::Ended(End::Stopped); return; }
         // Stop and close need not wait for the answer: the task owns it, and
         // releases it when this side is gone. Both handoff ends are dropped
         // BEFORE the terminal yield: a caller may hold the ended stream

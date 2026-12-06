@@ -308,7 +308,10 @@ impl PubSubControl {
         let gap = Arc::new(AtomicBool::new(false));
         let fresh = Arc::new(AtomicBool::new(false));
         let available = config.is_some();
-        tokio::spawn(watch_actor(
+        // The watch actor is push maintenance: live work, not the
+        // unclassified (Interactive) class a spawned task would otherwise run
+        // as in bifrost-net's admission.
+        tokio::spawn(bifrost_types::WorkClass::Live.scope(watch_actor(
             client,
             config,
             shutdown.clone(),
@@ -317,7 +320,7 @@ impl PubSubControl {
             Arc::clone(&fresh),
             receiver,
             WatchOwnership::new(mailbox_watch(mailbox)),
-        ));
+        )));
         Self {
             commands,
             schedule,

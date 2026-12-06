@@ -104,6 +104,22 @@ nonblocking contract applies. A provider deferring repair of an installed
 cursor must let the ordinary drive raise recovery again when capacity
 returns.
 
+## Work class
+
+`WorkClass` (`work_class.rs`: `Interactive`, `Live`, `Backfill`) says what a
+provider call serves; `WorkClass::priority(account)` is the one rule turning it
+and the account priority into an admission priority, used by the sync
+engine's lanes and `bifrost-net`'s HTTP queues. The class is ambient: a
+thread-local installed for the duration of each poll by `WorkClass::scope` /
+`scope_stream` (and for a synchronous call by `WorkClass::enter`), restored on
+drop; outside any scope code runs as `Interactive`. It does not cross a spawn.
+`ClassedAccount` is a second generated forwarding impl from the same trait
+walk as the closing gate: gated and classifying methods are called with the
+operation's class installed (the installed class, else `Live`) and return a
+future or stream that installs it on every poll; exempt methods and `close`
+forward unchanged, so `inventory_resume_stream`'s `Some`/`None` and the
+synchronous close are untouched.
+
 ## Closed-account stream policy
 
 The wrapper is `bifrost_types::ClosingAccount`, with its `Account` impl

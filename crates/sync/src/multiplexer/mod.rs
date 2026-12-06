@@ -689,6 +689,7 @@ async fn spawn_scope_poll_inner(
                                 account_id: &account_id,
                                 control: &control,
                                 permit: Some(admitted.permit),
+                                kind: crate::scheduler::WorkKind::Sync,
                             }),
                         Some(leased),
                     )

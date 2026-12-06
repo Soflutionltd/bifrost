@@ -363,6 +363,34 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
+- **IMAP mail opens are not ranked ahead of walks.** Net admission now ranks
+  requests by `WorkClass` (Interactive ahead of live and backfill, a reserved
+  unit at each limit), but IMAP mail never goes through net: the session pool
+  (`imap/src/account/pool.rs` `acquire_member`) is FIFO and blind to class, and
+  a walk holding the only data session must reach a safe yield point before an
+  open can run. Needs class-aware checkout (the class does reach the pool's
+  callers inline, but inventory and hydration start provider workers it would
+  have to be carried into) and a decision on walk yield points. (PRIO spar,
+  filed not built.)
+
+- **Graph background `$batch` claims spend the Interactive reserve.**
+  `graph/src/client.rs` `claims` caps a per-mailbox batch claim at 4 against a
+  shared limit of 4, so a full-width backfill batch runs as net's serialized
+  exception and an open waits for the whole exchange. Claiming 3 while the
+  server runs 4 would overcommit the mailbox; the fix is for Graph to split
+  non-Interactive batches to at most `limit - 1` sub-requests per mailbox.
+  (PRIO spar.)
+
+- **A request's concurrency claim is held through credential waits and
+  absorbed retry sleeps.** `net/src/request.rs` takes claims once before the
+  first attempt and keeps them through token lookup and Retry-After waits up
+  to `max_absorbed_wait`, so backfill can sit on a slot without wire progress.
+  The Interactive reserve bounds the effect on opens; reacquiring per attempt
+  would remove it but reshapes the deadline, refund and attempt-evidence
+  contracts the RETRY item settled. Shared credential refresh is likewise a
+  dependency outside the admission queues: an open can wait on a refresh a
+  backfill request started. (PRIO spar.)
+
 - **A reattach during cold start walks every remaining folder serially under
   the reopen lock.** `reattach/transaction.rs` runs `run_establish` inline,
   in discovery order, for each discovered scope without a cursor, so a reopen

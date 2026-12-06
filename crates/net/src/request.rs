@@ -369,9 +369,21 @@ struct RequestBuilderInner {
     // funnels may customize accounting, but cannot widen credential authority.
     session_policy: bool,
     statuses_as_data: Vec<StatusCode>,
+    /// Explicit work class; `None` takes the class installed when the
+    /// request is first polled.
+    work_class: Option<bifrost_types::WorkClass>,
 }
 
 impl RequestBuilder {
+    /// Run this request as `class` whatever class is installed when it is
+    /// sent. For work a provider spawns onto its own task, where the
+    /// caller's class does not reach.
+    #[must_use]
+    pub fn work_class(mut self, class: bifrost_types::WorkClass) -> Self {
+        self.inner.work_class = Some(class);
+        self
+    }
+
     pub(crate) fn lock_session(mut self) -> Self {
         self.inner.session_policy = true;
         self
@@ -518,6 +530,7 @@ impl RequestBuilder {
                 credential_url: false,
                 session_policy: false,
                 statuses_as_data: Vec::new(),
+                work_class: None,
             },
         }
     }
@@ -1166,10 +1179,13 @@ fn normalize_claims(
     Ok(normalized)
 }
 
-async fn acquire_claims(claims: Vec<(ConcurrencyLimit, usize)>) -> Vec<ConcurrencyPermit> {
+async fn acquire_claims(
+    claims: Vec<(ConcurrencyLimit, usize)>,
+    precedence: crate::precedence::Precedence,
+) -> Vec<ConcurrencyPermit> {
     let mut permits = Vec::with_capacity(claims.len());
     for (limit, demand) in claims {
-        permits.push(limit.acquire_weighted(demand).await);
+        permits.push(limit.acquire_as(demand, precedence).await);
     }
     permits
 }
@@ -1225,6 +1241,7 @@ pub(crate) async fn send_streaming_inner(
         session_policy: _,
         statuses_as_data,
         execution_budget,
+        work_class,
     } = builder.inner;
 
     // Surface any deferred error from a fluent setter (e.g. `json()`
@@ -1245,7 +1262,15 @@ pub(crate) async fn send_streaming_inner(
     // `Timeout { Unsent }`. Held across retries and redirect hops: see
     // `ConcurrencyLimit`.
     let claims = normalize_claims(account.concurrency_limit(), concurrency)?;
-    let permit = deadline.bound(acquire_claims(claims)).await?;
+    // The request's standing in every admission queue: its work class (set
+    // on the builder, else the class installed around this first poll, else
+    // Interactive) applied to the account priority, resolved once here and
+    // kept across retries and redirect hops.
+    let precedence = crate::precedence::Precedence::new(
+        work_class.unwrap_or_else(bifrost_types::WorkClass::current),
+        account.priority(),
+    );
+    let permit = deadline.bound(acquire_claims(claims, precedence)).await?;
     // The account's execution budget starts only now. Waiting for a
     // concurrency slot behind healthy sibling requests is queueing, not a
     // slow server: counting it would turn a busy backfill into local
@@ -1373,10 +1398,11 @@ pub(crate) async fn send_streaming_inner(
             // burn retry budget on it.
             let rate_generation = if let Some(ref h) = hop.host {
                 deadline
-                    .bound(account.net().governor().acquire_generation_scoped(
+                    .bound(account.net().governor().acquire_as(
                         h,
                         &hop.quota_scope,
                         hop.cost_units,
+                        precedence,
                     ))
                     .await??
             } else {

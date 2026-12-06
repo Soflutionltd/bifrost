@@ -220,11 +220,11 @@ pub(super) async fn maintain_row(account: &GraphAccount, snapshot: DueRow) -> Ro
     // one the walk waits for: a renewal only changes a row the walk locks
     // anyway (its lock orders them), and never installs a lease.
     let admitted = account.push_tasks.admit(move || {
-        tokio::spawn(async move {
+        tokio::spawn(bifrost_types::WorkClass::Live.scope(async move {
             let store = std::sync::Arc::clone(owner.webhooks.store());
             let exchange = store.lock([snapshot.resource.clone()]).await;
             let _ = reply.send(maintain_locked(&owner, &exchange, &snapshot).await);
-        })
+        }))
     });
     if !admitted {
         return RowOutcome::Settled;

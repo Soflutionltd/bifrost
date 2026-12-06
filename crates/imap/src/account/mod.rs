@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -451,7 +450,6 @@ pub(crate) struct ImapAccountInner {
     pub(crate) shutdown: CancellationToken,
     pub(crate) close_completion: std::sync::OnceLock<close::Completion>,
     pub(crate) send_gate: tokio::sync::RwLock<()>,
-    pub(crate) priority: AtomicU8,
     pub(crate) bandwidth_budget: bifrost_net_core::BandwidthBudget,
     pub(crate) push: push::PushState,
     pub(crate) contacts: Option<Arc<dyn Account>>,
@@ -542,7 +540,6 @@ impl ImapAccount {
                 shutdown: CancellationToken::new(),
                 close_completion: std::sync::OnceLock::new(),
                 send_gate: tokio::sync::RwLock::new(()),
-                priority: AtomicU8::new(Priority::Normal as u8),
                 bandwidth_budget: parts.bandwidth_budget,
                 push,
                 contacts: parts.contacts,
@@ -959,12 +956,12 @@ impl Account for ImapAccount {
         }
     }
 
-    // Account: stores the engine priority hint; direct ImapConnection calls remain caller scheduled.
+    // Account: forwards the engine priority to the composed DAV accounts.
     fn set_priority(&self, priority: Priority) {
-        // IMAP has no autonomous scheduler: delaying explicit calls would hide
-        // fresh mail from an enterprise user. The engine schedules IMAP work.
-        // Composed HTTP accounts do own admission schedulers and must see the hint.
-        self.priority.store(priority as u8, Ordering::Release);
+        // IMAP mail admission (the session pool) does not rank by priority or
+        // work class: the engine's scheduler orders IMAP work before it
+        // reaches the pool, and an open competes FIFO for a session. The
+        // composed DAV accounts admit through bifrost-net, which ranks by it.
         if let Some(contacts) = &self.contacts {
             contacts.set_priority(priority);
         }

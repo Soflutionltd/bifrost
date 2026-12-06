@@ -36,6 +36,7 @@ pub mod exchange;
 pub mod hold;
 pub mod net;
 pub mod pagination;
+mod precedence;
 pub mod proxy;
 pub mod rate;
 pub mod redirect;
@@ -81,7 +82,7 @@ pub use http_status::{HttpErrorPolicy, StatusOverride, StatusPolicy, classify_st
 // which is a feature-graph accident rather than a contract.
 pub use bifrost_net_core::MeteredStream;
 pub use bifrost_types::{
-    AccountFuture, AccountId, ByteRange, Priority, RetryHint, TransmissionState,
+    AccountFuture, AccountId, ByteRange, Priority, RetryHint, TransmissionState, WorkClass,
 };
 pub use concurrency::ConcurrencyLimit;
 pub use config::{DEFAULT_MAX_BUFFERED_RESPONSE, NetConfig};

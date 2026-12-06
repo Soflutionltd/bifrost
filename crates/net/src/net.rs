@@ -376,7 +376,7 @@ impl Net {
                 concurrency_limit: spec.concurrency_limit,
                 user_agent: spec.user_agent,
                 follow_redirects: spec.follow_redirects,
-                priority: Mutex::new(Priority::Foreground),
+                priority: Mutex::new(Priority::Normal),
             }),
         }
     }
@@ -510,8 +510,9 @@ pub(crate) struct AccountNetInner {
     pub(crate) user_agent: String,
     /// Account-scoped redirect policy and trusted-host allowlist.
     pub(crate) follow_redirects: FollowRedirects,
-    /// Engine-controlled priority hint, stored as its actual type so a new
-    /// priority cannot silently decode as Normal.
+    /// Engine-controlled account priority, read by request admission. Starts
+    /// at `Normal`, the engine's own default, so an account the engine has
+    /// not ranked yet is neither raised nor lowered.
     pub(crate) priority: Mutex<Priority>,
     /// Shared per-id payload admission, independent of handle registration.
     pub(crate) bandwidth_budget: BandwidthBudget,
@@ -865,7 +866,10 @@ impl AccountNet {
         &self.inner.bandwidth_budget
     }
 
-    /// Set the engine-controlled priority hint.
+    /// Set the engine-controlled account priority. A request's place in the
+    /// concurrency and rate queues is its `WorkClass` applied to this value,
+    /// read once when the request enters admission: live work runs at it,
+    /// backfill below it, Interactive requests at `Foreground` regardless.
     pub fn set_priority(&self, p: Priority) {
         *self
             .inner
@@ -874,7 +878,7 @@ impl AccountNet {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = p;
     }
 
-    /// Current priority hint.
+    /// Current account priority.
     #[must_use]
     pub fn priority(&self) -> Priority {
         *self

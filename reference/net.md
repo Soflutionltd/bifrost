@@ -937,8 +937,12 @@ bucket, naming `quota_scope` as the way to reach the rest. An account that
 talks to one host under two quotas - the Gmail per-project and per-user shape -
 must say which per request; the declaration order cannot know.
 
-Scoped admission joins a FIFO ticket queue. Only
-the head may debit; admission wakes its successor, a refund wakes the
+Scoped admission joins a ticket queue in work-class precedence order (see
+"Request priority" below). Only the head may debit, and membership, head
+identity, refill and debit are decided in one critical section: an
+Interactive arrival can be inserted ahead of a waiting head at any moment,
+and a head checked under one lock and debited under another would pop the
+newcomer's ticket. Admission wakes its successor, a refund wakes the
 head, and cancellation removes its ticket and hands off if necessary.
 Each waiter holds its own `Notify`, so every wake is addressed rather
 than broadcast.
@@ -1004,17 +1008,22 @@ caller bug, debug-asserted and otherwise raised to one. Distinct limits are
 acquired in increasing process-unique identity order to avoid lock-order cycles.
 Cancellation or deadline expiry drops all claims acquired so far.
 
-Each limit has one mutex protecting capacity, admitted demand, and a FIFO
-waiter queue. Only the head is considered, deliberately blocking cheap followers
-behind expensive heads. A head fits if its demand is within available capacity;
-an oversized head can instead run exclusively when admitted demand is zero.
+Each limit has one mutex protecting capacity, admitted demand, and a waiter
+queue in work-class precedence order (see "Request priority" below). Only the
+head is considered, deliberately blocking cheap followers behind expensive
+heads. A head fits if its demand is within the capacity available to it; an
+oversized head can instead run exclusively when admitted demand is zero. At a
+limit of two or more, non-Interactive heads see one unit less (the Interactive
+reserve), so a non-Interactive claim wider than `limit - 1` runs only on an
+idle limit, and while that full-width grant is outstanding an Interactive
+request waits for it.
 Admitted demand never exceeds capacity except for one exclusive oversized claim
 or while previously admitted work drains after a shrink. The exclusive claim is
 recorded at its full demand, so growing cannot expose fictitious capacity.
 Growing and releasing pump the queue; shrinking revokes nothing and needs no
 debt. A zero capacity is raised to one with a warning.
 
-Admission is FIFO, but granted waiters may resume in any order. A granted future
+Admission follows queue order, but granted waiters may resume in any order. A granted future
 that is neither polled nor dropped reserves capacity. Cancelling a queued future
 removes it; cancelling an unpolled grant releases its full demand. Transfer to
 an owned guard happens synchronously under the mutex. Wakers are collected
@@ -1026,6 +1035,42 @@ bounds admission and expires as `Timeout { Unsent }`. `send` releases on return;
 `send_streaming` and `download_stream` carry the owned guard collection in the
 body stream until it ends, fails or is dropped. Keeping a streamed body open
 while awaiting more work on the same limit can deadlock.
+
+## Request priority
+
+The promise: a backfill cannot starve the message a user opens. Account
+priority alone cannot keep it, since both are requests on one account, so
+every request also carries a `bifrost_types::WorkClass` (`Interactive`,
+`Live`, `Backfill`). Its standing is the class applied to the account priority
+(`WorkClass::priority`, the same rule the sync engine's lanes use), resolved
+once when the request enters admission and kept across retries and redirect
+hops. The class is `RequestBuilder::work_class` if set, else the class
+installed around the request's first poll, else `Interactive`. The class is
+ambient: `WorkClass::scope` installs it for each poll, so it reaches every
+request a provider makes inline, but not a `tokio::spawn`; provider push
+maintenance tasks scope themselves `Live` at the spawn. The sync engine runs
+its calls through `ClassedAccount` (`Live` unless it installs `Backfill` for a
+walk admitted as backfill or `Interactive` in a passthrough door).
+`AccountNet::priority` starts at `Normal`, the engine's default.
+
+Both queues (`precedence.rs`) order the same way. Interactive waiters go
+ahead of every non-Interactive waiter, FIFO among themselves, and charge
+nothing. Non-Interactive waiters are ordered by rank, FIFO within a rank; a
+later arrival of strictly better rank passes a waiter, but each waiter can be
+passed by non-Interactive arrivals at most `MAX_OVERTAKES` times, after which
+it is a barrier. That bounds how long live traffic can hold backfill out of a
+shared bucket and lets a weighted head keep the front. The governor has no
+token reserve: an Interactive head waits for its own cost to refill.
+
+What is guaranteed: at each limit and bucket, queued Interactive waiters take
+precedence over queued non-Interactive ones; at a stable limit of two or more,
+non-Interactive grants leave one unit for Interactive work, except while a
+full-width non-Interactive grant is outstanding. Not covered: an earlier
+weighted Interactive head can hold a later single-unit one behind it; capacity
+granted before a shrink is not reclaimed; a claim holds its unit through
+credential waits, absorbed retry waits and its whole body; shared credential
+refresh is a dependency outside the queues; IMAP mail does not admit through
+net at all.
 
 `AccountNet::shared_concurrency_limit(key, limit)` accesses a registry on its
 owning `Net`, shared across that Net's accounts, never process-global. Entries

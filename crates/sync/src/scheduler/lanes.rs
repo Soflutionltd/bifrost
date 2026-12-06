@@ -43,14 +43,17 @@ pub enum WorkKind {
 }
 
 impl WorkKind {
+    /// The work class provider calls made under this kind run as; the lane
+    /// and `bifrost-net`'s admission rank both derive from it.
+    pub(crate) fn class(self) -> bifrost_types::WorkClass {
+        match self {
+            Self::Backfill => bifrost_types::WorkClass::Backfill,
+            Self::Sync | Self::Mutation => bifrost_types::WorkClass::Live,
+        }
+    }
+
     pub(crate) fn priority(self, account_priority: Priority) -> Priority {
-        if self != Self::Backfill {
-            return account_priority;
-        }
-        match account_priority {
-            Priority::Background | Priority::Bulk => Priority::Bulk,
-            _ => Priority::Background,
-        }
+        self.class().priority(account_priority)
     }
 
     // Live and historical work share one budget class so a permit is always

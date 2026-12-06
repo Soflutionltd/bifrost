@@ -4,9 +4,12 @@
 //! construction. The governor enforces it on every request. `Notify`
 //! is used rather than fixed sleeps so a 429 with a long
 //! `Retry-After` can refund the unused cost and wake other waiters
-//! immediately. Admission is FIFO: each `acquire` takes a ticket in
-//! its host's queue and only the head may debit, so a waiter cannot
-//! starve behind a stream of later arrivals.
+//! immediately. Each `acquire` takes a ticket in its bucket's queue and
+//! only the head may debit. The queue is ordered by work class: a request a
+//! user is waiting for queues ahead of live and backfill work, and a waiter
+//! can be passed by later non-Interactive arrivals only a bounded number of
+//! times, so it cannot starve behind a stream of them. There is no token
+//! reserve: an Interactive head waits only for its own cost to refill.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -18,6 +21,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::error::Error;
+use crate::precedence::Precedence;
 
 /// A per-host quota declaration. Gmail's 250 units/sec, Graph's
 /// per-tenant 10 units/sec, etc. Protocol crates hand a list of
@@ -147,7 +151,8 @@ pub(crate) struct HostBucket {
     pub(crate) cost_default: u32,
     /// Wall-clock instant of the last refill calculation.
     pub(crate) last_refill: Instant,
-    /// FIFO admission queue. Only its front entry may debit tokens.
+    /// Admission queue in precedence order. Only its front entry may debit
+    /// tokens.
     waiters: VecDeque<RateWaiter>,
     next_waiter_id: u64,
     /// Identity of this bucket *instance*, distinct from the host name.
@@ -343,11 +348,35 @@ impl RateLimitGovernor {
     }
 
     /// Acquire from one `(host, quota_scope)` bucket and return its generation.
+    /// The waiter queues as the work class current when this is called, at
+    /// `Normal` account priority.
     pub fn acquire_generation_scoped(
         &self,
         host: &str,
         quota_scope: impl Into<crate::QuotaScope>,
         cost: u32,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<RateGeneration>, Error>>
+                + Send
+                + 'static,
+        >,
+    > {
+        self.acquire_as(
+            host,
+            quota_scope,
+            cost,
+            Precedence::new(bifrost_types::WorkClass::current(), crate::Priority::Normal),
+        )
+    }
+
+    /// Acquire from one bucket, queueing at `precedence`.
+    pub(crate) fn acquire_as(
+        &self,
+        host: &str,
+        quota_scope: impl Into<crate::QuotaScope>,
+        cost: u32,
+        precedence: Precedence,
     ) -> Pin<
         Box<
             dyn std::future::Future<Output = Result<Option<RateGeneration>, Error>>
@@ -381,10 +410,17 @@ impl RateLimitGovernor {
                 };
                 bucket.next_waiter_id = bucket.next_waiter_id.wrapping_add(1);
                 let notify = Arc::new(Notify::new());
-                bucket.waiters.push_back(RateWaiter {
-                    id: ticket.id,
-                    notify: Arc::clone(&notify),
-                });
+                crate::precedence::insert(
+                    &mut bucket.waiters,
+                    RateWaiter {
+                        id: ticket.id,
+                        notify: Arc::clone(&notify),
+                        precedence,
+                        overtaken: 0,
+                    },
+                    precedence,
+                    |waiter| (waiter.precedence, &mut waiter.overtaken),
+                );
                 (ticket, notify)
             };
             let mut guard = WaiterGuard {
@@ -394,8 +430,13 @@ impl RateLimitGovernor {
                 armed: true,
             };
             loop {
-                let is_front = {
-                    let map = buckets.lock().expect("rate-governor lock poisoned");
+                // Membership, head identity, refill and debit are decided in
+                // ONE critical section. An Interactive arrival can be inserted
+                // ahead of this ticket at any moment; checking the head under
+                // one lock and debiting under another would let a displaced
+                // waiter debit and pop the newcomer's ticket.
+                let wait_for = {
+                    let mut map = buckets.lock().expect("rate-governor lock poisoned");
                     // Three ways this ticket can have stopped being
                     // metered, all of which must complete rather than
                     // park: the host was unregistered outright, the
@@ -406,61 +447,51 @@ impl RateLimitGovernor {
                     // Completing unmetered matches the documented
                     // detach behaviour; parking on a `Notify` nothing
                     // holds any more would strand the request forever.
-                    let Some(bucket) = map.get(&key).filter(|bucket| {
+                    let Some(bucket) = map.get_mut(&key).filter(|bucket| {
                         bucket.generation == ticket.generation
                             && bucket.waiters.iter().any(|waiter| waiter.id == ticket.id)
                     }) else {
                         guard.armed = false;
                         return Ok(None);
                     };
-                    bucket.waiters.front().map(|waiter| waiter.id) == Some(ticket.id)
+                    if bucket.waiters.front().map(|waiter| waiter.id) != Some(ticket.id) {
+                        None
+                    } else {
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+                        bucket.tokens =
+                            (bucket.tokens + elapsed * bucket.refill_rate).min(bucket.burst);
+                        bucket.last_refill = now;
+                        if bucket.tokens >= cost_f {
+                            bucket.tokens -= cost_f;
+                            bucket.waiters.pop_front();
+                            if let Some(next) = bucket.waiters.front() {
+                                next.notify.notify_one();
+                            }
+                            guard.armed = false;
+                            return Ok(Some(RateGeneration(ticket.generation)));
+                        }
+                        // Not enough tokens. Compute the minimum wait until
+                        // the bucket can satisfy the request, capped at
+                        // 250 ms so the loop also picks up refunds via
+                        // `Notify` wakes promptly even if our refill math
+                        // is off. Registration rejects non-finite and
+                        // non-positive refill rates, so this calculation
+                        // is always finite and positive.
+                        let deficit = cost_f - bucket.tokens;
+                        let wait_secs = deficit / bucket.refill_rate;
+                        let wait_capped = wait_secs.clamp(0.005, 0.25);
+                        Some(Duration::from_secs_f64(wait_capped))
+                    }
                 };
-                if !is_front {
+                let Some(wait_for) = wait_for else {
                     waiter_notify.notified().await;
                     continue;
-                }
-                // Snapshot the wait duration inside the lock; the
-                // actual await happens outside.
-                let wait_for = {
-                    let mut map = buckets.lock().expect("rate-governor lock poisoned");
-                    let Some(bucket) = map
-                        .get_mut(&key)
-                        .filter(|bucket| bucket.generation == ticket.generation)
-                    else {
-                        // Host has no declared quota, or the bucket we
-                        // queued on was replaced; either way this
-                        // request is now unmetered.
-                        guard.armed = false;
-                        return Ok(None);
-                    };
-                    let now = Instant::now();
-                    let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-                    bucket.tokens =
-                        (bucket.tokens + elapsed * bucket.refill_rate).min(bucket.burst);
-                    bucket.last_refill = now;
-                    if bucket.tokens >= cost_f {
-                        bucket.tokens -= cost_f;
-                        bucket.waiters.pop_front();
-                        if let Some(next) = bucket.waiters.front() {
-                            next.notify.notify_one();
-                        }
-                        guard.armed = false;
-                        return Ok(Some(RateGeneration(ticket.generation)));
-                    }
-                    // Not enough tokens. Compute the minimum wait until
-                    // the bucket can satisfy the request, capped at
-                    // 250 ms so the loop also picks up refunds via
-                    // `Notify` wakes promptly even if our refill math
-                    // is off. Registration rejects non-finite and
-                    // non-positive refill rates, so this calculation
-                    // is always finite and positive.
-                    let deficit = cost_f - bucket.tokens;
-                    let wait_secs = deficit / bucket.refill_rate;
-                    let wait_capped = wait_secs.clamp(0.005, 0.25);
-                    Duration::from_secs_f64(wait_capped)
                 };
-                // Either a refund wakes the FIFO head or its refill
-                // timer elapses.
+                // Either a refund wakes the head or its refill timer
+                // elapses. A head displaced by an Interactive arrival
+                // rechecks, finds it is no longer the head and parks until
+                // the new head's debit or cancellation wakes it.
                 tokio::select! {
                     _ = waiter_notify.notified() => {}
                     _ = tokio::time::sleep(wait_for) => {}
@@ -515,6 +546,8 @@ static NEXT_BUCKET_GENERATION: AtomicU64 = AtomicU64::new(0);
 struct RateWaiter {
     id: u64,
     notify: Arc<Notify>,
+    precedence: Precedence,
+    overtaken: u8,
 }
 
 /// A waiter's place in one specific bucket instance. The `id` alone is
@@ -567,6 +600,39 @@ impl Default for RateLimitGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending<F: std::future::Future + ?Sized>(future: Pin<&mut F>) -> bool {
+        future
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    }
+
+    /// A backfill waiter already at the head and waiting for refill is
+    /// displaced by a later Interactive arrival, which takes the next token;
+    /// the displaced waiter does not debit in its place.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_interactive_arrival_takes_the_next_token_ahead_of_a_waiting_head() {
+        let governor = RateLimitGovernor::new();
+        governor.register(RateLimit::new("prio.test", 1.0, 1, 1));
+        governor.acquire("prio.test", 1).await.expect("burst token");
+        let backfill = Precedence::new(bifrost_types::WorkClass::Backfill, crate::Priority::Normal);
+        let interactive = Precedence::new(
+            bifrost_types::WorkClass::Interactive,
+            crate::Priority::Normal,
+        );
+        let mut background = governor.acquire_as("prio.test", "", 1, backfill);
+        assert!(pending(background.as_mut()), "the bucket is empty");
+        let mut open = governor.acquire_as("prio.test", "", 1, interactive);
+        assert!(pending(open.as_mut()));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            pending(background.as_mut()),
+            "the displaced head must not take the refilled token"
+        );
+        open.await.expect("the Interactive request takes it");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        background.await.expect("then the backfill waiter");
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn stale_generation_refund_cannot_credit_replacement_bucket() {

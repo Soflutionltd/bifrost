@@ -231,6 +231,10 @@ pub(crate) struct StreamAdmission<'a> {
     pub account_id: &'a AccountId,
     pub control: &'a SyncControl,
     pub permit: Option<BudgetPermit>,
+    /// The kind the stream was first admitted as; readmission keeps it, so a
+    /// backfill walk released under queue pressure does not come back in the
+    /// live lane.
+    pub kind: WorkKind,
 }
 
 impl StreamAdmission<'_> {
@@ -241,7 +245,7 @@ impl StreamAdmission<'_> {
                 biased;
                 error = boundary.publication_interrupted() => return Err(error),
                 permit = self.scheduler.admit(
-                    self.account_id.clone(), self.control.priority_snapshot(), WorkKind::Sync,
+                    self.account_id.clone(), self.control.priority_snapshot(), self.kind,
                 ) => permit?,
             });
         }

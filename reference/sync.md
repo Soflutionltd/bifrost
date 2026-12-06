@@ -4613,7 +4613,21 @@ inventory use `WorkKind::Backfill`: Foreground and Normal accounts run this
 work in Background; Background and Bulk accounts run it in Bulk. Live sync
 and backfill share the sync budget class, so an older backfill waiter cannot
 reserve its own acquisition ahead of a later live poll. The starvation guard
-still applies, and running work is not interrupted.
+still applies, and running work is not interrupted. A stream that releases
+its permit under queue pressure readmits as the kind it was first admitted
+as (`StreamAdmission::kind`), so a deferred inventory walk does not come back
+in the live lane.
+
+The mapping is `bifrost_types::WorkClass::priority` (`WorkKind::class`), the
+same rule `bifrost-net` ranks HTTP requests by, so the engine's lane and the
+transport's queue position agree. The engine opens every account through
+`ClassedAccount`, whose operations run as the class installed when the engine
+constructs them, else `Live`. Backfill partitions and deferred inventory walks
+install `Backfill` around the walk; the passthrough doors (`message_hydrate`,
+`open_blob`, the direct mutations and the rest) construct their operation as
+`Interactive`, which ranks ahead of all engine work in net admission and may
+use its reserved unit. Mutations submitted through the bulk pipeline run as
+`Live`, at the account lane.
 
 `LaneQueue` is bounded (default 1024 items, configurable via
 `EngineConfig::lane_capacity`). Standalone queues can select either

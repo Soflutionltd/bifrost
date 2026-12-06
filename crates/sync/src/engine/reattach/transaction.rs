@@ -128,6 +128,9 @@ pub(in crate::engine) async fn open_replacement_admitted(
                 account,
                 skipped_scopes,
             } = next;
+            // Classified like the attach-time account: engine calls run as
+            // `Live` unless the engine installed another class.
+            let account = bifrost_types::ClassedAccount::wrap(account);
             let mut guard = ReattachGuard::new(ctx, account);
             if ctx.shutdown.is_cancelled() {
                 // Close what we opened. Best-effort, exactly like every other

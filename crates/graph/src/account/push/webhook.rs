@@ -131,9 +131,14 @@ pub(super) async fn subscribe_graph(
         outcomes,
         expected: expected.to_vec(),
     };
-    if !tasks
-        .admit_webhook(move || tokio::spawn(run_subscribe(account, request, result_tx, ack_rx)))
-    {
+    if !tasks.admit_webhook(move || {
+        // Push maintenance runs as live work, not as unclassified
+        // (Interactive) work: the caller's class does not cross a spawn.
+        tokio::spawn(
+            bifrost_types::WorkClass::Live
+                .scope(run_subscribe(account, request, result_tx, ack_rx)),
+        )
+    }) {
         return Err(account_closed_error());
     }
     let Ok(result) = result_rx.await else {
@@ -646,7 +651,7 @@ fn reconcile_scopes_in_background(account: &GraphAccount, revision: u64) {
     // A webhook producer: refused once `close()` has sealed the account, and
     // one admitted before the seal finishes before the close walk starts.
     let _ = account.push_tasks.admit_webhook(move || {
-        runtime.spawn(async move {
+        runtime.spawn(bifrost_types::WorkClass::Live.scope(async move {
             loop {
                 if *revisions.borrow_and_update() != revision {
                     return;
@@ -670,7 +675,7 @@ fn reconcile_scopes_in_background(account: &GraphAccount, revision: u64) {
                     () = tokio::time::sleep(super::renewal::RENEWAL_CHECK_INTERVAL) => {}
                 }
             }
-        })
+        }))
     });
 }
 
@@ -755,9 +760,9 @@ pub(super) async fn unsubscribe_graph(
     // no lease, so the walk cannot miss anything it does, and a release
     // stalled on a slow DELETE must not keep the walk from other rows.
     let admitted = tasks.admit(move || {
-        tokio::spawn(async move {
+        tokio::spawn(bifrost_types::WorkClass::Live.scope(async move {
             let _ = answer_tx.send(release_handle(&account, &handle).await);
-        })
+        }))
     });
     if !admitted {
         return Err(account_closed_error());
@@ -789,24 +794,26 @@ fn start_delete(
         DeleteTicket::Own(owned) => {
             let done = owned.completion();
             let client = client.clone();
-            tasks.track(tokio::spawn(async move {
-                let result = delete_subscription(&client, &owned.server_id)
-                    .await
-                    .map_err(release_error);
-                owned.pass_commit_gate().await;
-                if let Err(error) = &result {
-                    let telemetry = error.telemetry_fields();
-                    tracing::warn!(
-                        target: "bifrost_graph::push",
-                        server_id = %owned.server_id,
-                        message_key = telemetry.message_key,
-                        recovery = telemetry.recovery_discriminant,
-                        "could not DELETE a Graph webhook subscription; kept as debt a later \
-                         release or close retries"
-                    );
-                }
-                owned.settle(result);
-            }));
+            tasks.track(tokio::spawn(bifrost_types::WorkClass::Live.scope(
+                async move {
+                    let result = delete_subscription(&client, &owned.server_id)
+                        .await
+                        .map_err(release_error);
+                    owned.pass_commit_gate().await;
+                    if let Err(error) = &result {
+                        let telemetry = error.telemetry_fields();
+                        tracing::warn!(
+                            target: "bifrost_graph::push",
+                            server_id = %owned.server_id,
+                            message_key = telemetry.message_key,
+                            recovery = telemetry.recovery_discriminant,
+                            "could not DELETE a Graph webhook subscription; kept as debt a later \
+                             release or close retries"
+                        );
+                    }
+                    owned.settle(result);
+                },
+            )));
             done
         }
     }

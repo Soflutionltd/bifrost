@@ -516,6 +516,7 @@ pub(in crate::engine) async fn run_establish(
             account_id,
             control,
             permit: Some(admitted.permit),
+            kind: crate::scheduler::WorkKind::Sync,
         });
         let _activity = admitted.activity;
         let resuming = resumed.is_some();

@@ -53,6 +53,8 @@ pub mod repair;
 pub mod search;
 pub mod settings;
 pub mod wire;
+pub mod work_class;
+pub use work_class::{ClassedAccount, WorkClass};
 
 // Account trait + factory + erased return aliases.
 pub use account::{

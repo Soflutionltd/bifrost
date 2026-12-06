@@ -10,13 +10,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
+use crate::precedence::Precedence;
+
 /// A shareable bound on admitted request demand.
 ///
-/// Admission is strictly FIFO, with deliberate head-of-line blocking. Demand
-/// never exceeds capacity except for one exclusive claim larger than capacity
-/// (or while a shrink drains previously admitted work). Oversized claims retain
-/// their full demand even if the limit grows. Granted waiters may resume in any
-/// order; a granted future neither polled nor dropped reserves capacity.
+/// Admission is in queue order with deliberate head-of-line blocking: only the
+/// head waiter can be granted. The queue is ordered by work class, so a request
+/// a user is waiting for (`WorkClass::Interactive`) queues ahead of all live
+/// and backfill work, and live work ahead of backfill within the bounded
+/// overtaking described in the crate's precedence rules; arrivals of one
+/// standing are FIFO.
+///
+/// **Interactive reserve.** At a limit of two or more, non-Interactive work is
+/// granted only while it leaves one unit free, so a single-unit Interactive
+/// request finds a slot without waiting for backfill to finish. The exception
+/// is a non-Interactive claim wider than `limit - 1`: it is granted only on an
+/// idle limit and runs exclusively, so while such a full-width grant is
+/// outstanding an Interactive request waits for it. Capacity granted before a
+/// shrink is not reclaimed either.
+///
+/// Demand never exceeds capacity except for one exclusive claim larger than
+/// the capacity available to it (or while a shrink drains previously admitted
+/// work). Oversized claims retain their full demand even if the limit grows.
+/// Granted waiters may resume in any order; a granted future neither polled
+/// nor dropped reserves capacity.
 ///
 /// Requests hold demand across retries and redirects until the response body
 /// ends, fails or is dropped. Keeping a streamed body open while awaiting more
@@ -36,8 +53,14 @@ struct State {
     limit: usize,
     in_use: usize,
     next_waiter: u64,
-    queue: VecDeque<u64>,
+    queue: VecDeque<Queued>,
     waiters: HashMap<u64, Waiter>,
+}
+
+struct Queued {
+    id: u64,
+    precedence: Precedence,
+    overtaken: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -56,10 +79,17 @@ struct Waiter {
 
 impl State {
     fn pump(&mut self, wake: &mut Vec<Waker>) {
-        while let Some(&id) = self.queue.front() {
+        while let Some(head) = self.queue.front() {
+            let id = head.id;
+            // Non-Interactive work leaves one unit for Interactive requests.
+            let usable = if head.precedence.interactive() || self.limit < 2 {
+                self.limit
+            } else {
+                self.limit - 1
+            };
             let waiter = self.waiters.get_mut(&id).expect("queued waiter exists");
-            let available = self.limit.saturating_sub(self.in_use);
-            if waiter.demand > available && !(waiter.demand > self.limit && self.in_use == 0) {
+            let available = usable.saturating_sub(self.in_use);
+            if waiter.demand > available && !(waiter.demand > usable && self.in_use == 0) {
                 break;
             }
             self.in_use = self
@@ -141,11 +171,23 @@ impl ConcurrencyLimit {
         self.acquire_weighted(1)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_weighted(&self, demand: usize) -> Acquire {
+        self.acquire_as(
+            demand,
+            Precedence::new(
+                bifrost_types::WorkClass::Interactive,
+                crate::Priority::Normal,
+            ),
+        )
+    }
+
+    pub(crate) fn acquire_as(&self, demand: usize, precedence: Precedence) -> Acquire {
         debug_assert!(demand != 0, "zero concurrency demand");
         Acquire {
             limit: self.clone(),
             demand: demand.max(1),
+            precedence,
             id: None,
             state: WaiterState::Queued,
         }
@@ -170,6 +212,7 @@ impl WeakLimit {
 pub(crate) struct Acquire {
     limit: ConcurrencyLimit,
     demand: usize,
+    precedence: Precedence,
     id: Option<u64>,
     state: WaiterState,
 }
@@ -196,7 +239,16 @@ impl Future for Acquire {
                         waker: None,
                     },
                 );
-                state.queue.push_back(id);
+                crate::precedence::insert(
+                    &mut state.queue,
+                    Queued {
+                        id,
+                        precedence: this.precedence,
+                        overtaken: 0,
+                    },
+                    this.precedence,
+                    |queued| (queued.precedence, &mut queued.overtaken),
+                );
                 id
             });
             state.pump(&mut wake);
@@ -245,7 +297,7 @@ impl Drop for Acquire {
             let mut state = self.limit.state();
             let mut waiter = state.waiters.remove(&id).expect("registered waiter exists");
             match waiter.state {
-                WaiterState::Queued => state.queue.retain(|queued| *queued != id),
+                WaiterState::Queued => state.queue.retain(|queued| queued.id != id),
                 WaiterState::Granted => state.release(waiter.demand),
                 WaiterState::Transferred | WaiterState::Cancelled => unreachable!(),
             }
@@ -590,6 +642,72 @@ mod tests {
         assert_eq!(limit.in_flight(), 0);
     }
 
+    fn backfill() -> Precedence {
+        Precedence::new(bifrost_types::WorkClass::Backfill, crate::Priority::Normal)
+    }
+
+    fn live() -> Precedence {
+        Precedence::new(bifrost_types::WorkClass::Live, crate::Priority::Normal)
+    }
+
+    /// Backfill cannot take the last slot: a second backfill request waits
+    /// while an Interactive one is admitted at once.
+    #[tokio::test]
+    async fn non_interactive_work_leaves_a_slot_for_interactive_requests() {
+        let limit = ConcurrencyLimit::new(2);
+        let _first = limit.acquire_as(1, backfill()).await;
+        let mut second = std::pin::pin!(limit.acquire_as(1, backfill()));
+        assert!(
+            pending(second.as_mut()),
+            "backfill must not take the reserved slot"
+        );
+        let mut open = std::pin::pin!(limit.acquire());
+        let Poll::Ready(_open) = poll_with_waker(open.as_mut(), Waker::noop()) else {
+            panic!("an Interactive request uses the reserved slot at once");
+        };
+        assert_eq!(limit.in_flight(), 2);
+    }
+
+    /// A queued Interactive request is granted the next free slot ahead of
+    /// backfill and live work that queued before it.
+    #[tokio::test]
+    async fn an_interactive_waiter_overtakes_queued_background_work() {
+        let limit = ConcurrencyLimit::new(1);
+        let held = limit.acquire().await;
+        let mut early_backfill = Box::pin(limit.acquire_as(1, backfill()));
+        let mut early_live = Box::pin(limit.acquire_as(1, live()));
+        let mut open = Box::pin(limit.acquire());
+        assert!(pending(early_backfill.as_mut()));
+        assert!(pending(early_live.as_mut()));
+        assert!(pending(open.as_mut()));
+        drop(held);
+        assert!(pending(early_backfill.as_mut()), "backfill waits");
+        assert!(pending(early_live.as_mut()), "live waits");
+        let open = open.await;
+        drop(open);
+        assert!(
+            pending(early_backfill.as_mut()),
+            "live work queued after backfill still goes first"
+        );
+        let live = early_live.await;
+        drop(live);
+        let _backfill = early_backfill.await;
+    }
+
+    /// A non-Interactive claim wider than the usable capacity runs only on an
+    /// idle limit, exclusively, rather than never.
+    #[tokio::test]
+    async fn a_full_width_background_claim_runs_exclusively_on_an_idle_limit() {
+        let limit = ConcurrencyLimit::new(2);
+        let held = limit.acquire().await;
+        let mut wide = Box::pin(limit.acquire_as(2, backfill()));
+        assert!(pending(wide.as_mut()));
+        drop(held);
+        let wide = wide.await;
+        assert_eq!(limit.in_flight(), 2);
+        drop(wide);
+    }
+
     #[test]
     fn a_zero_limit_is_raised_to_one() {
         let limit = ConcurrencyLimit::new(0);
@@ -743,6 +861,52 @@ mod pipeline_tests {
             "the waiter never reached the wire"
         );
     }
+    /// The class installed around a request's first poll reaches admission:
+    /// two backfill requests cannot fill a limit of two, and an unscoped
+    /// (Interactive) request is admitted beside the one backfill holder.
+    #[tokio::test]
+    async fn the_ambient_work_class_decides_reserve_access() {
+        use bifrost_types::WorkClass;
+        let script = ScriptedDispatch::new([
+            Canned::StreamThenStall {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                chunks: vec![],
+            },
+            canned(StatusCode::OK, b"open"),
+        ]);
+        let limit = ConcurrencyLimit::new(2);
+        let account = account(&script, Some(limit.clone()));
+        let _held = WorkClass::Backfill
+            .scope(
+                account
+                    .get("https://limit.test/backfill-1")
+                    .without_bearer_auth()
+                    .send_streaming(),
+            )
+            .await
+            .expect("first backfill request holds a slot");
+        let mut second = std::pin::pin!(
+            WorkClass::Backfill.scope(
+                account
+                    .get("https://limit.test/backfill-2")
+                    .without_bearer_auth()
+                    .send(),
+            ),
+        );
+        assert!(
+            pending(second.as_mut()),
+            "backfill must not take the reserved slot"
+        );
+        let open = account
+            .get("https://limit.test/open")
+            .without_bearer_auth()
+            .send()
+            .await
+            .expect("the Interactive request is admitted");
+        assert_eq!(open.body, Bytes::from_static(b"open"));
+    }
+
     #[tokio::test]
     async fn duplicate_account_and_request_claims_sum_and_run_exclusively() {
         let script = ScriptedDispatch::new([Canned::StreamThenStall {

@@ -3,6 +3,15 @@
 use super::*;
 use bifrost_types::AccountConveniences;
 
+/// Construct a passthrough operation as Interactive work. The engine's
+/// account handle runs everything else as live work; a consumer calling
+/// through this door is a user waiting, and the operation keeps that class in
+/// `bifrost-net`'s admission ahead of the engine's own sync and backfill.
+fn interactive<R>(construct: impl FnOnce() -> R) -> R {
+    let _class = bifrost_types::WorkClass::Interactive.enter();
+    construct()
+}
+
 impl SyncEngine {
     // ---------- hydration passthrough ----------
     //
@@ -53,7 +62,7 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         let incarnation = slot.current.load_full();
         let generation = incarnation.generation();
-        let result = call(incarnation).await;
+        let result = interactive(|| call(incarnation)).await;
         if let Some(error) = result.as_ref().err().cloned() {
             dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
         }
@@ -73,7 +82,7 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         let incarnation = slot.current.load_full();
         let generation = incarnation.generation();
-        let stream = call(incarnation);
+        let stream = interactive(|| call(incarnation));
         // A retained consumer stream must not retain attachment resources after
         // detach. Upgrade only while dispatching synchronous best-effort advice.
         let slot = Arc::downgrade(&slot);
@@ -310,7 +319,7 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         let incarnation = slot.current.load_full();
         let generation = incarnation.generation();
-        let future = incarnation.host_attachment(bytes, meta);
+        let future = interactive(|| incarnation.host_attachment(bytes, meta));
         // A retained consumer future must not retain attachment resources
         // after detach, exactly as `direct_stream` does not.
         let slot = Arc::downgrade(&slot);

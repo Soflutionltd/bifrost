@@ -935,7 +935,9 @@ pub enum HintPayload {
     Unknown,
 }
 
-/// Scheduling priority on the four-lane scheduler.
+/// Scheduling priority on the four-lane scheduler and in `bifrost-net`'s HTTP
+/// admission. A request's priority is its [`crate::WorkClass`] applied to its
+/// account's priority.
 ///
 /// The explicit discriminants keep the numeric representation stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

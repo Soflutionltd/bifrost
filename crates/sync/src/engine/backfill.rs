@@ -703,20 +703,24 @@ async fn run_backfill_partition_at_boundary(
             shutdown.clone(),
         )
         .with_lane_generation(lane_generation);
-        let result = BackfillRunner::run_partition(
-            current.as_ref().as_ref(),
-            scope.clone(),
-            partition.clone(),
-            live.as_ref(),
-            bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
-            &publisher,
-            generation,
-            Some(backfill_permit),
-            fence_at_walk_start,
-            Some(backfill_floor),
-            undelivered_before,
-        )
-        .await;
+        // Admitted as backfill: its provider calls run as backfill in net
+        // admission as well, behind anything a user opens meanwhile.
+        let result = crate::scheduler::WorkKind::Backfill
+            .class()
+            .scope(BackfillRunner::run_partition(
+                current.as_ref().as_ref(),
+                scope.clone(),
+                partition.clone(),
+                live.as_ref(),
+                bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+                &publisher,
+                generation,
+                Some(backfill_permit),
+                fence_at_walk_start,
+                Some(backfill_floor),
+                undelivered_before,
+            ))
+            .await;
         if matches!(result, Err(Error::Paused)) {
             continue;
         }

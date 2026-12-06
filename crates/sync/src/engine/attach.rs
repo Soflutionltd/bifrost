@@ -233,6 +233,11 @@ impl SyncEngine {
             .open(account_id.clone())
             .await
             .map_err(Error::OpenFailed)?;
+        // Every call the engine makes runs under a work class: an operation
+        // runs as the class installed when the engine constructs it, else
+        // `Live`. A backfill walk installs `Backfill`, a passthrough door
+        // `Interactive`. Reattach wraps its replacement the same way.
+        let opened = bifrost_types::ClassedAccount::wrap(opened);
         cleanup.account = Some(Arc::clone(&opened));
         log_open_skips(&account_id, &skipped_scopes, "attach");
         self.attach_opened(
@@ -1539,15 +1544,26 @@ async fn walk_deferred_item(
                 account_id: &account_id,
                 control: &control,
                 permit: Some(admitted.permit),
+                kind: crate::scheduler::WorkKind::Backfill,
             });
-            let result = match &inventory.kind {
-                DeferredKind::Start(_) => fusion.run_admitted(acc, scope.clone(), admission).await,
-                DeferredKind::Resume(cursor) => {
-                    fusion
-                        .run_resume_admitted(acc, cursor.clone(), admission)
-                        .await
-                }
-            };
+            // The walk was admitted as backfill, so its provider calls run as
+            // backfill in net admission too: an open the user makes meanwhile
+            // goes ahead of its pages.
+            let result = crate::scheduler::WorkKind::Backfill
+                .class()
+                .scope(async {
+                    match &inventory.kind {
+                        DeferredKind::Start(_) => {
+                            fusion.run_admitted(acc, scope.clone(), admission).await
+                        }
+                        DeferredKind::Resume(cursor) => {
+                            fusion
+                                .run_resume_admitted(acc, cursor.clone(), admission)
+                                .await
+                        }
+                    }
+                })
+                .await;
             // The item has walked: what it holds now is this incarnation's
             // observation.
             provenance = walked_generation;

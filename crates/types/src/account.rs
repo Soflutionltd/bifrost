@@ -246,12 +246,16 @@ pub trait Account: Send + Sync {
         Box::pin(async move { Err(error) })
     }
 
-    /// Apply the engine's current priority hint to this account.
+    /// Apply the engine's current priority to this account.
     ///
-    /// Implementations that own a `bifrost_net::AccountNet` should
-    /// forward this to `AccountNet::set_priority`. Non-HTTP or
-    /// priority-agnostic implementations may store it for their own
-    /// scheduler.
+    /// It ranks the account's non-interactive work: a request runs at
+    /// [`crate::WorkClass::priority`] of its class and this value, so live
+    /// work runs at it, backfill below it, and interactive work (a call no
+    /// class was installed for) at `Foreground` whatever it is.
+    /// Implementations that own a `bifrost_net::AccountNet` forward it to
+    /// `AccountNet::set_priority`, whose HTTP admission orders by it, and
+    /// forward it to any account they compose. An implementation with no
+    /// priority-aware admission of its own ignores it.
     #[admission(exempt)]
     fn set_priority(&self, priority: Priority);
 
