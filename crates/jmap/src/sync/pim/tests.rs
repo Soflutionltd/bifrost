@@ -4535,6 +4535,55 @@ async fn send_reports_the_implicit_sent_move_per_item() {
     assert!(matches!(receipt.sent_copy, SentCopy::Uncertain { .. }));
 }
 
+/// Every refused or unconfirmed implicit step names the surviving Email by
+/// its owner-qualified message id; an applied step or an explicit
+/// `notFound` names nothing.
+#[tokio::test]
+async fn a_send_names_its_email_when_the_implicit_step_did_not_confirm() {
+    use bifrost_types::{StagingAction, StagingOutcome};
+    for (answer, save_to_sent, expected) in [
+        ("applied", None, None),
+        ("notfound", None, None),
+        (
+            "refused",
+            None,
+            Some((StagingAction::FileToSent, StagingOutcome::Refused)),
+        ),
+        (
+            "method",
+            None,
+            Some((StagingAction::FileToSent, StagingOutcome::Refused)),
+        ),
+        (
+            "unanswered",
+            None,
+            Some((StagingAction::FileToSent, StagingOutcome::Unconfirmed)),
+        ),
+        ("applied", Some(false), None),
+        ("notfound", Some(false), None),
+        (
+            "refused",
+            Some(false),
+            Some((StagingAction::Destroy, StagingOutcome::Refused)),
+        ),
+        (
+            "unanswered",
+            Some(false),
+            Some((StagingAction::Destroy, StagingOutcome::Unconfirmed)),
+        ),
+    ] {
+        let receipt = send_with_implicit_answer(answer, save_to_sent).await;
+        let got = receipt
+            .staging
+            .as_ref()
+            .map(|staging| (staging.action, staging.outcome));
+        assert_eq!(got, expected, "{answer} {save_to_sent:?}");
+        if let Some(staging) = receipt.staging {
+            assert_eq!(staging.email, bifrost_types::ObjectId(pq("email-created")));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_declined_sent_copy_is_not_requested_whatever_the_destroy_answer() {
     for answer in ["applied", "refused", "unanswered"] {
@@ -4569,28 +4618,45 @@ async fn raw_and_draft_sends_report_a_refused_sent_move() {
             ..
         }
     ));
+    let staging = raw.staging.expect("the imported Email is named");
+    assert_eq!(staging.email, bifrost_types::ObjectId(pq("email-created")));
+    assert_eq!(staging.action, bifrost_types::StagingAction::FileToSent);
 
-    let mut transport = SendTransport::new(false, false, false, false);
-    transport.implicit_email_state = Some("email-after-draft-send");
-    transport.implicit_answer = "refused";
-    let draft = draft_send(
-        (crate::sync::registry::Slot::from_test(send_account(transport), send_state_map()))
-            .view::<crate::core::capability::Submission>()
-            .unwrap(),
-        bifrost_types::DraftHandle(pq("email-old")),
+    // A scheduled draft send carries the schedule handle as its id, so the
+    // staging record is the only place the submitted draft is named.
+    for scheduled in [
         None,
-        None,
-        0,
-    )
-    .await
-    .expect("submission succeeds");
-    assert!(matches!(
-        draft.sent_copy,
-        bifrost_types::SentCopy::NotFiled {
-            reason: bifrost_types::SentCopyNotFiled::MoveRefused,
-            ..
-        }
-    ));
+        Some(std::time::SystemTime::now() + std::time::Duration::from_secs(600)),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.implicit_email_state = Some("email-after-draft-send");
+        transport.implicit_answer = "refused";
+        let draft = draft_send(
+            (crate::sync::registry::Slot::from_test(send_account(transport), send_state_map()))
+                .view::<crate::core::capability::Submission>()
+                .unwrap(),
+            bifrost_types::DraftHandle(pq("email-old")),
+            None,
+            scheduled,
+            3600,
+        )
+        .await
+        .expect("submission succeeds");
+        assert!(matches!(
+            draft.sent_copy,
+            bifrost_types::SentCopy::NotFiled {
+                reason: bifrost_types::SentCopyNotFiled::MoveRefused,
+                ..
+            }
+        ));
+        assert_eq!(
+            matches!(draft.id, bifrost_types::SubmissionRef::Scheduled(_)),
+            scheduled.is_some()
+        );
+        let staging = draft.staging.expect("the submitted draft is named");
+        assert_eq!(staging.email, bifrost_types::ObjectId(pq("email-old")));
+        assert_eq!(staging.outcome, bifrost_types::StagingOutcome::Refused);
+    }
 }
 
 #[tokio::test]
@@ -5313,6 +5379,60 @@ async fn an_omitted_email_create_answer_is_a_partial_response() {
     assert!(raw.recovery().requires_reconciliation(), "{raw:?}");
 }
 
+/// Beside a proven submission refusal, a create that certainly landed
+/// without an id is recorded as an unidentified committed `Created` that
+/// does not gate a retry, and an unanswered create stays the plain refusal
+/// (with a support note), never a step that would gate it. Nothing
+/// unidentified is destroyed.
+#[tokio::test]
+async fn a_refused_send_records_an_unidentified_email_without_gating_the_retry() {
+    for raw in [false, true] {
+        for reply in ["missing_email_id", "omitted_email"] {
+            let mut transport = SendTransport::new(true, false, false, false);
+            transport.submission_reply = Some(reply);
+            let slot = (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap();
+            let error = if raw {
+                send_raw_message(slot, Bytes::from_static(b"raw message"), None).await
+            } else {
+                send_message(slot, 0, None, basic_send_request()).await
+            }
+            .expect_err("the submission was refused");
+            assert!(
+                transport
+                    .calls("Email/set")
+                    .iter()
+                    .all(|call| call.get("destroy").is_none()),
+                "{reply}: nothing unidentified is destroyed"
+            );
+            match reply {
+                "missing_email_id" => {
+                    let record = error
+                        .partial_commit()
+                        .expect("the created Email is recorded");
+                    assert_eq!(record.primary().application, Application::NotApplied);
+                    let step = &record.steps()[0];
+                    assert_eq!(step.effect(), Some(StepEffect::Created));
+                    assert!(step.targets().refs.is_empty() && !step.targets().complete);
+                    assert_eq!(step.replay(), bifrost_types::StepReplay::Repeatable);
+                    assert!(record.plan().gating.is_empty(), "{reply}: {record:?}");
+                }
+                _ => {
+                    assert!(error.partial_commit().is_none(), "{reply}: {error:?}");
+                    assert!(
+                        format!("{error:?}").contains("working copy may remain"),
+                        "{reply}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn failed_raw_send_submission_best_effort_destroys_imported_email() {
     let transport = SendTransport::new(true, false, false, false);
@@ -5901,7 +6021,7 @@ async fn reschedule_does_not_create_when_cancellation_is_refused() {
 }
 
 #[tokio::test]
-async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules() {
+async fn a_schedule_without_its_email_is_cancel_only_not_gone() {
     let transport = SendTransport::new(false, false, false, true);
     let result = reschedule_send(
         (send_account(transport.clone()))
@@ -5913,18 +6033,25 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
     )
     .await;
 
+    // The message is still queued: a missing source is a schedule that
+    // cannot move, never a send that is gone.
     let error = result.expect_err("the linked Email is gone");
     assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::RescheduleSend),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::RequestShape)
+    );
+    assert_eq!(
         error.scope(),
-        Some(&bifrost_types::ErrorScope::Message {
-            id: bifrost_types::ObjectId(pq("email-old"))
+        Some(&bifrost_types::ErrorScope::Submission {
+            id: bifrost_types::ObjectId(pq("old-submission"))
         }),
-        "a missing Email is told apart from a missing submission"
     );
-    assert!(
-        error.permits_absence_inference(bifrost_types::ResourceKind::Message),
-        "the Email's own notFound is ordinary message absence"
-    );
+    assert!(!error.permits_absence_inference(bifrost_types::ResourceKind::Message));
     assert_eq!(
         transport.method_sequence(),
         vec!["EmailSubmission/get", "Email/get"]

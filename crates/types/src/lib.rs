@@ -98,7 +98,8 @@ pub use compose::{
     Address, AttachmentHandle, AttachmentInline, CorrelationToken, DraftDiscardFailure,
     DraftHandle, DraftPatch, DraftUpdated, IdentityId, OriginalDraft, RecipientNotAccepted,
     RecipientOutcome, ScheduledSendHandle, SendAs, SendReceipt, SendRequest, SentCopy,
-    SentCopyNotFiled, SubmissionRef, validate_scheduled,
+    SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome, SubmissionRef,
+    validate_scheduled,
 };
 
 // Container / label / mutation-target types.

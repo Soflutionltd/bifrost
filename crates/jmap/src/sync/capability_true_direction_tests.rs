@@ -1779,23 +1779,20 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
         Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
     );
     // A stored draft's `sentAt` is immutable, so a queued origination
-    // instant is refused before any wire contact rather than dropped.
+    // instant is not applied, and it is no reason to refuse: the scheduled
+    // gate still decides, exactly as without it.
     let error = account
         .draft_send(
             DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
             None,
-            None,
+            Some(at),
             Some(std::time::UNIX_EPOCH),
         )
         .await
-        .expect_err("draft origination date cannot be honoured");
-    assert_eq!(
-        error.kind(),
-        &AccountErrorKind::Unsupported(bifrost_types::AccountOperation::DraftSend)
-    );
+        .expect_err("draft scheduling is off");
     assert_eq!(
         error.unsupported_reason(),
-        Some(bifrost_types::UnsupportedReason::RequestShape)
+        Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
     );
     let (seen, problems) = wire.take();
     assert!(

@@ -324,7 +324,10 @@ pub struct SendRequest {
     /// Gmail through the shared renderer, JMAP as `Email.sentAt`). Graph's
     /// structured send has no writable date: Exchange stamps the submit
     /// time, the field is ignored there, and the flag is `false`. A send is
-    /// never refused over it, since the message goes out either way.
+    /// never refused over it, since the message goes out either way. The flag
+    /// describes this field; `Account::draft_send`'s own instant is applied
+    /// per provider as that method documents (JMAP cannot restamp a stored
+    /// draft and leaves its Date as stored).
     ///
     /// Rendered in UTC, floored to whole seconds. An instant whose UTC year
     /// lies outside `1900..=9999`, or that the date library cannot
@@ -639,6 +642,13 @@ pub struct SendReceipt {
     /// Graph report nothing per recipient, and a relay's acceptance is not
     /// delivery (later bounces arrive as DSN mail).
     pub recipients_not_accepted: Vec<RecipientNotAccepted>,
+    /// The submitted message's own Email, when the server-side step meant to
+    /// file or remove it after the submission was refused or not confirmed,
+    /// so it may still exist outside Sent (JMAP: the implicit `Email/set`
+    /// RFC 8621 s7.5 runs after the submission). `None` means no such step
+    /// failed, not that every follow-up was verified. Set for a scheduled send
+    /// too, whose `id` is the schedule handle and names no Email.
+    pub staging: Option<StagingEmail>,
 }
 
 impl SendReceipt {
@@ -649,7 +659,14 @@ impl SendReceipt {
             sent_copy,
             draft_discard: None,
             recipients_not_accepted: Vec::new(),
+            staging: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_staging(mut self, staging: StagingEmail) -> Self {
+        self.staging = Some(staging);
+        self
     }
 
     #[must_use]
@@ -717,6 +734,70 @@ pub enum SentCopyNotFiled {
     /// method that made no change). The warning can report explicit absence
     /// of the Email or that it may remain in Drafts.
     MoveRefused,
+}
+
+/// The submitted message's Email after its post-submission filing or removal
+/// was refused or not confirmed. The message itself was sent (or, for a
+/// scheduled send, queued).
+///
+/// `email` is a message id, addressed through the message doors, never a
+/// [`DraftHandle`]: the Email was submitted, and may sit in Drafts still
+/// carrying the draft flag, yet must not be offered for editing or sending
+/// again. An enterprise user expects a sent message never to linger unseen
+/// in Drafts as if it were unsent, so the consumer shows it or cleans it up.
+/// Cleanup of a scheduled send's Email waits for the schedule to resolve: a
+/// pending submission still references it, and a reschedule needs it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StagingEmail {
+    /// The Email, owner-qualified like every other message id the account
+    /// hands out.
+    pub email: ObjectId,
+    /// What the follow-up step was meant to do.
+    pub action: StagingAction,
+    /// How it ended. A refusal proves the step changed nothing; it does not
+    /// prove where the Email is now.
+    pub outcome: StagingOutcome,
+    /// The user-facing explanation, with the server's answer as support
+    /// detail.
+    pub detail: crate::Warning,
+}
+
+impl StagingEmail {
+    #[must_use]
+    pub fn new(
+        email: ObjectId,
+        action: StagingAction,
+        outcome: StagingOutcome,
+        detail: crate::Warning,
+    ) -> Self {
+        Self {
+            email,
+            action,
+            outcome,
+            detail,
+        }
+    }
+}
+
+/// The post-submission step a [`StagingEmail`] reports on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StagingAction {
+    /// Move the submitted Email into Sent and clear its draft flag.
+    FileToSent,
+    /// Remove the Email, because the caller declined a Sent copy.
+    Destroy,
+}
+
+/// How the step a [`StagingEmail`] reports on ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StagingOutcome {
+    /// The server refused it; the Email was not changed by it.
+    Refused,
+    /// The server did not confirm it either way; check before acting.
+    Unconfirmed,
 }
 
 /// A draft whose post-send discard failed. The message itself was sent.

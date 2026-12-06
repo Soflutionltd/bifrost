@@ -154,19 +154,58 @@ fn submission_create_error(
 /// built from a received response and carries no `Unsent` evidence. `email`
 /// is the Email this call created, recorded as a committed `Created` step;
 /// `cleanup` is the destroy compensation, which only a proven refusal runs.
+///
+/// The Email leg is classified once, by [`email_leg`], for both paths: an
+/// identified create is a committed `Created` step (compensated on a proven
+/// refusal); one answered with no usable id is a committed `Created` with
+/// unknown targets, `Repeatable` beside a proven refusal (a replay can only
+/// duplicate a working copy, never the send) and `Blocking` beside an
+/// uncertain submission; an unproven create beside an uncertain submission
+/// is an uncertain `Created` sibling. Beside a proven refusal an unproven
+/// create is NOT recorded as a step: the plan derivation gates replay on any
+/// uncertain effect-bearing sibling, which would turn a retryable refusal
+/// into a check of a target nobody can name. It is kept as a support-only
+/// diagnostic on the refusal instead, as is a proven Email refusal that
+/// explains why the submission's result reference failed.
 fn failed_submission(
     error: AccountError,
     rejected: bool,
-    email: Option<&EmailId>,
+    leg: EmailLeg,
     cleanup: Option<CompensationOutcome>,
 ) -> AccountError {
-    if rejected && email.is_none() {
-        return error;
+    let note = |error: AccountError, what: &str, cause: &crate::Error| {
+        error
+            .into_builder()
+            .text(bifrost_types::DiagnosticText::support_only(format!(
+                "{what}: {cause}"
+            )))
+            .try_build()
+            .expect("a diagnostic note keeps a valid send error")
+    };
+    if rejected {
+        match &leg {
+            EmailLeg::NotCreated(None) => return error,
+            EmailLeg::NotCreated(Some(cause)) => {
+                return note(error, "the message's Email was not created", cause);
+            }
+            EmailLeg::Uncertain(cause) => {
+                return note(
+                    error,
+                    "the message's Email create was not answered, so a working copy may remain in Drafts",
+                    cause,
+                );
+            }
+            EmailLeg::Created(_) | EmailLeg::Unidentified => {}
+        }
     }
     let application = if rejected {
         Application::from_leaf(&error)
     } else {
         Application::Uncertain
+    };
+    let email = match &leg {
+        EmailLeg::Created(id) => Some(id),
+        _ => None,
     };
     let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
         StepEffect::Submitted,
@@ -174,14 +213,85 @@ fn failed_submission(
         StepReplay::Blocking,
         application,
     ));
-    if let Some(email) = email {
-        let targets = email_targets(Some(email));
-        let create = record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);
-        if let Some(outcome) = cleanup {
-            record.compensation(StepEffect::Deleted, targets, vec![create], outcome);
+    match leg {
+        EmailLeg::Created(email) => {
+            let targets = email_targets(Some(&email));
+            let create =
+                record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);
+            if let Some(outcome) = cleanup {
+                record.compensation(StepEffect::Deleted, targets, vec![create], outcome);
+            }
         }
+        EmailLeg::Unidentified => {
+            record.committed(
+                StepEffect::Created,
+                StepTargets::unknown(),
+                if rejected {
+                    StepReplay::Repeatable
+                } else {
+                    StepReplay::Blocking
+                },
+            );
+        }
+        EmailLeg::Uncertain(cause) => {
+            let (cause, _) = write_leg_error(cause, AccountOperation::Send);
+            record.failed_sibling(
+                Some(StepEffect::Created),
+                StepTargets::unknown(),
+                StepReplay::Repeatable,
+                Application::Uncertain,
+                cause,
+            );
+        }
+        EmailLeg::NotCreated(_) => {}
     }
     finish_partial(error, record)
+}
+
+/// The Email create or import of a send whose submission did not succeed.
+#[derive(Debug)]
+enum EmailLeg {
+    /// Created, with this id.
+    Created(EmailId),
+    /// Certainly created, but answered with no usable id.
+    Unidentified,
+    /// Nothing proves whether it was created: the create was answered in
+    /// neither map, contradicted, undecodable, or the call failed without a
+    /// refusal (`serverPartialFail`, a missing response).
+    Uncertain(crate::Error),
+    /// Proven not created: `notCreated`, or a method-level refusal that RFC
+    /// 8620 s3.6.2 guarantees made no change.
+    NotCreated(Option<crate::Error>),
+}
+
+/// Classify an Email create or import answer for the failure path.
+fn email_leg(answer: Result<Email, crate::Error>) -> EmailLeg {
+    match answer {
+        Ok(email) => email
+            .id()
+            .filter(|id| !id.as_str().is_empty())
+            .map_or(EmailLeg::Unidentified, |id| EmailLeg::Created(id.clone())),
+        Err(error @ crate::Error::Set(_)) => EmailLeg::NotCreated(Some(error)),
+        Err(crate::Error::Method(e))
+            if !matches!(
+                e.error_type(),
+                crate::core::error::MethodErrorType::ServerPartialFail
+            ) =>
+        {
+            EmailLeg::NotCreated(Some(crate::Error::Method(e)))
+        }
+        Err(error) => EmailLeg::Uncertain(error),
+    }
+}
+
+impl EmailLeg {
+    /// The same leg with a created id rewritten as the consumer addresses it.
+    fn public(self, public: impl Fn(&str) -> String) -> Self {
+        match self {
+            Self::Created(id) => Self::Created(EmailId::new(public(id.as_str()))),
+            other => other,
+        }
+    }
 }
 /// A lone `Uncertain` submission over `subject` (the caller's draft for
 /// `draft_send`, unknown when the envelope was unreadable). Same raise as
@@ -396,17 +506,19 @@ fn submitted_email_ref(
     }
 }
 
-/// The `SentCopy` a JMAP send reports from its implicit `Email/set`.
+/// The `SentCopy` a JMAP send reports from its implicit `Email/set`, and the
+/// submitted Email when that step was refused or not confirmed.
 /// `public_id` is the email id as the consumer addresses it (foreign-encoded
 /// for a send-as through a foreign account). A destroy that did not confirm
-/// leaves `NotRequested` standing - no call ever targeted Sent - and is only
-/// logged: no receipt field carries a routable handle for the staging Email.
+/// leaves `NotRequested` standing - no call ever targeted Sent - and names
+/// the surviving Email in the staging record instead. An explicit `notFound`
+/// is absence evidence and names nothing.
 fn implicit_sent_copy(
     outcome: ImplicitOutcome,
     on_success: OnSuccess,
     public_id: ObjectId,
-) -> bifrost_types::SentCopy {
-    use bifrost_types::{SentCopy, SentCopyNotFiled};
+) -> (bifrost_types::SentCopy, Option<bifrost_types::StagingEmail>) {
+    use bifrost_types::{SentCopy, SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome};
     let warning = |error: &crate::Error, what: &str| {
         bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::OperatorAttentionNeeded,
@@ -416,43 +528,89 @@ fn implicit_sent_copy(
             error.to_string(),
         ))
     };
+    // An enterprise user expects a sent message never to sit unseen in
+    // Drafts looking unsent, so every survivor is named on the receipt.
+    let staging = |action, outcome, detail| {
+        Some(StagingEmail::new(
+            public_id.clone(),
+            action,
+            outcome,
+            detail,
+        ))
+    };
     match (on_success, outcome) {
-        (OnSuccess::File, ImplicitOutcome::Applied) => SentCopy::Filed {
-            id: Some(public_id),
-        },
-        (OnSuccess::File, ImplicitOutcome::Refused(error)) => SentCopy::NotFiled {
-            reason: SentCopyNotFiled::MoveRefused,
-            detail: Some(warning(
+        (OnSuccess::File, ImplicitOutcome::Applied) => (
+            SentCopy::Filed {
+                id: Some(public_id.clone()),
+            },
+            None,
+        ),
+        (OnSuccess::File, ImplicitOutcome::Refused(error)) => {
+            let detail = warning(
                 &error,
                 "the server refused to move it to Sent; it may remain in Drafts",
-            )),
-        },
+            );
+            (
+                SentCopy::NotFiled {
+                    reason: SentCopyNotFiled::MoveRefused,
+                    detail: Some(detail.clone()),
+                },
+                staging(StagingAction::FileToSent, StagingOutcome::Refused, detail),
+            )
+        }
         // A user needs to know why Sent has no copy without being sent to
         // look for a draft that the server has confirmed is gone.
-        (OnSuccess::File, ImplicitOutcome::Missing(error)) => SentCopy::NotFiled {
-            reason: SentCopyNotFiled::MoveRefused,
-            detail: Some(warning(
-                &error,
-                "the message was gone when the server tried to file it in Sent",
-            )),
-        },
-        (OnSuccess::File, ImplicitOutcome::Unknown(error)) => SentCopy::Uncertain {
-            detail: warning(
+        (OnSuccess::File, ImplicitOutcome::Missing(error)) => (
+            SentCopy::NotFiled {
+                reason: SentCopyNotFiled::MoveRefused,
+                detail: Some(warning(
+                    &error,
+                    "the message was gone when the server tried to file it in Sent",
+                )),
+            },
+            None,
+        ),
+        (OnSuccess::File, ImplicitOutcome::Unknown(error)) => {
+            let detail = warning(
                 &error,
                 "the server did not confirm moving it to Sent; it may remain in Drafts",
-            ),
-        },
-        (OnSuccess::Destroy, ImplicitOutcome::Applied | ImplicitOutcome::Missing(_)) => {
-            SentCopy::NotRequested
-        }
-        (OnSuccess::Destroy, ImplicitOutcome::Refused(error) | ImplicitOutcome::Unknown(error)) => {
-            tracing::warn!(
-                email = %public_id.0,
-                %error,
-                "JMAP send: the staging Email for save_to_sent = false was not confirmed destroyed"
             );
-            SentCopy::NotRequested
+            (
+                SentCopy::Uncertain {
+                    detail: detail.clone(),
+                },
+                staging(
+                    StagingAction::FileToSent,
+                    StagingOutcome::Unconfirmed,
+                    detail,
+                ),
+            )
         }
+        (OnSuccess::Destroy, ImplicitOutcome::Applied | ImplicitOutcome::Missing(_)) => {
+            (SentCopy::NotRequested, None)
+        }
+        (OnSuccess::Destroy, ImplicitOutcome::Refused(error)) => (
+            SentCopy::NotRequested,
+            staging(
+                StagingAction::Destroy,
+                StagingOutcome::Refused,
+                warning(
+                    &error,
+                    "the server refused to remove its working copy from Drafts",
+                ),
+            ),
+        ),
+        (OnSuccess::Destroy, ImplicitOutcome::Unknown(error)) => (
+            SentCopy::NotRequested,
+            staging(
+                StagingAction::Destroy,
+                StagingOutcome::Unconfirmed,
+                warning(
+                    &error,
+                    "the server did not confirm removing its working copy; it may remain in Drafts",
+                ),
+            ),
+        ),
     }
 }
 
@@ -650,13 +808,10 @@ pub(crate) fn send_message(
             .get(&submission_handle)
             .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
             .map_err(|error| submission_create_error(error, AccountOperation::Send));
-        let email_result = response
-            .get(&email_handle)
-            .map_err(to_acct_err(AccountOperation::Send))
-            .map(|result| {
-                let new_state = state_cache::set_transition(result.old_state(), result.new_state());
-                (result, new_state)
-            });
+        let email_result = response.get(&email_handle).map(|result| {
+            let new_state = state_cache::set_transition(result.old_state(), result.new_state());
+            (result, new_state)
+        });
 
         if let Ok((_, transition)) = email_result.as_ref() {
             email_states.observe_set(transition.clone()).await;
@@ -664,23 +819,21 @@ pub(crate) fn send_message(
         let submission = match submission_result {
             Ok(submission) => submission,
             Err((error, rejected)) => {
-                let email = email_result
-                    .ok()
-                    .and_then(|(mut result, _)| result.created(&email_create_id).ok())
-                    .and_then(|email| {
-                        require_created_email_id(&email, AccountOperation::Send).ok()
-                    });
+                let leg = email_leg(
+                    email_result.and_then(|(mut result, _)| result.created(&email_create_id)),
+                );
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
-                let cleanup = match (&email, rejected) {
-                    (Some(email), true) => Some(discard_created_send_email(&mail, email).await),
+                let cleanup = match (&leg, rejected) {
+                    (EmailLeg::Created(email), true) => {
+                        Some(discard_created_send_email(&mail, email).await)
+                    }
                     _ => None,
                 };
-                let public_email = email.map(|email| EmailId::new(public(email.as_str())));
                 return Err(failed_submission(
                     error,
                     rejected,
-                    public_email.as_ref(),
+                    leg.public(public),
                     cleanup,
                 ));
             }
@@ -694,7 +847,7 @@ pub(crate) fn send_message(
                     .and_then(|email| require_created_email_id(&email, AccountOperation::Send)),
                 state,
             ),
-            Err(error) => (Err(error), None),
+            Err(error) => (Err(to_acct_err(AccountOperation::Send)(error)), None),
         };
         // RFC 8621 appends the implicit Email/set result under the
         // submission call id. Its state follows the initial Email create,
@@ -742,7 +895,7 @@ pub(crate) fn send_message(
         } else {
             submitted_email_ref(implicit.as_ref(), on_success, &public_object)
         };
-        let sent_copy = implicit_sent_copy(
+        let (sent_copy, staging) = implicit_sent_copy(
             implicit.expect("the implicit outcome is read whenever the email id is"),
             on_success,
             public_object,
@@ -753,8 +906,20 @@ pub(crate) fn send_message(
         // be invited to resend an accepted message from that evidence; leave
         // recipients_not_accepted empty rather than reinterpret delivery as
         // submission refusal. This applies to scheduled submissions too.
-        Ok(bifrost_types::SendReceipt::new(id, sent_copy))
+        Ok(receipt(id, sent_copy, staging))
     })
+}
+
+fn receipt(
+    id: bifrost_types::SubmissionRef,
+    sent_copy: bifrost_types::SentCopy,
+    staging: Option<bifrost_types::StagingEmail>,
+) -> bifrost_types::SendReceipt {
+    let receipt = bifrost_types::SendReceipt::new(id, sent_copy);
+    match staging {
+        Some(staging) => receipt.with_staging(staging),
+        None => receipt,
+    }
 }
 
 pub(crate) fn send_raw_message(
@@ -892,14 +1057,11 @@ pub(crate) fn send_raw_message(
             .get(&submission_handle)
             .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
             .map_err(|error| submission_create_error(error, AccountOperation::Send));
-        let email_result = response
-            .get(&import_handle)
-            .map_err(to_acct_err(AccountOperation::Send))
-            .map(|result| {
-                let imported_state =
-                    state_cache::set_transition(result.old_state(), Some(result.new_state()));
-                (result, imported_state)
-            });
+        let email_result = response.get(&import_handle).map(|result| {
+            let imported_state =
+                state_cache::set_transition(result.old_state(), Some(result.new_state()));
+            (result, imported_state)
+        });
 
         if let Ok((_, transition)) = email_result.as_ref() {
             email_states.observe_set(transition.clone()).await;
@@ -907,23 +1069,21 @@ pub(crate) fn send_raw_message(
         let submission = match submission_result {
             Ok(submission) => submission,
             Err((error, rejected)) => {
-                let email = email_result
-                    .ok()
-                    .and_then(|(mut result, _)| result.created(&import_create_id).ok())
-                    .and_then(|email| {
-                        require_created_email_id(&email, AccountOperation::Send).ok()
-                    });
+                let leg = email_leg(
+                    email_result.and_then(|(mut result, _)| result.created(&import_create_id)),
+                );
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
-                let cleanup = match (&email, rejected) {
-                    (Some(email), true) => Some(discard_created_send_email(&mail, email).await),
+                let cleanup = match (&leg, rejected) {
+                    (EmailLeg::Created(email), true) => {
+                        Some(discard_created_send_email(&mail, email).await)
+                    }
                     _ => None,
                 };
-                let public_email = email.map(|id| EmailId::new(mail.public_id(id.as_str())));
                 return Err(failed_submission(
                     error,
                     rejected,
-                    public_email.as_ref(),
+                    leg.public(|id| mail.public_id(id)),
                     cleanup,
                 ));
             }
@@ -936,7 +1096,7 @@ pub(crate) fn send_raw_message(
                     .and_then(|email| require_created_email_id(&email, AccountOperation::Send)),
                 state,
             ),
-            Err(error) => (Err(error), None),
+            Err(error) => (Err(to_acct_err(AccountOperation::Send)(error)), None),
         };
         // The implicit Email/set's state follows the import; its per-item
         // answer for the imported Email decides the Sent copy.
@@ -967,7 +1127,7 @@ pub(crate) fn send_raw_message(
         })?;
         let email = ObjectId(mail.public_id(email_id.as_str()));
         let id = submitted_email_ref(implicit.as_ref(), on_success, &email);
-        let sent_copy = implicit_sent_copy(
+        let (sent_copy, staging) = implicit_sent_copy(
             implicit.expect("the implicit outcome is read whenever the email id is"),
             on_success,
             email,
@@ -978,7 +1138,7 @@ pub(crate) fn send_raw_message(
         // be invited to resend an accepted message from that evidence; leave
         // recipients_not_accepted empty rather than reinterpret delivery as
         // submission refusal. This applies to scheduled submissions too.
-        Ok(bifrost_types::SendReceipt::new(id, sent_copy))
+        Ok(receipt(id, sent_copy, staging))
     })
 }
 
@@ -1224,14 +1384,14 @@ pub(crate) fn draft_send(
         } else {
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
         };
-        let sent_copy = implicit_sent_copy(implicit, OnSuccess::File, email);
+        let (sent_copy, staging) = implicit_sent_copy(implicit, OnSuccess::File, email);
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
         // be invited to resend an accepted message from that evidence; leave
         // recipients_not_accepted empty rather than reinterpret delivery as
         // submission refusal. This applies to scheduled submissions too.
-        Ok(bifrost_types::SendReceipt::new(id, sent_copy))
+        Ok(receipt(id, sent_copy, staging))
     })
 }
 
@@ -1603,10 +1763,18 @@ async fn reschedule_preflight(
     }
     let state = submission_response.state().clone();
 
-    // A save_to_sent=false schedule may have destroyed its Email when the
-    // submission was created. Confirm the source still exists before
-    // canceling anything, so a replacement cannot fail on a missing email
-    // after the original schedule has been canceled.
+    // A save_to_sent=false schedule destroyed its Email when the submission
+    // was created (RFC 8621 s7.5 runs `onSuccessDestroyEmail` then), and any
+    // schedule's Email can be removed by another client. Confirm the source
+    // still exists before canceling anything, so a replacement cannot fail on
+    // a missing email after the original schedule has been canceled.
+    //
+    // The message is still queued, so "not found" would tell the user a
+    // pending send is gone. It is refused as unsupported on the submission
+    // instead: an enterprise user moving a send time must learn the message
+    // will still go out as scheduled and can still be canceled, only not
+    // moved. JMAP keeps no copy of a submitted message outside its Email, so
+    // nothing else can be resubmitted.
     let email_scope = ErrorScope::Message {
         id: ObjectId(mail_account.public_id(email_id.as_str())),
     };
@@ -1620,7 +1788,13 @@ async fn reschedule_preflight(
         .map_err(read_error(None))?;
     match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
         crate::core::answer::IdAnswer::NotFound(_) => {
-            return Err(reschedule_not_found(email_scope));
+            return Err(crate::sync::error::unsupported_error(
+                AccountOperation::RescheduleSend,
+                Some(submission_scope.clone()),
+                bifrost_types::UnsupportedReason::RequestShape,
+                "The scheduled message is still queued. Its source is unavailable, so it cannot \
+                 be rescheduled. You can still request cancellation.",
+            ));
         }
         answer => {
             answer

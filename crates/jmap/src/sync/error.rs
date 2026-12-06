@@ -1320,16 +1320,15 @@ pub(super) fn reschedule_missing_field(detail: &'static str) -> AccountError {
 /// submission answer as "this scheduled send is gone", and no consumer may
 /// settle a message's absence on it. The scope says which object it was.
 pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
+    // Every caller scopes this to the submission: a schedule that is gone,
+    // sent or withdrawn. A missing linked Email is not a vanished schedule
+    // (it is refused as unsupported by the preflight), so no absence here
+    // speaks for an Email.
     let id = scope.object_id().map(ToOwned::to_owned);
-    let evidence = if matches!(scope, ErrorScope::Message { .. }) {
-        AbsenceEvidence::Unqualified
-    } else {
-        AbsenceEvidence::Local
-    };
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id,
-        evidence,
+        evidence: AbsenceEvidence::Local,
     }))
     .scope(scope)
     .context(ERROR_CONTEXT)

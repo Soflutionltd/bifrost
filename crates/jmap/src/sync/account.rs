@@ -1222,22 +1222,18 @@ impl Account for JmapAccount {
         draft: DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
-        origination_date: Option<std::time::SystemTime>,
+        _origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        // RFC 8621 makes an existing Email's `sentAt` immutable, so a stored
-        // draft cannot be restamped in place. Honouring the instant needs a
-        // replacement Email; until then refuse rather than send a Date the
-        // user did not ask for. `pim_methods.origination_date` stays true
-        // because it describes `send_message`, which writes `sentAt` at create.
-        if origination_date.is_some() {
-            let err = super::error::unsupported_error(
-                AccountOperation::DraftSend,
-                None,
-                bifrost_types::UnsupportedReason::RequestShape,
-                "JMAP cannot restamp a stored draft's origination date",
-            );
-            return Box::pin(async move { Err(err) });
-        }
+        // RFC 8621 makes an existing Email's `sentAt` immutable, so the
+        // stored draft is submitted with the Date it already carries and the
+        // instant is not applied, as Graph does. Refusing would leave an
+        // outbox's queued draft permanently unsendable over metadata, which
+        // no enterprise user expects: the message goes out either way.
+        // Honouring the instant needs a replacement Email, and a safe
+        // replacement needs an attempt claim on the draft whose recovery
+        // after a lost answer or a dropped call cannot be settled inside one
+        // call. `pim_methods.origination_date` stays true because it
+        // describes `send_message`, which writes `sentAt` at create.
         // The advertised flags gate the door before any handle is read: a
         // session whose Submission family is off, or whose window is zero
         // for a scheduled send, refuses exactly as `pim_methods` says.
