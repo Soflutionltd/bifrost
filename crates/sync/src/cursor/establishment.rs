@@ -56,6 +56,11 @@ struct Window {
     terminal_armed: bool,
     terminal: Option<PublicationNumber>,
     disturbed: bool,
+    /// Set by a walk whose terminal `Done` proved the whole scope exhausted
+    /// (see [`Establishments::authorize_completion`]): the backfill lane
+    /// generation the walk read, under which confirming this window earns the
+    /// scope its backfill completion marker.
+    completion: Option<crate::LaneGeneration>,
 }
 
 /// Every scope's establishment state. Lives under the coverage ledger's guard,
@@ -86,7 +91,28 @@ impl Establishments {
             terminal_armed: false,
             terminal: None,
             disturbed: false,
+            completion: None,
         });
+    }
+
+    /// The walk's terminal `Done` is a complete, exhaustive inventory of the
+    /// whole scope, read under backfill lane `generation`. Confirming the
+    /// window then authorizes the scope's backfill completion marker: fusion's
+    /// walk announced every id the backfill orchestrator would, so a fused
+    /// scope is not inventoried a second time on the next attach.
+    pub(super) fn authorize_completion(
+        &mut self,
+        scope: &CursorScope,
+        generation: crate::LaneGeneration,
+    ) {
+        if let Some(window) = self
+            .scopes
+            .get_mut(scope)
+            .and_then(|state| state.window.as_mut())
+            && !window.disturbed
+        {
+            window.completion = Some(generation);
+        }
     }
 
     /// The walk's next change registration of `scope` is its terminal one.
@@ -165,25 +191,35 @@ impl Establishments {
     /// Otherwise the write
     /// confirms the window when it is at or past the terminal publication and
     /// the window is undisturbed: the consumer persisted the whole prefix.
-    pub(super) fn committed(&mut self, scope: &CursorScope, number: PublicationNumber) {
+    ///
+    /// Answers the backfill lane generation under which the scope's completion
+    /// marker may be written, only when THIS write confirmed a window whose
+    /// walk authorized completion. Every other case - a void write, a write
+    /// below the terminal, a window with no authorization - answers `None`.
+    pub(super) fn committed(
+        &mut self,
+        scope: &CursorScope,
+        number: PublicationNumber,
+    ) -> Option<crate::LaneGeneration> {
         if self.void(scope, number) {
             if let Some(state) = self.scopes.get_mut(scope) {
                 state.committed.insert(number);
             }
-            return;
+            return None;
         }
-        let Some(state) = self.scopes.get_mut(scope) else {
-            return;
-        };
+        let state = self.scopes.get_mut(scope)?;
+        let mut completion = None;
         if let Some(window) = state.window
             && !window.disturbed
             && window.terminal.is_some_and(|terminal| number >= terminal)
         {
+            completion = window.completion;
             state.window = None;
         }
         if state.window.is_none() && state.void.is_empty() {
             self.scopes.remove(scope);
         }
+        completion
     }
 
     /// A reset or lineage begin of `scope` moved its fence: every publication
@@ -246,6 +282,40 @@ mod tests {
         state.committed(&scope, n(12));
         assert_eq!(state.disturb(n(25)), vec![(scope.clone(), n(10))]);
         assert!(state.void(&scope, n(12)));
+    }
+
+    #[test]
+    fn only_an_authorized_window_confirmed_by_its_terminal_earns_completion() {
+        let scope = CursorScope::Account;
+        let generation = crate::LaneGeneration {
+            account_reset: 0,
+            lane: 3,
+        };
+        let mut state = Establishments::default();
+        state.open(&scope, n(10));
+        state.authorize_completion(&scope, generation);
+        state.arm_terminal(&scope);
+        state.registered(&scope, n(12));
+        assert_eq!(state.committed(&scope, n(11)), None);
+        assert_eq!(state.committed(&scope, n(12)), Some(generation));
+        // Confirmed once; a later row authorizes nothing.
+        assert_eq!(state.committed(&scope, n(13)), None);
+
+        // Unauthorized, or reopened after authorization: nothing.
+        state.open(&scope, n(20));
+        state.authorize_completion(&scope, generation);
+        state.open(&scope, n(21));
+        state.arm_terminal(&scope);
+        state.registered(&scope, n(22));
+        assert_eq!(state.committed(&scope, n(22)), None);
+
+        // A disturbed window confirms nothing, even its void write that landed.
+        state.open(&scope, n(30));
+        state.authorize_completion(&scope, generation);
+        state.arm_terminal(&scope);
+        state.registered(&scope, n(31));
+        state.disturb(n(32));
+        assert_eq!(state.committed(&scope, n(31)), None);
     }
 
     #[test]

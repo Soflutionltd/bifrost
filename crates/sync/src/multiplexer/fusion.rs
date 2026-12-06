@@ -572,6 +572,29 @@ impl InventoryFusion {
                             Err(error) => return Ok(FusionOutcome::Terminated(error)),
                         }
                     }
+                    // A fresh walk whose terminal report proves the whole scope
+                    // exhausted and clean announced every id a backfill walk of
+                    // the scope would. Its confirmed establishment therefore
+                    // also earns the scope's backfill completion marker, or the
+                    // next attach - which finds the cursor, answers `Ready` and
+                    // no longer treats the scope as fusion-owned - inventories
+                    // it all over again and re-announces every id as `Created`.
+                    // An Outlook user whose folders were read once does not
+                    // expect each of them to be read again at the next start.
+                    // A resumed walk authorizes nothing: it walked only the
+                    // suffix, and nothing here vouches that its prefix is the
+                    // same enumeration a backfill walk would make.
+                    if resumed.is_none()
+                        && matches!(checkpoint, Some(Checkpoint::Change(_)))
+                        && completion.end == bifrost_types::PartitionEnd::Exhausted
+                        && completion.coverage.is_complete()
+                        && completion.coverage.domain
+                            == bifrost_types::CoverageDomain::full(scope.clone())
+                    {
+                        self.publisher
+                            .coverage
+                            .authorize_establishment_completion(&scope, lane_generations.backfill);
+                    }
                     if let Some(cp) = checkpoint.clone() {
                         // Register the claim BEFORE publishing: a fast consumer
                         // can acknowledge between the send and a later

@@ -1832,6 +1832,22 @@ impl PendingCoverage {
         ledger.fences.establishments.open(scope, next);
     }
 
+    /// The fusion walk of `scope` is about to publish a terminal `Done` that
+    /// proves an exhaustive, complete inventory of the whole scope, read under
+    /// backfill lane `generation`. The durable write that confirms the window
+    /// then also authorizes the scope's backfill completion marker. A disturbed
+    /// window, or one a later walk reopens, authorizes nothing.
+    pub(crate) fn authorize_establishment_completion(
+        &self,
+        scope: &CursorScope,
+        generation: crate::LaneGeneration,
+    ) {
+        self.guard()
+            .fences
+            .establishments
+            .authorize_completion(scope, generation);
+    }
+
     /// The fusion walk is about to register its terminal publication: the next
     /// change registration of `scope` is the one whose durable write confirms
     /// the window.
@@ -3292,8 +3308,17 @@ impl PendingCoverage {
     /// write that failed reports `Unknown` - honestly refusing - rather than
     /// `AlreadyPersisted`, which would make the engine announce a durable
     /// boundary that does not exist.
-    pub(crate) fn settle_checkpoint(&self, id: AckToken, checkpoint: &Checkpoint) {
-        self.settle_in(id, PublicationStream::of(checkpoint));
+    ///
+    /// Answers the backfill lane generation under which the scope's completion
+    /// marker may now be written, when this landing confirmed an inventory
+    /// fusion's establishment window whose walk authorized completion (see
+    /// [`Self::authorize_establishment_completion`]).
+    pub(crate) fn settle_checkpoint(
+        &self,
+        id: AckToken,
+        checkpoint: &Checkpoint,
+    ) -> Option<crate::LaneGeneration> {
+        self.settle_in(id, PublicationStream::of(checkpoint))
     }
 
     /// Record that a repair publication was durably applied.
@@ -3301,7 +3326,7 @@ impl PendingCoverage {
         self.settle_in(id, PublicationStream::Repair);
     }
 
-    fn settle_in(&self, id: AckToken, stream: PublicationStream) {
+    fn settle_in(&self, id: AckToken, stream: PublicationStream) -> Option<crate::LaneGeneration> {
         // The watermark orders ids THIS ledger minted. A foreign receipt (an
         // earlier attachment or process) has no place in that order - its
         // segment can sit below, at or above this ledger's - so letting it
@@ -3309,15 +3334,16 @@ impl PendingCoverage {
         // for a write that never landed. `claim_in` reads the mark only for
         // ids minted here; this keeps foreign ids from writing it either.
         if id.1.account != self.account || !self.minted_here(&id) {
-            return;
+            return None;
         }
         let mut ledger = self.guard();
         // A change row landing is what confirms an establishment window (or,
         // for a publication a disturbance voided while its write was pending,
         // what keeps a retry of it answered durable).
-        if let PublicationStream::Change(scope) = &stream {
-            ledger.fences.establishments.committed(scope, id.0);
-        }
+        let completion = match &stream {
+            PublicationStream::Change(scope) => ledger.fences.establishments.committed(scope, id.0),
+            _ => None,
+        };
         let watermark = ledger
             .claims
             .persisted
@@ -3326,6 +3352,7 @@ impl PendingCoverage {
         if *watermark < id {
             *watermark = id;
         }
+        completion
     }
 
     /// Kind-agnostic lookup, retained for callers that already know which stream

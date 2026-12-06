@@ -122,9 +122,17 @@ impl Writer {
                 // A store commit answers the consumer even if ingress retired the
                 // lane before the reply. Only current lanes may publish that
                 // commit to the boundary or advance their local evidence.
+                let mut fused_completion = None;
                 let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
-                    coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
+                    let confirmed =
+                        coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
                     if let AckPersistOutcome::Committed(completion) = outcome {
+                        // Only a write that landed NOW confirms a fusion
+                        // establishment for the marker: a replay answered
+                        // `AlreadyPersisted` wrote nothing.
+                        if matches!(&req.checkpoint, Checkpoint::Change(_)) {
+                            fused_completion = confirmed;
+                        }
                         if let Some(generation) = completion {
                             self.completed_backfills
                                 .insert(req.scope.clone(), generation);
@@ -145,6 +153,12 @@ impl Writer {
                     control.release_acknowledged(req.publication);
                 } else {
                     control.retire_publication(req.publication);
+                }
+                // Before the consumer's answer, so an acknowledgement that
+                // returned has had its marker attempted: a detach right after
+                // it still leaves the scope complete for the next attach.
+                if let Some(generation) = fused_completion {
+                    self.record_fused_completion(&req.scope, generation).await;
                 }
                 if let Some(done) = req.complete {
                     let _ = done.send(Ok(AckOutcome::Durable));
@@ -194,6 +208,98 @@ impl Writer {
                     let _ = done.send(Err(err));
                 }
             }
+        }
+    }
+}
+
+impl Writer {
+    /// Write `scope`'s backfill completion marker after the change row of an
+    /// inventory-fusion establishment that proved the whole scope landed and
+    /// confirmed its window (`cursor::establishment`).
+    ///
+    /// The marker means here what an orchestrator-earned one means: every id
+    /// of this incarnation reached the consumer durably. It is a second store
+    /// write after the cursor's, deliberately not one transition: the store
+    /// contract carries one checkpoint per transition, and every outcome of
+    /// the gap is safe. A crash, refusal or `Superseded` between the two writes
+    /// leaves no marker, which costs only the next attach's re-walk; an
+    /// ambiguous reply leaves the marker or not, and the ledger it carries is
+    /// the one the cursor's write just made durable. A change-only restart
+    /// landing between them leaves a marker without a cursor, the lifetime an
+    /// orchestrator marker already has across restarts; the missing cursor
+    /// makes the scope fuse again regardless.
+    ///
+    /// Withheld, as the orchestrator's marker is, while the scope has open
+    /// debt or an unrepaired lost page, and while its backfill lane is being
+    /// retired or purged. Local durable state is updated only on a confirmed
+    /// write to a still-current lane.
+    pub(super) async fn record_fused_completion(
+        &mut self,
+        scope: &CursorScope,
+        generation: crate::LaneGeneration,
+    ) {
+        let retirements = self.control.lane_retirements();
+        let Ok(admission) = retirements.admit(scope, &[PurgeLane::Backfill]) else {
+            return;
+        };
+        let Some(ledger) = self.ledger.as_ref() else {
+            return;
+        };
+        if ledger.owed_retirement(scope, PurgeLane::Backfill).is_some()
+            || ledger.purge_owed(scope, PurgeLane::Backfill)
+            || !ledger.completion_permitted(scope)
+            || self.coverage.backfill_loss_outstanding(scope)
+        {
+            tracing::debug!(
+                target: "bifrost.sync.backfill",
+                account = ?self.account_id,
+                scope = ?scope,
+                "inventory establishment confirmed without a completion marker; \
+                 the scope's backfill lane still owes work"
+            );
+            return;
+        }
+        let marker = bifrost_types::BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: crate::backfill::marker::BackfillKey::Complete.encode(),
+            progress_marker: None,
+            // Fusion counts no total across a walk; zero is an ordinary count
+            // on a `complete:v2` marker, never a discriminator.
+            progress: bifrost_types::BackfillProgress {
+                items_done: 0,
+                items_estimated: None,
+            },
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                crate::cursor::ENGINE_VERSION,
+            ),
+        };
+        let checkpoint = Checkpoint::Backfill(marker);
+        let written = self
+            .store
+            .apply_transition(
+                &self.account_id,
+                CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: Some(generation),
+                    checkpoint: checkpoint.clone(),
+                    ledger: ledger.clone(),
+                },
+            )
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(
+                target: "bifrost.sync.backfill",
+                account = ?self.account_id,
+                scope = ?scope,
+                error = %error,
+                "could not record the completion marker of an inventory establishment; \
+                 the next attach walks the scope again"
+            );
+            return;
+        }
+        if retirements.validate(scope, &admission).is_ok() {
+            self.completed_backfills.insert(scope.clone(), generation);
+            self.control.announce_durable(checkpoint);
         }
     }
 }

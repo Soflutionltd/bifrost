@@ -2375,6 +2375,28 @@ which worker wins the subscriber wake. Newly-created scopes and later
 delete + re-establish incarnations are discovered by subsequent scans
 and receive their own pass.
 
+That exclusion is in memory and lasts one attachment. Across attachments the
+fused scope is kept from a second walk by the ordinary durable completion
+marker, written by the ack writer rather than the orchestrator: a fresh
+(not resumed) fusion walk whose terminal `Done` reports `Complete` coverage
+of `CoverageDomain::full(scope)` with `PartitionEnd::Exhausted` authorizes
+completion on its establishment window
+(`PendingCoverage::authorize_establishment_completion`, under the backfill
+lane generation the walk read), and the change-row write that confirms that
+window is followed by a `complete:v2` write (`Writer::record_fused_completion`).
+Without it the next attach finds the cursor, answers `Ready`, and inventories
+every Graph scope and IMAP folder again, re-announcing each id as `Created`.
+The marker is withheld under the same conditions as the orchestrator's (open
+debt, an outstanding backfill loss, an owed or in-flight backfill retirement
+or purge) and is a second store write after the cursor's: a failure between
+the two leaves only the old re-walk, and a change-only restart between them
+leaves a marker without a cursor, which is the lifetime an orchestrator
+marker already has across restarts. A resumed walk, a degraded or
+non-exhaustive one, or a window disturbed or reopened before its terminal row
+lands authorizes nothing, and the scope is walked on the next attach. For
+Graph calendars the clean fusion `Done` claims `Full` over the installed
+view, so that view satisfies cold-start backfill.
+
 An empty fixed backfill plan falls back to one `InventoryPartition::Full`
 request. Zero UID and item-count hints cannot establish durable completion
 without asking the provider: an enterprise Outlook user expects an apparently
