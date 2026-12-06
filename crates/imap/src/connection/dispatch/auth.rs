@@ -278,6 +278,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A1",
+            select_rows_ambiguous: false,
         }
     }
 

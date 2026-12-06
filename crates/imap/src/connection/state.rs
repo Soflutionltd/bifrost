@@ -162,6 +162,36 @@ struct Opening {
     closed_guaranteed: bool,
     /// A response arrived that may belong to either mailbox.
     ambiguous: bool,
+    /// Synchronizing literals in the command not yet granted a `+`. Until
+    /// the last grant the server has not received the command, so whatever
+    /// it sends is the prior selection's, certainly.
+    grants_pending: usize,
+    /// What the responses read in the ambiguous phase (before any `[CLOSED]`,
+    /// with a prior selection, not published at ingress) would be as the
+    /// prior selection's evidence, held until a `[CLOSED]` proves them its.
+    held: HeldEvidence,
+}
+
+/// Flag-check UIDs held per opening, matching the account's per-folder bound
+/// on pending checks; past it the wake still goes out.
+const HELD_FLAG_UIDS: usize = 4096;
+
+/// Evidence of the prior selection, held through an opening's ambiguous
+/// phase: only what the sink needs, never a copy of the responses.
+#[derive(Debug, Default)]
+struct HeldEvidence {
+    /// A UID-bearing FETCH, a removal, or count news was read.
+    changed: bool,
+    /// UIDs whose FETCH carried FLAGS.
+    flag_uids: Vec<u32>,
+}
+
+/// Evidence a `[CLOSED]` proved to be the prior selection's, published by
+/// the read loop in the frame that read the delimiter.
+#[derive(Debug, Clone)]
+pub(in crate::connection) struct Released {
+    pub(in crate::connection) provenance: crate::connection::evidence::Provenance,
+    pub(in crate::connection) flag_uids: Vec<u32>,
 }
 
 /// How responses of an opening that the driver emits only after its tagged
@@ -172,11 +202,10 @@ pub(in crate::connection) struct FinishedOpening {
     pub(in crate::connection) validated: crate::connection::evidence::Provenance,
     /// For a refused SELECT, or one whose answer failed validation.
     pub(in crate::connection) unvalidated: crate::connection::evidence::Provenance,
-    /// For the responses before `[CLOSED]` (`Finalized::prior_selection_events`)
-    /// that were not already published when read: the delimiter arrived on a
-    /// server not obliged to send it, or the reopen was of the same mailbox.
-    /// `Unknown` when they were published at ingress, or no `[CLOSED]` came.
-    pub(in crate::connection) prior: crate::connection::evidence::Provenance,
+    /// The opening's responses may be the previous selection's: there was
+    /// one, no `[CLOSED]` was read, and it was another mailbox or the same
+    /// mailbox under another (or an unknown) UIDVALIDITY.
+    pub(in crate::connection) rows_ambiguous: bool,
 }
 
 /// Attribution of one untagged response, read by `ReadLoop`.
@@ -190,6 +219,9 @@ pub(in crate::connection) struct FrameAttribution {
     pub(in crate::connection) ingress: Option<crate::connection::evidence::Provenance>,
     /// The count guard found news: publish a folder change.
     pub(in crate::connection) count_news: Option<crate::connection::evidence::Provenance>,
+    /// This response was a `[CLOSED]` that proved held evidence the prior
+    /// selection's: publish it now, every flag check before the one wake.
+    pub(in crate::connection) released: Option<Released>,
 }
 
 /// Foreign completions cannot consume these; every own completion consumes one.
@@ -261,6 +293,23 @@ impl ProtocolState {
         self.finished_opening.take()
     }
 
+    /// Whether the opening that just completed read responses that may be
+    /// the previous selection's; false when no opening just completed.
+    pub(in crate::connection) fn finished_opening_rows_ambiguous(&self) -> bool {
+        self.finished_opening
+            .as_ref()
+            .is_some_and(|finished| finished.rows_ambiguous)
+    }
+
+    /// The opening armed under `tag` waits for `count` continuation grants
+    /// before the server has the whole command (one per synchronizing
+    /// literal). Set at the send boundary, which knows the wire framing.
+    pub(in crate::connection) fn await_literal_grants(&mut self, tag: &str, count: usize) {
+        if let Some(opening) = self.opening.as_mut().filter(|opening| opening.tag == tag) {
+            opening.grants_pending = count;
+        }
+    }
+
     /// The server completed a SELECT whose answer the client rejected: the
     /// mailbox is selected, but nothing it reports is attributed by UID.
     pub(in crate::connection) fn withhold_selection_uids(&mut self) {
@@ -300,7 +349,33 @@ impl ProtocolState {
             self.frame = frame;
             return;
         };
+        if opening.grants_pending > 0 {
+            // The server cannot have begun a command it has not received:
+            // this is the prior selection's, exactly as outside any opening.
+            // Its counts move on `opening.prior`, which a BAD restores.
+            let mut frame = FrameAttribution::default();
+            if let Some(prior) = &mut opening.prior {
+                frame.stamp = prior.provenance();
+                if prior.count(u) {
+                    frame.count_news = Some(frame.stamp.clone());
+                }
+            }
+            self.frame = frame;
+            return;
+        }
         if is_closed {
+            // A `[CLOSED]` the server was not obliged to send (or one ending a
+            // same-mailbox reopen) proves the held responses the prior
+            // selection's: publish them now, not at the completion, which a
+            // BYE or a read failure may never reach.
+            let held = std::mem::take(&mut opening.held);
+            let released = match &opening.prior {
+                Some(prior) if !opening.closed_seen && held.changed => Some(Released {
+                    provenance: prior.provenance(),
+                    flag_uids: held.flag_uids,
+                }),
+                _ => None,
+            };
             opening.closed_seen = true;
             // Whatever was read before it was the previous mailbox's, as the
             // SELECT result reads it: the target starts over.
@@ -309,7 +384,10 @@ impl ProtocolState {
             target.uids_attributable = true;
             target.exists = None;
             target.recent = None;
-            self.frame = FrameAttribution::default();
+            self.frame = FrameAttribution {
+                released,
+                ..FrameAttribution::default()
+            };
             return;
         }
         let prior_phase = !opening.closed_seen
@@ -326,14 +404,34 @@ impl ProtocolState {
                 stamp: Provenance::Unknown,
                 ingress: Some(provenance.clone()),
                 count_news: news.then_some(provenance),
+                released: None,
             };
             return;
         }
         if prior_phase || (!opening.closed_seen && opening.prior.is_some()) {
             // Without a `[CLOSED]` delimiter a response may be either
             // mailbox's. The SELECT result still reads it as the target's, so
-            // the counts follow it, but nothing is published from it.
+            // the counts follow it, but nothing is published from it unless
+            // a `[CLOSED]` arrives: what it would be as the prior selection's
+            // evidence (its count guard included) is held for that.
             opening.ambiguous = true;
+            if let Some(prior) = &mut opening.prior {
+                let held = &mut opening.held;
+                held.changed |= prior.count(u);
+                match u {
+                    UntaggedResponse::Fetch(row) => {
+                        if let Some(uid) = row.uid {
+                            held.changed = true;
+                            if row.flags.is_some() && held.flag_uids.len() < HELD_FLAG_UIDS {
+                                held.flag_uids.push(uid);
+                            }
+                        }
+                    }
+                    UntaggedResponse::Expunge(_)
+                    | UntaggedResponse::Vanished { earlier: false, .. } => held.changed = true,
+                    _ => {}
+                }
+            }
         }
         let target = &mut opening.target;
         match u {
@@ -358,6 +456,7 @@ impl ProtocolState {
             },
             ingress: None,
             count_news: None,
+            released: None,
         };
     }
 
@@ -515,6 +614,8 @@ impl ProtocolState {
                         || caps.contains(&Capability::Condstore)
                         || caps.contains(&Capability::QResync),
                     ambiguous: false,
+                    grants_pending: 0,
+                    held: HeldEvidence::default(),
                 });
                 PendingEffect::Select(mailbox.clone())
             }
@@ -559,7 +660,14 @@ impl ProtocolState {
             Response::Tagged(t) => {
                 self.apply_tagged(t);
             }
-            Response::Continuation(_) | Response::Greeting(_) => {}
+            Response::Continuation(_) => {
+                // A SELECT is never pipelined, so a grant read while its
+                // opening still awaits one is that command's.
+                if let Some(opening) = &mut self.opening {
+                    opening.grants_pending = opening.grants_pending.saturating_sub(1);
+                }
+            }
+            Response::Greeting(_) => {}
         }
         digest
     }
@@ -764,28 +872,31 @@ fn finish_opening(opening: &Opening, t: &TaggedResponse) -> FinishedOpening {
         .prior
         .as_ref()
         .is_some_and(|prior| prior.mailbox == target.mailbox);
-    let published_at_ingress = opening.closed_guaranteed && !same_mailbox;
-    let prior = match &opening.prior {
-        Some(prior) if opening.closed_seen && !published_at_ingress => prior.provenance(),
-        _ => Provenance::Unknown,
-    };
+    // A same-mailbox reopen under the same known epoch names the same
+    // messages either side of the switch; anything else undelimited may not.
+    let rows_ambiguous = !target_known
+        && opening.prior.as_ref().is_some_and(|prior| {
+            prior.mailbox != target.mailbox
+                || prior.uidvalidity.is_none()
+                || prior.uidvalidity != target.uidvalidity
+        });
     if target_known {
         FinishedOpening {
             validated: target.provenance(),
             unvalidated: folder,
-            prior,
+            rows_ambiguous,
         }
     } else if same_mailbox {
         FinishedOpening {
             validated: folder.clone(),
             unvalidated: folder,
-            prior,
+            rows_ambiguous,
         }
     } else {
         FinishedOpening {
             validated: Provenance::Unknown,
             unvalidated: Provenance::Unknown,
-            prior,
+            rows_ambiguous,
         }
     }
 }

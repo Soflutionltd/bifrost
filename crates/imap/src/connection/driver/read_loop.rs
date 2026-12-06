@@ -89,6 +89,11 @@ impl ReadLoop {
                 if let Some(provenance) = &frame.count_news {
                     events.evidence().changed(provenance);
                 }
+                if let Some(released) = &frame.released {
+                    events
+                        .evidence()
+                        .released(&released.provenance, &released.flag_uids);
+                }
                 events.set_stamp(frame.stamp);
             }
             Response::Tagged(_) => events.set_stamp(before),

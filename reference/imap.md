@@ -651,11 +651,28 @@ server text would bypass the diagnostics consent tiers). Provenance:
   when read, since the SELECT consumer reclassifies it only at finalize
   (`Finalized::prior_selection_events`). Where the delimiter was not promised
   (or the reopen is of the same mailbox) but arrives, the responses before it
-  are published at the completion under the previous selection. With a
-  previous selection and no `[CLOSED]` at all a response may be either
-  mailbox's and publishes nothing, except on a reopen of the same mailbox,
-  where it wakes that folder.
+  are published under the previous selection when the `[CLOSED]` is read
+  (not at the completion, which a BYE or a read failure may never reach),
+  count guard included: the state holds, through that ambiguous phase, only
+  a changed bit and the UIDs that carried FLAGS, and releases them as one
+  change whose flag checks are all recorded before its wake. With a previous
+  selection and no `[CLOSED]` at all a response may be either mailbox's and
+  publishes nothing, except on a reopen of the same mailbox, where it wakes
+  that folder. A response read while the SELECT still waits for a
+  synchronizing literal's `+` is the previous selection's for certain (the
+  server does not have the command yet): it is attributed and counted as
+  outside any opening, against the saved prior selection a BAD restores.
   A BAD after an observed `[CLOSED]` deselects.
+- A SELECT's own FETCH rows are its result (`SelectedMailbox::changed_messages`)
+  only for a caller that reads them. `SelectOptions::changes_as_events`, which
+  the account sets for every purpose but a changes pass (`Read`, `Mutate`),
+  reclassifies them as events, published under the opening's provenance
+  above: another client's flag update the server reports while a hydration
+  or a mutation opens the folder is evidence, not swallowed.
+  `SelectedMailbox::changes_ambiguous` marks a result whose rows no
+  `[CLOSED]` delimited from a previous selection of another mailbox (or of
+  the same mailbox under another or unknown UIDVALIDITY); the changes passes
+  treat those rows as hints (see the Basic cursor below).
 - A FETCH row with a UID is evidence, and a flag check when it carries FLAGS;
   a sequence EXPUNGE and a live VANISHED are evidence; a UID-less FETCH and
   `VANISHED (EARLIER)` are not.
@@ -673,23 +690,29 @@ message outside the command's operand, the account wakes that folder:
 - a flag or destroy `UID STORE` answer with a FETCH row whose UID is outside
   the operand, read before any refusal is mapped, on tagged `OK` and guarded
   `NO`;
-- a `UID MOVE` (or the fallback's `UID EXPUNGE`), or a destroy's `UID EXPUNGE`
-  or its no-UIDPLUS plain `EXPUNGE`, whose live `VANISHED` names a UID outside
-  the operand, or that reported more sequence `EXPUNGE` frames than the operand
-  has UIDs; an unrelated `EXPUNGE` hidden inside the count is accepted as a
-  miss. For the plain `EXPUNGE` the operand is the set the batch marked
-  `\Deleted`, not a wire operand: an extra frame there is a message another
-  client marked between the `UID SEARCH DELETED` check and the `EXPUNGE`, which
-  this command removed but the mutation does not report, so the wake is what
-  makes the next pass read that removal;
+- a `UID MOVE` (or the fallback's `UID EXPUNGE`), or a destroy's `UID
+  EXPUNGE`, whose live `VANISHED` names a UID outside the operand, or that
+  reported more sequence `EXPUNGE` frames than the operand has UIDs; an
+  unrelated `EXPUNGE` hidden inside the count is accepted as a miss;
+- every acknowledged no-UIDPLUS plain `EXPUNGE` a destroy runs, whatever it
+  reports: a message another client marked `\Deleted` between the `UID SEARCH
+  DELETED` check and the `EXPUNGE` is removed with ours, and the frame count
+  cannot show it (one of ours may have vanished independently), so the wake
+  is what makes the next pass read that removal;
 - the no-MOVE fallback's intermediate `STORE +FLAGS.SILENT` with a FETCH row
   outside the operand (`MoveResult::fetches` carries those rows out of
   `uid_move_messages`; it is empty on the native path);
-- a hydration FETCH (`get` batch lane and `message::hydrate_decoded`), a raw
-  body read (`open_raw_rfc822` and the poller's `fetch_raw`), or an
-  attachment-search `BODYSTRUCTURE` FETCH with a row for an unrequested UID.
-  The retained inventory walk does not wake: it is establishing the folder
-  itself.
+- a streaming raw body read (`open_raw_rfc822` and the poller's
+  `fetch_raw`) or an attachment-search `BODYSTRUCTURE` FETCH with a row for
+  an unrequested UID. A buffered `UID FETCH` (hydration, the draft read)
+  never hands such a row to its caller: `FetchConsumer` declines every row
+  whose UID is outside a finite UID operand when it is read, slimmed to its
+  sequence number, UID, FLAGS and MODSEQ, so it is published through the
+  first route under the session's selection, and survives the command's
+  tagged refusal, its result limit, or a literal over budget that ends it
+  before finalize. The retained inventory walk does not observe such rows
+  itself (it is establishing the folder), but its buffered FETCH declines
+  them like any other, so they wake the folder through the first route.
 
 "The operation selected the folder" includes a retained selection leased for
 that folder: the lease is bound to the mailbox and its registry incarnation, so
@@ -697,9 +720,9 @@ its responses belong to the folder as surely as a fresh SELECT's.
 
 A native `UID MOVE` or a `UID EXPUNGE` that ends in a tagged refusal still
 delivers its evidence: its consumer surrenders what it buffered to the event
-sink, which publishes it under the selection it was read in. A FETCH consumer
-that fails discards its buffered rows, so a refused hydration or draft FETCH
-still loses an out-of-operand row. When the
+sink, which publishes it under the selection it was read in. A buffered FETCH
+that fails discards only rows of its own operand (the others were declined
+when read). When the
 no-MOVE fallback fails after its STORE succeeded,
 `Error::MoveFallbackIncomplete::fetches` carries the STORE's rows, which the
 account observes like a successful move's.
@@ -712,22 +735,26 @@ only from whatever FETCH rows its SELECT happens to carry, so a FETCH row
 outside the operand that carries FLAGS, on an attributable selection, also
 leaves a **pending flag check** (folder, UIDVALIDITY, UID), recorded before the
 wake is sent. Both Basic runners (the Basic walk and the NOMODSEQ downgrade)
-take the folder's checks under the UIDVALIDITY their own SELECT returned and
-report `Updated` for each UID in both the baseline and the live set, once per
-pass alongside SELECT's rows; any other UID (expunged since, or an arrival the
-diff reports `Added`) is dropped, never the cursor invalidation an unlisted
-SELECT row causes. No `UID FETCH FLAGS` is issued: `Updated` carries no flags
-and asks the consumer to rehydrate, and membership is the pass's live set. The
-checks are keyed by name and UIDVALIDITY rather than registry incarnation,
-since IMAP never lets one `(mailbox, UIDVALIDITY, UID)` name two messages.
-A pass takes the checks of its own UIDVALIDITY once its SELECT is validated
-(another UIDVALIDITY's are left for the epoch that owns them, since a delayed
-pass must not erase a newer one's); checks recorded later stay pending; a
-failed or cancelled pass returns what it took; a completed pass spends them
-once its terminal checkpoint is enqueued, which is best effort like every wake.
-QRESYNC and CONDSTORE passes spend theirs unread (their SELECT's HIGHESTMODSEQ
-covers every change recorded before it); not-sticky folders never get them (a
-retained selection's poll fetches and compares flags itself). Beyond 4096 UIDs
+report `Updated` for each taken check whose UID is in both the baseline and
+the live set, once per pass alongside SELECT's rows; any other UID (expunged
+since, or an arrival the diff reports `Added`) is dropped. No `UID FETCH
+FLAGS` is issued: `Updated` carries no flags and asks the consumer to
+rehydrate, and membership is the pass's live set. The checks are keyed by
+name and UIDVALIDITY rather than registry incarnation, since IMAP never lets
+one `(mailbox, UIDVALIDITY, UID)` name two messages. Every changes pass takes
+the checks of its cursor's UIDVALIDITY before its SELECT is sent, so a check
+taken is one its SELECT's snapshot can describe (another UIDVALIDITY's are
+left for the epoch that owns them, since a delayed pass must not erase a newer
+one's; a SELECT reporting another UIDVALIDITY fails the pass); checks
+recorded later stay pending; a failed or cancelled pass returns what it took.
+A completed Basic pass spends what it took once its terminal checkpoint is
+enqueued, which is best effort like every wake. QRESYNC and CONDSTORE passes
+spend only the checks they covered (a UID they reported `Updated`, or one
+their live set no longer holds) and return the rest: a replay's
+HIGHESTMODSEQ does not prove it saw a change another session saw (RFC 7162
+lets a FETCH MODSEQ run ahead of it), and the check is a later Basic pass's
+only trace of it after a NOMODSEQ downgrade. Not-sticky folders never get
+checks (a retained selection's poll fetches and compares flags itself). Beyond 4096 UIDs
 per folder the UID hint is lost and only the wake remains; a 257th folder
 evicts another folder's checks.
 An enterprise Outlook user who marks a message read on their phone expects the
@@ -1519,7 +1546,7 @@ the engine does not yet turn them into a retirement.
 
 - `QResync { uidvalidity, modseq, known_uids, known_uids_complete }`: the QRESYNC SELECT supplies VANISHED and changed-FETCH data since the cached MODSEQ. No second `UID FETCH ... CHANGEDSINCE ... VANISHED` is issued. Because the known-UID parameter can restrict SELECT responses to the old baseline (RFC 7162 Section 3.2.5.1), a live UID count that disagrees with EXISTS triggers `UID SEARCH ALL` and a membership diff before checkpointing. A failed SEARCH cannot advance the cursor; a successful reconciliation retains SELECT's HIGHESTMODSEQ so concurrent changes remain eligible for the next poll. VANISHED ranges are subtracted from the live known set before removals are emitted, so unknown UIDs and coalesced holes produce no membership changes.
 - `Condstore { uidvalidity, modseq, known_uids }`: bounded streaming flag diff via `CHANGEDSINCE`; expunge detection via UID-list diff against `known_uids`. `CHANGEDSINCE` returns arrivals as well as updates, so a UID absent from `known_uids` is not emitted as `Updated` - the baseline diff reports it as `Added`, once. The QRESYNC path guards the same hazard through `record_fetch_change` / `fetch_change_seen`. A UID is announced `Updated` once per pass, across flushed pages: an unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives as a second row in the same stream, and every row still records its MODSEQ.
-- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped. Server-authored `changed_messages` UIDs are classified against both sets before they can become changes: a UID in the baseline is `Updated` (once per pass, however many rows name it), a UID that is only in the live snapshot is an arrival and is left to the diff's `Added` lane so it is never announced twice, and a UID in neither set is contradictory and invalidates the cursor. The last case is also what makes the UIDNEXT/EXISTS skip safe, since there the live snapshot is the baseline. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
+- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped, unless a SELECT row the selection provably reported names a UID outside the baseline, which disproves the inference and runs the SEARCH. The live set decides membership: a server-authored `changed_messages` UID in both the baseline and the live set is `Updated` (once per pass, however many rows name it); any other is no change here (an arrival is the diff's `Added`, a baseline UID gone from the live set its `Removed`, and a UID in neither arrived and was expunged before the SEARCH), and none invalidates the cursor. A MODSEQ is recorded only for a live UID. Rows the selection could not delimit from a previous mailbox (`SelectedMailbox::changes_ambiguous`: a prior selection of another mailbox, or of this one under another or unknown UIDVALIDITY, and no `[CLOSED]`) are hints like a pending flag check: they count only with FLAGS, record no MODSEQ and never disprove the skip; a QRESYNC pass given such a replay does not consume it and continues as CONDSTORE on the same selection. A legacy switch therefore loses the previous mailbox's rows (published nowhere, since they may be either mailbox's). Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
 
 All three strategies emit at most `BATCH_ITEMS` changes per page. CONDSTORE
 drives its bounded FETCH receiver and command future together, and treats the
@@ -1742,8 +1769,9 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   offline outbox's message keeps it, as Outlook does) or the submission
   second; a saved draft carries
   its save time as a provisional `Date`. `send_message` and `draft_create`
-  refuse a References entry that is blank, only brackets, or holds whitespace
-  or a control character before any I/O, as `InvalidArgument` field
+  refuse a References entry that is not one structurally recoverable id
+  (blank, only brackets, whitespace, a control character, a lone bracket, or
+  `<>()"\` inside the id) before any I/O, as `InvalidArgument` field
   `references` (the entry rule every provider's References writer shares,
   `bifrost_types::message_id`), since the renderer joins entries and every
   reader splits on whitespace.
@@ -1836,10 +1864,16 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   `DKIM-Signature` verbatim, keeping its own `Date` and `Message-ID` (or
   their absence, which a signature can cover), because rewriting it would
   break the signature. The SMTP copy of every draft and raw send still has
-  its `Bcc` stripped, even when a DKIM signature's `h=` covers it, which
-  breaks that signature; every `DKIM-Signature` whose `z=` tag copies a
-  `Bcc` field is dropped from the SMTP copy too, since it would disclose the
-  same addresses. Other signatures are kept byte for byte. An enterprise
+  its `Bcc` and `Resent-Bcc` stripped, even when a DKIM signature's `h=`
+  covers them, which breaks that signature; every `DKIM-Signature` whose
+  `z=` tag copies a `Bcc` or `Resent-Bcc` field, or a `DKIM-Signature` or
+  `ARC-Message-Signature` (which can carry its own copy), is dropped from the
+  SMTP copy too, since it would disclose the same addresses. An ARC chain is
+  dropped whole when any `ARC-Message-Signature` copies one of those in `z=`
+  or signs in `h=` a field the strip removed: a broken chain evaluates
+  `cv=fail` (RFC 8617), worse than none, where a broken DKIM signature counts
+  as no signature. Other signatures are kept byte for byte. Envelope routing
+  ignores Resent fields: raw submission is an original submission. An enterprise
   Outlook user expects blind recipients to stay blind on every message; a
   failing signature counts as none at verifiers, while every alternative
   (sending the field, a separate intact copy for the blind recipients, or
@@ -1951,7 +1985,7 @@ Output ordering is therefore input-window order, then folder display-name order 
   inventing an empty message. Explicit empty body bytes are valid.
 - A requested UID the server never returns is `Failed(NotFound(Message))` rather than being silently dropped - when every row in the reply named a UID. A FETCH row without a UID may be another message's unsolicited flag update or a requested message's answer with its mandatory UID left out (RFC 9051 Section 6.4.9), and nothing on the wire tells the two apart, so beside one an unanswered UID is not absence on its own. `merge_requested_fetches` reports the UID-less row (`RequestedRows::unattributed`), and `get::still_present` settles the unanswered UIDs with one `UID SEARCH UID <set>` on the same selection: a UID the complete answer omits is `NotFound(Message)`, a UID it lists is `Failed(Protocol(MissingField))` ("no attributable row"), and a failed probe leaves only those targets `Uncertain` while the rows the FETCH did answer keep their verdicts. An enterprise user expects a vanished message to show as gone and a live one never to: the probe is the only evidence that serves both. The probe reads its answer through `SearchResult::into_membership`, so an answer carrying an ESEARCH result option the decoder does not model is refused (see "SEARCH membership"). The search consumer refuses an ESEARCH that reports matches (COUNT, MIN or MAX) without an ALL set, or whose COUNT, MIN or MAX disagrees with its ALL set, rather than reading it as an empty membership, along with a repeated ESEARCH result option or two solicited SEARCH/ESEARCH answers, in any format, naming different sets once expanded (agreeing repeats are still dropped as surplus); and the SEARCH/SORT decoder fails a line carrying anything after its numbers other than the `(MODSEQ n)` suffix and spaces, which it once skipped, truncating the list. A failed probe is classified with folder scope in every lane, so a refusal such as `NO [NONEXISTENT]` cannot read as the message gone.
 - The valid (non-stale) ids of a folder become a `TargetBatch`, so the FETCH operand and the set the loop attributes results to are the same object. Its typed identities all reach the operand. Stale-epoch failures are published before the FETCH, preserving known per-item truth if that command fails.
-- FETCH responses are merged per UID before conversion. A server may follow the solicited response with unsolicited FLAGS-only FETCHes for the same UID; the merge adopts later `FLAGS` / `MODSEQ` and Gmail labels (mutable state, so the fresher report wins) and fills gaps in every other item (preview, EMAILID / THREADID, the Gmail message and thread ids, body and BINARY sections, per-section `BINARY.SIZE`), but never blanks a data item or body section the earlier response carried, so a trailing partial response cannot turn a complete hydration into an empty one. `FetchResponse::merge` owns this fold; `merge_requested_fetches` delegates to it for the batch lane, `message::hydrate_decoded` and the retained inventory walk, folding the FETCH's responses into exactly one per REQUESTED UID and dropping unsolicited FETCHes for UIDs nobody asked about (whose presence it reports as `outside`, which the two hydration callers turn into a scope wake; see "Scope wakes from data commands") and responses without a UID (whose presence it reports, above), so a split or FLAGS-only-follow-up response can no longer hydrate as a duplicate, possibly bodiless, message.
+- FETCH responses are merged per UID before conversion. A server may follow the solicited response with unsolicited FLAGS-only FETCHes for the same UID; the merge adopts later Gmail labels (mutable state, so the fresher report wins), folds `FLAGS` and `MODSEQ` as a pair, because the folded MODSEQ is the guard a caller passes back to `UID STORE (UNCHANGEDSINCE)` for those flags and must never be newer than them (a later pair wins unless the held pair has the higher MODSEQ; a FLAGS-only row keeps the held MODSEQ only when the held row had FLAGS, else clears it; a MODSEQ-only row never moves a guard beside held FLAGS), and fills gaps in every other item (preview, EMAILID / THREADID, the Gmail message and thread ids, body and BINARY sections, per-section `BINARY.SIZE`), but never blanks a data item or body section the earlier response carried, so a trailing partial response cannot turn a complete hydration into an empty one. `FetchResponse::merge` owns this fold; `merge_requested_fetches` delegates to it for the batch lane, `message::hydrate_decoded` and the retained inventory walk, folding the FETCH's responses into exactly one per REQUESTED UID and dropping unsolicited FETCHes for UIDs nobody asked about (whose presence it reports as `outside`, which the two hydration callers turn into a scope wake; with a finite UID operand the buffered FETCH already declined such rows to evidence when read, see "Scope wakes from data commands") and responses without a UID (whose presence it reports, above), so a split or FLAGS-only-follow-up response can no longer hydrate as a duplicate, possibly bodiless, message.
 - `message::message_hydrate` picks its answer by the canonical id rather than by position, and a UID the tagged OK never answered for (its UIDVALIDITY already matched, so the UID is a live name in this epoch) is `NotFound(Message)` with `Acknowledged` evidence - the message was expunged between the caller learning the id and the FETCH - not the caller's malformed request. Beside a UID-less row the same membership probe decides first; a probed member that still exists fails the whole `hydrate_decoded` call (single-message and thread hydration alike) with `Protocol(MissingField)`, since neither result has a lane for one unhydratable member and omitting it would report a live message as expunged.
 - `Projection::Preview` and `Projection::TextOnly` both ask for `BODY.PEEK[]` (whole message, not the TEXT section) - preview bounded to a prefix, text-only unbounded. `BODY[TEXT]` is never requested by either: the hydrated value is raw MIME the consumer parses, and the TEXT section of a multipart message is boundaries and base64 with no headers to decode them by. `get.rs` and `message.rs` use the same 64 KiB preview floor (`hydration::PREVIEW_FETCH_BYTES`), raised to the caller's limit when that is larger.
 - A projection that asks for a body section runs through `uid_fetch_limited` under `HYDRATION_FETCH_BUDGET` (256 MiB per batch); metadata and flag projections keep the unbudgeted `uid_fetch`, being bounded by their own response shape. The budget is a guard against a corrupt or adversarial server, not a per-message limit: crossing the retained-object estimate surfaces as `ResultLimit::Fetch` after the tagged completion. A literal declaration above the remaining budget instead fails before payload accumulation with `ResultLimit::FetchLiteral` and retires the connection.
@@ -3199,6 +3233,12 @@ translation unwraps it and applies that enclosing-operation evidence after wire
 classification. An enterprise user expects a refused preparatory SELECT to fail
 without reconciliation for a move that was never sent. OAuth failures continue to
 retain their existing endpoint classification. No error category reparses text.
+
+Its mirror is `Error::OperationUnverified`: the enclosing operation was
+acknowledged, but a helper verifying its effect failed afterwards (the removal
+probe after a no-UIDPLUS plain EXPUNGE). The helper's error stays on the source;
+translation applies `InFlight`, so the operation's application reads
+`Uncertain` even when the helper was a server refusal, never a refused delete.
 
 ## Protocol addressing and value ownership
 

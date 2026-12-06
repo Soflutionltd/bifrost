@@ -25,6 +25,11 @@ pub(crate) enum Error {
     /// A helper failed before the enclosing operation was submitted. Keep its
     /// wire evidence intact: a refused SELECT acknowledges SELECT, not MOVE.
     OperationNotSent(Box<Error>),
+    /// The enclosing operation was acknowledged, but a helper that verifies
+    /// its effect failed afterwards (a plain EXPUNGE whose removals could not
+    /// be probed): the operation's application is unknown, whatever the
+    /// helper's own evidence says. The source keeps the helper's error.
+    OperationUnverified(Box<Error>),
 
     ServerStatus(ServerStatus),
     /// BYE terminates the session, but does not acknowledge an active command.
@@ -60,6 +65,9 @@ impl std::fmt::Display for Error {
                 write!(f, "MOVE fallback incomplete after COPY: {source}")
             }
             Self::OperationNotSent(source) => std::fmt::Display::fmt(source, f),
+            Self::OperationUnverified(source) => {
+                write!(f, "operation outcome could not be verified: {source}")
+            }
             Self::ServerStatus(status) => std::fmt::Display::fmt(status, f),
             Self::Bye { text, .. } => write!(f, "server closing connection: {text}"),
             Self::Transport { kind, .. } => std::fmt::Display::fmt(kind, f),
@@ -79,9 +87,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::OAuthToken(error) => Some(error.as_ref()),
-            Self::MoveFallbackIncomplete { source, .. } | Self::OperationNotSent(source) => {
-                Some(source.as_ref())
-            }
+            Self::MoveFallbackIncomplete { source, .. }
+            | Self::OperationNotSent(source)
+            | Self::OperationUnverified(source) => Some(source.as_ref()),
             Self::Transport {
                 kind: TransportFailure::Io(IoFailure(source)),
                 ..
@@ -286,9 +294,9 @@ impl From<crate::types::ValidationError> for Error {
 impl Error {
     pub(crate) fn is_connection_fatal(&self) -> bool {
         match self {
-            Self::MoveFallbackIncomplete { source, .. } | Self::OperationNotSent(source) => {
-                source.is_connection_fatal()
-            }
+            Self::MoveFallbackIncomplete { source, .. }
+            | Self::OperationNotSent(source)
+            | Self::OperationUnverified(source) => source.is_connection_fatal(),
             Self::Transport { kind, .. } => !matches!(kind, TransportFailure::Timeout),
             Self::Bye { .. } => true,
             Self::Provider(kind) => !matches!(kind, ProviderFailure::Missing(_)),
@@ -400,6 +408,7 @@ impl Error {
             Self::MoveFallbackIncomplete { source, .. } => source.attempt(),
             Self::ServerStatus(_) => Some(TransmissionState::Acknowledged),
             Self::OperationNotSent(_) => Some(TransmissionState::Unsent),
+            Self::OperationUnverified(_) => Some(TransmissionState::InFlight),
             Self::Transport { attempt, .. } | Self::Bye { attempt, .. } => *attempt,
             Self::Internal { mid_exchange, .. } => *mid_exchange,
             Self::LocalRefusal(
@@ -448,9 +457,9 @@ impl Error {
 
     pub(crate) fn response_code(&self) -> Option<&ResponseCode> {
         match self {
-            Self::MoveFallbackIncomplete { source, .. } | Self::OperationNotSent(source) => {
-                source.response_code()
-            }
+            Self::MoveFallbackIncomplete { source, .. }
+            | Self::OperationNotSent(source)
+            | Self::OperationUnverified(source) => source.response_code(),
             Self::ServerStatus(status) => status.response_code(),
             Self::Bye { code, .. } => code.as_ref(),
             _ => None,

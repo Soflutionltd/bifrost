@@ -418,6 +418,16 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
                         &format!("* 1 EXPUNGE\r\n{} OK expunged\r\n", tag_of(&line)),
                     )
                     .await;
+                    let line = read_line(&mut server).await;
+                    assert!(
+                        line.contains("UID SEARCH UID"),
+                        "expected the removal probe, got {line}"
+                    );
+                    respond(
+                        &mut server,
+                        &format!("* SEARCH\r\n{} OK searched\r\n", tag_of(&line)),
+                    )
+                    .await;
                 }
             }
         }

@@ -50,8 +50,22 @@ pub(crate) fn estimate_fetch_response_bytes(fr: &FetchResponse) -> usize {
 /// Logs a warning when the accumulated byte estimate exceeds a
 /// configurable threshold (default 10 MB) to nudge callers toward the
 /// streaming variant (`uid_fetch_streaming`).
+///
+/// A row whose UID lies outside a known UID operand is not this command's
+/// answer: another client changed that message and the server reported it
+/// here. It is declined when read, slimmed to its sequence number, UID,
+/// FLAGS and MODSEQ, so the driver publishes it as evidence under the
+/// selection it was read in (`connection/evidence.rs`) and queues it as an
+/// event. Declining at ingress is what keeps it alive when the command then
+/// fails: a tagged refusal or a result limit discards the buffered rows, and
+/// a literal over the budget ends the command before any finalize. The slim
+/// copy keeps bodies and labels out of the event queue, which is bounded by
+/// count, not by octets. A sequence FETCH, or a UID operand with `*` or `$`,
+/// names no finite set, so it keeps every row.
 pub(crate) struct FetchConsumer {
     fetches: Vec<FetchResponse>,
+    /// The UID operand, when it is a finite set.
+    operand: Option<UidSet>,
     /// Running byte-size estimate of accumulated FETCH data.
     estimated_bytes: usize,
     /// Threshold at which to emit a warn-on-large log.
@@ -65,10 +79,10 @@ pub(crate) struct FetchConsumer {
 }
 
 impl FetchConsumer {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(operand: Option<UidSet>) -> Self {
         Self {
             fetches: Vec::new(),
-
+            operand,
             estimated_bytes: 0,
             warn_threshold: DEFAULT_FETCH_WARN_BYTES,
             hard_limit: None,
@@ -77,11 +91,22 @@ impl FetchConsumer {
         }
     }
 
-    pub(crate) fn with_limit(limit: usize) -> Self {
+    pub(crate) fn with_limit(operand: Option<UidSet>, limit: usize) -> Self {
         Self {
             hard_limit: Some(limit),
-            ..Self::new()
+            ..Self::new(operand)
         }
+    }
+}
+
+/// A row reduced to what evidence and a flag update need.
+fn slim(row: &FetchResponse) -> FetchResponse {
+    FetchResponse {
+        seq: row.seq,
+        uid: row.uid,
+        flags: row.flags.clone(),
+        mod_seq: row.mod_seq,
+        ..FetchResponse::default()
     }
 }
 
@@ -102,6 +127,11 @@ impl Consumer for FetchConsumer {
         // RFC 3501 Section7.4.2: FETCH responses are the solicited data
         // for FETCH/UID FETCH commands.
         if let UntaggedResponse::Fetch(fr) = resp {
+            if let (Some(operand), Some(uid)) = (&self.operand, fr.uid)
+                && !operand.contains(uid)
+            {
+                return Some(UntaggedResponse::Fetch(Box::new(slim(&fr))));
+            }
             self.estimated_bytes = self
                 .estimated_bytes
                 .saturating_add(estimate_fetch_response_bytes(&fr));
@@ -636,6 +666,7 @@ mod store_tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A1",
+            select_rows_ambiguous: false,
         }
     }
 

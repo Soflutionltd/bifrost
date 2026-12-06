@@ -30,19 +30,32 @@ pub fn reference_entry_fault(entry: &str) -> Option<&'static str> {
         Some("a References entry contains a control character")
     } else if reference_id(entry).is_empty() {
         Some("a References entry holds no message id")
+    } else if reference_id(entry)
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '(' | ')' | '"' | '\\'))
+    {
+        // An angle bracket, comment or quote inside the id would let a reader
+        // split one entry into two ids, or hide its closing bracket, once the
+        // writer wraps it in `<...>`. This is a round-trippable subset, not
+        // RFC 5322 msg-id validation: a lone bracket on one side is refused
+        // here too, since it is not one complete bracketed id.
+        Some("a References entry is not one message id")
     } else {
         None
     }
 }
 
-/// The id inside an entry: one optional leading `<` and one optional
-/// trailing `>` removed, nothing else. Writers that carry bare ids (JMAP's
-/// `references` property) use this so they strip exactly what
+/// The id inside an entry: one matched `<...>` pair removed, nothing else;
+/// an entry without both brackets is returned as is. Writers that carry bare
+/// ids (JMAP's `references` property) use this, and header writers wrap the
+/// result in exactly one pair, so every writer emits what
 /// [`reference_entry_fault`] judged.
 #[must_use]
 pub fn reference_id(entry: &str) -> &str {
-    let entry = entry.strip_prefix('<').unwrap_or(entry);
-    entry.strip_suffix('>').unwrap_or(entry)
+    entry
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(entry)
 }
 
 /// Refuse a References list holding an entry [`reference_entry_fault`]
@@ -81,7 +94,7 @@ mod tests {
 
     #[test]
     fn an_entry_is_one_whole_message_id() {
-        for ok in ["<a@b>", "a@b", "<a@b", "a@b>", "<\u{e9}@b>"] {
+        for ok in ["<a@b>", "a@b", "<\u{e9}@b>", "<a@[1.2.3.4]>"] {
             assert_eq!(reference_entry_fault(ok), None, "{ok:?}");
         }
         for bad in [
@@ -93,6 +106,12 @@ mod tests {
             "",
             "<>",
             "<a\u{1}@b>",
+            "<a@b",
+            "a@b>",
+            "<<a@b>>",
+            "a@b><c@d",
+            "<a(x)@b>",
+            "<\"a\"@b>",
         ] {
             assert!(reference_entry_fault(bad).is_some(), "{bad:?}");
         }
@@ -103,6 +122,7 @@ mod tests {
         assert_eq!(reference_id("<a@b>"), "a@b");
         assert_eq!(reference_id("<<a@b>>"), "<a@b>");
         assert_eq!(reference_id("a@b"), "a@b");
+        assert_eq!(reference_id("<a@b"), "<a@b");
     }
 
     #[test]

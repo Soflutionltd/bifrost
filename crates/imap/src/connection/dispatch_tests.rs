@@ -40,6 +40,7 @@ fn default_ctx() -> ConsumerContext<'static> {
         session: crate::types::profile::SessionCapabilities::empty(),
         command_target: None,
         command_tag: "A001",
+        select_rows_ambiguous: false,
     }
 }
 
@@ -105,7 +106,7 @@ fn fetch_byte_estimate_counts_gmail_labels() {
 /// never going to get, and re-emitting it would flood the event sink.
 #[test]
 fn fetch_consumer_declines_events_before_terminal_no() {
-    let mut consumer = crate::connection::test_support::record_consumer(FetchConsumer::new());
+    let mut consumer = crate::connection::test_support::record_consumer(FetchConsumer::new(None));
     let ctx = default_ctx();
 
     consumer.on_response(UntaggedResponse::Exists(12), NotifyFlags::default(), &ctx);
@@ -133,6 +134,64 @@ fn fetch_consumer_declines_events_before_terminal_no() {
         Vec::new(),
         "neither the declined EXISTS nor solicited FETCH is deferred"
     );
+}
+
+/// A row outside a UID FETCH's operand is another message's update, declined
+/// when read (slimmed to UID, FLAGS and MODSEQ) so it survives the command's
+/// refusal or result limit; rows inside it stay the command's own, and a
+/// wildcard operand keeps everything.
+#[test]
+fn fetch_consumer_declines_rows_outside_its_uid_operand_when_read() {
+    let ctx = default_ctx();
+    let operand = crate::types::set::UidSet::from_numbers([5, 6]);
+    for limited in [false, true] {
+        let consumer = if limited {
+            FetchConsumer::with_limit(Some(operand.clone()), 1)
+        } else {
+            FetchConsumer::new(Some(operand.clone()))
+        };
+        let mut consumer = crate::connection::test_support::record_consumer(consumer);
+        let outside = FetchResponse {
+            seq: 2,
+            uid: Some(9),
+            flags: Some(vec![crate::types::Flag::Seen]),
+            body_sections: vec![crate::types::fetch::BodySection {
+                section: String::new(),
+                origin: None,
+                data: Some(bytes::Bytes::from_static(b"body")),
+            }],
+            ..Default::default()
+        };
+        for uid in [Some(5), Some(9), None] {
+            let row = if uid == Some(9) {
+                outside.clone()
+            } else {
+                FetchResponse {
+                    seq: 1,
+                    uid,
+                    ..Default::default()
+                }
+            };
+            consumer.on_response(
+                UntaggedResponse::Fetch(Box::new(row)),
+                NotifyFlags::default(),
+                &ctx,
+            );
+        }
+        let declined = consumer.take_declined();
+        assert_eq!(
+            declined,
+            vec![UntaggedResponse::Fetch(Box::new(FetchResponse {
+                seq: 2,
+                uid: Some(9),
+                flags: Some(vec![crate::types::Flag::Seen]),
+                ..Default::default()
+            }))],
+            "limited: {limited}"
+        );
+        let finalized = Box::new(consumer).finalize(tagged_no(), &ctx);
+        assert!(finalized.output.is_err());
+    }
 }
 
 /// Three requirements at once: the tagged NO fails the command, the delivery
@@ -706,7 +765,7 @@ fn enable_consumer_missing_enabled_returns_empty() {
 
 #[test]
 fn recorded_consumer_preserves_immediate_decline_and_defers_nothing() {
-    let mut consumer = crate::connection::test_support::record_consumer(FetchConsumer::new());
+    let mut consumer = crate::connection::test_support::record_consumer(FetchConsumer::new(None));
     let ctx = default_ctx();
     assert_eq!(
         Consumer::on_response(

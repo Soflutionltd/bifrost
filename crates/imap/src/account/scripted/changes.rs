@@ -171,6 +171,81 @@ async fn incomplete_qresync_baseline_requests_inventory_restart_without_wire_io(
     drop(server);
 }
 
+/// A MODSEQ pass spends only the pending flag checks it covered: a UID its
+/// CHANGEDSINCE answer reported, or one its live set no longer holds. Any
+/// other check survives for a later Basic pass (a replay's HIGHESTMODSEQ
+/// does not prove it saw what another session saw), and a check recorded
+/// after the pass took its share is never touched.
+#[tokio::test]
+async fn a_condstore_pass_spends_only_the_flag_checks_it_covered() {
+    use crate::connection::evidence::EvidenceSink;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    for uid in [1, 2, 3] {
+        EvidenceSink::observed(account.wakes.as_ref(), &inbox, Some((7, uid)));
+    }
+    let wakes = std::sync::Arc::clone(&account.wakes);
+    let late = inbox.clone();
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        // Recorded after the pass took its checks, before its SELECT ran.
+        EvidenceSink::observed(wakes.as_ref(), &late, Some((7, 2)));
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n\
+                 * OK [UIDNEXT 12] ok\r\n* OK [HIGHESTMODSEQ 60] ok\r\n\
+                 {} OK [READ-ONLY] EXAMINE done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        let fetch = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* 1 FETCH (UID 2 FLAGS (\\Seen) MODSEQ (55))\r\n{} OK done\r\n",
+                tag_of(&fetch)
+            ),
+        )
+        .await;
+        let search = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!("* SEARCH 2 3 4\r\n{} OK done\r\n", tag_of(&search)),
+        )
+        .await;
+        server
+    });
+    let events = collect_changes(
+        account.clone(),
+        cursor_for(&FolderCursor::Condstore {
+            uidvalidity: crate::types::UidValidity::new(7).expect("nonzero epoch"),
+            modseq: crate::types::ModSeq::new(50).expect("valid protocol test value"),
+            known_uids: UidSet::from_numbers([1, 2, 3]),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(events.last(), Some(SyncEvent::Done(Some(_)))),
+        "{events:?}"
+    );
+    assert_eq!(
+        account
+            .wakes
+            .take_flag_checks(&inbox, 7)
+            .uids()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![2, 3],
+        "3 was not covered; the late 2 was never taken"
+    );
+    let _server = script.await.unwrap();
+}
+
 /// CONDSTORE with a complete baseline: flags come from CHANGEDSINCE, expunges
 /// and arrivals from diffing `UID SEARCH ALL` against the cursor's UID set.
 /// The SEARCH follows the FETCH here (unlike the seeding round above), which

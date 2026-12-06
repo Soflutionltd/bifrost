@@ -852,6 +852,9 @@ pub(in crate::connection) async fn run_prepared_command(
     let cmd_target: Option<MailboxName> = cmd.mailbox_target().cloned();
 
     state.arm_effect(cmd, &tag);
+    // An opening's responses read before its last literal is granted are the
+    // prior selection's: the server does not yet have the command.
+    state.await_literal_grants(&tag, wire.segments().len().saturating_sub(1));
 
     // Send. Exactly one command is on the wire, so the continuation wait has
     // no routing context; a refused literal comes back as that command's own
@@ -945,10 +948,6 @@ async fn dispatch_response_loop(
                 // failed validation still selected the mailbox server-side;
                 // its UIDs are withheld from then on.
                 let finished = state.take_finished_opening();
-                let prior = finished
-                    .as_ref()
-                    .map(|finished| finished.prior.clone())
-                    .unwrap_or_default();
                 let opening = finished.map(|finished| {
                     if finalized.output.is_ok() {
                         finished.validated
@@ -970,11 +969,10 @@ async fn dispatch_response_loop(
                 //  -  re-emitting would double-deliver the alert.
                 for resp in finalized.prior_selection_events {
                     if !has_critical_response_code(&resp) {
-                        // Published when read if the delimiter was
-                        // guaranteed (`prior` is then `Unknown`); otherwise
-                        // the `[CLOSED]` that arrived proves them the
-                        // previous selection's only now.
-                        let _ = event_sink.emit_with(resp.into(), &prior);
+                        // Already published as evidence: when read if the
+                        // delimiter was guaranteed, else when the `[CLOSED]`
+                        // that proved them the previous selection's was read.
+                        let _ = event_sink.emit_unrecorded(resp.into());
                     }
                 }
                 for resp in finalized.reclassified_as_events {
@@ -1326,6 +1324,7 @@ fn build_consumer_context<'a>(
         session: &state.session,
         command_target,
         command_tag,
+        select_rows_ambiguous: state.finished_opening_rows_ambiguous(),
     }
 }
 

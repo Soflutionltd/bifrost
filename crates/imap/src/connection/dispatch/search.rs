@@ -837,6 +837,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         }
     }
 
@@ -1328,6 +1329,7 @@ mod tests {
             session: &crate::types::profile::SessionCapabilities::new(Vec::new(), qresync.to_vec()),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
         let mut consumer = crate::connection::test_support::record_consumer(MoveConsumer::new());
         let vanished = UntaggedResponse::Vanished {
@@ -1379,6 +1381,7 @@ mod tests {
             session: &crate::types::profile::SessionCapabilities::new(Vec::new(), qresync.to_vec()),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
         let mut consumer = crate::connection::test_support::record_consumer(ExpungeConsumer::new());
         let vanished = UntaggedResponse::Vanished {

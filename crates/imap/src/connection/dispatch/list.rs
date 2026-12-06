@@ -577,6 +577,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
 
         for name in [noncanonical.clone(), canonical.clone(), canonical.clone()] {
@@ -619,6 +620,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
 
         consumer.on_response(

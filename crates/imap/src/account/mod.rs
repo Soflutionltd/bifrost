@@ -823,6 +823,12 @@ impl ImapAccount {
             SelectPurpose::Read => (None, SelectOptions::read_only()),
             SelectPurpose::Mutate => (None, SelectOptions::read_write()),
         };
+        // Only a changes pass reads the SELECT's FETCH rows. For any other
+        // purpose they are another client's updates nobody would read, so
+        // the driver publishes them as evidence under the opening's
+        // provenance instead (reference/imap.md "Scope wakes from data
+        // commands").
+        options.changes_as_events = cursor.is_none();
 
         if self.qresync_enabled()
             && let Some(FolderCursor::QResync {

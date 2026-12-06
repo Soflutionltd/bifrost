@@ -423,12 +423,17 @@ async fn run_qresync_walk(
     let shared_owner = walk.owner();
     let mut conn = account.checkout_for_folder(&folder).await?;
     let mut previous_bytes_in = conn.connection().bytes_in();
+    let flag_checks = account
+        .wakes
+        .take_flag_checks(&folder, expected_uidvalidity.get());
     let selected = match account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
     {
         Ok(selected) => selected,
         Err(err) if should_disable_qresync(&err) => {
+            // The retry takes its own checks before its own SELECT.
+            drop(flag_checks);
             if should_discard_conn_after_qresync_error(&err) {
                 conn.discard();
             }
@@ -484,7 +489,10 @@ async fn run_qresync_walk(
         return run_basic_from_selected(
             account,
             walk,
-            known_uids,
+            BasicBaseline {
+                known_uids,
+                flag_checks,
+            },
             selected.mailbox,
             conn,
             tx,
@@ -493,6 +501,12 @@ async fn run_qresync_walk(
         .await;
     }
     validate_modseq_not_reset(&folder, modseq, selected.mailbox.modseq())?;
+    // The replay's rows may be a previous selection's when no `[CLOSED]`
+    // delimited them (a server breaking RFC 7162 Section 3.2.11's promise):
+    // consuming them could add a foreign UID to the live set. The validated
+    // selection still answers CHANGEDSINCE from the incoming cursor, so the
+    // pass continues as CONDSTORE on it, which reads every change above
+    // that cursor and its membership from SEARCH.
     // The SELECT did not use QRESYNC: the account policy was withdrawn
     // between the gate above and building the SELECT, or this member does
     // not have QRESYNC enabled (its dial-time ENABLE was refused or not
@@ -500,6 +514,9 @@ async fn run_qresync_walk(
     // run continues as CONDSTORE on it. The policy is NOT withdrawn for a
     // member's shortfall: the server can do QRESYNC on other members.
     let reason = match selected.qresync {
+        crate::types::QresyncOutcome::Used if selected.mailbox.changes_ambiguous => {
+            Some("QRESYNC replay was not delimited from the previous selection")
+        }
         crate::types::QresyncOutcome::Used => None,
         crate::types::QresyncOutcome::NotRequested => {
             Some(super::QresyncRefusal::SessionDowngraded.reason())
@@ -521,12 +538,10 @@ async fn run_qresync_walk(
             conn,
             tx,
             &mut previous_bytes_in,
+            flag_checks,
         )
         .await;
     }
-    // Checks recorded before this SELECT name changes at or below its
-    // HIGHESTMODSEQ, which this pass reads; later ones stay pending.
-    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let mut live_uids = known_uids.clone();
     let mut fetch_change_seen = BTreeSet::new();
     let mut removed_seen = BTreeSet::new();
@@ -583,12 +598,11 @@ async fn run_qresync_walk(
     // Keep SELECT's MODSEQ: changes concurrent with SEARCH must still be
     // eligible for the next poll. A failed SEARCH never advances the cursor.
     warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
+    let covered = covered_checks(&flag_checks, &fetch_change_seen, &live_set);
     let next = account.cursor_from_select(&selected.mailbox, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
     finish_changes(walk, next, changes, tx, bytes_in).await?;
-    // MODSEQ covers every flag change up to the SELECT's HIGHESTMODSEQ, so
-    // the checks taken then are spent unread (`wakes.rs`).
-    flag_checks.spend();
+    flag_checks.spend_covered(|uid| covered.contains(&uid));
     Ok(())
 }
 
@@ -633,6 +647,9 @@ async fn run_condstore_walk(
     let shared_owner = walk.owner();
     let mut conn = account.checkout_for_folder(&folder).await?;
     let mut previous_bytes_in = conn.connection().bytes_in();
+    let flag_checks = account
+        .wakes
+        .take_flag_checks(&folder, cursor.uidvalidity().get());
     let selected = account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
@@ -651,7 +668,10 @@ async fn run_condstore_walk(
         return run_basic_from_selected(
             account,
             walk,
-            known_uids,
+            BasicBaseline {
+                known_uids,
+                flag_checks,
+            },
             selected.mailbox,
             conn,
             tx,
@@ -672,8 +692,25 @@ async fn run_condstore_walk(
         conn,
         tx,
         &mut previous_bytes_in,
+        flag_checks,
     )
     .await
+}
+
+/// The taken flag checks a MODSEQ pass covered: a UID it reported as
+/// `Updated`, or one its final live set no longer holds (removed, so the
+/// check names nothing).
+fn covered_checks(
+    checks: &super::wakes::FlagChecks,
+    reported: &BTreeSet<u32>,
+    live: &UidSet,
+) -> BTreeSet<u32> {
+    checks
+        .uids()
+        .iter()
+        .copied()
+        .filter(|uid| reported.contains(uid) || !live.contains(*uid))
+        .collect()
 }
 
 /// A SELECT already made and validated for an incremental run: UIDVALIDITY
@@ -708,6 +745,7 @@ async fn run_condstore_from_selected(
     conn: super::PooledConn,
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     previous_bytes_in: &mut u64,
+    flag_checks: super::wakes::FlagChecks,
 ) -> Result<(), ChangeError> {
     let folder = walk.name.clone();
     let SelectedBaseline {
@@ -716,9 +754,6 @@ async fn run_condstore_from_selected(
         known_uids,
         selected,
     } = baseline;
-    // Checks recorded before this SELECT name changes at or below its
-    // HIGHESTMODSEQ, which this pass reads; later ones stay pending.
-    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let all_uids = UidSetExpr::all();
     let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_changed_since_stream(
         all_uids.as_sequence_set(),
@@ -775,12 +810,11 @@ async fn run_condstore_from_selected(
         changes.push(removed_change(&folder, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
+    let covered = covered_checks(&flag_checks, &updated, &live_set);
     let next = account.cursor_from_select(&selected, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
     finish_changes(walk, next, changes, tx, bytes_in).await?;
-    // MODSEQ covers every flag change up to the SELECT's HIGHESTMODSEQ, so
-    // the checks taken then are spent unread (`wakes.rs`).
-    flag_checks.spend();
+    flag_checks.spend_covered(|uid| covered.contains(&uid));
     Ok(())
 }
 
@@ -812,6 +846,9 @@ async fn run_basic_walk(
     let shared_owner = walk.owner();
     let mut conn = account.checkout_for_folder(&folder).await?;
     let mut previous_bytes_in = conn.connection().bytes_in();
+    let flag_checks = account
+        .wakes
+        .take_flag_checks(&folder, cursor.uidvalidity().get());
     let selected = account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
@@ -819,36 +856,38 @@ async fn run_basic_walk(
     let uidvalidity = selected_uidvalidity(&selected.mailbox)?;
     validate_uidvalidity(&folder, cursor.uidvalidity(), uidvalidity)?;
     refuse_not_sticky(&folder, &selected.mailbox)?;
+    // The shortcut infers the live set from unchanged counts. A row the
+    // selection provably reported for a UID outside the baseline disproves
+    // that inference (the baseline is not the mailbox), so SEARCH decides.
     let uidnext_unchanged = cursor_uidnext.is_some()
         && selected.mailbox.uid_next == cursor_uidnext
-        && usize::try_from(selected.mailbox.exists).ok() == Some(known_uids.uid_count());
+        && usize::try_from(selected.mailbox.exists).ok() == Some(known_uids.uid_count())
+        && (selected.mailbox.changes_ambiguous
+            || selected
+                .mailbox
+                .changed_messages
+                .iter()
+                .filter_map(|fetch| fetch.uid)
+                .all(|uid| known_uids.contains(uid)));
     let live_set = if uidnext_unchanged {
         known_uids.clone()
     } else {
         UidSet::from_numbers(search_all(&account, conn.connection()).await?)
     };
     warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
-    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
-    for fetch in &selected.mailbox.changed_messages {
-        if let Some(uid) = fetch.uid {
-            if let Some(modseq) = fetch.mod_seq {
-                walk.record_modseq(uidvalidity, uid, modseq)?;
-            }
-            if let Some(change) = basic_updated_change(
-                &folder,
-                uidvalidity,
-                uid,
-                &known_uids,
-                &live_set,
-                &mut announced,
-            )? {
-                changes.push(change);
-                flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
-            }
-        }
+    for change in basic_select_row_changes(
+        &walk,
+        uidvalidity,
+        &selected.mailbox,
+        &known_uids,
+        &live_set,
+        &mut announced,
+    )? {
+        changes.push(change);
+        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
     }
     for change in flag_check_changes(
         &folder,
@@ -905,41 +944,44 @@ fn flag_check_changes(
         .collect()
 }
 
+/// What a downgraded pass carries into its Basic diff: the cursor's complete
+/// baseline and the flag checks it took before its SELECT.
+struct BasicBaseline {
+    known_uids: UidSet,
+    flag_checks: super::wakes::FlagChecks,
+}
+
 async fn run_basic_from_selected(
     account: ImapAccount,
     walk: super::FolderWalk,
-    known_uids: UidSet,
+    baseline: BasicBaseline,
     selected: crate::types::SelectedMailbox,
     conn: super::PooledConn,
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     previous_bytes_in: &mut u64,
 ) -> Result<(), ChangeError> {
+    let BasicBaseline {
+        known_uids,
+        flag_checks,
+    } = baseline;
     let folder = walk.name.clone();
     let uidvalidity = selected_uidvalidity(&selected)?;
     let live = search_all(&account, conn.connection()).await?;
     let live_set = UidSet::from_numbers(live);
     warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
-    let flag_checks = account.wakes.take_flag_checks(&folder, uidvalidity.get());
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
-    for fetch in &selected.changed_messages {
-        if let Some(uid) = fetch.uid {
-            if let Some(modseq) = fetch.mod_seq {
-                walk.record_modseq(uidvalidity, uid, modseq)?;
-            }
-            if let Some(change) = basic_updated_change(
-                &folder,
-                uidvalidity,
-                uid,
-                &known_uids,
-                &live_set,
-                &mut announced,
-            )? {
-                changes.push(change);
-                flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
-            }
-        }
+    for change in basic_select_row_changes(
+        &walk,
+        uidvalidity,
+        &selected,
+        &known_uids,
+        &live_set,
+        &mut announced,
+    )? {
+        changes.push(change);
+        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     for change in flag_check_changes(
         &folder,
@@ -1163,18 +1205,26 @@ fn updated_change(
     })
 }
 
-/// Classify a server-authored `changed_messages` UID on a Basic run.
+/// `Updated` for a Basic run's SELECT FETCH rows, with membership decided by
+/// the live set (SEARCH's answer, or the baseline when the shortcut held and
+/// no provable row disproved it).
 ///
-/// A UID in the prior baseline is a genuine `Updated`. A UID that is absent
-/// from the baseline but present in the live snapshot is an arrival: RFC 7162
-/// Section 3.2.5 has the server return changed-message FETCH data for every
-/// message above the client's MODSEQ, new ones included, so this is the common
-/// case on a mailbox that just downgraded out of QRESYNC/CONDSTORE. The
-/// baseline diff already reports it as `Added`, exactly once, and announcing
-/// `Updated` for an object the consumer has no membership record of is the
-/// hazard the CONDSTORE path guards. Emitting nothing here is therefore
-/// lossless. Only a UID in neither set is contradictory - the server described
-/// a message it does not list - and that invalidates the cursor.
+/// A UID in both the baseline and the live set is a genuine `Updated`. Any
+/// other UID gets nothing here: a live UID outside the baseline is an arrival
+/// the diff reports `Added` (RFC 7162 Section 3.2.5 replays new messages too,
+/// the common case just after a downgrade out of QRESYNC/CONDSTORE), and
+/// announcing `Updated` for an object the consumer has no membership record
+/// of is the hazard the CONDSTORE path guards; a baseline UID gone from the
+/// live set is the diff's `Removed`, which an `Updated` beside it would only
+/// contradict; and a UID in neither set arrived and was expunged before the
+/// SEARCH (or the baseline missed a message that is gone), which needs no
+/// change. None of these invalidates the cursor any more: two valid
+/// observations at different moments are not a contradiction.
+///
+/// A MODSEQ is recorded only for a live UID of a row the selection provably
+/// reported. Rows the selection could not delimit from a previous mailbox
+/// (`SelectedMailbox::changes_ambiguous`) are hints like a pending flag
+/// check: they count only when they carry FLAGS, and record nothing.
 ///
 /// On Basic servers, SELECT's changed-message FETCH responses are only
 /// opportunistic hints. Without CONDSTORE there is no reliable way to detect
@@ -1183,23 +1233,52 @@ fn updated_change(
 /// `announced` holds the UIDs this pass already reported `Updated`: SELECT
 /// may carry two FETCH rows for one message, and like the CONDSTORE lane a
 /// pass announces each UID once.
-fn basic_updated_change(
-    folder: &MailboxName,
+fn basic_select_row_changes(
+    walk: &super::FolderWalk,
     uidvalidity: crate::types::UidValidity,
-    uid: u32,
+    selected: &SelectedMailbox,
     known_uids: &UidSet,
     live_uids: &UidSet,
     announced: &mut BTreeSet<u32>,
-) -> Result<Option<Change>, ChangeError> {
-    if known_uids.contains(uid) {
-        return Ok(announced
-            .insert(uid)
-            .then(|| updated_change(folder, uidvalidity, uid)));
+) -> Result<Vec<Change>, ChangeError> {
+    let (updated, modseqs) = classify_basic_select_rows(selected, known_uids, live_uids, announced);
+    for (uid, modseq) in modseqs {
+        walk.record_modseq(uidvalidity, uid, modseq)?;
     }
-    if live_uids.contains(uid) {
-        return Ok(None);
+    Ok(updated
+        .into_iter()
+        .map(|uid| updated_change(&walk.name, uidvalidity, uid))
+        .collect())
+}
+
+/// The UIDs a Basic run's SELECT rows announce `Updated`, and the MODSEQs it
+/// may record, per [`basic_select_row_changes`].
+fn classify_basic_select_rows(
+    selected: &SelectedMailbox,
+    known_uids: &UidSet,
+    live_uids: &UidSet,
+    announced: &mut BTreeSet<u32>,
+) -> (Vec<u32>, Vec<(u32, crate::types::ModSeqValzer)>) {
+    let mut updated = Vec::new();
+    let mut modseqs = Vec::new();
+    for fetch in &selected.changed_messages {
+        let Some(uid) = fetch.uid else {
+            continue;
+        };
+        if selected.changes_ambiguous {
+            if fetch.flags.is_none() {
+                continue;
+            }
+        } else if let Some(modseq) = fetch.mod_seq
+            && live_uids.contains(uid)
+        {
+            modseqs.push((uid, modseq));
+        }
+        if known_uids.contains(uid) && live_uids.contains(uid) && announced.insert(uid) {
+            updated.push(uid);
+        }
     }
-    Err(super::error::incomplete_uid_baseline(folder).into())
+    (updated, modseqs)
 }
 
 fn validate_uidvalidity(
@@ -1944,40 +2023,49 @@ mod tests {
 
     #[test]
     fn basic_server_update_is_classified_against_baseline_and_live_set() {
-        let folder = MailboxName::new("INBOX").expect("valid mailbox");
-        let known = UidSet::from_numbers([1, 2]);
-        let live = UidSet::from_numbers([1, 2, 3]);
-        let validity = crate::types::UidValidity::new(7).expect("valid protocol test value");
-        let mut announced = BTreeSet::new();
-
-        assert!(
-            basic_updated_change(&folder, validity, 2, &known, &live, &mut announced)
-                .expect("a baseline UID is a plain update")
-                .is_some(),
-            "a UID the consumer already knows must surface as Updated"
-        );
-        assert!(
-            basic_updated_change(&folder, validity, 2, &known, &live, &mut announced)
-                .expect("a second row is not a cursor fault")
-                .is_none(),
-            "a pass announces each UID once"
-        );
-        assert!(
-            basic_updated_change(&folder, validity, 3, &known, &live, &mut announced)
-                .expect("an arrival is not a cursor fault")
-                .is_none(),
-            "an arrival is owned by the baseline diff's Added lane, not Updated"
-        );
-
-        let error = basic_updated_change(&folder, validity, 9, &known, &live, &mut announced)
-            .expect_err("a UID in neither set cannot be described at all");
-        let ChangeError::Account(error) = error else {
-            panic!("unknown Basic UID must be a cursor error");
+        let modseq = |v| crate::types::ModSeqValzer::new(v).expect("valid protocol test value");
+        let row = |uid, flags: bool| crate::types::FetchResponse {
+            uid: Some(uid),
+            flags: flags.then(Vec::new),
+            mod_seq: Some(modseq(u64::from(uid) + 100)),
+            ..Default::default()
         };
-        assert!(matches!(
-            error.recovery(),
-            RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(_))
-        ));
+        // Baseline {1, 2, 4}; SEARCH found {1, 2, 3}: 3 arrived, 4 was removed,
+        // 9 arrived and was expunged before the SEARCH.
+        let known = UidSet::from_numbers([1, 2, 4]);
+        let live = UidSet::from_numbers([1, 2, 3]);
+        let mut selected = SelectedMailbox {
+            changed_messages: Vec::new(),
+            ..SelectedMailbox::default()
+        };
+        selected.changed_messages = vec![
+            row(2, true),
+            row(2, true),
+            row(3, true),
+            row(4, true),
+            row(9, true),
+        ];
+        let mut announced = BTreeSet::new();
+        let (updated, modseqs) =
+            classify_basic_select_rows(&selected, &known, &live, &mut announced);
+        // Only a UID in both sets is an update, once; the removal and the
+        // arrival belong to the diff; the vanished arrival is no contradiction.
+        assert_eq!(updated, vec![2]);
+        assert_eq!(
+            modseqs.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(),
+            vec![2, 2, 3],
+            "MODSEQ only for live UIDs"
+        );
+
+        // Rows not delimited from a previous selection are hints: FLAGS
+        // required, no MODSEQ recorded.
+        selected.changes_ambiguous = true;
+        selected.changed_messages = vec![row(1, false), row(2, true), row(9, true)];
+        let mut announced = BTreeSet::new();
+        let (updated, modseqs) =
+            classify_basic_select_rows(&selected, &known, &live, &mut announced);
+        assert_eq!(updated, vec![2]);
+        assert!(modseqs.is_empty());
     }
 
     #[test]

@@ -208,6 +208,9 @@ pub(crate) struct ConsumerContext<'a> {
     /// to correlate solicited responses (e.g., ESEARCH tag correlation
     /// per RFC 4466 search-correlator).
     pub(in crate::connection) command_tag: &'a str,
+    /// At a SELECT or EXAMINE completion: its responses may be the previous
+    /// selection's (`FinishedOpening::rows_ambiguous`). False otherwise.
+    pub(in crate::connection) select_rows_ambiguous: bool,
 }
 
 impl ConsumerContext<'_> {

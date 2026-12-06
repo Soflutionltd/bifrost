@@ -87,12 +87,42 @@ impl FetchResponse {
     /// Fold a later observation of the same message. Mutable state takes the
     /// latest value; immutable data only fills gaps. Enterprise users expect
     /// split FETCH data to survive a later FLAGS-only update.
+    ///
+    /// FLAGS and MODSEQ fold as a pair, because the folded MODSEQ is a guard
+    /// for the folded FLAGS (the Metadata fingerprint a caller passes to
+    /// `UID STORE (UNCHANGEDSINCE)`). The invariant is that the held MODSEQ
+    /// is never newer than the held FLAGS, or a write could be admitted on
+    /// stale flags:
+    /// - a later row with FLAGS and MODSEQ takes the pair, unless the held
+    ///   row is itself a pair with a higher MODSEQ (it is the fresher state);
+    /// - a later FLAGS-only row takes the flags and keeps the held MODSEQ
+    ///   only when the held row already carried FLAGS (a paired guard, older
+    ///   than the new flags: a spurious conflict at worst); a MODSEQ that
+    ///   came with no FLAGS is cleared, since nothing ties it to these flags;
+    /// - a later MODSEQ-only row never moves a guard beside held FLAGS, and
+    ///   is kept only while no FLAGS are held.
     pub(crate) fn merge(&mut self, later: Self) {
-        if later.flags.is_some() {
-            self.flags = later.flags;
-        }
-        if later.mod_seq.is_some() {
-            self.mod_seq = later.mod_seq;
+        match (later.flags, later.mod_seq) {
+            (Some(flags), Some(mod_seq)) => {
+                let held_newer = self.flags.is_some()
+                    && self.mod_seq.is_some_and(|held| held.get() > mod_seq.get());
+                if !held_newer {
+                    self.flags = Some(flags);
+                    self.mod_seq = Some(mod_seq);
+                }
+            }
+            (Some(flags), None) => {
+                if self.flags.is_none() {
+                    self.mod_seq = None;
+                }
+                self.flags = Some(flags);
+            }
+            (None, Some(mod_seq)) => {
+                if self.flags.is_none() {
+                    self.mod_seq = Some(mod_seq);
+                }
+            }
+            (None, None) => {}
         }
         if self.envelope.is_none() {
             self.envelope = later.envelope;

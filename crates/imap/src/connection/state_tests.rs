@@ -525,6 +525,106 @@ fn advertisements_survive_a_failed_command() {
     }
 }
 
+fn untagged(response: UntaggedResponse) -> Response {
+    Response::Untagged(Box::new(response))
+}
+
+fn select_command(name: &str) -> crate::types::Command {
+    crate::types::Command::Select {
+        mailbox: crate::types::validated::MailboxName::new(name).unwrap(),
+        condstore: false,
+        qresync: None,
+    }
+}
+
+/// Open `INBOX` (UIDVALIDITY 5, 7 messages) on a server with no `[CLOSED]`
+/// promise.
+fn state_with_inbox() -> ProtocolState {
+    let mut state = ProtocolState::new();
+    state.arm_effect(&select_command("INBOX"), "A1");
+    for response in [
+        UntaggedResponse::Flags(vec![]),
+        UntaggedResponse::Exists(7),
+        UntaggedResponse::Recent(0),
+    ] {
+        let _ = state.apply_side_effects(&untagged(response));
+    }
+    let _ = state.apply_side_effects(&Response::Tagged(TaggedResponse {
+        tag: "A1".into(),
+        status: StatusKind::Ok,
+        code: Some(ResponseCode::UidValidity(5)),
+        text: "selected".into(),
+    }));
+    state
+}
+
+fn inbox_provenance() -> crate::connection::evidence::Provenance {
+    crate::connection::evidence::Provenance::Selection {
+        mailbox: crate::types::validated::MailboxName::new("INBOX").unwrap(),
+        uidvalidity: 5,
+    }
+}
+
+/// While a SELECT waits for its literal's `+`, the server does not have the
+/// command: what it sends is the current selection's, count guard included,
+/// and a BAD keeps the counts it moved, so a repeat is not news again.
+#[test]
+fn responses_before_a_select_literal_grant_are_the_prior_selections() {
+    let mut state = state_with_inbox();
+    state.arm_effect(&select_command("Archive"), "A2");
+    state.await_literal_grants("A2", 1);
+    let _ = state.apply_side_effects(&untagged(UntaggedResponse::Exists(8)));
+    assert_eq!(state.frame_attribution().stamp, inbox_provenance());
+    assert_eq!(
+        state.frame_attribution().count_news,
+        Some(inbox_provenance())
+    );
+    let _ = state.apply_side_effects(&Response::Tagged(TaggedResponse {
+        tag: "A2".into(),
+        status: StatusKind::Bad,
+        code: None,
+        text: "bad".into(),
+    }));
+    let _ = state.apply_side_effects(&untagged(UntaggedResponse::Exists(8)));
+    assert_eq!(state.frame_attribution().count_news, None);
+
+    // Once granted, the opening's ambiguity applies again.
+    state.arm_effect(&select_command("Archive"), "A3");
+    state.await_literal_grants("A3", 1);
+    let _ = state.apply_side_effects(&Response::Continuation(
+        crate::types::response::ContinuationRequest::default(),
+    ));
+    let _ = state.apply_side_effects(&untagged(UntaggedResponse::Exists(9)));
+    assert_eq!(
+        state.frame_attribution().stamp,
+        crate::connection::evidence::Provenance::Unknown
+    );
+}
+
+/// An unpromised `[CLOSED]` proves what preceded it the prior selection's and
+/// releases it in the delimiter's own frame: FLAGS-bearing UIDs and a count
+/// change both, nothing before it.
+#[test]
+fn an_unpromised_closed_releases_held_prior_evidence_when_read() {
+    let mut state = state_with_inbox();
+    state.arm_effect(&select_command("Archive"), "A2");
+    let _ = state.apply_side_effects(&untagged(UntaggedResponse::Exists(8)));
+    assert_eq!(state.frame_attribution().count_news, None);
+    assert!(state.frame_attribution().released.is_none());
+    let _ = state.apply_side_effects(&untagged(UntaggedResponse::Status {
+        status: crate::types::response::UntaggedStatus::Ok,
+        code: Some(ResponseCode::Closed),
+        text: String::new(),
+    }));
+    let released = state
+        .frame_attribution()
+        .released
+        .clone()
+        .expect("the count change is released");
+    assert_eq!(released.provenance, inbox_provenance());
+    assert!(released.flag_uids.is_empty());
+}
+
 /// Snapshots expose the driver's mailbox identity through every selection
 /// outcome, rather than requiring consumers to infer it from command errors.
 #[test]

@@ -932,38 +932,51 @@ async fn run_destroy_mutation_groups(
         };
         let expunge_uids = applied_uids_after_store(&uids, &outcome);
         walk.clear_modseqs(uidvalidity, &expunge_uids);
-        if let Some(expunge_set) = target_batch.subset_uid_set(&expunge_uids)
-            && let Err(err) = expunge_uids_or_fall_back(
-                account,
-                conn,
-                folder,
-                expunge_set.as_sequence_set(),
-                &expunge_uids,
-            )
-            .await
-        {
-            // The expunge failure applies only to the UIDs this round
-            // actually marked `\Deleted`; the rest keep the STORE's own
-            // verdict.
-            let leaf = walk.error(err, super::error::ImapErrorContext::operation(operation));
-            let expunge_error = if let Some(records) = deferred.as_deref_mut() {
-                records.push(((held, uidvalidity), expunge_uids.clone()));
-                leaf
-            } else {
-                destroy_expunge_record(folder, leaf)
-            };
-            results.extend(target_batch.settle(operation, folder, |target| {
-                let verdict = if expunge_uids.contains(&target.uid()) {
-                    mutation_error_verdict(&expunge_error)
+        let expunged = match target_batch.subset_uid_set(&expunge_uids) {
+            Some(expunge_set) => {
+                expunge_uids_or_fall_back(
+                    account,
+                    conn,
+                    folder,
+                    expunge_set.as_sequence_set(),
+                    &expunge_uids,
+                )
+                .await
+            }
+            None => Ok(std::collections::HashSet::new()),
+        };
+        let survivors = match expunged {
+            Ok(survivors) => survivors,
+            Err(err) => {
+                // The expunge failure applies only to the UIDs this round
+                // actually marked `\Deleted`; the rest keep the STORE's own
+                // verdict.
+                let leaf = walk.error(err, super::error::ImapErrorContext::operation(operation));
+                let expunge_error = if let Some(records) = deferred.as_deref_mut() {
+                    records.push(((held, uidvalidity), expunge_uids.clone()));
+                    leaf
                 } else {
-                    mutation_verdict(target.uid(), &outcome, operation, folder)
+                    destroy_expunge_record(folder, leaf)
                 };
-                target.seal(verdict)
-            }));
-            continue;
-        }
+                results.extend(target_batch.settle(operation, folder, |target| {
+                    let verdict = if expunge_uids.contains(&target.uid()) {
+                        mutation_error_verdict(&expunge_error)
+                    } else {
+                        mutation_verdict(target.uid(), &outcome, operation, folder)
+                    };
+                    target.seal(verdict)
+                }));
+                continue;
+            }
+        };
+        // A target a plain EXPUNGE left behind: another client cleared its
+        // `\Deleted` in the race window, so the delete did not happen.
         results.extend(target_batch.settle(operation, folder, |target| {
-            let verdict = mutation_verdict(target.uid(), &outcome, operation, folder);
+            let verdict = if survivors.contains(&target.uid()) {
+                Verdict::Failed(concurrency_conflict_error(operation, folder))
+            } else {
+                mutation_verdict(target.uid(), &outcome, operation, folder)
+            };
             target.seal(verdict)
         }));
     }
@@ -1500,23 +1513,45 @@ fn mutation_error_verdict(error: &AccountError) -> Verdict<MutationSuccess> {
 /// present at SEARCH time, return the original `MissingCapability` and leave
 /// this batch's messages flagged rather than knowingly expunging foreign mail.
 ///
+/// The race cannot be closed: without UIDPLUS, IMAP has no expunge scoped to
+/// named messages (`CLOSE` removes the same set), and pipelining does not make
+/// the EXPUNGE conditional on the SEARCH. Refusing removal on such servers
+/// would withdraw permanent delete there, a capability decision for the
+/// owner, so the fallback stays and its two consequences are bounded instead:
+/// - Another client may clear `\Deleted` on one of ours (and set it on
+///   another) in the window. So the plain EXPUNGE is followed by a `UID
+///   SEARCH UID` of the targets: a survivor fails with `ConcurrencyConflict`
+///   rather than reporting a permanent delete that did not happen (whether it
+///   still carries `\Deleted` is not known), and a probe that fails is an
+///   `OperationUnverified` error: every target's removal is uncertain (in
+///   flight), never reported as refused.
+/// - A message another client marked `\Deleted` in the window is removed with
+///   ours. Its owner had asked for exactly that at the next expunge (RFC 3501
+///   Section 2.3.2), but the removal is not this mutation's to report, and a
+///   frame count need not show it (another of ours may have vanished
+///   independently), so every acknowledged plain EXPUNGE wakes `folder` and
+///   the next changes pass reads the removal.
+///
 /// `conn` has `folder` selected by the caller's own walk, so a removal either
 /// command reports beyond `expunge_set` (a live VANISHED outside it, or more
 /// EXPUNGE frames than it has UIDs) wakes `folder`: another client removed or
 /// marked mail there.
+///
+/// Returns the targets the plain-EXPUNGE path proved still present (always
+/// empty after `UID EXPUNGE`).
 pub(super) async fn expunge_uids_or_fall_back(
     account: &ImapAccount,
     conn: &super::PooledConn,
     folder: &MailboxName,
     expunge_set: &crate::types::SequenceSet,
     expunge_uids: &[u32],
-) -> Result<(), crate::Error> {
+) -> Result<std::collections::HashSet<u32>, crate::Error> {
     let timeout = account.command_timeout();
     let observer = account.observer(folder, conn.connection());
     match conn.connection().uid_expunge(expunge_set, timeout).await {
         Ok(removed) => {
             observer.removals(&removed, expunge_set);
-            return Ok(());
+            return Ok(std::collections::HashSet::new());
         }
         Err(crate::Error::LocalRefusal(crate::error::LocalRefusal::MissingCapability(_))) => {}
         Err(err) => return Err(err),
@@ -1535,9 +1570,11 @@ pub(super) async fn expunge_uids_or_fall_back(
             crate::error::LocalRefusal::MissingCapability("UIDPLUS".into()),
         ));
     }
-    let removed = conn.connection().expunge(timeout).await?;
-    observer.removals(&removed, expunge_set);
-    Ok(())
+    conn.connection().expunge(timeout).await?;
+    account.wakes.observed(folder);
+    super::get::still_present(conn.connection(), expunge_uids, timeout)
+        .await
+        .map_err(|err| crate::Error::OperationUnverified(Box::new(err)))
 }
 pub(super) fn folder_targets(folder: &MailboxName, role: TargetRole) -> StepTargets {
     StepTargets::complete(vec![TargetRef::new(

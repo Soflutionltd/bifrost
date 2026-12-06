@@ -188,11 +188,16 @@ pub(crate) fn oauth_token_error(error: bifrost_net::Error, protocol: Protocol) -
 pub(crate) fn into_account_error(error: Error, ctx: ImapErrorContext) -> AccountError {
     let mut error = error;
     let mut operation_not_sent = false;
+    let mut operation_unverified = false;
     let error = loop {
         error = match error {
             Error::MoveFallbackIncomplete { source, .. } => *source,
             Error::OperationNotSent(source) => {
                 operation_not_sent = true;
+                *source
+            }
+            Error::OperationUnverified(source) => {
+                operation_unverified = true;
                 *source
             }
             error => break error,
@@ -224,6 +229,8 @@ pub(crate) fn into_account_error(error: Error, ctx: ImapErrorContext) -> Account
     let mut translation = classify(&error, &ctx);
     if operation_not_sent {
         translation.attempt = Some(TransmissionState::Unsent);
+    } else if operation_unverified {
+        translation.attempt = Some(TransmissionState::InFlight);
     }
     finish_translation(translation, attempt, ctx)
 }
@@ -483,7 +490,9 @@ pub(crate) fn permission_denied(error: &Error, ctx: &ImapErrorContext) -> bool {
     // Token errors carry their own classification and must not reach
     // `classify`, which refuses them; unwrap the MOVE fallback wrapper too.
     let mut inner = error;
-    while let Error::MoveFallbackIncomplete { source, .. } | Error::OperationNotSent(source) = inner
+    while let Error::MoveFallbackIncomplete { source, .. }
+    | Error::OperationNotSent(source)
+    | Error::OperationUnverified(source) = inner
     {
         inner = source;
     }
@@ -569,6 +578,11 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
         Error::OperationNotSent(source) => {
             let mut translation = classify(source, ctx);
             translation.attempt = Some(TransmissionState::Unsent);
+            translation
+        }
+        Error::OperationUnverified(source) => {
+            let mut translation = classify(source, ctx);
+            translation.attempt = Some(TransmissionState::InFlight);
             translation
         }
         Error::Transport {

@@ -214,7 +214,7 @@ request! {
     Fetch { sequence_set: SequenceSet<crate::types::Seq>, items: crate::types::fetch::FetchItems, changed_since: Option<crate::types::ModSeq> } =>
     Command::Fetch { sequence_set, items, changed_since },
     dispatch::FetchConsumer,
-    dispatch::FetchConsumer::new()
+    dispatch::FetchConsumer::new(None)
 }
 
 request! {
@@ -403,7 +403,7 @@ request! {
     UidFetch { sequence_set: SequenceSet, items: crate::types::fetch::FetchItems, changed_since: Option<crate::types::ModSeq> } =>
     Command::UidFetch { sequence_set, items, changed_since, vanished: false },
     dispatch::FetchConsumer,
-    dispatch::FetchConsumer::new()
+    dispatch::FetchConsumer::new(crate::types::set::UidSet::from_expression(&sequence_set))
 }
 
 request! {
@@ -460,7 +460,10 @@ impl Request for Selection {
                 qresync: options.qresync,
             }
         };
-        (command, dispatch::SelectConsumer::new(is_examine))
+        (
+            command,
+            dispatch::SelectConsumer::new(is_examine, options.changes_as_events),
+        )
     }
 }
 
@@ -468,5 +471,8 @@ request! {
     UidFetchLimited { sequence_set: SequenceSet, items: crate::types::fetch::FetchItems, max_estimated_bytes: usize } =>
     Command::UidFetch { sequence_set, items, changed_since: None, vanished: false },
     dispatch::FetchConsumer,
-    dispatch::FetchConsumer::with_limit(max_estimated_bytes)
+    dispatch::FetchConsumer::with_limit(
+        crate::types::set::UidSet::from_expression(&sequence_set),
+        max_estimated_bytes,
+    )
 }

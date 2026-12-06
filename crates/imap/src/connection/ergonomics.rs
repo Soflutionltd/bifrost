@@ -68,13 +68,14 @@ impl ImapConnection {
         let qresync_used = outcome == QresyncOutcome::Used;
         let condstore_used = !qresync_used && options.condstore && profile.supports_condstore();
 
-        let select_options = if qresync_used {
+        let mut select_options = if qresync_used {
             SelectOptions::qresync(qresync.expect("checked qresync"))
         } else if condstore_used {
             SelectOptions::condstore()
         } else {
             SelectOptions::default()
         };
+        select_options.changes_as_events = options.changes_as_events;
 
         let mailbox = if options.access == crate::types::SelectAccess::ReadOnly {
             self.examine_with(mailbox, &select_options, timeout).await?

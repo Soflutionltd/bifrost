@@ -489,6 +489,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: Some(&canonical),
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
         consumer.on_response(
             UntaggedResponse::QuotaRoot {

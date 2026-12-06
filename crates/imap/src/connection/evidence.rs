@@ -57,6 +57,11 @@ pub(crate) trait EvidenceSink: Send + Sync {
     /// not keep as its own answer). `flag_check` names a UID under its
     /// UIDVALIDITY whose flags another client changed.
     fn observed(&self, folder: &MailboxName, flag_check: Option<(u32, u32)>);
+
+    /// One change in `folder` carrying several flag checks under
+    /// `uidvalidity`: every check is recorded before the one wake, so a pass
+    /// the wake brings forward cannot take some and miss the rest.
+    fn observed_all(&self, folder: &MailboxName, uidvalidity: Option<u32>, uids: &[u32]);
 }
 
 /// Shared between the driver's event sink and the connection handle, so the
@@ -78,6 +83,21 @@ impl EvidenceSlot {
     pub(crate) fn changed(&self, provenance: &Provenance) {
         if let (Some(sink), Some(mailbox)) = (self.get(), provenance.mailbox()) {
             sink.observed(mailbox, None);
+        }
+    }
+
+    /// Publish the prior selection's evidence a `[CLOSED]` released
+    /// (`ProtocolState`'s held evidence): one change, with a flag check for
+    /// each UID when the provenance attributes UIDs.
+    pub(crate) fn released(&self, provenance: &Provenance, flag_uids: &[u32]) {
+        let (Some(sink), Some(mailbox)) = (self.get(), provenance.mailbox()) else {
+            return;
+        };
+        match provenance {
+            Provenance::Selection { uidvalidity, .. } => {
+                sink.observed_all(mailbox, Some(*uidvalidity), flag_uids);
+            }
+            _ => sink.observed_all(mailbox, None, &[]),
         }
     }
 
@@ -154,6 +174,17 @@ pub(crate) mod test_support {
                 .lock()
                 .unwrap()
                 .push((folder.as_str().to_owned(), flag_check));
+        }
+
+        fn observed_all(&self, folder: &MailboxName, uidvalidity: Option<u32>, uids: &[u32]) {
+            let mut published = self.0.lock().unwrap();
+            match uidvalidity {
+                Some(uidvalidity) if !uids.is_empty() => published.extend(
+                    uids.iter()
+                        .map(|uid| (folder.as_str().to_owned(), Some((uidvalidity, *uid)))),
+                ),
+                _ => published.push((folder.as_str().to_owned(), None)),
+            }
         }
     }
 }

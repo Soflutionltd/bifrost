@@ -690,6 +690,49 @@ fn body_merge_retains_origins_and_only_replaces_matching_nil() {
     assert_eq!(fetch.body_sections[2].origin, None);
 }
 
+/// The folded MODSEQ guards the folded FLAGS, so it is never newer than them.
+#[test]
+fn merge_never_pairs_a_newer_modseq_with_older_flags() {
+    let m = |v| Some(crate::types::ModSeqValzer::new(v).expect("valid protocol test value"));
+    let row = |flags: Option<Vec<Flag>>, mod_seq| FetchResponse {
+        uid: Some(7),
+        flags,
+        mod_seq,
+        ..Default::default()
+    };
+    let get = |f: &FetchResponse| f.mod_seq.map(crate::types::ModSeqValzer::get);
+
+    // FLAGS at 10, then MODSEQ 12 alone: the guard stays 10.
+    let mut fold = row(Some(vec![]), m(10));
+    fold.merge(row(None, m(12)));
+    assert_eq!(get(&fold), Some(10));
+    assert_eq!(fold.flags, Some(vec![]));
+
+    // MODSEQ 12 alone, then FLAGS alone: nothing ties 12 to these flags.
+    let mut fold = row(None, m(12));
+    fold.merge(row(Some(vec![Flag::Seen]), None));
+    assert_eq!(get(&fold), None);
+    assert_eq!(fold.flags, Some(vec![Flag::Seen]));
+
+    // A paired guard survives a later FLAGS-only row (older guard, safe).
+    let mut fold = row(Some(vec![]), m(10));
+    fold.merge(row(Some(vec![Flag::Seen]), None));
+    assert_eq!(get(&fold), Some(10));
+
+    // Pairs: the higher MODSEQ wins whatever the arrival order.
+    let mut fold = row(Some(vec![Flag::Seen]), m(12));
+    fold.merge(row(Some(vec![]), m(10)));
+    assert_eq!(
+        (get(&fold), fold.flags.clone()),
+        (Some(12), Some(vec![Flag::Seen]))
+    );
+    fold.merge(row(Some(vec![Flag::Flagged]), m(13)));
+    assert_eq!(
+        (get(&fold), fold.flags),
+        (Some(13), Some(vec![Flag::Flagged]))
+    );
+}
+
 #[test]
 fn binary_merge_retains_origins_and_replaces_matching_nil() {
     use crate::types::fetch::BinarySection;

@@ -64,10 +64,14 @@ pub(super) fn parse_draft_for_submission(
     })
 }
 
-/// Reassemble the message bytes with every `Bcc:` field removed so blind
-/// recipients are not disclosed in the transmitted message, together with
-/// every `DKIM-Signature` field that carries a copy of a `Bcc` field in its
-/// `z=` tag (RFC 6376 section 3.5), which would disclose the same addresses.
+/// Reassemble the message bytes with every field that names a blind
+/// recipient removed, so blind recipients are not disclosed in the
+/// transmitted message: every `Bcc` and `Resent-Bcc` field (RFC 5322
+/// sections 3.6.3 and 3.6.6), and every `DKIM-Signature` whose `z=` tag
+/// (RFC 6376 section 3.5) copies a `Bcc` or `Resent-Bcc` field, or copies a
+/// `DKIM-Signature` or `ARC-Message-Signature` (a copied signature can carry
+/// its own `z=` copy of the blind addresses). Dropping a signature costs
+/// only its verification.
 ///
 /// Bcc is stripped even from a DKIM-signed message whose signature covers
 /// it (`h=` lists `bcc`), which invalidates that signature. An enterprise
@@ -82,6 +86,15 @@ pub(super) fn parse_draft_for_submission(
 /// otherwise kept byte for byte; one that covers a removed `DKIM-Signature`
 /// field stops verifying, a cost accepted for the same reason.
 ///
+/// An ARC set is different: a chain with a broken `ARC-Message-Signature`
+/// evaluates as `cv=fail` (RFC 8617 section 5.2), worse than no chain, and
+/// removing one set breaks every later seal. So the whole chain (every
+/// `ARC-Seal`, `ARC-Message-Signature` and `ARC-Authentication-Results`) is
+/// dropped when any `ARC-Message-Signature` copies one of the names above
+/// in `z=`, or lists in `h=` a field name this strip removed an instance
+/// of. Every decision is taken over the whole header block before the
+/// single rewrite, so field order cannot change the result.
+///
 /// Byte-exact: header and body octets are copied verbatim (no UTF-8
 /// round-trip), so an 8-bit / binary body survives unchanged. Only the
 /// dropped fields and the synthesized header/body separator touch
@@ -89,38 +102,103 @@ pub(super) fn parse_draft_for_submission(
 /// (CRLF unless the draft is bare-LF) so a uniform-LF draft is not
 /// emitted with a mixed CRLF separator.
 fn strip_bcc_header(header_block: &[u8], body: &[u8]) -> Vec<u8> {
+    const ARC: [&[u8]; 3] = [
+        b"arc-seal",
+        b"arc-message-signature",
+        b"arc-authentication-results",
+    ];
+    let dropped_field = |line: &[u8]| {
+        header_name_is(line, b"bcc")
+            || header_name_is(line, b"resent-bcc")
+            || (header_name_is(line, b"dkim-signature") && signature_copies_blind(line))
+    };
+    let fields = header_fields(header_block);
+    let mut removed: Vec<&[u8]> = Vec::new();
+    for field in fields.iter().filter(|field| dropped_field(field)) {
+        for name in [&b"bcc"[..], b"resent-bcc", b"dkim-signature"] {
+            if header_name_is(field, name) && !removed.contains(&name) {
+                removed.push(name);
+            }
+        }
+    }
+    let drop_arc = fields.iter().any(|field| {
+        header_name_is(field, b"arc-message-signature")
+            && (signature_copies_blind(field)
+                || tag_values(field, b"h").iter().any(|signed| {
+                    signed
+                        .split(|&b| b == b':')
+                        .any(|name| removed.iter().any(|gone| name.eq_ignore_ascii_case(gone)))
+                }))
+    });
     rewrite_fields(header_block, body, &[], |field| {
         let line = trim_leading_crlf(field);
-        header_name_is(line, b"bcc")
-            || (header_name_is(line, b"dkim-signature") && dkim_signature_copies_bcc(line))
+        dropped_field(line) || (drop_arc && ARC.iter().any(|name| header_name_is(line, name)))
     })
 }
 
-/// True when a complete (possibly folded) `DKIM-Signature` field carries a
-/// `z=` tag with a copied header whose name is `Bcc`. Every `z` tag is
-/// scanned, since a duplicate still discloses what it copies. The value is
-/// dkim-quoted-printable only after the name's colon, so the name is
-/// compared literally once folding whitespace is removed.
-fn dkim_signature_copies_bcc(field: &[u8]) -> bool {
+/// The complete fields of a header block (first line plus continuation
+/// lines, leading line breaks trimmed), grouped as [`rewrite_fields`]
+/// groups them. Continuation lines opening the block belong to no field.
+fn header_fields(header_block: &[u8]) -> Vec<&[u8]> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    for line in split_inclusive_lf(header_block) {
+        if !matches!(line.first(), Some(b' ' | b'\t')) {
+            fields.push(&header_block[start..offset]);
+            start = offset;
+        }
+        offset += line.len();
+    }
+    fields.push(&header_block[start..offset]);
+    fields
+        .into_iter()
+        .map(trim_leading_crlf)
+        .filter(|field| !field.is_empty() && !matches!(field.first(), Some(b' ' | b'\t')))
+        .collect()
+}
+
+/// Every value of `tag` in a complete (possibly folded) signature field,
+/// folding whitespace removed. Every occurrence is returned, since a
+/// duplicate tag still says what it says.
+fn tag_values(field: &[u8], tag: &[u8]) -> Vec<Vec<u8>> {
     let Some(colon) = field.iter().position(|&b| b == b':') else {
-        return false;
+        return Vec::new();
     };
     let value: Vec<u8> = field[colon + 1..]
         .iter()
         .copied()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .collect();
-    value.split(|&b| b == b';').any(|tag| {
-        let Some(eq) = tag.iter().position(|&b| b == b'=') else {
-            return false;
-        };
-        tag[..eq] == *b"z"
-            && tag[eq + 1..].split(|&b| b == b'|').any(|copied| {
-                copied
+    value
+        .split(|&b| b == b';')
+        .filter_map(|entry| {
+            let eq = entry.iter().position(|&b| b == b'=')?;
+            (entry[..eq] == *tag).then(|| entry[eq + 1..].to_vec())
+        })
+        .collect()
+}
+
+/// True when a `DKIM-Signature` or `ARC-Message-Signature` field carries a
+/// `z=` copy of a header that names blind recipients (`Bcc`, `Resent-Bcc`),
+/// or of a signature field that may itself hold such a copy. The value is
+/// dkim-quoted-printable only after the copied name's colon, so the name is
+/// compared literally once folding whitespace is removed.
+fn signature_copies_blind(field: &[u8]) -> bool {
+    const BLIND: [&[u8]; 4] = [
+        b"bcc",
+        b"resent-bcc",
+        b"dkim-signature",
+        b"arc-message-signature",
+    ];
+    tag_values(field, b"z").iter().any(|copies| {
+        copies.split(|&b| b == b'|').any(|copied| {
+            copied.iter().position(|&b| b == b':').is_some_and(|c| {
+                BLIND
                     .iter()
-                    .position(|&b| b == b':')
-                    .is_some_and(|c| copied[..c].eq_ignore_ascii_case(b"bcc"))
+                    .any(|name| copied[..c].eq_ignore_ascii_case(name))
             })
+        })
     })
 }
 

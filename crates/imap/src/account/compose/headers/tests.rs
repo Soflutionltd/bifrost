@@ -469,6 +469,41 @@ From: a@b.test\r\nTo: a@b.test\r\nBcc: hidden@y.test\r\n";
     assert!(out.ends_with("To: a@b.test\r\n\r\nbody"), "{out}");
 }
 
+/// `Resent-Bcc` names blind recipients as `Bcc` does; a signature copying a
+/// signature may carry its copy; an ARC chain whose signature copies a blind
+/// field, or signs a field the strip removes, goes whole, wherever it sits.
+#[test]
+fn strip_bcc_covers_resent_bcc_signature_copies_and_arc_chains() {
+    let header = b"ARC-Seal: i=1; a=rsa-sha256; cv=none; d=r.test; b=s\r\n\
+ARC-Message-Signature: i=1; d=r.test; h=from:to; z=Resent-Bcc:blind@y.test; b=m\r\n\
+ARC-Authentication-Results: i=1; r.test; dkim=pass\r\n\
+DKIM-Signature: v=1; d=d.test; h=from; z=DKIM-Signature:v=1=3B z=Bcc:blind@y.test; b=d\r\n\
+From: a@b.test\r\nTo: a@b.test\r\nResent-Bcc: blind@y.test\r\nResent-bcc:\r\n other@y.test\r\n";
+    let out = String::from_utf8(strip_bcc_header(header, b"body")).expect("ascii");
+    assert!(!out.contains("blind") && !out.contains("other"), "{out}");
+    assert!(!out.to_ascii_lowercase().contains("arc-"), "{out}");
+    assert!(!out.contains("d=d.test"), "{out}");
+    assert!(
+        out.starts_with("From: a@b.test\r\nTo: a@b.test\r\n\r\nbody"),
+        "{out}"
+    );
+
+    // An AMS that signs Bcc is broken by the strip: the chain goes. One that
+    // neither copies nor signs a removed field is kept with its set.
+    let signs_bcc = b"ARC-Seal: i=1; b=s\r\nARC-Message-Signature: i=1; h=from:bcc; b=m\r\n\
+From: a@b.test\r\nBcc: blind@y.test\r\n";
+    let out = String::from_utf8(strip_bcc_header(signs_bcc, b"body")).expect("ascii");
+    assert!(!out.contains("ARC-"), "{out}");
+    let unrelated = b"ARC-Seal: i=1; b=s\r\nARC-Message-Signature: i=1; h=from:to; b=m\r\n\
+From: a@b.test\r\nBcc: blind@y.test\r\n";
+    let out = String::from_utf8(strip_bcc_header(unrelated, b"body")).expect("ascii");
+    assert!(
+        out.contains("ARC-Seal") && out.contains("ARC-Message-Signature"),
+        "{out}"
+    );
+    assert!(!out.contains("blind"), "{out}");
+}
+
 #[test]
 fn draft_send_collects_folded_repeated_headers_in_order() {
     let raw = b"To: a@b.test,\r\n  c@d.test\r\nTo: e@f.test\r\n\r\nbody";

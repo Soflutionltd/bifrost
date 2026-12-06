@@ -141,6 +141,89 @@ async fn an_unpromised_closed_still_attributes_what_preceded_it() {
     assert_eq!(taken(&recorder), vec![("INBOX".to_owned(), Some((5, 9)))]);
 }
 
+/// A caller that will not read `changed_messages` (`changes_as_events`, set by
+/// every account SELECT outside a changes pass) gets a SELECT's FETCH rows
+/// published as evidence under the opening, instead of swallowed; and a
+/// result whose rows no `[CLOSED]` delimited from another mailbox says so.
+#[tokio::test]
+async fn select_rows_reach_evidence_and_report_their_ambiguity() {
+    let (conn, mut server, recorder) = recorded_pair("IMAP4rev1").await;
+    let options = crate::types::SelectOptions {
+        changes_as_events: true,
+        ..crate::types::SelectOptions::default()
+    };
+    let selecting = conn.select_with("INBOX", &options, T);
+    let script = async {
+        let line = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &INBOX.replace(
+                "TAG",
+                &format!("* 4 FETCH (UID 9 FLAGS (\\Seen))\r\n{}", tag_of(&line)),
+            ),
+        )
+        .await;
+    };
+    let (selected, ()) = tokio::join!(selecting, script);
+    let selected = selected.unwrap();
+    assert!(selected.changed_messages.is_empty());
+    assert!(!selected.changes_ambiguous);
+    assert_eq!(taken(&recorder), vec![("INBOX".to_owned(), Some((5, 9)))]);
+
+    for (delimiter, ambiguous) in [("", true), ("* OK [CLOSED] closed\r\n", false)] {
+        let selecting = conn.select("Archive", T);
+        let script = async {
+            let line = read_line(&mut server).await;
+            respond(
+                &mut server,
+                &format!(
+                    "{delimiter}* FLAGS (\\Seen)\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] v\r\n* 1 FETCH (UID 2 FLAGS ())\r\n{} OK selected\r\n",
+                    tag_of(&line)
+                ),
+            )
+            .await;
+        };
+        let (selected, ()) = tokio::join!(selecting, script);
+        let selected = selected.unwrap();
+        assert_eq!(selected.changed_messages.len(), 1);
+        assert_eq!(selected.changes_ambiguous, ambiguous, "{delimiter:?}");
+        select(&conn, &mut server, "INBOX", INBOX).await;
+    }
+}
+
+/// The unpromised `[CLOSED]` publishes what it proved when it is read: a
+/// count change of the old mailbox is news like a FETCH, and the evidence
+/// survives a SELECT that never completes (here, a BYE after the delimiter).
+#[tokio::test]
+async fn an_unpromised_closed_publishes_count_news_and_survives_a_bye() {
+    let (conn, mut server, recorder) = recorded_pair("IMAP4rev1").await;
+    select(&conn, &mut server, "INBOX", INBOX).await;
+    select(
+        &conn,
+        &mut server,
+        "Archive",
+        "* 8 EXISTS\r\n* OK [CLOSED] closed\r\n* FLAGS (\\Seen)\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] v\r\nTAG OK [READ-WRITE] selected\r\n",
+    )
+    .await;
+    assert_eq!(taken(&recorder), vec![("INBOX".to_owned(), None)]);
+
+    select(&conn, &mut server, "INBOX", INBOX).await;
+    let _ = taken(&recorder);
+    let selecting = conn.select("Archive", T);
+    let script = async {
+        let line = read_line(&mut server).await;
+        let _ = tag_of(&line);
+        respond(
+            &mut server,
+            "* 4 FETCH (UID 9 FLAGS (\\Seen))\r\n* OK [CLOSED] closed\r\n* BYE going away\r\n",
+        )
+        .await;
+    };
+    let (selected, ()) = tokio::join!(selecting, script);
+    assert!(selected.is_err());
+    assert_eq!(taken(&recorder), vec![("INBOX".to_owned(), Some((5, 9)))]);
+}
+
 /// Without a guaranteed `[CLOSED]`, a response read while one mailbox is
 /// replaced by another may be either's: nothing is published from it, and
 /// the old mailbox is never woken by the new one's data or the reverse.

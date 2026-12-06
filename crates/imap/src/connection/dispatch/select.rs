@@ -32,13 +32,18 @@ pub(crate) struct SelectConsumer {
     /// All responses delivered by the dispatcher. Partitioned in `finalize`
     /// on the `[CLOSED]` boundary (RFC 7162 Section3.2.11).
     responses: Vec<UntaggedResponse>,
+    /// `SelectOptions::changes_as_events`: the caller will not read
+    /// `changed_messages`, so FETCH rows are reclassified as events, which
+    /// the driver publishes under the opening's provenance.
+    changes_as_events: bool,
 }
 
 impl SelectConsumer {
-    pub(crate) fn new(is_examine: bool) -> Self {
+    pub(crate) fn new(is_examine: bool, changes_as_events: bool) -> Self {
         Self {
             is_examine,
             responses: Vec::new(),
+            changes_as_events,
         }
     }
 }
@@ -106,7 +111,8 @@ impl SelectConsumer {
                     tagged.code.as_ref() == Some(&ResponseCode::ReadOnly)
                 };
 
-                let (inputs, reclassified, order) = partition_select(self.responses, ctx);
+                let (inputs, reclassified, order) =
+                    partition_select(self.responses, ctx, self.changes_as_events);
                 if let Err(e) = validate_select_responses(&inputs, &tagged, self.is_examine, ctx) {
                     // A malformed result must not hide unrelated events.
                     let mut inputs = inputs.into_iter();
@@ -124,7 +130,8 @@ impl SelectConsumer {
                         .collect();
                     return Finalized::failure(e, all);
                 }
-                let result = build_selected_mailbox(&inputs, &tagged, read_only);
+                let mut result = build_selected_mailbox(&inputs, &tagged, read_only);
+                result.changes_ambiguous = ctx.select_rows_ambiguous;
 
                 Finalized::success(result, reclassified)
             }
@@ -142,6 +149,7 @@ impl SelectConsumer {
 fn partition_select(
     responses: Vec<UntaggedResponse>,
     ctx: &ConsumerContext,
+    changes_as_events: bool,
 ) -> (Vec<UntaggedResponse>, Vec<UntaggedResponse>, Vec<bool>) {
     let boundary = responses.len() - selected_mailbox_effective_responses(&responses).len();
     let mut inputs = Vec::new();
@@ -154,6 +162,7 @@ fn partition_select(
             continue;
         }
         if index >= boundary
+            && !(changes_as_events && matches!(response, UntaggedResponse::Fetch(_)))
             && is_select_solicited_response(&response, ctx, &mut consumed_select_list)
         {
             order.push(true);
@@ -171,7 +180,7 @@ fn reclassify_select_responses(
     responses: Vec<UntaggedResponse>,
     ctx: &ConsumerContext,
 ) -> Vec<UntaggedResponse> {
-    partition_select(responses, ctx).1
+    partition_select(responses, ctx, false).1
 }
 
 /// Check whether a response is one of the types solicited by SELECT/EXAMINE.
@@ -493,9 +502,35 @@ mod tests {
         let (inputs, events, _) = partition_select(
             vec![warning.clone(), metadata.clone(), unknown.clone()],
             &default_ctx(),
+            false,
         );
         assert_eq!(inputs, vec![metadata]);
         assert_eq!(events, vec![warning, unknown]);
+    }
+
+    /// A caller that will not read `changed_messages` gets FETCH rows as
+    /// events instead, so they reach evidence; the rest is unchanged.
+    #[test]
+    fn changes_as_events_reclassifies_fetch_rows() {
+        let row = UntaggedResponse::Fetch(Box::new(crate::types::FetchResponse {
+            seq: 1,
+            uid: Some(4),
+            flags: Some(vec![]),
+            ..Default::default()
+        }));
+        let responses = || {
+            vec![
+                UntaggedResponse::Flags(vec![]),
+                UntaggedResponse::Exists(1),
+                row.clone(),
+            ]
+        };
+        let (inputs, events, _) = partition_select(responses(), &default_ctx(), true);
+        assert_eq!(events, vec![row.clone()]);
+        assert_eq!(inputs.len(), 2);
+        let (inputs, events, _) = partition_select(responses(), &default_ctx(), false);
+        assert!(events.is_empty());
+        assert_eq!(inputs.len(), 3);
     }
 
     #[test]
@@ -593,7 +628,7 @@ mod tests {
         };
         let ok = || tagged(StatusKind::Ok, Some(ResponseCode::UidValidity(7)));
         let run = |responses: Vec<UntaggedResponse>, completion: TaggedResponse, examine| {
-            let mut consumer = Box::new(SelectConsumer::new(examine));
+            let mut consumer = Box::new(SelectConsumer::new(examine, false));
             for response in responses {
                 assert!(
                     consumer
@@ -648,6 +683,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: None,
             command_tag: "A001",
+            select_rows_ambiguous: false,
         }
     }
 
@@ -686,6 +722,7 @@ mod tests {
             session: crate::types::profile::SessionCapabilities::empty(),
             command_target: Some(&target),
             command_tag: "A001",
+            select_rows_ambiguous: false,
         };
         let responses = vec![
             UntaggedResponse::List(MailboxInfo {

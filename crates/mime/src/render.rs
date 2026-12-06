@@ -297,9 +297,18 @@ fn render_headers(msg: &ComposedMessage<'_>) -> Result<Vec<String>, AccountError
         {
             return Err(malformed(fault));
         }
+        // Every entry goes out as exactly one `<id>`: the reader extracts only
+        // bracketed ids (`HeaderMap::message_ids`), so an entry given bare
+        // (`a@b`, which the shared rule accepts) would vanish on read-back.
+        let references = msg
+            .references
+            .iter()
+            .map(|entry| format!("<{}>", bifrost_types::message_id::reference_id(entry)))
+            .collect::<Vec<_>>()
+            .join(" ");
         headers.push(write_header(
             "References",
-            HeaderValue::MessageIds(&msg.references.join(" ")),
+            HeaderValue::MessageIds(&references),
         )?);
     }
     if let Some(message_id) = msg.message_id {

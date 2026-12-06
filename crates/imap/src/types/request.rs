@@ -119,6 +119,12 @@ pub struct SelectOptions {
     pub access: SelectAccess,
     pub condstore: bool,
     pub qresync: Option<QresyncParams>,
+    /// Route FETCH rows read during the SELECT to the event stream instead
+    /// of `SelectedMailbox::changed_messages`. Not a wire option: a caller
+    /// that will not read `changed_messages` sets it, so another client's
+    /// flag update the server reports while the mailbox opens still reaches
+    /// someone (for the account layer, its scope-wake evidence).
+    pub changes_as_events: bool,
 }
 
 impl SelectOptions {

@@ -478,6 +478,14 @@ pub struct SelectedMailbox {
     /// Messages with changed flags since the client's last sync point
     /// (RFC 7162 Section 3.2.5.2).
     pub changed_messages: Vec<FetchResponse>,
+    /// `true` when the rows in `changed_messages` may not be this
+    /// selection's: the session had another selection open (a different
+    /// mailbox, or the same mailbox under another UIDVALIDITY) and no
+    /// `* OK [CLOSED]` separated its responses from the new mailbox's (RFC
+    /// 7162 Section 3.2.11; servers without CONDSTORE, QRESYNC or IMAP4rev2
+    /// need not send it). Such rows are hints: a UID in them may name a
+    /// message of the previous mailbox, and their MODSEQ guards nothing.
+    pub changes_ambiguous: bool,
 }
 
 /// A STATUS response item (RFC 3501 Section 6.3.10 / RFC 9051 Section 6.3.11).

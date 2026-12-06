@@ -197,16 +197,21 @@ header (on a send, `SendRequest::origination_date` resolved through
 `1900..=9999`, else the current second), RFC 2047 display names and Subject, text/html/`multipart/alternative`
 bodies with a `multipart/mixed` wrapper for inline attachments, and a
 sender-domain `Message-ID` (never a machine hostname). `References` is the
-entries joined by one space, written verbatim; an entry that
-`bifrost_types::message_id::reference_entry_fault` rejects (blank, only
-brackets, any whitespace including CR and LF, a control character) fails as
+entries joined by one space, each written as exactly one `<id>`: a bare
+entry (`a@b`) is bracketed, a bracketed one is written as given
+(`reference_id` strips one matched pair), because `HeaderMap::message_ids`
+reads only bracketed ids and a bare entry would vanish on read-back. An entry
+that `bifrost_types::message_id::reference_entry_fault` rejects (blank, only
+brackets, any whitespace including CR and LF, a control character, a lone
+bracket on one side, or an id holding `<`, `>`, `(`, `)`, `"` or a backslash,
+which would let a reader see two ids or none) fails as
 `Request(Malformed)`, because the join erases entry boundaries and every
 reader splits the value on whitespace. That rule is shared by every
 provider's References writer; the account crates apply it first, before any
 I/O, as `InvalidArgument` field `references` with their own operation and
-protocol, so this refusal is the backstop for direct renderer callers. It is
-not a message-id grammar check. In-Reply-To is one caller string and is not
-held to it. Text parts are
+protocol, so this refusal is the backstop for direct renderer callers. It
+defines a round-trippable subset, not message-id grammar: `garbage` passes.
+In-Reply-To is one caller string and is not held to it. Text parts are
 canonicalized to CRLF line endings and a nonempty text ends in CRLF, both
 before encoding, then take the shared chooser (7bit, quoted-printable or
 base64; never 8bit, since no composition path has negotiated 8BITMIME), so

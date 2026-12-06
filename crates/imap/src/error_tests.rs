@@ -452,6 +452,7 @@ fn all_variants_are_distinguishable() {
         let label = match err {
             Error::OAuthToken(_) => "oauthtoken",
             Error::OperationNotSent(_) => "operationnotsent",
+            Error::OperationUnverified(_) => "operationunverified",
             Error::MoveFallbackIncomplete { .. } => "movefallback",
             Error::Transport {
                 kind: crate::error::TransportFailure::Io(crate::error::IoFailure(_)),

@@ -125,13 +125,24 @@ fn writer_renderer_refuses_indivisible_structured_tokens() {
     );
 }
 
+// A bare entry is written bracketed, so the reader (which takes only
+// bracketed ids) gets every entry back.
+#[test]
+fn bare_references_entries_survive_a_read_back() {
+    let mut request = request();
+    request.references = vec!["a@b".into(), "<c@d>".into()];
+    let raw = render(&request).expect("render");
+    let headers = HeaderMap::parse(raw.split("\r\n\r\n").next().expect("headers").as_bytes());
+    assert_eq!(headers.message_ids("References"), vec!["a@b", "c@d"]);
+}
+
 // A joined References value is split on whitespace by every reader, so an
 // entry holding whitespace (a CRLF included) or no id at all is refused
 // rather than written as several ids or none.
 #[test]
 fn renderer_refuses_a_references_entry_that_is_not_one_id() {
     let mut request = request();
-    for bad in ["<a b@c>", "<a@b>\r\n<c@d>", "", "<>"] {
+    for bad in ["<a b@c>", "<a@b>\r\n<c@d>", "", "<>", "a@b><c@d", "<<a@b>>"] {
         request.references = vec!["<ok@x>".into(), bad.into()];
         let error = render(&request).expect_err(bad);
         assert_eq!(

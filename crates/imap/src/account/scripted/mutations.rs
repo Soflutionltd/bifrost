@@ -863,42 +863,45 @@ async fn a_destroy_expunge_naming_another_message_wakes_the_folder() {
 }
 
 /// Without UIDPLUS the destroy falls back to a plain `EXPUNGE` once `UID
-/// SEARCH DELETED` shows no foreign UID marked. Its frames are judged
-/// against the set the batch marked, not the SEARCH answer: one frame for
-/// one marked UID wakes nothing even when the SEARCH came back empty (the
-/// UID was expunged elsewhere between the two commands), and a frame beyond
-/// the marked set is mail this command removed, which wakes the folder.
-/// The allowance is the marked set's size, not a fixed one frame.
+/// SEARCH DELETED` shows no foreign UID marked. Every acknowledged plain
+/// EXPUNGE wakes the folder: a message another client marked `\Deleted` in
+/// the window may have gone with ours, and the frame count cannot show it
+/// (another of ours may have vanished independently). A `UID SEARCH UID`
+/// probe then settles each target: gone is a success, still present (another
+/// client cleared its `\Deleted` in the window) is a concurrency conflict,
+/// and a failed probe leaves every target uncertain.
 #[tokio::test]
-async fn a_plain_expunge_fallback_wakes_on_frames_beyond_the_marked_set() {
+async fn a_plain_expunge_fallback_wakes_and_probes_each_target() {
     let one = &[3];
     let two = &[3, 4];
-    assert!(!destroy_wakes_on(one, Some("* SEARCH\r\n"), "* 3 EXPUNGE\r\n").await);
-    assert!(!destroy_wakes_on(one, Some("* SEARCH 3\r\n"), "* 3 EXPUNGE\r\n").await);
-    assert!(
-        destroy_wakes_on(
-            one,
-            Some("* SEARCH 3\r\n"),
-            "* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n"
-        )
-        .await
-    );
-    assert!(
-        !destroy_wakes_on(
-            two,
-            Some("* SEARCH 3 4\r\n"),
-            "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n"
-        )
-        .await
-    );
-    assert!(
-        destroy_wakes_on(
-            two,
-            Some("* SEARCH 3 4\r\n"),
-            "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n"
-        )
-        .await
-    );
+    let (outcomes, woke) = destroy_on(
+        one,
+        Some("* SEARCH 3\r\n"),
+        "* 3 EXPUNGE\r\n",
+        Some("* SEARCH\r\n"),
+    )
+    .await;
+    assert_eq!(outcomes, vec!["succeeded"]);
+    assert!(woke, "every plain EXPUNGE wakes the folder");
+
+    let (outcomes, woke) = destroy_on(
+        two,
+        Some("* SEARCH 3 4\r\n"),
+        "* 3 EXPUNGE\r\n",
+        Some("* SEARCH 4\r\n"),
+    )
+    .await;
+    assert_eq!(outcomes, vec!["succeeded", "conflict"]);
+    assert!(woke);
+
+    let (outcomes, _) = destroy_on(
+        two,
+        Some("* SEARCH 3 4\r\n"),
+        "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n",
+        None,
+    )
+    .await;
+    assert_eq!(outcomes, vec!["uncertain", "uncertain"]);
 }
 
 /// The no-MOVE fallback's intermediate STORE rows reach the account: a row
@@ -1081,19 +1084,24 @@ async fn move_fallback_wakes_on(untagged: &'static str, expunged: &'static str) 
 /// is answered with `untagged` before its tagged OK; reports whether INBOX
 /// was woken.
 async fn destroy_wakes(untagged: &'static str) -> bool {
-    destroy_wakes_on(&[3], None, untagged).await
+    let (outcomes, woke) = destroy_on(&[3], None, untagged, None).await;
+    assert_eq!(outcomes, vec!["succeeded"], "the destroy must succeed");
+    woke
 }
 
 /// Runs one destroy of INBOX `uids`. With `deleted` unset the server offers
 /// UIDPLUS and `UID EXPUNGE` is answered with `untagged`; with it set the
 /// server lacks UIDPLUS, the fallback's `UID SEARCH DELETED` is answered
-/// with `deleted` and its plain `EXPUNGE` with `untagged`. Asserts every UID
-/// was destroyed and reports whether INBOX was woken.
-async fn destroy_wakes_on(
+/// with `deleted`, its plain `EXPUNGE` with `untagged`, and the `UID SEARCH
+/// UID` probe after it with `probe` (`None`: a tagged NO). Reports each UID's
+/// outcome in submission order (`succeeded`, `conflict`, `uncertain` or
+/// `failed`) and whether INBOX was woken.
+async fn destroy_on(
     uids: &'static [u32],
     deleted: Option<&'static str>,
     untagged: &'static str,
-) -> bool {
+    probe: Option<&'static str>,
+) -> (Vec<&'static str>, bool) {
     use bifrost_types::{Account, ItemOutcome, SyncEvent};
     use futures::{FutureExt, StreamExt};
 
@@ -1142,6 +1150,18 @@ async fn destroy_wakes_on(
             &format!("{untagged}{} OK done\r\n", tag_of(&expunge)),
         )
         .await;
+        if deleted.is_some() {
+            let search = read_line(&mut server).await;
+            assert!(
+                search.contains(" UID SEARCH UID "),
+                "expected the removal probe, got {search}"
+            );
+            let answer = match probe {
+                Some(rows) => format!("{rows}{} OK done\r\n", tag_of(&search)),
+                None => format!("{} NO busy\r\n", tag_of(&search)),
+            };
+            respond(&mut server, &answer).await;
+        }
         server
     });
     let mut output = crate::account::mutate::mutation_stream(
@@ -1159,27 +1179,41 @@ async fn destroy_wakes_on(
         )),
         crate::account::mutate::MutationKind::Destroy,
     );
-    let mut succeeded = 0usize;
+    let mut outcomes = Vec::new();
     while let Some(event) = tokio::time::timeout(Duration::from_secs(5), output.next())
         .await
         .expect("stream must make progress")
     {
         if let SyncEvent::Batch(batch) = &event {
             for item in &batch.items {
-                assert!(
-                    matches!(item, ItemOutcome::Succeeded(_)),
-                    "the destroy must succeed: {batch:?}"
-                );
-                succeeded += 1;
+                outcomes.push(match item {
+                    ItemOutcome::Succeeded(_) => "succeeded",
+                    ItemOutcome::Uncertain(_) => "uncertain",
+                    ItemOutcome::Failed(failed)
+                        if matches!(
+                            failed.error.kind(),
+                            bifrost_types::AccountErrorKind::ConcurrencyConflict
+                        ) =>
+                    {
+                        "conflict"
+                    }
+                    ItemOutcome::Failed(failed)
+                        if bifrost_types::Application::from_leaf(&failed.error)
+                            == bifrost_types::Application::Uncertain =>
+                    {
+                        "uncertain"
+                    }
+                    _ => "failed",
+                });
             }
         }
         if matches!(event, SyncEvent::Done(_)) {
             break;
         }
     }
-    assert_eq!(succeeded, uids.len(), "one success per destroyed UID");
+    assert_eq!(outcomes.len(), uids.len(), "one outcome per destroyed UID");
     let _server = script.await.unwrap();
-    match wakes.next().now_or_never() {
+    let woke = match wakes.next().now_or_never() {
         None => false,
         Some(scope) => {
             assert_eq!(
@@ -1190,7 +1224,8 @@ async fn destroy_wakes_on(
             );
             true
         }
-    }
+    };
+    (outcomes, woke)
 }
 
 /// Runs one flag mutation on INBOX UID 3 whose STORE is answered with

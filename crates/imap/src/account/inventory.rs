@@ -715,8 +715,10 @@ async fn walk_held(
             .connection()
             .uid_fetch(operand.as_sequence_set(), attrs, account.command_timeout())
             .await?;
-        // An out-of-request row does not wake the folder here: an inventory
-        // walk is itself establishing the folder, and the changes pass that
+        // An out-of-request row never reaches this fold: the buffered FETCH
+        // declines it when read and the driver publishes it as evidence, a
+        // (rate-limited) wake of this folder. The walk does not observe it
+        // itself: it is establishing the folder, and the changes pass that
         // follows from its cursor is the reader of that change.
         let mut rows =
             super::get::merge_requested_fetches(fetches, group, |_, _| Ok::<(), crate::Error>(()))

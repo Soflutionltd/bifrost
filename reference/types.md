@@ -286,7 +286,10 @@ the false-direction capability contract tests remain necessary.
 
 The mapping is deliberately not a method/field/operation bijection. `Send`
 checks ordinary sending only; `send_as` can be true while `send_message` is
-false. `scheduled_send` gates two scheduling methods and a request field;
+false. `scheduled_send` gates only the `SendRequest::scheduled` request field:
+the doors over a send already queued (`cancel_scheduled_send`,
+`reschedule_send`, `scheduled_sends_list`) answer for the account that queued
+it and map to no flag, so `gate` refuses them and they are called directly;
 `directory_enumerate` gates the empty-query path of directory search. Required
 Account method declarations, composing convenience defaults and operation
 variants therefore remain explicit rather than generating default refusals
@@ -1144,7 +1147,19 @@ carried as its end otherwise. The writers convert from the clock the caller's
 start names to the clock the provider writes the start in
 (`SeriesClock::rekey`), which differs only for a zoneless explicit-offset
 start that a provider writes in UTC, and spell the result with `TZID=`, a `Z`,
-or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs.
+or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs. The RRULE text cannot be
+rekeyed that way (`BYDAY=MO` from Monday `00:30+01:00`, written beside Sunday
+`23:30Z`, would generate Monday nights), so the writers refuse, as
+`Unsupported`, a rule `rule_survives_rekey` does not PROVE expands alike on the
+written clock (`RecurrenceRule::expands_alike_after_shift` states the proof;
+unproven is refused, not proven wrong), and a start-only edit that moves such a
+start off its stored clock while keeping a stored rule that is not proven
+alike. The caller sends the start with its zone, or the start and rule
+restated in UTC. `recurrence_id` is read-side identity: no create writes it (a
+created event is standalone, so a copied occurrence row becomes its own event).
+A CalDAV resource holding only overrides is keyed on the one basis they all
+state (one clock, one value type); overrides stating different bases fail the
+resource, as an unkeyable one does.
 
 A value that cannot be put on the series clock is dropped and
 `EventRecurrence::incomplete` is set, as it is when two explicit keys name one
@@ -1153,11 +1168,17 @@ the date lists are then partial and the source is authoritative, and
 `RangeWindow::admits` keeps such a series rather than prune it on a master that
 may have lost the very RDATE that put it in the window. Nothing is guessed.
 
-One accepted limit: Graph's EWS public-folder lane reads `CalendarView`, which
+Accepted limits. Graph's EWS public-folder lane reads `CalendarView`, which
 returns expanded rows and never a master, and nothing on an EXCEPTION row names
 its series' zone. An exception is keyed on its own `StartTimeZone`, which is the
 series zone unless the exception was moved to another zone; for that rare
-exception the key is on the exception's clock, not the series'. A consumer expanding `rrule` must match generated slots against keys
+exception the key is on the exception's clock, not the series'. A second: a
+JMAP split-off instance carries only its own `showWithoutTime`, and a midnight
+`recurrenceId` is typed by it (a date when the row is all-day), so a split-off
+whose all-day mode differs from its series' gets the other key type than the
+master's slot; `recurrenceIdTimeZone` does not settle the series mode, and the
+projection does not fetch the base event. Dropping every midnight key instead
+would unmatch the common all-day split-off. A consumer expanding `rrule` must match generated slots against keys
 on the same clock. The module also owns the strict RFC 5545 duration split
 (`RfcDuration`: nominal days, exact time, a canonical `Display`) and
 `zoned_end`, which counts days from the RESOLVED start. Zone lookup and

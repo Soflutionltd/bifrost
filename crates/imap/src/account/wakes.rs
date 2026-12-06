@@ -112,8 +112,11 @@ impl ScopeWakes {
     }
 
     /// Take the pending flag checks of `folder` under `uidvalidity` for one
-    /// Basic pass. Checks recorded while the pass runs stay pending; the
-    /// taken ones return unless the pass reports them spent.
+    /// changes pass, before its SELECT is sent and under the cursor's
+    /// UIDVALIDITY (a pass whose SELECT reports another fails, and the drop
+    /// restores them). Checks recorded from then on stay pending, so a check
+    /// taken is one the SELECT's snapshot can describe; the taken ones return
+    /// unless the pass reports them spent.
     pub(crate) fn take_flag_checks(
         self: &Arc<Self>,
         folder: &MailboxName,
@@ -229,6 +232,15 @@ impl crate::connection::evidence::EvidenceSink for ScopeWakes {
         }
         ScopeWakes::observed(self, folder);
     }
+
+    fn observed_all(&self, folder: &MailboxName, uidvalidity: Option<u32>, uids: &[u32]) {
+        if let Some(uidvalidity) = uidvalidity {
+            for uid in uids {
+                self.flag_check(folder, uidvalidity, *uid);
+            }
+        }
+        ScopeWakes::observed(self, folder);
+    }
 }
 
 /// A Basic pass's share of the pending flag checks. Dropped unspent (the pass
@@ -251,6 +263,17 @@ impl FlagChecks {
     /// drops the stream later loses the hint and keeps ordinary polling.
     pub(crate) fn spend(mut self) {
         self.spent = true;
+    }
+
+    /// A MODSEQ pass completed: spend only the checks whose UID it reported
+    /// as `Updated` or proved removed, and return the rest to the pending
+    /// set. A replay's HIGHESTMODSEQ does not prove it covered a change
+    /// another session saw (RFC 7162 lets a FETCH MODSEQ run ahead of the
+    /// tagged HIGHESTMODSEQ), and the check is the only trace a later Basic
+    /// pass (after a NOMODSEQ downgrade) would have of it. The return is the
+    /// same bounded union as an unspent drop.
+    pub(crate) fn spend_covered(mut self, covered: impl Fn(u32) -> bool) {
+        self.uids.retain(|uid| !covered(*uid));
     }
 }
 

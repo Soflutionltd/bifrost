@@ -281,6 +281,16 @@ async fn draft_discard_on_a_bare_server_retries_a_failed_post_send_discard() {
             &format!("* 1 EXPUNGE\r\n{} OK expunged\r\n", tag_of(&line)),
         )
         .await;
+        let line = read_line(&mut server).await;
+        assert!(
+            line.contains("UID SEARCH UID 1"),
+            "expected the removal probe, got {line}"
+        );
+        respond(
+            &mut server,
+            &format!("* SEARCH\r\n{} OK searched\r\n", tag_of(&line)),
+        )
+        .await;
         server
     });
     let draft = crate::account::encode_object_id(
