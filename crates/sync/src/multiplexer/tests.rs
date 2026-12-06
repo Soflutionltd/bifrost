@@ -288,13 +288,6 @@ async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
     );
 }
 
-/// A lag destroys batches whose checkpoints are already registered
-/// as expected. If the receiver only warned, those registrations
-/// would gate `pause` / `checkpoint_now` forever: surfacing the loss
-/// would have converted it into a permanent hang.
-/// `try_recv` shares the lag path, so it must abandon too - a
-/// polling consumer that never calls `recv` would otherwise wedge
-/// the boundary exactly as the awaiting one used to.
 pub(super) fn track(tokens: &ScopeTokens, scope: &CursorScope) -> ScopeTokenGeneration {
     let generation = ScopeTokenGeneration::mint();
     tokens.lock().expect("poisoned").insert(

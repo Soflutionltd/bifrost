@@ -59,7 +59,7 @@ use crate::cursor::CursorRegistry;
 use crate::cursor::PendingCoverage;
 #[cfg(test)]
 use crate::cursor::store::CheckpointTransition;
-use crate::cursor::store::{DynCheckpointStore, InMemoryCheckpointStore};
+use crate::cursor::store::DynCheckpointStore;
 use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent};
 use crate::error::Error;
 use crate::multiplexer::{Multiplexer, MultiplexerHandle};
@@ -220,17 +220,17 @@ impl std::fmt::Debug for SyncEngine {
 /// account is attached.
 pub struct SyncEngineBuilder {
     config: EngineConfig,
-    checkpoints: Option<Arc<DynCheckpointStore>>,
+    checkpoints: Arc<DynCheckpointStore>,
     bandwidth_meter: Option<Arc<bifrost_net::BandwidthMeter>>,
     bandwidth_registry: Option<Arc<bifrost_net::BandwidthRegistry>>,
 }
 
 impl SyncEngineBuilder {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(checkpoints: Arc<DynCheckpointStore>) -> Self {
         Self {
             config: EngineConfig::default(),
-            checkpoints: None,
+            checkpoints,
             bandwidth_meter: None,
             bandwidth_registry: None,
         }
@@ -245,12 +245,6 @@ impl SyncEngineBuilder {
     #[must_use]
     pub fn config(mut self, config: EngineConfig) -> Self {
         self.config = config;
-        self
-    }
-
-    #[must_use]
-    pub fn checkpoints(mut self, store: Arc<DynCheckpointStore>) -> Self {
-        self.checkpoints = Some(store);
         self
     }
 
@@ -275,9 +269,6 @@ impl SyncEngineBuilder {
 
     pub fn build(self) -> Result<SyncEngine, Error> {
         self.config.budget.validate()?;
-        let checkpoints = self
-            .checkpoints
-            .unwrap_or_else(|| Arc::new(InMemoryCheckpointStore::new()));
         let budget_gate = BudgetGate::new(self.config.budget);
         let scheduler = Scheduler::with_lane_capacity(
             self.config.scheduler,
@@ -286,7 +277,7 @@ impl SyncEngineBuilder {
         );
         Ok(SyncEngine {
             config: self.config,
-            checkpoints,
+            checkpoints: self.checkpoints,
             accounts: DashMap::new(),
             backfill_registry: Arc::new(BackfillRegistry::new()),
             sink: Arc::new(InvalidationSinkInner::new()),
@@ -298,12 +289,6 @@ impl SyncEngineBuilder {
             throttles: Arc::new(crate::throttle::ThrottleBucket::new()),
             push_admissions: DashMap::new(),
         })
-    }
-}
-
-impl Default for SyncEngineBuilder {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -1079,9 +1064,11 @@ impl SyncEngine {
         self
     }
 
+    /// Select the store that will hold sync progress. Users expect that
+    /// progress to survive restarts, so in-memory storage is an explicit choice.
     #[must_use]
-    pub fn builder() -> SyncEngineBuilder {
-        SyncEngineBuilder::new()
+    pub fn builder(checkpoints: Arc<DynCheckpointStore>) -> SyncEngineBuilder {
+        SyncEngineBuilder::new(checkpoints)
     }
 
     fn slot(&self, account_id: &AccountId) -> Result<Arc<AccountSlot>, Error> {

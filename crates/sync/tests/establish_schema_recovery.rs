@@ -21,8 +21,7 @@ async fn attach_heals_an_undecodable_cursor_instead_of_failing() {
     let established = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(AtomicUsize::new(0));
 
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(
@@ -119,8 +118,7 @@ async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
         .put_ledger(&account_id, fence, ledger)
         .await
         .expect("seed ledger");
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(
@@ -218,7 +216,9 @@ async fn a_deferred_inventory_that_raises_schema_incompatible_is_established_aft
         }
     }));
     let id = AccountId("deferred-schema".into());
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     engine
         .attach(
             id.clone(),

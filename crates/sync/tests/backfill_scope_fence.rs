@@ -160,9 +160,8 @@ async fn a_reset_between_partitions_stops_the_walk_it_invalidated() {
     };
 
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
             .config(config)
-            .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
             .build()
             .expect("engine config is valid"),
     );

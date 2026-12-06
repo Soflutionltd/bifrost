@@ -108,7 +108,7 @@ async fn attach_with_downgrade(label: &str, error: AccountError) -> Staged {
         inner: StubFactory::queue(vec![Arc::clone(&first), Arc::clone(&replacement)]),
         opens: Arc::clone(&opens),
     });
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     engine
@@ -245,8 +245,7 @@ async fn an_exhausted_downgrade_restart_pauses_without_deleting_the_scope_cursor
         opens: Arc::clone(&opens),
     });
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     engine

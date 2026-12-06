@@ -42,8 +42,7 @@ async fn detach_drops_push_records_so_a_reattach_cannot_reuse_dead_handles() {
         lifecycle_calls: Arc::new(Mutex::new(Vec::new())),
         opens: AtomicUsize::new(0),
     });
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::new(InMemoryCheckpointStore::new()) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = Arc::clone(&factory) as Arc<dyn AccountFactory>;
@@ -106,8 +105,7 @@ async fn detach_with_teardown_tears_push_subscriptions_down_before_detaching() {
         lifecycle_calls: Arc::new(Mutex::new(Vec::new())),
         opens: AtomicUsize::new(0),
     });
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::new(InMemoryCheckpointStore::new()) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = Arc::clone(&factory) as Arc<dyn AccountFactory>;
@@ -156,7 +154,7 @@ async fn failed_push_unsubscribe_is_reported_and_the_handle_is_retryable() {
         lifecycle_calls: Arc::new(Mutex::new(Vec::new())),
         opens: AtomicUsize::new(0),
     });
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = factory;
@@ -221,8 +219,7 @@ async fn correlated_teardown_failure_retains_both_sides_for_retry() {
         opens: AtomicUsize::new(0),
     });
     let store = Arc::new(InMemoryCheckpointStore::new());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = factory;

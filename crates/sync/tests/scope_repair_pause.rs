@@ -134,8 +134,7 @@ async fn a_declined_repair_leaves_the_scope(label: &str, error: fn() -> AccountE
     // the reopen lock only while it waits for its provider call, and that
     // wait is bounded by `detach_timeout`.
     let engine = Arc::new(
-        SyncEngine::builder()
-            .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
             .config(bifrost_sync::EngineConfig {
                 detach_timeout: Duration::from_secs(3600),
                 ..bifrost_sync::EngineConfig::default()
@@ -226,8 +225,7 @@ async fn a_pause_landing_mid_repair_waits_for_it_instead_of_stranding_the_scope(
     let account = Arc::new(account);
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let control = engine

@@ -33,8 +33,7 @@ async fn deferred_inventory_waits_again_when_its_first_subscriber_leaves() {
     let calls = Arc::clone(&account.inventory_calls);
     let id = AccountId("deferred-late-reader".into());
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine");
     engine

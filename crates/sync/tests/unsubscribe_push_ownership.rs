@@ -50,7 +50,11 @@ async fn a_dropped_unsubscribe_still_deletes_every_taken_subscription() {
         push_log: Arc::clone(&log),
         ..StubAccount::new(inbox())
     });
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&account)]));
     engine.attach(id.clone(), factory).await.expect("attach");
     engine

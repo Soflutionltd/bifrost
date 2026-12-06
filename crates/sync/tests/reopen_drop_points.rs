@@ -86,8 +86,7 @@ async fn row_disappears(store: &InMemoryCheckpointStore, id: &AccountId, scope: 
 }
 
 async fn engine_over(store: &Arc<InMemoryCheckpointStore>) -> SyncEngine {
-    SyncEngine::builder()
-        .checkpoints(Arc::clone(store) as Arc<dyn CheckpointStore>)
+    SyncEngine::builder(Arc::clone(store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine")
 }

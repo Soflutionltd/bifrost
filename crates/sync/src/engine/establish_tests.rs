@@ -11,7 +11,9 @@ use std::sync::Arc;
 const SCOPE: CursorScope = CursorScope::Type(ObjectType::Email);
 
 async fn attach(account: common::StubAccount) -> (SyncEngine, Arc<AccountSlot>, AccountId) {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId("establish".into());
     engine
         .attach(

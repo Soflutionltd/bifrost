@@ -71,7 +71,11 @@ async fn a_reattach_racing_detach_closes_its_replacement_instead_of_leaking_it()
         release: Arc::new(tokio::sync::Notify::new()),
     });
 
-    let engine = Arc::new(bifrost_sync::SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        bifrost_sync::SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("reopen-detach-race".into());
     engine
         .attach(
@@ -175,7 +179,11 @@ async fn a_detach_landing_inside_a_reattach_swap_closes_each_account_once() {
         opens: std::sync::atomic::AtomicUsize::new(0),
     });
 
-    let engine = Arc::new(bifrost_sync::SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        bifrost_sync::SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("detach-inside-swap".into());
     engine
         .attach(
@@ -251,7 +259,11 @@ async fn a_reattach_outlasting_detach_refuses_its_cutover_and_closes_its_replace
         opens: std::sync::atomic::AtomicUsize::new(0),
     });
 
-    let engine = Arc::new(bifrost_sync::SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        bifrost_sync::SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("reattach-outlasts-detach".into());
     engine
         .attach(

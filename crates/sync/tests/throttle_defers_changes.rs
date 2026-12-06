@@ -110,7 +110,7 @@ fn engine() -> Arc<SyncEngine> {
         ..EngineConfig::default()
     };
     Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine config is valid"),

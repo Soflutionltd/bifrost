@@ -134,8 +134,7 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
     let stub = Arc::new(stub);
 
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> =

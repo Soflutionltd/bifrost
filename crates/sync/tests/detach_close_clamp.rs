@@ -25,9 +25,8 @@ use bifrost_sync::{CheckpointStore, EngineConfig, InMemoryCheckpointStore, SyncE
 use bifrost_types::{AccountFactory, AccountId, CursorScope};
 
 async fn attach(account_id: &AccountId, stub: Arc<common::StubAccount>) -> SyncEngine {
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::default()))
         .config(EngineConfig::default())
-        .checkpoints(Arc::new(InMemoryCheckpointStore::default()) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(common::StubFactory::queue(vec![stub]));
@@ -492,9 +491,8 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     let store = Arc::new(StallingAckStore::new(Arc::clone(&store_gate)));
     let entered = Arc::clone(&store.entered);
     let released = Arc::clone(&store.released);
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .config(EngineConfig::default())
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine config is valid");
     let factory: Arc<dyn AccountFactory> =
@@ -702,8 +700,7 @@ async fn detached_backend_work_cannot_overwrite_a_successor_checkpoint() {
     let (done, finished) = tokio::sync::oneshot::channel();
     *store.detached_result.lock().expect("result lock") = Some(done);
     let engine = Arc::new(
-        SyncEngine::builder()
-            .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
             .build()
             .expect("engine"),
     );
@@ -736,8 +733,7 @@ async fn detached_backend_work_cannot_overwrite_a_successor_checkpoint() {
         "the ack did not drain"
     );
 
-    let successor = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let successor = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("successor engine");
     let replacement = Arc::new(common::StubAccount::new(vec![scope.clone()]));

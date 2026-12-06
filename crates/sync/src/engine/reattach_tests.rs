@@ -74,7 +74,7 @@ impl Fixture {
         config: crate::EngineConfig,
         cursors: impl IntoIterator<Item = bifrost_types::ChangeCursor>,
     ) -> Self {
-        let engine = SyncEngine::builder()
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine");
@@ -2409,7 +2409,9 @@ async fn deferred_attach_capacity_wait_preserves_resume_and_serves_its_sibling()
         Arc::new(move |scope| scope == &waiting && !available.load(Ordering::SeqCst))
     });
     let account = Arc::new(account);
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId("capacity-resume".into());
     let saved = common::cursor_for(&waiting, b"saved");
     let fence = engine
@@ -3143,13 +3145,12 @@ async fn a_refused_purge_at_a_reattach_stages_only_its_own_folder() {
         Arc::new(account)
     };
     let next = walking(vec![blocked.clone(), sibling.clone()]);
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::new(RefusingDeleteStore {
-            inner: Arc::clone(&inner),
-            fail: Arc::clone(&fail),
-        }))
-        .build()
-        .expect("engine");
+    let engine = SyncEngine::builder(Arc::new(RefusingDeleteStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::clone(&fail),
+    }))
+    .build()
+    .expect("engine");
     engine
         .attach(
             id.clone(),

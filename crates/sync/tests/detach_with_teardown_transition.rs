@@ -63,7 +63,11 @@ async fn a_detach_racing_a_parked_teardown_finds_the_slot_already_claimed() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *old.push_unsubscribe_park.lock().expect("park lock") = Some(Arc::clone(&gate));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let first: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&old)]));
     engine.attach(id.clone(), first).await.expect("attach");
     engine
@@ -119,7 +123,9 @@ async fn a_panicking_provider_close_still_releases_the_id() {
     let id = AccountId("close-panics".into());
     let mut panicking = StubAccount::new(inbox());
     panicking.lanes.lifecycle.close = Some(Arc::new(|| panic!("provider close panicked")));
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let first: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::new(panicking)]));
     engine.attach(id.clone(), first).await.expect("attach");
 

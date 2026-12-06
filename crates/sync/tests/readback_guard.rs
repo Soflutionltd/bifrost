@@ -1239,7 +1239,11 @@ fn vendor() -> IdempotencyVendor {
 #[tokio::test(start_paused = true)]
 async fn paused_campaign_resumes_once_without_losing_retry_accounting() {
     let state = Arc::new(CampaignState::default());
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("mutation-boundary".into());
     let control = engine
         .attach(
@@ -1294,7 +1298,7 @@ async fn retry_queue_cap_bounds_a_resubmission_without_losing_the_excess() {
     let mut config = bifrost_sync::EngineConfig::default();
     config.mutation.retry_queue_cap = 2;
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine"),
@@ -1353,7 +1357,9 @@ async fn retry_queue_cap_bounds_a_resubmission_without_losing_the_excess() {
 async fn per_item_engine_block_accounts_for_unseen_campaign_ids() {
     let state = Arc::new(CampaignState::default());
     state.engine_block_first.store(true, Ordering::SeqCst);
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let account_id = AccountId("per-item-engine-block".into());
     engine
         .attach(
@@ -1418,7 +1424,11 @@ async fn a_pause_completes_while_campaign_directives_back_up_the_reopen_channel(
     const TARGETS: usize = 24;
     let state = Arc::new(CampaignState::default());
     state.directive_flood_first.store(true, Ordering::SeqCst);
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("directive-flood".into());
     let opens = Arc::new(AtomicUsize::new(0));
     let control = engine
@@ -1503,7 +1513,9 @@ async fn a_campaigns_scope_directives_are_declined_after_its_account_restart() {
     const TARGETS: usize = 8;
     let state = Arc::new(CampaignState::default());
     state.directive_flood_first.store(true, Ordering::SeqCst);
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let account_id = AccountId("stamped-campaign".into());
     let opens = Arc::new(AtomicUsize::new(0));
     engine
@@ -1584,7 +1596,9 @@ async fn an_engine_directive_leaves_a_sibling_read_back_alone() {
         flag_table: std::collections::HashMap::from([(ObjectId("two".into()), set(&["\\Seen"]))]),
         campaign: Some(Arc::clone(&state)),
     });
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let account_id = AccountId("engine-block-beside-readback".into());
     engine
         .attach(account_id.clone(), Arc::new(FlagsFactory(account)))
@@ -1628,7 +1642,9 @@ async fn an_engine_directive_leaves_a_sibling_read_back_alone() {
 async fn a_per_item_retry_delays_the_resubmission() {
     let state = Arc::new(CampaignState::default());
     state.per_item_retry_then_done.store(true, Ordering::SeqCst);
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let account_id = AccountId("per-item-retry-delay".into());
     engine
         .attach(
@@ -1676,7 +1692,9 @@ async fn a_campaign_waits_for_a_budget_its_targets_declare() {
     // This remains a single-cohort case: every target declares the held
     // budget. Splitting campaigns must not bypass a hold on that cohort.
     let budget = bifrost_types::ThrottleBudget::new("test|mailbox:shared@example.com");
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
 
     let loud = Arc::new(CampaignState::default());
     loud.per_item_retry_then_done.store(true, Ordering::SeqCst);
@@ -1763,7 +1781,7 @@ async fn mutation_campaigns_use_engine_admission_on_the_real_path() {
         ..bifrost_sync::EngineConfig::default()
     };
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine"),
@@ -1833,7 +1851,7 @@ async fn a_read_back_holds_admission_against_a_second_campaign() {
         ..bifrost_sync::EngineConfig::default()
     };
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine"),
@@ -1892,7 +1910,11 @@ async fn a_read_back_holds_admission_against_a_second_campaign() {
 #[tokio::test(start_paused = true)]
 async fn detach_abandons_a_parked_campaign() {
     let state = Arc::new(CampaignState::default());
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let account_id = AccountId("mutation-shutdown".into());
     let control = engine
         .attach(
@@ -1945,7 +1967,7 @@ async fn cohort_engine(state: &Arc<CampaignState>, cap: usize) -> (Arc<SyncEngin
     let mut config = bifrost_sync::EngineConfig::default();
     config.mutation.retry_queue_cap = cap;
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .config(config)
             .build()
             .expect("engine"),
@@ -2493,7 +2515,12 @@ async fn reassert_engine(
         ..Default::default()
     };
     config.mutation.retry_queue_cap = cap;
-    let engine = Arc::new(SyncEngine::builder().config(config).build().unwrap());
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .config(config)
+            .build()
+            .unwrap(),
+    );
     let id = AccountId("reassert".into());
     let mut accounts = vec![Arc::new(ReassertAccount::new(Arc::clone(state), declared))];
     if let Some(declaration) = replacement {

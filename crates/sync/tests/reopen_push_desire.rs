@@ -51,7 +51,9 @@ fn subscribed_on(label: &str) -> (String, Vec<CursorScope>) {
 }
 
 async fn attached(id: &AccountId, accounts: Vec<Arc<StubAccount>>) -> SyncEngine {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(accounts));
     engine.attach(id.clone(), factory).await.expect("attach");
     engine
@@ -306,7 +308,9 @@ async fn attached_with_subscriptions(
     accounts: Vec<Arc<StubAccount>>,
     subscriptions: usize,
 ) -> SyncEngine {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(accounts));
     engine.attach(id.clone(), factory).await.expect("attach");
     for _ in 0..subscriptions {
@@ -614,7 +618,9 @@ async fn a_reattach_dropped_between_two_replacement_subscribes_retires_both() {
     let second_ask = parked_forever();
     *replacement.push_subscribe_park.lock().expect("park lock") =
         Some((1, Arc::clone(&second_ask)));
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
         Arc::new(old),
         Arc::clone(&replacement),

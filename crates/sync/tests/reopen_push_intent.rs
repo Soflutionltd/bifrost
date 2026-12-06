@@ -57,7 +57,9 @@ fn asked(asks: &Asks, label: &str) -> Vec<Vec<CursorScope>> {
 }
 
 async fn attached(id: &AccountId, accounts: Vec<Arc<StubAccount>>) -> SyncEngine {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(accounts));
     engine.attach(id.clone(), factory).await.expect("attach");
     engine

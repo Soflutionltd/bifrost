@@ -8,20 +8,12 @@
 //! `bifrost-sync` is the engine that drives `bifrost-types::Account`
 //! implementations.
 //!
-//! Three layers (see `reference/jmap.md`, `reference/imap.md` for
-//! per-protocol detail):
+//! Protocol crates implement the account interfaces in `bifrost-types`.
+//! Consumers supply an `Arc<dyn AccountFactory>` per account. The engine
+//! owns account lifecycle, scheduling, change delivery, backfill, push
+//! reconciliation, and mutation processing.
 //!
-//! - `bifrost-net` (sibling) - shared transport.
-//! - `bifrost-{jmap,imap,gmail,graph,smtp}` (sibling) - per-protocol
-//!   wire primitives.
-//! - `bifrost-sync` (this crate) - scheduler, multiplexer, backfill,
-//!   push reconciliation, mutation pipeline, checkpoint envelope,
-//!   cancellation, observability.
-//!
-//! Compile-time clean: the engine depends only on `bifrost-types`. Any
-//! protocol crate is opaque to the engine; consumers wire one
-//! `Arc<dyn AccountFactory>` per account and the engine owns the
-//! lifecycle.
+//! The engine uses `bifrost-net` for shared bandwidth controls.
 
 #![forbid(unsafe_code)]
 

@@ -1244,7 +1244,9 @@ mod tests {
     #[tokio::test]
     async fn retained_direct_stream_does_not_keep_detached_slot_alive() {
         let account = Arc::new(crate::test_common::StubAccount::new(Vec::new()));
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let account_id = AccountId("retained-stream".into());
         let factory = Arc::new(crate::test_common::StubFactory::queue(vec![account]));
         engine
@@ -1273,7 +1275,9 @@ mod tests {
     #[tokio::test]
     async fn event_delete_forwards_account_error() {
         let account = Arc::new(crate::test_common::StubAccount::new(Vec::new()));
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let account_id = AccountId("event-delete".to_owned());
         let factory = Arc::new(crate::test_common::StubFactory::queue(vec![Arc::clone(
             &account,

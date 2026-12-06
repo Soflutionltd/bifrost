@@ -42,8 +42,7 @@ async fn reattach_refreshes_topology_subscriptions_and_lifecycle_handle() {
         opens: AtomicUsize::new(0),
     });
     let store = Arc::new(InMemoryCheckpointStore::new());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = Arc::clone(&factory) as Arc<dyn AccountFactory>;
@@ -138,7 +137,7 @@ async fn reattach_waits_for_resume_without_opening_during_pause() {
         Arc::clone(&established),
         Arc::clone(&closed),
     ));
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let control = engine
@@ -258,7 +257,7 @@ async fn pause_cannot_report_quiescence_while_a_replacement_is_mid_open() {
         release: Arc::clone(&release),
     });
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
             .build()
             .expect("default engine config is valid"),
     );
@@ -367,7 +366,7 @@ async fn open_skips_surface_on_attach_and_reattach_replaces_them() {
         established: Arc::new(Mutex::new(Vec::new())),
         closed: Arc::new(AtomicUsize::new(0)),
     });
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
 

@@ -143,7 +143,9 @@ async fn attach(
     crate::ChangesReceiver,
 ) {
     let slot_cell = Arc::new(std::sync::OnceLock::new());
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId(label.into());
     let factory = Scripted {
         first: std::sync::Mutex::new(Some(Arc::new(common::StubAccount::new(vec![

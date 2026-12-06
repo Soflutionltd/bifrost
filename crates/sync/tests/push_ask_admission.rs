@@ -102,7 +102,11 @@ async fn an_unanswered_ask_holds_off_the_next_attachment_of_the_same_id() {
     *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
     let later = Arc::new(pushing("later", &log));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
     engine.attach(id.clone(), factory).await.expect("attach");
     let stalled = engine.subscribe_push(&id, &inbox()).await;
@@ -183,7 +187,11 @@ async fn a_retry_inside_a_refusals_hold_is_told_to_wait() {
             Box::pin(async { Err(budget_refusal(60)) })
         }));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::new(account)]));
     engine.attach(id.clone(), factory).await.expect("attach");
 
@@ -236,7 +244,11 @@ async fn a_refusal_after_detach_holds_off_the_next_attachment() {
         }));
     let later = Arc::new(pushing("later", &log));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::new(first)]));
     engine.attach(id.clone(), factory).await.expect("attach");
     let stalled = engine.subscribe_push(&id, &inbox()).await;

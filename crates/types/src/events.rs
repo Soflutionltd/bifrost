@@ -913,9 +913,7 @@ pub enum HintPayload {
 
 /// Scheduling priority on the four-lane scheduler.
 ///
-/// `#[repr(u8)]` so the discriminant is stable for `AtomicU8`
-/// storage in hot per-request paths (see `bifrost-net`'s
-/// `AccountNet`).
+/// The explicit discriminants keep the numeric representation stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]

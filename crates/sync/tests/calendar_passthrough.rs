@@ -517,7 +517,9 @@ impl AccountFactory for Factory {
 #[tokio::test]
 async fn calendar_pages_preserve_loss_and_announce_only_degraded_pages() {
     for degraded in [false, true] {
-        let engine = SyncEngine::builder().build().unwrap();
+        let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .unwrap();
         let id = AccountId("calendar-pages".into());
         let account = Arc::new(CalendarAccount {
             inner: common::StubAccount::new(Vec::new()),
@@ -574,7 +576,9 @@ async fn calendar_pages_preserve_loss_and_announce_only_degraded_pages() {
 
 #[tokio::test]
 async fn calendar_rsvp_forwards_present_and_absent_versions() {
-    let engine = SyncEngine::builder().build().unwrap();
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .unwrap();
     let id = AccountId("calendar-rsvp".into());
     let account = Arc::new(CalendarAccount {
         inner: common::StubAccount::new(Vec::new()),

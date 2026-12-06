@@ -114,7 +114,9 @@ mod tests {
 
     #[tokio::test]
     async fn maintenance_is_counted_until_pause_reaches_quiescence() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("maintenance".into());
         let control = engine
             .attach(
@@ -147,7 +149,9 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_boundary_refuses_new_maintenance() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("maintenance-checkpoint".into());
         engine
             .attach(
@@ -176,7 +180,9 @@ mod tests {
 
     #[tokio::test]
     async fn caller_driven_repair_waits_out_a_checkpoint_barrier() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("maintenance-wait".into());
         engine
             .attach(
@@ -224,7 +230,9 @@ mod tests {
     /// was refused as "lane full" while the dispatcher slept on the budget.
     #[tokio::test]
     async fn a_boundary_change_frees_the_queued_admission_slot() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("maintenance-admission".into());
         engine
             .attach(

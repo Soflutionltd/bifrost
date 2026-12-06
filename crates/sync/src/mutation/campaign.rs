@@ -1911,7 +1911,9 @@ mod campaign_tests {
             (vec!["requested", "requested"], 1),
             (vec![], 0),
         ] {
-            let engine = SyncEngine::builder().build().expect("engine");
+            let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+                .build()
+                .expect("engine");
             let id = AccountId("outcome-contract".into());
             let stub = crate::test_common::StubAccount::new(Vec::new());
             let mut script = answers
@@ -1967,7 +1969,9 @@ mod campaign_tests {
 
     #[tokio::test]
     async fn a_target_selected_twice_is_submitted_and_answered_once() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("duplicate-input".into());
         let stub = crate::test_common::StubAccount::new(Vec::new());
         // One answer only: if the duplicate reached the provider, the round
@@ -2297,7 +2301,9 @@ mod campaign_tests {
 
     #[tokio::test]
     async fn caller_conflict_is_preserved_instead_of_read_back_as_success() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("caller-conflict".into());
         let mut stub = crate::test_common::StubAccount::new(Vec::new());
         stub.versioned_flags_error = Some(

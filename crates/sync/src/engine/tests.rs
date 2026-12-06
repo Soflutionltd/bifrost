@@ -4204,7 +4204,11 @@ async fn the_detach_race_cleanup_bumps_the_push_topology_after_its_delete() {
     *account.push_unsubscribe_park.lock().expect("park lock") = Some(Arc::clone(&unsubscribe_gate));
 
     let id = AccountId("detach-race-topology".into());
-    let engine = Arc::new(super::SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        super::SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     engine
         .attach(
             id.clone(),
@@ -4288,7 +4292,7 @@ async fn the_orphan_timer_bumps_the_push_topology_only_after_a_confirmed_delete(
         ..StubAccount::new(scopes.clone())
     });
     let id = AccountId("orphan-timer-topology".into());
-    let engine = super::SyncEngine::builder()
+    let engine = super::SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
         .config(crate::EngineConfig {
             push: crate::PushConfig {
                 orphan_teardown_retry_interval: Some(INTERVAL),

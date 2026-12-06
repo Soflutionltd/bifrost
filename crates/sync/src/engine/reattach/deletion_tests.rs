@@ -20,7 +20,9 @@ async fn turns() {
 async fn attached(
     accounts: Vec<Arc<common::StubAccount>>,
 ) -> (SyncEngine, AccountId, Arc<AccountSlot>) {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId("deleted-during-reopen".into());
     engine
         .attach(id.clone(), Arc::new(common::StubFactory::queue(accounts)))
@@ -402,14 +404,13 @@ async fn a_stalled_store_bounds_a_reattach_insert_and_its_rollback() {
     let fresh = folder("fresh");
     let stall = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::new(StallingStore {
-            inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
-            stall: Arc::clone(&stall),
-            release: Arc::clone(&release),
-        }))
-        .build()
-        .expect("engine");
+    let engine = SyncEngine::builder(Arc::new(StallingStore {
+        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+        stall: Arc::clone(&stall),
+        release: Arc::clone(&release),
+    }))
+    .build()
+    .expect("engine");
     let id = AccountId("stalled-store".into());
     engine
         .attach(

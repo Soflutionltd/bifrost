@@ -82,7 +82,11 @@ async fn a_subscription_answered_after_detach_is_torn_down_not_inherited() {
     *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
     let later = pushing("later", &log);
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
     engine.attach(id.clone(), factory).await.expect("attach");
 
@@ -151,7 +155,11 @@ async fn a_departure_reports_an_unanswered_subscribe_as_unconfirmed() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
     engine.attach(id.clone(), factory).await.expect("attach");
 
@@ -206,7 +214,11 @@ async fn a_refused_compensating_delete_is_reported_as_unconfirmed() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *first.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![Arc::clone(&first)]));
     engine.attach(id.clone(), factory).await.expect("attach");
 
@@ -267,7 +279,11 @@ async fn a_reattach_outlasted_by_detach_tears_down_what_it_could_not_register() 
     *replacement.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
     let later = pushing("later", &log);
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let first: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
         Arc::clone(&old),
         Arc::clone(&replacement),

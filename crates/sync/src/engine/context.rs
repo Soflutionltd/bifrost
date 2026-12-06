@@ -331,7 +331,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn detach_keeps_factory_state_and_removal_forgets_it_once() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let account_id = AccountId("removed".into());
         let factory = recorder(2);
         let dyn_factory: Arc<dyn AccountFactory> = Arc::<ForgetRecorder>::clone(&factory);
@@ -359,7 +361,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn removal_forgets_only_after_a_held_reopen_lock_yields() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let account_id = AccountId("removed-mid-reopen".into());
         let factory = recorder(2);
         let dyn_factory: Arc<dyn AccountFactory> = Arc::<ForgetRecorder>::clone(&factory);
@@ -415,7 +419,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retained_slot_neither_pins_writer_drain_nor_retires_a_later_attach() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let account_id = AccountId("retained-slot".into());
         let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
             Arc::new(StubAccount::new(Vec::new())),

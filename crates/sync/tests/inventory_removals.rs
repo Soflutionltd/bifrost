@@ -62,8 +62,7 @@ async fn assert_inventory_removal(fusion: bool) {
         stub.partition_hook = Some(Arc::new(move |scope, _| page(scope)));
     }
     let store = Arc::new(InMemoryCheckpointStore::default());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine");
     let account = AccountId(format!("inventory-removal-{fusion}"));

@@ -867,7 +867,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn off_runtime_reattach_drop_closes_and_restores_orphans_under_the_lock() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("dropped-cleanup".into());
         engine
             .attach(
@@ -937,7 +939,9 @@ mod tests {
     /// retirement task before the restore, and no orphan is retained.
     #[tokio::test(start_paused = true)]
     async fn a_close_that_panics_synchronously_still_retains_refused_handles() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("close-panics".into());
         engine
             .attach(
@@ -982,7 +986,9 @@ mod tests {
     /// obligations as orphans rather than vanishing.
     #[tokio::test(start_paused = true)]
     async fn a_parked_replacement_unsubscribe_bounds_the_unwind_and_retains_every_handle() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("parked-unwind".into());
         engine
             .attach(

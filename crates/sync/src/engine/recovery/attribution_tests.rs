@@ -47,7 +47,9 @@ async fn attach(
     label: &str,
     factory: Arc<dyn bifrost_types::AccountFactory>,
 ) -> (SyncEngine, Arc<AccountSlot>, AccountId) {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId(label.into());
     engine.attach(id.clone(), factory).await.expect("attach");
     let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());

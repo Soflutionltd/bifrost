@@ -22,7 +22,9 @@ async fn initial_subscribe_refuses_accounts_without_effective_push_lanes() {
             account.push_lane_specs = StubAccount::registration_lanes();
         }
         let account = Arc::new(account);
-        let engine = SyncEngine::builder().build().unwrap();
+        let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .unwrap();
         let id = AccountId("initial-no-push-lanes".into());
         engine
             .attach(

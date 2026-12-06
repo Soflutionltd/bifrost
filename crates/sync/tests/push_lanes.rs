@@ -28,7 +28,9 @@ fn stub(kind: PushLaneKind, scripts: Vec<Vec<S>>) -> Arc<StubAccount> {
     Arc::new(stub)
 }
 async fn attach(stub: &Arc<StubAccount>) -> (SyncEngine, AccountId) {
-    let engine = SyncEngine::builder().build().unwrap();
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .unwrap();
     let id = AccountId("push-lanes".into());
     engine
         .attach(
@@ -105,7 +107,9 @@ async fn reattach_does_not_carry_subscriptions_to_an_account_without_effective_p
         next.push_label = "next".into();
         next.push_log = Arc::clone(&old.push_log);
         let next = Arc::new(next);
-        let engine = SyncEngine::builder().build().unwrap();
+        let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .unwrap();
         let id = AccountId("no-effective-push".into());
         engine
             .attach(
@@ -333,7 +337,9 @@ async fn reattach_closes_the_old_account_only_after_its_lanes_drained() {
         PushLaneKind::Connection,
         vec![vec![S::Emit(E::Established), S::AwaitStop]],
     );
-    let engine = SyncEngine::builder().build().unwrap();
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .unwrap();
     let id = AccountId("cutover".into());
     engine
         .attach(
@@ -388,7 +394,9 @@ async fn restart_account_failures_space_reattaches_by_the_carried_backoff() {
             Arc::new(account)
         })
         .collect();
-    let engine = SyncEngine::builder().build().unwrap();
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .unwrap();
     let id = AccountId("paced-push-restart".into());
     engine
         .attach(id, Arc::new(StubFactory::queue(accounts)))
@@ -450,7 +458,10 @@ async fn unsubscribe_push_and_the_orphan_retrier_bump_the_push_topology() {
         },
         ..Default::default()
     };
-    let engine = SyncEngine::builder().config(config).build().unwrap();
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .config(config)
+        .build()
+        .unwrap();
     let id = AccountId("topology-orphans".into());
     engine
         .attach(

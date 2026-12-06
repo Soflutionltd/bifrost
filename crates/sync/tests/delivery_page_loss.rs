@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 async fn a_forwarded_page_with_a_loss_lane_warns_on_the_change_stream() {
     let account_id = AccountId("page-loss".to_owned());
     let scope = CursorScope::Account;
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::with_degraded_contacts(
@@ -77,7 +77,7 @@ async fn a_forwarded_page_with_a_loss_lane_warns_on_the_change_stream() {
 #[tokio::test]
 async fn a_clean_forwarded_page_emits_no_warning() {
     let account_id = AccountId("page-clean".to_owned());
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(

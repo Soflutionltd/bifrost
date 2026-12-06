@@ -80,7 +80,7 @@ async fn push_invalidation_drives_mid_poll_cadence_without_waiting_for_the_sleep
     }));
     let stub = Arc::new(stub);
 
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(hour_cadence_config())
         .build()
         .expect("valid long-cadence config");
@@ -158,7 +158,7 @@ async fn a_push_drive_account_contract_error_is_published_and_parks_its_scope() 
     let stub = Arc::new(stub);
     let established = Arc::clone(&stub.established);
 
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(hour_cadence_config())
         .build()
         .expect("valid long-cadence config");
@@ -296,7 +296,7 @@ async fn a_failed_hinted_scope_reaches_recovery_without_abandoning_its_siblings(
     let stub = Arc::new(stub);
     let established = Arc::clone(&stub.established);
 
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(hour_cadence_config())
         .build()
         .expect("valid long-cadence config");

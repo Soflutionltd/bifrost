@@ -18,7 +18,9 @@ async fn attach(
     AccountId,
     crate::ChangesReceiver,
 ) {
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId(label.into());
     let factory = common::StubFactory::queue(vec![Arc::new(common::StubAccount::new(scopes))]);
     engine

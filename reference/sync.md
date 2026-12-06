@@ -3,10 +3,10 @@
 Current architecture of the sync engine.
 
 Scope: scheduler, multiplexer, backfill orchestrator, push
-reconciler, mutation pipeline, checkpoint envelope versioning,
-observability. Depends only on `bifrost-types` (plus
-`bifrost-net` for the bandwidth meter); opaque to every protocol
-crate. Consumers wire one `Arc<dyn AccountFactory>` per account.
+reconciler, mutation pipeline, and checkpoint envelope versioning. The
+engine uses `bifrost-types` for account contracts and `bifrost-net` for
+shared bandwidth controls. Consumers wire one `Arc<dyn AccountFactory>`
+per account.
 
 ## Consumer controls and injected push
 
@@ -118,12 +118,15 @@ while `EngineConfig::lane_capacity` bounds each scheduler queue.
 
 ## Construction
 
-`SyncEngineBuilder` is the entry point. Methods:
+`SyncEngine::builder(store)` and `SyncEngineBuilder::new(store)` require an
+`Arc<DynCheckpointStore>`. Use durable storage to preserve sync progress across
+restarts, as users expect. Pass `Arc::new(InMemoryCheckpointStore::new())`
+explicitly when sync progress only needs to live in the current process.
+
+Builder methods:
 
 - `budget(ConcurrencyBudget)` - sets `EngineConfig::budget`.
 - `config(EngineConfig)` - replaces the whole config.
-- `checkpoints(Arc<DynCheckpointStore>)` - consumer-provided
-  store; defaults to `InMemoryCheckpointStore` when omitted.
 - `with_bandwidth_registry(Arc<bifrost_net::BandwidthRegistry>)` on the
   builder or engine configures slot-owned payload budgets. Configure it before
   attaching accounts, using ONE registry across every Net and the IMAP factory.
@@ -136,9 +139,6 @@ while `EngineConfig::lane_capacity` bounds each scheduler queue.
   returns 0 for every account.
 - `build()` - validates the budget, constructs the scheduler
   with the configured lane capacity, returns `SyncEngine`.
-
-`SyncEngine::builder()` is the canonical constructor; no public
-`SyncEngine::new()`.
 
 ## Lifecycle
 

@@ -186,7 +186,7 @@ async fn attach_filter_account(
     account_id: &AccountId,
     fail: bool,
 ) -> (SyncEngine, Arc<Mutex<Recorded>>) {
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let rec = Arc::new(Mutex::new(Recorded::default()));
@@ -318,7 +318,7 @@ async fn filter_passthroughs_fold_account_error_into_error_account() {
 
 #[tokio::test]
 async fn filter_passthroughs_reject_unattached_account() {
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
     let missing = AccountId("never-attached".to_owned());

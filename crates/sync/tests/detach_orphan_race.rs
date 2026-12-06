@@ -76,7 +76,11 @@ async fn an_orphan_restored_after_detachs_take_is_not_inherited_by_the_next_atta
     *replacement.push_unsubscribe_park.lock().expect("park lock") = Some(Arc::clone(&cleanup_gate));
     let later = pushing("later", &log, 0);
 
-    let engine = Arc::new(SyncEngine::builder().build().expect("engine"));
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine"),
+    );
     let first: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
         Arc::clone(&old),
         Arc::clone(&replacement),

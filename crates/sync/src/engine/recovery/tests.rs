@@ -145,11 +145,8 @@ impl Harness {
         store: Option<Arc<DynCheckpointStore>>,
         accounts: Vec<Arc<common::StubAccount>>,
     ) -> Self {
-        let mut builder = SyncEngine::builder();
-        if let Some(store) = store {
-            builder = builder.checkpoints(store);
-        }
-        let engine = builder.build().expect("engine");
+        let store = store.unwrap_or_else(|| Arc::new(InMemoryCheckpointStore::new()));
+        let engine = SyncEngine::builder(store).build().expect("engine");
         let id = AccountId("obligations".into());
         engine
             .attach(id.clone(), Arc::new(common::StubFactory::queue(accounts)))
@@ -534,7 +531,9 @@ async fn a_downgrade_tail_declined_under_a_pause_parks_a_cursorless_scope() {
     let scope = folder("downgraded");
     let next = Arc::new(inventory_account(vec![]));
     let control = Arc::new(std::sync::OnceLock::new());
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     let id = AccountId("downgrade-tail".into());
     engine
         .attach(

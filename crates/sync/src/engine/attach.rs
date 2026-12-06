@@ -128,14 +128,8 @@ impl Drop for AttachingWriter {
 impl SyncEngine {
     /// Attach an account to the engine.
     ///
-    /// Flow per `bifrost-sync.md` -> attach:
-    /// 1. Call `factory.open(account_id)` to obtain the first
-    ///    `Arc<dyn Account>`.
-    /// 2. Read `capabilities()` and stash on the slot.
-    /// 3. For each scope from `discover_cursor_scopes()`, call
-    ///    `establish_initial_cursor(scope)` and react accordingly.
-    /// 4. Spawn multiplexer, backfill orchestrator, push reconciler.
-    /// 5. Hand back a `SyncControl`.
+    /// Opens the account, prepares its sync state, and returns the control
+    /// for the installed attachment.
     pub async fn attach(
         &self,
         account_id: AccountId,
@@ -1558,7 +1552,7 @@ mod tests {
         let account_id = AccountId("attach-resume-contract".into());
         let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
         let cursor = common::cursor_for(&scope, b"inventory-page");
-        let store = Arc::new(InMemoryCheckpointStore::new());
+        let store = Arc::new(crate::InMemoryCheckpointStore::new());
         let fence = store
             .claim_attachment(&account_id)
             .await

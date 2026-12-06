@@ -71,7 +71,9 @@ async fn attach_subscribed(id: &AccountId, refuse: bool) -> (SyncEngine, Trace) 
         inner: StubFactory::queue(vec![account]),
         trace: Arc::clone(&trace),
     });
-    let engine = SyncEngine::builder().build().expect("engine");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
     engine.attach(id.clone(), factory).await.expect("attach");
     engine
         .subscribe_push(id, &inbox())

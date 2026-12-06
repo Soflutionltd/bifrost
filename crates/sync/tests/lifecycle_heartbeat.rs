@@ -15,7 +15,9 @@ async fn check_delays(scripts: Vec<Vec<ScopeLifecycleEvent>>, delays: &[u64]) {
     let mut stub = common::StubAccount::new(Vec::new());
     stub.lifecycle_scripts = std::sync::Mutex::new(scripts.into());
     let stub = Arc::new(stub);
-    let engine = SyncEngine::builder().build().expect("engine builds");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine builds");
     engine
         .attach(
             AccountId("heartbeat".into()),
@@ -88,7 +90,9 @@ async fn a_paused_account_polls_no_lifecycle_and_resume_reopens_it() {
             }))
         })
     });
-    let engine = SyncEngine::builder().build().expect("engine builds");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine builds");
     let control = engine
         .attach(
             AccountId("paused-lifecycle".into()),
@@ -142,7 +146,9 @@ async fn a_lifecycle_restart_account_loop_is_paced_across_generations() {
             Arc::new(stub)
         })
         .collect();
-    let engine = SyncEngine::builder().build().expect("engine builds");
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine builds");
     engine
         .attach(
             AccountId("restart-heartbeat".into()),

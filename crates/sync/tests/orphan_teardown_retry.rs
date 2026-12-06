@@ -44,7 +44,7 @@ fn engine(interval: Option<Duration>) -> SyncEngine {
         },
         ..EngineConfig::default()
     };
-    SyncEngine::builder()
+    SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(config)
         .build()
         .expect("engine")

@@ -70,7 +70,7 @@ async fn slot_budget_precedes_open_survives_reopen_and_drops_on_detach() {
     let registry = Arc::new(BandwidthRegistry::new());
     let id = AccountId("bandwidth".into());
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .with_bandwidth_registry(Arc::clone(&registry))
             .build()
             .expect("engine"),

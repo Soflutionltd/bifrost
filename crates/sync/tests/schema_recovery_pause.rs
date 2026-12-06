@@ -95,8 +95,7 @@ fn established(account: &StubAccount) -> Vec<CursorScope> {
 
 fn engine_over(store: &Arc<InMemoryCheckpointStore>) -> Arc<SyncEngine> {
     Arc::new(
-        SyncEngine::builder()
-            .checkpoints(Arc::clone(store) as Arc<dyn CheckpointStore>)
+        SyncEngine::builder(Arc::clone(store) as Arc<dyn CheckpointStore>)
             .build()
             .expect("default engine config is valid"),
     )
@@ -108,8 +107,7 @@ fn engine_over(store: &Arc<InMemoryCheckpointStore>) -> Arc<SyncEngine> {
 /// `detach_timeout`.
 fn engine_holding_lock(store: &Arc<InMemoryCheckpointStore>) -> Arc<SyncEngine> {
     Arc::new(
-        SyncEngine::builder()
-            .checkpoints(Arc::clone(store) as Arc<dyn CheckpointStore>)
+        SyncEngine::builder(Arc::clone(store) as Arc<dyn CheckpointStore>)
             .config(bifrost_sync::EngineConfig {
                 detach_timeout: Duration::from_secs(3600),
                 ..bifrost_sync::EngineConfig::default()
@@ -806,8 +804,7 @@ async fn a_schema_reset_whose_clear_keeps_failing_pauses_and_owes_its_scopes() {
     });
     let (account, fire) = failing_on_demand();
     let account = Arc::new(account);
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("engine");
     let control = engine

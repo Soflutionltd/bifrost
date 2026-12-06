@@ -24,7 +24,7 @@ fn _account_is_object_safe(_: &dyn Account) {}
 fn _account_factory_is_object_safe(_: &dyn AccountFactory) {}
 
 fn sync_engine() -> SyncEngine {
-    SyncEngine::builder()
+    SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid")
 }

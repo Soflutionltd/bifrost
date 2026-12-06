@@ -28,7 +28,7 @@ async fn attach_cannot_land_inside_an_in_flight_detach() {
     let established = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(AtomicUsize::new(0));
     let engine = Arc::new(
-        SyncEngine::builder()
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
             .build()
             .expect("default engine config is valid"),
     );
@@ -100,8 +100,7 @@ async fn failed_attach_closes_the_opened_account() {
     let store = Arc::new(PoisonedStore::with_read_failure());
     let established = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(AtomicUsize::new(0));
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(

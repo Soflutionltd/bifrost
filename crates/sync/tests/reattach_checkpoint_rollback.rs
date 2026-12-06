@@ -54,8 +54,7 @@ async fn aborted_reattach_preserves_preexisting_cursor_for_rediscovered_scope() 
         .await
         .expect("seed prior-session cursor");
 
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = factory;
@@ -238,8 +237,7 @@ async fn transient_get_failure_cannot_demote_preexisting_cursor_to_created() {
         .await
         .expect("seed prior-session cursor");
 
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = factory;
@@ -443,8 +441,7 @@ async fn aborted_reattach_cannot_clobber_concurrently_acked_vanished_cursor() {
         Arc::new(initial),
         Arc::new(replacement),
     ]));
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let engine = Arc::new(engine);
@@ -544,8 +541,7 @@ async fn a_committed_reattach_is_not_rolled_back_by_the_next_aborted_one() {
         opens: AtomicUsize::new(0),
     });
     let store = Arc::new(InMemoryCheckpointStore::new());
-    let engine = SyncEngine::builder()
-        .checkpoints(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
         .build()
         .expect("default engine config is valid");
     let factory_trait: Arc<dyn AccountFactory> = Arc::clone(&factory) as Arc<dyn AccountFactory>;

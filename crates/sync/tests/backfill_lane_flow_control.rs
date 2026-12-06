@@ -484,9 +484,8 @@ async fn attach_over(
     if let Some(budget) = budget {
         config.budget = budget;
     }
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(store)
         .config(config)
-        .checkpoints(store)
         .build()
         .expect("engine config is valid");
     let factory: Arc<dyn AccountFactory> = Arc::new(common::StubFactory::queue(vec![stub]));

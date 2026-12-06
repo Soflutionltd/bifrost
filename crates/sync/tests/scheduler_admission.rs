@@ -301,7 +301,7 @@ async fn deferred_inventory_fusion_waits_for_its_admission() {
     config.multiplexer.poll_min = Duration::from_secs(60 * 60);
     config.multiplexer.poll_max = Duration::from_secs(60 * 60);
 
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(config)
         .build()
         .expect("valid single-permit config");
@@ -391,7 +391,7 @@ async fn the_engine_runs_every_scope_under_a_single_permit_budget() {
     config.multiplexer.poll_min = Duration::from_secs(60 * 60);
     config.multiplexer.poll_max = Duration::from_secs(60 * 60);
 
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .config(config)
         .build()
         .expect("valid single-permit config");

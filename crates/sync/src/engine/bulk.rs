@@ -629,7 +629,9 @@ mod tests {
     use bifrost_types::ObjectId;
     #[tokio::test]
     async fn cancelled_campaign_retains_every_unsent_target() {
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("cancelled-campaign".into());
         let account = Arc::new(crate::test_common::StubAccount::new(vec![]));
         engine
@@ -698,7 +700,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_paused_saturated_listener_does_not_hold_a_campaign_hand_off() {
         use crate::test_common::{StubAccount, StubFactory};
-        let engine = SyncEngine::builder().build().expect("engine");
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
         let id = AccountId("saturated-listener".into());
         let first = Arc::new(StubAccount::new(vec![]));
         let second = Arc::new(StubAccount::new(vec![]));

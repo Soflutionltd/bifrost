@@ -92,7 +92,7 @@ async fn lifecycle_reader_unparks_after_the_bounded_reopen_wait() {
         lifecycle_calls: Arc::clone(&lifecycle_calls),
         opens: AtomicUsize::new(0),
     });
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
 
@@ -212,7 +212,7 @@ async fn three_failed_reopens_terminate_and_pause_the_account() {
         opens: AtomicUsize::new(0),
         open_instants: Arc::clone(&open_instants),
     });
-    let engine = SyncEngine::builder()
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
 
