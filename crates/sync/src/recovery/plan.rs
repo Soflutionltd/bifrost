@@ -128,6 +128,29 @@ pub(crate) fn reconcile_delay(
         .map_or(fallback, |hint| hint.min_delay(now))
 }
 
+/// The moment a failed scope drive may next reach the wire, when the
+/// failure's advice carries a server hint that has not yet elapsed.
+///
+/// This is the scope's own pacing, recorded on the cursor registry by the
+/// drive that observed it (see `CursorRegistry::pace_scope_for_drive`).
+/// bifrost-net hands every long server wait up instead of sleeping it, and
+/// an `Unavailable` or plain server error carries no throttle scope, so the
+/// shared throttle bucket records nothing for it. Without this, a fresh
+/// push hint or the other producer could drive the scope again a second
+/// later, before the server asked. A hintless failure paces nothing here;
+/// the lane's own fallback wait still applies.
+#[must_use]
+pub(crate) fn scope_retry_deadline(error: &AccountError) -> Option<tokio::time::Instant> {
+    let hint = match error.recovery() {
+        RecoveryClass::Retry(advice) => advice.retry_hint,
+        RecoveryClass::Reconcile(advice) => advice.retry_hint,
+        _ => None,
+    }?;
+    let now = tokio::time::Instant::now();
+    let deadline = hint.deadline(SystemTime::now(), now);
+    (deadline > now).then_some(deadline)
+}
+
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;

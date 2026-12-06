@@ -363,6 +363,35 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
+- **An absorbed short Graph 429 publishes no sibling hold.** Net still sleeps
+  a 429 whose wait is under `RetryPolicy::max_absorbed_wait` and retries; Gmail
+  records a project hold from its observer, but Graph does not, so sibling
+  requests on the same mailbox keep dispatching inside the server's wait. A
+  known budget hold should reach wire admission and engine scheduling
+  whoever retries, including refusals inside a Graph `$batch` response
+  (`crates/graph/src/account/batch.rs`). (RETRY spar, filed not built.)
+
+- **A diagnostic drain timeout loses a received 503's hint.** Once a 5xx's
+  headers and `Retry-After` arrived, a deadline or inactivity expiry while
+  draining its body (`read_capped_response_body`, `crates/net/src/request.rs`)
+  returns a bare `Timeout` before the retry decision, so the server's timing
+  is lost. Return the received status and hint, recording the truncated body
+  separately. Pre-existing. (RETRY spar.)
+
+- **A mutation campaign can resubmit at once after a zero or elapsed hint.**
+  Net floors its own waits at local backoff, but the terminal attempt does not
+  sleep, and the campaign's `retry_delay` with an elapsed hint is zero
+  (`crates/sync/src/recovery/plan.rs`, `mutation/campaign.rs`). A campaign
+  floor (later of local backoff and the server deadline) would space
+  resubmissions. (RETRY spar.)
+
+- **Push-ask admission loses the refusal's budget identity.**
+  `PushAskAdmission::refused_until` (`crates/sync/src/push/subscription.rs`)
+  keeps the max of account and budget deadlines, so a refusal from budget A
+  blocks a later ask that consumes budget B. Declaring the budgets a push ask
+  consumes would allow keyed admission; keep the reservation and late-refusal
+  ordering. (RETRY spar; the three throttle stores themselves were kept.)
+
 - **A standalone `drive_changes_stream` with no control and no receivers
   returns `Done` on a provider warning, progress or termination.** The status
   branch treats `NoReceivers` as a reason to exit before the event outcome is

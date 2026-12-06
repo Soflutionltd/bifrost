@@ -1,10 +1,21 @@
 //! Retry policy for transient HTTP failures.
 //!
 //! One policy applies to every request unless the caller overrides
-//! via `RequestBuilder::retry`. The defaults cover the union of what
-//! Gmail and Graph were doing before the consolidation: 429 plus the
-//! 5xx family, three attempts, jittered exponential backoff, and a
-//! capped honor for `Retry-After`.
+//! via `RequestBuilder::retry`: 429 plus the 5xx family, three attempts,
+//! short jittered exponential backoff.
+//!
+//! Retry ownership is split by how long the wait is, so each wait has one
+//! owner. This loop owns recovery INSIDE one logical request: a transport
+//! failure that provably did not reach the server, the one 401 refresh, and
+//! a retryable status whose effective wait (the server's `Retry-After`, never
+//! less than local backoff) is at most `max_absorbed_wait`. A longer server
+//! wait is not slept here: the failure returns at once with its uncapped
+//! hint, and the caller paces the retry - in `bifrost-sync`, its throttle
+//! bucket, scope pacing, poll and mutation campaign. A long sleep inside net
+//! parked the request's concurrency permit, hid the throttle from the engine
+//! that shares the budget, and stalled a foreground call for minutes before
+//! anyone learned of it. Short blips stay invisible, which is what an
+//! enterprise user opening a message expects.
 
 use std::time::Duration;
 
@@ -24,10 +35,14 @@ pub struct RetryPolicy {
     pub initial_backoff: Duration,
     /// Hard cap on any single backoff sleep.
     pub max_backoff: Duration,
-    /// Hard cap on any single `Retry-After` server hint. Servers
-    /// occasionally return absurd values during partial outage; the
-    /// cap prevents multi-hour stalls.
-    pub honor_retry_after_cap: Duration,
+    /// Longest wait this loop sleeps before retrying a status. The wait is
+    /// the server's `Retry-After` (resolved at receipt), never less than the
+    /// local backoff for the attempt. A wait above this, or one that would
+    /// outlive the request's deadline, is not slept: the failure returns at
+    /// once carrying the server's uncapped hint, so the caller retries no
+    /// earlier than the server asked. Raising it lets net absorb longer
+    /// server waits; it never shortens one.
+    pub max_absorbed_wait: Duration,
     /// Additional retry candidates on top of the 5xx family. The resolved
     /// request replay policy still gates retries, except for explicit 401 and
     /// 429 refusals. Listing a status does not make replay safe.
@@ -42,8 +57,8 @@ impl Default for RetryPolicy {
         Self {
             max_attempts: 3,
             initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(60),
-            honor_retry_after_cap: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(5),
+            max_absorbed_wait: Duration::from_secs(5),
             statuses: vec![
                 StatusCode::TOO_MANY_REQUESTS,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -83,8 +98,8 @@ mod tests {
         let policy = RetryPolicy::default();
         assert_eq!(policy.max_attempts, 3);
         assert_eq!(policy.initial_backoff, Duration::from_secs(1));
-        assert_eq!(policy.max_backoff, Duration::from_secs(60));
-        assert_eq!(policy.honor_retry_after_cap, Duration::from_secs(60));
+        assert_eq!(policy.max_backoff, Duration::from_secs(5));
+        assert_eq!(policy.max_absorbed_wait, Duration::from_secs(5));
         assert!(policy.network_errors);
         assert!(
             policy.statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
@@ -123,19 +138,5 @@ mod tests {
         assert_eq!(policy.max_attempts, 1);
         assert_eq!(policy.statuses, RetryPolicy::default().statuses);
         assert!(policy.network_errors);
-    }
-
-    #[test]
-    fn honor_retry_after_cap_is_the_single_capping_knob() {
-        let policy = RetryPolicy {
-            honor_retry_after_cap: Duration::from_secs(3600),
-            ..RetryPolicy::default()
-        };
-        let hint = Duration::from_secs(1800);
-        assert_eq!(
-            hint.min(policy.honor_retry_after_cap),
-            hint,
-            "raising the cap must actually let a long server hint through"
-        );
     }
 }

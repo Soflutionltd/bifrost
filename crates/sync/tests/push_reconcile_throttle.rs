@@ -454,6 +454,41 @@ async fn a_reattach_during_the_failing_drive_releases_the_hold_at_once() {
     harness.close().await;
 }
 
+/// A server hint on a plain outage (`503 Retry-After`) names no throttle key,
+/// so the shared bucket records nothing. The transport now hands such a wait
+/// up instead of sleeping it, and a fresh push hint a second later used to
+/// drive the scope again before the server asked. The failing drive paces the
+/// scope itself, and the deferral fires once the wait has passed.
+#[tokio::test(start_paused = true)]
+async fn an_unkeyed_server_hint_holds_the_scope_against_fresh_hints() {
+    let error = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::Unavailable {
+        retry_hint: Some(RetryHint::After(std::time::Duration::from_secs(30))),
+    }))
+    .try_build()
+    .expect("unavailable");
+    let harness = Harness::new(Some(error), false);
+    let hint = bifrost_types::HintPayload::SpecificCursorScope(scope("one"));
+    harness.ingress.invalidate(&hint);
+    harness.settle().await;
+    assert_eq!(harness.drives(), 1);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    harness.ingress.invalidate(&hint);
+    harness.settle().await;
+    assert_eq!(
+        harness.drives(),
+        1,
+        "a fresh hint must not drive the scope inside the server's wait"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    harness.settle().await;
+    assert_eq!(
+        harness.drives(),
+        2,
+        "the deferred hint runs once the wait passes"
+    );
+    harness.close().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_reconcile_sweeps_a_registry_larger_than_the_hint_capacity() {
     let harness = Harness::with_capacity(None, false, 1);

@@ -44,6 +44,17 @@ pub(crate) const GMAIL_API_BASE: &str = "https://www.googleapis.com/gmail/v1/use
 // shared with other clients, so this cannot guarantee staying below it.
 // It prevents concurrent walks and scopes from multiplying the per-walk width.
 pub(crate) const GMAIL_DATA_CONCURRENCY: usize = 32;
+
+/// Execution budget for buffered Google API requests. It starts once the
+/// request holds its Gmail concurrency slot, so queueing behind a busy
+/// backfill never spends it, and covers the attempts, short retry waits and
+/// body drain. Without one, a slowly answering server could hold a request
+/// in the transport for minutes before the engine learned anything; an
+/// enterprise user expects either the result or an error sync can pace.
+/// Requests that carry a whole message, an attachment or a Drive upload are
+/// exempt (`carries_payload`): their healthy transfer over a slow link can
+/// outlast any fixed budget, and inactivity timeouts still catch a stall.
+const GOOGLE_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const PEOPLE_API_BASE: &str = "https://people.googleapis.com/v1";
 const CALENDAR_API_BASE: &str = "https://www.googleapis.com/calendar/v3";
 // Gmail meters per-user traffic in QUOTA UNITS, not requests: the
@@ -497,6 +508,9 @@ impl GmailApi {
             if endpoint.uses_data_concurrency() {
                 builder = builder.concurrency_limit(self.gmail_data_limit());
             }
+            if endpoint.carries_payload() {
+                builder = builder.without_execution_budget();
+            }
         }
 
         // `json` sets `Content-Type: application/json` itself, so the
@@ -559,10 +573,13 @@ impl GmailApi {
         // the account-side translation boundary can inspect transmission
         // state, retry-after, and other forensic evidence. Service
         // attribution also identifies the raw Gmail data mutation path.
-        let builder = if service == crate::quota::ApiSurface::Gmail {
-            builder.concurrency_limit(self.gmail_data_limit())
-        } else {
-            builder
+        let builder = match service {
+            crate::quota::ApiSurface::Gmail => builder.concurrency_limit(self.gmail_data_limit()),
+            // Drive requests built here are upload sessions and their chunks
+            // (or a cancel carrying its own end-to-end timeout): payload
+            // doors, exempt from the execution budget.
+            crate::quota::ApiSurface::Drive => builder.without_execution_budget(),
+            _ => builder,
         };
         let surface = service;
         self.send_recorded(builder.replay(replay), surface).await
@@ -812,6 +829,7 @@ fn default_account_net(
     let mut spec = AccountSpec::new(Some(token_source));
     spec.hosts = hosts;
     spec.trusted_origins = Some(origins);
+    spec.execution_timeout = Some(GOOGLE_EXECUTION_TIMEOUT);
     net.attach_account(account, spec)
 }
 

@@ -31,6 +31,17 @@ pub(crate) const OUTLOOK_BASE: &str = "https://outlook.office365.com";
 /// real Graph endpoint or a harness redirect.
 const GRAPH_HOST: &str = "graph.microsoft.com";
 
+/// Execution budget for every buffered Graph request. It starts once the
+/// request holds its mailbox concurrency slots, so a busy backfill queue
+/// never spends it, and covers the attempts, short retry waits and body
+/// drain. Without one, a request whose server kept answering slowly could
+/// sit in the transport for minutes before the engine learned anything;
+/// an enterprise user opening a message expects either the message or an
+/// error that sync can pace. Two minutes leaves a healthy large JSON
+/// payload over a slow link room to finish. Streamed downloads never take
+/// it, and the upload-session path passes its own budget instead.
+const GRAPH_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Paired Microsoft service endpoints, including private deployments.
 ///
 /// Configure the Graph and Outlook token sources separately when these service
@@ -384,6 +395,7 @@ impl GraphClient {
                 let _unusable_base_trusts_nothing = origins.trust(base.as_str());
             }
             spec.trusted_origins = Some(origins);
+            spec.execution_timeout = Some(GRAPH_EXECUTION_TIMEOUT);
             spec.hosts = vec![
                 RateLimit::new(self.inner.rate_limit_host.clone(), 10.0, 1, 10).with_quota_scope(
                     bifrost_net::QuotaScope::namespaced("graph.quota", &[&account_id.0]),
@@ -1280,8 +1292,11 @@ impl GraphClient {
                 .session_request(method, &bifrost_net::SessionUrl::new(url.as_str()))
                 .into(),
         };
+        // A caller passing its own budget owns it: an upload chunk spends
+        // what is left of the whole upload's budget, which the account's
+        // two-minute execution budget must not cut short.
         if let Some(timeout) = timeout {
-            builder = builder.timeout(timeout);
+            builder = builder.without_execution_budget().timeout(timeout);
         }
         for (name, value) in headers {
             builder = builder.header(name, value);

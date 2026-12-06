@@ -369,7 +369,7 @@ impl Net {
                 rate_scopes,
                 ambiguous_scope_hosts,
                 default_retry: spec.default_retry,
-                request_timeout: spec.request_timeout,
+                execution_timeout: spec.execution_timeout,
                 response_headers_timeout: spec.response_headers_timeout.duration(),
                 read_timeout: spec.read_timeout,
                 max_buffered_response: spec.max_buffered_response,
@@ -497,7 +497,7 @@ pub(crate) struct AccountNetInner {
     /// caller overrides via `RequestBuilder::retry`.
     pub(crate) default_retry: RetryPolicy,
     /// Default total request timeout. Individual builders may override it.
-    pub(crate) request_timeout: Option<Duration>,
+    pub(crate) execution_timeout: Option<Duration>,
     /// Deadline for dispatch to produce response headers.
     pub(crate) response_headers_timeout: Option<Duration>,
     /// Inactivity deadline between response body chunks.
@@ -792,7 +792,7 @@ impl AccountNet {
             bytes_out: _,
             bytes_in,
             permit,
-        } = send_streaming_inner(builder).await?;
+        } = send_streaming_inner(builder, false).await?;
 
         // Ranged-download safety: if the caller asked for a specific
         // window we must see a `206 Partial Content` with a matching
@@ -906,8 +906,8 @@ impl AccountNet {
         &self.inner.default_retry
     }
 
-    pub(crate) fn request_timeout(&self) -> Option<Duration> {
-        self.inner.request_timeout
+    pub(crate) fn execution_timeout(&self) -> Option<Duration> {
+        self.inner.execution_timeout
     }
 
     pub(crate) fn response_headers_timeout(&self) -> Option<Duration> {
@@ -1069,7 +1069,7 @@ impl AccountNet {
                 rate_scopes: self.inner.rate_scopes.clone(),
                 ambiguous_scope_hosts: self.inner.ambiguous_scope_hosts.clone(),
                 default_retry: self.inner.default_retry.clone(),
-                request_timeout: self.inner.request_timeout,
+                execution_timeout: self.inner.execution_timeout,
                 response_headers_timeout: self.inner.response_headers_timeout,
                 read_timeout: self.inner.read_timeout,
                 max_buffered_response: self.inner.max_buffered_response,
@@ -1104,9 +1104,16 @@ pub struct AccountSpec {
     pub trusted_origins: Option<crate::TrustedOrigins>,
     /// Default retry policy.
     pub default_retry: RetryPolicy,
-    /// Default total timeout applied to requests from this account.
-    /// `None` leaves requests unbounded unless a builder sets one.
-    pub request_timeout: Option<Duration>,
+    /// Execution budget for this account's buffered requests (`send`). Its
+    /// clock starts once the request holds its concurrency claims, so time
+    /// queued behind sibling requests is not counted, and it then bounds
+    /// rate admission, token work, every attempt, retry waits, redirects and
+    /// the body drain. Streamed responses (`send_streaming`,
+    /// `download_stream`) never take it. A caller's own `timeout` or
+    /// `deadline` is end-to-end and applies as well, the earlier expiry
+    /// winning; `without_timeout` suppresses this budget. `None` sets no
+    /// budget.
+    pub execution_timeout: Option<Duration>,
     /// Per-attempt response-header bound.
     /// Connection setup itself is controlled by `NetConfig::connect_timeout`.
     pub response_headers_timeout: ResponseHeadersTimeout,
@@ -1158,7 +1165,7 @@ impl AccountSpec {
             trusted_origins: None,
             token_source,
             default_retry: RetryPolicy::default(),
-            request_timeout: None,
+            execution_timeout: None,
             response_headers_timeout: ResponseHeadersTimeout::Bounded(Duration::from_secs(10)),
             read_timeout: Some(Duration::from_secs(30)),
             max_buffered_response: Some(DEFAULT_MAX_BUFFERED_RESPONSE),

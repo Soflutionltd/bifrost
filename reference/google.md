@@ -347,6 +347,21 @@ admission, token refresh and retries still apply. Calendar, People and Drive
 remain ungated: they share the account transport, have narrow fan-outs, and
 advertise no concurrency limit. There is no account-wide concurrency claim.
 
+### Execution budget
+
+Every buffered Google request carries a two-minute execution budget
+(`GOOGLE_EXECUTION_TIMEOUT`, `AccountSpec::execution_timeout`). Its clock starts
+once the request holds its Gmail concurrency slot, so queueing behind a busy
+backfill never spends it; it then covers the attempts, net's short retry waits
+and the body drain. Without it a slowly answering server could hold a request
+in the transport for minutes before the engine learned anything. Payload doors
+are exempt (`GmailEndpoint::carries_payload`: message and thread fetches,
+attachments, sends and drafts, and any unlisted endpoint; and every Drive
+request built through `execute_builder`, which are upload sessions and their
+chunks): a healthy 25 MB message over a slow link outlasts any fixed budget,
+and net's inactivity timeouts still catch a stall. The Drive cancel keeps its
+own end-to-end timeout.
+
 ### Per-batch byte accounting
 
 `GmailClient` carries an optional `ByteTally`. `metered()` hands back a handle

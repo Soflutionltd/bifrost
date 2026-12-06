@@ -359,13 +359,26 @@ connection-setup bound beside `NetConfig::connect_timeout`; there is one field
 and no precedence rule. `read_timeout`
 bounds inactivity between response body chunks. The response-header and body
 defaults are 10s and 30s respectively.
-`RequestBuilder::timeout` is the per-request override for the total request
-deadline. When it is absent, `AccountSpec::request_timeout` supplies the
-per-account default; when both are `None`, the pipeline invents no total
-deadline. This keeps a slow response that continues making progress distinct
-from a stalled response.
+There are two total bounds, named apart because their clocks start at
+different moments. `RequestBuilder::timeout` (or `deadline`) is an
+**end-to-end** deadline running from the call: it bounds the wait for a
+concurrency claim as well as everything after. `AccountSpec::execution_timeout`
+is the account's **execution budget** for buffered requests (`send`): its
+clock starts only once the request holds its concurrency claims, because
+queueing behind healthy sibling requests is not a slow server, and counting it
+turned a busy backfill into local `Timeout { Unsent }` errors that a mutation
+campaign spent its retries on without reaching the wire. When both apply, the
+earlier expiry wins. Streamed responses (`send_streaming`, `download_stream`)
+never take the execution budget; `without_execution_budget()` exempts one
+buffered payload door (a whole message, an attachment, an upload) while
+keeping any end-to-end timeout; `without_timeout()` clears both. With neither
+set, the pipeline invents no total deadline, which keeps a slow response that
+continues making progress distinct from a stalled one. JMAP, DAV, Google and
+Graph set an execution budget; Google and Graph exempt their payload doors
+(`reference/google.md`, `reference/graph.md`).
 
-The total deadline is computed once before the redirect walk. Every wire
+The total deadline is computed once before the redirect walk (the execution
+budget joins it once the claims are held). Every wire
 attempt receives only the time remaining, and rate-limit admission, token
 lookup or refresh, response-header waits, and retry sleeps are bounded by the
 same deadline. Redirects reset their per-hop retry and 401 budgets but never
@@ -399,8 +412,8 @@ Because `read_timeout` is the only inactivity bound and it is per-account, every
 body drain must apply it. Unselected error statuses go through
 `read_capped_response_body(response, account, deadline)`, never
 `reqwest::Response::bytes()`: a server that sends 4xx headers and then stalls
-mid-body would otherwise block forever, and the google and graph accounts set no
-`request_timeout` to rescue it. The capped reader also stops reading at
+mid-body would otherwise block forever, and a payload door or an account
+without an execution budget has no total deadline to rescue it. The capped reader also stops reading at
 `STATUS_BODY_CAP`, where `bytes()` buffers the whole body before any cap
 applies.
 
@@ -564,18 +577,24 @@ feeds the per-account meter and the bandwidth-cap throttle.
   retry budget: a 401 retry no longer burns one of the `max_attempts`
   network attempts.
 - 5xx or in `policy.statuses` -> retry candidate, subject to resolved replay
-  policy (401/429/405/501 refusals excepted). Allowed retries use backoff. Honor
-  `Retry-After` (delta-seconds + RFC 9110 HTTP-date via
-  `httpdate`), capped by `policy.honor_retry_after_cap` (single
-  source of truth). Without `Retry-After`: exponential backoff
-  with **proportional** jitter (0..capped), capped at
-  `policy.max_backoff`. Jitter entropy comes from the workspace
-  UUID RNG (`Uuid::new_v4`), not `SystemTime::now`, so a clock jump
-  cannot influence the wait.
-- 429 -> same retry path with `Retry-After` honored. If the overall deadline
-  expires during backoff, the drained 429 becomes the terminal
-  `Error::RateLimited` with its uncapped hint. No retry is dispatched, and
-  earlier possible-commit evidence still requires reconciliation.
+  policy (401/429/405/501 refusals excepted). The effective wait is the
+  server's `Retry-After` (delta-seconds + RFC 9110 HTTP-date via `httpdate`),
+  never less than local backoff: exponential with **proportional** jitter
+  (half the base plus up to one base), capped at `policy.max_backoff` (5 s by default),
+  so `Retry-After: 0` or an elapsed hint does not retry hot. Jitter entropy
+  comes from the workspace UUID RNG (`Uuid::new_v4`), not `SystemTime::now`,
+  so a clock jump cannot influence the wait.
+- **Net sleeps only short waits.** An effective wait above
+  `policy.max_absorbed_wait` (5 s by default), or one that would end past the
+  request's deadline, is not slept: the received failure returns at once,
+  carrying the server's uncapped hint - `Error::RateLimited` for a 429,
+  otherwise `Error::RetryBudgetExhausted` with
+  `RetryStopReason::ServerWait`. The same holds when a timer wakes past the
+  deadline. Net never clamps a long hint and retries early.
+- 429 -> same retry path. If the overall deadline expires during backoff, the
+  drained 429 becomes the terminal `Error::RateLimited` with its uncapped
+  hint. No retry is dispatched, and earlier possible-commit evidence still
+  requires reconciliation.
 - Network / timeout / decode errors -> retry if
   `policy.network_errors && attempt < max_attempts` **and the failure
   is replayable**. See "Replay safety" below.
@@ -607,8 +626,25 @@ decides, never `retry_after_history.last()`, which skips unhinted responses.
 Google's observer projects what remains of the anchored hint onto its wall
 clock only for its project hold's paired deadline.
 
-Retry waits apply `honor_retry_after_cap` after parsing; that cap does not
-rewrite server evidence.
+#### Who owns a retry
+
+Each wait has one owner, decided by its length. Net owns recovery **inside
+one logical request**: a transport failure that provably did not reach the
+server, the one 401 refresh, and a retryable status whose effective wait is at
+most `max_absorbed_wait`. Those blips stay invisible, which is what an
+enterprise user opening a message expects. Every longer server wait belongs to
+the caller, across time: in `bifrost-sync` the throttle bucket, the scope's own
+pacing, the poll loop and the mutation campaign (`reference/sync.md`); on a
+direct consumer door, the consumer. Before this split net clamped a long hint
+to 60 s and retried early, parked the request's concurrency permit through the
+sleep, hid the throttle from engine work sharing its budget, and could hold a
+foreground call for minutes before anyone learned of it.
+
+The two layers still multiply short retries: a campaign resubmission runs
+net's attempts again. That is accepted, not an accident. Every resubmission
+waits the engine's advice-driven delay first, and nothing at either layer
+retries before a server deadline; what multiplies is attempts at blips the
+server gave no wait for.
 
 A 429 absorbed by this retry loop is not returned as an `AccountError` to
 `bifrost-sync`, so it does not populate the engine's shared throttle bucket.
@@ -1281,8 +1317,8 @@ arm only while awaiting hyper, never while awaiting admission. An exhausted
 response-header active-time budget expires even when the next dispatch poll
 begins upload admission. Admission pauses only unspent time.
 
-`RequestBuilder::without_timeout()` suppresses an account default total deadline
-while retaining header and body inactivity bounds. JMAP uses it for long-lived
+`RequestBuilder::without_timeout()` suppresses the account execution budget and
+any end-to-end timeout while retaining header and body inactivity bounds. JMAP uses it for long-lived
 EventSource responses; ordinary JMAP requests keep the configured timeout.
 
 ## Range fetches (`download_stream`)

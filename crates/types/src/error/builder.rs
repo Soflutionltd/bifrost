@@ -175,7 +175,7 @@ impl AccountErrorBuilder {
     #[must_use]
     pub fn new(primary_cause: PrimaryCause) -> Self {
         let status = match &primary_cause {
-            PrimaryCause::Server(super::cause::ServerCause::Error { status }) => *status,
+            PrimaryCause::Server(super::cause::ServerCause::Error { status, .. }) => *status,
             _ => None,
         };
         Self {
@@ -689,7 +689,7 @@ mod tests {
                 }),
             ),
             (
-                ServerCause::Error { status: Some(554) },
+                ServerCause::error(Some(554)),
                 Cause::Wire(WireCause::Smtp(EnhancedStatusCode::new(554, None, None))),
             ),
         ] {
@@ -987,19 +987,18 @@ mod primary_cause_tests {
     fn primary_server_status_owns_classification_but_diagnostics_can_be_refined() {
         for (status, retryable) in [(Some(503), true), (Some(403), false), (None, false)] {
             let default =
-                AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::Error { status }))
+                AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::error(status)))
                     .try_build()
                     .unwrap();
             assert_eq!(default.telemetry_fields().status, status);
             let cleared = default.into_builder().status(None).try_build().unwrap();
             assert_eq!(cleared.telemetry_fields().status, None);
-            let error =
-                AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::Error { status }))
-                    .operation(AccountOperation::Hydrate)
-                    .status(Some(418))
-                    .push_cause(Cause::Server(ServerCause::Error { status: Some(503) }))
-                    .try_build()
-                    .unwrap();
+            let error = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::error(status)))
+                .operation(AccountOperation::Hydrate)
+                .status(Some(418))
+                .push_cause(Cause::Server(ServerCause::error(Some(503))))
+                .try_build()
+                .unwrap();
             assert_eq!(
                 error.kind(),
                 &AccountErrorKind::Server(ServerErrorKind::Error { status })

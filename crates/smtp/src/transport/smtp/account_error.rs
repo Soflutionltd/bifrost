@@ -720,9 +720,7 @@ fn contract_violation(response: &Response, protocol: Protocol) -> PrimaryCause {
 }
 
 fn server_error(status: u16) -> PrimaryCause {
-    PrimaryCause::Server(ServerCause::Error {
-        status: Some(status),
-    })
+    PrimaryCause::Server(ServerCause::error(Some(status)))
 }
 
 /// Boundary translation: map a message-builder `crate::error::Error` into the

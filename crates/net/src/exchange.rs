@@ -16,6 +16,36 @@ impl RequestDeadline {
         Self(timeout.map(|timeout| tokio::time::Instant::now() + timeout))
     }
 
+    /// This deadline, or one `budget` from now if that comes first. How an
+    /// execution budget joins an end-to-end deadline: whichever expires
+    /// earlier bounds the request.
+    #[must_use]
+    pub fn tightened(self, budget: Option<Duration>) -> Self {
+        let Some(budget) = budget else {
+            return self;
+        };
+        let started = tokio::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(far_future);
+        Self(Some(match self.0 {
+            Some(at) => at.min(started),
+            None => started,
+        }))
+    }
+
+    /// Whether a wait of `delay` from now ends before this deadline does.
+    /// The retry loop asks before sleeping, so a wait that cannot be
+    /// followed by an attempt is never slept.
+    #[must_use]
+    pub fn fits(self, delay: Duration) -> bool {
+        match self.0 {
+            Some(at) => tokio::time::Instant::now()
+                .checked_add(delay)
+                .is_some_and(|end| end < at),
+            None => true,
+        }
+    }
+
     /// Deadline check for the response-body path.
     ///
     /// Expiry here is not the same event as expiry before dispatch:
@@ -113,6 +143,11 @@ impl RequestDeadline {
             }
         }
     }
+}
+
+/// A tokio instant far enough out to stand for "never" without overflow.
+fn far_future() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(86_400 * 365 * 30)
 }
 
 /// Mutable state for one hop. The public exchange door is RequestBuilder plus

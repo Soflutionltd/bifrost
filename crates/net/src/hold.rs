@@ -17,6 +17,12 @@ pub(crate) struct HoldRegistry(Mutex<HashMap<crate::HoldKey, Held>>);
 /// A key in a Net-owned registry. Dropping handles cannot erase a hold.
 /// Handles look up the key on every access, so pruning expired entries cannot
 /// fork an old handle away from a newly opened one.
+///
+/// This store decides whether a wire request may dispatch. The engine's
+/// throttle bucket (scheduling of engine work) and its push-ask admission
+/// (who may next ask for a subscription) can hold the same instant but enforce
+/// other decisions, which is why they are not merged into it; see
+/// `bifrost_sync::throttle::ThrottleBucket`.
 #[derive(Clone)]
 pub struct SharedHold {
     registry: Arc<HoldRegistry>,

@@ -1593,7 +1593,7 @@ mod tests {
             &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(503) }),
             None,
             Some(AccountOperation::SyncChanges),
-            &chain(Cause::Server(ServerCause::Error { status: Some(503) })),
+            &chain(Cause::Server(ServerCause::error(Some(503)))),
             None,
             None,
             None,
@@ -1602,7 +1602,7 @@ mod tests {
             &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(451) }),
             None,
             Some(AccountOperation::SyncChanges),
-            &chain(Cause::Server(ServerCause::Error { status: Some(451) })),
+            &chain(Cause::Server(ServerCause::error(Some(451)))),
             None,
             None,
             None,
@@ -1618,7 +1618,7 @@ mod tests {
     fn an_smtp_5xx_is_a_permanent_refusal_not_a_retry() {
         for protocol in [Protocol::Smtp, Protocol::Lmtp] {
             let error = crate::error::AccountErrorBuilder::new(crate::error::PrimaryCause::Server(
-                ServerCause::Error { status: Some(554) },
+                ServerCause::error(Some(554)),
             ))
             .protocol(protocol)
             .try_build()
@@ -1626,7 +1626,7 @@ mod tests {
             assert_eq!(error.recovery(), &RecoveryClass::ProviderRefused);
         }
         let error = crate::error::AccountErrorBuilder::new(crate::error::PrimaryCause::Server(
-            ServerCause::Error { status: Some(554) },
+            ServerCause::error(Some(554)),
         ))
         .protocol(Protocol::Graph)
         .push_cause(Cause::Wire(WireCause::Smtp(
@@ -1635,6 +1635,26 @@ mod tests {
         .try_build()
         .expect("valid server failure with secondary evidence");
         assert!(error.recovery().is_retryable());
+    }
+
+    /// A plain 5xx that carried `Retry-After` keeps the hint in its retry
+    /// advice: the transport hands such a wait up rather than sleeping it.
+    #[test]
+    fn a_hinted_plain_server_error_keeps_its_retry_hint() {
+        let hint = RetryHint::After(Duration::from_secs(120));
+        let error = crate::error::AccountErrorBuilder::new(crate::error::PrimaryCause::Server(
+            ServerCause::Error {
+                status: Some(500),
+                retry_hint: Some(hint),
+            },
+        ))
+        .operation(AccountOperation::SyncChanges)
+        .try_build()
+        .expect("valid server failure");
+        let RecoveryClass::Retry(advice) = error.recovery() else {
+            panic!("a 500 retries, got {:?}", error.recovery());
+        };
+        assert_eq!(advice.retry_hint, Some(hint));
     }
 
     #[test]
@@ -2037,9 +2057,9 @@ mod tests {
             ),
             (
                 "ProviderRefused",
-                build(crate::error::PrimaryCause::Server(ServerCause::Error {
-                    status: Some(451),
-                })),
+                build(crate::error::PrimaryCause::Server(ServerCause::error(
+                    Some(451),
+                ))),
             ),
             (
                 "UnknownPermanent",

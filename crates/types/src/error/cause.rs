@@ -100,7 +100,7 @@ impl PrimaryCause {
                 ServerCause::Unavailable { .. } => ServerErrorKind::Unavailable,
                 ServerCause::RateLimited { .. } => ServerErrorKind::RateLimited,
                 ServerCause::QuotaExhausted { .. } => ServerErrorKind::QuotaExhausted,
-                ServerCause::Error { status } => ServerErrorKind::Error { status: *status },
+                ServerCause::Error { status, .. } => ServerErrorKind::Error { status: *status },
             }),
             Self::State(c) => match c {
                 StateCause::AccountClosed => AccountErrorKind::AccountClosed,
@@ -583,26 +583,41 @@ pub enum ServerCause {
         retry_hint: Option<RetryHint>,
         throttle: Throttle,
     },
+    /// A server failure the other variants do not name. `retry_hint` carries
+    /// a `Retry-After` the response sent with it (an HTTP 500 can carry one):
+    /// bifrost-net hands a long server wait up rather than sleeping it, so
+    /// the hint must survive to the engine's pacing or the next attempt would
+    /// go out before the server asked for it.
     Error {
         status: Option<u16>,
+        retry_hint: Option<RetryHint>,
     },
 }
 
 impl ServerCause {
+    /// A server failure with a status and no retry hint.
+    #[must_use]
+    pub fn error(status: Option<u16>) -> Self {
+        Self::Error {
+            status,
+            retry_hint: None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn retry_hint(&self) -> Option<RetryHint> {
         match self {
             Self::Unavailable { retry_hint }
             | Self::RateLimited { retry_hint, .. }
-            | Self::QuotaExhausted { retry_hint, .. } => *retry_hint,
-            Self::Error { .. } => None,
+            | Self::QuotaExhausted { retry_hint, .. }
+            | Self::Error { retry_hint, .. } => *retry_hint,
         }
     }
 
     #[must_use]
     pub(crate) fn status(&self) -> Option<u16> {
         match self {
-            Self::Error { status } => *status,
+            Self::Error { status, .. } => *status,
             Self::Unavailable { .. } | Self::RateLimited { .. } | Self::QuotaExhausted { .. } => {
                 None
             }

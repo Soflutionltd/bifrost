@@ -6785,7 +6785,11 @@ cross attachment boundaries must stamp that stable budget identity. The new
 attachment has its own live recording fence and consults the existing shared
 deadlines.
 
-A 429 retried entirely inside `bifrost-net` does not reach this bucket: the
+Retry ownership is split by wait length (`reference/net.md`, "Who owns a
+retry"): `bifrost-net` sleeps only short server waits (5 s by default) and
+returns every longer one at once with the server's uncapped hint, so every long
+wait reaches the engine. A 429 retried entirely inside `bifrost-net` - a short
+one - does not reach this bucket: the
 engine records returned `AccountError` evidence, not individual HTTP responses.
 Protocol error observers can record the response in net's shared hold registry;
 requests using the matching `hold_gate` then encounter that hold before dispatch,
@@ -6797,6 +6801,20 @@ server throttle can populate the engine bucket, while a net `LocalHold` remains
 operation-only pacing to avoid recording net's deadline again. This boundary
 keeps successful transport retries transparent to the user; it is not a promise
 that every observed HTTP throttle pauses all work sharing an engine budget.
+
+**Scope pacing.** A server hint that names no throttle key - a
+`503 Retry-After`, a hinted plain 5xx, a throttle lifted to no key - records
+nothing in this bucket. Because net now hands such waits up instead of sleeping
+them, a failed scope drive records the hint on the scope itself
+(`CursorRegistry::pace_scope_for_drive`, from `recovery::scope_retry_deadline`)
+while it still holds the scope's drive lease, fenced by the drive's generation
+so a late result cannot pace a re-established scope. Both producers check it
+(`scope_retry_not_before`) inside the lease before admission and treat it as a
+scope-local `Held`: the poll loop sleeps it out, the push reconciler defers the
+scope and its timer and readiness scan include it, so a fresh push hint a second
+later re-defers rather than driving before the server asked. Scope deletion
+drops the pace; a topology replacement that retains the scope keeps it. A
+hintless failure paces nothing here, and each lane's own fallback wait applies.
 
 Keys reach the work they hold two ways. A key LIFTED from a
 `ThrottleScope` (see below) is the account's own `Account` key or one of its

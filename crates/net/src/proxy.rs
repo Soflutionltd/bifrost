@@ -106,9 +106,7 @@ impl TunnelError {
                 None,
             ),
             Self::ProxyRefused { status } => (
-                PrimaryCause::Server(ServerCause::Error {
-                    status: Some(*status),
-                }),
+                PrimaryCause::Server(ServerCause::error(Some(*status))),
                 Some(*status),
             ),
         }

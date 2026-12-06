@@ -136,6 +136,46 @@ impl GmailEndpoint {
     pub(crate) fn uses_data_concurrency(self) -> bool {
         !matches!(self, Self::Watch | Self::Stop)
     }
+
+    /// Whether the request or its answer can carry a whole message or an
+    /// attachment (`format=raw`, an attachment body, a send or draft with
+    /// its raw MIME). Such a transfer is exempt from the account's execution
+    /// budget: over a slow link a healthy 25 MB message outlasts any fixed
+    /// budget, and the inactivity timeout still catches a stall. `Unlisted`
+    /// counts as a payload door, since an unknown endpoint may be one.
+    pub(crate) fn carries_payload(self) -> bool {
+        match self {
+            Self::AttachmentGet
+            | Self::MessagesGet
+            | Self::ThreadsGet
+            | Self::MessagesSend
+            | Self::DraftsCreate
+            | Self::DraftsGet
+            | Self::DraftsUpdate
+            | Self::DraftsSend
+            | Self::Unlisted => true,
+            Self::Profile
+            | Self::History
+            | Self::Watch
+            | Self::Stop
+            | Self::LabelsGet
+            | Self::LabelsCreate
+            | Self::LabelsWrite
+            | Self::ThreadsList
+            | Self::ThreadsModify
+            | Self::ThreadsDelete
+            | Self::MessagesList
+            | Self::MessagesModify
+            | Self::MessagesDelete
+            | Self::MessagesBatchWrite
+            | Self::DraftsList
+            | Self::DraftsDelete
+            | Self::SettingsGet
+            | Self::FiltersWrite
+            | Self::SendAsUpdate
+            | Self::VacationUpdate => false,
+        }
+    }
 }
 
 #[cfg(test)]

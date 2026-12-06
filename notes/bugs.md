@@ -307,18 +307,21 @@ be presented again; pruning by the persisted watermark was shown unsound
 later attachment can reissue a generation the durable ledger never saw and one
 walk stamp labels several reports (codex spar 01a23fe6).
 
-The same observation is also ingested twice through the carry-forward slot:
-`disturb_establishments`, `release_undelivered` and `abandon_checkpoints`
-(`crates/sync/src/cursor/coverage.rs`) retire an id with `carry_and_forget`,
-keeping its debt, while `claim_locked` still answers that id's later
-acknowledgement from its receipt. An acknowledgement submitted before the
-disturbance, departure or lag that still lands discharges the entry, and the
-carried copy is later ingested by a same-scope publication or reset: the
-entry reopens or its revision is refreshed, invalidating an in-flight repair
-result, and an `OperatorBlocked` policy is kept. `carried` is one merged
-claim, so one id's share cannot be subtracted without dropping others'. Static
-trace; whether an abandoned page's acknowledgement can land after a lag is not
-established. The same observation identity closes it.
+Receiver departure can also cause a second ingestion through the carry-forward
+slot. In `crates/sync/src/cursor/coverage.rs`, `disturb_establishments` retires
+change publications in voided establishment windows, and `sweep_undelivered`
+retires backfill publications that no remaining numbered receiver can
+acknowledge. Both use `carry_and_forget` to preserve debt. An acknowledgement
+submitted before departure can still replay the retired claim from its receipt
+if it passes the writer's checks. The establishment path allows this through
+`AckRequest::admitted_whole`.
+
+A later same-scope publication or reset can ingest the carried copy again.
+If a repair discharged the entry in between, it can reopen with its
+`OperatorBlocked` policy intact. If the entry is still open, the duplicate
+can refresh its revision and invalidate an in-flight repair result. The
+`carried` slot merges claims, so one publication's share cannot be subtracted
+without dropping others'. The same observation identity closes it.
 
 ## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 

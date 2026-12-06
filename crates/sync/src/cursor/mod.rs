@@ -90,6 +90,13 @@ struct RegistryState {
     /// Users expect one terminal notification until a restart or reattach,
     /// even when later push hints arrive without any poll owner.
     parked: HashMap<CursorScope, DriveGeneration>,
+    /// Earliest moment a scope's next drive may reach the wire, from a
+    /// server hint its last failed drive carried (`pace_scope_for_drive`).
+    /// Keyed like the cursor, so deleting the scope drops it and a
+    /// re-established scope starts unpaced; a topology replacement that
+    /// retains the scope keeps it, because the server's wait still stands.
+    /// Both producers (poll and push) consult it before admission.
+    retry_not_before: HashMap<CursorScope, tokio::time::Instant>,
     /// Cursor shapes of the CURRENT account model: every scope discovered or
     /// registered since the last topology replacement, which replaces it.
     /// Lifecycle creation maps a new membership through this, not through the
@@ -417,6 +424,7 @@ impl CursorRegistry {
     pub fn delete(&self, scope: &CursorScope) {
         let mut state = self.state.write().expect("poisoned");
         state.parked.remove(scope);
+        state.retry_not_before.remove(scope);
         state.cursors.remove(scope);
         state.incarnations.remove(scope);
         for entry in state.membership_index.values_mut() {
@@ -627,6 +635,14 @@ impl CursorRegistry {
             .scope_generations
             .clone_from(&current.scope_generations);
         replacement.reach.merge(&current.reach);
+        // A retained scope keeps the server's requested wait; a dropped one
+        // takes nothing with it.
+        replacement.retry_not_before = current
+            .retry_not_before
+            .iter()
+            .filter(|(scope, _)| replacement.cursors.contains_key(*scope))
+            .map(|(scope, until)| (scope.clone(), *until))
+            .collect();
         // Terminal verdicts from either registry describe an older account.
         replacement.parked.clear();
         *current = replacement;
@@ -710,6 +726,54 @@ impl CursorRegistry {
             cancel.cancel();
         }
         true
+    }
+
+    /// Record that this scope must not reach the wire again before `until`,
+    /// a server hint its failed drive carried. Called by the failing drive
+    /// while it still holds the scope lease, so the other producer, queued
+    /// on that lease, finds the wait already published. Ignored unless the
+    /// drive still owns the scope's current fence (a late result must not
+    /// pace a re-established scope); an earlier deadline never shortens a
+    /// later one.
+    pub(crate) fn pace_scope_for_drive(
+        &self,
+        scope: &CursorScope,
+        generation: DriveGeneration,
+        until: tokio::time::Instant,
+    ) -> bool {
+        let mut state = self.state.write().expect("poisoned");
+        if !state.cursors.contains_key(scope)
+            || TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
+                != generation.registry
+            || state
+                .scope_generations
+                .get(scope)
+                .copied()
+                .unwrap_or(ScopeDeleteGeneration(0))
+                != generation.scope
+        {
+            return false;
+        }
+        let entry = state.retry_not_before.entry(scope.clone()).or_insert(until);
+        *entry = (*entry).max(until);
+        true
+    }
+
+    /// The pending server-requested wait for this scope, if one has not yet
+    /// elapsed. Every drive path checks it before admission.
+    #[must_use]
+    pub(crate) fn scope_retry_not_before(
+        &self,
+        scope: &CursorScope,
+    ) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        self.state
+            .read()
+            .expect("poisoned")
+            .retry_not_before
+            .get(scope)
+            .copied()
+            .filter(|until| *until > now)
     }
 
     /// Whether the current drive incarnation has a terminal recovery verdict.

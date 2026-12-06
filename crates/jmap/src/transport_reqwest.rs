@@ -154,7 +154,7 @@ impl ReqwestTransport {
         if let Some(policy) = default_retry {
             spec.default_retry = policy;
         }
-        spec.request_timeout = Some(timeout);
+        spec.execution_timeout = Some(timeout);
         spec.user_agent = concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION")).to_string();
         spec.follow_redirects = FollowRedirects::Enabled(redirect_policy);
         // TLS trust belongs to the Net's reqwest client, not AccountSpec.
@@ -890,7 +890,7 @@ mod tests {
             chunks: Vec::new(),
         }]);
         let mut spec = AccountSpec::new(Some(Arc::new(StaticTokenSource::new("token", None))));
-        spec.request_timeout = Some(Duration::from_secs(30));
+        spec.execution_timeout = Some(Duration::from_secs(30));
         let account = scripted_net(&script, bifrost_net::NetConfig::default())
             .attach_account(AccountId("sse-timeout".to_owned()), spec);
         let transport = ReqwestTransport {
@@ -1010,7 +1010,7 @@ impl ReqwestTransport {
             bifrost_net::StaticTokenSource::new("token", None),
         )));
         spec.default_retry = policy;
-        spec.request_timeout = Some(Duration::from_secs(45));
+        spec.execution_timeout = Some(Duration::from_secs(45));
         let account =
             bifrost_net::test_support::scripted_net(script, bifrost_net::NetConfig::default())
                 .attach_account(AccountId("api-limit".to_owned()), spec);

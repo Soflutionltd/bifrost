@@ -366,7 +366,8 @@ that explicit sparse projection.
   offset short of the chunk end is legitimate on any chunk, the final one
   included. The whole upload has one budget
   (`UPLOAD_TOTAL_TIMEOUT`), carried INTO each chunk PUT as the remainder of
-  its bifrost-net total deadline, so an expiry is classified at the stage it
+  its bifrost-net end-to-end deadline (`execute_aux` exempts any request that
+  passes its own budget from the account execution budget below), so an expiry is classified at the stage it
   hit (`Transport(Timeout)`, `Unsent` before dispatch or between chunks,
   `InFlight` awaiting headers); a timer around the loop threw that stage away
   and reported the expiry as a provider parse failure. A shutdown between
@@ -4227,6 +4228,20 @@ to rebuild without blaming the provider or silently missing mail.
 Payload versions use `PayloadVersion`; change and backfill outer versions use
 `TraitEnvelopeVersion`. These are separate types with explicit numeric access
 for storage; existing wire values are unchanged.
+
+## Execution budget
+
+Every buffered Graph request carries a two-minute execution budget
+(`GRAPH_EXECUTION_TIMEOUT`, `AccountSpec::execution_timeout`). Its clock starts
+once the request holds its mailbox concurrency slots, so a backfill queue on
+the four-slot mailbox limit never spends it; it then covers the attempts, net's
+short retry waits and the body drain. Without it a slowly answering server
+could hold a request in the transport for minutes before the engine learned
+anything. Streamed downloads and EWS streaming never take it, and an
+`execute_aux` caller that passes its own budget (the upload session) is exempt
+in favour of that budget. Long server waits are not slept inside it at all:
+net returns them at once with the hint (`reference/net.md`, "Who owns a
+retry").
 
 ## Mailbox budget ownership
 

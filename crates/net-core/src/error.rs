@@ -124,6 +124,10 @@ pub fn cap_status_body(body: Bytes) -> Bytes {
 pub enum RetryStopReason {
     AttemptBudget,
     ReplayForbidden,
+    /// The wait before the next attempt was longer than the transport
+    /// absorbs, or would have outlived the request's deadline. The caller
+    /// owns that wait; the final response carries the server's hint.
+    ServerWait,
 }
 
 /// Errors returned by `Net`, `AccountNet`, and `RequestBuilder`.

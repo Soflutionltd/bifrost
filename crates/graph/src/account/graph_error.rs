@@ -466,7 +466,7 @@ fn soap_fault_to_account_error(
             PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
         }
         SoapFaultCode::Client | SoapFaultCode::MustUnderstand | SoapFaultCode::VersionMismatch => {
-            PrimaryCause::Server(ServerCause::Error { status: Some(400) })
+            PrimaryCause::Server(ServerCause::error(Some(400)))
         }
         // Microsoft EWS specific faults the convergence audit
         // identified as recoverable but previously collapsed to
@@ -634,7 +634,7 @@ fn autodiscover_error(
             detail: DiagnosticText::support_only("Autodiscover refused the request"),
         })
     } else {
-        PrimaryCause::Server(ServerCause::Error { status: None })
+        PrimaryCause::Server(ServerCause::error(None))
     };
     // Server prose may echo credentials even under support consent.
     let mut builder = base_builder(ctx, cause.clone())

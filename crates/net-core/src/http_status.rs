@@ -119,7 +119,10 @@ pub fn classify_status(
                 Some(target) => PrimaryCause::State(StateCause::CursorInvalid {
                     scope: target.clone(),
                 }),
-                None => PrimaryCause::Server(ServerCause::Error { status: Some(code) }),
+                None => PrimaryCause::Server(ServerCause::Error {
+                    status: Some(code),
+                    retry_hint,
+                }),
             },
             408 | 502 | 503 | 504 => PrimaryCause::Server(ServerCause::Unavailable { retry_hint }),
             429 => PrimaryCause::Server(ServerCause::RateLimited {
@@ -130,7 +133,13 @@ pub fn classify_status(
                 throttle: Default::default(),
                 retry_hint,
             }),
-            _ => PrimaryCause::Server(ServerCause::Error { status: Some(code) }),
+            // The hint rides along: bifrost-net returns a long server wait
+            // instead of sleeping it, so dropping it here would let the
+            // engine retry before the server asked.
+            _ => PrimaryCause::Server(ServerCause::Error {
+                status: Some(code),
+                retry_hint,
+            }),
         },
     }
 }

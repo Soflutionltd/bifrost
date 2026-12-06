@@ -78,7 +78,7 @@ impl From<DavCredentials> for DispatchCredentials {
 /// DAV stores its own coordinated source and supplies it through the hop policy.
 fn dav_account_spec() -> AccountSpec {
     let mut spec = AccountSpec::new(None);
-    spec.request_timeout = Some(DAV_CLIENT_TIMEOUT);
+    spec.execution_timeout = Some(DAV_CLIENT_TIMEOUT);
     spec.follow_redirects = FollowRedirects::default();
     spec
 }
@@ -2745,7 +2745,7 @@ mod tests {
 
         let script = dav_script([Canned::Pending]);
         let mut spec = AccountSpec::new(None);
-        spec.request_timeout = Some(DAV_CLIENT_TIMEOUT);
+        spec.execution_timeout = Some(DAV_CLIENT_TIMEOUT);
         spec.response_headers_timeout = bifrost_net::ResponseHeadersTimeout::Unbounded;
         spec.follow_redirects = FollowRedirects::Disabled;
         spec.concurrency_limit = Some(bifrost_net::ConcurrencyLimit::new(1));
@@ -2756,6 +2756,7 @@ mod tests {
             holding_net
                 .get(BASE)
                 .without_bearer_auth()
+                .without_execution_budget()
                 .timeout(std::time::Duration::from_secs(60))
                 .send()
                 .await

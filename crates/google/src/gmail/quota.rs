@@ -487,12 +487,15 @@ mod tests {
     }
 
     async fn check_retry(status: StatusCode) {
-        let script =
-            ScriptedDispatch::new([quota_response(status, "rateLimitExceeded", Some("7200"))]);
+        // No Retry-After and no local backoff: net retries at once, inside
+        // the one-second project hold the observer recorded from the body,
+        // and the gate refuses the retry. (A long header hint is no longer
+        // slept or clamped by net at all; it returns at once.)
+        let script = ScriptedDispatch::new([quota_response(status, "rateLimitExceeded", None)]);
         let net = scripted_net(&script, NetConfig::default());
         let mut policy = RetryPolicy::default();
         policy.statuses.push(status);
-        policy.honor_retry_after_cap = Duration::ZERO;
+        policy.max_backoff = Duration::ZERO;
         let client = client(&net, "retry", Some("123"), policy);
         let error = client
             .get::<serde_json::Value>("/profile")

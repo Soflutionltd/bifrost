@@ -900,7 +900,7 @@ fn classify_sieve(
         // rejection they say nothing about why. Unknown extension codes
         // likewise. Both take the status-level default.
         Some(Sc::Warnings | Sc::Tag | Sc::Other(_)) | None => {
-            Translation::new(PrimaryCause::Server(ServerCause::Error { status: None }))
+            Translation::new(PrimaryCause::Server(ServerCause::error(None)))
         }
     };
 
@@ -1012,9 +1012,7 @@ fn classify_status(
 
 fn fallback_status(_text: &str, fallback: &StatusFallback) -> Translation {
     match fallback {
-        StatusFallback::No => {
-            Translation::new(PrimaryCause::Server(ServerCause::Error { status: None }))
-        }
+        StatusFallback::No => Translation::new(PrimaryCause::Server(ServerCause::error(None))),
         StatusFallback::Bad => Translation::new(PrimaryCause::Request(RequestCause::Malformed {
             detail: DiagnosticText::support_only("server returned BAD with no response code"),
         })),
@@ -1391,7 +1389,7 @@ pub(super) fn store_failed_error(
     operation: AccountOperation,
     folder: &MailboxName,
 ) -> AccountError {
-    AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::Error { status: None }))
+    AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::error(None)))
         .context(ERROR_CONTEXT)
         .operation(operation)
         .scope(bifrost_types::ErrorScope::Cursor(

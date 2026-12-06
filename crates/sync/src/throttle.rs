@@ -49,6 +49,18 @@ use tokio::time::Instant;
 ///
 /// Deadlines are `tokio::time::Instant` - see the clock note at the top of
 /// this module. They are in-memory only; nothing persists a throttle wait.
+///
+/// One of three places a provider deadline can land, deliberately not merged:
+/// each enforces a different decision. This bucket decides when ENGINE work
+/// sharing an account, resource or budget is scheduled again. bifrost-net's
+/// `SharedHold` decides whether a matching WIRE request may dispatch at all,
+/// including direct consumer calls and other accounts on the same Net (and a
+/// net `LocalHold` is translated as operation-only pacing so its deadline is
+/// not recorded here twice). `PushAskAdmission::refused_until` decides whether
+/// a fresh push subscription ask may take the account's slot after a refusal,
+/// including one that arrived after detach, when a retired attachment may no
+/// longer write account holds here. They can hold the same instant; reading
+/// one in place of another would lose a decision.
 #[derive(Debug, Default)]
 pub struct ThrottleBucket {
     waits: std::sync::Arc<std::sync::Mutex<HashMap<ThrottleKey, Instant>>>,

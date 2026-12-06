@@ -140,14 +140,7 @@ impl Reconciler {
             }
             let ready: Vec<_> = deferred
                 .iter()
-                .filter(|scope| {
-                    crate::throttle::throttle_wait(
-                        &self.throttles,
-                        &self.account_id,
-                        &self.scope_keys(scope),
-                    )
-                    .is_none()
-                })
+                .filter(|scope| self.scope_hold(scope).is_none())
                 .cloned()
                 .collect();
             for scope in ready {
@@ -203,12 +196,21 @@ impl Reconciler {
     fn next_deferred_due(&self, deferred: &HashSet<CursorScope>) -> Option<std::time::Duration> {
         deferred
             .iter()
-            .map(|scope| {
-                let keys = self.scope_keys(scope);
-                crate::throttle::throttle_wait(&self.throttles, &self.account_id, &keys)
-                    .unwrap_or_default()
-            })
+            .map(|scope| self.scope_hold(scope).unwrap_or_default())
             .min()
+    }
+
+    /// The longer of the scope's throttle-bucket hold and its own pending
+    /// server wait (`CursorRegistry::scope_retry_not_before`). `None` when
+    /// neither holds it.
+    fn scope_hold(&self, scope: &CursorScope) -> Option<std::time::Duration> {
+        let keys = self.scope_keys(scope);
+        let bucket = crate::throttle::throttle_wait(&self.throttles, &self.account_id, &keys);
+        let paced = self
+            .cursors
+            .scope_retry_not_before(scope)
+            .map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
+        bucket.max(paced)
     }
 
     /// Drive each scope once, deferring any held by a scope-local throttle.
@@ -284,6 +286,14 @@ impl Reconciler {
                     let throttles = Arc::clone(&self.throttles);
                     let account_id = self.account_id.clone();
                     async move {
+                        // A server wait a failed drive of this scope
+                        // published (by either producer) holds this one.
+                        if let Some(until) = cursors.scope_retry_not_before(&scope) {
+                            return Err(crate::engine::drive_start::StartRefused::Held {
+                                scope_local: true,
+                                until,
+                            });
+                        }
                         let gate = crate::engine::drive_start::DriveStart {
                             current: &account_swap, control: &control, scheduler: &scheduler,
                             throttles: &throttles, account_id: &account_id, shutdown: &shutdown,
@@ -311,6 +321,8 @@ impl Reconciler {
                         let final_keys = crate::throttle::declared_keys(
                             account, &account_id, bifrost_types::ThrottleWork::Scope(&scope),
                         );
+                        let pace_cursors = Arc::clone(&cursors);
+                        let pace_scope = scope.clone();
                         let outcome = crate::multiplexer::changes::drive_changes_stream_admitted(
                             account,
                             scope,
@@ -329,6 +341,12 @@ impl Reconciler {
                             Some(leased),
                         )
                         .await;
+                        // Publish a hinted server wait while the lease is
+                        // still held, so the poller queued on it cannot slip
+                        // a drive in before the server asked.
+                        crate::multiplexer::pace_failed_drive(
+                            &pace_cursors, &pace_scope, registry_generation, &outcome,
+                        );
                         // The keys travel back with the outcome: whether a
                         // throttled drive's hint is kept is a question about
                         // THIS account's declaration, not the one computed
@@ -391,8 +409,10 @@ impl Reconciler {
                         &self.throttles,
                         &self.account_id,
                     ) {
-                        // Retry and Reconcile both record their deadline in the
-                        // shared throttle bucket and then SKIP this scope,
+                        // Retry and Reconcile both record their deadline - in
+                        // the shared throttle bucket for a keyed throttle, on
+                        // the scope's own pace (recorded inside the drive's
+                        // lease) for any other server hint - and then SKIP this scope,
                         // continuing the sweep. The reconciler is one task for
                         // the whole account, so sleeping the delay out inline
                         // froze every other scope's push reconciliation for a
@@ -513,7 +533,13 @@ impl Reconciler {
         keys: &[bifrost_types::ThrottleKey],
         deferred: &mut HashSet<CursorScope>,
     ) {
-        if crate::throttle::throttle_wait(&self.throttles, &self.account_id, keys).is_some() {
+        // The scope's own pending server wait counts as a hold: an
+        // `Unavailable` hint records nothing in the bucket, and dropping the
+        // scope here would let the next push hint drive it before the server
+        // asked.
+        if crate::throttle::throttle_wait(&self.throttles, &self.account_id, keys).is_some()
+            || self.cursors.scope_retry_not_before(scope).is_some()
+        {
             deferred.insert(scope.clone());
         }
     }

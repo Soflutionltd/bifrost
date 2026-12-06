@@ -637,6 +637,14 @@ async fn spawn_scope_poll_inner(
                 let throttles = Arc::clone(&throttles);
                 let account_id = account_id.clone();
                 async move {
+                    // A server wait the last failed drive of this scope
+                    // published (by either producer) holds this one too.
+                    if let Some(until) = drive_cursors.scope_retry_not_before(&scope) {
+                        return Err(crate::engine::drive_start::StartRefused::Held {
+                            scope_local: true,
+                            until,
+                        });
+                    }
                     let gate = crate::engine::drive_start::DriveStart {
                         current: &account, control: &control, scheduler: &scheduler,
                         throttles: &throttles, account_id: &account_id, shutdown: &shutdown,
@@ -685,6 +693,10 @@ async fn spawn_scope_poll_inner(
                         Some(leased),
                     )
                     .await;
+                    // Publish a hinted server wait while the lease is still
+                    // held, so the push reconciler queued on it cannot slip
+                    // a drive in before the server asked.
+                    pace_failed_drive(&advance_cursors, &advance_scope, registry_generation, &outcome);
                     // Read the post-drive cursor while the lease is still
                     // held. The lease no longer covers the tail of the poll
                     // iteration, so a push reconcile can advance this scope
@@ -795,6 +807,24 @@ async fn spawn_scope_poll_inner(
             next_poll,
         )
         .await;
+    }
+}
+
+/// Record the server wait a failed scope drive carried on the scope itself,
+/// for every producer to honour (`CursorRegistry::pace_scope_for_drive`).
+/// Must run while the drive still holds the scope lease.
+pub(crate) fn pace_failed_drive(
+    cursors: &CursorRegistry,
+    scope: &CursorScope,
+    generation: crate::cursor::DriveGeneration,
+    outcome: &Result<ChangesEvent, Error>,
+) {
+    let error = match outcome {
+        Ok(ChangesEvent::Terminated(error)) | Err(Error::Account(error)) => error,
+        _ => return,
+    };
+    if let Some(until) = crate::recovery::scope_retry_deadline(error) {
+        cursors.pace_scope_for_drive(scope, generation, until);
     }
 }
 

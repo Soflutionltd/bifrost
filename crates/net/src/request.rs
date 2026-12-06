@@ -117,13 +117,20 @@ enum TimeoutOverride {
 }
 
 impl TimeoutOverride {
-    fn resolve(self, inherited: Option<Duration>) -> RequestDeadline {
+    /// The caller's end-to-end deadline, running from now (or from wherever
+    /// a shared deadline started): it covers admission as well as execution.
+    fn end_to_end(&self) -> RequestDeadline {
         match self {
-            Self::Inherit => RequestDeadline::from_timeout(inherited),
-            Self::Unbounded => RequestDeadline::from_timeout(None),
-            Self::Bounded(duration) => RequestDeadline::from_timeout(Some(duration)),
-            Self::Deadline(deadline) => deadline,
+            Self::Inherit | Self::Unbounded => RequestDeadline::from_timeout(None),
+            Self::Bounded(duration) => RequestDeadline::from_timeout(Some(*duration)),
+            Self::Deadline(deadline) => *deadline,
         }
+    }
+
+    /// Whether the account's execution budget applies on top. Only
+    /// `without_timeout` suppresses it.
+    fn takes_execution_budget(&self) -> bool {
+        !matches!(self, Self::Unbounded)
     }
 }
 
@@ -319,6 +326,10 @@ struct RequestBuilderInner {
     retry: Option<RetryPolicy>,
     /// Optional per-request timeout override.
     timeout: TimeoutOverride,
+    /// Whether the account's execution budget applies. Cleared by
+    /// `without_execution_budget` for a buffered request whose payload may
+    /// be large (a whole message or attachment).
+    execution_budget: bool,
     /// Optional per-request redirect policy override. `None` uses the
     /// account's `AccountSpec::follow_redirects`.
     follow_redirects: Option<FollowRedirects>,
@@ -493,6 +504,7 @@ impl RequestBuilder {
                 quota_scope: None,
                 retry: None,
                 timeout: TimeoutOverride::Inherit,
+                execution_budget: true,
                 follow_redirects: None,
                 replay: None,
                 bearer_auth: true,
@@ -658,7 +670,9 @@ impl RequestBuilder {
         self
     }
 
-    /// Override the per-request timeout.
+    /// Set an end-to-end deadline for this request, running from now: it
+    /// bounds the concurrency-slot wait as well as execution. The account's
+    /// execution budget still applies too, the earlier expiry winning.
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.inner.timeout = TimeoutOverride::Bounded(timeout);
@@ -696,11 +710,23 @@ impl RequestBuilder {
         self
     }
 
-    /// Disable the account's default total request deadline for this request.
-    /// Header and body inactivity timeouts still apply.
+    /// Clear every total deadline for this request: the account's
+    /// execution budget and any end-to-end timeout set earlier. Header and
+    /// body inactivity timeouts still apply.
     #[must_use]
     pub fn without_timeout(mut self) -> Self {
         self.inner.timeout = TimeoutOverride::Unbounded;
+        self
+    }
+
+    /// Exempt this buffered request from the account's execution budget
+    /// while keeping any end-to-end timeout the caller sets. For a payload
+    /// door - a whole message, an attachment, an upload - whose healthy
+    /// transfer over a slow link can outlast any fixed budget; header and
+    /// body inactivity timeouts still catch a stall.
+    #[must_use]
+    pub fn without_execution_budget(mut self) -> Self {
+        self.inner.execution_budget = false;
         self
     }
 
@@ -760,7 +786,7 @@ impl RequestBuilder {
     async fn send_buffered(self) -> Result<Response, Error> {
         let credential_url = self.inner.credential_url;
         let limit = self.inner.account.max_buffered_response();
-        let internal = send_streaming_inner(self).await?;
+        let internal = send_streaming_inner(self, true).await?;
         // Held until the body is drained: this function returning, by any
         // path, is the end of the request.
         let _permit = internal.permit;
@@ -819,7 +845,7 @@ impl RequestBuilder {
     /// download endpoints.
     pub async fn send_streaming(self) -> Result<StreamingResponse, Error> {
         let credential_url = self.inner.credential_url;
-        let internal = send_streaming_inner(self).await.map_err(|error| {
+        let internal = send_streaming_inner(self, false).await.map_err(|error| {
             if credential_url {
                 error.redact_request_text()
             } else {
@@ -1171,6 +1197,7 @@ async fn acquire_claims(claims: Vec<(ConcurrencyLimit, usize)>) -> Vec<Concurren
 /// is not pretty - do not re-raise.
 pub(crate) async fn send_streaming_inner(
     builder: RequestBuilder,
+    buffered: bool,
 ) -> Result<InternalStreaming, Error> {
     let RequestBuilderInner {
         account,
@@ -1197,6 +1224,7 @@ pub(crate) async fn send_streaming_inner(
         credential_url: _,
         session_policy: _,
         statuses_as_data,
+        execution_budget,
     } = builder.inner;
 
     // Surface any deferred error from a fluent setter (e.g. `json()`
@@ -1211,13 +1239,25 @@ pub(crate) async fn send_streaming_inner(
     let policy = retry.unwrap_or_else(|| account.default_retry().clone());
     let retry_attempt_limit = policy.max_attempts;
     let redirect_policy = redirect_override.unwrap_or_else(|| account.follow_redirects().clone());
-    let deadline = timeout.resolve(account.request_timeout());
+    let deadline = timeout.end_to_end();
     // Claims for the whole logical request, taken before the first attempt
-    // and bounded by the same total deadline as every other wait, so an
-    // expiry here is `Timeout { Unsent }`. Held across retries and redirect
-    // hops: see `ConcurrencyLimit`.
+    // and bounded by the caller's end-to-end deadline, so an expiry here is
+    // `Timeout { Unsent }`. Held across retries and redirect hops: see
+    // `ConcurrencyLimit`.
     let claims = normalize_claims(account.concurrency_limit(), concurrency)?;
     let permit = deadline.bound(acquire_claims(claims)).await?;
+    // The account's execution budget starts only now. Waiting for a
+    // concurrency slot behind healthy sibling requests is queueing, not a
+    // slow server: counting it would turn a busy backfill into local
+    // timeouts that a mutation campaign then spends its retries on without
+    // ever reaching the wire. It bounds buffered API calls only; a streamed
+    // body may be legitimately long, and stays bounded by its per-attempt
+    // header and inactivity timeouts plus any deadline the caller set.
+    let deadline = if buffered && execution_budget && timeout.takes_execution_budget() {
+        deadline.tightened(account.execution_timeout())
+    } else {
+        deadline
+    };
     if !headers.contains_key(reqwest::header::USER_AGENT) {
         let value = reqwest::header::HeaderValue::from_str(account.user_agent()).map_err(|e| {
             Error::InvalidRequest {
@@ -1608,12 +1648,21 @@ pub(crate) async fn send_streaming_inner(
                             },
                         });
                     }
+                    // The effective wait is the server's, never shorter than
+                    // local backoff: a `Retry-After: 0` or an already elapsed
+                    // hint must not retry hot.
+                    let backoff = backoff_for(&policy, attempt);
                     let wait = retry_after
-                        .map(|hint| {
-                            hint.min_delay(std::time::SystemTime::now())
-                                .min(policy.honor_retry_after_cap)
-                        })
-                        .unwrap_or_else(|| backoff_for(&policy, attempt));
+                        .map(|hint| hint.min_delay(std::time::SystemTime::now()))
+                        .map_or(backoff, |server| server.max(backoff));
+                    // Net absorbs only short waits (see `RetryPolicy`). A
+                    // longer one, or one the deadline leaves no attempt
+                    // after, returns now with the server's uncapped hint so
+                    // the caller paces the retry no earlier than asked. The
+                    // old shape clamped the hint and retried early.
+                    if wait > policy.max_absorbed_wait || !deadline.fits(wait) {
+                        return Err(server_wait_refusal(status, evidence, retry_after_history));
+                    }
                     // A throttled attempt must keep its debit so sibling
                     // requests cannot spend the quota it just used.
                     if status != StatusCode::TOO_MANY_REQUESTS
@@ -1622,17 +1671,14 @@ pub(crate) async fn send_streaming_inner(
                         debit.refund_acknowledged();
                     }
                     let slept = deadline.sleep(wait).await;
-                    // If backoff uses the last of the deadline, callers still
-                    // need the server's retry advice to pace the next request.
-                    if status == StatusCode::TOO_MANY_REQUESTS
-                        && (slept.is_err() || deadline.remaining().is_err())
-                    {
-                        return Err(Error::RateLimited {
-                            final_response: evidence,
-                        });
+                    // A timer can wake past a deadline the wait fitted when
+                    // it was checked. The received failure and its hint are
+                    // still the caller's best pacing evidence, so they win
+                    // over a bare timeout.
+                    if slept.is_err() || deadline.remaining().is_err() {
+                        return Err(server_wait_refusal(status, evidence, retry_after_history));
                     }
                     prior_attempts.push(status_evidence(evidence));
-                    slept?;
                     continue;
                 }
                 return Err(status_evidence(evidence));
@@ -2052,6 +2098,26 @@ fn append_status_marker(buf: &mut Vec<u8>, marker: &[u8]) {
 /// make the backoff effectively a random-1-second sleep. By taking
 /// jitter from `0..capped`, the wait stays in the spirit of the
 /// policy: half-base plus up-to-full-base.
+/// The terminal error for a retryable status whose wait net will not sleep:
+/// a 429 stays the throttle it is, anything else reports that the server's
+/// wait stopped the loop. Both carry the received response and its hint.
+fn server_wait_refusal(
+    status: StatusCode,
+    evidence: FinalResponse,
+    retry_after_history: Vec<bifrost_types::RetryHint>,
+) -> Error {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Error::RateLimited {
+            final_response: evidence,
+        };
+    }
+    Error::RetryBudgetExhausted {
+        final_response: Some(evidence),
+        retry_after_history,
+        stop_reason: crate::RetryStopReason::ServerWait,
+    }
+}
+
 fn backoff_for(policy: &RetryPolicy, attempt: u32) -> Duration {
     let base = policy.initial_backoff;
     let exp = attempt.saturating_sub(1).min(16);
@@ -3467,11 +3533,19 @@ mod tests {
             .send()
             .await;
         let Err(error) = result else {
-            panic!("the total deadline must interrupt retry backoff");
+            panic!("the total deadline leaves no retry");
         };
 
-        assert!(matches!(error.terminal(), Error::Timeout { .. }));
-        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        // A wait the deadline leaves no attempt after is never slept: the
+        // received 503 and its hint return at once instead of a timeout.
+        assert!(matches!(
+            error.terminal(),
+            Error::RetryBudgetExhausted {
+                stop_reason: crate::RetryStopReason::ServerWait,
+                ..
+            }
+        ));
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(script.requests().len(), 1);
     }
 
@@ -3511,12 +3585,12 @@ mod tests {
                 .err()
                 .expect("the total deadline must interrupt retry backoff");
 
-            // Anchored at the 429's arrival: the transport already slept
-            // five seconds of it, so the caller owes only the remaining 25.
+            // Anchored at the 429's arrival. The wait does not fit the
+            // deadline, so nothing is slept and the caller owes all 30.
             let hint = Some(RetryHint::Until(started + Duration::from_secs(30)));
             assert_eq!(
                 hint.map(|hint| hint.min_delay(std::time::SystemTime::now())),
-                Some(Duration::from_secs(25))
+                Some(Duration::from_secs(30))
             );
             assert!(
                 matches!(
@@ -3526,7 +3600,7 @@ mod tests {
                 ),
                 "{error:?}"
             );
-            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(started.elapsed(), Duration::ZERO);
             assert_eq!(script.requests().len(), 1 + usize::from(redirected));
 
             if redirected {
@@ -4035,6 +4109,197 @@ mod tests {
         assert_eq!(script.requests().len(), 256);
     }
 
+    /// A server wait longer than `max_absorbed_wait` is not slept, and not
+    /// clamped and retried early either: the failure returns after one
+    /// request, carrying the server's whole hint for the caller to pace.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn server_wait_returns_the_uncapped_hint_at_once() {
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+            let script = ScriptedDispatch::new([canned_with_headers(status, headers, b"wait")]);
+            let account = scripted_account(
+                &script,
+                NetConfig::default(),
+                Vec::new(),
+                RetryPolicy::default(),
+            );
+            let started = tokio::time::Instant::now();
+            let error = match account
+                .get("https://retry.test/resource")
+                .without_bearer_auth()
+                .send()
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("{status}: a long server wait must surface"),
+            };
+            assert_eq!(script.requests().len(), 1, "{status}: no early retry");
+            assert_eq!(started.elapsed(), Duration::ZERO, "{status}: nothing slept");
+            let hint = bifrost_types::RetryHint::Until(started + Duration::from_secs(120));
+            match error.terminal() {
+                Error::RateLimited { final_response } => {
+                    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(final_response.retry_after, Some(hint));
+                }
+                Error::RetryBudgetExhausted {
+                    final_response: Some(final_response),
+                    stop_reason,
+                    ..
+                } => {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(*stop_reason, crate::RetryStopReason::ServerWait);
+                    assert_eq!(final_response.retry_after, Some(hint));
+                }
+                other => panic!("{status}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// A short hint is absorbed, but `Retry-After: 0` never retries hot:
+    /// local backoff is the floor of every wait net sleeps.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_zero_hint_waits_at_least_the_local_backoff() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        let script = ScriptedDispatch::new([
+            canned_with_headers(StatusCode::TOO_MANY_REQUESTS, headers, b"busy"),
+            canned(StatusCode::OK, b"ok"),
+        ]);
+        let account = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            RetryPolicy::default(),
+        );
+        let started = tokio::time::Instant::now();
+        account
+            .get("https://retry.test/resource")
+            .without_bearer_auth()
+            .send()
+            .await
+            .expect("a short throttle is absorbed");
+        assert_eq!(script.requests().len(), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "slept only {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A short wait that the deadline leaves no attempt after is not slept
+    /// into a bare timeout: the received 503 and its hint come back.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_wait_past_the_deadline_returns_the_received_failure() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        let script = ScriptedDispatch::new([canned_with_headers(
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            b"busy",
+        )]);
+        let account = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            RetryPolicy::default(),
+        );
+        let error = match account
+            .get("https://retry.test/resource")
+            .without_bearer_auth()
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("the deadline leaves no retry"),
+        };
+        assert!(matches!(
+            error.terminal(),
+            Error::RetryBudgetExhausted {
+                stop_reason: crate::RetryStopReason::ServerWait,
+                final_response: Some(r),
+                ..
+            } if r.status == StatusCode::SERVICE_UNAVAILABLE && r.retry_after.is_some()
+        ));
+    }
+
+    /// The account execution budget starts once the request holds its
+    /// concurrency claim: ten seconds queued behind a sibling does not spend
+    /// a five-second budget.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn execution_budget_starts_after_the_concurrency_claim() {
+        let script = ScriptedDispatch::new([
+            Canned::Stream {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                chunks: vec![Bytes::from_static(b"held")],
+            },
+            canned(StatusCode::OK, b"queued"),
+        ]);
+        let mut spec = crate::AccountSpec::new(None);
+        spec.execution_timeout = Some(Duration::from_secs(5));
+        spec.concurrency_limit = Some(crate::ConcurrencyLimit::new(1));
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(crate::AccountId("budget".to_owned()), spec);
+        let holder = account
+            .get("https://budget.test/holder")
+            .without_bearer_auth()
+            .send_streaming()
+            .await
+            .expect("the holder opens");
+        let queued = tokio::spawn({
+            let account = account.clone();
+            async move {
+                account
+                    .get("https://budget.test/queued")
+                    .without_bearer_auth()
+                    .send()
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop(holder);
+        let response = queued
+            .await
+            .expect("task")
+            .expect("queueing does not spend the execution budget");
+        assert_eq!(response.body, Bytes::from_static(b"queued"));
+    }
+
+    /// A streamed response never takes the account execution budget: a
+    /// body read long after the budget would have expired still succeeds.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_streamed_body_outlives_the_execution_budget() {
+        use futures::StreamExt as _;
+        let script = ScriptedDispatch::new([Canned::Stream {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            chunks: vec![Bytes::from_static(b"late")],
+        }]);
+        let mut spec = crate::AccountSpec::new(None);
+        spec.execution_timeout = Some(Duration::from_secs(1));
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(crate::AccountId("stream-budget".to_owned()), spec);
+        let mut response = account
+            .get("https://budget.test/stream")
+            .without_bearer_auth()
+            .send_streaming()
+            .await
+            .expect("opens");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let chunk = response
+            .body
+            .next()
+            .await
+            .expect("a chunk")
+            .expect("no timeout");
+        assert_eq!(chunk, Bytes::from_static(b"late"));
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn exhausted_status_retry_keeps_the_final_hint_and_body() {
         let mut first_headers = HeaderMap::new();
@@ -4051,7 +4316,9 @@ mod tests {
             Vec::new(),
             RetryPolicy {
                 max_attempts: 2,
-                honor_retry_after_cap: Duration::from_secs(10),
+                max_absorbed_wait: Duration::from_secs(10),
+                // No local floor, so the wait is exactly the server's hint.
+                max_backoff: Duration::ZERO,
                 ..RetryPolicy::default()
             },
         );
@@ -4223,11 +4490,14 @@ mod tests {
     }
 
     /// The base doubles per attempt until `max_backoff` clamps it.
-    /// Attempt 7 with a 1 s base scales to 64 s, which the default
-    /// 60 s ceiling caps, so the window becomes `[30 s, 60 s]`.
+    /// Attempt 7 with a 1 s base scales to 64 s, which a 60 s ceiling
+    /// caps, so the window becomes `[30 s, 60 s]`.
     #[test]
     fn backoff_growth_is_clamped_by_max_backoff() {
-        let policy = RetryPolicy::default();
+        let policy = RetryPolicy {
+            max_backoff: Duration::from_secs(60),
+            ..RetryPolicy::default()
+        };
         for _ in 0..32 {
             let wait = backoff_for(&policy, 7);
             assert!(wait >= Duration::from_secs(30), "got {wait:?}");
@@ -4409,7 +4679,9 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_wait_caps_absurd_server_hints() {
+    fn retry_after_parse_keeps_absurd_server_hints() {
+        // The loop no longer clamps a long hint to a cap and retries early;
+        // it hands the whole hint up (`server_wait_returns_the_uncapped_hint_at_once`).
         let received = tokio::time::Instant::now();
         assert_eq!(
             parse_retry_after_hint(Some(&hv("31536000")), received),
@@ -4417,15 +4689,6 @@ mod tests {
                 received + Duration::from_secs(31_536_000)
             )),
             "the parsed evidence keeps the server's full hint"
-        );
-        assert_eq!(
-            retry_after_delay(
-                Some(&hv("31536000")),
-                std::time::SystemTime::UNIX_EPOCH,
-                RetryPolicy::default().honor_retry_after_cap,
-            ),
-            Some(Duration::from_secs(60)),
-            "the retry policy caps the wait without rewriting the evidence"
         );
     }
 
