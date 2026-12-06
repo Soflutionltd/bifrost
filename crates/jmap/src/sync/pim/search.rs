@@ -14,12 +14,14 @@ use std::sync::Arc;
 /// The JMAP account a search runs against, derived from the `In`
 /// containers in its filter.
 ///
-/// `Email/query` addresses exactly one `accountId`, and a foreign
-/// container's `ContainerId` is the owner-qualified form `containers_list`
-/// mints (`encode_foreign`), so the owner has to be decided BEFORE the
-/// query is built: the qualified id is not a mailbox id in any account's
-/// namespace. `None` is the primary account - no `In` at all, or an `In`
-/// naming a primary container.
+/// `Email/query` addresses exactly one `accountId`, and a container's
+/// `ContainerId` is the owner-qualified form `containers_list` mints
+/// (`encode_foreign`), so the owner has to be decided BEFORE the query is
+/// built: the qualified id is not a mailbox id in any account's namespace.
+/// `None` means no `In` at all, which searches the primary account. An `In`
+/// naming no account (an id minted before every id carried its owner) is
+/// refused by name: searching some account for it could only answer an
+/// empty page or another account's folder.
 ///
 /// Two `In` filters naming different owners are rejected rather than
 /// unioned. One request cannot carry two `accountId`s, and an implicit
@@ -35,9 +37,18 @@ fn search_owner(
     ) -> Result<(), AccountError> {
         match filter {
             SearchFilter::In(container) => {
-                let owner = crate::sync::foreign::JmapRef::parse(&container.0)
-                    .owner
-                    .shared();
+                let parsed = crate::sync::foreign::JmapRef::parse(&container.0);
+                if parsed.is_legacy() {
+                    return Err(crate::sync::error::no_route(
+                        op,
+                        bifrost_types::ResourceKind::Mailbox,
+                        &container.0,
+                        bifrost_types::ErrorScope::Mailbox {
+                            id: container.0.clone().into(),
+                        },
+                    ));
+                }
+                let owner = parsed.owner.account();
                 match found {
                     Some(seen) if *seen != owner => {
                         return Err(crate::sync::error::search_cross_account_filter(
@@ -67,33 +78,39 @@ fn search_owner(
     Ok(found.flatten().map(ToString::to_string))
 }
 
-/// Select the `Mail` handle a search routes to.
+/// Select the `Mail` handle a search routes to, and the account its result
+/// ids and page cursor are qualified with.
 ///
-/// An `In` naming a share this session does not hold fails honestly. Unlike
-/// hydration, there is no stay-literal fallback available here: the id is a
-/// filter operand, so the primary account would answer "no such mailbox"
-/// as an empty page rather than a miss.
+/// An `In` naming an account this session cannot reach fails honestly, as
+/// every door refuses an id with no usable route: a local `NotFound` naming
+/// the folder. The id is a filter operand, so any other account would answer
+/// "no such mailbox" as an empty page rather than a miss.
 fn route_search<'a>(
     foreign_mail: &'a crate::sync::registry::Registry,
     filter: Option<&SearchFilter>,
     op: AccountOperation,
-) -> Result<(&'a MailAccount, Option<String>), AccountError> {
+) -> Result<(&'a MailAccount, String), AccountError> {
     let owner = search_owner(filter, op)?;
     match owner {
-        None => Ok((&foreign_mail.primary, None)),
-        Some(account_id) => {
-            match foreign_mail.route_owner(crate::sync::foreign::Owner::Shared(&account_id)) {
-                crate::sync::registry::Route::Shared(handle) => Ok((handle, Some(account_id))),
-                crate::sync::registry::Route::Departed
-                | crate::sync::registry::Route::Primary(_) => {
-                    Err(crate::sync::error::search_unknown_account(
-                        op,
-                        &qualified_container_label(filter, &account_id),
-                        &account_id,
-                    ))
-                }
+        None => Ok((
+            &foreign_mail.primary,
+            foreign_mail.primary.id_str().to_owned(),
+        )),
+        Some(account_id) => match foreign_mail.route_account(&account_id) {
+            crate::sync::registry::Route::Primary(handle)
+            | crate::sync::registry::Route::Shared(handle) => Ok((handle, account_id)),
+            crate::sync::registry::Route::Departed => {
+                let container = qualified_container_label(filter, &account_id);
+                Err(crate::sync::error::no_route(
+                    op,
+                    bifrost_types::ResourceKind::Mailbox,
+                    &container,
+                    bifrost_types::ErrorScope::Mailbox {
+                        id: container.clone().into(),
+                    },
+                ))
             }
-        }
+        },
     }
 }
 
@@ -105,7 +122,7 @@ fn qualified_container_label(filter: Option<&SearchFilter>, account_id: &str) ->
         match filter {
             SearchFilter::In(container) => (crate::sync::foreign::JmapRef::parse(&container.0)
                 .owner
-                .shared()
+                .account()
                 == Some(account_id))
             .then(|| container.0.clone()),
             SearchFilter::And(filters) | SearchFilter::Or(filters) => {
@@ -121,8 +138,7 @@ fn qualified_container_label(filter: Option<&SearchFilter>, account_id: &str) ->
 }
 
 /// Re-qualify a native id from `owner`'s namespace back into the
-/// consumer-facing one. A primary result stays bare - one wire form per
-/// logical object.
+/// consumer-facing one. Searches always pass the routed account.
 pub(super) fn qualify(owner: Option<&str>, native: String) -> String {
     match owner {
         Some(account_id) => crate::sync::foreign::encode_object(account_id, &native),
@@ -186,7 +202,7 @@ pub(crate) fn search(
         let op = AccountOperation::Search;
         validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
-        let owner = owner.as_deref();
+        let owner = Some(owner.as_str());
         let page = search_email_ids(routed, request, true, owner, op).await?;
         if page.items.is_empty() {
             return Ok(Page {
@@ -211,10 +227,9 @@ pub(crate) fn search(
         let context = response.answer_context;
         let items = reconcile_search_threads(&requested, &not_found, response.into_list(), context)
             .map_err(to_acct_err(AccountOperation::Search))?;
-        // Thread ids ride the object namespace, exactly as foreign inventory
-        // and hydration mint them: a bare foreign thread id asserts primary
-        // ownership and every thread-keyed door would then act on an
-        // unrelated primary thread.
+        // Thread ids ride the object namespace, exactly as inventory and
+        // hydration mint them: a thread id that does not name its account
+        // would leave every thread-keyed door unable to route it.
         let items = items
             .into_iter()
             .map(|thread| ThreadId(qualify(owner, thread.0)))
@@ -305,7 +320,7 @@ pub(crate) fn search_messages(
         let op = AccountOperation::SearchMessages;
         validate_search_filter(request.filter.as_ref(), op)?;
         let (routed, owner) = route_search(&foreign_mail, request.filter.as_ref(), op)?;
-        let owner = owner.as_deref();
+        let owner = Some(owner.as_str());
         let page = search_email_ids(routed, request, false, owner, op).await?;
         Ok(Page {
             truncated: false,

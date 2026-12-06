@@ -21,11 +21,22 @@ type MailAccount = super::registry::Slot;
 pub(crate) fn stream(mail: MailAccount, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
     let limits = mail.limits;
     let owner = mail
-        .owner()
-        .shared()
-        .map(|id| TypesPrincipalId(id.to_owned()));
+        .is_shared()
+        .then(|| TypesPrincipalId(mail.id_str().to_owned()));
     let email_states = mail.email_states.clone();
-    let decoded = state::decode_cursor(&cursor);
+    // A cursor is bound to the account that minted it. A `Type(_)` scope
+    // resolves to whichever account is primary at this open, so a cursor
+    // minted under another primary would resume that account's state string
+    // here and silently skip every row of this one; it is refused as
+    // incompatible, which clears the account's checkpoints (completion
+    // markers included) so this account is inventoried from nothing.
+    let decoded = state::decode_cursor(&cursor).and_then(|(scope, account, state_string)| {
+        if account == mail.id_str() {
+            Ok((scope, state_string))
+        } else {
+            Err(state::JmapCursorError::SchemaIncompatible)
+        }
+    });
     let (scope, state_string) = match decoded {
         Ok(decoded) => decoded,
         Err(err) => {
@@ -96,14 +107,11 @@ pub(crate) fn stream(mail: MailAccount, cursor: ChangeCursor) -> AccountStream<S
 /// - the METHOD (`M`), which also supplies the diagnostic name
 ///   `StateWalkFault` reports via `M::NAME`;
 /// - `owner`, `Some(accountId)` only for a foreign (shared/delegate)
-///   scope. It does two things at once, and both are why the parameter
-///   exists rather than a flag: it qualifies every emitted change id into
-///   the owning account's namespace (matching what the foreign inventory
-///   mints - otherwise hydrating a changed foreign email routes through
-///   the primary account), and it turns a permission denial into a
-///   quarantine of this scope alone instead of a terminal account error.
-///   With `owner: None` the error lane is exactly `into_account_error`,
-///   which is what the primary walks always did;
+///   scope: it turns a permission denial into a quarantine of this scope
+///   alone instead of a terminal account error. With `owner: None` the
+///   error lane is exactly `into_account_error`, which is what the primary
+///   walks always did. Every walk qualifies its change ids with the walked
+///   account whatever its role, matching what inventory mints;
 /// - an optional per-account Email guard cache. Mailbox changes have no
 ///   mutation-guard consumer and do not update a redundant observation cache.
 ///
@@ -175,17 +183,17 @@ where
                 );
                 break;
             }
-            let qualify = owner.as_ref().map(|owner| owner.0.clone());
-            let changes = object_changes::<O>(response.created(), ObjectChangeKind::Created, qualify.as_deref())
+            let account = mail.id_str();
+            let changes = object_changes::<O>(response.created(), ObjectChangeKind::Created, account)
                 .into_iter()
-                .chain(object_changes::<O>(response.updated(), ObjectChangeKind::Updated, qualify.as_deref()))
+                .chain(object_changes::<O>(response.updated(), ObjectChangeKind::Updated, account))
                 .chain(object_changes::<O>(
                     response.destroyed(),
                     ObjectChangeKind::Destroyed,
-                    qualify.as_deref(),
+                    account,
                 ))
                 .collect::<Vec<_>>();
-            let checkpoint = checkpoint_for(scope.clone(), new_state.to_string());
+            let checkpoint = checkpoint_for(scope.clone(), mail.id_str(), new_state.to_string());
             // This cache is a hint for later mutation `ifInState` calls, not
             // the durable engine cursor. Advance it before yield so a
             // concurrent mutation can use the newest state this account has
@@ -225,35 +233,29 @@ fn unsupported_scope(scope: CursorScope, name: &'static str) -> AccountStream<Sy
     })
 }
 
-/// Project a changes id list onto `ObjectChange`s. `owner_account`
-/// (`Some(accountId)` only for a foreign/shared scope) qualifies each id
-/// into the owning account's namespace so downstream hydration and blob
-/// reads route to that account; a primary scope leaves ids bare.
+/// Project a changes id list onto `ObjectChange`s, each qualified into the
+/// walked account's namespace so downstream hydration and blob reads route
+/// to that account.
 fn object_changes<O: ChangesObject>(
     ids: &[O::Id],
     kind: ObjectChangeKind,
-    owner_account: Option<&str>,
+    account: &str,
 ) -> Vec<Change>
 where
     O::Id: ToString,
 {
     ids.iter()
         .map(|id| {
-            let native = id.to_string();
-            let id = match owner_account {
-                Some(account) => super::foreign::encode_object(account, &native),
-                None => native,
-            };
             Change::ObjectChange(ObjectChange {
-                id: ObjectId(id),
+                id: ObjectId(super::foreign::encode_object(account, &id.to_string())),
                 kind,
             })
         })
         .collect()
 }
 
-fn checkpoint_for(scope: CursorScope, state_string: String) -> ChangeCursor {
-    state::cursor_for_scope(scope, state_string)
+fn checkpoint_for(scope: CursorScope, account: &str, state_string: String) -> ChangeCursor {
+    state::cursor_for_scope(scope, account, state_string)
         .expect("JMAP change loops only checkpoint supported cursor scopes")
 }
 
@@ -274,11 +276,17 @@ mod tests {
     }
 
     #[test]
-    fn primary_change_ids_stay_bare() {
+    fn primary_change_ids_name_the_primary_account() {
         let ids = vec![EmailId::new("M1"), EmailId::new("M2")];
-        let changes = object_changes::<Email>(&ids, ObjectChangeKind::Created, None);
+        let changes = object_changes::<Email>(&ids, ObjectChangeKind::Created, "primary");
 
-        assert_eq!(object_ids(&changes), vec!["M1", "M2"]);
+        assert_eq!(
+            object_ids(&changes),
+            vec![
+                super::super::foreign::encode_object("primary", "M1"),
+                super::super::foreign::encode_object("primary", "M2")
+            ]
+        );
         for change in &changes {
             match change {
                 Change::ObjectChange(object) => {
@@ -295,7 +303,7 @@ mod tests {
         // foreign inventory mints, or hydrating a changed shared-account
         // message routes through the primary account's `Email/get`.
         let ids = vec![EmailId::new("M1")];
-        let changes = object_changes::<Email>(&ids, ObjectChangeKind::Destroyed, Some("acct-9"));
+        let changes = object_changes::<Email>(&ids, ObjectChangeKind::Destroyed, "acct-9");
 
         assert_eq!(
             object_ids(&changes),
@@ -311,10 +319,7 @@ mod tests {
     #[test]
     fn an_empty_change_list_yields_no_changes() {
         let ids: Vec<EmailId> = Vec::new();
-        assert!(object_changes::<Email>(&ids, ObjectChangeKind::Updated, None).is_empty());
-        assert!(
-            object_changes::<Email>(&ids, ObjectChangeKind::Updated, Some("acct-9")).is_empty()
-        );
+        assert!(object_changes::<Email>(&ids, ObjectChangeKind::Updated, "acct-9").is_empty());
     }
 
     #[test]
@@ -330,14 +335,15 @@ mod tests {
             CursorScope::Folder(super::super::foreign::encode_foreign_account("acct-9")),
             CursorScope::Folder(super::super::foreign::encode_foreign("acct-9", "mbx-1")),
         ] {
-            let cursor = checkpoint_for(scope.clone(), "state-1".to_string());
+            let cursor = checkpoint_for(scope.clone(), "acct-9", "state-1".to_string());
             assert_eq!(cursor.scope, scope);
             assert_eq!(
                 cursor.envelope_version.get(),
                 state::OUTER_CURSOR_ENVELOPE_VERSION
             );
-            let (_, state_string) =
+            let (_, account, state_string) =
                 state::decode_cursor(&cursor).expect("a checkpoint must decode again");
+            assert_eq!(account, "acct-9");
             assert_eq!(state_string, "state-1");
         }
     }
@@ -478,10 +484,7 @@ mod tests {
         let log = recording_server(false, false);
         let client = log.client();
         let mail = crate::sync::registry::Slot::new(client, account_id);
-        assert_eq!(
-            mail.owner().shared(),
-            owner.as_ref().map(|id| id.0.as_str())
-        );
+        assert_eq!(mail.is_shared(), owner.is_some());
         let events = stream(
             {
                 let mut slot = crate::sync::registry::Slot::from_test(mail, empty_states());
@@ -529,7 +532,8 @@ mod tests {
                 Some(TypesPrincipalId("shared".to_string())),
             ),
         ] {
-            let cursor = state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+            let cursor = state::cursor_for_scope(scope.clone(), account_id, "state-1")
+                .expect("scope encodes");
             let (events, log) = drive(account_id, cursor, owner).await;
 
             assert_eq!(log.methods(), vec![method.to_string()], "{scope:?}");
@@ -547,9 +551,10 @@ mod tests {
             match events.last() {
                 Some(SyncEvent::Done(Some(Checkpoint::Change(cursor)))) => {
                     assert_eq!(cursor.scope, scope, "checkpoint keeps its scope");
-                    let (_, state_string) =
+                    let (_, account, state_string) =
                         state::decode_cursor(cursor).expect("checkpoint decodes");
                     assert_eq!(state_string, "state-2", "checkpoint advances");
+                    assert_eq!(account, account_id, "checkpoint stays bound");
                 }
                 other => panic!("{scope:?}: expected a terminal Done, got {other:?}"),
             }
@@ -571,7 +576,8 @@ mod tests {
             let log = recording_server(true, false);
             let client = log.client();
             let mail = crate::sync::registry::Slot::new(client, "primary");
-            let cursor = state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+            let cursor = state::cursor_for_scope(scope.clone(), "primary", "state-1")
+                .expect("scope encodes");
             let events = stream(
                 {
                     let mut slot = crate::sync::registry::Slot::from_test(mail, empty_states());
@@ -617,7 +623,8 @@ mod tests {
             let log = recording_server(false, true);
             let client = log.client();
             let mail = crate::sync::registry::Slot::new(client, "primary");
-            let cursor = state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+            let cursor = state::cursor_for_scope(scope.clone(), "primary", "state-1")
+                .expect("scope encodes");
             let events = stream(
                 {
                     let mut slot = crate::sync::registry::Slot::from_test(mail, empty_states());
@@ -664,7 +671,8 @@ mod tests {
             CursorScope::Type(bifrost_types::ObjectType::Thread),
             CursorScope::Query(bifrost_types::QueryId("unread-in-inbox".to_string())),
         ] {
-            let cursor = state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+            let cursor = state::cursor_for_scope(scope.clone(), "primary", "state-1")
+                .expect("scope encodes");
             let (events, log) = drive("primary", cursor, None).await;
 
             assert!(
@@ -695,12 +703,43 @@ mod tests {
     /// through inventory. Both directions count - an envelope from an
     /// older build (whose foreign thread ids were minted bare) and one
     /// from a newer build.
+    /// BITES the account binding: a `Type(Email)` cursor minted while
+    /// another account was primary must not resume its state string here,
+    /// even though the scope and the state are both valid on this account.
+    /// It is refused before any request, as schema drift, so the account is
+    /// cleared and inventoried from nothing.
+    #[tokio::test]
+    async fn a_cursor_bound_to_another_primary_clears_the_schema() {
+        for scope in [
+            CursorScope::Type(bifrost_types::ObjectType::Email),
+            CursorScope::Type(bifrost_types::ObjectType::Mailbox),
+        ] {
+            let cursor = state::cursor_for_scope(scope.clone(), "former-primary", "state-1")
+                .expect("scope encodes");
+            let (events, log) = drive("primary", cursor, None).await;
+            assert!(
+                log.methods().is_empty(),
+                "{scope:?}: no request may be sent"
+            );
+            match events.as_slice() {
+                [SyncEvent::Terminated(err)] => assert_eq!(
+                    err.recovery(),
+                    &bifrost_types::RecoveryClass::Engine(
+                        bifrost_types::EngineDirective::SchemaIncompatible
+                    ),
+                    "{scope:?}"
+                ),
+                other => panic!("{scope:?}: expected one Terminated, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_unreadable_cursor_envelope_clears_the_schema() {
-        for version in [1, state::PAYLOAD_ENVELOPE_VERSION + 1] {
+        for version in [1, 2, state::PAYLOAD_ENVELOPE_VERSION + 1] {
             let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
-            let mut cursor =
-                state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+            let mut cursor = state::cursor_for_scope(scope.clone(), "primary", "state-1")
+                .expect("scope encodes");
             cursor.server_state.envelope_version = bifrost_types::PayloadVersion::new(version);
 
             let (events, log) = drive("primary", cursor, None).await;
@@ -731,7 +770,8 @@ mod tests {
     #[tokio::test]
     async fn cursor_decode_faults_use_the_shared_recovery_policy() {
         let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
-        let good = state::cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+        let good =
+            state::cursor_for_scope(scope.clone(), "primary", "state-1").expect("scope encodes");
 
         let foreign_protocol = ChangeCursor {
             scope: scope.clone(),

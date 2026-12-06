@@ -28,7 +28,14 @@ use bifrost_types::{
 /// encoding. The ids are server-issued and not reconstructable from the
 /// stored bytes, so reseeding IS the migration (identical reasoning to
 /// bifrost-graph's v2 bump).
-pub(crate) const PAYLOAD_ENVELOPE_VERSION: u32 = 2;
+///
+/// v3: every consumer id is owner-qualified, the primary account's
+/// included, and the payload binds the accountId whose state it holds. A v2
+/// cursor resumed the primary's bare ids, which name no account and are
+/// refused at every door, and its `Type(_)` state string could resume
+/// against whichever account is primary now. Same mechanism as v2: an older
+/// envelope is `SchemaIncompatible` and the account is reseeded.
+pub(crate) const PAYLOAD_ENVELOPE_VERSION: u32 = 3;
 
 /// The OUTER envelope version, stamped on `ChangeCursor::envelope_version`.
 /// This versions the `bifrost-types` cursor wrapper (scope + opaque payload +
@@ -36,7 +43,9 @@ pub(crate) const PAYLOAD_ENVELOPE_VERSION: u32 = 2;
 /// bump. Bumping `PAYLOAD_ENVELOPE_VERSION` does not touch this one.
 pub(crate) const OUTER_CURSOR_ENVELOPE_VERSION: u32 = bifrost_types::CHANGE_CURSOR_ENVELOPE_VERSION;
 
-const STATE_TAG_V1: u8 = 1;
+/// The account-bound state: scope, the accountId the state belongs to, and
+/// the state string. Tag 1 (unbound) is retired with envelope v2.
+const STATE_TAG_BOUND: u8 = 2;
 
 const SCOPE_TAG_EMAIL: u8 = 1;
 const SCOPE_TAG_MAILBOX: u8 = 2;
@@ -51,8 +60,12 @@ const SCOPE_TAG_FOLDER: u8 = 5;
 // types: protocol-owned cursor payload inside bifrost-types::OpaqueChangeState.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JmapCursorState {
-    V1 {
+    /// A `Type(_)` scope names no account, and the account that is primary
+    /// can change between opens; `account_id` is the account the state was
+    /// read from, checked against the routed account before any I/O.
+    Bound {
         scope: JmapScopeRepr,
+        account_id: String,
         state_string: String,
     },
 }
@@ -141,10 +154,12 @@ pub(crate) fn encode(state: &JmapCursorState) -> OpaqueChangeState {
 
 pub(crate) fn encode_for_scope(
     scope: &CursorScope,
+    account_id: &str,
     state_string: impl Into<String>,
 ) -> Result<OpaqueChangeState, JmapCursorError> {
-    Ok(encode(&JmapCursorState::V1 {
+    Ok(encode(&JmapCursorState::Bound {
         scope: JmapScopeRepr::from_cursor_scope(scope)?,
+        account_id: account_id.to_owned(),
         state_string: state_string.into(),
     }))
 }
@@ -163,12 +178,14 @@ pub(crate) fn decode(raw: &OpaqueChangeState) -> Result<JmapCursorState, JmapCur
 fn encode_state(state: &JmapCursorState) -> Vec<u8> {
     let mut out = Vec::new();
     match state {
-        JmapCursorState::V1 {
+        JmapCursorState::Bound {
             scope,
+            account_id,
             state_string,
         } => {
-            out.push(STATE_TAG_V1);
+            out.push(STATE_TAG_BOUND);
             encode_scope(scope, &mut out);
+            encode_string(account_id, &mut out);
             encode_string(state_string, &mut out);
         }
     }
@@ -209,11 +226,13 @@ fn decode_state(bytes: &[u8]) -> Result<JmapCursorState, JmapCursorError> {
     let mut input = bytes;
     let tag = read_u8(&mut input)?;
     let state = match tag {
-        STATE_TAG_V1 => {
+        STATE_TAG_BOUND => {
             let scope = decode_scope(&mut input)?;
+            let account_id = decode_string(&mut input)?;
             let state_string = decode_string(&mut input)?;
-            JmapCursorState::V1 {
+            JmapCursorState::Bound {
                 scope,
+                account_id,
                 state_string,
             }
         }
@@ -275,9 +294,10 @@ fn read_u32_le(input: &mut &[u8]) -> Result<u32, JmapCursorError> {
 
 pub(crate) fn cursor_for_scope(
     scope: CursorScope,
+    account_id: &str,
     state_string: impl Into<String>,
 ) -> Result<ChangeCursor, JmapCursorError> {
-    let server_state = encode_for_scope(&scope, state_string)?;
+    let server_state = encode_for_scope(&scope, account_id, state_string)?;
     Ok(ChangeCursor {
         scope,
         server_state,
@@ -286,18 +306,20 @@ pub(crate) fn cursor_for_scope(
     })
 }
 
+/// The decoded scope, the accountId the state is bound to, and the state.
 pub(crate) fn decode_cursor(
     cursor: &ChangeCursor,
-) -> Result<(JmapScopeRepr, String), JmapCursorError> {
+) -> Result<(JmapScopeRepr, String, String), JmapCursorError> {
     match decode(&cursor.server_state)? {
-        JmapCursorState::V1 {
+        JmapCursorState::Bound {
             scope,
+            account_id,
             state_string,
         } => {
             if scope.to_cursor_scope() != cursor.scope {
                 return Err(JmapCursorError::ScopeMismatch);
             }
-            Ok((scope, state_string))
+            Ok((scope, account_id, state_string))
         }
     }
 }
@@ -307,8 +329,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_state_round_trips_through_opaque_bytes() {
-        let state = JmapCursorState::V1 {
+    fn bound_state_round_trips_through_opaque_bytes() {
+        let state = JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Email,
             state_string: "s123".to_string(),
         };
@@ -337,7 +360,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_envelope_version() {
-        let mut raw = encode(&JmapCursorState::V1 {
+        let mut raw = encode(&JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Mailbox,
             state_string: "s456".to_string(),
         });
@@ -359,7 +383,8 @@ mod tests {
         // that re-mints them, so the payload must be refused as
         // `RetiredVersion` (which derives
         // `Engine(SchemaIncompatible)`), not as merely "unknown".
-        let mut raw = encode(&JmapCursorState::V1 {
+        let mut raw = encode(&JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Folder {
                 account_id: "acct-9".to_string(),
                 mailbox_id: String::new(),
@@ -378,7 +403,8 @@ mod tests {
 
     fn assert_version_fault(version: u32, expected: bifrost_types::CursorDecodeFault) {
         let scope = CursorScope::Type(ObjectType::Email);
-        let mut cursor = cursor_for_scope(scope.clone(), "state-1").expect("scope encodes");
+        let mut cursor =
+            cursor_for_scope(scope.clone(), "acct-9", "state-1").expect("scope encodes");
         cursor.server_state.envelope_version = bifrost_types::PayloadVersion::new(version);
         // Header classification must precede reading a layout this build cannot know.
         cursor.server_state.bytes.clear();
@@ -421,7 +447,8 @@ mod tests {
 
     #[test]
     fn query_scope_round_trips() {
-        let state = JmapCursorState::V1 {
+        let state = JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Query("q-789".to_string()),
             state_string: "s-789".to_string(),
         };
@@ -433,9 +460,11 @@ mod tests {
         // A foreign `Folder` scope survives encode_for_scope ->
         // decode_cursor and reconstructs the same account + mailbox.
         let scope = CursorScope::Folder(super::super::foreign::encode_foreign("acct-9", "mbx-3"));
-        let cursor = cursor_for_scope(scope.clone(), "fstate").expect("foreign scope encodes");
-        let (repr, state_string) = decode_cursor(&cursor).expect("foreign cursor decodes");
+        let cursor =
+            cursor_for_scope(scope.clone(), "acct-9", "fstate").expect("foreign scope encodes");
+        let (repr, account, state_string) = decode_cursor(&cursor).expect("foreign cursor decodes");
         assert_eq!(state_string, "fstate");
+        assert_eq!(account, "acct-9");
         assert_eq!(
             repr,
             JmapScopeRepr::Folder {
@@ -454,8 +483,9 @@ mod tests {
         // It rides the same SCOPE_TAG_FOLDER envelope (an empty string
         // is a legal length-prefixed field), so no version bump.
         let scope = CursorScope::Folder(super::super::foreign::encode_foreign_account("acct-9"));
-        let cursor = cursor_for_scope(scope.clone(), "astate").expect("account scope encodes");
-        let (repr, state_string) = decode_cursor(&cursor).expect("account cursor decodes");
+        let cursor =
+            cursor_for_scope(scope.clone(), "acct-9", "astate").expect("account scope encodes");
+        let (repr, _, state_string) = decode_cursor(&cursor).expect("account cursor decodes");
         assert_eq!(state_string, "astate");
         assert_eq!(
             repr,
@@ -469,7 +499,8 @@ mod tests {
 
     #[test]
     fn folder_scope_byte_round_trips() {
-        let state = JmapCursorState::V1 {
+        let state = JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Folder {
                 account_id: "acct-9".to_string(),
                 mailbox_id: "mbx-3".to_string(),
@@ -497,7 +528,7 @@ mod tests {
         let raw = OpaqueChangeState {
             protocol: ProtocolKind::Jmap,
             envelope_version: bifrost_types::PayloadVersion::new(PAYLOAD_ENVELOPE_VERSION),
-            bytes: vec![STATE_TAG_V1, 0xff, 0, 0, 0, 0],
+            bytes: vec![STATE_TAG_BOUND, 0xff, 0, 0, 0, 0],
         };
         assert!(matches!(
             decode(&raw),
@@ -507,7 +538,8 @@ mod tests {
 
     #[test]
     fn rejects_truncated_payload() {
-        let mut bytes = encode(&JmapCursorState::V1 {
+        let mut bytes = encode(&JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Email,
             state_string: "abc".to_string(),
         })
@@ -526,7 +558,8 @@ mod tests {
 
     #[test]
     fn rejects_trailing_garbage() {
-        let mut bytes = encode(&JmapCursorState::V1 {
+        let mut bytes = encode(&JmapCursorState::Bound {
+            account_id: "acct-9".to_string(),
             scope: JmapScopeRepr::Email,
             state_string: "abc".to_string(),
         })
@@ -550,7 +583,7 @@ mod tests {
         // outer scope was rewritten - a mis-keyed checkpoint store, a
         // scope-renaming migration - decoding must refuse rather than
         // silently sync the payload's scope against the envelope's.
-        let email = cursor_for_scope(CursorScope::Type(ObjectType::Email), "s1")
+        let email = cursor_for_scope(CursorScope::Type(ObjectType::Email), "acct-9", "s1")
             .expect("email scope encodes");
         let crossed = ChangeCursor {
             scope: CursorScope::Type(ObjectType::Mailbox),
@@ -572,6 +605,7 @@ mod tests {
         // inside the codec-encoded FolderId rather than the variant.
         let seeded = cursor_for_scope(
             CursorScope::Folder(super::super::foreign::encode_foreign("acct-9", "mbx-1")),
+            "acct-9",
             "s1",
         )
         .expect("foreign scope encodes");
@@ -607,7 +641,7 @@ mod tests {
         let raw = OpaqueChangeState {
             protocol: ProtocolKind::Jmap,
             envelope_version: bifrost_types::PayloadVersion::new(PAYLOAD_ENVELOPE_VERSION),
-            bytes: vec![STATE_TAG_V1, SCOPE_TAG_EMAIL, 1, 0, 0, 0, 0xff],
+            bytes: vec![STATE_TAG_BOUND, SCOPE_TAG_EMAIL, 1, 0, 0, 0, 0xff],
         };
         assert!(matches!(
             decode(&raw),

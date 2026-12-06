@@ -47,7 +47,10 @@ pub(crate) fn identities_list(
                 .and_then(|values| values.first())
                 .map(address_from_jmap);
             identities.push(bifrost_types::Identity {
-                id: bifrost_types::IdentityId(id),
+                // Qualified like every JMAP id: an identity id is only unique
+                // in its account, and the Submission primary can change
+                // between opens.
+                id: bifrost_types::IdentityId(account.public_id(&id)),
                 name: identity.name().unwrap_or("").to_string(),
                 address: identity.email().unwrap_or("").to_string(),
                 signature_text: identity.text_signature().map(str::to_string),
@@ -487,10 +490,33 @@ fn selected_identity<'a>(
     }
 }
 
+/// The native id of a caller-selected identity, on the account it is used
+/// with. Identity ids name the account that listed them; one naming another
+/// account (or none, minted before ids were qualified) is refused before
+/// any lookup, because a same-id identity of this account would be another
+/// persona, not the one the user picked.
+pub(super) fn selected_identity_native<'a, C: crate::core::capability::Capability>(
+    mail: &crate::sync::registry::Slot<C>,
+    requested: &'a bifrost_types::IdentityId,
+    operation: AccountOperation,
+) -> Result<&'a str, AccountError> {
+    crate::sync::foreign::JmapRef::parse(&requested.0)
+        .native_in(mail.id_str())
+        .ok_or_else(|| {
+            crate::sync::error::unsupported_error(
+                operation,
+                None,
+                bifrost_types::UnsupportedReason::IdentitySelection,
+                "the selected sending identity is not on this account",
+            )
+        })
+}
+
 /// Resolve a caller-selected primary identity by id, for a draft patch
 /// that names an identity but no From. Reads through the same reconciled
 /// `Identity/get` a send does; the row must name a mailbox of its own, so a
-/// wildcard identity is refused here (it has no From to store).
+/// wildcard identity is refused here (it has no From to store). The row's
+/// id is native to `mail`.
 pub(super) async fn primary_sending_identity(
     mail: &MailAccount,
     requested: &bifrost_types::IdentityId,
@@ -503,9 +529,9 @@ pub(super) async fn primary_sending_identity(
             detail,
         )
     };
-    let mut listing =
-        sending_identities(mail, AccountOperation::Send, Some(requested.0.as_str())).await?;
-    selected_identity(&listing, &requested.0).map_err(refuse)?;
+    let native = selected_identity_native(mail, requested, AccountOperation::Send)?;
+    let mut listing = sending_identities(mail, AccountOperation::Send, Some(native)).await?;
+    selected_identity(&listing, native).map_err(refuse)?;
     let row = listing.rows.remove(0);
     if row.is_wildcard() {
         return Err(refuse(
@@ -537,8 +563,21 @@ pub(crate) fn identity_update(
                 "JMAP does not support setting default identity",
             ));
         }
+        // Only an identity this Submission account listed is edited here:
+        // a same-id identity of another account is somebody else's
+        // signature.
+        let Some(native) = crate::sync::foreign::JmapRef::parse(&identity.0)
+            .native_in(account.id_str())
+            .map(str::to_owned)
+        else {
+            return Err(crate::sync::error::no_route_unscoped(
+                AccountOperation::IdentityUpdate,
+                bifrost_types::ResourceKind::Identity,
+                &identity.0,
+            ));
+        };
         let mut set = IdentitySet::new();
-        let identity = JmapIdentityId::new(identity.0);
+        let identity = JmapIdentityId::new(native);
         let item = set.update(identity.clone());
         if let Some(name) = patch.name {
             item.name(name);

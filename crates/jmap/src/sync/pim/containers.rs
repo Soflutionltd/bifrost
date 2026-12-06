@@ -94,7 +94,7 @@ pub(crate) fn container_create(
             AccountOperation::ContainerCreate,
             "Mailbox/set",
         )
-        .map(|id| ContainerId(crate::sync::foreign::JmapRef::encode(mail.owner(), &id))))
+        .map(|id| ContainerId(mail.public_id(&id))))
     })
 }
 
@@ -130,6 +130,20 @@ pub(crate) fn container_move(
     Box::pin(async move {
         // A root move retains the share. A parent in another account cannot
         // be expressed by Mailbox/set; never risk resolving a colliding id.
+        if let Some(parent) = &new_parent
+            && crate::sync::foreign::JmapRef::parse(&parent.0).is_legacy()
+        {
+            // An unqualified parent has no known owner: it needs refreshing,
+            // it is not another account's folder.
+            return Err(crate::sync::error::no_route(
+                AccountOperation::ContainerMove,
+                bifrost_types::ResourceKind::Mailbox,
+                &parent.0,
+                bifrost_types::ErrorScope::Mailbox {
+                    id: parent.0.clone().into(),
+                },
+            ));
+        }
         if let Some(parent) = &new_parent
             && !crate::sync::foreign::JmapRef::parse(&container.0)
                 .same_owner(crate::sync::foreign::JmapRef::parse(&parent.0))
@@ -234,7 +248,7 @@ async fn fetch_containers(
     Ok(fetch_mailboxes(mail, op)
         .await?
         .into_iter()
-        .filter_map(|mailbox| container_from_mailbox(mailbox, None, None))
+        .filter_map(|mailbox| container_from_mailbox(mailbox, mail.id_str(), false, None))
         .collect())
 }
 
@@ -513,7 +527,7 @@ pub(super) async fn fetch_foreign_containers(
                     // produces, so the omission is unrecoverable after.
                     let rights_missing = mailbox.my_rights().is_none();
                     let Some(container) =
-                        container_from_mailbox(mailbox, Some(account_id), owner_email)
+                        container_from_mailbox(mailbox, account_id.as_str(), true, owner_email)
                     else {
                         continue;
                     };
@@ -557,23 +571,25 @@ pub(super) async fn fetch_mailboxes(
         .into_list())
 }
 
-/// Project one `Mailbox` onto a `Container`.
+/// Project one `Mailbox` of `account` onto a `Container`.
 ///
-/// `owner_account` is `Some(accountId)` for a foreign (shared/delegate)
-/// account's mailbox. In that case the container's `native_id` is
-/// `encode_foreign(accountId, mailboxId)` - byte-identical to the
-/// `MembershipScope::Folder` qualification the foreign inventory and
-/// hydration stamp on that account's messages, which is what lets the
-/// consumer join a message's membership to its container. (The account's
-/// SYNC scope is coarser: one account-level `Folder` scope per share,
-/// since `Email/changes` cannot be filtered by mailbox.) `owner_local_id`
-/// keeps the bare mailbox id for calls made against the owner's own
-/// account. The parent is re-encoded in the same namespace so a foreign
-/// child never points at a primary mailbox that happens to share the
-/// parent's id.
+/// The container's `native_id` is `encode_foreign(accountId, mailboxId)` for
+/// every account, the primary's included - byte-identical to the membership
+/// qualification inventory and hydration stamp on that account's messages,
+/// which is what lets the consumer join a message's membership to its
+/// container. (A share's SYNC scope is coarser: one account-level `Folder`
+/// scope per share, since `Email/changes` cannot be filtered by mailbox.)
+/// The parent is encoded in the same namespace so a child never points at
+/// another account's mailbox that happens to share the parent's id.
+///
+/// `shared` is the presentation role only: a foreign (shared/delegate)
+/// mailbox is in the `Shared` namespace with its owner, and keeps the bare
+/// mailbox id as `owner_local_id` for calls made against the owner's own
+/// account.
 pub(super) fn container_from_mailbox(
     mut mailbox: Mailbox,
-    owner_account: Option<&str>,
+    account: &str,
+    shared: bool,
     owner_email: Option<&str>,
 ) -> Option<Container> {
     let id = mailbox.take_id();
@@ -581,17 +597,11 @@ pub(super) fn container_from_mailbox(
         return None;
     }
     let local = id.into_string();
-    let native = match owner_account {
-        Some(account) => crate::sync::foreign::encode_foreign(account, &local).0,
-        None => local.clone(),
-    };
+    let native = crate::sync::foreign::encode_foreign(account, &local).0;
     let parent = mailbox.parent_id().map(|parent| {
-        let parent = parent.to_string();
-        ContainerId(match owner_account {
-            Some(account) => crate::sync::foreign::encode_foreign(account, &parent).0,
-            None => parent,
-        })
+        ContainerId(crate::sync::foreign::encode_foreign(account, parent.as_str()).0)
     });
+    let owner_account = shared.then_some(account);
     let role = map_role(mailbox.role());
     Some(
         Container::new(

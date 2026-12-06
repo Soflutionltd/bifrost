@@ -97,11 +97,12 @@ fn foreign_email_inventory(
 
 /// The paged `Email/query` + `Email/get` inventory walk, shared by the
 /// primary `Type(Email)` scope and every foreign (shared/delegate)
-/// account scope. The only thing that varies is `owner`: `Some(accountId)`
-/// for a foreign scope, which both qualifies the emitted ids and
-/// memberships into the owning account's namespace and routes a permission
-/// denial into a per-scope quarantine; `None` for the primary walk, where
-/// `shared_scope_error` reduces to the plain JMAP error mapping.
+/// account scope. Every walk qualifies its ids and memberships with the
+/// walked account. The only thing that varies is `owner`: `Some(accountId)`
+/// for a foreign scope, which adds the owner tag and the shared membership
+/// spelling and routes a permission denial into a per-scope quarantine;
+/// `None` for the primary walk, where `shared_scope_error` reduces to the
+/// plain JMAP error mapping.
 fn email_inventory_loop(
     mail: MailAccount,
     scope: CursorScope,
@@ -199,15 +200,12 @@ fn email_inventory_loop(
             let mut items = Vec::new();
             for email in get_response.into_list().into_iter().filter(email_has_id) {
                 let mut entry = email_to_inventory(email, &state);
-                // Each foreign (shared/delegate) inventory item carries
-                // its owning account's `Owner(accountId)` membership in
-                // addition to its native mailbox memberships, so the
-                // consumer maps the item to its shared-account owner (the
-                // A5c-established owner-tag pattern).
-                if let Some(owner) = &owner {
-                    qualify_foreign_memberships(&mut entry.memberships, owner);
-                    qualify_foreign_ids(&mut entry, owner);
-                }
+                // Every item's ids and memberships name the account they
+                // came from; a foreign (shared/delegate) item also carries
+                // its owner's `Owner(accountId)` membership, so the
+                // consumer maps it to its shared-account owner.
+                qualify_memberships(&mut entry.memberships, mail.id_str(), owner.is_some());
+                qualify_ids(&mut entry, mail.id_str());
                 items.push(entry);
             }
 
@@ -242,56 +240,62 @@ fn email_inventory_loop(
     })
 }
 
-/// Qualify a foreign (shared/delegate) item's memberships with its
-/// owning account. The `owner` tag IS the foreign JMAP accountId.
-/// Each native `Mailbox(native)` membership is re-encoded as
-/// `Folder(encode_foreign(accountId, native))` - byte-identical to the
-/// container ids `containers_list` mints for the share - and the owner
-/// `Owner(accountId)` tag is appended. Without the re-encoding, a
-/// foreign native mailbox id (e.g. `inbox`) collides with the primary's
-/// identical id in the engine's membership index and the two accounts'
-/// messages conflate. Shared by the foreign inventory walk and by
-/// `hydrate`'s Metadata projection: hydration is where the consumer
-/// learns which folder a foreign change landed in (the account-level
-/// change stream cannot know), so the two must speak one namespace.
-pub(crate) fn qualify_foreign_memberships(
+/// Qualify an item's mailbox memberships with the account it came from.
+/// Each native `Mailbox(native)` membership is re-encoded with
+/// `encode_foreign(accountId, native)` - byte-identical to the container ids
+/// `containers_list` mints and to the mailbox ids discovery and the
+/// lifecycle stream announce - so a native mailbox id (e.g. `inbox`) of one
+/// account never collides with another's in the engine's membership index.
+/// The primary account keeps the `Mailbox` spelling it always used; a
+/// non-primary account (`shared`) uses `Folder` and is also tagged with its
+/// `Owner(accountId)`. Shared by the inventory walks and by `hydrate`'s
+/// Metadata projection and the typed message reads, so every reader speaks
+/// one namespace.
+pub(crate) fn qualify_memberships(
     memberships: &mut Vec<MembershipScope>,
-    owner: &TypesPrincipalId,
+    account: &str,
+    shared: bool,
 ) {
     for membership in memberships.iter_mut() {
         if let MembershipScope::Mailbox(native) = membership {
-            *membership =
-                MembershipScope::Folder(super::foreign::encode_foreign(&owner.0, &native.0));
+            let qualified = super::foreign::encode_foreign(account, &native.0);
+            *membership = if shared {
+                MembershipScope::Folder(qualified)
+            } else {
+                MembershipScope::Mailbox(bifrost_types::MailboxId(qualified.0))
+            };
         }
     }
-    memberships.push(MembershipScope::Owner(owner.clone()));
+    if shared {
+        memberships.push(MembershipScope::Owner(TypesPrincipalId(account.to_owned())));
+    }
 }
 
-/// Qualify a foreign inventory item's OBJECT ids with its owning account.
+/// Qualify an inventory item's OBJECT ids with the account they came from.
 ///
 /// `Email/get` and blob download are accountId-scoped, but `get_stream` /
-/// `open_blob` receive only an id - no scope - so a bare native id would
-/// route hydration and blob reads through the PRIMARY account and fail (or
-/// silently resolve a same-id primary object). Encoding the owning
-/// accountId into both the object id and the whole-message `blobId` is what
-/// makes those reads self-routing, exactly as the folder codec makes the
-/// cursor scope self-routing on a cold resume.
+/// `open_blob` receive only an id - no scope - so the id has to name its
+/// account. Encoding the accountId into both the object id and the
+/// whole-message `blobId` is what makes those reads self-routing, exactly as
+/// the folder codec makes the cursor scope self-routing on a cold resume,
+/// and it does so for the primary account too: the account that is primary
+/// can change between opens, and an id that only meant "the primary" would
+/// then name an object in another account.
 ///
 /// The `thread_id` rides the same object namespace. It is not a read-only
 /// grouping key: the consumer hands it straight back as
 /// `thread_hydrate(thread)` and as `MutationTarget::Thread`, and every one
-/// of those doors expands it through an accountId-scoped `Thread/get`.
-/// Left bare, a foreign thread id is indistinguishable from a primary one,
-/// so on an id collision the primary `Thread/get` resolves an UNRELATED
-/// thread and the mutation lands on its messages - `delete_thread`
-/// destroys them.
-pub(crate) fn qualify_foreign_ids(entry: &mut InventoryEntry, owner: &TypesPrincipalId) {
-    entry.id = ObjectId(super::foreign::encode_object(&owner.0, &entry.id.0));
+/// of those doors expands it through an accountId-scoped `Thread/get`. On an
+/// id collision an unqualified thread id would resolve an UNRELATED thread
+/// and the mutation would land on its messages - `delete_thread` destroys
+/// them.
+pub(crate) fn qualify_ids(entry: &mut InventoryEntry, account: &str) {
+    entry.id = ObjectId(super::foreign::encode_object(account, &entry.id.0));
     if let Some(blob) = entry.blob_id.take() {
-        entry.blob_id = Some(BlobId(super::foreign::encode_object(&owner.0, &blob.0)));
+        entry.blob_id = Some(BlobId(super::foreign::encode_object(account, &blob.0)));
     }
     if let Some(thread) = entry.thread_id.take() {
-        entry.thread_id = Some(ThreadId(super::foreign::encode_object(&owner.0, &thread.0)));
+        entry.thread_id = Some(ThreadId(super::foreign::encode_object(account, &thread.0)));
     }
 }
 
@@ -391,7 +395,14 @@ fn mailbox_inventory(
                 .into_list()
                 .into_iter()
                 .filter(mailbox_has_id)
-                .map(|mailbox| mailbox_to_inventory(mailbox, &state))
+                .map(|mailbox| {
+                    // A mailbox row's id and parent use the container
+                    // namespace the listing and memberships use.
+                    let mut entry = mailbox_to_inventory(mailbox, &state);
+                    entry.id = ObjectId(super::foreign::encode_foreign(mail.id_str(), &entry.id.0).0);
+                    qualify_memberships(&mut entry.memberships, mail.id_str(), false);
+                    entry
+                })
                 .collect::<Vec<_>>();
 
             if !items.is_empty() {
@@ -560,7 +571,7 @@ mod tests {
             MembershipScope::Mailbox(MailboxId("inbox".to_string())),
             MembershipScope::Mailbox(MailboxId("mbx-2".to_string())),
         ];
-        qualify_foreign_memberships(&mut memberships, &owner);
+        qualify_memberships(&mut memberships, "acct-9", true);
 
         // Each native membership is re-encoded into the foreign account's
         // namespace; a bare `Mailbox(inbox)` (which would collide with
@@ -581,7 +592,7 @@ mod tests {
     fn foreign_owner_never_aliases_a_primary_mailbox_with_the_same_id() {
         let primary = MembershipScope::Mailbox(MailboxId("a".into()));
         let mut foreign = vec![MembershipScope::Mailbox(MailboxId("inbox".into()))];
-        qualify_foreign_memberships(&mut foreign, &TypesPrincipalId("a".into()));
+        qualify_memberships(&mut foreign, "a", true);
         assert!(foreign.contains(&super::super::foreign::owner_tag("a")));
         assert!(
             foreign
@@ -593,7 +604,6 @@ mod tests {
 
     #[test]
     fn foreign_object_and_blob_ids_are_qualified_with_owner_account() {
-        let owner = TypesPrincipalId("acct-9".to_string());
         let mut entry = InventoryEntry {
             id: ObjectId("M1".to_string()),
             memberships: Vec::new(),
@@ -612,10 +622,10 @@ mod tests {
             references: Vec::new(),
             in_reply_to: None,
         };
-        qualify_foreign_ids(&mut entry, &owner);
+        qualify_ids(&mut entry, "acct-9");
 
         // Both ids carry the owning account so hydration / blob reads route
-        // there instead of the primary account.
+        // there.
         assert_eq!(
             entry.id.0,
             super::super::foreign::encode_object("acct-9", "M1")
@@ -638,11 +648,11 @@ mod tests {
         assert_eq!(super::super::foreign::native_object(&thread.0), "T1");
     }
 
-    /// A primary entry keeps every id bare: one logical object, one wire
-    /// form, and a bare thread id is exactly the assertion "this is the
-    /// primary account's thread".
+    /// A primary entry is qualified like any other, keeps the `Mailbox`
+    /// membership spelling, and carries no owner tag: the account that is
+    /// primary can change between opens, so "primary" is never an identity.
     #[test]
-    fn a_primary_entry_is_never_qualified() {
+    fn a_primary_entry_names_its_account_without_an_owner_tag() {
         let email: Email = serde_json::from_value(serde_json::json!({
             "id": "M1",
             "blobId": "B1",
@@ -652,19 +662,20 @@ mod tests {
             "keywords": {}
         }))
         .expect("email deserializes");
-        let entry = email_to_inventory(
+        let mut entry = email_to_inventory(
             email,
             &ServerVersion::jmap_state("primary", bifrost_types::ObjectType::Email, "s1"),
         );
+        qualify_memberships(&mut entry.memberships, "primary", false);
+        qualify_ids(&mut entry, "primary");
 
-        assert_eq!(entry.id.0, "M1");
+        let q = |native| super::super::foreign::encode_object("primary", native);
+        assert_eq!(entry.id.0, q("M1"));
+        assert_eq!(entry.blob_id.map(|blob| blob.0), Some(q("B1")));
+        assert_eq!(entry.thread_id.map(|thread| thread.0), Some(q("T1")));
         assert_eq!(
-            entry.blob_id.as_ref().map(|blob| blob.0.as_str()),
-            Some("B1")
-        );
-        assert_eq!(
-            entry.thread_id.as_ref().map(|thread| thread.0.as_str()),
-            Some("T1")
+            entry.memberships,
+            vec![MembershipScope::Mailbox(MailboxId(q("inbox")))]
         );
     }
 
@@ -985,14 +996,10 @@ mod tests {
                     other => panic!("unexpected inventory event {other:?}"),
                 })
                 .collect();
+            // Ids name the walked account whatever its role.
             let expected: Vec<_> = ["M1", "M2", "M3"]
                 .into_iter()
-                .map(|id| {
-                    owner.as_ref().map_or_else(
-                        || id.to_string(),
-                        |owner| super::super::foreign::encode_object(&owner.0, id),
-                    )
-                })
+                .map(|id| super::super::foreign::encode_object("primary", id))
                 .collect();
             assert_eq!(ids, expected);
         }
@@ -1036,7 +1043,13 @@ mod tests {
                 other => panic!("unexpected inventory event {other:?}"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["M1", "M2"]);
+        assert_eq!(
+            ids,
+            vec![
+                super::super::foreign::encode_object("primary", "M1"),
+                super::super::foreign::encode_object("primary", "M2")
+            ]
+        );
         assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
     }
 
@@ -1224,7 +1237,12 @@ mod tests {
                 other => panic!("unexpected inventory event {other:?}"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["X1", "X2", "X3"]);
+        assert_eq!(
+            ids,
+            ["X1", "X2", "X3"]
+                .map(|id| super::super::foreign::encode_foreign("primary", id).0)
+                .to_vec()
+        );
         assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
     }
 }

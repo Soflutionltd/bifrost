@@ -20,9 +20,17 @@ pub(crate) fn open(
 ) -> AccountStream<SyncEvent<bytes::Bytes>> {
     Box::pin(async_stream::stream! {
         let started = Instant::now();
-        // A foreign-qualified blob id names its owning account; download
-        // under that account, with the native blobId on the wire.
-        let slot = foreign_accounts.object(&handle.id.0);
+        // A blob id names its owning account; download under that account,
+        // with the native blobId on the wire. No usable route is a local
+        // miss, never a download from another account.
+        let Some(slot) = foreign_accounts.object(&handle.id.0) else {
+            yield super::error::terminated(super::error::no_route_unscoped(
+                AccountOperation::OpenBlob,
+                bifrost_types::ResourceKind::Message,
+                &handle.id.0,
+            ));
+            return;
+        };
         let client = slot.client().clone();
         let mut blob = BlobRef::new(slot.id().clone(), BlobId::new(slot.wire(&handle.id.0)));
         if let Some(content_type) = handle.content_type {
@@ -68,7 +76,15 @@ pub(crate) fn open_raw_rfc822(
         // for the whole-message blobId and the blob download) to the owning
         // account. Routing only one of them would fetch a blobId from one
         // account and download it from another.
-        let mail = foreign_accounts.object(&message.0).clone();
+        let Some(mail) = foreign_accounts.object(&message.0).cloned() else {
+            yield super::error::terminated(super::error::no_route(
+                AccountOperation::OpenRawRfc822,
+                bifrost_types::ResourceKind::Message,
+                &message.0,
+                bifrost_types::ErrorScope::Message { id: message.clone() },
+            ));
+            return;
+        };
         let account_id = mail.id().clone();
         let client = mail.client().clone();
         let native_message = mail.wire(&message.0).to_owned();
@@ -530,7 +546,7 @@ mod tests {
                         crate::sync::registry::Slot,
                     >::new()),
                 )),
-                bifrost_types::ObjectId("M1".to_string()),
+                bifrost_types::ObjectId(crate::sync::foreign::encode_object("primary", "M1")),
             )
             .collect::<Vec<_>>()
             .await;
@@ -545,7 +561,9 @@ mod tests {
             assert!(!error.permits_absence_inference(ResourceKind::Message));
             assert_eq!(
                 error.scope(),
-                Some(&bifrost_types::ErrorScope::Message { id: "M1".into() })
+                Some(&bifrost_types::ErrorScope::Message {
+                    id: crate::sync::foreign::encode_object("primary", "M1").into()
+                })
             );
         }
     }
@@ -565,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn a_blob_read_emits_incremental_chunk_batches() {
         let handle = bifrost_types::BlobHandle {
-            id: bifrost_types::BlobId("B1".to_string()),
+            id: bifrost_types::BlobId(crate::sync::foreign::encode_object("primary", "B1")),
             size: None,
             content_type: None,
             digest: None,
@@ -631,7 +649,7 @@ mod tests {
                     crate::sync::registry::Slot,
                 >::new()),
             )),
-            bifrost_types::ObjectId("M1".to_string()),
+            bifrost_types::ObjectId(crate::sync::foreign::encode_object("primary", "M1")),
         )
         .collect::<Vec<_>>()
         .await;

@@ -201,25 +201,161 @@ impl JmapAccount {
 
     /// Resolve a thread-keyed operation to its owning account.
     ///
-    /// A foreign thread id is owner-qualified in the object namespace (the
-    /// foreign inventory and hydration mint it that way), and `Thread/get`
-    /// is accountId-scoped with the thread id as its only operand. Routed
-    /// to the primary account, a foreign thread id either finds nothing
-    /// or, on an id collision, resolves an UNRELATED primary thread whose
-    /// messages the caller's mutation then rewrites. As with a message id,
-    /// an id naming an account this session no longer holds stays on the
-    /// primary route in its literal form so the server, not a guessed
-    /// local route, reports the miss.
-    fn mail_for_thread(&self, thread: &ThreadId) -> MailAccount {
-        self.registry.object(&thread.0).clone()
+    /// A thread id is owner-qualified in the object namespace (inventory and
+    /// hydration mint it that way), and `Thread/get` is accountId-scoped with
+    /// the thread id as its only operand. Sent to any other account, it
+    /// either finds nothing or, on an id collision, resolves an UNRELATED
+    /// thread whose messages the caller's mutation then rewrites. An id with
+    /// no usable route in this session is refused locally (see
+    /// `super::error::no_route`).
+    fn mail_for_thread(
+        &self,
+        thread: &ThreadId,
+        operation: AccountOperation,
+    ) -> Result<MailAccount, AccountError> {
+        self.registry.object(&thread.0).cloned().ok_or_else(|| {
+            super::error::no_route(
+                operation,
+                bifrost_types::ResourceKind::Thread,
+                &thread.0,
+                ErrorScope::Thread { id: thread.clone() },
+            )
+        })
     }
 
-    fn mail_for_mutation_target(&self, target: &MutationTarget) -> MailAccount {
+    fn mail_for_mutation_target(
+        &self,
+        target: &MutationTarget,
+        operation: AccountOperation,
+    ) -> Result<MailAccount, AccountError> {
         match target {
-            MutationTarget::Message(id) => self.registry.object(&id.0).clone(),
-            MutationTarget::Thread(id) => self.registry.object(&id.0).clone(),
-            _ => self.registry.primary.clone(),
+            MutationTarget::Message(id) => self.registry.object(&id.0).cloned().ok_or_else(|| {
+                super::error::no_route(
+                    operation,
+                    bifrost_types::ResourceKind::Message,
+                    &id.0,
+                    ErrorScope::Message { id: id.clone() },
+                )
+            }),
+            MutationTarget::Thread(id) => self.mail_for_thread(id, operation),
+            _ => Ok(self.registry.primary.clone()),
         }
+    }
+
+    /// The Mail account holding a draft: the one its handle names, whatever
+    /// account drafts are created in now. Refused locally when unroutable.
+    fn mail_for_draft(
+        &self,
+        draft: &DraftHandle,
+        operation: AccountOperation,
+    ) -> Result<MailAccount, AccountError> {
+        self.registry.object(&draft.0).cloned().ok_or_else(|| {
+            super::error::no_route(
+                operation,
+                bifrost_types::ResourceKind::Draft,
+                &draft.0,
+                ErrorScope::Message {
+                    id: ObjectId(draft.0.clone()),
+                },
+            )
+        })
+    }
+
+    /// The Submission account that minted a scheduled-send handle: the
+    /// session's Submission primary, or any session account still serving
+    /// Submission, with or without Mail (cancelling needs only the
+    /// EmailSubmission). A handle naming no account, or an account that no
+    /// longer serves Submission in this session, has no usable route and is
+    /// refused locally: an EmailSubmission id is only unique in its account,
+    /// and cancelling a same-id submission elsewhere would stop somebody
+    /// else's send.
+    fn submission_for_handle(
+        &self,
+        handle: &bifrost_types::ScheduledSendHandle,
+        operation: AccountOperation,
+    ) -> Result<SubmissionAccount, AccountError> {
+        let not_found = || {
+            super::error::no_route(
+                operation,
+                bifrost_types::ResourceKind::Message,
+                &handle.0,
+                ErrorScope::Submission {
+                    id: ObjectId(handle.0.clone()),
+                },
+            )
+        };
+        let Some(owner) = super::foreign::JmapRef::parse(&handle.0).owner.account() else {
+            return Err(not_found());
+        };
+        if let Some(family) = self
+            .registry
+            .family(&self.registry.families.submission)
+            .filter(|slot| slot.id_str() == owner)
+        {
+            return Ok(family.clone());
+        }
+        // A Mail slot of the owner keeps its observation cell; an owner
+        // serving Submission without Mail gets a handle of its own.
+        if let Some(slot) = self.registry.route_account(owner).reachable() {
+            return slot
+                .view::<crate::core::capability::Submission>()
+                .map_err(|_| not_found());
+        }
+        self.client
+            .account::<crate::core::capability::Submission>(crate::core::id::AccountId::new(owner))
+            .map(|account| super::registry::Slot::from_mail(account, self.registry.primary.limits))
+            .map_err(|_| not_found())
+    }
+
+    /// The `scheduled_send` capability gate: a Submission family with a
+    /// non-zero window. Every door the flag advertises refuses when it is
+    /// off, before any handle is read.
+    fn scheduled_send_available(&self, operation: AccountOperation) -> Result<(), AccountError> {
+        if self.registry.families.submission.is_some()
+            && self.registry.families.max_delayed_send != 0
+        {
+            return Ok(());
+        }
+        Err(super::error::unsupported_error(
+            operation,
+            None,
+            bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
+            "JMAP scheduled send not available",
+        ))
+    }
+
+    /// The `maxDelayedSend` window of one Submission account.
+    fn max_delayed_send_of(&self, account: &str) -> usize {
+        if self
+            .registry
+            .family(&self.registry.families.submission)
+            .is_some_and(|slot| slot.id_str() == account)
+        {
+            return self.registry.families.max_delayed_send;
+        }
+        self.client
+            .session()
+            .account(account)
+            .and_then(|account| account.submission_capabilities())
+            .map_or(0, crate::email::SubmissionCapabilities::max_delayed_send)
+    }
+
+    /// The account owning a mailbox id, refused locally when unroutable.
+    fn mail_for_container(
+        &self,
+        container: &ContainerId,
+        operation: AccountOperation,
+    ) -> Result<MailAccount, AccountError> {
+        self.registry.object(&container.0).cloned().ok_or_else(|| {
+            super::error::no_route(
+                operation,
+                bifrost_types::ResourceKind::Mailbox,
+                &container.0,
+                ErrorScope::Mailbox {
+                    id: container.0.clone().into(),
+                },
+            )
+        })
     }
 
     /// Draft handles contain only an Email id, so the whole draft lifecycle
@@ -336,11 +472,15 @@ async fn fresh_cursor_establishment(
             .observe_probe(cached_before_probe.as_ref(), state_string.clone().into())
             .await;
     }
-    Ok(cursor_from_state(scope, state_string))
+    Ok(cursor_from_state(scope, mail.id_str(), state_string))
 }
 
-fn cursor_from_state(scope: CursorScope, state_string: String) -> CursorEstablishment {
-    let server_state = state::encode_for_scope(&scope, state_string)
+fn cursor_from_state(
+    scope: CursorScope,
+    account: &str,
+    state_string: String,
+) -> CursorEstablishment {
+    let server_state = state::encode_for_scope(&scope, account, state_string)
         .expect("seeded JMAP cursor scopes have encodable payloads");
     CursorEstablishment::Ready(ChangeCursor {
         scope,
@@ -407,7 +547,7 @@ fn upload_draft_attachment(
 fn describe_cursor_support(cursor: &ChangeCursor) -> CursorDescriptor {
     let supported = state::decode_cursor(cursor)
         .ok()
-        .and_then(|(scope, _)| scope.data_type())
+        .and_then(|(scope, _, _)| scope.data_type())
         .is_some();
     CursorDescriptor {
         cost_class: if supported {
@@ -549,6 +689,14 @@ impl Account for JmapAccount {
         &self,
         cursor: ChangeCursor,
     ) -> AccountStream<SyncEvent<bifrost_types::Change>> {
+        // The envelope first: a cursor from an older encoding must reach its
+        // schema refusal (which clears the account and reseeds it) even when
+        // its scope no longer routes, or a retired share's cursor would only
+        // ever be answered `ScopeRevoked` and its account never reseeded.
+        if let Err(err) = state::decode_cursor(&cursor) {
+            let err = super::error::change_cursor_error(err, cursor.scope);
+            return Box::pin(async_stream::stream! { yield super::error::terminated(err); });
+        }
         if self.is_unregistered_foreign_scope(&cursor.scope) {
             let err = super::error::unregistered_foreign_scope(
                 cursor.scope,
@@ -796,8 +944,10 @@ impl Account for JmapAccount {
         target: MutationTarget,
         container: ContainerId,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_mutation_target(&target);
-        pim::add_to_container(mail.clone(), target, container)
+        match self.mail_for_mutation_target(&target, AccountOperation::AddToContainer) {
+            Ok(mail) => pim::add_to_container(mail, target, container),
+            Err(error) => refused(error),
+        }
     }
 
     fn remove_from_container(
@@ -805,8 +955,10 @@ impl Account for JmapAccount {
         target: MutationTarget,
         container: ContainerId,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_mutation_target(&target);
-        pim::remove_from_container(mail.clone(), target, container)
+        match self.mail_for_mutation_target(&target, AccountOperation::RemoveFromContainer) {
+            Ok(mail) => pim::remove_from_container(mail, target, container),
+            Err(error) => refused(error),
+        }
     }
 
     fn set_keyword(
@@ -815,8 +967,10 @@ impl Account for JmapAccount {
         keyword: bifrost_types::Flag,
         value: bool,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_mutation_target(&target);
-        pim::set_keyword(mail.clone(), target, keyword, value)
+        match self.mail_for_mutation_target(&target, AccountOperation::SetKeyword) {
+            Ok(mail) => pim::set_keyword(mail, target, keyword, value),
+            Err(error) => refused(error),
+        }
     }
 
     fn set_label_membership(
@@ -869,8 +1023,10 @@ impl Account for JmapAccount {
         target: MutationTarget,
         is_read: bool,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_mutation_target(&target);
-        pim::set_is_read(mail.clone(), target, is_read)
+        match self.mail_for_mutation_target(&target, AccountOperation::SetKeyword) {
+            Ok(mail) => pim::set_is_read(mail, target, is_read),
+            Err(error) => refused(error),
+        }
     }
 
     fn set_importance(
@@ -878,8 +1034,10 @@ impl Account for JmapAccount {
         target: MutationTarget,
         level: Importance,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_mutation_target(&target);
-        pim::set_importance(mail.clone(), target, level)
+        match self.mail_for_mutation_target(&target, AccountOperation::SetKeyword) {
+            Ok(mail) => pim::set_importance(mail, target, level),
+            Err(error) => refused(error),
+        }
     }
 
     fn send_message(
@@ -1039,23 +1197,24 @@ impl Account for JmapAccount {
         draft: DraftHandle,
         patch: DraftPatch,
     ) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
-        let draft_account = match self.draft_account(AccountOperation::DraftUpdate) {
+        let draft_account = match self.mail_for_draft(&draft, AccountOperation::DraftUpdate) {
             Ok(account) => account,
-            Err(error) => return Box::pin(async move { Err(error) }),
+            Err(error) => return refused(error),
         };
-        let submission = self
-            .registry
-            .family(&self.registry.families.submission)
-            .cloned();
+        // The pending-submission check reads the draft's own account: a
+        // submission elsewhere naming the same native Email id says nothing
+        // about this draft.
+        let submission = draft_account
+            .view::<crate::core::capability::Submission>()
+            .ok();
         pim::draft_update(draft_account, submission, draft, patch)
     }
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {
-        let draft_account = match self.draft_account(AccountOperation::DraftDiscard) {
-            Ok(account) => account,
-            Err(error) => return Box::pin(async move { Err(error) }),
-        };
-        pim::draft_discard(draft_account, draft)
+        match self.mail_for_draft(&draft, AccountOperation::DraftDiscard) {
+            Ok(account) => pim::draft_discard(account, draft),
+            Err(error) => refused(error),
+        }
     }
 
     fn draft_send(
@@ -1079,51 +1238,58 @@ impl Account for JmapAccount {
             );
             return Box::pin(async move { Err(err) });
         }
-        let Some(submission) = self
-            .registry
-            .family(&self.registry.families.submission)
-            .cloned()
-        else {
-            let err = super::error::unsupported_error(
+        // The advertised flags gate the door before any handle is read: a
+        // session whose Submission family is off, or whose window is zero
+        // for a scheduled send, refuses exactly as `pim_methods` says.
+        if self.registry.families.submission.is_none() {
+            return refused(super::error::unsupported_error(
                 AccountOperation::DraftSend,
                 None,
                 bifrost_types::UnsupportedReason::SubmissionUnavailable,
                 "JMAP submission capability not available",
-            );
-            return Box::pin(async move { Err(err) });
+            ));
+        }
+        if scheduled.is_some() && self.registry.families.max_delayed_send == 0 {
+            return refused(super::error::unsupported_error(
+                AccountOperation::DraftSend,
+                None,
+                bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
+                "JMAP relay advertises no scheduled-send window",
+            ));
+        }
+        // The draft is submitted from the account that holds it, whichever
+        // account is the Submission primary now: the `EmailSubmission/set`
+        // and the Sent-folder move both target the draft's own account.
+        let draft_account = match self.mail_for_draft(&draft, AccountOperation::DraftSend) {
+            Ok(account) => account,
+            Err(error) => return refused(error),
         };
-        // The `EmailSubmission/set` and the Sent-folder move both target
-        // the resolved submission account, not necessarily `self.registry.primary.mail`.
-        pim::draft_send(
-            submission,
-            draft,
-            save_to_sent,
-            scheduled,
-            self.registry.families.max_delayed_send,
-        )
+        let Ok(submission) = draft_account.view::<crate::core::capability::Submission>() else {
+            return refused(super::error::unsupported_error(
+                AccountOperation::DraftSend,
+                None,
+                bifrost_types::UnsupportedReason::SubmissionUnavailable,
+                "JMAP submission capability not available",
+            ));
+        };
+        let max_delayed_send = self.max_delayed_send_of(submission.id_str());
+        pim::draft_send(submission, draft, save_to_sent, scheduled, max_delayed_send)
     }
 
     fn cancel_scheduled_send(
         &self,
         handle: bifrost_types::ScheduledSendHandle,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let cancellable = self
-            .registry
-            .family(&self.registry.families.submission)
-            .cloned()
-            .filter(|_| self.registry.families.max_delayed_send != 0);
-        let Some(submission) = cancellable else {
-            let err = super::error::unsupported_error(
-                AccountOperation::CancelScheduledSend,
-                None,
-                bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
-                "JMAP scheduled send not available",
-            );
-            return Box::pin(async move { Err(err) });
-        };
-        // The submission id was minted on the `Submission` account; the
-        // `EmailSubmission/set` cancel must go to that account.
-        pim::cancel_scheduled_send(submission, handle)
+        // The advertised `scheduled_send` flag gates the door first, as every
+        // capability flag does; then the submission id goes to the owner's
+        // Submission account that minted it.
+        if let Err(error) = self.scheduled_send_available(AccountOperation::CancelScheduledSend) {
+            return refused(error);
+        }
+        match self.submission_for_handle(&handle, AccountOperation::CancelScheduledSend) {
+            Ok(submission) => pim::cancel_scheduled_send(submission, handle),
+            Err(error) => refused(error),
+        }
     }
 
     fn reschedule_send(
@@ -1131,28 +1297,27 @@ impl Account for JmapAccount {
         handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
     ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
-        let reschedulable = self
-            .registry
-            .family(&self.registry.families.submission)
-            .cloned()
-            .filter(|_| self.registry.families.max_delayed_send != 0);
-        let Some(submission) = reschedulable else {
-            let err = super::error::unsupported_error(
+        // The advertised flag first; then the cancel + recreate both target
+        // the handle's owner, and the replacement is bounded by that owner's
+        // own delay window.
+        if let Err(error) = self.scheduled_send_available(AccountOperation::RescheduleSend) {
+            return refused(error);
+        }
+        let submission = match self.submission_for_handle(&handle, AccountOperation::RescheduleSend)
+        {
+            Ok(submission) => submission,
+            Err(error) => return refused(error),
+        };
+        let max_delayed_send = self.max_delayed_send_of(submission.id_str());
+        if max_delayed_send == 0 {
+            return refused(super::error::unsupported_error(
                 AccountOperation::RescheduleSend,
                 None,
                 bifrost_types::UnsupportedReason::ScheduledSendUnavailable,
                 "JMAP scheduled send not available",
-            );
-            return Box::pin(async move { Err(err) });
-        };
-        // The submission id was minted on the `Submission` account; the
-        // cancel + recreate must both target that account.
-        pim::reschedule_send(
-            submission,
-            self.registry.families.max_delayed_send,
-            handle,
-            scheduled,
-        )
+            ));
+        }
+        pim::reschedule_send(submission, max_delayed_send, handle, scheduled)
     }
 
     fn search(
@@ -1180,10 +1345,14 @@ impl Account for JmapAccount {
         parent: Option<ContainerId>,
         style: Option<bifrost_types::ContainerStyle>,
     ) -> AccountFuture<Result<bifrost_types::Created<ContainerId>, AccountError>> {
-        let mail = parent
-            .as_ref()
-            .map_or(&self.registry.primary, |id| self.registry.object(&id.0));
-        pim::container_create(mail.clone(), kind, name, parent, style)
+        let mail = match &parent {
+            None => Ok(self.registry.primary.clone()),
+            Some(id) => self.mail_for_container(id, AccountOperation::ContainerCreate),
+        };
+        match mail {
+            Ok(mail) => pim::container_create(mail, kind, name, parent, style),
+            Err(error) => refused(error),
+        }
     }
 
     fn container_rename(
@@ -1192,8 +1361,10 @@ impl Account for JmapAccount {
         name: String,
         style: Option<bifrost_types::ContainerStyle>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.registry.object(&container.0);
-        pim::container_rename(mail.clone(), container, name, style)
+        match self.mail_for_container(&container, AccountOperation::ContainerRename) {
+            Ok(mail) => pim::container_rename(mail, container, name, style),
+            Err(error) => refused(error),
+        }
     }
 
     fn container_move(
@@ -1201,13 +1372,17 @@ impl Account for JmapAccount {
         container: ContainerId,
         new_parent: Option<ContainerId>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.registry.object(&container.0);
-        pim::container_move(mail.clone(), container, new_parent)
+        match self.mail_for_container(&container, AccountOperation::ContainerMove) {
+            Ok(mail) => pim::container_move(mail, container, new_parent),
+            Err(error) => refused(error),
+        }
     }
 
     fn container_delete(&self, container: ContainerId) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.registry.object(&container.0);
-        pim::container_delete(mail.clone(), container)
+        match self.mail_for_container(&container, AccountOperation::ContainerDelete) {
+            Ok(mail) => pim::container_delete(mail, container),
+            Err(error) => refused(error),
+        }
     }
 
     fn identities_list(&self) -> AccountFuture<Result<Vec<Identity>, AccountError>> {
@@ -1377,6 +1552,7 @@ impl Account for JmapAccount {
                     &contact.0,
                     Operand::Contact,
                     &book.0,
+                    Operand::AddressBook,
                     operation,
                 )?;
                 patch.address_book_id = Some(AddressBookId(native));
@@ -1546,6 +1722,7 @@ impl Account for JmapAccount {
                     &event.0,
                     Operand::Event,
                     &calendar.0,
+                    Operand::Calendar,
                     operation,
                 )?;
                 patch.calendar_id = Some(CalendarId(native));
@@ -1656,8 +1833,10 @@ impl Account for JmapAccount {
         target: ContainerId,
         source: Option<ContainerId>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_thread(&thread);
-        pim::move_thread(mail.clone(), thread, target, source)
+        match self.mail_for_thread(&thread, AccountOperation::BulkMove) {
+            Ok(mail) => pim::move_thread(mail, thread, target, source),
+            Err(error) => refused(error),
+        }
     }
 
     fn delete_thread_provider(
@@ -1665,8 +1844,10 @@ impl Account for JmapAccount {
         thread: ThreadId,
         current: Option<ContainerId>,
     ) -> AccountFuture<Result<(), AccountError>> {
-        let mail = self.mail_for_thread(&thread);
-        pim::delete_thread(mail.clone(), thread, current)
+        match self.mail_for_thread(&thread, AccountOperation::BulkDestroy) {
+            Ok(mail) => pim::delete_thread(mail, thread, current),
+            Err(error) => refused(error),
+        }
     }
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
@@ -2028,8 +2209,12 @@ mod tests {
                 panic!("seeded cursor is Ready");
             };
             assert_eq!(cursor.scope, scope);
-            let (_, state_string) = state::decode_cursor(&cursor).expect("cursor decodes");
+            let (_, bound, state_string) = state::decode_cursor(&cursor).expect("cursor decodes");
             assert_eq!(state_string, expected_state);
+            assert_eq!(
+                bound, account_id,
+                "the cursor is bound to the probed account"
+            );
             assert_eq!(cursor.advanced_through, None);
             assert_eq!(
                 cursor.envelope_version.get(),
@@ -2304,7 +2489,7 @@ mod tests {
     }
 
     fn cursor(scope: CursorScope) -> ChangeCursor {
-        state::cursor_for_scope(scope, "state-1").expect("scope encodes")
+        state::cursor_for_scope(scope, "acct-9", "state-1").expect("scope encodes")
     }
 
     #[test]

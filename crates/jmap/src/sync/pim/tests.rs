@@ -105,6 +105,11 @@ async fn attachment_upload_accepts_the_exact_limit_and_empty_zero_limit() {
     }
 }
 
+/// An id of the `primary` test account as every door mints it.
+fn pq(native: &str) -> String {
+    super::super::foreign::encode_object("primary", native)
+}
+
 fn mailbox_json(id: &str, parent: Option<&str>, rights: serde_json::Value) -> Mailbox {
     let mut value = serde_json::json!({
         "id": id,
@@ -225,7 +230,7 @@ async fn settings_changes_require_an_answer_for_the_requested_id() {
             patch.name = Some("Renamed".into());
             identity_update(
                 Some(account),
-                bifrost_types::IdentityId("identity".into()),
+                bifrost_types::IdentityId(pq("identity")),
                 patch,
             )
             .await
@@ -254,6 +259,72 @@ async fn settings_changes_require_an_answer_for_the_requested_id() {
     }
 }
 
+/// BITES the owner check on identity writes: an identity id naming another
+/// account, or none, is refused before any request. Sent on, it would edit a
+/// same-id identity of whichever account is the Submission primary now -
+/// somebody else's signature.
+#[tokio::test]
+async fn an_identity_not_listed_by_this_submission_account_is_refused_before_io() {
+    for raw in [
+        "identity".to_owned(),
+        super::super::foreign::encode_object("former", "identity"),
+    ] {
+        // The `unexpected` server panics on any request.
+        let client = crate::test_wire::client(
+            &crate::test_wire::server(crate::test_wire::unexpected),
+            search_session(),
+        );
+        let mut patch = bifrost_types::IdentityPatch::default();
+        patch.name = Some("Renamed".into());
+        let error = identity_update(
+            Some(SubmissionAccount::new(client, "primary")),
+            bifrost_types::IdentityId(raw.clone()),
+            patch,
+        )
+        .await
+        .expect_err("not this account's identity");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Identity),
+            "{raw}"
+        );
+    }
+}
+
+/// A send selecting an identity of another account (or one naming none) is
+/// refused before the identity lookup: a same-id identity of the sending
+/// account would be another persona than the one the user picked.
+#[tokio::test]
+async fn a_send_selecting_another_accounts_identity_is_refused_before_io() {
+    for raw in [
+        "identity-selected".to_owned(),
+        super::super::foreign::encode_object("former", "identity-selected"),
+    ] {
+        let transport = SendTransport::new(false, false, false, false);
+        let mut request = basic_send_request();
+        request.identity = Some(bifrost_types::IdentityId(raw.clone()));
+        let error = send_message(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            3600,
+            None,
+            request,
+        )
+        .await
+        .expect_err("not this account's identity");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::IdentitySelection),
+            "{raw}"
+        );
+        assert!(transport.method_sequence().is_empty(), "{raw}");
+    }
+}
+
 #[test]
 fn container_wire_ids_strip_only_the_selected_owner() {
     let shared = ContainerId(super::super::foreign::encode_foreign("shared", "mbx").0);
@@ -272,7 +343,7 @@ fn container_wire_ids_strip_only_the_selected_owner() {
         shared.0
     );
     assert_eq!(
-        container_wire_id(&ContainerId("mbx".into()), &registry.primary).as_str(),
+        container_wire_id(&ContainerId(pq("mbx")), &registry.primary).as_str(),
         "mbx"
     );
 }
@@ -321,7 +392,7 @@ async fn container_move_refuses_a_parent_in_another_account() {
     let error = container_move(
         crate::sync::registry::Slot::new(client, "shared"),
         ContainerId(super::super::foreign::encode_foreign("shared", "mbx").0),
-        Some(ContainerId("parent".into())),
+        Some(ContainerId(pq("parent"))),
     )
     .await
     .expect_err("different owners");
@@ -383,7 +454,7 @@ async fn an_omitted_mail_set_answer_is_a_partial_response() {
     // replacement answer is pinned with the draft-update tests.
     let discard = draft_discard(
         crate::sync::registry::Slot::from_test(mail(), states()),
-        bifrost_types::DraftHandle("d1".into()),
+        bifrost_types::DraftHandle(pq("d1")),
     )
     .await
     .unwrap_err();
@@ -408,7 +479,7 @@ async fn an_omitted_mail_set_answer_is_a_partial_response() {
         (mail())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        bifrost_types::ScheduledSendHandle("sub".into()),
+        bifrost_types::ScheduledSendHandle(pq("sub")),
     )
     .await
     .unwrap_err();
@@ -446,7 +517,7 @@ async fn a_created_mailbox_without_a_usable_id_is_an_unidentified_success() {
     let result = run(serde_json::json!({"c0": {"id": "mbx-1"}})).await;
     assert_eq!(
         result.expect("a usable created id").id(),
-        Some(&ContainerId("mbx-1".into()))
+        Some(&ContainerId(pq("mbx-1")))
     );
 }
 
@@ -683,9 +754,9 @@ async fn a_thread_move_resolves_the_thread_once_for_both_legs() {
 
     move_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
-        ThreadId("T1".to_string()),
-        ContainerId("archive".to_string()),
-        Some(ContainerId("inbox".to_string())),
+        ThreadId(pq("T1")),
+        ContainerId(pq("archive")),
+        Some(ContainerId(pq("inbox"))),
     )
     .await
     .expect("move succeeds");
@@ -724,9 +795,9 @@ async fn a_thread_target_answered_by_an_unrelated_thread_writes_nothing() {
 
     let error = move_thread(
         crate::sync::registry::Slot::from_test(mail, states),
-        ThreadId("T9".to_string()),
-        ContainerId("archive".to_string()),
-        Some(ContainerId("inbox".to_string())),
+        ThreadId(pq("T9")),
+        ContainerId(pq("archive")),
+        Some(ContainerId(pq("inbox"))),
     )
     .await
     .expect_err("an unrelated thread row is no answer");
@@ -1248,10 +1319,20 @@ async fn an_unregistered_foreign_container_search_is_refused() {
     .await
     .expect_err("an unreachable share is an error");
 
-    assert!(matches!(
+    // The folder has no usable route: a local not-found naming it, as at
+    // every door, never an empty page from another account.
+    assert_eq!(
         error.kind(),
-        bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
-    ));
+        &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Mailbox)
+    );
+    assert_eq!(
+        error.scope(),
+        Some(&ErrorScope::Mailbox {
+            id: super::super::foreign::encode_foreign("ghost", "mbx-1")
+                .0
+                .into()
+        })
+    );
     assert!(
         transport.calls("Email/query").is_empty(),
         "nothing may reach the wire"
@@ -1373,7 +1454,7 @@ async fn a_mixed_owner_search_filter_is_refused() {
         SearchFilter::In(ContainerId(
             super::super::foreign::encode_foreign("shared", "mbx-1").0,
         )),
-        SearchFilter::In(ContainerId("mbx-1".to_string())),
+        SearchFilter::In(ContainerId(pq("mbx-1"))),
     ]));
 
     let error = search_messages(
@@ -1457,16 +1538,17 @@ async fn a_foreign_search_cursor_resumes_on_the_same_account() {
     );
 }
 
-/// The primary path is unchanged: no `In`, or an `In` naming a primary
-/// container, addresses the primary account with a bare mailbox id,
-/// bare result ids, and a bare cursor.
+/// The primary path names its account like any other: an `In` naming a
+/// primary container addresses the primary account with the native
+/// mailbox id, and the result ids and the cursor carry the primary's
+/// accountId.
 #[tokio::test]
-async fn a_primary_container_search_stays_primary_and_bare() {
+async fn a_primary_container_search_names_the_primary_account() {
     let (primary, foreign, transport) = search_handles();
 
     let page = search_messages(
         std::sync::Arc::new(crate::sync::registry::Registry::from_test(primary, foreign)),
-        in_container(ContainerId("mbx-1".to_string())),
+        in_container(ContainerId(pq("mbx-1"))),
     )
     .await
     .expect("search succeeds");
@@ -1477,12 +1559,30 @@ async fn a_primary_container_search_stays_primary_and_bare() {
         queries[0]["filter"]["inMailbox"],
         serde_json::json!("mbx-1")
     );
-    assert_eq!(page.items, vec![ObjectId("M1".to_string())]);
+    assert_eq!(page.items, vec![ObjectId(pq("M1"))]);
     assert_eq!(
         page.next_cursor
             .map(|c| String::from_utf8(c.into_bytes()).expect("utf8")),
-        Some("search-3:1:q-1".to_string())
+        Some(pq("search-3:1:q-1"))
     );
+}
+
+/// BITES the legacy refusal at the search door: an `In` naming no account
+/// is refused by name before the wire, never searched in the primary.
+#[tokio::test]
+async fn an_unqualified_container_search_is_refused_before_the_wire() {
+    let (primary, foreign, transport) = search_handles();
+    let error = search_messages(
+        std::sync::Arc::new(crate::sync::registry::Registry::from_test(primary, foreign)),
+        in_container(ContainerId("mbx-1".to_string())),
+    )
+    .await
+    .expect_err("an unqualified folder names no account");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Mailbox)
+    );
+    assert!(transport.calls("Email/query").is_empty());
 }
 
 /// A scripted `Email/query` server whose answers are given per call:
@@ -1623,7 +1723,7 @@ async fn a_short_non_final_page_still_yields_a_next_cursor() {
     assert_eq!(
         page.next_cursor
             .map(|c| String::from_utf8(c.into_bytes()).expect("utf8")),
-        Some("search-3:2:q-1".to_string()),
+        Some(pq("search-3:2:q-1")),
         "seven hits remain, so the walk must continue"
     );
 }
@@ -1692,7 +1792,7 @@ async fn a_server_that_omits_total_pages_until_an_empty_page() {
         }
     }
 
-    assert_eq!(seen, vec!["M1", "M2", "M3", "M4"]);
+    assert_eq!(seen, vec![pq("M1"), pq("M2"), pq("M3"), pq("M4")]);
     assert!(cursor.is_none(), "the empty page is what ends it");
     assert_eq!(transport.positions(), vec![0, 2, 3, 4]);
 }
@@ -1767,10 +1867,7 @@ async fn an_unmoved_query_state_pages_on() {
     .expect("resume succeeds");
 
     assert_eq!(transport.positions(), vec![0, 2]);
-    assert_eq!(
-        second.items,
-        vec![ObjectId("M3".to_string()), ObjectId("M4".to_string())]
-    );
+    assert_eq!(second.items, vec![ObjectId(pq("M3")), ObjectId(pq("M4"))]);
     assert!(second.next_cursor.is_none(), "total is exhausted");
 }
 
@@ -1971,12 +2068,17 @@ fn a_v1_search_cursor_is_refused_as_invalid_argument() {
 #[test]
 fn a_v2_cursor_still_refuses_to_cross_accounts() {
     let cursor = encode_position(3, "q-1", Some("shared"));
-    let error = decode_position(Some(&cursor), None, AccountOperation::Search)
+    let error = decode_position(Some(&cursor), Some("primary"), AccountOperation::Search)
         .expect_err("a cursor may not cross accounts");
     assert_eq!(
         error.kind(),
         &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
     );
+    // A primary cursor minted before cursors named their account is
+    // refused too: it could page whichever account is primary now.
+    let legacy = encode_position(3, "q-1", None);
+    decode_position(Some(&legacy), Some("primary"), AccountOperation::Search)
+        .expect_err("an unbound cursor may not resume");
 }
 
 // A foreign-account hydration must come back in the SAME id namespace
@@ -2019,12 +2121,18 @@ fn rebase_foreign_requalifies_message_memberships_and_blob_ids() {
         },
     ];
 
-    qualify_foreign_message_ids(
+    let registry = crate::sync::registry::test_registry(
+        "primary",
+        &[bifrost_types::CursorScope::Folder(
+            super::super::foreign::encode_foreign_account("acct-9"),
+        )],
+    );
+    qualify_message_ids(
         &mut id,
         Some(&mut thread_id),
         &mut memberships,
         &mut attachments,
-        "acct-9",
+        registry.shared_slot("acct-9").expect("share"),
     );
 
     // Object ids (message, blob) ride the OBJECT namespace, which
@@ -2091,13 +2199,10 @@ fn attachment_from_part_fills_cid_and_disposition() {
 
 /// The routing decision behind every thread-keyed door.
 ///
-/// A bare id is PRIMARY by construction (only foreign ids are ever
-/// encoded), a qualified id names its share, and a qualified id for a
-/// share that has gone away deliberately does NOT resolve to a
-/// registered account - it rides the primary route with its literal
-/// form so the server reports the miss, rather than being stripped
-/// into a bare native id that could collide with a real primary
-/// thread.
+/// A qualified id names the account that must expand it, the primary
+/// included. An unqualified id, or one naming a share that has gone away,
+/// resolves to NO account: it is never stripped into a native id some
+/// other account could resolve.
 #[test]
 fn a_thread_id_declares_the_account_that_must_expand_it() {
     let scope =
@@ -2106,31 +2211,17 @@ fn a_thread_id_declares_the_account_that_must_expand_it() {
 
     let foreign = ThreadId(super::super::foreign::encode_object("shared", "T9"));
     assert_eq!(
-        registry
-            .object(&foreign.0)
-            .owner()
-            .shared()
-            .map(str::to_owned),
-        Some("shared".to_string())
+        registry.object(&foreign.0).map(|slot| slot.id_str()),
+        Some("shared")
     );
-
+    let own = ThreadId(super::super::foreign::encode_object("primary", "T9"));
     assert_eq!(
-        registry.object("T9").owner().shared().map(str::to_owned),
-        None
+        registry.object(&own.0).map(|slot| slot.id_str()),
+        Some("primary")
     );
-
+    assert!(registry.object("T9").is_none());
     let departed = ThreadId(super::super::foreign::encode_object("revoked", "T9"));
-    assert_eq!(
-        registry
-            .object(&departed.0)
-            .owner()
-            .shared()
-            .map(str::to_owned),
-        None
-    );
-    // ...and the primary route keeps it literal, so the wire id can
-    // name no real primary thread.
-    assert_eq!(registry.primary.wire(&departed.0), departed.0);
+    assert!(registry.object(&departed.0).is_none());
 }
 
 /// The qualification round-trip a thread-keyed door performs: qualify
@@ -2145,17 +2236,16 @@ fn a_qualified_thread_id_round_trips_to_its_native_wire_form() {
             super::super::foreign::encode_foreign_account("shared"),
         )],
     );
-    assert_eq!(registry.object(&qualified).wire(&qualified), "T9");
+    let slot = registry.object(&qualified).expect("held share");
+    assert_eq!(slot.wire(&qualified), "T9");
     // Byte-stable: re-qualifying the decoded native id reproduces it.
     assert_eq!(
-        super::super::foreign::encode_object(
-            "shared",
-            registry.object(&qualified).wire(&qualified)
-        ),
+        super::super::foreign::encode_object("shared", slot.wire(&qualified)),
         qualified
     );
-    // A bare (primary) thread id is untouched on the primary route.
-    assert_eq!(registry.primary.wire("T9"), "T9");
+    // The primary's own thread id strips on the primary route alike.
+    let own = super::super::foreign::encode_object("primary", "T9");
+    assert_eq!(registry.primary.wire(&own), "T9");
 }
 
 /// A thread target answers the cross-account question the same way a
@@ -2168,7 +2258,7 @@ fn a_thread_target_and_its_container_must_name_the_same_account() {
         "shared", "T9",
     )));
     let foreign_container = ContainerId(super::super::foreign::encode_foreign("shared", "inbox").0);
-    let primary_container = ContainerId("inbox".to_string());
+    let primary_container = ContainerId(pq("inbox"));
 
     assert!(
         cross_account_container(
@@ -2190,7 +2280,7 @@ fn a_thread_target_and_its_container_must_name_the_same_account() {
     );
 
     // The mirror case: a primary thread and a foreign container.
-    let primary_thread = MutationTarget::Thread(ThreadId("T9".to_string()));
+    let primary_thread = MutationTarget::Thread(ThreadId(pq("T9")));
     assert!(
         cross_account_container(
             &primary_thread,
@@ -2207,17 +2297,28 @@ fn a_thread_target_and_its_container_must_name_the_same_account() {
         )
         .is_err()
     );
+    // A container naming no account is not found, not another account's.
+    let err = cross_account_container(
+        &primary_thread,
+        &ContainerId("inbox".to_string()),
+        AccountOperation::BulkMove,
+    )
+    .expect_err("an unqualified container names no account");
+    assert_eq!(
+        err.kind(),
+        &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Mailbox)
+    );
 }
 
-// A primary (bare) id is left alone: one logical object, one wire form.
+// A primary id names the primary account and strips to its native form.
 #[test]
-fn primary_hydration_ids_are_not_qualified() {
+fn primary_hydration_ids_name_the_primary_account() {
     let route = super::super::hydrate::route_for_id(
-        &ObjectId("M1".to_string()),
+        &ObjectId(pq("M1")),
         &crate::sync::registry::test_registry("primary", &[]),
     );
     assert_eq!(route, super::super::hydrate::HydrationRoute::Primary);
-    assert_eq!(super::super::foreign::native_object("M1"), "M1");
+    assert_eq!(super::super::foreign::native_object(&pq("M1")), "M1");
 }
 
 fn full_rights() -> serde_json::Value {
@@ -2238,7 +2339,8 @@ fn full_rights() -> serde_json::Value {
 fn foreign_mailbox_projects_as_shared_namespaced_container() {
     let container = container_from_mailbox(
         mailbox_json("mbx-12", Some("mbx-1"), full_rights()),
-        Some("acct-9"),
+        "acct-9",
+        true,
         Some("owner@example.test"),
     )
     .expect("container");
@@ -2283,17 +2385,15 @@ fn foreign_mailbox_projects_as_shared_namespaced_container() {
 fn foreign_container_native_id_matches_qualified_membership() {
     let container = container_from_mailbox(
         mailbox_json("mbx-12", None, full_rights()),
-        Some("acct-9"),
+        "acct-9",
+        true,
         None,
     )
     .expect("container");
     let mut memberships = vec![bifrost_types::MembershipScope::Mailbox(
         bifrost_types::MailboxId("mbx-12".to_string()),
     )];
-    super::super::inventory::qualify_foreign_memberships(
-        &mut memberships,
-        &bifrost_types::PrincipalId("acct-9".to_string()),
-    );
+    super::super::inventory::qualify_memberships(&mut memberships, "acct-9", true);
     assert!(
         memberships.contains(&bifrost_types::MembershipScope::Folder(
             bifrost_types::FolderId(container.native_id().to_string())
@@ -2303,11 +2403,15 @@ fn foreign_container_native_id_matches_qualified_membership() {
     );
 }
 
+/// A primary mailbox stays personal but names its account like any other:
+/// its id and parent are byte-equal to the memberships inventory stamps on
+/// the primary's messages.
 #[test]
-fn primary_mailbox_stays_personal_and_unqualified() {
+fn primary_mailbox_stays_personal_and_names_its_account() {
     let container = container_from_mailbox(
         mailbox_json("mbx-12", Some("mbx-1"), full_rights()),
-        None,
+        "primary",
+        false,
         None,
     )
     .expect("container");
@@ -2315,8 +2419,19 @@ fn primary_mailbox_stays_personal_and_unqualified() {
     assert!(container.owner.is_none());
     assert!(container.owner_email.is_none());
     assert!(container.owner_local_id.is_none());
-    assert_eq!(container.native_id(), "mbx-12");
-    assert_eq!(container.parent, Some(ContainerId("mbx-1".to_string())));
+    let q = |native| super::super::foreign::encode_foreign("primary", native).0;
+    assert_eq!(container.native_id(), q("mbx-12"));
+    assert_eq!(container.parent, Some(ContainerId(q("mbx-1"))));
+    let mut memberships = vec![bifrost_types::MembershipScope::Mailbox(
+        bifrost_types::MailboxId("mbx-12".to_string()),
+    )];
+    super::super::inventory::qualify_memberships(&mut memberships, "primary", false);
+    assert_eq!(
+        memberships,
+        vec![bifrost_types::MembershipScope::Mailbox(
+            bifrost_types::MailboxId(container.native_id().to_string())
+        )]
+    );
 }
 
 // -- owner-email resolution (the two-level RFC 9670 gate) ------------
@@ -3783,7 +3898,7 @@ async fn send_advances_email_state_from_implicit_email_set_response() {
     assert_eq!(sent.id, message_ref("email-created"));
     assert!(matches!(
         sent.sent_copy,
-        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-created"
+        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == pq("email-created")
     ));
     assert_eq!(
         state_cache::guard(&states, "primary").await.as_deref(),
@@ -3960,7 +4075,7 @@ async fn an_identity_listing_over_the_server_limit_refuses_the_send_before_any_w
     let mut transport = SendTransport::new(false, false, false, false);
     transport.identity_limit = Some(0);
     let mut request = basic_send_request();
-    request.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    request.identity = Some(bifrost_types::IdentityId(pq("identity-selected")));
     let error = send_message(raw_send_slot(&transport), 0, None, request)
         .await
         .expect_err("the by-id read is refused");
@@ -3973,7 +4088,7 @@ async fn an_identity_listing_over_the_server_limit_refuses_the_send_before_any_w
     let mut transport = SendTransport::new(false, false, false, false);
     transport.identity_limit = Some(1);
     let mut request = basic_send_request();
-    request.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    request.identity = Some(bifrost_types::IdentityId(pq("identity-selected")));
     send_message(raw_send_slot(&transport), 0, None, request)
         .await
         .expect("a named identity needs no listing");
@@ -4135,7 +4250,7 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
         crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        bifrost_types::DraftHandle("email-old".into()),
+        bifrost_types::DraftHandle(pq("email-old")),
         None,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800)),
         u32::MAX as usize,
@@ -4144,9 +4259,9 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
     .expect("the draft was held");
     assert_eq!(
         receipt.id,
-        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
-            "new-submission".into(),
-        )),
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(pq(
+            "new-submission"
+        ),)),
     );
     assert_eq!(
         transport.method_sequence(),
@@ -4173,7 +4288,7 @@ async fn submission_regression_immediate_draft_uses_identity_and_implicit_state(
         ))
         .view::<crate::core::capability::Submission>()
         .unwrap(),
-        bifrost_types::DraftHandle("email-old".to_string()),
+        bifrost_types::DraftHandle(pq("email-old")),
         None,
         None,
         0,
@@ -4188,7 +4303,7 @@ async fn submission_regression_immediate_draft_uses_identity_and_implicit_state(
     assert_eq!(sent.id, message_ref("email-old"));
     assert!(matches!(
         sent.sent_copy,
-        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-old"
+        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == pq("email-old")
     ));
     assert_eq!(
         state_cache::guard(&states, "primary").await.as_deref(),
@@ -4235,7 +4350,7 @@ async fn submission_regression_draft_preflight_refuses_stale_or_missing_email() 
             )
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-            bifrost_types::DraftHandle("email-old".into()),
+            bifrost_types::DraftHandle(pq("email-old")),
             None,
             None,
             0,
@@ -4248,19 +4363,29 @@ async fn submission_regression_draft_preflight_refuses_stale_or_missing_email() 
         assert_eq!(
             error.scope(),
             Some(&ErrorScope::Message {
-                id: ObjectId("email-old".into())
+                id: ObjectId(pq("email-old"))
             })
         );
         assert_eq!(transport.method_sequence(), ["Email/get"]);
     }
 }
 
+/// A receipt id as the send door mints it: a native id of the `primary`
+/// test account is qualified with it; an already qualified id is kept.
+fn receipt_id(id: &str) -> String {
+    if super::super::foreign::parse_object(id).is_some() {
+        id.to_owned()
+    } else {
+        pq(id)
+    }
+}
+
 fn message_ref(id: &str) -> bifrost_types::SubmissionRef {
-    bifrost_types::SubmissionRef::Message(ObjectId(id.to_owned()))
+    bifrost_types::SubmissionRef::Message(ObjectId(receipt_id(id)))
 }
 
 fn correlation_ref(id: &str) -> bifrost_types::SubmissionRef {
-    bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(id.to_owned()))
+    bifrost_types::SubmissionRef::Correlation(bifrost_types::CorrelationToken(receipt_id(id)))
 }
 
 /// The receipt id names the submitted Email as a message unless the implicit
@@ -4307,7 +4432,7 @@ async fn draft_send_files_to_sent_even_when_the_copy_is_declined() {
         (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        bifrost_types::DraftHandle("email-old".to_string()),
+        bifrost_types::DraftHandle(pq("email-old")),
         Some(false),
         None,
         0,
@@ -4316,7 +4441,7 @@ async fn draft_send_files_to_sent_even_when_the_copy_is_declined() {
     .expect("submission succeeds");
     assert!(matches!(
         receipt.sent_copy,
-        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == "email-old"
+        bifrost_types::SentCopy::Filed { id: Some(ref id) } if id.0 == pq("email-old")
     ));
     assert_eq!(receipt.id, message_ref("email-old"));
     let sets = transport.calls("EmailSubmission/set");
@@ -4426,7 +4551,7 @@ async fn raw_and_draft_sends_report_a_refused_sent_move() {
         (crate::sync::registry::Slot::from_test(send_account(transport), send_state_map()))
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        bifrost_types::DraftHandle("email-old".to_string()),
+        bifrost_types::DraftHandle(pq("email-old")),
         None,
         None,
         0,
@@ -4489,8 +4614,12 @@ async fn separate_submission_account_routes_receipts_and_drafts() {
         ));
     }
     assert_eq!(draft, DraftHandle(expected));
-    assert_eq!(registry.object(&draft.0).id_str(), "shared");
-    assert_eq!(registry.object("email-created").id_str(), "primary");
+    assert_eq!(
+        registry.object(&draft.0).map(|slot| slot.id_str()),
+        Some("shared")
+    );
+    // An unqualified id names no account at all, not the primary's.
+    assert!(registry.object("email-created").is_none());
     assert_eq!(registry.shared().count(), 0);
 
     let before = transport.calls("Email/set").len();
@@ -4546,10 +4675,7 @@ async fn separate_submission_account_routes_receipts_and_drafts() {
 
     let read = crate::sync::hydrate::stream(
         Arc::new(registry),
-        Box::pin(futures::stream::iter([
-            id,
-            ObjectId("email-created".into()),
-        ])),
+        Box::pin(futures::stream::iter([id, ObjectId(pq("email-created"))])),
         bifrost_types::Projection::FlagsOnly,
     );
     let _events = read.collect::<Vec<_>>().await;
@@ -4671,6 +4797,38 @@ async fn on_behalf_of_without_a_discovered_address_names_the_personal_mailbox() 
     let gets = transport.calls("Identity/get");
     assert_eq!(gets[0]["accountId"], "primary");
     assert_eq!(gets[1]["accountId"], "shared");
+}
+
+/// BITES the refusal order: an on-behalf-of send selecting an identity that
+/// is not the shared mailbox's is refused before the personal delegate
+/// lookup, whose read would otherwise run first and could mask the refusal.
+#[tokio::test]
+async fn on_behalf_of_refuses_another_accounts_identity_before_the_delegate_lookup() {
+    let transport = SendTransport::new(false, false, false, false);
+    let mut request = basic_send_request();
+    request.from = Some(bifrost_types::Address::bare("shared@example.test"));
+    request.identity = Some(bifrost_types::IdentityId(pq("identity-primary")));
+    let error = send_message(
+        foreign_slot(&transport),
+        0,
+        Some(ForeignSubmission {
+            mode: bifrost_types::SendAs::OnBehalfOf(bifrost_types::PrincipalId("shared".into())),
+            self_address: None,
+            personal: Some(raw_send_slot(&transport)),
+            hints: vec!["opaque-login".into()],
+        }),
+        request,
+    )
+    .await
+    .expect_err("the primary's identity is not the shared mailbox's");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::IdentitySelection)
+    );
+    assert!(
+        transport.method_sequence().is_empty(),
+        "nothing is read first"
+    );
 }
 
 #[tokio::test]
@@ -4827,7 +4985,7 @@ async fn thread_keyword_patch_batches_at_the_advertised_set_limit() {
 
     set_keyword(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
-        MutationTarget::Thread(ThreadId("thread-1".to_string())),
+        MutationTarget::Thread(ThreadId(pq("thread-1"))),
         "$seen".into(),
         true,
     )
@@ -4862,7 +5020,7 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
         ))
         .view::<crate::core::capability::Submission>()
         .unwrap(),
-        bifrost_types::DraftHandle("email-old".to_string()),
+        bifrost_types::DraftHandle(pq("email-old")),
         None,
         None,
         0,
@@ -4980,7 +5138,7 @@ async fn replacement_failure_preserves_confirmed_cancellation() {
                 .view::<crate::core::capability::Submission>()
                 .unwrap(),
             3600,
-            bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+            bifrost_types::ScheduledSendHandle(pq("old-submission")),
             SystemTime::now() + std::time::Duration::from_secs(60),
         )
         .await
@@ -5228,9 +5386,9 @@ async fn scheduled_send_omits_server_owned_undo_status() {
 
     assert_eq!(
         result.expect("scheduled send was committed").id,
-        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
-            "new-submission".to_string()
-        ))
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(pq(
+            "new-submission"
+        )))
     );
     let submissions = transport.calls("EmailSubmission/set");
     assert_eq!(submissions.len(), 1);
@@ -5279,7 +5437,7 @@ async fn draft_create_stores_the_selected_identity_as_from() {
     let mail =
         crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map());
     let mut patch = bifrost_types::DraftPatch::default();
-    patch.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    patch.identity = Some(bifrost_types::IdentityId(pq("identity-selected")));
 
     let _created = draft_create(mail, patch).await.unwrap();
 
@@ -5298,7 +5456,7 @@ async fn scheduled_send_uses_the_selected_identity_when_from_is_absent() {
     let transport = SendTransport::new(false, false, false, false);
     let mut request = basic_send_request();
     request.from = None;
-    request.identity = Some(bifrost_types::IdentityId("identity-selected".to_string()));
+    request.identity = Some(bifrost_types::IdentityId(pq("identity-selected")));
     request.scheduled = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
 
     let result = send_message(
@@ -5466,14 +5624,14 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
 
     assert_eq!(
         result.expect("replacement submission was committed"),
-        bifrost_types::ScheduledSendHandle("new-submission".to_string())
+        bifrost_types::ScheduledSendHandle(pq("new-submission"))
     );
     assert_eq!(
         transport.method_sequence(),
@@ -5504,7 +5662,7 @@ async fn reschedule_against(
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await
@@ -5681,7 +5839,7 @@ async fn reschedule_writes_nothing_unless_the_read_answers_the_requested_submiss
             assert_eq!(
                 error.scope(),
                 Some(&bifrost_types::ErrorScope::Submission {
-                    id: bifrost_types::ObjectId("old-submission".into())
+                    id: bifrost_types::ObjectId(pq("old-submission"))
                 }),
                 "{name}"
             );
@@ -5705,7 +5863,7 @@ async fn reschedule_does_not_create_when_cancellation_is_refused() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
@@ -5724,7 +5882,7 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         usize::MAX,
-        bifrost_types::ScheduledSendHandle("old-submission".to_string()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800),
     )
     .await;
@@ -5733,7 +5891,7 @@ async fn reschedule_checks_the_email_before_canceling_legacy_destroyed_schedules
     assert_eq!(
         error.scope(),
         Some(&bifrost_types::ErrorScope::Message {
-            id: bifrost_types::ObjectId("email-old".into())
+            id: bifrost_types::ObjectId(pq("email-old"))
         }),
         "a missing Email is told apart from a missing submission"
     );
@@ -5820,7 +5978,7 @@ async fn a_reschedule_retries_its_cancel_after_unrelated_submission_churn() {
         reschedule_against(&transport)
             .await
             .expect("the schedule moves"),
-        bifrost_types::ScheduledSendHandle("new-submission".to_string())
+        bifrost_types::ScheduledSendHandle(pq("new-submission"))
     );
     let sets = transport.calls("EmailSubmission/set");
     assert_eq!(sets.len(), 3, "mismatched cancel, cancel, create");
@@ -6041,8 +6199,8 @@ async fn deleting_a_thread_from_a_case_distinct_folder_moves_instead_of_destroyi
     let states: StateMap = crate::sync::state_cache::seeded(std::collections::HashMap::new());
     delete_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
-        ThreadId("thread-1".to_string()),
-        Some(ContainerId("TRASH-ID".to_string())),
+        ThreadId(pq("thread-1")),
+        Some(ContainerId(pq("TRASH-ID"))),
     )
     .await
     .expect("case-distinct folder moves to Trash");
@@ -6075,8 +6233,8 @@ async fn deleting_a_thread_from_trash_destroys_only_members_in_trash() {
 
     delete_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
-        ThreadId("thread-1".to_string()),
-        Some(ContainerId("trash-id".to_string())),
+        ThreadId(pq("thread-1")),
+        Some(ContainerId(pq("trash-id"))),
     )
     .await
     .expect("only the Trash copy is destroyed");
@@ -6138,7 +6296,7 @@ async fn thread_membership_patch_batches_at_the_advertised_set_limit() {
     patch_mailbox_membership_of(
         &crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
         &ids,
-        ContainerId("target-mailbox".to_string()),
+        ContainerId(pq("target-mailbox")),
         true,
         AccountOperation::AddToContainer,
     )
@@ -6173,8 +6331,8 @@ async fn a_later_thread_destroy_batch_failure_reports_partial_completion() {
 
     let error = delete_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
-        ThreadId("thread-1".to_string()),
-        Some(ContainerId("trash-id".to_string())),
+        ThreadId(pq("thread-1")),
+        Some(ContainerId(pq("trash-id"))),
     )
     .await
     .expect_err("a failed later batch follows an acknowledged destroy");
@@ -6245,7 +6403,7 @@ async fn partial_commit_missing_submission_result_records_the_created_email() {
     let (error, _) = partial_send("missing", None).await;
     assert_eq!(
         error.partial_commit().unwrap().steps()[0].targets(),
-        &email_targets(Some(&EmailId::new("email-created")))
+        &email_targets(Some(&EmailId::new(pq("email-created"))))
     );
 }
 #[tokio::test]
@@ -6280,7 +6438,7 @@ async fn partial_commit_draft_send_missing_submission_result_requires_a_check() 
         (crate::sync::registry::Slot::from_test(send_account(transport), send_state_map()))
             .view::<crate::core::capability::Submission>()
             .unwrap(),
-        bifrost_types::DraftHandle("draft".into()),
+        bifrost_types::DraftHandle(pq("draft")),
         None,
         None,
         0,
@@ -6296,7 +6454,7 @@ async fn partial_commit_draft_send_missing_submission_result_requires_a_check() 
     assert_eq!(
         error.partial_commit().unwrap().primary().targets.refs[0].scope,
         ErrorScope::Message {
-            id: ObjectId("draft".into())
+            id: ObjectId(pq("draft"))
         }
     );
 }
@@ -6308,7 +6466,7 @@ async fn partial_commit_reschedule_refused_replacement_reports_cancellation() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         3600,
-        bifrost_types::ScheduledSendHandle("old-submission".into()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         SystemTime::now() + std::time::Duration::from_secs(60),
     )
     .await
@@ -6336,7 +6494,7 @@ async fn partial_commit_reschedule_http_answer_to_the_replacement() {
                 .view::<crate::core::capability::Submission>()
                 .unwrap(),
             3600,
-            bifrost_types::ScheduledSendHandle("old-submission".into()),
+            bifrost_types::ScheduledSendHandle(pq("old-submission")),
             SystemTime::now() + std::time::Duration::from_secs(60),
         )
         .await
@@ -6360,7 +6518,7 @@ async fn partial_commit_reschedule_unanswered_cancel_checks_the_submission() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         3600,
-        bifrost_types::ScheduledSendHandle("old-submission".into()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         SystemTime::now() + std::time::Duration::from_secs(60),
     )
     .await
@@ -6394,7 +6552,7 @@ async fn partial_commit_reschedule_unsent_replacement_is_not_uncertain() {
             .view::<crate::core::capability::Submission>()
             .unwrap(),
         3600,
-        bifrost_types::ScheduledSendHandle("old-submission".into()),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
         SystemTime::now() + std::time::Duration::from_secs(60),
     )
     .await
@@ -6408,7 +6566,7 @@ async fn partial_commit_reschedule_unsent_replacement_is_not_uncertain() {
 }
 #[test]
 fn shared_set_progress_qualifies_primary_committed_and_failed_targets() {
-    let mut progress = SetProgress::default().with_owner(Some("shared".to_string()));
+    let mut progress = SetProgress::default().with_owner("shared");
     progress.item(
         &EmailId::new("applied"),
         Ok(()),
@@ -6475,7 +6633,6 @@ async fn partial_commit_missing_new_state_after_destroy_is_terminal() {
     let mail = crate::sync::registry::Slot::new(client, "primary");
     let progress = destroy_thread_emails_if_unchanged(
         &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        None,
         vec![
             EmailId::new("one"),
             EmailId::new("two"),
@@ -6514,7 +6671,7 @@ async fn partial_commit_chunk_drains_successes_after_the_first_failure() {
     let progress = patch_mailbox_membership_of(
         &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
         &ids,
-        ContainerId("dest".into()),
+        ContainerId(pq("dest")),
         true,
         AccountOperation::BulkMove,
     )
@@ -6524,7 +6681,7 @@ async fn partial_commit_chunk_drains_successes_after_the_first_failure() {
     assert_eq!(error.partial_commit().unwrap().steps().len(), 2);
     assert_eq!(
         error.partial_commit().unwrap().steps()[1].targets(),
-        &email_targets(Some(&EmailId::new("c")))
+        &email_targets(Some(&EmailId::new(pq("c"))))
     );
 }
 #[tokio::test]
@@ -6532,7 +6689,6 @@ async fn partial_commit_first_chunk_call_failure_is_a_plain_leaf() {
     let mail = partial_chunk_account(DeleteThreadTransport::failing_on_set(1), 2);
     let progress = destroy_thread_emails_if_unchanged(
         &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        None,
         vec![EmailId::new("a")],
         Some("state".into()),
         AccountOperation::BulkDestroy,
@@ -6554,7 +6710,6 @@ async fn partial_commit_guarded_thread_destroy_later_chunk_refusal_retries() {
     let mail = partial_chunk_account(transport, 2);
     let progress = destroy_thread_emails_if_unchanged(
         &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        None,
         vec![EmailId::new("a"), EmailId::new("b"), EmailId::new("c")],
         Some("state".into()),
         AccountOperation::BulkDestroy,
@@ -6578,9 +6733,9 @@ async fn partial_commit_move_thread_remove_leg_failure_keeps_add_leg() {
     let mail = partial_chunk_account(DeleteThreadTransport::failing_on_set(2), 50);
     let error = move_thread(
         crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        ThreadId("thread-1".into()),
-        ContainerId("dest".into()),
-        Some(ContainerId("source".into())),
+        ThreadId(pq("thread-1")),
+        ContainerId(pq("dest")),
+        Some(ContainerId(pq("source"))),
     )
     .await
     .unwrap_err();
@@ -6596,8 +6751,8 @@ async fn partial_commit_move_thread_remove_leg_failure_keeps_add_leg() {
 }
 
 #[tokio::test]
-async fn literal_primary_route_preserves_partial_commit_identity() {
-    for owner in ["primary", "departed"] {
+async fn a_routed_write_preserves_partial_commit_identity() {
+    for owner in ["primary"] {
         for membership in [false, true] {
             let id = crate::sync::foreign::encode_object(owner, "M1");
             let client = crate::client::Client::with_transport(
@@ -6609,7 +6764,7 @@ async fn literal_primary_route_preserves_partial_commit_identity() {
             let registry = crate::sync::registry::Registry::new(crate::sync::registry::Slot::new(
                 client, "primary",
             ));
-            let slot = registry.object(&id).clone();
+            let slot = registry.object(&id).cloned().expect("routed");
             let target = MutationTarget::Message(ObjectId(id.clone()));
             let result = if membership {
                 add_to_container(

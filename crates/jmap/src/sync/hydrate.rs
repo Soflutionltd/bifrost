@@ -75,39 +75,39 @@ fn take_ready_routes(
 
 /// Which JMAP account an incoming hydration id routes to.
 ///
-/// `Primary` is a bare native id. `Foreign(accountId)` is an id the foreign
-/// inventory / changes projection qualified with its owning account, and it
-/// MUST be fetched against that account's handle: `Email/get` is
-/// accountId-scoped, so running it on the primary account either 404s or
-/// resolves an unrelated primary object with the same id.
+/// `Primary` is an id naming the primary account. `Foreign(accountId)` is an
+/// id naming another reachable account, and it MUST be fetched against that
+/// account's handle: `Email/get` is accountId-scoped, so running it on the
+/// primary account either 404s or resolves an unrelated primary object with
+/// the same id.
 ///
-/// An id that parses as foreign but names an account this session has no
-/// handle for routes `Primary` deliberately: the account disappeared
-/// (revoked delegation), and the primary `Email/get` will report the id as
-/// not found - which is the honest answer for an id we can no longer reach.
+/// An id with no usable route in this session (its account is gone, or it
+/// names no account at all) routes `Departed` and is answered locally, one
+/// `NotFound` per submitted occurrence, without any `Email/get`: sent to
+/// another account it could resolve a same-id object there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum HydrationRoute {
     Primary,
     Foreign(String),
+    Departed,
 }
 
 /// Deterministic flush ordering for the trailing per-route buffers:
-/// primary first, then foreign accounts by account id.
+/// primary first, then foreign accounts by account id, then the local
+/// refusals.
 fn flush_order(route: &HydrationRoute) -> (u8, &str) {
     match route {
         HydrationRoute::Primary => (0, ""),
         HydrationRoute::Foreign(account) => (1, account.as_str()),
+        HydrationRoute::Departed => (2, ""),
     }
 }
 
-/// Hydration keeps departed ids literal on the primary route. Scope and search
-/// doors choose refusal instead; the registry never conflates those cases.
 pub(crate) fn route_for_id(id: &ObjectId, registry: &super::registry::Registry) -> HydrationRoute {
     match registry.route(super::foreign::JmapRef::parse(&id.0)) {
+        super::registry::Route::Primary(_) => HydrationRoute::Primary,
         super::registry::Route::Shared(slot) => HydrationRoute::Foreign(slot.id_str().to_owned()),
-        super::registry::Route::Primary(_) | super::registry::Route::Departed => {
-            HydrationRoute::Primary
-        }
+        super::registry::Route::Departed => HydrationRoute::Departed,
     }
 }
 
@@ -200,10 +200,10 @@ pub(crate) fn stream(
     })
 }
 
-/// Select the account handle for a route and fetch its buffered ids. A
-/// foreign route whose handle vanished mid-stream falls back to the primary
-/// handle rather than dropping the ids silently (the primary `Email/get`
-/// then reports them as not found).
+/// Select the account handle for a route and fetch its buffered ids. The
+/// registry is fixed per account instance, so a foreign route always finds
+/// its handle; were it ever missing, its ids are refused locally like any
+/// unroutable id rather than sent to another account.
 async fn fetch_route(
     foreign_mail: &super::registry::Registry,
     route: &HydrationRoute,
@@ -214,52 +214,52 @@ async fn fetch_route(
         HydrationRoute::Primary => &foreign_mail.primary,
         HydrationRoute::Foreign(account) => match foreign_mail.qualified_slot(account.as_str()) {
             Some(handle) => handle,
-            None => {
-                // A route minted while the handle existed, drained after
-                // it vanished (the map is fixed per account instance, so
-                // this means a routing bug rather than a live topology
-                // change). Degrading to the primary with the LITERAL id
-                // is safe - the qualified form cannot collide with a
-                // real primary id and comes back notFound - but it must
-                // not be silent: the same condition at open produces a
-                // SkippedScope, and a warn is the stream-side analog.
-                tracing::warn!(
-                    target: "bifrost.jmap.hydrate",
-                    account,
-                    "foreign hydration route has no handle; ids run on \
-                     the primary route in literal form"
-                );
-                &foreign_mail.primary
-            }
+            None => return Ok(departed_batch(batch)),
         },
+        HydrationRoute::Departed => return Ok(departed_batch(batch)),
     };
     fetch_batch(handle, projection, batch).await
 }
 
-/// The wire form of a routed hydration id: the native id when the batch
-/// is running against the id's own foreign account, the submitted id
-/// LITERAL otherwise.
-///
-/// The literal fallback is what keeps the unregistered-foreign case
-/// honest, and it must match what the mutation pipeline
-/// (`Slot::wire`) does: an id
-/// qualified for an account this session has no handle for runs on the
-/// primary route, and stripping it there would send the bare native id
-/// to the PRIMARY `Email/get` - which, on an id collision, resolves an
-/// unrelated primary message and reports its data under the foreign id.
-/// Kept literal, the id cannot name any real primary object (`\u{1f}`
-/// never occurs in an RFC 8620 id), so the server answers `notFound` -
-/// the honest result for an id we can no longer reach.
-pub(crate) fn wire_object_id<'a>(id: &'a ObjectId, owner: Option<&str>) -> &'a str {
-    super::foreign::JmapRef::parse(&id.0).wire(owner.map_or(
-        super::foreign::Owner::Primary,
-        super::foreign::Owner::Shared,
-    ))
+/// One local `NotFound` per submitted occurrence of an unroutable id, with
+/// no wire call. Not server evidence: nothing here claims the server has no
+/// such message.
+fn departed_batch(batch: &mut Vec<ObjectId>) -> Option<Batch<ItemOutcome<HydratedObject>>> {
+    let requested = std::mem::take(batch);
+    if requested.is_empty() {
+        return None;
+    }
+    let items = requested
+        .into_iter()
+        .map(|id| {
+            let error = super::error::no_route(
+                bifrost_types::AccountOperation::Hydrate,
+                bifrost_types::ResourceKind::Message,
+                &id.0,
+                bifrost_types::ErrorScope::Message { id: id.clone() },
+            );
+            ItemOutcome::Failed(bifrost_types::BatchFailure::new(id, error))
+        })
+        .collect();
+    Some(Batch {
+        items,
+        page_boundary: PageBoundary::Page,
+        server_latency: std::time::Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: None,
+    })
+}
+
+/// The wire form of a routed hydration id: the native id in the batch's own
+/// account. Every id in a batch was routed to that account by its declared
+/// owner, so this is the one stripping rule (`JmapRef::wire`).
+pub(crate) fn wire_object_id<'a>(id: &'a ObjectId, account: &str) -> &'a str {
+    super::foreign::JmapRef::parse(&id.0).wire(account)
 }
 
 /// Fetch one route's buffered ids and reconcile the answer against them.
 ///
-/// Outcome ids are the ids the CALLER submitted, verbatim - the foreign
+/// Outcome ids are the ids the CALLER submitted, verbatim - the owner
 /// qualification already rides on them, so nothing is re-encoded from the
 /// native id the server echoed back.
 async fn fetch_batch(
@@ -267,7 +267,8 @@ async fn fetch_batch(
     projection: Projection,
     batch: &mut Vec<ObjectId>,
 ) -> crate::Result<Option<Batch<ItemOutcome<HydratedObject>>>> {
-    let owner = mail.owner().shared();
+    let account = mail.id_str().to_owned();
+    let shared = mail.is_shared();
     let started = Instant::now();
     let requested: Vec<ObjectId> = std::mem::take(batch);
     if requested.is_empty() {
@@ -278,9 +279,8 @@ async fn fetch_batch(
     // hoisted to the stream: routing splits a chunk across the primary
     // and each foreign account, and each of those emits its own batch.
     let (mail, tally) = mail.metered();
-    // The wire call takes the native id only when the batch runs against
-    // the id's own foreign account; an unregistered-foreign id stays
-    // literal on the primary route (see `wire_object_id`).
+    // Every id in the batch was routed here by its declared owner, so the
+    // wire call takes its native id (see `wire_object_id`).
     // Preserve repeated submissions on the wire and in the outcome slice:
     // the engine-facing contract is one outcome per submitted occurrence.
     // JMAP returns one object per id, and `reconcile_hydration` fans that
@@ -307,7 +307,7 @@ async fn fetch_batch(
         &not_found,
         projection,
         &state,
-        owner,
+        (&account, shared),
         answer_context,
     );
 
@@ -349,16 +349,13 @@ fn reconcile_hydration(
     not_found: &[EmailId],
     projection: Projection,
     state: &bifrost_types::ServerVersion,
-    owner: Option<&str>,
+    (account, shared): (&str, bool),
     answer_context: crate::core::answer::AnswerContext,
 ) -> Vec<ItemOutcome<HydratedObject>> {
-    // Keyed by the exact id that went on the wire (`wire_object_id`):
-    // native for the routed foreign owner, literal otherwise - so an
-    // unregistered-foreign id can never be correlated with a primary
-    // object that happens to share its native part.
+    // Keyed by the exact id that went on the wire (`wire_object_id`).
     let requested_native: HashSet<&str> = requested
         .iter()
-        .map(|id| wire_object_id(id, owner))
+        .map(|id| wire_object_id(id, account))
         .collect();
     // Index the answer by native id, keeping only objects that were
     // actually asked for. An object with no `id`, or one the batch never
@@ -387,7 +384,7 @@ fn reconcile_hydration(
     // object therefore satisfies every occurrence of that submitted id,
     // preserving the stream's one-outcome-per-submission contract.
     for id in requested {
-        let native = wire_object_id(id, owner);
+        let native = wire_object_id(id, account);
         let (email, repeated) = by_native
             .get(native)
             .map_or((None, false), |(email, repeated)| {
@@ -442,24 +439,16 @@ fn reconcile_hydration(
             ),
             Projection::Metadata => {
                 let mut entry = email_to_inventory(email, state);
-                // A foreign-qualified id must yield a foreign-qualified
-                // entry, exactly as the foreign inventory walk mints one.
-                // This is the attribution channel for foreign changes:
-                // the account-level change stream emits only qualified
-                // ids, and the consumer learns WHICH shared folder the
-                // message sits in from these memberships. Left bare, the
-                // native `mailboxIds` collide with same-id primary
-                // mailboxes, and the bare entry/blob ids would route
-                // later reads through the primary account.
-                // Gated on the ROUTE owner, not on parsing the submitted
-                // id: an unregistered-foreign id rides the primary route
-                // with its literal wire form, and qualifying its entry
-                // under the dead account would double-encode the ids.
-                if let Some(owner) = owner {
-                    let owner = bifrost_types::PrincipalId(owner.to_string());
-                    super::inventory::qualify_foreign_memberships(&mut entry.memberships, &owner);
-                    super::inventory::qualify_foreign_ids(&mut entry, &owner);
-                }
+                // A hydrated entry is qualified exactly as the inventory
+                // walk mints one, with the routed account. This is the
+                // attribution channel for foreign changes: the
+                // account-level change stream emits only qualified ids, and
+                // the consumer learns WHICH shared folder the message sits
+                // in from these memberships. Left native, the `mailboxIds`
+                // would collide with same-id mailboxes of other accounts and
+                // the entry/blob ids would route no later read.
+                super::inventory::qualify_memberships(&mut entry.memberships, account, shared);
+                super::inventory::qualify_ids(&mut entry, account);
                 HydratedObjectKind::Metadata(entry)
             }
             _ => HydratedObjectKind::FlagsOnly(bifrost_types::FlagSet::new()),
@@ -507,7 +496,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
         assert_eq!(items.len(), 2);
@@ -573,7 +562,11 @@ mod tests {
             )])),
         );
         for (owner, route, id) in [
-            ("primary", HydrationRoute::Primary, "M1".to_owned()),
+            (
+                "primary",
+                HydrationRoute::Primary,
+                super::super::foreign::encode_object("primary", "M1"),
+            ),
             (
                 "shared",
                 HydrationRoute::Foreign("shared".into()),
@@ -634,15 +627,54 @@ mod tests {
         // rides on the selected handle, not the id string.
         assert_eq!(super::super::foreign::native_object(&foreign.0), "M1");
 
-        // A bare id is primary.
+        // An id naming the primary routes there.
         assert_eq!(
-            route_for_id(&ObjectId("M1".to_string()), &registry),
+            route_for_id(
+                &ObjectId(super::super::foreign::encode_object("primary", "M1")),
+                &registry
+            ),
             HydrationRoute::Primary,
         );
-        // An id naming an account this session cannot reach falls back to
-        // primary rather than fabricating a handle.
+        // An unqualified id names no account, and an id naming an account
+        // this session cannot reach has no route: neither is sent anywhere.
+        assert_eq!(
+            route_for_id(&ObjectId("M1".to_string()), &registry),
+            HydrationRoute::Departed,
+        );
         let gone = ObjectId(super::super::foreign::encode_object("acct-gone", "M1"));
-        assert_eq!(route_for_id(&gone, &registry), HydrationRoute::Primary);
+        assert_eq!(route_for_id(&gone, &registry), HydrationRoute::Departed);
+    }
+
+    /// BITES the local refusal: an unroutable id is answered `NotFound`
+    /// with local evidence, once per submitted occurrence, and no request
+    /// is built (the registry's `unexpected` server panics on any call).
+    #[tokio::test]
+    async fn unroutable_ids_are_refused_locally_once_per_occurrence() {
+        let registry = crate::sync::registry::test_registry("primary", &[]);
+        let mut batch = vec![
+            ObjectId("M1".to_string()),
+            ObjectId("M1".to_string()),
+            ObjectId(super::super::foreign::encode_object("gone", "M2")),
+        ];
+        let out = fetch_route(
+            &registry,
+            &HydrationRoute::Departed,
+            Projection::FlagsOnly,
+            &mut batch,
+        )
+        .await
+        .unwrap()
+        .expect("a batch of refusals");
+        assert_eq!(out.items.len(), 3);
+        for item in out.items {
+            let ItemOutcome::Failed(failure) = item else {
+                panic!("expected a refusal");
+            };
+            assert_eq!(
+                failure.error.kind(),
+                &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+            );
+        }
     }
 
     #[test]
@@ -782,7 +814,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
 
@@ -847,7 +879,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
 
@@ -873,7 +905,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
         let [ItemOutcome::Failed(failure)] = outcomes.as_slice() else {
@@ -905,7 +937,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            Some("acct-9"),
+            ("acct-9", true),
             crate::core::answer::AnswerContext::default(),
         );
 
@@ -949,7 +981,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            Some("acct-9"),
+            ("acct-9", true),
             crate::core::answer::AnswerContext::default(),
         );
 
@@ -1002,9 +1034,11 @@ mod tests {
             "the owner tag identifies the share"
         );
 
-        // A primary id's metadata stays bare: qualification keys off the
-        // route's owner, and the primary route has none.
-        let bare = vec![ObjectId("M1".to_string())];
+        // A primary id's metadata names the primary account, with the
+        // personal `Mailbox` spelling and no owner tag.
+        let bare = vec![ObjectId(super::super::foreign::encode_object(
+            "primary", "M1",
+        ))];
         let answered: crate::email::Email = serde_json::from_value(serde_json::json!({
             "id": "M1",
             "mailboxIds": {"inbox": true},
@@ -1021,7 +1055,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
         let ItemOutcome::Succeeded(success) = &outcomes[0] else {
@@ -1030,23 +1064,20 @@ mod tests {
         let HydratedObjectKind::Metadata(entry) = &success.output.kind else {
             panic!("expected a metadata entry");
         };
-        assert!(
-            entry
-                .memberships
-                .contains(&bifrost_types::MembershipScope::Mailbox(
-                    bifrost_types::MailboxId("inbox".to_string())
-                ))
+        assert_eq!(
+            entry.memberships,
+            vec![bifrost_types::MembershipScope::Mailbox(
+                bifrost_types::MailboxId(
+                    super::super::foreign::encode_foreign("primary", "inbox").0
+                )
+            )]
         );
     }
 
-    /// An id qualified for an account this session has no handle for rides
-    /// the PRIMARY route with its literal (still-qualified) wire form, so
-    /// the primary `Email/get` answers `notFound` - it can never resolve a
-    /// primary message that happens to share the native part. Stripping
-    /// instead (what hydration used to do) would, on such a collision,
-    /// hydrate the unrelated primary message's data under the foreign id.
-    /// The mutation pipeline (`wire_email_id` / `wire_id_for_mail`)
-    /// already keeps these ids literal; hydration must agree.
+    /// Defense in depth below the routing: an unroutable id never reaches
+    /// a fetch (`route_for_id` answers it locally), but should one ever be
+    /// reconciled against another account's answer, its literal wire form
+    /// can never correlate with an object that shares its native part.
     #[test]
     fn an_unregistered_foreign_id_is_never_correlated_with_a_primary_object() {
         let departed = ObjectId(super::super::foreign::encode_object("acct-gone", "M1"));
@@ -1065,7 +1096,7 @@ mod tests {
                 "s1",
             ),
             // Primary route: the account is not registered.
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
 
@@ -1078,10 +1109,10 @@ mod tests {
         );
 
         // And the wire form itself stays literal on the primary route.
-        assert_eq!(wire_object_id(&departed, None), departed.0);
-        // ...while the registered-owner route strips to the native id.
-        assert_eq!(wire_object_id(&departed, Some("acct-gone")), "M1");
-        assert_eq!(wire_object_id(&departed, Some("acct-other")), departed.0);
+        assert_eq!(wire_object_id(&departed, "primary"), departed.0);
+        // ...while the owner's own route strips to the native id.
+        assert_eq!(wire_object_id(&departed, "acct-gone"), "M1");
+        assert_eq!(wire_object_id(&departed, "acct-other"), departed.0);
     }
 
     /// A response object that does not correlate with a submitted id is
@@ -1107,7 +1138,7 @@ mod tests {
                 bifrost_types::ObjectType::Email,
                 "s1",
             ),
-            None,
+            ("primary", false),
             crate::core::answer::AnswerContext::default(),
         );
 

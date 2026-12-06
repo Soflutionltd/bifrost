@@ -143,7 +143,10 @@ pub(crate) fn list(
         let mut filters = Vec::new();
         for ((id, name, is_active, _), body) in scripts.into_iter().zip(bodies) {
             filters.push(ServerFilter::Script(FilterScript {
-                id: ServerFilterId(id),
+                // Qualified like every JMAP id: a script id is only unique
+                // in its account, and the Sieve primary can change between
+                // opens.
+                id: ServerFilterId(super::foreign::encode_object(account_ref.id_str(), &id)),
                 name,
                 language: ScriptLanguage::Sieve,
                 body: body?,
@@ -200,7 +203,7 @@ pub(crate) fn create(
             AccountOperation::FilterCreate,
             "SieveScript/set",
         )
-        .map(ServerFilterId);
+        .map(|id| ServerFilterId(super::foreign::encode_object(account.id_str(), &id)));
         // Activation evidence is judged independently of identity, so an
         // id-less create still reports an unconfirmed activation. draft-14
         // requires a script activated by `onSuccessActivateScript` to appear
@@ -235,6 +238,29 @@ pub(crate) fn create(
     })
 }
 
+/// The native script id of a filter this Sieve account listed. A filter id
+/// naming another account, or none (minted before ids were qualified), is
+/// refused as not found before any request: replacing, deactivating or
+/// deleting a same-id script of another account would edit somebody
+/// else's rule.
+fn script_native(
+    account: &SieveAccount,
+    filter: &ServerFilterId,
+    operation: AccountOperation,
+) -> Result<String, AccountError> {
+    super::foreign::JmapRef::parse(&filter.0)
+        .native_in(account.id_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            super::error::no_route(
+                operation,
+                bifrost_types::ResourceKind::Filter,
+                &filter.0,
+                bifrost_types::ErrorScope::Filter { id: filter.clone() },
+            )
+        })
+}
+
 pub(crate) fn update(
     sieve: Option<SieveAccount>,
     filter: ServerFilterId,
@@ -249,7 +275,11 @@ pub(crate) fn update(
             ));
         };
 
-        let id = SieveScriptId::new(filter.0);
+        let id = SieveScriptId::new(script_native(
+            &account,
+            &filter,
+            AccountOperation::FilterUpdate,
+        )?);
         let mut set = SieveScriptSet::new();
         let mut script_patch = crate::sieve::SieveScriptPatch::default();
         let mut has_patch = false;
@@ -377,7 +407,11 @@ pub(crate) fn delete(
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         let account = require_sieve(sieve, AccountOperation::FilterDelete)?;
-        let id = SieveScriptId::new(filter.0);
+        let id = SieveScriptId::new(script_native(
+            &account,
+            &filter,
+            AccountOperation::FilterDelete,
+        )?);
         let mut response = account
             .call(SieveScriptSet::new().destroy([id.clone()]))
             .await
@@ -648,6 +682,49 @@ mod tests {
         crate::account::Account::new(client, "primary")
     }
 
+    /// BITES the owner check on filter writes: a filter id naming another
+    /// account, or none (minted before ids were qualified), is refused
+    /// before any request. Sent on, it could replace, deactivate or delete a
+    /// same-id rule of whichever account is the Sieve primary now.
+    #[tokio::test]
+    async fn a_filter_id_not_minted_by_this_sieve_account_is_refused_before_io() {
+        for raw in [
+            "B".to_owned(),
+            super::super::foreign::encode_object("former", "B"),
+        ] {
+            let meter = std::sync::Arc::new(DownloadMeter::default());
+            let requests = Recorder::default();
+            let account = sieve_account_with_session(
+                Vec::<String>::new(),
+                &meter,
+                sieve_session(),
+                &requests,
+            );
+            let update = update(
+                Some(account.clone()),
+                ServerFilterId(raw.clone()),
+                ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
+                    name: Some(Some("renamed".into())),
+                    body: None,
+                    is_active: Some(false),
+                }),
+            )
+            .await
+            .expect_err("not this account's filter");
+            let delete = delete(Some(account), ServerFilterId(raw.clone()))
+                .await
+                .expect_err("not this account's filter");
+            for error in [update, delete] {
+                assert_eq!(
+                    error.kind(),
+                    &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Filter),
+                    "{raw}"
+                );
+            }
+            assert!(requests.lock().expect("requests").is_empty(), "{raw}");
+        }
+    }
+
     #[tokio::test]
     async fn deactivation_only_targets_the_observed_active_script() {
         for active in [false, true] {
@@ -675,7 +752,7 @@ mod tests {
                     sieve_account_with_session([read, write], &meter, sieve_session(), &requests);
                 let _ = update(
                     Some(account),
-                    ServerFilterId("B".into()),
+                    ServerFilterId(super::super::foreign::encode_object("primary", "B")),
                     ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                         name: rename.then(|| Some("renamed".into())),
                         body: None,
@@ -724,7 +801,7 @@ mod tests {
         let account = sieve_account_with_session([read], &meter, sieve_session(), &requests);
         let error = update(
             Some(account),
-            ServerFilterId("B".into()),
+            ServerFilterId(super::super::foreign::encode_object("primary", "B")),
             ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                 name: None,
                 body: None,
@@ -764,7 +841,7 @@ mod tests {
                 sieve_account_with_session([read, write], &meter, sieve_session(), &requests);
             let result = update(
                 Some(account),
-                ServerFilterId("B".into()),
+                ServerFilterId(super::super::foreign::encode_object("primary", "B")),
                 ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                     name: None,
                     body: None,
@@ -797,7 +874,7 @@ mod tests {
             let account = sieve_account_with_session([read], &meter, sieve_session(), &requests);
             let err = update(
                 Some(account),
-                ServerFilterId("B".into()),
+                ServerFilterId(super::super::foreign::encode_object("primary", "B")),
                 ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                     name: None,
                     body: None,
@@ -839,7 +916,7 @@ mod tests {
             sieve_account_with_session([read, conflict], &meter, sieve_session(), &requests);
         let err = update(
             Some(account),
-            ServerFilterId("B".into()),
+            ServerFilterId(super::super::foreign::encode_object("primary", "B")),
             ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                 name: None,
                 body: None,
@@ -976,7 +1053,7 @@ mod tests {
 
         let updated = update(
             Some(sieve_account([omitted()], &meter)),
-            ServerFilterId("s1".into()),
+            ServerFilterId(super::super::foreign::encode_object("primary", "s1")),
             ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                 name: Some(Some("renamed".into())),
                 ..Default::default()
@@ -988,7 +1065,7 @@ mod tests {
 
         let deleted = delete(
             Some(sieve_account([omitted()], &meter)),
-            ServerFilterId("s1".into()),
+            ServerFilterId(super::super::foreign::encode_object("primary", "s1")),
         )
         .await
         .expect_err("an omitted destroy answer");

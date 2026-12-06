@@ -2,31 +2,27 @@
 //!
 //! A colleague's address books and calendars live in a non-personal JMAP
 //! account, and every JMAP PIM method addresses exactly one accountId. The
-//! consumer-facing ids therefore carry their owner the same way shared mail
-//! does (`accountId` + U+001F + native id, see `foreign.rs`); a bare id
-//! belongs to the family's primary account. This module turns an operand id
-//! into the account handle to call plus the native id to put on the wire.
+//! consumer-facing ids therefore carry their owner exactly as mail does
+//! (`accountId` + U+001F + native id, see `foreign.rs`), the family
+//! primary's ids included. This module turns an operand id into the account
+//! handle to call plus the native id to put on the wire.
 //!
 //! The rules, each decided by what an enterprise Outlook user expects:
 //!
-//! - A bare id or an absent container routes to the family primary. There is
-//!   no implicit union for an unscoped search or listing, matching mail
-//!   search: a search names the collection it runs in.
-//! - A qualified id whose owner is not a share this session holds is a
-//!   colleague item that is gone (revoked, or granted after open, which waits
-//!   for reopen). It is answered as a scoped `NotFound` locally; the primary
-//!   account is never asked about it.
+//! - An absent container routes to the family primary. There is no implicit
+//!   union for an unscoped search or listing, matching mail search: a search
+//!   names the collection it runs in.
+//! - An id routes to the account it names: the family primary, a share, or
+//!   another account of this session serving the family (a primary demoted
+//!   since the id was minted). The primary of THIS open plays no part in
+//!   resolving it, so a reopen that finds a different primary cannot make a
+//!   stored id name another object.
+//! - An id with no usable route (its account is not in this session with the
+//!   family, or it is an unqualified id minted before ids named their
+//!   account) is answered as a scoped `NotFound` locally; no account is
+//!   asked about it.
 //! - A move between collections of different owners is refused before I/O,
 //!   because one `/set` cannot span two accounts.
-//!
-//! Known limit, not a contract: "bare means primary" is resolved against the
-//! primary of THIS open. If a reopen finds a different contacts or calendars
-//! primary, a persisted bare id names an object in the new account, and on a
-//! native-id collision that is a different object (a version minted later
-//! by that read then passes too). Mail resolves bare ids the same way
-//! (`Registry::object`), so the fix is one owner-qualified identity for both,
-//! primary included, which re-keys every id a consumer has stored. It is open
-//! work, not a PIM-local change.
 //!
 //! The operations receive a [`PimRoute`] and qualify every id they hand back
 //! (objects, collections, `failed_ids`, created ids, error scopes) through
@@ -48,18 +44,19 @@ use crate::core::capability::Capability;
 use super::foreign::{JmapRef, Owner};
 use super::registry::{PimShares, Slot};
 
-/// The account a PIM operation runs against, and the owner qualifier its
-/// outward ids carry (`None` for the family primary).
+/// The account a PIM operation runs against. Its outward ids carry that
+/// account whatever its role; `shared` only says whether it is a
+/// colleague's (a shared collection never reports `is_default`).
 pub(crate) struct PimRoute<C: Capability> {
     account: Account<C>,
-    owner: Option<String>,
+    shared: bool,
 }
 
 impl<C: Capability> Clone for PimRoute<C> {
     fn clone(&self) -> Self {
         Self {
             account: self.account.clone(),
-            owner: self.owner.clone(),
+            shared: self.shared,
         }
     }
 }
@@ -68,33 +65,32 @@ impl<C: Capability> PimRoute<C> {
     pub(crate) fn primary(account: Account<C>) -> Self {
         Self {
             account,
-            owner: None,
+            shared: false,
         }
     }
 
     pub(crate) fn shared(account: Account<C>) -> Self {
-        let owner = Some(account.id_str().to_owned());
-        Self { account, owner }
+        Self {
+            account,
+            shared: true,
+        }
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        self.owner.is_some()
+        self.shared
     }
 
     /// The consumer-facing form of a native id this route's account
     /// returned. An empty id stays empty: qualifying it would manufacture a
     /// routable `owner + U+001F` value for an id the server never gave.
     pub(crate) fn qualify(&self, native: &str) -> String {
-        match &self.owner {
-            Some(owner) if !native.is_empty() => JmapRef::encode(Owner::Shared(owner), native),
-            _ => native.to_owned(),
+        if native.is_empty() {
+            return String::new();
         }
+        JmapRef::encode(self.account.id_str(), native)
     }
 
     pub(crate) fn qualify_all(&self, natives: Vec<String>) -> Vec<String> {
-        if self.owner.is_none() {
-            return natives;
-        }
         natives.iter().map(|id| self.qualify(id)).collect()
     }
 }
@@ -209,12 +205,19 @@ impl<'a, C: Capability> PimFamily<'a, C> {
             return Err(self.unavailable(operation));
         }
         let parsed = JmapRef::parse(raw);
-        match parsed.owner {
-            Owner::Primary => Ok((self.unscoped(operation)?, raw.to_owned())),
-            Owner::Shared(owner) => match self.shares.get(owner) {
-                Some(account) => Ok((PimRoute::shared(account.clone()), parsed.native.to_owned())),
-                None => Err(kind.departed(operation, raw)),
-            },
+        let Owner::Account(owner) = parsed.owner else {
+            return Err(kind.departed(operation, raw));
+        };
+        let native = parsed.native.to_owned();
+        if let Some(primary) = self.primary.filter(|slot| slot.id_str() == owner) {
+            return Ok((PimRoute::primary(primary.mail.clone()), native));
+        }
+        if let Some(account) = self.shares.get(owner) {
+            return Ok((PimRoute::shared(account.clone()), native));
+        }
+        match self.shares.other(owner) {
+            Some(account) => Ok((PimRoute::primary(account.clone()), native)),
+            None => Err(kind.departed(operation, raw)),
         }
     }
 
@@ -263,25 +266,35 @@ impl<'a, C: Capability> PimFamily<'a, C> {
 
 /// Strip a move destination to the object's route, refusing a destination
 /// owned by a different account than the object. Checked on the declared
-/// owners before any routing, so a departed share cannot erase the check.
+/// owners before any routing, so a departed share cannot erase the check. A
+/// destination naming no account is refused by name as not found: its owner
+/// is unknown, so calling it another account's would send the user looking
+/// for the wrong collection when the id only needs refreshing.
 pub(crate) fn same_owner_destination(
     object_raw: &str,
     object_kind: Operand,
     destination_raw: &str,
+    destination_kind: Operand,
     operation: AccountOperation,
 ) -> Result<String, AccountError> {
     let object = JmapRef::parse(object_raw);
     let destination = JmapRef::parse(destination_raw);
+    if object.is_legacy() {
+        return Err(object_kind.departed(operation, object_raw));
+    }
+    let Owner::Account(destination_owner) = destination.owner else {
+        return Err(destination_kind.departed(operation, destination_raw));
+    };
     if !object.same_owner(destination) {
         return Err(super::error::pim_cross_account_move(
             operation,
             object_kind.scope(object_raw),
-            object.owner.shared(),
+            object.owner.account(),
             destination_raw,
-            destination.owner.shared(),
+            Some(destination_owner),
         ));
     }
-    Ok(destination.wire(object.owner).to_owned())
+    Ok(destination.native.to_owned())
 }
 
 /// Run a collection listing over every route. A share whose listing is
@@ -344,10 +357,7 @@ mod empty_family_tests {
         let shares = PimShares::<crate::core::capability::Contacts>::default();
         let family = PimFamily::new(None, &shares, "no contacts here");
         let operation = AccountOperation::ContactGet;
-        for raw in [
-            JmapRef::encode(Owner::Shared("colleague"), "c1"),
-            "c1".to_owned(),
-        ] {
+        for raw in [JmapRef::encode("colleague", "c1"), "c1".to_owned()] {
             let Err(error) = family.route(&raw, Operand::Contact, operation) else {
                 panic!("{raw}: an empty family routes nothing");
             };
@@ -580,11 +590,16 @@ mod tests {
                 .contact_update(
                     ContactId(q("colleague", "c1")),
                     bifrost_types::ContactPatch {
-                        address_book_id: Some(AddressBookId("b2".into())),
+                        address_book_id: Some(AddressBookId(q("primary", "b2"))),
                         ..Default::default()
                     },
                 )
                 .await,
+            // A contact id that names no account is not the user's own.
+            account
+                .contact_get(ContactId("c1".into()))
+                .await
+                .map(|_| ()),
             // A version read from the user's own account cannot guard a
             // write to the colleague's.
             account
@@ -648,7 +663,7 @@ mod tests {
     }
 
     fn q(owner: &str, native: &str) -> String {
-        JmapRef::encode(Owner::Shared(owner), native)
+        JmapRef::encode(owner, native)
     }
 
     #[tokio::test]
@@ -667,7 +682,7 @@ mod tests {
                 .map(|book| (book.id.0.clone(), book.native_id.clone(), book.is_default))
                 .collect::<Vec<_>>(),
             [
-                ("b1".to_owned(), "b1".to_owned(), true),
+                (q("primary", "b1"), "b1".to_owned(), true),
                 (q("colleague", "b1"), "b1".to_owned(), false),
             ]
         );
@@ -689,7 +704,7 @@ mod tests {
             if omitted {
                 let books = listed.expect("a revoked share does not fail the listing");
                 assert_eq!(books.len(), 1, "{kind}");
-                assert_eq!(books[0].id.0, "b1");
+                assert_eq!(books[0].id.0, q("primary", "b1"));
             } else {
                 listed.expect_err("an unexplained share failure is not a deletion");
             }
@@ -790,28 +805,33 @@ mod tests {
                 id: ContactId(gone.clone())
             })
         );
-        // A qualified primary id is a departed share too, never stripped.
-        assert!(
-            family
-                .route(
-                    &q("primary", "c1"),
-                    Operand::Contact,
-                    AccountOperation::ContactGet
-                )
-                .is_err()
+        // BITES the legacy refusal: an id that names no account is never
+        // resolved against the primary, where a same-id contact may exist.
+        let Err(error) = family.route("c1", Operand::Contact, AccountOperation::ContactGet) else {
+            panic!("an unqualified id must not route");
+        };
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Contact)
         );
 
         let (route, native) = family
-            .route("c1", Operand::Contact, AccountOperation::ContactGet)
-            .expect("bare is primary");
+            .route(
+                &q("primary", "c1"),
+                Operand::Contact,
+                AccountOperation::ContactGet,
+            )
+            .expect("an id naming the primary routes there");
         assert!(!route.is_shared());
+        assert_eq!(route.id_str(), "primary");
         assert_eq!(native, "c1");
 
         let colleague = q("colleague", "c1");
         let error = same_owner_destination(
             &colleague,
             Operand::Contact,
-            "b2",
+            &q("primary", "b2"),
+            Operand::AddressBook,
             AccountOperation::ContactUpdate,
         )
         .expect_err("a colleague's contact cannot move into my book");
@@ -822,11 +842,25 @@ mod tests {
                 id: ContactId(colleague.clone())
             })
         );
+        // A destination naming no account is not found, not cross-account.
+        let error = same_owner_destination(
+            &colleague,
+            Operand::Contact,
+            "b2",
+            Operand::AddressBook,
+            AccountOperation::ContactUpdate,
+        )
+        .expect_err("an unqualified destination is refused");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Contact)
+        );
         assert_eq!(
             same_owner_destination(
                 &colleague,
                 Operand::Contact,
                 &q("colleague", "b2"),
+                Operand::AddressBook,
                 AccountOperation::ContactUpdate,
             )
             .expect("same owner"),
@@ -834,14 +868,39 @@ mod tests {
         );
         assert_eq!(
             same_owner_destination(
-                "c1",
+                &q("primary", "c1"),
                 Operand::Contact,
-                "b2",
+                &q("primary", "b2"),
+                Operand::AddressBook,
                 AccountOperation::ContactUpdate
             )
             .expect("both primary"),
             "b2"
         );
+    }
+
+    /// A personal account that is no longer the family primary still
+    /// answers for the ids minted in it, without joining any listing.
+    #[test]
+    fn a_demoted_primary_still_routes_its_own_ids() {
+        let client = crate::test_wire::client(
+            &crate::test_wire::server(crate::test_wire::unexpected),
+            session(),
+        );
+        let (primary, mut shares) = tables(&client);
+        shares.insert_other(Account::new(client.clone(), "former"));
+        let family = PimFamily::new(Some(&primary), &shares, "off");
+        let (route, native) = family
+            .route(
+                &q("former", "c1"),
+                Operand::Contact,
+                AccountOperation::ContactGet,
+            )
+            .expect("a demoted primary routes");
+        assert_eq!(route.id_str(), "former");
+        assert_eq!(native, "c1");
+        let (_, listed) = family.all();
+        assert_eq!(listed.len(), 1, "only the colleague is a share");
     }
 
     #[test]
@@ -852,18 +911,28 @@ mod tests {
         );
         let (_, shares) = tables(&client);
         let family = PimFamily::new(None, &shares, "off");
-        for result in [
-            family.unscoped(AccountOperation::ContactSearch).map(|_| ()),
-            family
-                .route("c1", Operand::Contact, AccountOperation::ContactGet)
-                .map(|_| ()),
-        ] {
-            let error = result.expect_err("no primary to route to");
-            assert_eq!(
-                error.unsupported_reason(),
-                Some(UnsupportedReason::CapabilityUnavailable)
-            );
-        }
+        let error = family
+            .unscoped(AccountOperation::ContactSearch)
+            .map(|_| ())
+            .expect_err("no primary to route to");
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(UnsupportedReason::CapabilityUnavailable)
+        );
+        // An id naming an account this family does not serve is a stale
+        // operand in an enabled family: not found, not unavailable.
+        let error = family
+            .route(
+                &q("primary", "c1"),
+                Operand::Contact,
+                AccountOperation::ContactGet,
+            )
+            .map(|_| ())
+            .expect_err("no route to the primary");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Contact)
+        );
         let (route, _) = family
             .route(
                 &q("colleague", "c1"),

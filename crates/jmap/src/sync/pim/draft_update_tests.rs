@@ -261,7 +261,12 @@ async fn update(server: &DraftServer, patch: DraftPatch) -> Result<DraftUpdated,
     .unwrap();
     let mail: MailAccount = crate::sync::registry::Slot::new(client, "primary");
     let submission = mail.view::<crate::core::capability::Submission>().unwrap();
-    draft_update(mail, Some(submission), DraftHandle("d1".into()), patch).await
+    draft_update(mail, Some(submission), handle("d1"), patch).await
+}
+
+/// A draft handle as the account mints it: qualified with its account.
+fn handle(native: &str) -> DraftHandle {
+    DraftHandle(crate::sync::foreign::encode_object("primary", native))
 }
 
 fn subject_only() -> DraftPatch {
@@ -285,7 +290,7 @@ async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
     recipients(&mut patch);
     let updated = update(&server, patch).await.unwrap();
 
-    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert_eq!(updated.draft.id(), Some(&handle("d2")));
     assert!(matches!(updated.original, OriginalDraft::Replaced));
     assert!(updated.stored_as_written);
     assert_eq!(
@@ -338,7 +343,9 @@ async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
 async fn an_identity_only_edit_saves_the_identity_as_from() {
     let server = DraftServer::new(stored_header_only());
     let mut patch = DraftPatch::default();
-    patch.identity = Some(bifrost_types::IdentityId("identity-selected".into()));
+    patch.identity = Some(bifrost_types::IdentityId(
+        crate::sync::foreign::encode_object("primary", "identity-selected"),
+    ));
     let _updated = update(&server, patch).await.unwrap();
 
     assert_eq!(server.methods()[0], "Identity/get");
@@ -391,7 +398,7 @@ async fn a_message_that_is_not_an_editable_draft_is_refused_before_any_write() {
 async fn an_empty_patch_proves_the_draft_editable_and_writes_nothing() {
     let server = DraftServer::new(stored_header_only());
     let updated = update(&server, DraftPatch::default()).await.unwrap();
-    assert_eq!(updated.draft.id(), Some(&DraftHandle("d1".into())));
+    assert_eq!(updated.draft.id(), Some(&handle("d1")));
     assert!(matches!(updated.original, OriginalDraft::EditedInPlace));
     assert_eq!(server.methods(), ["Email/get", "EmailSubmission/query"]);
 
@@ -488,7 +495,7 @@ async fn cleanup_failures_keep_the_saved_edit() {
     let mut server = DraftServer::new(stored_header_only());
     server.destroy = "lost";
     let updated = update(&server, subject_only()).await.unwrap();
-    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert_eq!(updated.draft.id(), Some(&handle("d2")));
     assert!(matches!(
         updated.original,
         OriginalDraft::Unconfirmed { .. }
@@ -519,7 +526,7 @@ async fn an_unverified_or_unnamed_replacement_keeps_the_original() {
     let mut server = DraftServer::new(stored_header_only());
     server.import_blob = "repaired";
     let updated = update(&server, subject_only()).await.unwrap();
-    assert_eq!(updated.draft.id(), Some(&DraftHandle("d2".into())));
+    assert_eq!(updated.draft.id(), Some(&handle("d2")));
     assert!(matches!(
         updated.original,
         OriginalDraft::Retained { error: None }

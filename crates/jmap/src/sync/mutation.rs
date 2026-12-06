@@ -109,7 +109,10 @@ pub(super) fn versioned_stream(
             let mut groups: Vec<(String, Option<String>, Vec<ObjectId>)> = Vec::new();
             let mut rejected = Vec::new();
             for target in chunk {
-                let owner = foreign_mail.object(&target.id.0).id_str().to_owned();
+                let Some(owner) = foreign_mail.object(&target.id.0).map(|slot| slot.id_str().to_owned()) else {
+                    rejected.push(departed_outcome(&kind, target.id));
+                    continue;
+                };
                 let validation = if let MutationKind::Flags(op) = &kind {
                     op.validate_for_account(bifrost_types::Protocol::Jmap)
                 } else {
@@ -340,12 +343,24 @@ fn mutation_stream(
 
         loop {
             let (due, at_end) = match targets.next().await {
-                Some(target) => {
-                    let account_id =
-                        foreign_mail.object(&target.0).id_str().to_owned();
-                    let rejection = destination_rejection(&kind, &target);
-                    (buffers.push(account_id, target, rejection), false)
-                }
+                Some(target) => match foreign_mail.object(&target.0).map(|slot| slot.id_str().to_owned()) {
+                    Some(account_id) => {
+                        let rejection = destination_rejection(&kind, &target);
+                        (buffers.push(account_id, target, rejection), false)
+                    }
+                    None => {
+                        // No account to batch it with: the local refusal
+                        // leaves at once, ahead of any wire batch.
+                        yield SyncEvent::Batch(Batch {
+                            items: vec![departed_outcome(&kind, target)],
+                            page_boundary: PageBoundary::Page,
+                            server_latency: std::time::Duration::ZERO,
+                            bytes_in: 0,
+                            checkpoint: None,
+                        });
+                        (Vec::new(), false)
+                    }
+                },
                 None => (buffers.remaining(), true),
             };
 
@@ -406,15 +421,28 @@ fn mutation_stream(
     })
 }
 
+/// The item-lane answer for a target with no usable route in this session.
+/// A local `NotFound`, never `Skipped`: the absent-target skip needs the
+/// server to confirm the message is gone, and nobody asked a server.
+fn departed_outcome(kind: &MutationKind, target: ObjectId) -> ItemOutcome<MutationSuccess> {
+    let error = super::error::no_route(
+        operation_for_kind(kind),
+        bifrost_types::ResourceKind::Message,
+        &target.0,
+        ErrorScope::Message { id: target.clone() },
+    );
+    ItemOutcome::Failed(BatchFailure::new(target, error))
+}
+
 /// Reject a target whose owner disagrees with the move destination's owner
 /// before it can reach the wire.
 ///
 /// The destination is one `MembershipScope` for the whole call while targets
 /// are routed per owner, so the two can disagree per target. `Email/set`
 /// resolves both operands inside the routed `accountId`, which makes the
-/// disagreement silent rather than loud: a bare primary mailbox id sent
-/// against a foreign account resolves to whatever mailbox that account has
-/// under that id. Fail the individual target, not the stream - the caller's
+/// disagreement silent rather than loud: one account's mailbox id sent
+/// against another resolves to whatever mailbox that account has under that
+/// id. Fail the individual target, not the stream - the caller's
 /// other targets may be perfectly expressible.
 fn destination_rejection(
     kind: &MutationKind,
@@ -425,10 +453,25 @@ fn destination_rejection(
     };
     let target_ref = super::foreign::JmapRef::parse(&target.0);
     let destination_ref = super::foreign::JmapRef::parse(destination.as_str());
-    let target_owner = target_ref.owner.shared();
-    let destination_owner = destination_ref.owner.shared();
+    let target_owner = target_ref.owner.account();
+    let destination_owner = destination_ref.owner.account();
     if target_ref.same_owner(destination_ref) {
         return None;
+    }
+    if destination_ref.is_legacy() {
+        // An unqualified destination has no known owner: it is not another
+        // account's folder, it is a folder id that needs refreshing.
+        return Some(ItemOutcome::Failed(BatchFailure::new(
+            target.clone(),
+            super::error::no_route(
+                AccountOperation::BulkMove,
+                bifrost_types::ResourceKind::Mailbox,
+                destination.as_str(),
+                ErrorScope::Mailbox {
+                    id: destination.as_str().to_owned().into(),
+                },
+            ),
+        )));
     }
     Some(ItemOutcome::Failed(BatchFailure::new(
         target.clone(),
@@ -477,7 +520,7 @@ async fn apply_batch_with_version(
     };
     let guarded = guard.is_guarded();
     let mut response = match super::mail_set::execute(mail, guard, || {
-        build_email_set(None, &ids, kind, mail.owner())
+        build_email_set(None, &ids, kind, mail.id_str())
     })
     .await
     {
@@ -572,7 +615,7 @@ fn build_email_set(
     state: Option<&str>,
     ids: &[ObjectId],
     kind: &MutationKind,
-    owner: crate::sync::foreign::Owner<'_>,
+    owner: &str,
 ) -> crate::Result<EmailSet> {
     let mut set = EmailSet::new();
     if let Some(state) = state {
@@ -608,18 +651,18 @@ fn uses_if_in_state(kind: &MutationKind) -> bool {
     matches!(kind, MutationKind::Move(_)) || matches!(kind, MutationKind::Flags(FlagOp::Set(_)))
 }
 
-/// Convert a routed foreign object back to the native id JMAP accepts on the
-/// selected account. Keep an id for an unregistered foreign account intact on
-/// the primary route, preserving the real server-side not-found behavior.
-fn wire_email_id(id: &ObjectId, owner: crate::sync::foreign::Owner<'_>) -> EmailId {
+/// Convert a routed object back to the native id JMAP accepts on the
+/// selected account. Every id in the batch was routed here by its declared
+/// owner, so this only strips the qualification.
+fn wire_email_id(id: &ObjectId, owner: &str) -> EmailId {
     EmailId::new(super::foreign::JmapRef::parse(&id.0).wire(owner))
 }
 
 /// The native form of the move destination for the routed account.
 /// `destination_rejection` has already established that the destination and
 /// every target in this batch name the same owner, so the only work left is
-/// stripping the qualification the foreign account does not use.
-fn wire_mailbox_id(id: &MailboxId, owner: crate::sync::foreign::Owner<'_>) -> MailboxId {
+/// stripping the qualification.
+fn wire_mailbox_id(id: &MailboxId, owner: &str) -> MailboxId {
     MailboxId::new(super::foreign::JmapRef::parse(id.as_str()).wire(owner))
 }
 
@@ -671,6 +714,11 @@ mod tests {
     use futures::StreamExt;
     use std::sync::Mutex as StdMutex;
 
+    /// An id of the `primary` test account as every door mints it.
+    fn pq(native: &str) -> String {
+        super::super::foreign::encode_object("primary", native)
+    }
+
     /// Serialize the exact builder used by the shared executor, so a request-shape
     /// regression cannot pass against a parallel test-only implementation.
     fn set_body(kind: &MutationKind, ids: &[&str], state: Option<&str>) -> serde_json::Value {
@@ -679,7 +727,7 @@ mod tests {
             .map(|id| ObjectId((*id).to_string()))
             .collect::<Vec<_>>();
         serde_json::to_value(
-            build_email_set(state, &ids, kind, crate::sync::foreign::Owner::Primary)
+            build_email_set(state, &ids, kind, "primary")
                 .expect("supported mutation builds an Email/set"),
         )
         .expect("Email/set serializes")
@@ -889,20 +937,20 @@ mod tests {
         use bifrost_types::{ObjectType, ServerVersion};
         for kind in [
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
-            MutationKind::Move(MailboxId::new("archive")),
+            MutationKind::Move(MailboxId::new(pq("archive"))),
             MutationKind::Destroy,
         ] {
             for (id, version) in [
                 (
-                    "m1".to_owned(),
+                    pq("m1"),
                     ServerVersion::jmap_state("primary", ObjectType::Mailbox, "caller-old"),
                 ),
                 (
-                    "m1".to_owned(),
+                    pq("m1"),
                     ServerVersion::jmap_state("primary", ObjectType::Contact, "caller-old"),
                 ),
                 (
-                    "m1".to_owned(),
+                    pq("m1"),
                     ServerVersion::jmap_state("shared", ObjectType::Email, "caller-old"),
                 ),
                 (
@@ -953,7 +1001,7 @@ mod tests {
     async fn caller_state_siblings_share_one_guarded_set() {
         for kind in [
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
-            MutationKind::Move(MailboxId::new("archive")),
+            MutationKind::Move(MailboxId::new(pq("archive"))),
             MutationKind::Destroy,
         ] {
             for accept in [true, false] {
@@ -974,7 +1022,7 @@ mod tests {
                     )),
                     Box::pin(futures::stream::iter(["m1", "m2"].map(|id| {
                         bifrost_types::MailMutationTarget {
-                            id: ObjectId(id.into()),
+                            id: ObjectId(pq(id)),
                             expected_version: Some(bifrost_types::ServerVersion::jmap_state(
                                 "primary",
                                 bifrost_types::ObjectType::Email,
@@ -1024,7 +1072,7 @@ mod tests {
         for kind in [
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
             MutationKind::Flags(FlagOp::Set(flags(&["$seen"]))),
-            MutationKind::Move(MailboxId::new("archive")),
+            MutationKind::Move(MailboxId::new(pq("archive"))),
             MutationKind::Destroy,
         ] {
             let requests = Arc::new(StdMutex::new(Vec::new()));
@@ -1047,7 +1095,7 @@ mod tests {
                     states,
                 )),
                 Box::pin(futures::stream::iter([bifrost_types::MailMutationTarget {
-                    id: ObjectId("m1".into()),
+                    id: ObjectId(pq("m1")),
                     expected_version: Some(bifrost_types::ServerVersion::jmap_state(
                         "primary",
                         bifrost_types::ObjectType::Email,
@@ -1087,7 +1135,7 @@ mod tests {
             Some("state-7".into()),
         )]));
         let input: AccountStream<ObjectId> =
-            Box::pin(futures::stream::iter(vec![ObjectId("m1".to_string())]));
+            Box::pin(futures::stream::iter(vec![ObjectId(pq("m1"))]));
 
         let events = mutation_stream(
             std::sync::Arc::new(crate::sync::registry::Registry::from_test_states(
@@ -1121,6 +1169,66 @@ mod tests {
         );
     }
 
+    /// BITES the local refusal of unroutable bulk targets: an id naming no
+    /// account, or an account this session cannot reach, is answered
+    /// `NotFound` on the item lane and never sent to any account, where a
+    /// same-id message could be flagged, moved or destroyed. The refusal is
+    /// never `Skipped`: nobody asked a server whether the message is gone.
+    #[tokio::test]
+    async fn unroutable_bulk_targets_are_refused_without_a_request() {
+        for kind in [
+            MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
+            MutationKind::Move(MailboxId::new(pq("archive"))),
+            MutationKind::Destroy,
+        ] {
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let (primary, foreign) = mutation_accounts(SuccessfulSetTransport {
+                requests: Arc::clone(&requests),
+            });
+            let input: AccountStream<ObjectId> = Box::pin(futures::stream::iter(vec![
+                ObjectId("m1".to_string()),
+                ObjectId(super::super::foreign::encode_object("gone", "m1")),
+            ]));
+            let events = mutation_stream(
+                std::sync::Arc::new(crate::sync::registry::Registry::from_test_states(
+                    primary,
+                    foreign,
+                    ObjectLimits {
+                        max_objects_in_get: std::num::NonZeroUsize::new(256).unwrap(),
+                        max_objects_in_set: std::num::NonZeroUsize::new(10).unwrap(),
+                    },
+                    crate::sync::state_cache::seeded(HashMap::new()),
+                )),
+                input,
+                kind,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let outcomes: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    SyncEvent::Batch(batch) => Some(batch.items.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(outcomes.len(), 2, "{events:?}");
+            for outcome in outcomes {
+                let ItemOutcome::Failed(failure) = outcome else {
+                    panic!("an unroutable target is refused, never skipped: {outcome:?}");
+                };
+                assert_eq!(
+                    failure.error.kind(),
+                    &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+                );
+            }
+            assert!(
+                requests.lock().unwrap().is_empty(),
+                "nothing reaches the wire"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn absent_bulk_caller_state_keeps_the_unconditional_keyword_path() {
         let requests = Arc::new(StdMutex::new(Vec::new()));
@@ -1138,7 +1246,7 @@ mod tests {
                 crate::sync::state_cache::seeded(std::collections::HashMap::new()),
             )),
             Box::pin(futures::stream::iter([bifrost_types::MailMutationTarget {
-                id: ObjectId("m1".into()),
+                id: ObjectId(pq("m1")),
                 expected_version: None,
             }])),
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
@@ -1393,10 +1501,10 @@ mod tests {
         states.insert("shared".to_string(), Some("shared-state".into()));
         let states = crate::sync::state_cache::seeded(states);
         let input: AccountStream<ObjectId> = Box::pin(futures::stream::iter(vec![
-            ObjectId("m1".to_string()),
-            ObjectId("m2".to_string()),
+            ObjectId(pq("m1")),
+            ObjectId(pq("m2")),
             foreign_id.clone(),
-            ObjectId("m3".to_string()),
+            ObjectId(pq("m3")),
         ]));
 
         let events = mutation_stream(
@@ -1410,7 +1518,7 @@ mod tests {
                 states,
             )),
             input,
-            MutationKind::Move(MailboxId::new("primary-inbox")),
+            MutationKind::Move(MailboxId::new(pq("primary-inbox"))),
         )
         .collect::<Vec<_>>()
         .await;
@@ -1430,7 +1538,7 @@ mod tests {
     #[test]
     fn draining_rejections_preserves_owner_order_and_wire_targets() {
         let mut buffers = RouteBuffers::new(10);
-        let destination = MutationKind::Move(MailboxId::new("primary-inbox"));
+        let destination = MutationKind::Move(MailboxId::new(pq("primary-inbox")));
         for (owner, native) in [("z-owner", "m1"), ("a-owner", "m2"), ("z-owner", "m3")] {
             let target = ObjectId(super::super::foreign::encode_object(owner, native));
             let rejection = destination_rejection(&destination, &target);
@@ -1464,24 +1572,37 @@ mod tests {
     }
 
     /// The owner comparison behind the wire-level rejection, enumerated.
-    /// Both operands bare, or both qualified with the same account, is the
-    /// only expressible pairing.
+    /// Both operands qualified with the same account is the only
+    /// expressible pairing.
     #[test]
     fn a_move_destination_must_name_the_targets_own_account() {
         let foreign_target = ObjectId(super::super::foreign::encode_object("acct-9", "M1"));
-        let primary_target = ObjectId("m1".to_string());
+        let primary_target = ObjectId(pq("m1"));
         let foreign_box = |account: &str| {
             MutationKind::Move(MailboxId::new(
                 super::super::foreign::encode_foreign(account, "mbx").0,
             ))
         };
-        let primary_box = MutationKind::Move(MailboxId::new("inbox"));
+        let primary_box = MutationKind::Move(MailboxId::new(pq("inbox")));
 
         assert!(destination_rejection(&primary_box, &primary_target).is_none());
         assert!(destination_rejection(&foreign_box("acct-9"), &foreign_target).is_none());
 
-        // The silent one: a bare primary mailbox id would otherwise be
-        // resolved inside acct-9's namespace.
+        // A destination naming no account is not found, not cross-account.
+        let ItemOutcome::Failed(failure) = destination_rejection(
+            &MutationKind::Move(MailboxId::new("inbox")),
+            &primary_target,
+        )
+        .expect("an unqualified destination is refused") else {
+            panic!("a refused destination lands on the item Failed lane");
+        };
+        assert_eq!(
+            failure.error.kind(),
+            &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Mailbox)
+        );
+
+        // The silent one: a primary mailbox id would otherwise be resolved
+        // inside acct-9's namespace.
         let rejected = destination_rejection(&primary_box, &foreign_target)
             .expect("a primary destination cannot receive a foreign message");
         let ItemOutcome::Failed(failure) = rejected else {

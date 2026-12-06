@@ -15,8 +15,19 @@
 //! collide in the engine's cursor / membership index); the `Folder`
 //! shape is the variant-free resolution.
 //!
-//! Owner meaning stays provider-owned; the legacy consumer encoding is kept
-//! here so every JMAP door uses the same parsing and wire conversion.
+//! Every consumer-facing JMAP id is owner-qualified, the primary account's
+//! included: `accountId` + U+001F + the native id. A JMAP id is only unique
+//! inside one `accountId`, and the account that is primary can change between
+//! opens, so an id that does not name its account cannot be resolved without
+//! guessing. An unqualified id is a legacy identity minted before this rule;
+//! it is never resolved against any account (`Owner::Legacy`), because the
+//! account it meant is unknowable and a colliding object in the current
+//! primary is exactly the wrong answer. An enterprise Outlook user whose
+//! stored id is stale expects "not found" and a refresh, never another
+//! message, contact or rule edited in its place.
+//!
+//! Owner meaning stays provider-owned, and this module is the only codec, so
+//! every JMAP door uses the same parsing and wire conversion.
 
 use bifrost_types::{FolderId, MembershipScope, PrincipalId};
 
@@ -27,18 +38,23 @@ use bifrost_types::{FolderId, MembershipScope, PrincipalId};
 /// unambiguous delimiter.
 const FOREIGN_SEP: char = '\u{1f}';
 
-/// Declared ownership is independent of the current session's reachability.
+/// The declared owner of a consumer id. Declared ownership is independent of
+/// the current session's reachability: whether the named account can be
+/// reached is the registry's question, not the codec's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Owner<'a> {
-    Primary,
-    Shared(&'a str),
+    /// No qualifier: an id minted before every id carried its account. It
+    /// names no account, so it routes nowhere.
+    Legacy,
+    /// The JMAP `accountId` the id was minted in.
+    Account(&'a str),
 }
 
 impl<'a> Owner<'a> {
-    pub(crate) fn shared(self) -> Option<&'a str> {
+    pub(crate) fn account(self) -> Option<&'a str> {
         match self {
-            Self::Primary => None,
-            Self::Shared(id) => Some(id),
+            Self::Legacy => None,
+            Self::Account(id) => Some(id),
         }
     }
 }
@@ -56,41 +72,49 @@ impl<'a> JmapRef<'a> {
     pub(crate) fn parse(raw: &'a str) -> Self {
         match raw.split_once(FOREIGN_SEP) {
             Some((owner, native)) => Self {
-                owner: Owner::Shared(owner),
+                owner: Owner::Account(owner),
                 native,
                 raw,
             },
             None => Self {
-                owner: Owner::Primary,
+                owner: Owner::Legacy,
                 native: raw,
                 raw,
             },
         }
     }
 
-    /// Strip only on the matching shared route. A qualified primary id or a
-    /// departed share stays literal: otherwise a colliding primary object could
-    /// be read or mutated under somebody else's identity.
-    pub(crate) fn wire(self, route: Owner<'_>) -> &'a str {
-        match (self.owner, route) {
-            (Owner::Shared(owner), Owner::Shared(selected)) if owner == selected => self.native,
-            _ => self.raw,
-        }
+    /// The native id when this id was minted in `account`, else `None`.
+    pub(crate) fn native_in(self, account: &str) -> Option<&'a str> {
+        (self.owner == Owner::Account(account)).then_some(self.native)
     }
 
-    pub(crate) fn encode(owner: Owner<'_>, native: &str) -> String {
-        match owner {
-            Owner::Primary => native.to_owned(),
-            Owner::Shared(owner) => format!("{owner}{FOREIGN_SEP}{native}"),
-        }
+    /// Strip only when the id names exactly the account the request goes to.
+    /// Every door routes by the declared owner first and refuses an id with
+    /// no usable route, so a mismatch here is an id that was routed elsewhere
+    /// deliberately (none today); it stays literal, which no server resolves.
+    pub(crate) fn wire(self, account: &str) -> &'a str {
+        self.native_in(account).unwrap_or(self.raw)
     }
 
-    /// Declared owners must agree even after a share departs. One Email/set
-    /// addresses exactly one accountId: a primary mailbox id sent to a share
-    /// can resolve there and file a message into an unrelated folder. Routing
-    /// reachability must never erase this operand check.
+    pub(crate) fn encode(account: &str, native: &str) -> String {
+        format!("{account}{FOREIGN_SEP}{native}")
+    }
+
+    /// Declared owners must agree. One Email/set addresses exactly one
+    /// accountId: a mailbox id of one account sent to another can resolve
+    /// there and file a message into an unrelated folder. Routing
+    /// reachability must never erase this operand check. A legacy id agrees
+    /// with nothing, not even another legacy id: neither names an account.
     pub(crate) fn same_owner(self, other: Self) -> bool {
-        self.owner == other.owner
+        matches!(
+            (self.owner, other.owner),
+            (Owner::Account(a), Owner::Account(b)) if a == b
+        )
+    }
+
+    pub(crate) fn is_legacy(self) -> bool {
+        self.owner == Owner::Legacy
     }
 }
 
@@ -118,7 +142,7 @@ impl ForeignMailbox {
 /// Encode a `(accountId, mailboxId)` pair into the namespaced `FolderId`
 /// used for foreign containers and memberships.
 pub(crate) fn encode_foreign(account_id: &str, mailbox_id: &str) -> FolderId {
-    FolderId(JmapRef::encode(Owner::Shared(account_id), mailbox_id))
+    FolderId(JmapRef::encode(account_id, mailbox_id))
 }
 
 /// Encode a foreign account's single ACCOUNT-LEVEL cursor scope id: the
@@ -139,7 +163,7 @@ pub(crate) fn encode_foreign_account(account_id: &str) -> FolderId {
 /// boundary regardless).
 pub(crate) fn parse_foreign(folder: &FolderId) -> Option<ForeignMailbox> {
     let parsed = JmapRef::parse(&folder.0);
-    parsed.owner.shared().map(|account_id| ForeignMailbox {
+    parsed.owner.account().map(|account_id| ForeignMailbox {
         account_id: account_id.to_owned(),
         mailbox_id: parsed.native.to_owned(),
     })
@@ -152,53 +176,47 @@ pub(crate) fn owner_tag(account_id: &str) -> MembershipScope {
     MembershipScope::Owner(PrincipalId(account_id.to_string()))
 }
 
-/// Encode a foreign account's native object id (an `Email` id, a `blobId`,
-/// a `threadId`) into the same `accountId\u{1f}native` namespace the folder
+/// Encode an account's native object id (an `Email` id, a `blobId`, a
+/// `threadId`) into the same `accountId\u{1f}native` namespace the folder
 /// codec uses.
 ///
-/// This is what makes hydration and blob reads route to the FOREIGN
-/// account. `Email/get` and blob download are both accountId-scoped calls,
-/// but `get_stream` / `open_blob` receive only an id - no scope - so
-/// without the owning account riding inside the id string they would run
-/// against the primary account and either 404 or, worse, resolve a primary
-/// object that happens to share the id. The mint sites are the foreign
-/// inventory / changes projections; the request sites decode and select the
-/// foreign handle. A primary id is never encoded, so one logical object has
-/// exactly one wire form.
+/// This is what makes hydration and blob reads route to the owning account.
+/// `Email/get` and blob download are both accountId-scoped calls, but
+/// `get_stream` / `open_blob` receive only an id - no scope - so without the
+/// owning account riding inside the id string they could only guess an
+/// account and either 404 or, worse, resolve another account's object that
+/// happens to share the id. The mint sites are the inventory / changes
+/// projections; the request sites decode and select the owning handle. The
+/// primary account's ids are encoded the same way, so one logical object
+/// has exactly one consumer form whichever account is primary at the next
+/// open.
 ///
 /// A `threadId` rides here for the same reason and with a sharper
 /// consequence: `Thread/get` is accountId-scoped and the thread id is its
-/// only operand, so a bare foreign thread id asserts PRIMARY ownership.
-/// On an id collision the primary `Thread/get` resolves an unrelated
-/// thread and every thread-keyed mutation lands on ITS messages -
-/// `delete_thread` destroys them.
+/// only operand. On an id collision another account's `Thread/get` resolves
+/// an unrelated thread and every thread-keyed mutation lands on ITS
+/// messages - `delete_thread` destroys them.
 pub(crate) fn encode_object(account_id: &str, native: &str) -> String {
-    JmapRef::encode(Owner::Shared(account_id), native)
+    JmapRef::encode(account_id, native)
 }
 
-/// A parsed object id: `Some((accountId, native))` for a foreign-account
-/// object, `None` for a primary-account object (a bare native id).
+/// A parsed object id: `Some((accountId, native))` for a qualified id,
+/// `None` for a legacy unqualified one.
 pub(crate) fn parse_object(id: &str) -> Option<(&str, &str)> {
-    match JmapRef::parse(id) {
-        JmapRef {
-            owner: Owner::Shared(owner),
-            native,
-            ..
-        } => Some((owner, native)),
-        _ => None,
-    }
+    let parsed = JmapRef::parse(id);
+    parsed.owner.account().map(|owner| (owner, parsed.native))
 }
 
 /// The native (owner-namespace) form of an object id, whether or not it was
-/// foreign-encoded.
+/// qualified.
 pub(crate) fn native_object(id: &str) -> &str {
     parse_object(id).map_or(id, |(_, native)| native)
 }
 
-/// Render an owner for diagnostics. The primary account has no qualifier in
-/// the id namespace, so it needs a name of its own in error text.
+/// Render an owner for diagnostics. A legacy id names no account, so it
+/// needs a name of its own in error text.
 pub(crate) fn owner_label(owner: Option<&str>) -> &str {
-    owner.unwrap_or("<primary>")
+    owner.unwrap_or("<unqualified>")
 }
 
 #[cfg(test)]
@@ -240,16 +258,34 @@ mod tests {
     }
 
     #[test]
-    fn object_id_round_trips_and_leaves_primary_bare() {
+    fn object_id_round_trips_and_an_unqualified_id_is_legacy() {
         let encoded = encode_object("acct-9", "M1234");
         assert_eq!(encoded, format!("acct-9{FOREIGN_SEP}M1234"));
         assert_eq!(parse_object(&encoded), Some(("acct-9", "M1234")));
         assert_eq!(native_object(&encoded), "M1234");
 
-        // A primary id has no separator: it parses as primary and its
-        // native form is itself.
+        // An id with no separator names no account: it is legacy, never
+        // the primary's.
         assert_eq!(parse_object("M1234"), None);
+        assert!(JmapRef::parse("M1234").is_legacy());
         assert_eq!(native_object("M1234"), "M1234");
+    }
+
+    /// The wire form strips only for the exact account named, and a legacy
+    /// id agrees with no owner, not even another legacy id.
+    #[test]
+    fn stripping_and_owner_agreement_need_a_named_account() {
+        let id = encode_object("a", "M1");
+        assert_eq!(JmapRef::parse(&id).wire("a"), "M1");
+        assert_eq!(JmapRef::parse(&id).wire("b"), id);
+        assert_eq!(JmapRef::parse(&id).native_in("b"), None);
+        assert_eq!(JmapRef::parse("M1").native_in("a"), None);
+        let same = encode_object("a", "inbox");
+        let other = encode_object("b", "inbox");
+        assert!(JmapRef::parse(&id).same_owner(JmapRef::parse(&same)));
+        assert!(!JmapRef::parse(&id).same_owner(JmapRef::parse(&other)));
+        assert!(!JmapRef::parse("M1").same_owner(JmapRef::parse("inbox")));
+        assert!(!JmapRef::parse(&id).same_owner(JmapRef::parse("inbox")));
     }
 
     #[test]

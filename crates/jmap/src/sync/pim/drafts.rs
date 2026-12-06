@@ -61,6 +61,12 @@ pub(super) async fn apply_draft_identity(
     mut patch: bifrost_types::DraftPatch,
     operation: AccountOperation,
 ) -> Result<bifrost_types::DraftPatch, AccountError> {
+    // An identity naming another account (or none) is refused even beside
+    // an explicit From, which skips the lookup below: the draft must not
+    // record a persona of somebody else's account.
+    if let Some(identity) = patch.identity.as_ref() {
+        super::settings::selected_identity_native(mail, identity, operation)?;
+    }
     if let (None, Some(identity)) = (&patch.from, patch.identity.as_ref()) {
         let selected = super::settings::primary_sending_identity(mail, identity)
             .await
@@ -71,7 +77,9 @@ pub(super) async fn apply_draft_identity(
                     .try_build()
                     .expect("valid JMAP draft identity error")
             })?;
-        if selected.id != identity.0 {
+        if Some(selected.id.as_str())
+            != crate::sync::foreign::JmapRef::parse(&identity.0).native_in(mail.id_str())
+        {
             return Err(crate::sync::error::unsupported_error(
                 operation,
                 None,

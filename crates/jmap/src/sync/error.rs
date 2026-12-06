@@ -574,36 +574,6 @@ pub(crate) fn unsupported_error(
         .expect("valid account error classification")
 }
 
-/// A `SearchFilter::In` naming a container in a foreign (shared) account
-/// this session does not hold a handle for.
-///
-/// `Email/query` addresses exactly one `accountId`, so an unreachable owner
-/// leaves no honest wire form: sending the qualified id to the primary
-/// account matches nothing (the empty result the consumer used to get with
-/// no error), and stripping the qualifier would run the search against the
-/// PRIMARY account's same-id mailbox. Reject before the wire. This is the
-/// one place foreign routing cannot use hydration's stay-literal fallback,
-/// because the id is a filter operand rather than the object identity the
-/// server can report a miss on.
-#[must_use]
-pub(crate) fn search_unknown_account(
-    operation: AccountOperation,
-    container_id: &str,
-    account_id: &str,
-) -> AccountError {
-    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::InvalidArgument {
-        field: Some("filter.in"),
-        message: Some(DiagnosticText::support_only(format!(
-            "container {container_id} names shared account {account_id}, \
-                 which this session cannot reach"
-        ))),
-    }))
-    .context(ERROR_CONTEXT)
-    .operation(operation)
-    .try_build()
-    .expect("valid account error classification")
-}
-
 /// A search filter whose `In` containers name two different owning
 /// accounts.
 ///
@@ -797,12 +767,8 @@ pub(crate) fn pim_cross_account_move(
     .expect("valid account error classification")
 }
 
-/// A contact, event, address book or calendar id qualified with a shared
-/// account this session no longer holds. The share was revoked or not
-/// granted at open, so to an Outlook user the item is gone: a scoped
-/// `NotFound`, answered locally (`AbsenceEvidence::Local`). Sending the qualified id to the primary
-/// account would make the user's own account part of an operation on a
-/// colleague's item.
+/// A contact, event, address book or calendar id with no usable route in
+/// this session; see [`no_route`].
 #[must_use]
 pub(crate) fn pim_departed(
     operation: AccountOperation,
@@ -810,7 +776,44 @@ pub(crate) fn pim_departed(
     id: &str,
     scope: ErrorScope,
 ) -> AccountError {
+    no_route(operation, what, id, scope)
+}
+
+/// An id this session has no usable route to: its account is not in the
+/// session with the needed capability (a revoked share, a withdrawn family),
+/// or it names no account at all (an id minted before every JMAP id carried
+/// its owner). To an Outlook user the item is gone from here: a scoped
+/// `NotFound`, answered locally (`AbsenceEvidence::Local`), never by sending
+/// the id to some other account where a same-id object could answer. Local
+/// evidence is not server-confirmed absence, so no mutation lane reads it
+/// as a vanished target to skip.
+#[must_use]
+pub(crate) fn no_route(
+    operation: AccountOperation,
+    what: ResourceKind,
+    id: &str,
+    scope: ErrorScope,
+) -> AccountError {
     local_not_found(operation, what, id, scope)
+}
+
+/// [`no_route`] for an id with no error scope of its own: a blob (reported
+/// against the message content it belongs to) or an identity.
+#[must_use]
+pub(crate) fn no_route_unscoped(
+    operation: AccountOperation,
+    what: ResourceKind,
+    id: &str,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+        what,
+        id: Some(id.to_string()),
+        evidence: AbsenceEvidence::Local,
+    }))
+    .context(ERROR_CONTEXT)
+    .operation(operation)
+    .try_build()
+    .expect("valid account error classification")
 }
 
 /// A scoped `NotFound` this client concluded itself (`AbsenceEvidence::Local`)

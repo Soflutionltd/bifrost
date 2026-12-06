@@ -1255,7 +1255,7 @@ mod tests {
         assert_eq!(
             error.scope(),
             Some(&bifrost_types::ErrorScope::Contact {
-                id: ContactId("c1".into()),
+                id: ContactId(crate::sync::foreign::encode_object("primary", "c1")),
             })
         );
     }
@@ -1578,7 +1578,12 @@ mod tests {
         let created = create(transport.route(), ContactCreate::default())
             .await
             .expect("a usable created id");
-        assert_eq!(created.id(), Some(&ContactId("card-1".into())));
+        assert_eq!(
+            created.id(),
+            Some(&ContactId(crate::sync::foreign::encode_object(
+                "primary", "card-1"
+            )))
+        );
         assert!(created.warnings().is_empty());
     }
 
@@ -1623,9 +1628,12 @@ mod tests {
                     .expected_jmap_state("primary", AccountOperation::EventUpdate)
                     .is_err()
             );
+            // The account door strips the read's owner-qualified id before
+            // these route-level operations see it.
+            let native = ContactId(crate::sync::foreign::native_object(&card.id.0).to_owned());
             update(
                 transport.route(),
-                card.id.clone(),
+                native.clone(),
                 ContactPatch {
                     expected_version: Some(version.clone()),
                     ..Default::default()
@@ -1633,7 +1641,7 @@ mod tests {
             )
             .await
             .unwrap();
-            delete_if_version(transport.route(), card.id, Some(version))
+            delete_if_version(transport.route(), native, Some(version))
                 .await
                 .unwrap();
         }
@@ -1786,7 +1794,12 @@ mod tests {
             }
         }
 
-        assert_eq!(seen, vec!["c0", "c1", "c2", "c3"], "walk saw {seen:?}");
+        let q = |native| crate::sync::foreign::encode_object("primary", native);
+        assert_eq!(
+            seen,
+            vec![q("c0"), q("c1"), q("c2"), q("c3")],
+            "walk saw {seen:?}"
+        );
 
         let queries = transport.queries();
         assert_eq!(queries.len(), 2, "expected two pages");

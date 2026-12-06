@@ -17,6 +17,16 @@ fn time(value: &str) -> EventTime {
     EventTime::from_observed(value.to_string(), None)
 }
 
+/// An id of the `primary` test account as every door mints it.
+fn pq(native: &str) -> String {
+    crate::sync::foreign::encode_object("primary", native)
+}
+
+/// The native id the account door strips a read's qualified id to.
+fn native(id: &EventId) -> EventId {
+    EventId(crate::sync::foreign::native_object(&id.0).to_owned())
+}
+
 /// Answers `CalendarEvent/query` with a fixed id list and total, and
 /// `CalendarEvent/get` with events in calendar `other`. A query carrying an
 /// `inCalendar` condition for any other calendar matches nothing, as a
@@ -165,7 +175,7 @@ async fn single_event_reads_correlate_identity_and_reject_unanswered_ids() {
         assert_eq!(
             error.scope(),
             Some(&bifrost_types::ErrorScope::Event {
-                id: EventId("absent".into()),
+                id: EventId(pq("absent")),
             })
         );
         assert_eq!(error.operation(), Some(operation));
@@ -220,7 +230,7 @@ async fn read_minted_event_versions_round_trip_through_writes() {
         );
         update(
             transport.account(),
-            event.id.clone(),
+            native(&event.id),
             EventPatch {
                 expected_version: Some(version.clone()),
                 ..Default::default()
@@ -228,12 +238,16 @@ async fn read_minted_event_versions_round_trip_through_writes() {
         )
         .await
         .unwrap();
-        delete_if_version(transport.account(), event.id.clone(), Some(version.clone()))
-            .await
-            .unwrap();
+        delete_if_version(
+            transport.account(),
+            native(&event.id),
+            Some(version.clone()),
+        )
+        .await
+        .unwrap();
         rsvp_if_version(
             transport.account(),
-            event.id,
+            native(&event.id),
             RsvpStatus::Accepted,
             Some(version),
         )
@@ -501,7 +515,7 @@ async fn a_created_event_without_a_usable_id_is_an_unidentified_success() {
     let created = call(json!({"c0": {"id": "event-1"}}))
         .await
         .expect("a usable created id");
-    assert_eq!(created.id(), Some(&EventId("event-1".into())));
+    assert_eq!(created.id(), Some(&EventId(pq("event-1"))));
 }
 
 #[tokio::test]
@@ -1509,7 +1523,11 @@ async fn an_unmoved_result_set_pages_through_every_event_once() {
         }
     }
 
-    assert_eq!(seen, vec!["e0", "e1", "e2", "e3"], "walk saw {seen:?}");
+    assert_eq!(
+        seen,
+        vec![pq("e0"), pq("e1"), pq("e2"), pq("e3")],
+        "walk saw {seen:?}"
+    );
 
     let queries = transport.queries();
     assert_eq!(queries.len(), 2, "expected two pages");
@@ -2533,7 +2551,7 @@ async fn an_occurrence_id_reads_through_its_master() {
     )
     .await
     .expect("the occurrence reads");
-    assert_eq!(read.id.0, "e1#2026-06-08T09:00:00");
+    assert_eq!(read.id.0, pq("e1#2026-06-08T09:00:00"));
     assert_eq!(read.title.as_deref(), Some("Swapped"));
     assert!(read.version.is_some());
     let (_, sent) = &transport.calls()[0];
@@ -2553,7 +2571,7 @@ async fn an_occurrence_id_reads_through_its_master() {
     assert_eq!(
         missing.scope(),
         Some(&bifrost_types::ErrorScope::Event {
-            id: EventId("e1#2026-06-15T09:00:00".into())
+            id: EventId(pq("e1#2026-06-15T09:00:00"))
         })
     );
 }
@@ -2588,7 +2606,9 @@ async fn writes_to_an_occurrence_id_are_refused_before_io() {
         assert_eq!(*error.kind(), AccountErrorKind::Unsupported(operation));
         assert_eq!(
             error.scope(),
-            Some(&bifrost_types::ErrorScope::Event { id: id() })
+            Some(&bifrost_types::ErrorScope::Event {
+                id: EventId(pq(&id().0))
+            })
         );
     }
     assert!(transport.calls().is_empty());

@@ -47,7 +47,13 @@ pub(crate) struct Slot<C: Capability = capability::Mail> {
     pub(crate) email_states: StateCache,
     pub(crate) scopes: Vec<(CursorScope, OpaqueChangeState)>,
     pub(crate) submission: bool,
+    /// Not the primary Mail account: its items carry the owner annotation
+    /// and its containers the shared namespace.
     shared: bool,
+    /// A seeded share: part of sync discovery (cursor scope, owner
+    /// membership, push, send-as). A slot that is only reachable for object
+    /// routing is not.
+    discovered: bool,
 }
 
 impl<C: Capability> Clone for Slot<C> {
@@ -59,6 +65,7 @@ impl<C: Capability> Clone for Slot<C> {
             scopes: self.scopes.clone(),
             submission: self.submission,
             shared: self.shared,
+            discovered: self.discovered,
         }
     }
 }
@@ -72,6 +79,7 @@ impl<C: Capability> Slot<C> {
             scopes: Vec::new(),
             submission: false,
             shared: false,
+            discovered: false,
         }
     }
 
@@ -88,6 +96,7 @@ impl<C: Capability> Slot<C> {
             .is_some_and(|primary| primary.id() != mail.id());
         let mut slot = Self::from_mail(mail, limits);
         slot.shared = shared;
+        slot.discovered = shared;
         slot
     }
 
@@ -100,6 +109,7 @@ impl<C: Capability> Slot<C> {
             scopes: self.scopes.clone(),
             submission: self.submission,
             shared: self.shared,
+            discovered: self.discovered,
         })
     }
 
@@ -125,40 +135,44 @@ impl<C: Capability> Slot<C> {
         self
     }
 
-    pub(crate) fn owner(&self) -> Owner<'_> {
-        if self.shared {
-            Owner::Shared(self.mail.id_str())
-        } else {
-            Owner::Primary
-        }
+    /// Whether this is an account other than the primary Mail account. It
+    /// decides presentation (owner annotation, shared namespace), never the
+    /// id encoding: every account's ids are qualified alike.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared
     }
 
+    /// The consumer form of a native id this account returned.
     pub(crate) fn public_id(&self, native: &str) -> String {
-        JmapRef::encode(self.owner(), native)
+        JmapRef::encode(self.id_str(), native)
     }
 
-    /// Legacy bare draft and scheduled handles already used a fixed family.
-    /// A qualified handle must name the selected account so an Outlook user
-    /// cannot act on a different object with a colliding native id.
+    /// The native id of a handle the caller says belongs to this account.
+    /// Doors route a handle by its declared owner before they get here, so a
+    /// handle naming another account or none is refused rather than guessed:
+    /// an Outlook user must never act on a different object that happens to
+    /// share the native id.
     pub(crate) fn family_wire<'a>(
         &self,
         raw: &'a str,
         op: AccountOperation,
     ) -> Result<&'a str, AccountError> {
         let parsed = JmapRef::parse(raw);
-        if let Owner::Shared(owner) = parsed.owner
-            && owner != self.id_str()
-        {
-            return Err(super::error::request_malformed(
+        match parsed.owner {
+            Owner::Account(owner) if owner == self.id_str() => Ok(parsed.native),
+            Owner::Account(_) => Err(super::error::request_malformed(
                 op,
                 "handle belongs to another JMAP account",
-            ));
+            )),
+            Owner::Legacy => Err(super::error::request_malformed(
+                op,
+                "handle names no JMAP account; it predates owner-qualified ids",
+            )),
         }
-        Ok(parsed.native)
     }
 
     pub(crate) fn wire<'a>(&self, raw: &'a str) -> &'a str {
-        JmapRef::parse(raw).wire(self.owner())
+        JmapRef::parse(raw).wire(self.id_str())
     }
 }
 
@@ -192,8 +206,10 @@ impl Families {
     }
 }
 
-/// The only owner lookup. Departed is deliberately distinct from Primary:
-/// scope and search doors refuse it, object doors preserve the literal id.
+/// The only owner lookup. Departed means this session has no usable route to
+/// the declared owner (not in the session, the capability withdrawn, or a
+/// legacy id naming no account at all); every door refuses it before I/O and
+/// never sends it to another account.
 pub(crate) enum Route<'a> {
     Primary(&'a Slot),
     Shared(&'a Slot),
@@ -214,21 +230,43 @@ impl<'a> Route<'a> {
 /// lexical order. Independent of Mail: a calendar-only share has no Mail
 /// slot, and an account that is a Mail share may still be this family's
 /// primary. The owner role is assigned here, by membership, and nowhere else.
+///
+/// `others` are the session's remaining accounts serving the family (a
+/// personal account that is not the family primary, such as a primary
+/// demoted since an earlier open). They are routable, so an id minted in
+/// them still reaches them, but they are not colleagues: no listing unions
+/// them.
 pub(crate) struct PimShares<C: Capability> {
     accounts: BTreeMap<AccountKey, Account<C>>,
+    others: BTreeMap<AccountKey, Account<C>>,
 }
 
 impl<C: Capability> Default for PimShares<C> {
     fn default() -> Self {
         Self {
             accounts: BTreeMap::new(),
+            others: BTreeMap::new(),
         }
     }
 }
 
 impl<C: Capability> PimShares<C> {
+    // A build with neither PIM feature discovers no PIM accounts.
+    #[cfg_attr(
+        not(any(feature = "contacts", feature = "calendars")),
+        allow(dead_code)
+    )]
     pub(crate) fn insert(&mut self, account: Account<C>) {
         self.accounts
+            .insert(AccountKey(account.id().clone()), account);
+    }
+
+    #[cfg_attr(
+        not(any(feature = "contacts", feature = "calendars")),
+        allow(dead_code)
+    )]
+    pub(crate) fn insert_other(&mut self, account: Account<C>) {
+        self.others
             .insert(AccountKey(account.id().clone()), account);
     }
 
@@ -236,19 +274,32 @@ impl<C: Capability> PimShares<C> {
         self.accounts.get(id)
     }
 
+    pub(crate) fn other(&self, id: &str) -> Option<&Account<C>> {
+        self.others.get(id)
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Account<C>> {
         self.accounts.values()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.accounts.is_empty()
+        self.accounts.is_empty() && self.others.is_empty()
+    }
+
+    /// Whether any colleague shares this family (what capabilities advertise).
+    pub(crate) fn has_shares(&self) -> bool {
+        !self.accounts.is_empty()
     }
 }
 
 pub(crate) struct Registry {
     pub(crate) primary: Slot,
+    /// Every non-primary Mail account this session can address: seeded
+    /// shares (`discovered`) and accounts that are only reachable for object
+    /// routing (a share whose open-time probe failed, a separate Submission
+    /// account, a personal account that is no longer primary). Sync
+    /// discovery reads only the seeded ones.
     accounts: BTreeMap<AccountKey, Slot>,
-    submission_mail: Option<Slot>,
     pub(crate) families: Families,
     pub(crate) shared_contacts: PimShares<capability::Contacts>,
     pub(crate) shared_calendars: PimShares<capability::Calendars>,
@@ -259,7 +310,6 @@ impl Registry {
         Self {
             primary,
             accounts: BTreeMap::new(),
-            submission_mail: None,
             families: Families::default(),
             shared_contacts: PimShares::default(),
             shared_calendars: PimShares::default(),
@@ -268,20 +318,37 @@ impl Registry {
 
     pub(crate) fn insert_shared(&mut self, mut slot: Slot) {
         slot.shared = true;
+        slot.discovered = true;
         self.accounts
             .insert(AccountKey(slot.mail.id().clone()), slot);
     }
 
+    /// Make a non-primary Mail account routable for objects without adding
+    /// it to sync discovery. An id minted in an account the session still
+    /// serves reaches that account; whether the request then succeeds is the
+    /// server's answer, not a local guess. A seeded share already present
+    /// keeps its slot.
+    pub(crate) fn insert_reachable(&mut self, mut slot: Slot) {
+        if slot.id() == self.primary.id() {
+            return;
+        }
+        slot.shared = true;
+        slot.discovered = false;
+        self.accounts
+            .entry(AccountKey(slot.mail.id().clone()))
+            .or_insert(slot);
+    }
+
     pub(crate) fn install_submission(&mut self, handle: Account<capability::Submission>) {
         let mut slot = self.install_family(handle);
-        self.submission_mail = if slot.id() != self.primary.id() && !slot.shared {
+        if slot.id() != self.primary.id() {
             slot.shared = true;
             // Outlook users opening their submitted message expect the
             // sending account, even when it has no discovered sync scope.
-            slot.view::<capability::Mail>().ok()
-        } else {
-            None
-        };
+            if let Ok(mail) = slot.view::<capability::Mail>() {
+                self.insert_reachable(mail);
+            }
+        }
         self.families.submission = Some(slot);
     }
 
@@ -294,6 +361,7 @@ impl Registry {
             slot.email_states = existing.email_states.clone();
             slot.scopes = existing.scopes.clone();
             slot.shared = existing.shared;
+            slot.discovered = existing.discovered;
         } else if let Some(states) = self.families.states(slot.id()) {
             slot.email_states = states;
         }
@@ -315,52 +383,59 @@ impl Registry {
         family.as_ref()
     }
 
+    /// The seeded shares: sync discovery's view of the registry.
     pub(crate) fn shared(&self) -> impl Iterator<Item = (&AccountId, &Slot)> {
         self.accounts
             .iter()
-            .filter(|(_, slot)| slot.shared)
+            .filter(|(_, slot)| slot.discovered)
             .map(|(key, slot)| (&key.0, slot))
     }
 
     pub(crate) fn shared_slot(&self, id: &str) -> Option<&Slot> {
-        self.accounts.get(id).filter(|slot| slot.shared)
+        self.accounts.get(id).filter(|slot| slot.discovered)
     }
 
+    /// Any non-primary Mail account this session can address.
     pub(crate) fn qualified_slot(&self, id: &str) -> Option<&Slot> {
-        self.shared_slot(id).or_else(|| {
-            self.submission_mail
-                .as_ref()
-                .filter(|slot| slot.id_str() == id)
-        })
+        self.accounts.get(id)
     }
 
+    /// Object routing: the declared owner's slot, primary or not. A legacy
+    /// id, or an owner with no usable route, is Departed.
     pub(crate) fn route(&self, id: JmapRef<'_>) -> Route<'_> {
         match id.owner {
-            Owner::Primary => Route::Primary(&self.primary),
-            Owner::Shared(owner) => self
-                .qualified_slot(owner)
+            Owner::Legacy => Route::Departed,
+            Owner::Account(owner) => self.route_account(owner),
+        }
+    }
+
+    /// The slot for a declared owner accountId.
+    pub(crate) fn route_account(&self, owner: &str) -> Route<'_> {
+        if owner == self.primary.id_str() {
+            return Route::Primary(&self.primary);
+        }
+        self.qualified_slot(owner)
+            .map_or(Route::Departed, Route::Shared)
+    }
+
+    /// Scope routing reads only the seeded shares. A `Folder` scope naming
+    /// the primary (a share promoted since its cursor was stored) is
+    /// Departed, so the primary's `Email/changes` is never driven by two
+    /// scopes at once: its own cursor is the `Type(Email)` scope.
+    pub(crate) fn route_owner(&self, owner: Owner<'_>) -> Route<'_> {
+        match owner {
+            Owner::Legacy => Route::Departed,
+            Owner::Account(owner) => self
+                .shared_slot(owner)
                 .map_or(Route::Departed, Route::Shared),
         }
     }
 
-    pub(crate) fn route_owner(&self, owner: Owner<'_>) -> Route<'_> {
-        match owner {
-            Owner::Primary => Route::Primary(&self.primary),
-            Owner::Shared(owner) => match self.shared_slot(owner) {
-                Some(slot) => Route::Shared(slot),
-                None => Route::Departed,
-            },
-        }
-    }
-
-    /// Object lookup's departed policy: keep the complete consumer id on the
-    /// primary wire. An Outlook user must never see a colliding primary item
-    /// as the vanished shared item.
-    pub(crate) fn object(&self, raw: &str) -> &Slot {
-        match self.route(JmapRef::parse(raw)) {
-            Route::Primary(slot) | Route::Shared(slot) => slot,
-            Route::Departed => &self.primary,
-        }
+    /// The slot that owns an object id, or `None` when this session has no
+    /// usable route to it. The caller refuses `None` locally: sending the id
+    /// to any other account could resolve a colliding object there.
+    pub(crate) fn object(&self, raw: &str) -> Option<&Slot> {
+        self.route(JmapRef::parse(raw)).reachable()
     }
 
     pub(crate) fn scope(&self, scope: &CursorScope) -> Route<'_> {
@@ -425,6 +500,7 @@ impl Registry {
     ) -> Self {
         let mut primary = primary.into();
         primary.shared = false;
+        primary.discovered = false;
         let mut registry = Self::new(primary);
         for handle in shared.values() {
             registry.insert_shared(handle.clone().into());
@@ -478,23 +554,24 @@ pub(crate) fn test_registry(primary: &str, scopes: &[CursorScope]) -> Registry {
         if scopes.contains(&scope) {
             registry.primary.scopes.push((
                 scope.clone(),
-                super::state::encode_for_scope(&scope, "s1".to_owned()).unwrap(),
+                super::state::encode_for_scope(&scope, primary, "s1".to_owned()).unwrap(),
             ));
         }
     }
     for scope in scopes {
         if let CursorScope::Folder(folder) = scope {
             let parsed = JmapRef::parse(&folder.0);
-            if let Owner::Shared(owner) = parsed.owner {
+            if let Owner::Account(owner) = parsed.owner {
                 let key = AccountKey(AccountId::new(owner));
                 let slot = registry.accounts.entry(key).or_insert_with(|| {
                     let mut slot = Slot::new(client.clone(), owner);
                     slot.shared = true;
+                    slot.discovered = true;
                     slot
                 });
                 slot.scopes.push((
                     scope.clone(),
-                    super::state::encode_for_scope(scope, "s1".to_owned()).unwrap(),
+                    super::state::encode_for_scope(scope, owner, "s1".to_owned()).unwrap(),
                 ));
             }
         }
@@ -562,20 +639,25 @@ mod tests {
         );
     }
     #[test]
-    fn object_and_scope_routes_distinguish_departed_from_primary() {
+    fn object_and_scope_routes_follow_the_declared_owner() {
         let registry = test_registry("primary", &[scope("shared")]);
         for native in ["M1", "T1", "B1", "inbox", ""] {
             let raw = foreign::encode_object("shared", native);
-            let slot = registry.object(&raw);
+            let slot = registry.object(&raw).expect("held share");
             assert_eq!(slot.id_str(), "shared");
             assert_eq!(slot.wire(&raw), native);
-            assert_eq!(registry.object(native).id_str(), "primary");
+            let own = foreign::encode_object("primary", native);
+            let slot = registry.object(&own).expect("primary");
+            assert_eq!(slot.id_str(), "primary");
+            assert_eq!(slot.wire(&own), native);
+            // An unqualified id names no account: it is never the primary's.
+            assert!(registry.object(native).is_none());
             let departed = foreign::encode_object("gone", native);
             assert!(matches!(
                 registry.route(JmapRef::parse(&departed)),
                 Route::Departed
             ));
-            assert_eq!(registry.object(&departed).wire(&departed), departed);
+            assert!(registry.object(&departed).is_none());
         }
         assert!(matches!(registry.scope(&scope("shared")), Route::Shared(_)));
         assert!(matches!(registry.scope(&scope("gone")), Route::Departed));
@@ -585,23 +667,40 @@ mod tests {
         ));
         assert!(matches!(
             registry.scope(&CursorScope::Folder(FolderId("bare".into()))),
-            Route::Primary(_)
+            Route::Departed
         ));
         assert_eq!(registry.push_scope("shared"), Some(&scope("shared")));
         assert_eq!(registry.push_scope("gone"), None);
     }
+
+    /// BITES the share-only scope routing: a `Folder` scope naming the
+    /// primary (a share since promoted) must not drive the primary's
+    /// `Email/changes` beside its `Type(Email)` cursor.
     #[test]
-    fn primary_qualification_is_never_stripped() {
+    fn a_folder_scope_naming_the_primary_is_departed() {
         let registry = test_registry("primary", &[scope("shared")]);
-        let qualified = foreign::encode_object("primary", "M1");
-        assert!(matches!(
-            registry.route(JmapRef::parse(&qualified)),
-            Route::Departed
+        assert!(matches!(registry.scope(&scope("primary")), Route::Departed));
+    }
+
+    /// An account reachable only for object routing routes objects but
+    /// joins no sync discovery.
+    #[test]
+    fn a_reachable_account_routes_objects_without_joining_discovery() {
+        let mut registry = test_registry("primary", &[scope("shared")]);
+        let client = registry.primary.client().clone();
+        registry.insert_reachable(Slot::from_mail(
+            Account::new(client, "former"),
+            registry.primary.limits,
         ));
-        assert_eq!(registry.object(&qualified).wire(&qualified), qualified);
+        let id = foreign::encode_object("former", "M1");
+        let slot = registry.object(&id).expect("reachable");
+        assert_eq!(slot.id_str(), "former");
+        assert!(slot.is_shared());
+        assert!(matches!(registry.scope(&scope("former")), Route::Departed));
+        assert_eq!(registry.shared().count(), 1);
         assert_eq!(
-            registry.shared_slot("shared").unwrap().wire(&qualified),
-            qualified
+            registry.memberships(),
+            vec![MembershipScope::Owner(PrincipalId("shared".into()))]
         );
     }
     #[tokio::test]

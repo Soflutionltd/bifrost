@@ -502,6 +502,14 @@ pub(crate) fn send_message(
         // property, so every send resolves one, and the From it submits
         // with, from a single Identity/get of the submission account, once
         // the request has passed every local check.
+        // A selected identity must name the sending account; one that does
+        // not is refused before any read, including the delegate lookup
+        // below, whose failure would otherwise mask the local refusal.
+        let selected = request
+            .identity
+            .as_ref()
+            .map(|id| super::settings::selected_identity_native(&mail, id, AccountOperation::Send))
+            .transpose()?;
         let personal_hints = personal_hints
             .iter()
             .map(String::as_str)
@@ -520,7 +528,6 @@ pub(crate) fn send_message(
             ),
             None => (AuthorRule::Keep, &personal_hints, None),
         };
-        let selected = request.identity.as_ref().map(|id| id.0.as_str());
         let listing = sending_identities(&mail, AccountOperation::Send, selected).await?;
         let (identity, from) =
             resolve_compose_identity(&listing, selected, request.from.take(), rule, hints)

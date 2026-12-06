@@ -58,14 +58,10 @@ pub(crate) fn set_keyword(
     Box::pin(async move {
         let keyword = crate::email::keyword::Keyword::parse(keyword.as_str())
             .map_err(to_acct_err(AccountOperation::SetKeyword))?;
-        // IDs resolved on the primary fallback remain literal. Qualifying
-        // them with a departed or primary declaration would duplicate the
-        // prefix and give an Outlook user an unroutable reconciliation target.
-        let owner = mail.owner().shared().map(str::to_owned);
         let ids = resolve_target(&mail, target, AccountOperation::SetKeyword).await?;
         let batch_size =
             crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
-        let mut progress = SetProgress::default().with_owner(owner);
+        let mut progress = SetProgress::default().with_owner(mail.id_str());
         for chunk in ids.chunks(batch_size) {
             let keyword_for_set = keyword.clone();
             let ids_for_set = chunk.to_vec();
@@ -126,9 +122,11 @@ pub(super) fn importance_sets_important_keyword(level: Importance) -> bool {
     matches!(level, Importance::High)
 }
 
+/// Progress is collected in wire ids and reported in the consumer ids
+/// reads return, qualified with `owner`, the account the writes went to.
 #[derive(Default)]
 pub(super) struct SetProgress {
-    pub(super) owner: Option<String>,
+    pub(super) owner: String,
     pub(super) committed: Vec<EmailId>,
     failed: Vec<FailedSet>,
     pub(super) after_chunk: Option<AccountError>,
@@ -139,9 +137,16 @@ struct FailedSet {
     pub(super) error: AccountError,
 }
 impl SetProgress {
-    pub(super) fn with_owner(mut self, owner: Option<String>) -> Self {
-        self.owner = owner;
+    pub(super) fn with_owner(mut self, owner: &str) -> Self {
+        owner.clone_into(&mut self.owner);
         self
+    }
+
+    fn public(&self, id: &EmailId) -> ObjectId {
+        ObjectId(crate::sync::foreign::encode_object(
+            &self.owner,
+            id.as_str(),
+        ))
     }
     pub(super) fn is_failed(&self) -> bool {
         !self.failed.is_empty() || self.after_chunk.is_some()
@@ -172,14 +177,8 @@ impl SetProgress {
             &result,
             Err(crate::Error::IdUnanswered { .. } | crate::Error::IdContradicted { .. })
         );
-        let outcome = crate::sync::mail_set::classify_set_response(
-            result.map(|_| ()),
-            ObjectId(self.owner.as_deref().map_or_else(
-                || id.as_str().to_owned(),
-                |owner| crate::sync::foreign::encode_object(owner, id.as_str()),
-            )),
-            op,
-        );
+        let outcome =
+            crate::sync::mail_set::classify_set_response(result.map(|_| ()), self.public(id), op);
         match outcome {
             bifrost_types::ItemOutcome::Succeeded(success) => {
                 if matches!(success.output, bifrost_types::MutationSuccess::Applied) {
@@ -212,9 +211,9 @@ impl SetProgress {
     }
 
     pub(super) fn finish(mut self, effect: StepEffect) -> Result<(), AccountError> {
-        // Progress is collected in wire ids, but an Outlook shared-mailbox user
-        // can correlate only the owner-qualified identities returned by reads.
-        let owner = self.owner.as_deref();
+        // Progress is collected in wire ids, but an Outlook user can
+        // correlate only the owner-qualified identities returned by reads.
+        let owner = self.owner.clone();
         let targets = |ids: &[EmailId]| {
             StepTargets::complete(
                 ids.iter()
@@ -222,9 +221,9 @@ impl SetProgress {
                         TargetRef::new(
                             TargetRole::Subject,
                             ErrorScope::Message {
-                                id: ObjectId(owner.map_or_else(
-                                    || id.as_str().to_owned(),
-                                    |owner| crate::sync::foreign::encode_object(owner, id.as_str()),
+                                id: ObjectId(crate::sync::foreign::encode_object(
+                                    &owner,
+                                    id.as_str(),
                                 )),
                             },
                         )
@@ -317,26 +316,16 @@ pub(crate) fn delete_thread(
     current: Option<ContainerId>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        let owner = mail.owner().shared().map(str::to_owned);
         let trash_mailbox =
             role_mailbox(&mail, FolderRole::Trash, AccountOperation::BulkDestroy).await?;
         // `role_mailbox` ran against the account the thread id routed to,
         // so it answered a NATIVE mailbox id in that account. Every other
         // container id crossing this boundary - the caller's `current`, the
-        // ids `containers_list` mints - is owner-qualified for a foreign
-        // account, and `cross_account_container` compares the two owners
-        // before anything is sent. Mint the trash id in the thread's own
-        // namespace so the comparison sees one account, not a bare id that
-        // reads as primary.
-        let trash = match crate::sync::foreign::JmapRef::parse(&thread.0)
-            .owner
-            .shared()
-        {
-            Some(owner) => {
-                ContainerId(crate::sync::foreign::encode_foreign(owner, trash_mailbox.as_str()).0)
-            }
-            None => ContainerId(trash_mailbox.as_str().to_string()),
-        };
+        // ids `containers_list` mints - is owner-qualified, and
+        // `cross_account_container` compares the two owners before anything
+        // is sent. Mint the trash id in the routed account's namespace so
+        // the comparison sees one account.
+        let trash = ContainerId(mail.public_id(trash_mailbox.as_str()));
         // Mailbox ids are opaque and case-sensitive. An Outlook user deleting
         // from another folder expects a move to Trash, never an expunge merely
         // because that folder's id differs from Trash only in case.
@@ -366,7 +355,6 @@ pub(crate) fn delete_thread(
             .await?;
             destroy_thread_emails_if_unchanged(
                 &mail,
-                owner,
                 ids,
                 read_state,
                 AccountOperation::BulkDestroy,
@@ -471,11 +459,11 @@ async fn resolve_thread_emails_in_mailbox(
 
 pub(super) async fn destroy_thread_emails_if_unchanged(
     mail: &MailAccount,
-    owner: Option<String>,
     ids: Vec<EmailId>,
     read_state: Option<crate::core::id::ObjectState<Email>>,
     op: AccountOperation,
 ) -> Result<SetProgress, AccountError> {
+    let owner = mail.id_str();
     if ids.is_empty() {
         return Ok(SetProgress::default().with_owner(owner));
     }
@@ -562,7 +550,7 @@ pub(super) async fn patch_mailbox_membership_of(
     op: AccountOperation,
 ) -> Result<SetProgress, AccountError> {
     if ids.is_empty() {
-        return Ok(SetProgress::default());
+        return Ok(SetProgress::default().with_owner(mail.id_str()));
     }
     // The owner check has established that the container names the
     // same account as the target, so the only work left is stripping the
@@ -570,7 +558,7 @@ pub(super) async fn patch_mailbox_membership_of(
     let mailbox = MailboxId::new(mail.wire(&container.0).to_owned());
     let batch_size =
         crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
-    let mut progress = SetProgress::default().with_owner(mail.owner().shared().map(str::to_owned));
+    let mut progress = SetProgress::default().with_owner(mail.id_str());
     for chunk in ids.chunks(batch_size) {
         let ids_for_set = chunk.to_vec();
         let mailbox_for_set = mailbox.clone();
@@ -609,9 +597,9 @@ async fn resolve_target(
         MutationTarget::Thread(thread) => {
             // Same rule as the `Message` arm above: the account layer has
             // already selected `mail` from the thread id's owner, so strip
-            // the qualification only when it names this exact account. An
-            // unreachable foreign thread id stays literal and the server
-            // reports the honest miss instead of a same-id primary thread.
+            // the qualification only when it names this exact account. The
+            // account layer refuses an unroutable id before it gets here;
+            // anything else stays literal, which names no real thread.
             let wire_id = JmapThreadId::new(mail.wire(&thread.0).to_owned());
             let response = mail
                 .call(
@@ -656,14 +644,15 @@ async fn resolve_target(
 ///
 /// The account layer routes the `Email/set` by the TARGET's owner but takes
 /// the container id as given, and the server resolves both operands inside
-/// that one `accountId`. So a bare (primary) container id addressed to a
-/// foreign account does not fail: it names whatever mailbox that account
-/// holds under the same id, and the message is filed somewhere the caller
-/// never asked for with no error reported. Compare owners before anything is
-/// sent. A thread target declares its owner the same way a message does -
-/// a foreign thread id is owner-qualified in the object namespace, a bare
-/// one is primary - so the two arms are symmetric; other target shapes keep
-/// `resolve_target`'s `Unsupported` classification and are left alone here.
+/// that one `accountId`. So one account's container id addressed to another
+/// account does not fail: it names whatever mailbox that account holds under
+/// the same id, and the message is filed somewhere the caller never asked
+/// for with no error reported. Compare owners before anything is sent. A
+/// thread target declares its owner the same way a message does, so the two
+/// arms are symmetric; other target shapes keep `resolve_target`'s
+/// `Unsupported` classification and are left alone here. A container id
+/// naming no account is refused by name as not found: its owner is unknown,
+/// not another account's.
 ///
 /// `Request(Malformed)` matches bifrost-graph's cross-mailbox `bulk_move`
 /// rejection: the caller asked for something one endpoint cannot express.
@@ -675,23 +664,30 @@ pub(super) fn cross_account_container(
     let (target_id, target_owner) = match target {
         MutationTarget::Message(id) => (
             id.0.as_str(),
-            crate::sync::foreign::JmapRef::parse(&id.0).owner.shared(),
+            crate::sync::foreign::JmapRef::parse(&id.0).owner.account(),
         ),
         MutationTarget::Thread(thread) => (
             thread.0.as_str(),
             crate::sync::foreign::JmapRef::parse(&thread.0)
                 .owner
-                .shared(),
+                .account(),
         ),
         _ => return Ok(()),
     };
-    let container_owner = crate::sync::foreign::JmapRef::parse(&container.0)
-        .owner
-        .shared();
-    if crate::sync::foreign::JmapRef::parse(target_id)
-        .same_owner(crate::sync::foreign::JmapRef::parse(&container.0))
-    {
+    let container_ref = crate::sync::foreign::JmapRef::parse(&container.0);
+    let container_owner = container_ref.owner.account();
+    if crate::sync::foreign::JmapRef::parse(target_id).same_owner(container_ref) {
         return Ok(());
+    }
+    if container_ref.is_legacy() {
+        return Err(crate::sync::error::no_route(
+            op,
+            bifrost_types::ResourceKind::Mailbox,
+            &container.0,
+            ErrorScope::Mailbox {
+                id: container.0.clone().into(),
+            },
+        ));
     }
     Err(crate::sync::error::cross_account_destination(
         op,
@@ -717,9 +713,11 @@ pub(super) async fn destroy_emails(
     })
     .await?;
     for id in &ids_vec {
+        // The error names the consumer's id, qualified with the account the
+        // destroy went to, so it correlates with the handle the caller holds.
         match crate::sync::mail_set::classify_set_response(
             response.destroyed(id),
-            ObjectId(id.as_str().to_owned()),
+            ObjectId(mail.public_id(id.as_str())),
             op,
         ) {
             bifrost_types::ItemOutcome::Succeeded(_) => {}

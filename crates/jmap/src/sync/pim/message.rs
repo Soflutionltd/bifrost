@@ -9,7 +9,7 @@ use crate::thread::{ThreadGet, ThreadId as JmapThreadId};
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AttachmentSource, BlobCapabilities,
     BlobEncoding, BlobHandle, BlobId, HydrationProjection, Importance, MailboxId, MembershipScope,
-    Message, MessageAttachment, ObjectId, PrincipalId, ThreadHydration, ThreadId,
+    Message, MessageAttachment, ObjectId, ThreadHydration, ThreadId,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,8 +19,14 @@ pub(crate) fn thread_hydrate(
     thread: ThreadId,
 ) -> AccountFuture<Result<ThreadHydration, AccountError>> {
     Box::pin(async move {
-        let mail = foreign_mail.object(&thread.0).clone();
-        let owner = mail.owner().shared().map(str::to_owned);
+        let Some(mail) = foreign_mail.object(&thread.0).cloned() else {
+            return Err(crate::sync::error::no_route(
+                AccountOperation::HydrateThread,
+                bifrost_types::ResourceKind::Thread,
+                &thread.0,
+                bifrost_types::ErrorScope::Thread { id: thread.clone() },
+            ));
+        };
         let jmap_thread_id = JmapThreadId::new(mail.wire(&thread.0).to_owned());
         let thread_response = mail
             .call(ThreadGet::new().ids([jmap_thread_id.clone()]).properties([
@@ -112,21 +118,18 @@ pub(crate) fn thread_hydrate(
                     .map_err(answer_error())?,
             };
             let mut message = email_to_message(email, HydrationProjection::Full);
-            // The member ids came off the wire in the foreign account's own
-            // namespace. Handed back bare they would route every follow-on
-            // request (blob download, container join, a per-message
-            // mutation) through the PRIMARY account, so re-qualify them into
-            // the same namespace the foreign inventory and `message_hydrate`
-            // mint.
-            if let Some(account) = owner.as_deref() {
-                qualify_foreign_message_ids(
-                    &mut message.id,
-                    message.thread_id.as_mut(),
-                    &mut message.memberships,
-                    &mut message.attachments,
-                    account,
-                );
-            }
+            // The member ids came off the wire in the owning account's own
+            // namespace. Handed back unqualified they would route no
+            // follow-on request (blob download, container join, a
+            // per-message mutation), so qualify them into the same
+            // namespace inventory and `message_hydrate` mint.
+            qualify_message_ids(
+                &mut message.id,
+                message.thread_id.as_mut(),
+                &mut message.memberships,
+                &mut message.attachments,
+                &mail,
+            );
             messages.push(message);
         }
         // The hydration's own id is the id the CALLER submitted, verbatim,
@@ -138,41 +141,39 @@ pub(crate) fn thread_hydrate(
     })
 }
 
-/// Re-qualify a foreign account's `Message` ids with their owning account.
+/// Qualify a `Message`'s ids with the account that returned it.
 ///
-/// `email_to_message` reads the bare native ids off the wire, but every id a
+/// `email_to_message` reads the native ids off the wire, but every id a
 /// consumer hands back to this crate (`open_blob`, `get_stream`, a container
 /// join against `containers_list`) has to be self-routing. Without this the
 /// hydrated message's own id, its container ids, and its attachment blob ids
-/// all come back in the PRIMARY namespace, so the follow-up blob download
-/// 404s against the primary account and the container ids join nothing.
+/// name no account, so no follow-up request can be routed and the container
+/// ids join nothing.
 ///
 /// The `thread_id` is qualified for the same reason, and it is the
 /// sharpest one: the consumer hands it back as `thread_hydrate(thread)`
 /// and as `MutationTarget::Thread`, each of which expands it through an
-/// accountId-scoped `Thread/get`. A bare foreign thread id asserts primary
-/// ownership, so on an id collision the write lands on an unrelated
-/// primary thread's messages.
+/// accountId-scoped `Thread/get`. A thread id that does not name its
+/// account could, on an id collision, land a write on an unrelated
+/// thread's messages.
 ///
 /// Pure over the message fields so the qualification is unit-pinnable
 /// without constructing a whole `Message`.
-pub(super) fn qualify_foreign_message_ids(
+pub(super) fn qualify_message_ids(
     id: &mut ObjectId,
     thread_id: Option<&mut ThreadId>,
     memberships: &mut Vec<MembershipScope>,
     attachments: &mut [MessageAttachment],
-    account: &str,
+    mail: &super::MailAccount,
 ) {
+    let account = mail.id_str();
     id.0 = crate::sync::foreign::encode_object(account, &id.0);
     if let Some(thread) = thread_id {
         thread.0 = crate::sync::foreign::encode_object(account, &thread.0);
     }
     // Use inventory's qualifier so typed reads retain the same folder
     // namespace and owner annotation as bulk metadata reads.
-    crate::sync::inventory::qualify_foreign_memberships(
-        memberships,
-        &PrincipalId(account.to_owned()),
-    );
+    crate::sync::inventory::qualify_memberships(memberships, account, mail.is_shared());
     for attachment in attachments {
         if let AttachmentSource::Blob(blob) = &mut attachment.source {
             blob.id = BlobId(crate::sync::foreign::encode_object(account, &blob.id.0));
@@ -193,8 +194,16 @@ pub(crate) fn message_hydrate(
         // object that happens to share the native id. `get_stream` already
         // routed per id; this one-id door did not, and it is the door the
         // engine's `message_hydrate` passthrough funnels into.
-        let mail = foreign_mail.object(&message.0).clone();
-        let owner = mail.owner().shared().map(str::to_owned);
+        let Some(mail) = foreign_mail.object(&message.0).cloned() else {
+            return Err(crate::sync::error::no_route(
+                AccountOperation::HydrateMessage,
+                bifrost_types::ResourceKind::Message,
+                &message.0,
+                bifrost_types::ErrorScope::Message {
+                    id: message.clone(),
+                },
+            ));
+        };
         let wire_id = EmailId::new(mail.wire(&message.0).to_owned());
         let mut get = EmailGet::new()
             .ids([wire_id.clone()])
@@ -237,15 +246,13 @@ pub(crate) fn message_hydrate(
             ));
         };
         let mut hydrated = email_to_message(email, projection);
-        if let Some(account) = owner.as_deref() {
-            qualify_foreign_message_ids(
-                &mut hydrated.id,
-                hydrated.thread_id.as_mut(),
-                &mut hydrated.memberships,
-                &mut hydrated.attachments,
-                account,
-            );
-        }
+        qualify_message_ids(
+            &mut hydrated.id,
+            hydrated.thread_id.as_mut(),
+            &mut hydrated.memberships,
+            &mut hydrated.attachments,
+            &mail,
+        );
         Ok(hydrated)
     })
 }

@@ -45,6 +45,16 @@ pub(crate) fn cursor_scopes(scopes: Vec<CursorScope>) -> AccountStream<SyncEvent
     })
 }
 
+/// A primary mailbox's membership identity: the owner-qualified id, byte
+/// equal to the `Container::native_id` `containers_list` mints and to the
+/// memberships inventory and hydration stamp, so the consumer's join key
+/// never depends on which account was primary when it was minted.
+fn mailbox_scope(account: &str, native: &str) -> MembershipScope {
+    MembershipScope::Mailbox(bifrost_types::MailboxId(
+        super::foreign::encode_foreign(account, native).0,
+    ))
+}
+
 pub(crate) fn memberships(
     mail: MailAccount,
     foreign_owners: Vec<MembershipScope>,
@@ -66,9 +76,7 @@ pub(crate) fn memberships(
                         if id.as_str().is_empty() {
                             None
                         } else {
-                            Some(MembershipScope::Mailbox(bifrost_types::MailboxId(
-                                id.into_string(),
-                            )))
+                            Some(mailbox_scope(mail.id_str(), id.as_str()))
                         }
                     })
                     .collect::<Vec<_>>();
@@ -285,13 +293,11 @@ pub(crate) fn scope_lifecycle(
                         match announced {
                             None => {
                                 yield ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
-                                    MembershipScope::Mailbox(bifrost_types::MailboxId(id)),
+                                    mailbox_scope(mail.id_str(), &id),
                                 ));
                             }
                             Some(old_name) if old_name != name => {
-                                let scope = MembershipScope::Mailbox(
-                                    bifrost_types::MailboxId(id),
-                                );
+                                let scope = mailbox_scope(mail.id_str(), &id);
                                 yield ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Renamed {
                                     old: scope.clone(),
                                     new: scope,
@@ -339,9 +345,7 @@ pub(crate) fn scope_lifecycle(
                             continue;
                         }
                         let known = names.remove(id);
-                        let scope = MembershipScope::Mailbox(
-                            bifrost_types::MailboxId(id.to_string()),
-                        );
+                        let scope = mailbox_scope(mail.id_str(), id);
                         // An id this poller holds no name for - created, or
                         // `updated` but never announced - is a discovery,
                         // exactly as it would be had the get answered it.
@@ -362,9 +366,9 @@ pub(crate) fn scope_lifecycle(
                     for destroyed_id in destroyed {
                         let id = destroyed_id.into_string();
                         drop(names.remove(&id));
-                        yield ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Deleted(MembershipScope::Mailbox(
-                            bifrost_types::MailboxId(id),
-                        )));
+                        yield ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Deleted(
+                            mailbox_scope(mail.id_str(), &id),
+                        ));
                     }
 
                     // Commit only after every follow-up needed to describe
@@ -405,7 +409,7 @@ pub(crate) fn scope_lifecycle(
                             Ok((state, names)) => {
                                 let events = {
                                     let previous = topology.lock().await;
-                                    mailbox_snapshot_diff(&previous.names, &names)
+                                    mailbox_snapshot_diff(mail.id_str(), &previous.names, &names)
                                 };
                                 for event in events {
                                     yield ScopeLifecycleEvent::Lifecycle(event);
@@ -447,6 +451,7 @@ pub(crate) fn scope_lifecycle(
 /// interval have no surviving scope to establish. Sort ids for deterministic
 /// delivery, and do not hold the names lock while yielding to the consumer.
 fn mailbox_snapshot_diff(
+    account: &str,
     previous: &HashMap<String, String>,
     current: &HashMap<String, String>,
 ) -> Vec<ScopeLifecycle> {
@@ -455,7 +460,7 @@ fn mailbox_snapshot_diff(
     ids.dedup();
     ids.into_iter()
         .filter_map(|id| {
-            let scope = MembershipScope::Mailbox(bifrost_types::MailboxId(id.clone()));
+            let scope = mailbox_scope(account, id);
             match (previous.get(id), current.get(id)) {
                 (None, Some(_)) => Some(ScopeLifecycle::Created(scope)),
                 (Some(_), None) => Some(ScopeLifecycle::Deleted(scope)),
@@ -559,6 +564,16 @@ mod tests {
 
     fn recorded(requests: &Recorder) -> Vec<serde_json::Value> {
         crate::test_wire::api_bodies(requests)
+    }
+
+    /// A lifecycle id is the `primary` test account's mailbox, qualified as
+    /// `containers_list` mints it.
+    #[track_caller]
+    fn assert_primary_mailbox(id: &str, native: &str) {
+        assert_eq!(
+            id,
+            super::super::foreign::encode_foreign("primary", native).0
+        );
     }
 
     fn test_session() -> crate::core::session::Session {
@@ -798,14 +813,14 @@ mod tests {
             else {
                 panic!("expected snapshot create for {code}");
             };
-            assert_eq!(id.0, "a-new");
+            assert_primary_mailbox(&id.0, "a-new");
             let Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Deleted(
                 MembershipScope::Mailbox(id),
             ))) = stream.next().await
             else {
                 panic!("expected snapshot delete for {code}");
             };
-            assert_eq!(id.0, "b-gone");
+            assert_primary_mailbox(&id.0, "b-gone");
             let Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Renamed {
                 old,
                 new,
@@ -817,7 +832,9 @@ mod tests {
             };
             assert_eq!(
                 old,
-                MembershipScope::Mailbox(bifrost_types::MailboxId("c-renamed".into()))
+                MembershipScope::Mailbox(bifrost_types::MailboxId(
+                    super::super::foreign::encode_foreign("primary", "c-renamed").0
+                ))
             );
             assert_eq!(new, old);
             assert_eq!((old_name.as_str(), new_name.as_str()), ("Before", "After"));
@@ -833,7 +850,7 @@ mod tests {
             else {
                 panic!("lifecycle did not survive {code}");
             };
-            assert_eq!(id.0, "e-later");
+            assert_primary_mailbox(&id.0, "e-later");
             assert_eq!(
                 states.lock().await.position.clone().as_deref(),
                 Some("mbx-fresh")
@@ -952,7 +969,7 @@ mod tests {
             else {
                 panic!("missing replayed create");
             };
-            assert_eq!(id.0, expected);
+            assert_primary_mailbox(&id.0, expected);
         }
         shutdown.cancel();
         assert!(resumed.next().await.is_none());
@@ -1019,7 +1036,7 @@ mod tests {
             else {
                 panic!("missing replayed rename");
             };
-            assert_eq!(id.0, expected);
+            assert_primary_mailbox(&id.0, expected);
             assert_eq!(old_name, "Old");
         }
         shutdown.cancel();
@@ -1125,7 +1142,7 @@ mod tests {
         match stream.next().await {
             Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
                 MembershipScope::Mailbox(id),
-            ))) => assert_eq!(id.0, "mbx-unknown"),
+            ))) => assert_primary_mailbox(&id.0, "mbx-unknown"),
             other => panic!("expected a discovery, got {other:?}"),
         }
         shutdown.cancel();
@@ -1161,13 +1178,13 @@ mod tests {
         match stream.next().await {
             Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
                 MembershipScope::Mailbox(id),
-            ))) => assert_eq!(id.0, "mbx-ghost"),
+            ))) => assert_primary_mailbox(&id.0, "mbx-ghost"),
             other => panic!("expected the create to be surfaced, got {other:?}"),
         }
         match stream.next().await {
             Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Deleted(
                 MembershipScope::Mailbox(id),
-            ))) => assert_eq!(id.0, "mbx-ghost"),
+            ))) => assert_primary_mailbox(&id.0, "mbx-ghost"),
             other => panic!("expected the deletion that overtook it, got {other:?}"),
         }
         shutdown.cancel();
@@ -1391,7 +1408,7 @@ mod tests {
         match stream.next().await {
             Some(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
                 MembershipScope::Mailbox(id),
-            ))) => assert_eq!(id.0, "mbx-new"),
+            ))) => assert_primary_mailbox(&id.0, "mbx-new"),
             other => panic!("expected the created-mailbox lifecycle event, got {other:?}"),
         }
         // Cancelling before the next pull lets the loop run past its

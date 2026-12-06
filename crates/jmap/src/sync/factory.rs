@@ -27,7 +27,7 @@ use super::account::JmapAccount;
 use super::capabilities;
 use super::foreign;
 use super::push::{PushRouting, ReconnectPolicy, WsState};
-use super::registry::{Registry, Slot};
+use super::registry::{PimShares, Registry, Slot};
 use super::state;
 
 // pub: re-exported through crate::sync for engine AccountFactory registration.
@@ -285,8 +285,8 @@ impl AccountFactory for JmapAccountFactory {
                 sieve: sieve.is_some(),
                 contacts: contacts.is_some(),
                 calendar: calendars.is_some(),
-                shared_contacts: !shared_contacts.is_empty(),
-                shared_calendar: !shared_calendars.is_empty(),
+                shared_contacts: shared_contacts.has_shares(),
+                shared_calendar: shared_calendars.has_shares(),
             };
             let (caps, _) = capabilities::build(&session, support)?;
 
@@ -301,12 +301,8 @@ impl AccountFactory for JmapAccountFactory {
             registry.families.contacts = contacts.map(|handle| registry.install_family(handle));
             registry.families.calendars = calendars.map(|handle| registry.install_family(handle));
             registry.families.max_delayed_send = max_delayed_send;
-            for share in shared_contacts {
-                registry.shared_contacts.insert(share);
-            }
-            for share in shared_calendars {
-                registry.shared_calendars.insert(share);
-            }
+            registry.shared_contacts = shared_contacts;
+            registry.shared_calendars = shared_calendars;
             let registry = Arc::new(registry);
             let shutdown = CancellationToken::new();
             let push_routing = Arc::new(PushRouting::from_registry(Arc::clone(&registry)));
@@ -383,6 +379,7 @@ async fn validate_and_seed(
             CursorScope::Type(ObjectType::Email),
             state::encode_for_scope(
                 &CursorScope::Type(ObjectType::Email),
+                &primary_id,
                 email_state.into_string(),
             )
             .expect("static email scope"),
@@ -391,6 +388,7 @@ async fn validate_and_seed(
             CursorScope::Type(ObjectType::Mailbox),
             state::encode_for_scope(
                 &CursorScope::Type(ObjectType::Mailbox),
+                &primary_id,
                 mailbox_state.clone().into_string(),
             )
             .expect("static mailbox scope"),
@@ -457,12 +455,22 @@ async fn validate_and_seed(
                 registry.insert_shared(slot);
             }
             Err(skip) => {
-                // Leave the share out of this session's surface
+                // Leave the share out of this session's sync surface
                 // and report the omission. Reopen re-reads the
                 // session, so a restored grant or a recovered
                 // server brings the share back.
                 skipped_scopes.push(skip);
             }
+        }
+    }
+    // Object routing is wider than sync discovery: every other session
+    // account serving Mail stays addressable, so an id minted in it - a
+    // share whose probe just failed, a personal account that was primary at
+    // an earlier open - reaches its own account and the server answers for
+    // it, instead of being refused as if the account were gone.
+    for id in reachable_account_ids(&session, &primary_id, <capability::Mail as Capability>::URI) {
+        if let Ok(account) = client.account::<capability::Mail>(JmapAccountId::new(&id)) {
+            registry.insert_reachable(Slot::from_mail(account, limits));
         }
     }
 
@@ -763,6 +771,28 @@ fn foreign_mail_account_ids(
     ids
 }
 
+/// Every session account advertising `uri` other than `primary`, personal or
+/// not, in lexical order: the accounts an owner-qualified id may still name.
+fn reachable_account_ids(
+    session: &crate::core::session::Session,
+    primary: &str,
+    uri: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = session
+        .accounts()
+        .filter(|id| id.as_str() != primary)
+        .filter(|id| {
+            session
+                .account(id)
+                .is_some_and(|account| account.capabilities().any(|cap| cap.as_str() == uri))
+        })
+        .map(ToString::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// Colleague accounts that share one PIM family (address books or
 /// calendars) with this user: non-personal session accounts advertising the
 /// family with a usable account block, other than the family primary.
@@ -770,37 +800,46 @@ fn foreign_mail_account_ids(
 /// sharing a mailbox. Read from the session alone, with no probe: a grant
 /// made after this open surfaces on the next one, and a share revoked since
 /// is answered at its first request (`pim_route`).
+///
+/// Returned as the family's route table: the colleagues, plus the session's
+/// remaining personal accounts serving the family (`PimShares::insert_other`),
+/// which are routable for the ids minted in them but are no colleague's.
 #[cfg(any(feature = "contacts", feature = "calendars"))]
 fn shared_family_accounts<C: Capability>(
     client: &Client,
     primary: Option<&str>,
     usable: impl Fn(&crate::core::session::Account) -> bool,
-) -> Vec<crate::account::Account<C>> {
+) -> PimShares<C> {
     let session = client.session();
-    let mut ids: Vec<String> = session
+    let mut ids: Vec<(String, bool)> = session
         .accounts()
         .filter(|id| Some(id.as_str()) != primary)
-        .filter(|id| {
-            session.account(id).is_some_and(|account| {
-                !account.is_personal()
-                    && account.capabilities().any(|uri| uri.as_str() == C::URI)
-                    && usable(account)
-            })
+        .filter_map(|id| {
+            let account = session.account(id)?;
+            (account.capabilities().any(|uri| uri.as_str() == C::URI) && usable(account))
+                .then(|| (id.to_string(), account.is_personal()))
         })
-        .map(ToString::to_string)
         .collect();
     ids.sort();
     ids.dedup();
-    ids.into_iter()
-        .filter_map(|id| client.account::<C>(id).ok())
-        .collect()
+    let mut shares = PimShares::default();
+    for (id, personal) in ids {
+        if let Ok(account) = client.account::<C>(id) {
+            if personal {
+                shares.insert_other(account);
+            } else {
+                shares.insert(account);
+            }
+        }
+    }
+    shares
 }
 
 #[cfg(feature = "contacts")]
 fn shared_contacts_accounts(
     client: &Client,
     primary: Option<&str>,
-) -> Vec<crate::account::Account<capability::Contacts>> {
+) -> PimShares<capability::Contacts> {
     shared_family_accounts::<capability::Contacts>(client, primary, |account| {
         family_block_is_usable(
             account.contacts_capability_state(),
@@ -815,15 +854,15 @@ fn shared_contacts_accounts(
 fn shared_contacts_accounts(
     _client: &Client,
     _primary: Option<&str>,
-) -> Vec<crate::account::Account<capability::Contacts>> {
-    Vec::new()
+) -> PimShares<capability::Contacts> {
+    PimShares::default()
 }
 
 #[cfg(feature = "calendars")]
 fn shared_calendars_accounts(
     client: &Client,
     primary: Option<&str>,
-) -> Vec<crate::account::Account<capability::Calendars>> {
+) -> PimShares<capability::Calendars> {
     shared_family_accounts::<capability::Calendars>(client, primary, |account| {
         family_block_is_usable(
             account.calendars_capability_state(),
@@ -838,8 +877,8 @@ fn shared_calendars_accounts(
 fn shared_calendars_accounts(
     _client: &Client,
     _primary: Option<&str>,
-) -> Vec<crate::account::Account<capability::Calendars>> {
-    Vec::new()
+) -> PimShares<capability::Calendars> {
+    PimShares::default()
 }
 
 struct ForeignSeed {
@@ -871,8 +910,12 @@ fn foreign_seed_slot(
     submission: bool,
 ) -> Slot {
     let scope = CursorScope::Folder(foreign::encode_foreign_account(mail.id_str()));
-    let encoded = state::encode_for_scope(&scope, seed.email_state.clone().into_string())
-        .expect("foreign account scope is supported");
+    let encoded = state::encode_for_scope(
+        &scope,
+        mail.id_str(),
+        seed.email_state.clone().into_string(),
+    )
+    .expect("foreign account scope is supported");
     let mut slot = Slot::from_mail(mail, limits);
     slot.email_states = super::state_cache::StateCache::seeded(Some(seed.email_state));
     slot.scopes.push((scope, encoded));
@@ -2091,6 +2134,37 @@ mod tests {
         }
     }
 
+    /// Object routing reaches every other session account serving Mail,
+    /// personal or not: a primary demoted since an id was minted still
+    /// answers for it, where sync discovery would leave it out.
+    #[test]
+    fn every_other_mail_account_of_the_session_is_reachable() {
+        let account = |personal: bool, mail: bool| {
+            let capabilities = if mail {
+                json!({"urn:ietf:params:jmap:mail": {}})
+            } else {
+                json!({"urn:ietf:params:jmap:contacts": {}})
+            };
+            json!({"name": "A", "isPersonal": personal, "isReadOnly": false,
+                "accountCapabilities": capabilities})
+        };
+        let session = session_doc(
+            8,
+            100_000,
+            json!({
+                "primary": account(true, true),
+                "former": account(true, true),
+                "share": account(false, true),
+                "cards": account(false, false)
+            }),
+        );
+        assert_eq!(
+            reachable_account_ids(&session, "primary", <capability::Mail as Capability>::URI),
+            ["former", "share"]
+        );
+        assert_eq!(foreign_mail_account_ids(&session, "primary"), ["share"]);
+    }
+
     /// The `discovers_foreign_namespaces_on_rediscovery` capability promises
     /// that a share granted after the last open surfaces at the next
     /// one. The mechanism is that foreign discovery reads only the
@@ -2161,18 +2235,20 @@ mod tests {
             }),
         );
         let client = scripted_client_with_session(session, []);
-        let ids = |shares: Vec<crate::account::Account<capability::Calendars>>| {
+        let ids = |shares: &PimShares<capability::Calendars>| {
             shares
                 .iter()
                 .map(|share| share.id_str().to_owned())
                 .collect::<Vec<_>>()
         };
+        let table = shared_calendars_accounts(&client, Some("primary"));
+        assert_eq!(ids(&table), ["boss", "room"]);
+        // A personal account serving the family is no colleague's share, but
+        // ids minted in it (a primary demoted since) still route to it.
+        assert!(table.get("archive").is_none());
+        assert!(table.other("archive").is_some());
         assert_eq!(
-            ids(shared_calendars_accounts(&client, Some("primary"))),
-            ["boss", "room"]
-        );
-        assert_eq!(
-            ids(shared_calendars_accounts(&client, Some("boss"))),
+            ids(&shared_calendars_accounts(&client, Some("boss"))),
             ["room"],
             "the family primary is never its own share"
         );
@@ -2316,7 +2392,7 @@ mod tests {
                 state::OUTER_CURSOR_ENVELOPE_VERSION,
             ),
         };
-        let (_, seeded_state) = state::decode_cursor(&cursor).expect("seed decodes");
+        let (_, _, seeded_state) = state::decode_cursor(&cursor).expect("seed decodes");
         assert_eq!(
             seeded_state, "email-s",
             "the account scope is seeded from the account's Email state"
@@ -2404,9 +2480,9 @@ mod tests {
 
     /// A full primary walk must not confuse a server-capped short query
     /// page with end-of-inventory. It continues from the consumed query
-    /// position, and primary ids remain bare rather than being qualified.
+    /// position, and primary ids name the primary account like any other.
     #[tokio::test]
-    async fn primary_inventory_continues_after_a_short_page_with_bare_ids() {
+    async fn primary_inventory_continues_after_a_short_page_with_qualified_ids() {
         let client = scripted_client([
             method_reply(vec![json!([
                 "Email/query",
@@ -2457,7 +2533,10 @@ mod tests {
             match stream.next().await {
                 Some(bifrost_types::SyncEvent::Batch(batch)) => {
                     assert_eq!(batch.items.len(), 1);
-                    assert_eq!(batch.items[0].id.0, expected);
+                    assert_eq!(
+                        batch.items[0].id.0,
+                        foreign::encode_object("primary", expected)
+                    );
                 }
                 other => panic!("expected primary inventory batch, got {other:?}"),
             }
@@ -2530,7 +2609,10 @@ mod tests {
             match stream.next().await {
                 Some(bifrost_types::SyncEvent::Batch(batch)) => {
                     assert_eq!(batch.items.len(), 1);
-                    assert_eq!(batch.items[0].id.0, expected);
+                    assert_eq!(
+                        batch.items[0].id.0,
+                        foreign::encode_object("primary", expected)
+                    );
                 }
                 other => panic!("expected an anchored inventory batch, got {other:?}"),
             }
@@ -2971,7 +3053,7 @@ mod tests {
         let foreign_id = ObjectId(foreign::encode_object("shared", "M9"));
         let states = state_map(&[("primary", "primary-state"), ("shared", "shared-state")]);
         let targets = Box::pin(futures::stream::iter([
-            ObjectId("m1".to_string()),
+            ObjectId(foreign::encode_object("primary", "m1")),
             foreign_id.clone(),
         ]));
 
@@ -2986,13 +3068,15 @@ mod tests {
                 states,
             )),
             targets,
-            MembershipScope::Mailbox(bifrost_types::MailboxId("inbox".to_string())),
+            MembershipScope::Mailbox(bifrost_types::MailboxId(
+                foreign::encode_foreign("primary", "inbox").0,
+            )),
         );
 
         match stream.next().await {
             Some(bifrost_types::SyncEvent::Batch(batch)) => match &batch.items[..] {
                 [bifrost_types::ItemOutcome::Succeeded(success)] => {
-                    assert_eq!(success.item.0, "m1");
+                    assert_eq!(success.item.0, foreign::encode_object("primary", "m1"));
                 }
                 other => panic!("expected the primary move to apply, got {other:?}"),
             },
@@ -3115,7 +3199,7 @@ mod tests {
         let error = crate::sync::pim::add_to_container(
             crate::sync::registry::Slot::from_test(shared.clone(), Arc::clone(&states)),
             MutationTarget::Message(foreign_id),
-            ContainerId("inbox".to_string()),
+            ContainerId(foreign::encode_foreign("primary", "inbox").0),
         )
         .await
         .expect_err("a primary container id is not addressable in a shared account");
@@ -3148,9 +3232,9 @@ mod tests {
         let states = state_map(&[("primary", "primary-state"), ("shared", "shared-state")]);
         let targets = Box::pin(futures::stream::iter([
             ObjectId(foreign::encode_object("shared", "M9")),
-            ObjectId("m1".to_string()),
-            ObjectId("m2".to_string()),
-            ObjectId("m3".to_string()),
+            ObjectId(foreign::encode_object("primary", "m1")),
+            ObjectId(foreign::encode_object("primary", "m2")),
+            ObjectId(foreign::encode_object("primary", "m3")),
         ]));
 
         let mut stream = crate::sync::mutation::set_flags(
@@ -3686,7 +3770,8 @@ mod tests {
             .primary_account::<capability::Mail>()
             .expect("primary mail account");
         let scope = CursorScope::Type(ObjectType::Email);
-        let mut cursor = state::cursor_for_scope(scope.clone(), "s1").expect("scope encodes");
+        let mut cursor =
+            state::cursor_for_scope(scope.clone(), "primary", "s1").expect("scope encodes");
         cursor.server_state.envelope_version = bifrost_types::PayloadVersion::new(1);
 
         let mut stream = crate::sync::changes::stream(
@@ -3746,12 +3831,12 @@ mod tests {
 
         // Wrong protocol tag on the envelope.
         let mut foreign_protocol =
-            state::cursor_for_scope(scope.clone(), "s1").expect("scope encodes");
+            state::cursor_for_scope(scope.clone(), "primary", "s1").expect("scope encodes");
         foreign_protocol.server_state.protocol = bifrost_types::ProtocolKind::Gmail;
 
         // Payload scope disagreeing with the ChangeCursor scope.
         let mut scope_mismatch =
-            state::cursor_for_scope(CursorScope::Type(ObjectType::Mailbox), "s1")
+            state::cursor_for_scope(CursorScope::Type(ObjectType::Mailbox), "primary", "s1")
                 .expect("scope encodes");
         scope_mismatch.scope = scope.clone();
 
@@ -3859,10 +3944,11 @@ mod tests {
         assert_eq!(requests[1]["methodCalls"][0][1]["accountId"], "shared");
     }
 
-    /// A bare thread id asserts primary ownership, and that assertion must
-    /// keep holding: registering a share changes nothing for it.
+    /// A thread id naming the primary hydrates against the primary account,
+    /// and its members come back named for it: no owner tag, the personal
+    /// `Mailbox` membership spelling, every id qualified.
     #[tokio::test]
-    async fn a_bare_thread_id_still_hydrates_against_the_primary_account() {
+    async fn a_primary_thread_id_hydrates_against_the_primary_account() {
         let client = scripted_client([
             thread_get_reply("primary", "T9", &["M9"]),
             thread_email_get_reply("primary", "M9", "T9"),
@@ -3871,36 +3957,60 @@ mod tests {
             .primary_account::<capability::Mail>()
             .expect("primary mail account");
         let shared = JmapMailAccount::new(client.clone(), JmapAccountId::new("shared"));
+        let thread = foreign::encode_object("primary", "T9");
 
         let hydration = crate::sync::pim::thread_hydrate(
             std::sync::Arc::new(crate::sync::registry::Registry::from_test(
                 primary,
                 foreign_map("shared", shared),
             )),
-            bifrost_types::ThreadId("T9".to_string()),
+            bifrost_types::ThreadId(thread.clone()),
         )
         .await
         .expect("the primary answers its own thread");
 
-        assert_eq!(hydration.id.0, "T9");
+        assert_eq!(hydration.id.0, thread);
         let message = &hydration.messages[0];
-        // Nothing is qualified on the primary route: one logical object,
-        // one wire form.
-        assert_eq!(message.id.0, "M9");
+        assert_eq!(message.id.0, foreign::encode_object("primary", "M9"));
         assert_eq!(
             message.thread_id.as_ref().map(|id| id.0.as_str()),
-            Some("T9")
+            Some(thread.as_str())
         );
         assert_eq!(
             message.memberships,
             vec![bifrost_types::MembershipScope::Mailbox(
-                bifrost_types::MailboxId("inbox".into())
+                bifrost_types::MailboxId(foreign::encode_foreign("primary", "inbox").0)
             )]
         );
 
         let requests = requests(&client);
         assert_eq!(requests[0]["methodCalls"][0][1]["accountId"], "primary");
         assert_eq!(requests[0]["methodCalls"][0][1]["ids"][0], "T9");
+    }
+
+    /// BITES the legacy refusal at the thread door: an unqualified thread
+    /// id names no account, so even with a same-id thread in the primary
+    /// it is answered `NotFound` without a request.
+    #[tokio::test]
+    async fn an_unqualified_thread_id_is_refused_without_a_request() {
+        let client = scripted_client([]);
+        let primary = client
+            .primary_account::<capability::Mail>()
+            .expect("primary mail account");
+        let error = crate::sync::pim::thread_hydrate(
+            std::sync::Arc::new(crate::sync::registry::Registry::from_test(
+                primary,
+                Arc::new(HashMap::<crate::core::id::AccountId, JmapMailAccount>::new()),
+            )),
+            bifrost_types::ThreadId("T9".to_string()),
+        )
+        .await
+        .expect_err("an unqualified thread id names no account");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Thread)
+        );
+        assert!(requests(&client).is_empty());
     }
 
     /// `set_keyword` / `set_is_read` / `set_importance` on a thread target
@@ -3947,10 +4057,11 @@ mod tests {
     /// The collision the whole change exists to prevent, pinned at the
     /// wire.
     ///
-    /// A thread id qualified for an account this session no longer holds
-    /// falls back to the primary route - and it must stay LITERAL there.
-    /// Stripped to its bare native id it would be indistinguishable from a
-    /// primary thread id, and the primary `Thread/get` would happily
+    /// The account doors refuse a thread id qualified for an account this
+    /// session no longer holds before any request. This pins the defense
+    /// below them: handed to another account's slot anyway, the id must stay
+    /// LITERAL. Stripped to its native id it would be indistinguishable from
+    /// that account's own thread id, and its `Thread/get` would happily
     /// resolve an unrelated same-id thread whose messages the mutation
     /// then rewrites. What pins it is the id that actually goes on the
     /// wire: the primary account here HOLDS a thread called `T9` (with
@@ -4053,7 +4164,7 @@ mod tests {
                 state_map(&[("shared", "shared-state")]),
             ),
             foreign_thread("shared", "T9"),
-            ContainerId("archive".to_string()),
+            ContainerId(foreign::encode_foreign("primary", "archive").0),
             None,
         )
         .await
@@ -4189,12 +4300,13 @@ mod tests {
             "already-in-Trash must destroy, not move: {set_args}"
         );
     }
+    /// A qualifier naming the primary is the primary's own id: the request
+    /// doors strip it to the native id the primary issued, and never send
+    /// the qualified form on the wire.
     #[tokio::test]
-    async fn primary_qualification_stays_literal_at_mail_request_doors() {
-        // A qualifier naming primary is not a registered share. An Outlook
-        // user must never mutate the bare primary item under that identity.
+    async fn primary_qualified_ids_strip_to_native_at_mail_request_doors() {
         let qualified = foreign::encode_object("primary", "M1");
-        let client = scripted_client([email_set_reply("primary", "s1", "s2", &qualified)]);
+        let client = scripted_client([email_set_reply("primary", "s1", "s2", "M1")]);
         let mail = JmapMailAccount::new(client.clone(), "primary");
         let slot = Slot::from_mail(
             mail,
@@ -4209,14 +4321,14 @@ mod tests {
         .await
         .expect("script acknowledges the submitted identity");
         let calls = requests(&client);
+        assert!(calls[0]["methodCalls"][0][1]["update"].get("M1").is_some());
         assert!(
             calls[0]["methodCalls"][0][1]["update"]
                 .get(&qualified)
-                .is_some()
+                .is_none()
         );
-        assert!(calls[0]["methodCalls"][0][1]["update"].get("M1").is_none());
 
-        let updated = serde_json::Map::from_iter([(qualified.clone(), Value::Null)]);
+        let updated = serde_json::Map::from_iter([("M1".to_owned(), Value::Null)]);
         let client = scripted_client([method_reply(vec![json!([
             "Mailbox/set", {"accountId": "primary", "oldState": "m1", "newState": "m2", "updated": updated}, "s0"
         ])])]);
@@ -4233,12 +4345,12 @@ mod tests {
         .await
         .expect("script acknowledges the submitted container");
         let calls = requests(&client);
+        assert!(calls[0]["methodCalls"][0][1]["update"].get("M1").is_some());
         assert!(
             calls[0]["methodCalls"][0][1]["update"]
                 .get(&qualified)
-                .is_some()
+                .is_none()
         );
-        assert!(calls[0]["methodCalls"][0][1]["update"].get("M1").is_none());
     }
 
     #[tokio::test]

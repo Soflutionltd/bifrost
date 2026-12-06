@@ -52,6 +52,12 @@ const QUOTA: &str = "quota-acct";
 const SIEVE: &str = "sieve-acct";
 const CONTACTS: &str = "contacts-acct";
 const CALENDARS: &str = "cal-acct";
+const SENDER: &str = "sender-acct";
+
+/// An id of the primary account as every door mints it.
+fn pq(native: &str) -> String {
+    crate::sync::foreign::encode_object(PRIMARY, native)
+}
 
 /// Thirty days: wide enough that a send scheduled a day out is inside the
 /// window whatever the wall clock says.
@@ -283,7 +289,12 @@ fn session_doc(families: Families) -> Value {
         CONTACTS: {"name": "Contacts", "isPersonal": true, "isReadOnly": false,
                    "accountCapabilities": {"urn:ietf:params:jmap:contacts": {}}},
         CALENDARS: {"name": "Calendars", "isPersonal": true, "isReadOnly": false,
-                    "accountCapabilities": {"urn:ietf:params:jmap:calendars": {}}}
+                    "accountCapabilities": {"urn:ietf:params:jmap:calendars": {}}},
+        // Serves Submission without Mail, and is no family primary: it can
+        // only be reached through a handle it minted.
+        SENDER: {"name": "Sender", "isPersonal": true, "isReadOnly": false,
+                 "accountCapabilities": {"urn:ietf:params:jmap:submission":
+                    {"maxDelayedSend": 3600, "submissionExtensions": {}}}}
     });
     json!({
         "capabilities": capabilities,
@@ -447,7 +458,7 @@ fn last<'a>(seen: &'a [Seen], door: &str) -> Option<&'a Seen> {
 }
 
 fn target() -> MutationTarget {
-    MutationTarget::Message(ObjectId("m1".to_string()))
+    MutationTarget::Message(ObjectId(pq("m1")))
 }
 
 fn email_row(id: &str) -> Value {
@@ -759,7 +770,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         "add_to_container",
         wire,
         account
-            .add_to_container(target(), ContainerId("inbox".to_string()))
+            .add_to_container(target(), ContainerId(pq("inbox")))
             .await,
     );
     report.check(
@@ -774,7 +785,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         "remove_from_container",
         wire,
         account
-            .remove_from_container(target(), ContainerId("inbox".to_string()))
+            .remove_from_container(target(), ContainerId(pq("inbox")))
             .await,
     );
     report.check(
@@ -847,11 +858,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         "container_rename",
         wire,
         account
-            .container_rename(
-                ContainerId("inbox".to_string()),
-                "Renamed".to_string(),
-                None,
-            )
+            .container_rename(ContainerId(pq("inbox")), "Renamed".to_string(), None)
             .await,
     );
     report.check(
@@ -866,10 +873,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         "container_move",
         wire,
         account
-            .container_move(
-                ContainerId("drafts".to_string()),
-                Some(ContainerId("inbox".to_string())),
-            )
+            .container_move(ContainerId(pq("drafts")), Some(ContainerId(pq("inbox"))))
             .await,
     );
     report.check(
@@ -883,9 +887,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
     let seen = report.judge(
         "container_delete",
         wire,
-        account
-            .container_delete(ContainerId("drafts".to_string()))
-            .await,
+        account.container_delete(ContainerId(pq("drafts"))).await,
     );
     report.check(
         "container_delete",
@@ -967,7 +969,9 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "scheduled_send (cancel)",
         wire,
         account
-            .cancel_scheduled_send(bifrost_types::ScheduledSendHandle("sub-1".to_string()))
+            .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
+                crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
+            ))
             .await,
     );
     check_cancels(report, "scheduled_send (cancel)", &seen);
@@ -997,7 +1001,9 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         wire,
         account
             .reschedule_send(
-                bifrost_types::ScheduledSendHandle("sub-1".to_string()),
+                bifrost_types::ScheduledSendHandle(crate::sync::foreign::encode_object(
+                    PRIMARY, "sub-1",
+                )),
                 far_future().0,
             )
             .await,
@@ -1054,7 +1060,10 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "draft_update",
         wire,
         account
-            .draft_update(DraftHandle("d1".to_string()), patch)
+            .draft_update(
+                DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
+                patch,
+            )
             .await,
     );
 
@@ -1062,7 +1071,11 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     report.judge(
         "draft_discard",
         wire,
-        account.draft_discard(DraftHandle("d1".to_string())).await,
+        account
+            .draft_discard(DraftHandle(crate::sync::foreign::encode_object(
+                PRIMARY, "d1",
+            )))
+            .await,
     );
 
     let draft = ok(
@@ -1091,7 +1104,12 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "draft_send",
         wire,
         account
-            .draft_send(DraftHandle("d1".to_string()), None, None, None)
+            .draft_send(
+                DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
+                None,
+                None,
+                None,
+            )
             .await,
     );
 
@@ -1110,7 +1128,12 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         "scheduled_draft_send",
         wire,
         account
-            .draft_send(DraftHandle("d1".to_string()), None, Some(at), None)
+            .draft_send(
+                DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
+                None,
+                Some(at),
+                None,
+            )
             .await,
     );
     report.check(
@@ -1147,7 +1170,7 @@ async fn mail_reads(account: &dyn bifrost_types::Account, wire: &Wire, report: &
     report.judge(
         "thread_hydrate",
         wire,
-        account.thread_hydrate(ThreadId("t1".to_string())).await,
+        account.thread_hydrate(ThreadId(pq("t1"))).await,
     );
 
     wire.arm(vec![forbidden("Email/get", PRIMARY)]);
@@ -1155,7 +1178,7 @@ async fn mail_reads(account: &dyn bifrost_types::Account, wire: &Wire, report: &
         "message_hydrate",
         wire,
         account
-            .message_hydrate(ObjectId("m1".to_string()), HydrationProjection::Headers)
+            .message_hydrate(ObjectId(pq("m1")), HydrationProjection::Headers)
             .await,
     );
 
@@ -1168,7 +1191,7 @@ async fn mail_reads(account: &dyn bifrost_types::Account, wire: &Wire, report: &
         ),
         forbidden("download", PRIMARY),
     ]);
-    let mut stream = account.open_raw_rfc822(ObjectId("m1".to_string()));
+    let mut stream = account.open_raw_rfc822(ObjectId(pq("m1")));
     let mut outcome: Result<(), AccountError> = Err(AccountError::unsupported(
         bifrost_types::AccountOperation::OpenRawRfc822,
         bifrost_types::Protocol::Jmap,
@@ -1207,7 +1230,10 @@ async fn settings(account: &dyn bifrost_types::Account, wire: &Wire, report: &mu
         "identity_update",
         wire,
         account
-            .identity_update(bifrost_types::IdentityId("ident-1".to_string()), patch)
+            .identity_update(
+                bifrost_types::IdentityId(crate::sync::foreign::encode_object(PRIMARY, "ident-1")),
+                patch,
+            )
             .await,
     );
     report.check(
@@ -1279,7 +1305,7 @@ async fn filters(account: &dyn bifrost_types::Account, wire: &Wire, report: &mut
         wire,
         account
             .filter_update(
-                bifrost_types::ServerFilterId("f1".to_string()),
+                bifrost_types::ServerFilterId(crate::sync::foreign::encode_object(SIEVE, "f1")),
                 bifrost_types::ServerFilterPatch::Script(bifrost_types::FilterScriptPatch {
                     name: Some(Some("renamed".to_string())),
                     body: None,
@@ -1300,7 +1326,9 @@ async fn filters(account: &dyn bifrost_types::Account, wire: &Wire, report: &mut
         "filter_delete",
         wire,
         account
-            .filter_delete(bifrost_types::ServerFilterId("f1".to_string()))
+            .filter_delete(bifrost_types::ServerFilterId(
+                crate::sync::foreign::encode_object(SIEVE, "f1"),
+            ))
             .await,
     );
     report.check(
@@ -1342,7 +1370,11 @@ async fn contact_doors(account: &dyn bifrost_types::Account, wire: &Wire, report
     report.judge(
         "contact_get",
         wire,
-        account.contact_get(ContactId("c1".to_string())).await,
+        account
+            .contact_get(ContactId(crate::sync::foreign::encode_object(
+                CONTACTS, "c1",
+            )))
+            .await,
     );
 
     let create = ContactCreate {
@@ -1361,7 +1393,10 @@ async fn contact_doors(account: &dyn bifrost_types::Account, wire: &Wire, report
         "contact_update",
         wire,
         account
-            .contact_update(ContactId("c1".to_string()), patch)
+            .contact_update(
+                ContactId(crate::sync::foreign::encode_object(CONTACTS, "c1")),
+                patch,
+            )
             .await,
     );
 
@@ -1369,7 +1404,11 @@ async fn contact_doors(account: &dyn bifrost_types::Account, wire: &Wire, report
     report.judge(
         "contact_delete",
         wire,
-        account.contact_delete(ContactId("c1".to_string())).await,
+        account
+            .contact_delete(ContactId(crate::sync::foreign::encode_object(
+                CONTACTS, "c1",
+            )))
+            .await,
     );
 
     wire.arm(vec![forbidden("ContactCard/query", CONTACTS)]);
@@ -1404,7 +1443,7 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
         wire,
         account
             .events_in_range(EventRange {
-                calendar_id: "cal-1".into(),
+                calendar_id: crate::sync::foreign::encode_object(CALENDARS, "cal-1").into(),
                 start: time(),
                 end: time(),
                 page_cursor: None,
@@ -1417,7 +1456,11 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
     report.judge(
         "event_get",
         wire,
-        account.event_get(EventId("e1".to_string())).await,
+        account
+            .event_get(EventId(crate::sync::foreign::encode_object(
+                CALENDARS, "e1",
+            )))
+            .await,
     );
 
     wire.arm(vec![forbidden("CalendarEvent/set", CALENDARS)]);
@@ -1426,7 +1469,7 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
         wire,
         account
             .event_create(EventCreate {
-                calendar_id: "cal-1".into(),
+                calendar_id: crate::sync::foreign::encode_object(CALENDARS, "cal-1").into(),
                 title: Some("t".to_string()),
                 description: None,
                 location: None,
@@ -1450,14 +1493,23 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
     report.judge(
         "event_update",
         wire,
-        account.event_update(EventId("e1".to_string()), patch).await,
+        account
+            .event_update(
+                EventId(crate::sync::foreign::encode_object(CALENDARS, "e1")),
+                patch,
+            )
+            .await,
     );
 
     wire.arm(vec![forbidden("CalendarEvent/set", CALENDARS)]);
     report.judge(
         "event_delete",
         wire,
-        account.event_delete(EventId("e1".to_string())).await,
+        account
+            .event_delete(EventId(crate::sync::foreign::encode_object(
+                CALENDARS, "e1",
+            )))
+            .await,
     );
 
     // RSVP reads the event to find the user's participant, then writes that
@@ -1491,7 +1543,7 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
         wire,
         account
             .event_rsvp(
-                EventId("e1".to_string()),
+                EventId(crate::sync::foreign::encode_object(CALENDARS, "e1")),
                 bifrost_types::RsvpStatus::Accepted,
             )
             .await,
@@ -1594,6 +1646,78 @@ fn plain_send() -> SendRequest {
     request
 }
 
+/// A scheduled-send handle goes to the account that minted it, not to
+/// whichever account is the Submission primary: a handle naming the seeded
+/// share cancels in the share. A handle naming no account (minted before ids
+/// were qualified) is refused `NotFound` before any request, as is a draft
+/// handle naming none; an EmailSubmission or draft id is only unique in its
+/// account.
+#[tokio::test]
+async fn handles_route_to_their_owner_and_unqualified_ones_are_refused() {
+    let Opened { account, wire, .. } = open(Families::ALL).await;
+    let mut report = Report::default();
+    wire.arm(vec![forbidden("EmailSubmission/set", SHARED)]);
+    let seen = report.judge(
+        "cancel (share-owned handle)",
+        &wire,
+        account
+            .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
+                crate::sync::foreign::encode_object(SHARED, "sub-1"),
+            ))
+            .await,
+    );
+    check_cancels(&mut report, "cancel (share-owned handle)", &seen);
+    // An owner serving Submission without Mail is still reachable for the
+    // handles it minted: cancelling needs only the EmailSubmission.
+    wire.arm(vec![forbidden("EmailSubmission/set", SENDER)]);
+    let seen = report.judge(
+        "cancel (Submission-only owner)",
+        &wire,
+        account
+            .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
+                crate::sync::foreign::encode_object(SENDER, "sub-1"),
+            ))
+            .await,
+    );
+    check_cancels(&mut report, "cancel (Submission-only owner)", &seen);
+    report.finish();
+
+    wire.arm(Vec::new());
+    let error = account
+        .cancel_scheduled_send(bifrost_types::ScheduledSendHandle("sub-1".to_string()))
+        .await
+        .expect_err("an unqualified handle names no account");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+    );
+    // An account in the session that does not serve Submission has no
+    // route for a scheduled handle either.
+    let error = account
+        .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
+            crate::sync::foreign::encode_object(QUOTA, "sub-1"),
+        ))
+        .await
+        .expect_err("a handle naming an account without Submission has no route");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Message)
+    );
+    let error = account
+        .draft_discard(DraftHandle("d1".into()))
+        .await
+        .expect_err("an unqualified draft handle names no account");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::NotFound(bifrost_types::ResourceKind::Draft)
+    );
+    let (seen, problems) = wire.take();
+    assert!(
+        seen.is_empty() && problems.is_empty(),
+        "{seen:?} {problems:?}"
+    );
+}
+
 /// A zero `maxDelayedSend` keeps ordinary submission and turns scheduling
 /// off alone: the flags split, and the doors follow them.
 #[tokio::test]
@@ -1627,7 +1751,9 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     wire.arm(Vec::new());
     let error = account
-        .cancel_scheduled_send(bifrost_types::ScheduledSendHandle("sub-1".to_string()))
+        .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
+            crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
+        ))
         .await
         .expect_err("scheduling is off");
     assert_eq!(
@@ -1636,7 +1762,12 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     );
     let (at, _) = far_future();
     let error = account
-        .draft_send(DraftHandle("d1".into()), None, Some(at), None)
+        .draft_send(
+            DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
+            None,
+            Some(at),
+            None,
+        )
         .await
         .expect_err("draft scheduling is off");
     assert_eq!(
@@ -1651,7 +1782,7 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     // instant is refused before any wire contact rather than dropped.
     let error = account
         .draft_send(
-            DraftHandle("d1".into()),
+            DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),
             None,
             None,
             Some(std::time::UNIX_EPOCH),
