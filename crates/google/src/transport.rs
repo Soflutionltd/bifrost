@@ -88,41 +88,9 @@ struct ClientInner {
     // under www.googleapis.com/calendar/v3 in production - the same HOST as
     // the Gmail mail base but a different path root - so it cannot be derived
     // from `api_base` and gets its own field.
-    //
-    // Resolved ONCE, at client construction (`default_calendar_base`), not per
-    // call. It used to be a `std::env::var` read on every single request: a
-    // per-request `getenv` on a hot path, process-global state read from
-    // inside a library, and no way to point two accounts at two endpoints in
-    // one process. The environment variable still works as a fallback for
-    // existing harnesses - see `default_calendar_base` - but an explicit
-    // `GoogleAccountFactory::with_calendar_api_base` now takes precedence over
-    // it and is the supported mechanism.
     calendar_base: String,
     drive_base: String,
     token_source: Arc<dyn TokenSource>,
-}
-
-/// Production Calendar base, or the legacy environment override.
-///
-/// LEGACY, kept working deliberately: `RATATOSKR_TEST_GCAL_ENDPOINT` is read by
-/// existing downstream harnesses, and dropping it would not fail their builds -
-/// it would silently stop redirecting and send their test traffic to the real
-/// Google Calendar API. So it stays until those consumers have migrated to
-/// `GoogleAccountFactory::with_calendar_api_base`, which overrides it.
-///
-/// It is read once per client construction rather than per request. A harness
-/// that sets the variable after building a client no longer affects that
-/// client; harnesses set process environment before startup, so this is the
-/// intended trade for taking the read off the request path.
-///
-/// A bifrost crate should not be naming its downstream consumer in an
-/// identifier at all, which is the other reason this is the legacy path and not
-/// the supported one.
-fn default_calendar_base() -> String {
-    std::env::var("RATATOSKR_TEST_GCAL_ENDPOINT").map_or_else(
-        |_| CALENDAR_API_BASE.to_string(),
-        |endpoint| format!("{}/calendar/v3", endpoint.trim_end_matches('/')),
-    )
 }
 
 /// Host component of a base URL, for rate-limit registration.
@@ -182,7 +150,7 @@ impl GmailApi {
                 parent_net: Net::shared_default(),
                 api_base: api_base.into().trim_end_matches('/').to_string(),
                 people_base: PEOPLE_API_BASE.to_string(),
-                calendar_base: default_calendar_base(),
+                calendar_base: CALENDAR_API_BASE.to_string(),
                 drive_base: "https://www.googleapis.com".to_string(),
                 token_source,
             }),
@@ -238,7 +206,7 @@ impl GmailApi {
                 parent_net,
                 api_base: api_base.into().trim_end_matches('/').to_string(),
                 people_base: PEOPLE_API_BASE.to_string(),
-                calendar_base: default_calendar_base(),
+                calendar_base: CALENDAR_API_BASE.to_string(),
                 drive_base: "https://www.googleapis.com".to_string(),
                 token_source,
             }),
@@ -270,9 +238,7 @@ impl GmailApi {
 
     // pub(crate): the factory's `with_calendar_api_base` seam points the
     // Calendar base at a mock endpoint, independently of the Gmail mail and
-    // People bases. Takes precedence over the legacy
-    // `RATATOSKR_TEST_GCAL_ENDPOINT` environment variable, and unlike it works
-    // per client, so two accounts in one process can use two endpoints.
+    // People bases, so two accounts in one process can use two Calendar endpoints.
     pub(crate) fn with_calendar_base(&self, calendar_base: impl Into<String>) -> Self {
         Self {
             tally: None,
@@ -1137,31 +1103,17 @@ mod tests {
         assert_eq!(redirected.api_base(), "https://example.test/gmail");
     }
 
-    /// The Calendar base is independent of the other two and overridable per
-    /// client.
-    ///
-    /// It used to be a `std::env::var` read on every request, which made it
-    /// process-global: two accounts in one process could not use two Calendar
-    /// endpoints, and the read sat on a hot path. The environment variable
-    /// still works as a documented legacy fallback (downstream harnesses set
-    /// it, and removing it would silently send their traffic to production
-    /// rather than fail their build), but an explicit override wins over it.
     #[tokio::test]
     async fn calendar_base_defaults_and_overrides_independently() {
         let client = GmailApi::with_api_base("https://example.test/gmail", "token");
-        // Defaults to production unless the legacy variable is set. Asserting
-        // the accessor rather than the constant would pass either way, so this
-        // reads whichever `default_calendar_base` resolved - the point of the
-        // assertion is that the Calendar base is not derived from the Gmail
-        // base, which was redirected above.
-        assert_eq!(client.calendar_base(), default_calendar_base());
+        assert_eq!(client.calendar_base(), CALENDAR_API_BASE);
         assert_ne!(client.calendar_base(), client.api_base());
 
         let redirected = client.with_calendar_base("https://gcal.mock.test/calendar/v3/");
         assert_eq!(
             redirected.calendar_base(),
             "https://gcal.mock.test/calendar/v3",
-            "an explicit base wins over the legacy environment variable, and trims like the others"
+            "the Calendar override trims the trailing slash"
         );
         assert_eq!(
             redirected.api_base(),

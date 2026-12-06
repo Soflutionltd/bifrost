@@ -173,14 +173,6 @@ impl GoogleAccountFactory {
     /// independently of both. Composes with the other overrides: build the
     /// factory with a redirected Gmail base, then call this and/or
     /// `with_people_api_base` to redirect the others.
-    ///
-    /// This supersedes the `RATATOSKR_TEST_GCAL_ENDPOINT` environment variable,
-    /// which still works as a fallback for existing harnesses but is legacy.
-    /// Prefer this: it is per client rather than process-global, so two
-    /// accounts in one process can use two different Calendar endpoints; it is
-    /// resolved once at construction rather than on every request; and a
-    /// library has no business reading its downstream consumer's name out of
-    /// the environment. An explicit call here always wins over the variable.
     #[must_use]
     pub fn with_calendar_api_base(self, calendar_base: impl Into<String>) -> Self {
         Self {
