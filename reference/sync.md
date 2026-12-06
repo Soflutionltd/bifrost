@@ -1450,8 +1450,42 @@ commit inside any pause, throttle or admission wait; stale items and
 invalidated fusions request `EstablishIfAbsent` with no admission held. This
 keeps a queued stale resume cursor, whose first provider call is the likeliest
 thing to fail with the same schema error, from triggering another account
-clear. The worker's own `ctx.recover` runs inline, so a reset one item
-triggers has committed before the next item is popped.
+clear.
+
+The worker runs several walks at once (`run_deferred_inventory_establishment`
+in `engine/attach.rs`): an enterprise user on a large mailbox expects new mail
+in Inbox while Archive is still listing. One task polls every in-flight walk,
+so detach still has one task to abort, and every wait and recovery of a walk
+runs inside that walk's own future: one walk waiting on the reopen lock never
+keeps a sibling from observing its preemption and releasing its scope. The
+number in flight is `Account::establishment_concurrency` (the provider's
+ceiling, from the resource a walk pins), never more than the account's sync
+permits less one, so live polls of scopes already established keep a permit.
+Ranking waits for the first numbered reader. Among ready items, a scope the
+user is viewing (at the item's epoch) starts first, then the provider's
+discovery order, which puts the primary Inbox first; in-flight walks are never
+preempted for rank. On shutdown nothing new starts and each walk ends at its
+own shutdown arms.
+
+Since a sibling's recovery can supersede a scope while its walk runs, a walk's
+outcome is read against the fence again once the walk returns (anything but
+`Established` under a moved fence is treated as invalidated), and its recovery
+carries the reset count and fence it was admitted under
+(`RecoveryContext::attributed_fence`): the dispatch declines it, under the
+reopen lock, once the scope's fence has moved, and a schema reset sees the
+reset count the walk observed, not the current one.
+
+A walk ended by a transient failure (a `Retry` or `Reconcile` plan) is retried
+by the worker itself, without limit, after a backoff doubling from two seconds
+to five minutes with any provider hint as the floor: the reopen listener only
+logs a retry ("caller owns the retry"), so forwarding one left the folder
+cursorless for the attachment, and a user who loses the network mid-listing
+expects the folder to finish when it returns. The retry re-reads the scope's
+durable row under its owner, since the failed attempt may have advanced it: an
+inventory position resumes, no row starts fresh, a settled change cursor goes
+to the listener as `EstablishIfAbsent { repair: Resume }`, and an unpurgeable
+condemned row as a `Restart`. Engine directives and terminal failures still go
+to recovery.
 
 Each `EstablishIfAbsent` the worker sends is stamped with the item's
 provenance: the incarnation whose observation the item's fence and resume

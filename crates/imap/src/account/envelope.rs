@@ -170,8 +170,92 @@ pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<FolderCursor, Accou
             bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
         )
         .map_err(|fault| super::error::cursor_decode_fault(fault, &cursor.scope))?;
+    // A mid-inventory position is no change cursor: only resume reads it.
+    // Handed anywhere else, the folder alone is relisted.
+    if bytes.starts_with(MAGIC) && bytes.get(MAGIC.len()) == Some(&PROGRESS_TAG) {
+        return Err(super::error::inventory_restart_error(
+            AccountOperation::SyncChanges,
+            &cursor.scope,
+            "an IMAP inventory position is not a change cursor; relist the folder",
+        ));
+    }
     decode_folder_cursor(bytes)
         .map_err(|error| super::error::cursor_scope_error(error, &cursor.scope))
+}
+
+/// The tag of an [`InventoryProgress`] payload.
+const PROGRESS_TAG: u8 = 5;
+
+/// A full inventory walk of a sticky folder, acknowledged up to a UID band:
+/// the cursor its terminal checkpoint will publish, as far as it is known,
+/// and where the walk continues.
+///
+/// `base` is built from the walk's ORIGINAL selection and keeps it across
+/// every resume: its MODSEQ (QResync or Condstore only; a Basic folder has no
+/// way to report the walked prefix's flag changes, so it is never resumable)
+/// is what the first changes pass after the walk reads from, which reports
+/// every flag change and expunge in the prefix since then. Its known UIDs are
+/// those walked so far. UIDs of a sticky folder never change and new mail
+/// takes UIDs above the original UIDNEXT, so the prefix the resume skips
+/// holds nothing the walk has not seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InventoryProgress {
+    pub(crate) base: FolderCursor,
+    /// The highest UID still to walk; the walk continues downward from it.
+    pub(crate) next_ceiling: u32,
+}
+
+pub(crate) fn encode_inventory_progress(
+    scope: CursorScope,
+    progress: &InventoryProgress,
+) -> ChangeCursor {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(MAGIC);
+    bytes.push(PROGRESS_TAG);
+    push_u32(&mut bytes, progress.next_ceiling);
+    bytes.extend_from_slice(&encode_folder_cursor(&progress.base)[MAGIC.len()..]);
+    ChangeCursor {
+        scope,
+        server_state: OpaqueChangeState {
+            protocol: ProtocolKind::Imap,
+            envelope_version: bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
+            bytes,
+        },
+        advanced_through: None,
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+            bifrost_types::CHANGE_CURSOR_ENVELOPE_VERSION,
+        ),
+    }
+}
+
+/// The inventory position `cursor` holds, or `None` when it holds none this
+/// build can resume (another payload, a Basic or Held base, a malformed one).
+/// Pure: classification and resume both read it.
+pub(crate) fn decode_inventory_progress(cursor: &ChangeCursor) -> Option<InventoryProgress> {
+    let bytes = cursor
+        .server_state
+        .open(
+            ProtocolKind::Imap,
+            bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
+        )
+        .ok()?;
+    let mut input = CursorBytes::new(bytes);
+    input.expect_magic().ok()?;
+    if input.take_u8().ok()? != PROGRESS_TAG {
+        return None;
+    }
+    let next_ceiling = input.take_u32().ok()?;
+    let mut base_bytes = MAGIC.to_vec();
+    base_bytes.extend_from_slice(input.take(input.remaining()).ok()?);
+    let base = decode_folder_cursor(&base_bytes).ok()?;
+    match &base {
+        FolderCursor::QResync {
+            baseline: UidBaseline::Complete(_),
+            ..
+        }
+        | FolderCursor::Condstore { .. } => Some(InventoryProgress { base, next_ceiling }),
+        _ => None,
+    }
 }
 
 fn encode_folder_cursor(cursor: &FolderCursor) -> Vec<u8> {
@@ -640,6 +724,11 @@ pub(crate) fn object_identity(
 
 /// The generation an IMAP folder cursor was established under.
 pub(crate) fn cursor_identity(cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
+    // An inventory position names the generation of the walk it belongs to,
+    // so the engine can check a resumed walk against its stored position.
+    if let Some(progress) = decode_inventory_progress(cursor) {
+        return Some(selection_identity(None, progress.base.uidvalidity()));
+    }
     decode_cursor(cursor)
         .ok()
         .map(|folder| selection_identity(folder.held_generation(), folder.uidvalidity()))
@@ -1226,6 +1315,54 @@ mod tests {
             let change = encode_cursor(CursorScope::Account, &cursor);
             assert_eq!(decode_cursor(&change).expect("decode"), cursor);
         }
+    }
+
+    /// An inventory position round-trips for a MODSEQ base, names its walk's
+    /// generation, and is refused by the change decoder as a restart of that
+    /// folder alone, never the account-wide schema reset an unknown tag is.
+    /// A Basic base has no way to report the walked prefix's flag changes,
+    /// so it is never offered for resume.
+    #[test]
+    fn an_inventory_position_resumes_only_through_resume() {
+        let scope = CursorScope::Folder(bifrost_types::FolderId("INBOX".into()));
+        let uidvalidity = crate::types::UidValidity::new(7).expect("nonzero epoch");
+        let progress = InventoryProgress {
+            base: FolderCursor::Condstore {
+                uidvalidity,
+                modseq: crate::types::ModSeq::new(99).expect("valid modseq"),
+                known_uids: UidSet::from_numbers([70_000, 70_001]),
+            },
+            next_ceiling: 4_463,
+        };
+        let cursor = encode_inventory_progress(scope.clone(), &progress);
+        assert_eq!(decode_inventory_progress(&cursor), Some(progress));
+        assert_eq!(
+            cursor_identity(&cursor),
+            Some(selection_identity(None, uidvalidity))
+        );
+        let refused = decode_cursor(&cursor).expect_err("not a change cursor");
+        assert!(
+            matches!(
+                refused.recovery(),
+                bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+                    restarted
+                )) if *restarted == scope
+            ),
+            "{refused:?}"
+        );
+
+        let basic = encode_inventory_progress(
+            scope,
+            &InventoryProgress {
+                base: FolderCursor::Basic {
+                    uidvalidity,
+                    uidnext: crate::types::Uid::new(20),
+                    known_uids: UidSet::from_numbers([19]),
+                },
+                next_ceiling: 18,
+            },
+        );
+        assert_eq!(decode_inventory_progress(&basic), None);
     }
 
     /// Every spelling the decoder accepts classifies to its folder and

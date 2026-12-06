@@ -1457,8 +1457,8 @@ absent, UID SEARCH ALL supplies the maximum (zero for an empty result).
 If a numeric ESEARCH answer exceeds the expansion cap, inventory and Held
 polls retry membership in successively smaller, finite UID bands. Oversized
 folders remain walkable without accepting a partial response as a complete
-baseline. UIDNEXT 1 sends no FETCH. Non-final bands flush checkpoint-free pages even
-when sparse: an enterprise user expects later-assigned mail promptly. Response
+baseline. UIDNEXT 1 sends no FETCH. Non-final bands flush their pages even when sparse
+(checkpoint-free, except the resume position under "Inventory resume"): an enterprise user expects later-assigned mail promptly. Response
 order inside each band follows the first observation for each requested UID.
 The walk folds split FETCH rows before publishing a band and ignores UIDs
 outside it so a user sees one complete record per message. Partition walks
@@ -1469,15 +1469,60 @@ baseline. A windowless UIDNOTSTICKY inventory walks the way a retained
 selection does (UID SEARCH ALL, then FETCH groups merged per UID; see
 "Retained selections"), on its retained selection, or on its ordinary one
 under a one-shot generation when no slot was free. Bounded requests do not
-bound baseline memory or provide durable positional resume.
+bound baseline memory.
+
+### Inventory resume
+
+A full walk of a sticky folder whose selection reports a MODSEQ (a QResync or
+Condstore cursor) offers a resume position on the trailing page of each band
+it completes: an `envelope::InventoryProgress` (cursor tag 5) holding the
+cursor the ORIGINAL selection gives, with the UIDs walked so far, and the next
+UID to walk. The engine persists it once the consumer acknowledges the page,
+and `inventory_resume_stream` (classification included) accepts it, I/O-free:
+the walk and its task start at the first poll. A resumed walk re-SELECTs,
+continues below the saved band, and ends on the original selection's cursor
+with both passes' UIDs, so the first changes pass reads the skipped prefix's
+flag changes and expunges from the original MODSEQ. Sticky UIDs never change
+and new mail takes UIDs above the original UIDNEXT, so the skipped prefix
+holds nothing the walk has not seen. A different UIDVALIDITY, a folder no
+longer sticky, or a MODSEQ that went backwards restarts that folder only.
+
+A Basic folder offers no position: with no MODSEQ, nothing would report a
+flag change in the skipped prefix. Retained (UIDNOTSTICKY) and partition walks
+offer none either. A band that leaves no trailing page offers none; the next
+position, or the terminal cursor, covers it.
+
+A resumable walk holds its object obligations for checkpointed pages: the
+ledger is cut just before a checkpointed page is sent, so that page carries
+exactly the debt of the prefix it certifies, and a checkpoint-free page carries
+none. The engine records a durable debt claim only for a checkpointed page,
+so debt on a checkpoint-free page would be lost by a resume that skips it.
+
+`decode_cursor` refuses a position as `CursorInvalid` for its folder (a scoped
+restart): a position handed to `changes_stream` relists the folder rather
+than resetting the account. `cursor_identity` reads a position's UIDVALIDITY,
+so the engine can check a resumed walk against it.
+
+### Cold-start order and concurrency
+
+`discover_cursor_scopes` lists the personal Inbox first, then the other
+folders in the stable mailbox order (`cmp_account_order`), not the registry's
+hash order: the engine starts establishment in discovery order.
+`establishment_concurrency` is the data sessions push leaves
+(`session_cap` minus the push carve-out) less one, at least one: a walk pins a
+session for its whole length, and one session stays for the live polls of
+folders already established. At the defaults (four sessions, two for push)
+that is one walk at a time. It is a ceiling, not a reservation: retained
+selections and other work draw on the same sessions, and composed DAV scopes
+count against it too.
 
 ### Inventory partition planning and redemption
 
 First inventory remains `EstablishViaInventory`: fusion owns the complete
 bounded walk described above and publishes its change cursor only at terminal
-completion. It does not publish an early `Ready` cursor or durable band-position
-checkpoints. Passes that reach the backfill orchestrator, including resumed
-stored-cursor scopes, can instead use UID partitions.
+completion. It does not publish an early `Ready` cursor. Passes that reach the
+backfill orchestrator, including resumed stored-cursor scopes, can instead use
+UID partitions.
 
 `ImapAccount::select_walk` records successful SELECT/EXAMINE observations in
 `FolderEntry::observe_selection` (`account/folder_registry.rs`). The hint is

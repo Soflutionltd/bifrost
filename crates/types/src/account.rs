@@ -307,6 +307,13 @@ pub trait Account: Send + Sync {
 
     /// Cursor-scope discovery: what scopes does the engine multiplex
     /// `changes_stream` over? Bounded; terminates with `Done`.
+    ///
+    /// The order is the provider's establishment preference: on cold start
+    /// the engine starts earlier scopes' establishment walks first, so a
+    /// provider puts the scope the user reads first (the primary Inbox) at
+    /// the head. It is a preference among scopes ready to walk, not a promise
+    /// about which walk finishes first. A scope the user is viewing
+    /// (`SyncEngine::set_viewed_scopes`) is started ahead of this order.
     #[admission(DiscoverCursorScopes)]
     fn discover_cursor_scopes(&self) -> AccountStream<SyncEvent<CursorScope>>;
 
@@ -554,6 +561,22 @@ pub trait Account: Send + Sync {
     #[admission(exempt)]
     fn defer_establishment(&self, _scope: &CursorScope) -> bool {
         false
+    }
+
+    /// How many inventory establishments this account can usefully run at
+    /// once, as a ceiling on what cold start adds to provider contention.
+    /// The engine runs at most this many deferred establishment walks of the
+    /// account concurrently, and never more than its own budget allows.
+    ///
+    /// `None` leaves the decision to the engine. A provider whose walk pins a
+    /// scarce local resource for its whole duration (an IMAP session) answers
+    /// from that resource, keeping room for the live work of scopes already
+    /// established. It is a ceiling, not a reservation: it does not stop other
+    /// work from taking the same resource. Pure: no I/O, prompt, and the same
+    /// post-close rules as `defer_changes`.
+    #[admission(exempt)]
+    fn establishment_concurrency(&self) -> Option<std::num::NonZeroUsize> {
+        None
     }
 
     /// Replace the set of scopes the user is viewing now; an empty slice

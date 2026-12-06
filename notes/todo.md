@@ -363,6 +363,35 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
+- **A reattach during cold start walks every remaining folder serially under
+  the reopen lock.** `reattach/transaction.rs` runs `run_establish` inline,
+  in discovery order, for each discovered scope without a cursor, so a reopen
+  mid cold start (a token or connection loss) turns the deferred worker's
+  concurrent establishment back into one walk at a time with the reopen lock
+  held. Handing cursorless scopes to a deferred worker of the replacement
+  would need its own staging rules. (ESTAB spar, filed not built.)
+
+- **The backfill orchestrator walks Ready scopes in registry hash order.**
+  `engine/backfill.rs` scans `HashMap` keys, so the JMAP and Gmail cold-start
+  lane has no Inbox-first or viewed-first order, unlike deferred
+  establishment, which follows discovery order. JMAP and Google discovery do
+  not put Inbox first either. (ESTAB spar.)
+
+- **A membership refresh can relink an edge to a scope deleted meanwhile.**
+  `link_discovered_memberships` snapshots the stream, then links: a scope
+  deletion between the two removes the scope and its edges, and the refresh
+  adds the edge back; an old incarnation's refresh can also link into the
+  live registry after a cutover. Linking should be conditional on the source
+  generation and target scope incarnation under the registry update boundary.
+  Pre-existing; the deferred worker serializes its own refreshes. (ESTAB spar.)
+
+- **A resumed fusion walk's barrier records no resume position.** Fusion
+  starts `InventoryWalk` with no accepted position even when it was handed a
+  durable resume cursor, so a barrier on the first resumed page records
+  `resume_from: None` despite the acknowledged prefix (`multiplexer/fusion.rs`,
+  `inventory_walk.rs`). Seed the bookkeeping from the admitted cursor, without
+  granting completion proof. Costs repair work, loses nothing. (ESTAB spar.)
+
 - **An absorbed short Graph 429 publishes no sibling hold.** Net still sleeps
   a 429 whose wait is under `RetryPolicy::max_absorbed_wait` and retries; Gmail
   records a project hold from its observer, but Graph does not, so sibling

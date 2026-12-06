@@ -4189,6 +4189,16 @@ owns only the resume acceptance rule, covering scope/payload agreement and
 inventory state, rather than a separately maintained predicate. Stream
 construction performs no I/O or observable work.
 
+Cold-start order: `discover_cursor_scopes` moves the primary Inbox to the head
+of the mail scopes, since the engine starts establishment in discovery order
+and the folder listing comes back by display name. Its id is resolved through
+the `inbox` well-known name, bounded to five seconds; a failed or slow lookup
+keeps the listing order rather than holding discovery up, and the answer only
+reorders ids already listed. `establishment_concurrency` is three: Outlook
+admits four concurrent requests per mailbox, and three walks leave the fourth
+to live polls as far as those walks are concerned (a ceiling, not a
+reservation; other work can take it, and the cap spans independent mailboxes).
+
 ## Shared upload sequencing
 
 `bifrost_net::resumable::UploadDriver` owns chunk windows, Content-Range encoding

@@ -164,19 +164,9 @@ pub(crate) enum WorkerRole {
 }
 
 impl AccountSlot {
-    /// Dispatch a classified error through recovery, and park whatever the
-    /// dispatch declined because the account was paused (or, for an account
-    /// reset, could not complete), when nothing else would raise it again. See
-    /// [`DeferredScopeRepairs`] and [`DeferredSchemaReset`].
-    ///
-    /// `expected_generation` is the generation of the incarnation that raised
-    /// the error, when known (a `ReopenRequest::Recovery` stamped
-    /// `Stamp::Incarnation`, a deferred inventory walk): every
-    /// engine-directive arm declines a stamped request as stale, under the
-    /// reopen lock and before any effect, once that incarnation has been
-    /// replaced. `None` acts on whichever incarnation is current.
-    /// `attributed` names the scope lifecycle the failure is about; see
-    /// [`RecoveryContext::attributed`].
+    /// Dispatch an unstamped classified error through recovery, acting on
+    /// whichever incarnation is current, and park its follow-up.
+    #[cfg(test)]
     pub(super) async fn recover(
         &self,
         scope: Option<CursorScope>,
@@ -190,6 +180,40 @@ impl AccountSlot {
         recovery.attributed = attributed;
         recovery.observed_schema_reset = Some(self.deferred_schema_reset.completed());
         let followup = handle_account_error(&recovery, scope, error).await;
+        self.park_followup(followup);
+    }
+
+    /// Dispatch a classified error through recovery, and park whatever the
+    /// dispatch declined because the account was paused (or, for an account
+    /// reset, could not complete), when nothing else would raise it again. See
+    /// [`DeferredScopeRepairs`] and [`DeferredSchemaReset`], for a deferred
+    /// inventory walk, one of several that may run at once.
+    ///
+    /// `walked_generation` is the generation of the incarnation the walk ran
+    /// against: every engine-directive arm declines the request as stale,
+    /// under the reopen lock and before any effect, once that incarnation has
+    /// been replaced. `attributed` names the scope lifecycle the failure is
+    /// about; see [`RecoveryContext::attributed`]. The schema-reset count and the scope fence are the
+    /// ones the walk was admitted under, not ones sampled now: a sibling walk
+    /// can have cleared the account, or a repair superseded this scope, while
+    /// this walk waited on its provider, and its failure must not be read as
+    /// an observation of the newer state.
+    pub(super) async fn recover_walk(
+        &self,
+        error: AccountError,
+        walked_generation: crate::types::AccountGeneration,
+        attributed: (CursorScope, crate::cursor::LifecycleEpoch),
+        fence: crate::cursor::ScopeFence,
+        observed_schema_reset: super::recovery::ResetCount,
+    ) {
+        let writer = self.writer();
+        let mut recovery = self.recovery(&writer);
+        recovery.expected_generation = Some(walked_generation);
+        let scope = attributed.0.clone();
+        recovery.attributed = Some(attributed);
+        recovery.attributed_fence = Some(fence);
+        recovery.observed_schema_reset = Some(observed_schema_reset);
+        let followup = handle_account_error(&recovery, Some(scope), error).await;
         self.park_followup(followup);
     }
 
@@ -264,6 +288,7 @@ impl AccountSlot {
             expected_generation: None,
             attributed: None,
             scope_presence: None,
+            attributed_fence: None,
         }
     }
 }

@@ -479,6 +479,10 @@ pub struct StubAccount {
     pub changes_hook: Option<ChangesHook>,
     /// Local capacity check before a registered changes drive.
     pub defer_establishment_hook: Option<ScopeDeferralHook>,
+    /// The answer to `Account::establishment_concurrency`.
+    pub establishment_concurrency: Option<std::num::NonZeroUsize>,
+    /// Every whole-scope inventory walk opened, in order.
+    pub inventory_opened: Arc<Mutex<Vec<CursorScope>>>,
     pub defer_changes_hook: Option<DeferChangesHook>,
     /// Throttle keys `throttle_keys` declares for a scope drive. Default:
     /// none, so the engine waits on account-wide holds only - exactly the
@@ -773,6 +777,8 @@ impl StubAccount {
             resume_inventory_classifier: None,
             changes_hook: None,
             defer_establishment_hook: None,
+            establishment_concurrency: None,
+            inventory_opened: Arc::new(Mutex::new(Vec::new())),
             defer_changes_hook: None,
             scope_keys: None,
             object_keys: None,
@@ -1070,6 +1076,10 @@ impl Account for StubAccount {
     }
 
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent> {
+        self.inventory_opened
+            .lock()
+            .expect("inventory opened lock")
+            .push(scope.clone());
         stub_inventory_stream(
             Arc::clone(&self.inventory_calls),
             self.inventory_hook.clone(),
@@ -1138,6 +1148,10 @@ impl Account for StubAccount {
         self.defer_establishment_hook
             .as_ref()
             .is_some_and(|hook| hook(scope))
+    }
+
+    fn establishment_concurrency(&self) -> Option<std::num::NonZeroUsize> {
+        self.establishment_concurrency
     }
 
     fn defer_changes(&self, cursor: &ChangeCursor) -> bool {

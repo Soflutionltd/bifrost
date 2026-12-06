@@ -1094,13 +1094,178 @@ pub(super) async fn discover_scopes_from(account: &dyn Account) -> Result<Vec<Cu
     Ok(out)
 }
 
+/// One deferred establishment waiting in, or walking for, the worker.
+///
+/// A delayed item keeps its position and fences, but owns no resources.
+///
+/// Each item carries two generations. `parked` is set only by a capacity park
+/// and binds the item itself: a replacement's discovery owns a capacity-parked
+/// scope, so the worker drops it after a reattach. `provenance` is the
+/// incarnation whose observation its fence and resume cursor are: the
+/// attach's, until the item actually walks, then the walked one. The worker
+/// still walks an unparked item under a replacement, but an `EstablishIfAbsent`
+/// it raises is stamped with the provenance, so an old observation cannot
+/// order a reset of a scope a replacement has staged its own obligation for.
+struct QueuedEstablishment {
+    inventory: DeferredInventory,
+    until: tokio::time::Instant,
+    parked: Option<crate::types::AccountGeneration>,
+    provenance: crate::types::AccountGeneration,
+    /// Position in the provider's discovery order, which is its
+    /// establishment preference (`Account::discover_cursor_scopes`).
+    rank: usize,
+    /// Consecutive transient failures of this scope's walk, for its backoff.
+    failures: u32,
+    /// Set when a transient failure requeued the item: its walk may have
+    /// durably advanced the scope's row, so the next attempt re-reads it
+    /// rather than repeating its frozen input (a rewound snapshot baseline
+    /// can lose a deletion, and a fresh start wastes acknowledged pages).
+    reread: bool,
+}
+
+/// What one walk attempt hands back to the dispatcher.
+enum Step {
+    Requeue(QueuedEstablishment),
+    Finished,
+}
+
+/// The first and largest delay between a deferred walk's transient failures.
+const WALK_RETRY_BASE: Duration = Duration::from_secs(2);
+const WALK_RETRY_CAP: Duration = Duration::from_secs(300);
+
+/// Deferred inventory establishment for one attachment: every scope attach
+/// handed over, walked under the account's budget until it holds a cursor or
+/// recovery owns it.
+///
+/// Walks run concurrently, up to [`establishment_cap`]. An enterprise user on
+/// a large mailbox expects new mail in Inbox while Archive is still listing,
+/// so no walk waits for an unrelated folder's to finish. Among the items ready
+/// to start, a scope the user is viewing goes first, then the provider's
+/// discovery order (which puts Inbox at the head). In-flight walks are never
+/// preempted for priority. All the per-item work, every wait and recovery
+/// included, runs inside the item's own future, polled by this one task: one
+/// walk waiting on the reopen lock or the listener never stops a sibling from
+/// observing its own preemption and letting go of its scope, and detach still
+/// has one task to abort for all of them.
 pub(super) async fn run_deferred_inventory_establishment(
     ctx: SlotContext,
     scopes: Vec<DeferredInventory>,
     recorded: crate::types::AccountGeneration,
 ) {
-    // Owned handles for the walk itself; `ctx` stays intact so a
-    // terminated fusion can be dispatched through `ctx.recovery`.
+    use futures::stream::FuturesUnordered;
+    let now = tokio::time::Instant::now();
+    let mut queue: Vec<QueuedEstablishment> = scopes
+        .into_iter()
+        .enumerate()
+        .map(|(rank, inventory)| QueuedEstablishment {
+            inventory,
+            until: now,
+            parked: None,
+            provenance: recorded,
+            rank,
+            failures: 0,
+            reread: false,
+        })
+        .collect();
+    // Membership refreshes after an establishment are account-wide walks of
+    // the same listing; concurrent walks take turns rather than running
+    // several identical ones at once.
+    let memberships = Arc::new(AsyncMutex::new(()));
+    let mut running = FuturesUnordered::new();
+    loop {
+        let cap = establishment_cap(&ctx);
+        let now = tokio::time::Instant::now();
+        // Shutdown starts nothing new and leaves each walk in flight to end at
+        // its own shutdown arms, as the walk would alone; detach's worker
+        // deadline is what bounds one that has none (a membership refresh).
+        if ctx.shutdown.is_cancelled() {
+            queue.clear();
+        }
+        // Rank only once a reader is there: an item picked before then would
+        // hold its place through the wait, ahead of a folder the user opened
+        // meanwhile. Each item still waits for a reader itself, since one can
+        // leave again.
+        if running.is_empty()
+            && !queue.is_empty()
+            && !wait_for_real_subscriber(&ctx.delivery, &ctx.subscriber_notify, &ctx.shutdown).await
+        {
+            return;
+        }
+        while running.len() < cap && !ctx.shutdown.is_cancelled() {
+            let viewed = ctx
+                .viewed_scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let Some(index) = queue
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.until <= now)
+                .min_by_key(|(_, item)| {
+                    let scope = item.inventory.scope();
+                    (viewed.get(scope) != Some(&item.inventory.epoch), item.rank)
+                })
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            let item = queue.swap_remove(index);
+            running.push(walk_deferred_item(
+                Arc::clone(&ctx),
+                item,
+                Arc::clone(&memberships),
+            ));
+        }
+        if queue.is_empty() && running.is_empty() {
+            return;
+        }
+        let wake = (running.len() < cap)
+            .then(|| queue.iter().map(|item| item.until).min())
+            .flatten();
+        tokio::select! {
+            () = ctx.shutdown.cancelled(), if running.is_empty() => return,
+            Some(step) = running.next(), if !running.is_empty() => {
+                if let Step::Requeue(item) = step {
+                    queue.push(item);
+                }
+            }
+            () = async {
+                match wake {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+    }
+}
+
+/// How many deferred walks of this account may run at once: the provider's
+/// ceiling (`Account::establishment_concurrency`), and never so many that the
+/// account's sync budget has no permit left for the live polls of scopes
+/// already established.
+fn establishment_cap(ctx: &SlotContext) -> usize {
+    let engine = ctx
+        .scheduler
+        .budget()
+        .config()
+        .sync_permits()
+        .saturating_sub(1)
+        .max(1);
+    let current = ctx.current.load_full();
+    current
+        .as_ref()
+        .as_ref()
+        .establishment_concurrency()
+        .map_or(engine, |provider| provider.get().min(engine))
+}
+
+/// One attempt at one deferred establishment.
+#[allow(clippy::too_many_lines)]
+async fn walk_deferred_item(
+    ctx: SlotContext,
+    item: QueuedEstablishment,
+    memberships: Arc<AsyncMutex<()>>,
+) -> Step {
     let account = Arc::clone(&ctx.current);
     let account_id = ctx.account_id.clone();
     let control = ctx.control.clone();
@@ -1110,60 +1275,53 @@ pub(super) async fn run_deferred_inventory_establishment(
     let shutdown = ctx.shutdown.clone();
     let throttles = Arc::clone(&ctx.throttles);
     let writer_tx = ctx.writer();
-    // A delayed item keeps its position and fences, but owns no resources.
-    // Take the first runnable item so a capacity or throttle wait cannot
-    // delay an unrelated folder's initial listing.
-    //
-    // Each item carries two generations. The third element is set only by a
-    // capacity park and binds the item itself: a replacement's discovery owns
-    // a capacity-parked scope, so the worker drops it after a reattach. The
-    // fourth is the item's provenance, the incarnation whose observation its
-    // fence and resume cursor are: the attach's, until the item actually
-    // walks, then the walked one. The worker still walks an unparked item
-    // under a replacement, but an `EstablishIfAbsent` it raises is stamped
-    // with the provenance, so an old observation cannot order a reset of a
-    // scope a replacement has staged its own obligation for.
-    let mut queue: std::collections::VecDeque<_> = scopes
-        .into_iter()
-        .map(|inventory| (inventory, tokio::time::Instant::now(), None, recorded))
-        .collect();
-    'queue: while !queue.is_empty() {
-        let now = tokio::time::Instant::now();
-        let Some(index) = queue.iter().position(|(_, until, _, _)| *until <= now) else {
-            let until = queue
-                .iter()
-                .map(|(_, until, _, _)| *until)
-                .min()
-                .expect("nonempty queue");
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep_until(until) => {}
-            }
-            continue;
-        };
-        let (mut inventory, _, parked_generation, mut provenance) =
-            queue.remove(index).expect("ready item");
-        // Subscription is not permanent: the last reader may leave during a
-        // walk or between scopes. Keep undelivered work here until a reader
-        // joins, without spending recovery retries or polling the provider.
-        if !wait_for_real_subscriber(&ctx.delivery, &ctx.subscriber_notify, &shutdown).await {
-            return;
-        }
-        let scope = inventory.scope().clone();
-        if shutdown.is_cancelled() {
-            return;
-        }
-        if cursors.lifecycle_epoch(&scope) != inventory.epoch
-            || parked_generation.is_some_and(|generation| generation != account.load().generation())
-        {
-            continue;
-        }
+    let QueuedEstablishment {
+        mut inventory,
+        parked: parked_generation,
+        mut provenance,
+        rank,
+        failures,
+        mut reread,
+        ..
+    } = item;
+    let requeue = |inventory: DeferredInventory,
+                   until: tokio::time::Instant,
+                   parked: Option<crate::types::AccountGeneration>,
+                   provenance: crate::types::AccountGeneration,
+                   failures: u32,
+                   reread: bool| {
+        Step::Requeue(QueuedEstablishment {
+            inventory,
+            until,
+            parked,
+            provenance,
+            rank,
+            failures,
+            reread,
+        })
+    };
+    // Subscription is not permanent: the last reader may leave during a
+    // walk or between scopes. Keep undelivered work here until a reader
+    // joins, without spending recovery retries or polling the provider.
+    if !wait_for_real_subscriber(&ctx.delivery, &ctx.subscriber_notify, &shutdown).await {
+        return Step::Finished;
+    }
+    let scope = inventory.scope().clone();
+    if shutdown.is_cancelled() {
+        return Step::Finished;
+    }
+    if cursors.lifecycle_epoch(&scope) != inventory.epoch
+        || parked_generation.is_some_and(|generation| generation != account.load().generation())
+    {
+        return Step::Finished;
+    }
+    {
         // Superseded before it was popped: a reset or deletion of this scope
         // closed since attach recorded the item. Skip the walk and hand the
         // scope to the listener, which establishes it only if it is still
-        // absent and was not deleted since (`epoch`). A reset this worker's own
-        // `ctx.recover` triggered has committed before the next item is
-        // popped, so this sees it. Re-checked after admission below.
+        // absent and was not deleted since (`epoch`). Re-checked after
+        // admission below, and again once the walk has returned: a sibling
+        // walk's recovery can move this fence at any point in between.
         //
         // The request is a `Restart` even when an account schema clear is
         // what moved the fence and the reset is therefore redundant. A moved
@@ -1182,10 +1340,10 @@ pub(super) async fn run_deferred_inventory_establishment(
                 repair: super::recovery::ScopeRepair::Restart,
             };
             tokio::select! {
-                () = shutdown.cancelled() => return,
+                () = shutdown.cancelled() => {}
                 _ = ctx.reopen_tx.send(request) => {},
             }
-            continue;
+            return Step::Finished;
         }
         // The generation of the incarnation the walk last ran against. A
         // terminated walk's recovery is stamped with it: dispatched in-task, it
@@ -1193,9 +1351,12 @@ pub(super) async fn run_deferred_inventory_establishment(
         // on the replacement, whose own reattach discovery establishes the
         // scope afresh.
         let mut walked_generation: crate::types::AccountGeneration;
+        // The account resets completed when the walk was admitted: what its
+        // failure is an observation of.
+        let mut observed_reset: super::recovery::ResetCount;
         let outcome = loop {
             if !control.wait_until_running(&shutdown).await {
-                return;
+                return Step::Finished;
             }
             // The scope's establishment owner, before admission (the lock
             // order every establishment keeps) and held through the walk's
@@ -1209,13 +1370,54 @@ pub(super) async fn run_deferred_inventory_establishment(
             let owner = coverage.establishment_owner(&scope);
             let (owner_guard, walk) = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return,
+                () = shutdown.cancelled() => return Step::Finished,
                 held = owner.acquire_preemptible(&shutdown) => held,
             };
             // Another establishment (a reattach's, a restart's) may have
             // installed the scope while this waited: nothing is left to do.
             if cursors.snapshot(&scope).is_some() {
-                continue 'queue;
+                return Step::Finished;
+            }
+            // A retry after a transient failure starts from the scope's
+            // durable row as it stands now, read under the owner.
+            if reread {
+                let current = account.load_full();
+                match reread_deferred(current.as_ref().as_ref(), &ctx, &scope).await {
+                    Reread::Walk(lane_generations, kind) => {
+                        inventory.lane_generations = lane_generations;
+                        inventory.kind = kind;
+                        reread = false;
+                    }
+                    found @ (Reread::Listener | Reread::Invalidated) => {
+                        drop(owner_guard);
+                        let request = SupervisorRequest::EstablishIfAbsent {
+                            scope,
+                            epoch: inventory.epoch,
+                            generation: Some(provenance),
+                            repair: if matches!(found, Reread::Listener) {
+                                super::recovery::ScopeRepair::Resume
+                            } else {
+                                super::recovery::ScopeRepair::Restart
+                            },
+                        };
+                        tokio::select! {
+                            () = shutdown.cancelled() => {}
+                            _ = ctx.reopen_tx.send(request) => {},
+                        }
+                        return Step::Finished;
+                    }
+                    Reread::Failed => {
+                        drop(owner_guard);
+                        return requeue(
+                            inventory,
+                            tokio::time::Instant::now() + walk_retry_delay(failures, None),
+                            parked_generation,
+                            provenance,
+                            failures.saturating_add(1),
+                            true,
+                        );
+                    }
+                }
             }
             let gate = super::drive_start::DriveStart {
                 current: &account,
@@ -1237,44 +1439,53 @@ pub(super) async fn run_deferred_inventory_establishment(
             };
             let Some(admission) = admission else {
                 drop(owner_guard);
-                queue.push_back((
+                return requeue(
                     inventory,
                     tokio::time::Instant::now(),
                     parked_generation,
                     provenance,
-                ));
-                continue 'queue;
+                    failures,
+                    reread,
+                );
             };
             let admitted = match admission {
                 Ok(admitted) => admitted,
-                Err(super::drive_start::StartRefused::ShuttingDown) => return,
+                Err(super::drive_start::StartRefused::ShuttingDown) => return Step::Finished,
                 Err(super::drive_start::StartRefused::Paused) => continue,
                 Err(super::drive_start::StartRefused::Held { until, .. }) => {
                     // Never sleep out a hold while owning the scope.
                     drop(owner_guard);
-                    queue.push_back((inventory, until, parked_generation, provenance));
-                    continue 'queue;
+                    return requeue(
+                        inventory,
+                        until,
+                        parked_generation,
+                        provenance,
+                        failures,
+                        reread,
+                    );
                 }
             };
             // Preempted while waiting for admission: give the scope up to the
             // recovery path and come back to it.
             if walk.is_cancelled() && !shutdown.is_cancelled() {
                 drop(admitted);
-                queue.push_back((
+                return requeue(
                     inventory,
                     tokio::time::Instant::now(),
                     parked_generation,
                     provenance,
-                ));
-                continue 'queue;
+                    failures,
+                    reread,
+                );
             }
+            observed_reset = ctx.deferred_schema_reset.completed();
             let acc_arc = &admitted.incarnation;
             walked_generation = acc_arc.generation();
             let acc: &dyn Account = acc_arc.as_ref().as_ref();
             if cursors.lifecycle_epoch(&scope) != inventory.epoch
                 || parked_generation.is_some_and(|generation| generation != walked_generation)
             {
-                continue 'queue;
+                return Step::Finished;
             }
             // The pre-walk fence check again, now that every wait above - a
             // pause, a throttle, admission - is behind us. A reset can commit
@@ -1300,13 +1511,14 @@ pub(super) async fn run_deferred_inventory_establishment(
                 break Ok(crate::multiplexer::FusionOutcome::Invalidated);
             }
             if acc.defer_establishment(&scope) {
-                queue.push_back((
+                return requeue(
                     inventory,
                     tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
                     Some(walked_generation),
                     provenance,
-                ));
-                continue 'queue;
+                    failures,
+                    reread,
+                );
             }
             let fusion = crate::multiplexer::InventoryFusion {
                 expected_fence: inventory.fence,
@@ -1356,32 +1568,47 @@ pub(super) async fn run_deferred_inventory_establishment(
             }
             if matches!(result, Err(Error::ShuttingDown)) {
                 if shutdown.is_cancelled() {
-                    return;
+                    return Step::Finished;
                 }
                 // Preempted mid-walk by a recovery path. It owns the scope
                 // now; this item comes back round and finds it established,
                 // or walks it again.
-                queue.push_back((
+                return requeue(
                     inventory,
                     tokio::time::Instant::now(),
                     parked_generation,
                     provenance,
-                ));
-                continue 'queue;
+                    failures,
+                    reread,
+                );
             }
             break result;
+        };
+        // A sibling walk's recovery, or any other reset or repair, can have
+        // superseded this scope while the walk ran. Its outcome is then an
+        // observation of a lineage nobody owns any more: whatever it reports,
+        // the scope goes to the listener as an invalidated walk, which
+        // establishes it only if still absent under the item's epoch.
+        let outcome = match outcome {
+            Ok(crate::multiplexer::FusionOutcome::Established) => outcome,
+            _ if coverage.scope_fence(&scope) != inventory.fence => {
+                Ok(crate::multiplexer::FusionOutcome::Invalidated)
+            }
+            other => other,
         };
         match outcome {
             Ok(crate::multiplexer::FusionOutcome::Undelivered) => {
                 // Keep the queued walk authority. If a reset or
                 // deletion superseded this walk, the next queue turn hands it
                 // to the listener instead of resurrecting an obsolete cursor.
-                queue.push_back((
+                requeue(
                     inventory,
                     tokio::time::Instant::now(),
                     parked_generation,
                     provenance,
-                ));
+                    failures,
+                    reread,
+                )
             }
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
@@ -1394,11 +1621,13 @@ pub(super) async fn run_deferred_inventory_establishment(
                     repair: super::recovery::ScopeRepair::Restart,
                 };
                 tokio::select! {
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => {}
                     _ = ctx.reopen_tx.send(request) => {},
                 }
+                Step::Finished
             }
             Ok(crate::multiplexer::FusionOutcome::Established) => {
+                let _turn = memberships.lock().await;
                 let current = account.load_full();
                 // No shutdown arm on this provider poll, unlike the walk above:
                 // a wedged `discover_memberships` keeps this worker alive until
@@ -1416,6 +1645,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                         "deferred inventory: membership refresh failed"
                     );
                 }
+                Step::Finished
             }
             Ok(crate::multiplexer::FusionOutcome::NoCursor) => {
                 tracing::warn!(
@@ -1424,22 +1654,54 @@ pub(super) async fn run_deferred_inventory_establishment(
                     scope = ?scope,
                     "deferred inventory completed without a cursor"
                 );
+                Step::Finished
             }
             Ok(crate::multiplexer::FusionOutcome::Terminated(error)) => {
                 // Fusion publishes the termination; this owner records its
-                // recovery effects once before forwarding to the listener.
-                let _ = crate::recovery::dispatch_stream_failure(
+                // recovery effects once, and owns the retry of a transient
+                // one. The reopen listener only logs a retry it is handed
+                // ("caller owns the retry"), so forwarding one there left the
+                // folder cursorless for the rest of the attachment: an
+                // enterprise user who loses the network mid-listing expects
+                // the folder to finish once it returns, not to stay empty
+                // until the next restart. The retry is unbounded, like a
+                // poll's, and paced by the item's own backoff, with any
+                // provider hint as the floor. Engine directives and terminal
+                // failures still go to recovery.
+                match crate::recovery::dispatch_stream_failure(
                     error.clone(),
                     &ctx.throttles,
                     &account_id,
-                );
-                ctx.recover(
-                    Some(scope.clone()),
-                    error,
-                    Some(walked_generation),
-                    Some((scope, inventory.epoch)),
-                )
-                .await;
+                ) {
+                    plan @ (crate::recovery::RecoveryPlan::Retry(_)
+                    | crate::recovery::RecoveryPlan::Reconcile(_)) => {
+                        let hint = match plan {
+                            crate::recovery::RecoveryPlan::Retry(advice) => advice
+                                .retry_hint
+                                .map(|hint| hint.min_delay(std::time::SystemTime::now())),
+                            _ => None,
+                        };
+                        requeue(
+                            inventory,
+                            tokio::time::Instant::now() + walk_retry_delay(failures, hint),
+                            parked_generation,
+                            provenance,
+                            failures.saturating_add(1),
+                            true,
+                        )
+                    }
+                    _ => {
+                        ctx.recover_walk(
+                            error,
+                            walked_generation,
+                            (scope, inventory.epoch),
+                            inventory.fence,
+                            observed_reset,
+                        )
+                        .await;
+                        Step::Finished
+                    }
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -1454,16 +1716,69 @@ pub(super) async fn run_deferred_inventory_establishment(
                 // transient store failure (a lineage begin's, say) must not
                 // cost a folder its sync. The scoped restart retries under its
                 // own bounded budget and terminates the scope when spent.
-                ctx.recover(
-                    Some(scope.clone()),
+                ctx.recover_walk(
                     crate::engine_errors::restart_scope_error(
                         scope.clone(),
                         bifrost_types::AccountOperation::EstablishCursor,
                     ),
-                    Some(walked_generation),
-                    Some((scope, inventory.epoch)),
+                    walked_generation,
+                    (scope, inventory.epoch),
+                    inventory.fence,
+                    observed_reset,
                 )
                 .await;
+                Step::Finished
+            }
+        }
+    }
+}
+
+/// The delay before a transiently failed walk's next attempt: doubling from
+/// [`WALK_RETRY_BASE`] per consecutive failure up to [`WALK_RETRY_CAP`], and
+/// never shorter than the provider's own hint.
+fn walk_retry_delay(failures: u32, hint: Option<Duration>) -> Duration {
+    let local = WALK_RETRY_BASE
+        .saturating_mul(1u32.checked_shl(failures.min(16)).unwrap_or(u32::MAX))
+        .min(WALK_RETRY_CAP);
+    hint.map_or(local, |hint| hint.max(local))
+}
+
+/// What a retry found in the scope's durable row.
+enum Reread {
+    /// Walk again: resume the in-progress row, or start fresh without one.
+    Walk(crate::ScopeGenerations, DeferredKind),
+    /// The row is a settled change cursor (the failed attempt's terminal
+    /// write landed): the listener's stored-cursor path owns it.
+    Listener,
+    /// The row is condemned and unpurged: the scope needs a restart.
+    Invalidated,
+    /// The read failed; try again later.
+    Failed,
+}
+
+/// Re-read the scope's change row for a retry, held under its establishment
+/// owner, and decide how the next attempt starts from it.
+async fn reread_deferred(account: &dyn Account, ctx: &SlotContext, scope: &CursorScope) -> Reread {
+    let writer = ctx.writer();
+    let lane = match writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+    {
+        Ok(lane) => lane,
+        // A condemned row whose purge is refused: a restart owns the scope.
+        Err(ChangeRead::PurgeBlocked(_)) => return Reread::Invalidated,
+        Err(ChangeRead::Failed(_)) => return Reread::Failed,
+    };
+    let generations = lane.generations();
+    match lane.checkpoint {
+        None => Reread::Walk(generations, DeferredKind::Start(scope.clone())),
+        Some(cursor) => {
+            let resumable = account.is_inventory_cursor(&cursor)
+                || account.inventory_resume_stream(cursor.clone()).is_some();
+            if resumable {
+                Reread::Walk(generations, DeferredKind::Resume(cursor))
+            } else {
+                Reread::Listener
             }
         }
     }

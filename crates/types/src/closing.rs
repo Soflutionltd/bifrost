@@ -131,6 +131,7 @@ impl Exempt for Protocol {}
 impl Exempt for &crate::capabilities::AccountCapabilities {}
 impl Exempt for () {}
 impl Exempt for bool {}
+impl Exempt for Option<std::num::NonZeroUsize> {}
 impl Exempt for Vec<crate::ThrottleKey> {}
 impl Exempt for crate::cursor::CursorDescriptor {}
 impl Exempt for crate::events::InventoryPartitioning {}

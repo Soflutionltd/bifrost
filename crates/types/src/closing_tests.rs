@@ -474,6 +474,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "defer_changes",
             "defer_establishment",
             "describe_cursor",
+            "establishment_concurrency",
             "flag_target",
             "identity_generation",
             "inventory_partitioning",

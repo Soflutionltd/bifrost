@@ -736,6 +736,13 @@ impl Account for GraphAccount {
         inventory::resume_inventory_stream(self.clone(), cursor)
     }
 
+    // Outlook admits four concurrent requests per mailbox. Three establishment
+    // walks leave the fourth to the live polls of folders already established,
+    // as far as those walks are concerned; other work can still take it.
+    fn establishment_concurrency(&self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(3)
+    }
+
     fn flag_target(
         &self,
         target: &ObjectId,

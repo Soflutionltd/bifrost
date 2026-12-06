@@ -46,6 +46,14 @@ pub(crate) struct RecoveryContext<'a> {
     /// What the registry must hold for the `attributed` scope for this request
     /// to act on it; see [`ScopePresence`]. `None` checks the epoch alone.
     pub scope_presence: Option<ScopePresence>,
+    /// The coverage fence the `attributed` scope's producer walked under (a
+    /// deferred inventory walk, after any lineage begin of its own). The
+    /// dispatch declines the request, under the reopen lock, once the scope's
+    /// fence has moved: a reset or repair that superseded the walk owns the
+    /// scope now, and a walk running beside others must not order a second
+    /// one on the strength of an outcome its successor made obsolete. `None`
+    /// checks nothing.
+    pub attributed_fence: Option<crate::cursor::ScopeFence>,
     /// Reset count active while this directive queued for recovery.
     pub observed_schema_reset: Option<ResetCount>,
 }

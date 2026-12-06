@@ -26,11 +26,27 @@ pub(crate) fn discover_cursor_scopes(
             yield SyncEvent::Terminated(error);
             return;
         }
-        let folder_scopes: Vec<CursorScope> = account
+        // The order is the establishment preference the engine follows on
+        // cold start (`Account::discover_cursor_scopes`): the personal Inbox
+        // first, since that is what an enterprise user reads first, then
+        // the stable mailbox order rather than the registry's hash order.
+        let mut entries: Vec<_> = account
             .folders
             .entries()
             .into_iter()
             .filter(|entry| entry.selectable())
+            .collect();
+        let inbox = super::folder_registry::role_folder_from_entries(
+            entries.clone(),
+            bifrost_types::container::FolderRole::Inbox,
+        );
+        entries.sort_by(|left, right| {
+            (Some(&right.name) == inbox.as_ref())
+                .cmp(&(Some(&left.name) == inbox.as_ref()))
+                .then_with(|| left.name.cmp_account_order(&right.name))
+        });
+        let folder_scopes: Vec<CursorScope> = entries
+            .iter()
             .map(|entry| folder_scope(&entry.name))
             .collect();
         // The two composable sub-accounts contribute their own typed cursor

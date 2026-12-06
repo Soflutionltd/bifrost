@@ -66,10 +66,55 @@ pub(crate) fn inventory_stream(
     inventory_walk(account, scope, bifrost_types::InventoryPartition::Full)
 }
 
+/// Resume a full inventory walk at its acknowledged band
+/// (`envelope::InventoryProgress`). `None` when `cursor` holds no position
+/// this account can resume; a delegated scope asks its sub-account.
+///
+/// Building the stream does no I/O and starts nothing: the engine builds one
+/// only to classify a stored cursor and drops it unpolled, so the folder walk
+/// and its task begin at the first poll.
+pub(crate) fn resume_inventory_stream(
+    account: ImapAccount,
+    cursor: bifrost_types::ChangeCursor,
+) -> Option<AccountStream<bifrost_types::InventoryEvent>> {
+    match route_scope(
+        &account,
+        &cursor.scope,
+        bifrost_types::AccountOperation::SyncInventory,
+    ) {
+        Ok(ScopeHandler::Delegate(sub)) => sub.inventory_resume_stream(cursor),
+        Ok(ScopeHandler::Folder(_)) => {
+            let progress = super::envelope::decode_inventory_progress(&cursor)?;
+            let scope = cursor.scope;
+            Some(Box::pin(
+                futures::stream::once(async move {
+                    inventory_walk_from(
+                        account,
+                        scope,
+                        bifrost_types::InventoryPartition::Full,
+                        Some(progress),
+                    )
+                })
+                .flatten(),
+            ))
+        }
+        Err(_) => None,
+    }
+}
+
 fn inventory_walk(
     account: ImapAccount,
     scope: CursorScope,
     partition: bifrost_types::InventoryPartition,
+) -> AccountStream<bifrost_types::InventoryEvent> {
+    inventory_walk_from(account, scope, partition, None)
+}
+
+fn inventory_walk_from(
+    account: ImapAccount,
+    scope: CursorScope,
+    partition: bifrost_types::InventoryPartition,
+    resume: Option<super::envelope::InventoryProgress>,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     // Route first: a typed scope owned by a sub-account delegates the
     // whole inventory stream rather than checking out an IMAP folder.
@@ -131,6 +176,7 @@ fn inventory_walk(
             &task_ledger,
             &task_identity,
             window,
+            resume,
         )
         .await
         {
@@ -173,7 +219,10 @@ fn inventory_walk(
         // coverage leaves the derived `PageCheckpoint` variant valid.
         match &mut lifted {
             bifrost_types::InventoryEvent::Batch(page) => {
-                let fresh = ledger.drain();
+                let fresh = ledger.for_page(matches!(
+                    page.checkpoint,
+                    bifrost_types::PageCheckpoint::Advance(_)
+                ));
                 walk.extend(fresh.iter().cloned());
                 page.coverage = bifrost_types::InventoryCoverageReport::from_obligations(
                     domain.clone(),
@@ -195,24 +244,64 @@ fn inventory_walk(
 
 /// Per-object obligations a walk recorded, handed from the FETCH task to the
 /// stream adapter that stamps page coverage.
+///
+/// A resumable walk (`InventoryProgress`) HOLDS its debt instead: a page
+/// without a checkpoint carries none, and the walk CUTS the ledger right
+/// before it sends a checkpointed page, so that page carries exactly the debt
+/// of the prefix its position certifies. The engine records a durable debt
+/// claim only for a checkpointed page; debt riding a checkpoint-free page
+/// would be lost by a resume that skips the prefix holding it.
 #[derive(Clone, Default)]
-struct ObligationLedger(std::sync::Arc<std::sync::Mutex<Vec<bifrost_types::InventoryObligation>>>);
+struct ObligationLedger(std::sync::Arc<std::sync::Mutex<LedgerState>>);
+
+#[derive(Default)]
+struct LedgerState {
+    pending: Vec<bifrost_types::InventoryObligation>,
+    /// Debt cut for checkpointed pages already sent, oldest first.
+    cuts: std::collections::VecDeque<Vec<bifrost_types::InventoryObligation>>,
+    held: bool,
+}
 
 impl ObligationLedger {
-    fn record(&self, obligation: bifrost_types::InventoryObligation) {
+    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(obligation);
+    }
+
+    fn record(&self, obligation: bifrost_types::InventoryObligation) {
+        self.state().pending.push(obligation);
+    }
+
+    /// Hold debt for checkpointed pages from now on.
+    fn hold(&self) {
+        self.state().held = true;
+    }
+
+    /// Close the debt of the checkpointed page about to be sent.
+    fn cut(&self) {
+        let mut state = self.state();
+        let cut = std::mem::take(&mut state.pending);
+        state.cuts.push_back(cut);
+    }
+
+    /// The debt one page carries.
+    fn for_page(&self, checkpointed: bool) -> Vec<bifrost_types::InventoryObligation> {
+        let mut state = self.state();
+        if checkpointed && let Some(cut) = state.cuts.pop_front() {
+            return cut;
+        }
+        if state.held && !checkpointed {
+            return Vec::new();
+        }
+        std::mem::take(&mut state.pending)
     }
 
     fn drain(&self) -> Vec<bifrost_types::InventoryObligation> {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        let mut state = self.state();
+        let mut all: Vec<_> = state.cuts.drain(..).flatten().collect();
+        all.append(&mut state.pending);
+        all
     }
 }
 
@@ -375,6 +464,7 @@ async fn run_inventory(
     obligations: &ObligationLedger,
     identity: &std::sync::OnceLock<bifrost_types::IdentityGeneration>,
     window: Option<bifrost_types::UidWindow>,
+    resume: Option<super::envelope::InventoryProgress>,
 ) -> Result<(), InventoryError> {
     if let Some(reason) = qresync_warning.take() {
         tx.send(SyncEvent::Warning(
@@ -475,6 +565,32 @@ async fn run_inventory(
             .map_err(|_| ChannelDropped)?;
         return Ok(());
     }
+    // A resumed walk continues the selection its position was taken under:
+    // the same UIDVALIDITY, still sticky, and a MODSEQ that has not gone
+    // backwards (the first changes pass reads from the original one). Any
+    // other answer relists this folder only.
+    if let Some(progress) = &resume {
+        let current = selected.mailbox.modseq().map(crate::types::ModSeq::get);
+        let original = match &progress.base {
+            super::FolderCursor::QResync { modseq, .. }
+            | super::FolderCursor::Condstore { modseq, .. } => Some(modseq.get()),
+            _ => None,
+        };
+        let continues = window.is_none()
+            && minting.is_none()
+            && !selected.mailbox.uid_not_sticky
+            && progress.base.uidvalidity() == uidvalidity
+            && matches!((original, current), (Some(original), Some(current)) if current >= original);
+        if !continues {
+            return Err(InventoryError::Account(
+                super::error::inventory_restart_error(
+                    bifrost_types::AccountOperation::SyncInventory,
+                    &scope,
+                    "the folder changed under a resumed inventory; relist it",
+                ),
+            ));
+        }
+    }
     let include_modseq = selected.mailbox.modseq().is_some();
     let mut attrs = inventory_attrs(include_modseq);
     super::hydration::push_native_thread_attrs(&mut attrs, &conn.connection().server_profile());
@@ -514,7 +630,31 @@ async fn run_inventory(
     // Freeze enumeration at this selection's ceiling. Enterprise users expect
     // later-assigned mail promptly, without publishing a partial folder cursor.
     // Only a sticky selection reaches here: a not-sticky one walked above.
-    let mut ceiling = if let Some(window) = window {
+    //
+    // A full walk whose cursor carries a MODSEQ checkpoints at each band it
+    // completes (`envelope::InventoryProgress`), so an interrupted walk
+    // resumes below the last acknowledged band instead of relisting the
+    // folder. The cursor is the original selection's throughout.
+    let base = match resume.as_ref() {
+        Some(progress) => Some(progress.base.clone()),
+        None if window.is_none() => Some(account.cursor_from_select(&selected.mailbox, None)?),
+        None => None,
+    };
+    let resumable = base.as_ref().is_some_and(|base| {
+        matches!(
+            base,
+            super::FolderCursor::QResync {
+                baseline: super::envelope::UidBaseline::Complete(_),
+                ..
+            } | super::FolderCursor::Condstore { .. }
+        )
+    });
+    if resumable {
+        obligations.hold();
+    }
+    let mut ceiling = if let Some(progress) = &resume {
+        progress.next_ceiling
+    } else if let Some(window) = window {
         u32::try_from(window.to() - 1).expect("UID window endpoint fits UID")
     } else {
         match selected.mailbox.uid_next {
@@ -527,7 +667,9 @@ async fn run_inventory(
         }
     };
     let mut batch_items = Vec::with_capacity(BATCH_ITEMS);
-    let mut known = Vec::new();
+    let mut known: Vec<u32> = resume
+        .as_ref()
+        .map_or_else(Vec::new, |progress| progress.base.known_uids().to_uids());
     let floor = window.map_or(1, |window| {
         u32::try_from(window.from().max(1)).expect("nonempty UID window starts within UID space")
     });
@@ -626,7 +768,21 @@ async fn run_inventory(
         if !batch_items.is_empty() && window.is_none() && lower > 1 {
             let out = std::mem::take(&mut batch_items);
             let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-            tx.send(batch(out, PageBoundary::Page, None, bytes_in))
+            // Every UID at or above `lower` has now been walked and its debt
+            // recorded, so this page can certify the band as a resume point.
+            // A band that leaves no trailing page certifies nothing; the next
+            // checkpoint, or the terminal one, covers it.
+            let checkpoint = base.as_ref().filter(|_| resumable).map(|base| {
+                obligations.cut();
+                Checkpoint::Change(super::envelope::encode_inventory_progress(
+                    scope.clone(),
+                    &super::envelope::InventoryProgress {
+                        base: with_known(base, UidSet::from_numbers(known.iter().copied())),
+                        next_ceiling: lower - 1,
+                    },
+                ))
+            });
+            tx.send(batch(out, PageBoundary::Page, checkpoint, bytes_in))
                 .await
                 .map_err(|_| ChannelDropped)?;
         }
@@ -647,10 +803,47 @@ async fn run_inventory(
         return Ok(());
     }
     let known_uids = UidSet::from_numbers(known);
-    let cursor = account.cursor_from_select(&selected.mailbox, Some(known_uids))?;
+    let cursor = match &base {
+        Some(base) => with_known(base, known_uids),
+        None => account.cursor_from_select(&selected.mailbox, Some(known_uids))?,
+    };
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
     finish_inventory(&walk, cursor, batch_items, &tx, bytes_in).await?;
     Ok(())
+}
+
+/// `base`, the cursor a walk's selection gives, with the UIDs it walked.
+fn with_known(base: &super::FolderCursor, known: UidSet) -> super::FolderCursor {
+    match base {
+        super::FolderCursor::QResync {
+            uidvalidity,
+            modseq,
+            ..
+        } => super::FolderCursor::QResync {
+            uidvalidity: *uidvalidity,
+            modseq: *modseq,
+            baseline: super::envelope::UidBaseline::Complete(known),
+        },
+        super::FolderCursor::Condstore {
+            uidvalidity,
+            modseq,
+            ..
+        } => super::FolderCursor::Condstore {
+            uidvalidity: *uidvalidity,
+            modseq: *modseq,
+            known_uids: known,
+        },
+        super::FolderCursor::Basic {
+            uidvalidity,
+            uidnext,
+            ..
+        } => super::FolderCursor::Basic {
+            uidvalidity: *uidvalidity,
+            uidnext: *uidnext,
+            known_uids: known,
+        },
+        held @ super::FolderCursor::Held { .. } => held.clone(),
+    }
 }
 
 /// What a retained walk enumerated: every UID it represented or owed, the
@@ -1254,6 +1447,34 @@ mod tests {
         let mut spellings: Vec<&str> = set.iter().map(bifrost_types::Flag::as_str).collect();
         spellings.sort_unstable();
         assert_eq!(spellings, ["$important", "\\seen"]);
+    }
+
+    /// A resumable walk's debt rides the checkpointed page whose position
+    /// certifies it, never a checkpoint-free page the engine records no
+    /// claim for, and never a later band's page.
+    #[test]
+    fn a_held_ledger_puts_each_bands_debt_on_its_checkpoint() {
+        let owed = |uid| {
+            unrepresented_object(
+                &folder(),
+                None,
+                crate::types::UidValidity::new(5).unwrap(),
+                uid,
+                crate::Error::Provider(crate::error::ProviderFailure::Missing("FLAGS".into())),
+            )
+        };
+        let ledger = ObligationLedger::default();
+        ledger.hold();
+        ledger.record(owed(70_000));
+        assert!(
+            ledger.for_page(false).is_empty(),
+            "a plain page carries none"
+        );
+        ledger.cut();
+        ledger.record(owed(9));
+        let debt = |owed: Vec<bifrost_types::InventoryObligation>| format!("{owed:?}");
+        assert_eq!(debt(ledger.for_page(true)), debt(vec![owed(70_000)]));
+        assert_eq!(debt(ledger.drain()), debt(vec![owed(9)]));
     }
 
     #[test]

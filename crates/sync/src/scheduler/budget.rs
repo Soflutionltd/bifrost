@@ -178,6 +178,12 @@ impl BudgetGate {
         }
     }
 
+    /// The budget this gate enforces.
+    #[must_use]
+    pub fn config(&self) -> ConcurrencyBudget {
+        self.inner.budget
+    }
+
     /// Ensure per-account semaphores exist for `account`. Re-registering an
     /// active account preserves its pools, including pools lazily created by
     /// an earlier direct `acquire`. Called from `SyncEngine::attach`.

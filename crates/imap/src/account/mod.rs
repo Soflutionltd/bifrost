@@ -439,6 +439,12 @@ pub(crate) struct ImapAccountInner {
     /// Folders whose UIDs are not sticky, each held selected on a session of
     /// its own so the ids it mints stay redeemable (`retained.rs`).
     pub(crate) retained: Arc<retained::RetainedSelections>,
+    /// How many inventory walks may run at once (see
+    /// `Account::establishment_concurrency`): a walk pins one data session
+    /// for its whole length, so it is the data sessions push leaves, less one
+    /// kept for the live polls of folders already established. With a
+    /// single data session walks and polls share it.
+    establishment_concurrency: std::num::NonZeroUsize,
     /// `Account::scope_wakes`: retention and data-command evidence
     /// (`wakes.rs`).
     pub(crate) wakes: Arc<wakes::ScopeWakes>,
@@ -512,6 +518,14 @@ impl ImapAccount {
         // The Account trait lends capabilities by reference. Keep both
         // immutable answers and select using the same live role as APPEND,
         // so Outlook can offer saving drafts as soon as Drafts is discovered.
+        let establishment_concurrency = std::num::NonZeroUsize::new(
+            parts
+                .config
+                .session_cap()
+                .saturating_sub(push_capacity)
+                .saturating_sub(1),
+        )
+        .unwrap_or(std::num::NonZeroUsize::MIN);
         let mut capabilities_other_draft_state = parts.capabilities.clone();
         capabilities_other_draft_state.pim_methods.draft_create =
             !parts.capabilities.pim_methods.draft_create;
@@ -523,6 +537,7 @@ impl ImapAccount {
                 pool: parts.pool,
                 folders: parts.folders,
                 retained,
+                establishment_concurrency,
                 wakes,
                 shutdown: CancellationToken::new(),
                 close_completion: std::sync::OnceLock::new(),
@@ -1103,6 +1118,17 @@ impl Account for ImapAccount {
 
     fn defer_establishment(&self, scope: &CursorScope) -> bool {
         changes::defer_establishment(self, scope)
+    }
+
+    fn establishment_concurrency(&self) -> Option<std::num::NonZeroUsize> {
+        Some(self.inner.establishment_concurrency)
+    }
+
+    fn inventory_resume_stream(
+        &self,
+        cursor: ChangeCursor,
+    ) -> Option<AccountStream<InventoryEvent>> {
+        inventory::resume_inventory_stream(self.clone(), cursor)
     }
 
     fn defer_changes(&self, cursor: &ChangeCursor) -> bool {

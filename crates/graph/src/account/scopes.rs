@@ -137,6 +137,20 @@ async fn discover_cursor_scopes_inner(
         );
     }
 
+    // The order is the establishment preference the engine follows on cold
+    // start (`Account::discover_cursor_scopes`): an Outlook user expects
+    // Inbox to fill first, and the listing returns folders by display name.
+    // Inbox's id is only known by asking; the answer reorders ids already
+    // listed and nothing else, and a lookup that fails or stalls leaves the
+    // listing order, since a ranking must never hold discovery up.
+    let inbox = primary_inbox_id(account).await;
+    let mut mail_folders = mail_folders;
+    if let Some(inbox) = inbox
+        && let Some(position) = mail_folders.iter().position(|folder| folder.id == inbox)
+    {
+        let folder = mail_folders.remove(position);
+        mail_folders.insert(0, folder);
+    }
     let mut scopes = Vec::new();
     for folder in mail_folders {
         scopes.push(CursorScope::FolderType {
@@ -239,6 +253,28 @@ async fn discover_cursor_scopes_inner(
     Ok((scopes, warnings))
 }
 
+/// How long discovery waits for the primary Inbox's id before keeping the
+/// listing order.
+const INBOX_LOOKUP_BOUND: Duration = Duration::from_secs(5);
+
+/// The primary mailbox's Inbox folder id, resolved through its well-known
+/// name; `None` when the lookup fails or outlasts [`INBOX_LOOKUP_BOUND`].
+async fn primary_inbox_id(account: &GraphAccount) -> Option<String> {
+    let client = account.mailboxes.primary();
+    let path = format!("{}/mailFolders/inbox?$select=id", client.api_path_prefix());
+    let value = tokio::time::timeout(
+        INBOX_LOOKUP_BOUND,
+        client.get_json::<serde_json::Value>(crate::client::Resource::Outlook, &path),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 /// A collection listing's permission denial becomes a skip warning; anything
 /// else stays discovery-fatal.
 fn skip_if_denied(error: AccountError) -> Result<Warning, AccountError> {
@@ -328,13 +364,23 @@ mod tests {
                 serde_json::json!({ "value": [] }),
             )
         };
+        // Each pass also asks for the Inbox's id to rank it first; a
+        // not-found answer leaves the listing order.
+        let no_inbox = || {
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": { "code": "ErrorItemNotFound", "message": "none" } }),
+            )
+        };
         client.script_rest([
+            no_inbox(),
             empty(),
             empty(),
             crate::client::ScriptedRestResponse::json(
                 reqwest::StatusCode::OK,
                 serde_json::json!({ "value": [{ "id": "relisted", "displayName": "Relisted" }] }),
             ),
+            no_inbox(),
             empty(),
             empty(),
         ]);
@@ -369,7 +415,8 @@ mod tests {
             client
                 .take_rest_requests()
                 .iter()
-                .all(|request| !request.url.contains("mailFolders")),
+                .all(|request| !request.url.contains("mailFolders")
+                    || request.url.contains("mailFolders/inbox?")),
             "the first discovery must issue no mail folder listing of its own"
         );
         assert!(
@@ -423,6 +470,7 @@ mod tests {
         let json =
             |value| crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, value);
         client.script_rest([
+            json(serde_json::json!({ "id": "inbox" })),
             json(serde_json::json!({ "value": [
                 { "id": "cal-default", "name": "Calendar", "isDefaultCalendar": true },
                 { "id": "cal-team", "name": "Team" },
@@ -469,13 +517,68 @@ mod tests {
         );
     }
 
+    /// Discovery order is the engine's establishment preference, and the
+    /// listing comes back by display name: the primary Inbox, whatever its id
+    /// or position, is moved to the head, and nothing else moves.
+    #[tokio::test]
+    async fn discovery_puts_the_primary_inbox_first() {
+        let client = GraphClient::new("token");
+        let json =
+            |value| crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, value);
+        client.script_rest([
+            json(serde_json::json!({ "id": "AAMkInbox" })),
+            json(serde_json::json!({ "value": [] })),
+            json(serde_json::json!({ "value": [] })),
+        ]);
+        let account = seeded_account(&client);
+        let folder = |id: &str| crate::types::GraphMailFolder {
+            id: id.to_string(),
+            display_name: None,
+            child_folder_count: Some(0),
+            parent_folder_id: None,
+        };
+        *account.open_folder_seed.write().await = Some(vec![
+            folder("AAMkArchive"),
+            folder("AAMkDrafts"),
+            folder("AAMkInbox"),
+            folder("AAMkOutbox"),
+        ]);
+
+        let (scopes, _) = discover_cursor_scopes_inner(&account)
+            .await
+            .expect("discovery succeeds");
+
+        let mail: Vec<String> = scopes
+            .iter()
+            .filter_map(|scope| match scope {
+                CursorScope::FolderType {
+                    folder,
+                    ty: ObjectType::Email,
+                } => Some(folder.0.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mail,
+            ["AAMkInbox", "AAMkArchive", "AAMkDrafts", "AAMkOutbox"],
+            "Inbox leads; the rest keep the listing order"
+        );
+    }
+
     /// A token without calendar consent must not cost the account its mail:
     /// the denied type is skipped with a warning. A non-permission failure
     /// stays fatal, so a transient outage never reads as calendars removed.
     #[tokio::test]
     async fn a_denied_collection_listing_skips_while_other_failures_stay_fatal() {
         let client = GraphClient::new("token");
+        let inbox = || {
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                serde_json::json!({ "id": "inbox" }),
+            )
+        };
         client.script_rest([
+            inbox(),
             crate::client::ScriptedRestResponse::json(
                 reqwest::StatusCode::FORBIDDEN,
                 serde_json::json!({ "error": { "code": "ErrorAccessDenied", "message": "denied" } }),
@@ -503,10 +606,13 @@ mod tests {
             ty: ObjectType::Email,
         }));
 
-        client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": { "code": "BadRequest", "message": "bad" } }),
-        )]);
+        client.script_rest([
+            inbox(),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": { "code": "BadRequest", "message": "bad" } }),
+            ),
+        ]);
         seed_inbox(&account).await;
         assert!(discover_cursor_scopes_inner(&account).await.is_err());
     }

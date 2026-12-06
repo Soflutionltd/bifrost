@@ -1382,6 +1382,25 @@ pub(super) fn uidvalidity_changed_error(
     .expect("valid account error classification")
 }
 
+/// A stored inventory position that cannot be resumed (or was handed to a
+/// door other than resume): the walk restarts for this folder only. The user
+/// expects the folder relisted, not every folder of the account reset.
+pub(super) fn inventory_restart_error(
+    operation: AccountOperation,
+    scope: &CursorScope,
+    detail: &'static str,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::State(StateCause::CursorInvalid {
+        scope: scope.clone(),
+    }))
+    .context(ERROR_CONTEXT)
+    .operation(operation)
+    .scope(ErrorScope::Cursor(scope.clone()))
+    .text(DiagnosticText::support_only(detail))
+    .try_build()
+    .expect("valid account error classification")
+}
+
 /// Build a generic server refusal for a STORE command failure without a
 /// specific per-item response code. Takes the caller's `AccountOperation`
 /// so move / destroy / flag mutations each carry their own op.

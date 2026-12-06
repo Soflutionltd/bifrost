@@ -238,6 +238,7 @@ async fn handle_engine_directive(
                     ),
                     attributed: ctx.attributed.clone(),
                     scope_presence: ctx.scope_presence,
+                    attributed_fence: ctx.attributed_fence,
                     observed_schema_reset: ctx.observed_schema_reset,
                 };
                 let sampled = match error.scope() {
@@ -454,6 +455,9 @@ pub(super) fn tail_context<'a>(
         slot: ctx.slot,
         writer: ctx.writer,
         expected_generation: ctx.expected_generation,
+        attributed_fence: ctx
+            .attributed_fence
+            .filter(|_| attributed == ctx.attributed),
         attributed,
         scope_presence,
         observed_schema_reset: ctx.observed_schema_reset,
@@ -564,7 +568,10 @@ pub(in crate::engine) fn stale_attribution(
         || target.is_some_and(|target| target != walked)
         || ctx
             .scope_presence
-            .is_some_and(|presence| presence.lost(&ctx.cursors, walked));
+            .is_some_and(|presence| presence.lost(&ctx.cursors, walked))
+        || ctx
+            .attributed_fence
+            .is_some_and(|fence| ctx.coverage.scope_fence(walked) != fence);
     if stale {
         tracing::debug!(
             target: "bifrost.sync.recovery",

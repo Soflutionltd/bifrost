@@ -123,6 +123,97 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool, split: bool) {
     }
 }
 
+/// A MODSEQ folder's walk checkpoints each band it completes, carrying the
+/// band's position; an interrupted walk resumed from that checkpoint walks
+/// only the bands below it, and ends on the ORIGINAL selection's cursor with
+/// every UID either pass walked, so the first changes pass reads the walked
+/// prefix's changes from where the walk began.
+#[tokio::test]
+async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let script = tokio::spawn(async move {
+        let mut fetches = Vec::new();
+        // First walk: band 2:65537 answers, band 1 is refused. Resumed walk:
+        // only band 1, under a newer MODSEQ.
+        for (modseq, answers) in [(10, vec![Some(65537), None]), (12, vec![Some(1)])] {
+            let mut answers = answers.into_iter();
+            loop {
+                let line = read_line(&mut server).await;
+                if line.contains("EXAMINE") || line.contains("SELECT") {
+                    respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n* OK [HIGHESTMODSEQ {modseq}] modseq\r\n{} OK selected\r\n", tag_of(&line))).await;
+                    continue;
+                }
+                assert!(line.contains("UID FETCH"), "{line}");
+                fetches.push(line.clone());
+                match answers.next().expect("a scripted band") {
+                    Some(uid) => {
+                        respond(
+                            &mut server,
+                            &format!(
+                                "* 1 FETCH (UID {uid} FLAGS (\\Seen) MODSEQ (3))\r\n{} OK fetched\r\n",
+                                tag_of(&line)
+                            ),
+                        )
+                        .await;
+                    }
+                    None => {
+                        respond(&mut server, &format!("{} NO refused\r\n", tag_of(&line))).await;
+                    }
+                }
+                if answers.len() == 0 {
+                    break;
+                }
+            }
+        }
+        fetches
+    });
+
+    let mut stream = account.inventory_stream(crate::account::folder_scope(&folder));
+    let mut position = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            InventoryEvent::Batch(page) => {
+                if let Some(bifrost_types::Checkpoint::Change(cursor)) = page.checkpoint.offered() {
+                    position = Some(cursor.clone());
+                }
+            }
+            InventoryEvent::Done(_) => panic!("the walk was refused before its last band"),
+            _ => {}
+        }
+    }
+    let position = position.expect("the completed band offers a resume position");
+    assert!(account.is_inventory_cursor(&position));
+    assert_eq!(account.cursor_identity(&position), Some(epoch_five()));
+    assert!(account.folders.get(&folder).unwrap().cursor().is_none());
+
+    let mut resumed = account
+        .inventory_resume_stream(position)
+        .expect("a MODSEQ position resumes");
+    let mut finished = None;
+    while let Some(event) = resumed.next().await {
+        if let InventoryEvent::Done(completion) = event {
+            finished = completion.checkpoint.offered().cloned();
+        }
+    }
+    let fetches = script.await.unwrap();
+    assert_eq!(fetches.len(), 3, "{fetches:?}");
+    assert!(fetches[2].contains("UID FETCH 1 "), "{fetches:?}");
+    let Some(bifrost_types::Checkpoint::Change(cursor)) = finished else {
+        panic!("the resumed walk ends on a change cursor");
+    };
+    assert_eq!(
+        crate::account::envelope::decode_cursor(&cursor).expect("a change cursor"),
+        crate::account::FolderCursor::Condstore {
+            uidvalidity: crate::types::UidValidity::new(5).unwrap(),
+            modseq: crate::types::ModSeq::new(10).unwrap(),
+            known_uids: crate::account::UidSet::from_numbers([1, 65537]),
+        },
+        "the original selection's MODSEQ, and both passes' UIDs"
+    );
+}
+
 #[tokio::test]
 async fn inventory_descending_bands_delay_cursor_until_complete() {
     bounded_inventory(Some(65538), false, false).await;
