@@ -379,7 +379,7 @@ async fn fetch_batch(
     // before a conditional write, especially when the item is now absent.
     // Retire old validators before dispatch so transport failure cannot retain one.
     {
-        let mut cache = account.etag_index.write().await;
+        let mut cache = account.etag_index.lock();
         for id in &rest_ids {
             cache.observe(&id.0, super::EtagObservation::Invalidated);
         }
@@ -440,7 +440,7 @@ async fn fetch_batch(
     {
         // A failed or validator-less body also supersedes any observation
         // installed while this request was in flight.
-        let mut cache = account.etag_index.write().await;
+        let mut cache = account.etag_index.lock();
         for id in &rest_ids {
             cache.observe(&id.0, super::EtagObservation::Invalidated);
         }

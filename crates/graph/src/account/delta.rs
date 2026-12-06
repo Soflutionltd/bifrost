@@ -178,7 +178,7 @@ pub(super) fn walk(
                 }
             }
             if !etag_observations.is_empty() {
-                let mut cache = account.etag_index.write().await;
+                let mut cache = account.etag_index.lock();
                 // Preserve wire order: a re-added message must retain its new validator.
                 for (id, observation) in etag_observations { cache.observe(&id, observation); }
             }
@@ -391,8 +391,8 @@ mod tests {
                 changes_events.as_slice(),
                 [SyncEvent::Terminated(_)]
             ));
-            assert!(inventory.etag_index.write().await.get("valid").is_none());
-            assert!(changes.etag_index.write().await.get("valid").is_none());
+            assert!(inventory.etag_index.lock().get("valid").is_none());
+            assert!(changes.etag_index.lock().get("valid").is_none());
         }
     }
 

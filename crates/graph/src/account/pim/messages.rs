@@ -961,8 +961,7 @@ async fn submit_write_batch_resource(
         {
             account
                 .etag_index
-                .write()
-                .await
+                .lock()
                 .observe(&id.0, super::super::EtagObservation::Invalidated);
         }
         let absent_source = if let Some(id) = &target {
@@ -1021,8 +1020,7 @@ async fn submit_write_batch_resource(
                 if let Some(id) = target {
                     account
                         .etag_index
-                        .write()
-                        .await
+                        .lock()
                         .observe(&id.0, super::super::EtagObservation::Written(None));
                 }
             }
@@ -1318,8 +1316,7 @@ mod replay_tests {
             );
             account
                 .etag_index
-                .write()
-                .await
+                .lock()
                 .insert("m1".into(), GraphETag::from_odata_annotation("old"));
             let progress = submit_write_batch_resource(
                 &account,
@@ -1341,7 +1338,7 @@ mod replay_tests {
             assert_eq!(progress.failed.len(), usize::from(status != 204));
             assert!(progress.committed.iter().all(|(index, _)| *index == 0));
             assert!(progress.failed.iter().all(|(index, _, _)| *index == 0));
-            assert_eq!(account.etag_index.write().await.get("m1"), None);
+            assert_eq!(account.etag_index.lock().get("m1"), None);
         }
     }
 

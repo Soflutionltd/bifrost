@@ -110,7 +110,7 @@ async fn direct_draft_writes_evict_only_after_success() {
             client.script_rest([ScriptedRestResponse::empty(status)]);
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
             {
-                let mut cache = account.etag_index.write().await;
+                let mut cache = account.etag_index.lock();
                 cache.insert("draft".into(), GraphETag::from_change_key("before"));
                 cache.insert("other".into(), GraphETag::from_change_key("other"));
             }
@@ -133,7 +133,7 @@ async fn direct_draft_writes_evict_only_after_success() {
                 _ => unreachable!("only direct draft writes are listed"),
             };
             assert_eq!(result.is_ok(), succeeds, "{operation:?}");
-            let mut cache = account.etag_index.write().await;
+            let mut cache = account.etag_index.lock();
             assert_eq!(
                 cache.get("draft").as_deref(),
                 if succeeds { None } else { Some("W/\"before\"") },

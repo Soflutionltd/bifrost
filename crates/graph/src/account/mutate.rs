@@ -118,17 +118,12 @@ pub(crate) fn bulk_set_flags_if_version_stream(
                     checkpoint: None,
                 });
             }
+            let kind = MutationKind::SetFlags(op.clone());
             for (ids, expected) in groups {
-                match submit_batch_with_version(
-                    &account, &ids, &MutationKind::SetFlags(op.clone()), Some(&expected),
-                ).await {
-                    Ok(events) => for event in events { yield event; },
-                    Err(error) => {
-                        yield SyncEvent::Terminated(into_account_error(
-                            error, GraphErrorContext::graph(AccountOperation::UpdateFlags),
-                        ));
-                        return;
-                    }
+                let events = chunk_events(&account, &ids, &kind, Some(&expected));
+                futures::pin_mut!(events);
+                while let Some(event) = events.next().await {
+                    yield event;
                 }
             }
         }
@@ -153,6 +148,9 @@ pub(crate) fn bulk_set_flags_if_version_stream(
 /// and advances nothing. Tagging the last chunk `Final` here would mean
 /// buffering a chunk to discover it is last, which buys the consumer
 /// nothing.
+///
+/// A chunk is not one `Batch`: see `chunk_events` for when its outcomes are
+/// released.
 fn bulk_mutation_stream(
     account: GraphAccount,
     mut targets: AccountStream<ObjectId>,
@@ -162,37 +160,22 @@ fn bulk_mutation_stream(
         let max_items = account.capabilities.batching_policy.max_items
             .clamp(1, super::batch::LIMIT);
         let mut chunk = Vec::with_capacity(max_items);
-        while let Some(id) = targets.next().await {
-            chunk.push(id);
-            if chunk.len() >= max_items {
-                match submit_batch(&account, &chunk, &kind).await {
-                    Ok(batch_events) => {
-                        for event in batch_events {
-                            yield event;
-                        }
-                    }
-                    Err(error) => {
-                        let ctx = GraphErrorContext::graph(operation_for_kind(&kind));
-                        yield SyncEvent::Terminated(into_account_error(error, ctx));
-                        return;
-                    }
-                }
-                chunk.clear();
+        loop {
+            let next = targets.next().await;
+            let last = next.is_none();
+            if let Some(id) = next {
+                chunk.push(id);
             }
-        }
-
-        if !chunk.is_empty() {
-            match submit_batch(&account, &chunk, &kind).await {
-                Ok(batch_events) => {
-                    for event in batch_events {
-                        yield event;
-                    }
+            if chunk.len() >= max_items || (last && !chunk.is_empty()) {
+                let ids = std::mem::replace(&mut chunk, Vec::with_capacity(max_items));
+                let events = chunk_events(&account, &ids, &kind, None);
+                futures::pin_mut!(events);
+                while let Some(event) = events.next().await {
+                    yield event;
                 }
-                Err(error) => {
-                    let ctx = GraphErrorContext::graph(operation_for_kind(&kind));
-                    yield SyncEvent::Terminated(into_account_error(error, ctx));
-                    return;
-                }
+            }
+            if last {
+                break;
             }
         }
 
@@ -208,22 +191,110 @@ fn operation_for_kind(kind: &MutationKind) -> AccountOperation {
     }
 }
 
+/// Every event of one chunk, collected. Test support for the chunk-level
+/// tests, which pin outcomes rather than how the chunk was cut into batches.
+#[cfg(test)]
 async fn submit_batch(
     account: &GraphAccount,
     ids: &[ObjectId],
     kind: &MutationKind,
 ) -> Result<Vec<SyncEvent<ItemOutcome<MutationSuccess>>>, crate::error::GraphError> {
-    submit_batch_with_version(account, ids, kind, None).await
+    Ok(chunk_events(account, ids, kind, None).collect().await)
 }
 
-async fn submit_batch_with_version(
-    account: &GraphAccount,
-    ids: &[ObjectId],
-    kind: &MutationKind,
-    expected: Option<&HashMap<String, GraphETag>>,
-) -> Result<Vec<SyncEvent<ItemOutcome<MutationSuccess>>>, crate::error::GraphError> {
+/// Adjacent `Batch` events folded into one, bytes summed. Test support for
+/// assertions about a chunk's outcomes that do not care how the chunk was
+/// released; the release points themselves are pinned separately.
+#[cfg(test)]
+pub(crate) fn merged_batches(
+    events: Vec<SyncEvent<ItemOutcome<MutationSuccess>>>,
+) -> Vec<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    let mut out: Vec<SyncEvent<ItemOutcome<MutationSuccess>>> = Vec::new();
+    for event in events {
+        match (out.last_mut(), event) {
+            (Some(SyncEvent::Batch(previous)), SyncEvent::Batch(next)) => {
+                previous.items.extend(next.items);
+                previous.bytes_in += next.bytes_in;
+            }
+            (_, event) => out.push(event),
+        }
+    }
+    out
+}
+
+/// The outcomes still waiting to be released, as one `Batch` carrying the
+/// bytes read since the previous release. `None` when nothing is pending.
+fn release(
+    pending: &mut Vec<ItemOutcome<MutationSuccess>>,
+    tally: &crate::client::ByteTally,
+    unsupported: &[String],
+) -> Option<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut items = std::mem::take(pending);
+    // Graph models only read, flagged and categories. A token outside that
+    // vocabulary (`\answered`, `$Junk`, any keyword) is absent from the
+    // PATCH body, so an acknowledged write carried only the projection:
+    // report it `Downgraded { FlagsPartiallyApplied }` naming the dropped
+    // tokens, never `Applied`, which would let the caller believe a keyword
+    // is set that Graph never stored. An op whose projection is EMPTY was
+    // already refused as `Unsupported`.
+    if !unsupported.is_empty() {
+        for outcome in &mut items {
+            if let ItemOutcome::Succeeded(success) = outcome
+                && success.output == MutationSuccess::Applied
+            {
+                success.output = MutationSuccess::Downgraded {
+                    actual: bifrost_types::MutationEffect::FlagsPartiallyApplied {
+                        unsupported: unsupported.to_vec(),
+                    },
+                };
+            }
+        }
+    }
+    Some(SyncEvent::Batch(Batch {
+        items,
+        page_boundary: PageBoundary::Page,
+        server_latency: Duration::default(),
+        bytes_in: tally.take(),
+        checkpoint: None::<Checkpoint>,
+    }))
+}
+
+/// Submit one chunk, releasing each outcome as soon as it is decided.
+///
+/// The rule is that no decided outcome is held across a network await: the
+/// pending outcomes go out as a `Batch` before every request the chunk makes
+/// and at its end. A released batch has reached the consumer before the
+/// next request starts, so a drop - mid-request or right after taking a
+/// batch - never takes a decided verdict with it. Each EWS write (public flags, destroy,
+/// moves) is released alone right after its acknowledgment; a decoded REST
+/// `$batch` envelope releases every final answer and every omitted leg in one
+/// `Batch` before any source-absence probe starts, and each probe's verdict
+/// goes out before the next probe. An enterprise user whose sync is
+/// cancelled mid-chunk expects the changes the server already committed to
+/// be reported as committed, not as unconfirmed. Batch shape carries no
+/// meaning downstream, so cutting a chunk into several batches costs the
+/// consumer nothing; the byte tally is taken per release, so the batches
+/// still sum to the chunk's traffic.
+///
+/// What remains is a request still in flight, whose verdict is not yet
+/// decoded and is honestly unconfirmed, and one deliberate window: an EWS
+/// move landing in a Graph mailbox translates the returned EWS id to the
+/// destination REST id after Exchange acknowledged the move, and the
+/// verdict and its replacement are one outcome. Releasing the verdict first
+/// would mean dropping the bulk lane's destination correlation, which is a
+/// capability the owner has not ruled away.
+fn chunk_events<'a>(
+    account: &'a GraphAccount,
+    ids: &'a [ObjectId],
+    kind: &'a MutationKind,
+    expected: Option<&'a HashMap<String, GraphETag>>,
+) -> impl futures::Stream<Item = SyncEvent<ItemOutcome<MutationSuccess>>> + Send + 'a {
+    async_stream::stream! {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return;
     }
 
     // Graph only accepts a full replacement for `categories`; its PATCH
@@ -241,7 +312,7 @@ async fn submit_batch_with_version(
     if let MutationKind::SetFlags(op) = kind
         && let Some(error) = invalid_flag_op_error(op)
     {
-        return Ok(vec![SyncEvent::Batch(Batch {
+        yield SyncEvent::Batch(Batch {
             items: ids
                 .iter()
                 .map(|id| ItemOutcome::Failed(BatchFailure::new(id.clone(), error.clone())))
@@ -253,12 +324,31 @@ async fn submit_batch_with_version(
             // so no request was made and nothing was read.
             bytes_in: 0,
             checkpoint: None::<Checkpoint>,
-        })]);
+        });
+        return;
+    }
+
+    let unsupported = match kind {
+        MutationKind::SetFlags(op) => unsupported_flag_tokens(op),
+        _ => Vec::new(),
+    };
+    if !unsupported.is_empty() {
+        // Per chunk, before its outcomes and before any request. The chunk
+        // may hold only preflight failures or 412s, and the stream may be
+        // dropped right after this event, so the text claims nothing landed.
+        yield SyncEvent::Warning(bifrost_types::Warning::support_only(
+            bifrost_types::WarningKind::StrategyDowngraded,
+            format!(
+                "Graph cannot express flags {}; only the supported flags can be sent",
+                unsupported.join(", ")
+            ),
+        ));
     }
 
     // One destination proof per chunk, metered with the chunk it admits.
     let (metered, tally) = account.metered();
     let account = &metered;
+    let mut pending: Vec<ItemOutcome<MutationSuccess>> = Vec::new();
     // Select the EWS destination before any REST proof. Public sources never
     // go to REST, whose 404 could look like absence. Every move touching a
     // public folder is one EWS MoveItem per item; a public destination takes
@@ -324,12 +414,12 @@ async fn submit_batch_with_version(
     let ids = supported.as_slice();
 
     // One mutation chunk is the `$batch` submission plus whatever the
-    // etag preflight had to re-read. `refresh_missing_etags` issues one
+    // etag preflight had to re-read. `refresh_etag` issues one
     // GET per id whose etag was not cached, so leaving it out would
     // under-report a cold chunk by most of its traffic.
     let mut etags = expected.cloned().unwrap_or_default();
     {
-        let mut cache = account.etag_index.write().await;
+        let mut cache = account.etag_index.lock();
         for id in ids {
             // A caller precondition is immutable. Only absent versions may
             // use the legacy observation-to-write guard from cache or GET.
@@ -340,7 +430,6 @@ async fn submit_batch_with_version(
             }
         }
     }
-    let mut preflight_outcomes = Vec::new();
     let public_write = match (kind, expected) {
         (MutationKind::SetFlags(op), None) => {
             Some(super::public_write::Write::Flags(FlagPatch::from_op(op)))
@@ -379,7 +468,10 @@ async fn submit_batch_with_version(
             && matches!(kind, MutationKind::Move(_))
             && (parsed.public_folder().is_some() || landing.is_some())
         {
-            preflight_outcomes.push(
+            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                yield event;
+            }
+            pending.push(
                 super::public_write::submit_move(
                     account,
                     &id,
@@ -389,8 +481,14 @@ async fn submit_batch_with_version(
                 )
                 .await,
             );
+            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                yield event;
+            }
         } else if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
-            preflight_outcomes.push(
+            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                yield event;
+            }
+            pending.push(
                 super::public_write::submit(
                     account,
                     &id,
@@ -401,13 +499,16 @@ async fn submit_batch_with_version(
                 )
                 .await,
             );
+            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                yield event;
+            }
         } else if let (Some(error), Some(_)) = (&landing_error, parsed.public_folder()) {
-            preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+            pending.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
                 error.clone(),
             )));
         } else {
-            preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+            pending.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
                 destination_error.clone().unwrap_or_else(|| {
                     if matches!(kind, MutationKind::Move(_)) {
@@ -423,13 +524,27 @@ async fn submit_batch_with_version(
             )));
         }
     }
-    preflight_outcomes.extend(refresh_missing_etags(account, ids, kind, &mut etags).await);
+    // One GET per id whose validator is not cached. Each refresh's failure or
+    // proven absence is released before the next request.
+    if requires_etag(kind) {
+        let missing: Vec<&ObjectId> = ids.iter().filter(|id| !etags.contains_key(&id.0)).collect();
+        for id in missing {
+            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                yield event;
+            }
+            match refresh_etag(account, id, kind).await {
+                Ok(etag) => {
+                    etags.insert(id.0.clone(), etag);
+                }
+                Err(outcome) => pending.push(outcome),
+            }
+        }
+    }
     let mut requests = Vec::new();
     let mut request_ids = Vec::new();
     for id in ids {
         if requires_etag(kind) && !etags.contains_key(&id.0) {
-            // Etag fetch failed; the failed outcome was recorded in
-            // `preflight_outcomes` by `refresh_missing_etags`.
+            // Etag fetch failed; its outcome is already in `pending`.
             continue;
         }
         let built = match request_for_mutation(account, id, kind, &etags) {
@@ -444,7 +559,7 @@ async fn submit_batch_with_version(
                 // engine's mutation pipeline cannot sweep for read-back
                 // either, since the terminal `Request(Malformed)` it would
                 // raise names the whole request rather than the one id.
-                preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+                pending.push(ItemOutcome::Failed(BatchFailure::new(
                     id.clone(),
                     into_account_error(
                         error,
@@ -470,7 +585,7 @@ async fn submit_batch_with_version(
             // routes to `ClientBug` rather than the misleading
             // `Unsupported(BulkMove)` shape that suggests the protocol
             // doesn't support moves at all. (graph-F4 / F1b)
-            preflight_outcomes.push(ItemOutcome::Failed(BatchFailure::new(
+            pending.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
                 super::graph_error::invalid_item_error(
                     operation_for_kind(kind),
@@ -489,14 +604,15 @@ async fn submit_batch_with_version(
         requests.push(request);
     }
 
-    let mut item_outcomes: Vec<ItemOutcome<MutationSuccess>> = preflight_outcomes;
-
     if !requests.is_empty() {
         assign_batch_ids(&mut requests);
         let replayable: Vec<_> = requests
             .iter()
             .map(super::batch::subrequest_replayable)
             .collect();
+        if let Some(event) = release(&mut pending, &tally, &unsupported) {
+            yield event;
+        }
         let response = match account.mailboxes.batch_resource(&request_ids) {
             Ok(resource) => {
                 super::batch::submit(
@@ -512,71 +628,44 @@ async fn submit_batch_with_version(
             Ok(response) => {
                 // Cache and outcome lanes must consume the same validated responses.
                 let resolved = resolve_batch_responses(&request_ids, response.responses);
-                update_etag_cache_from_responses(account, &request_ids, &resolved, kind).await;
+                // Synchronous, so the cache consequence is recorded before
+                // any verdict is released and no suspension point separates
+                // the decoded envelope from its release.
+                update_etag_cache_from_responses(account, &request_ids, &resolved, kind);
                 let operation = operation_for_kind(kind);
-                let mut absent_sources = HashSet::new();
-                for (index, item) in &resolved {
-                    if confirm_move_source_absence(account, &request_ids[*index], operation, item)
-                        .await
-                    {
-                        absent_sources.insert(*index);
+                let budget_for = |id: &ObjectId| account.mailboxes.budget_for_object(id);
+                let answered: HashSet<usize> = resolved.iter().map(|(index, _)| *index).collect();
+                // Every final answer and every omitted leg go out together,
+                // before the first source-absence probe: two releases with
+                // nothing between them would still be two drop points.
+                let mut probes = Vec::new();
+                for (index, item) in resolved {
+                    if probes_move_source(operation, &item) {
+                        probes.push((index, item));
+                    } else {
+                        pending.push(response_outcome(
+                            &request_ids[index], item, kind, &budget_for, false,
+                        ));
                     }
                 }
-                reconcile_mutation_responses(
-                    &request_ids,
-                    resolved,
-                    kind,
-                    &mut item_outcomes,
-                    &|id| account.mailboxes.budget_for_object(id),
-                    &replayable,
-                    &absent_sources,
-                );
+                pending.extend(unanswered_outcomes(&request_ids, &answered, kind, &replayable));
+                for (index, item) in probes {
+                    if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                        yield event;
+                    }
+                    let id = &request_ids[index];
+                    let absent = confirm_move_source_absence(account, id, operation, &item).await;
+                    pending.push(response_outcome(id, item, kind, &budget_for, absent));
+                }
             }
-            Err(error) => append_batch_failure(&request_ids, kind, error, &mut item_outcomes),
+            Err(error) => append_batch_failure(&request_ids, kind, error, &mut pending),
         }
     }
 
-    // Graph models only read, flagged and categories. A token outside that
-    // vocabulary (`\answered`, `$Junk`, any keyword) is absent from the
-    // PATCH body, so an acknowledged write carried only the projection:
-    // report it `Downgraded { FlagsPartiallyApplied }` naming the dropped
-    // tokens, never `Applied`, which would let the caller believe a keyword
-    // is set that Graph never stored. An op whose projection is EMPTY was
-    // already refused above as `Unsupported`.
-    let mut events = Vec::with_capacity(2);
-    if let MutationKind::SetFlags(op) = kind {
-        let unsupported = unsupported_flag_tokens(op);
-        if !unsupported.is_empty() {
-            for outcome in &mut item_outcomes {
-                if let ItemOutcome::Succeeded(success) = outcome
-                    && success.output == MutationSuccess::Applied
-                {
-                    success.output = MutationSuccess::Downgraded {
-                        actual: bifrost_types::MutationEffect::FlagsPartiallyApplied {
-                            unsupported: unsupported.clone(),
-                        },
-                    };
-                }
-            }
-            // Per chunk, before its outcomes. The chunk may hold only
-            // preflight failures or 412s, so the text claims nothing landed.
-            events.push(SyncEvent::Warning(bifrost_types::Warning::support_only(
-                bifrost_types::WarningKind::StrategyDowngraded,
-                format!(
-                    "Graph cannot express flags {}; only the supported projection is attempted",
-                    unsupported.join(", ")
-                ),
-            )));
-        }
+    if let Some(event) = release(&mut pending, &tally, &unsupported) {
+        yield event;
     }
-    events.push(SyncEvent::Batch(Batch {
-        items: item_outcomes,
-        page_boundary: PageBoundary::Page,
-        server_latency: Duration::default(),
-        bytes_in: tally.take(),
-        checkpoint: None::<Checkpoint>,
-    }));
-    Ok(events)
+    }
 }
 
 /// A failed envelope must not erase local decisions or abandon later chunks.
@@ -624,13 +713,13 @@ fn resolve_batch_responses(
     super::batch_routing::resolve_answers(0..request_ids.len(), responses)
 }
 
-async fn update_etag_cache_from_responses(
+fn update_etag_cache_from_responses(
     account: &GraphAccount,
     request_ids: &[ObjectId],
     responses: &[(usize, crate::types::BatchResponseItem)],
     kind: &MutationKind,
 ) {
-    let mut cache = account.etag_index.write().await;
+    let mut cache = account.etag_index.lock();
     for (index, response) in responses {
         let Some(id) = request_ids.get(*index) else {
             continue;
@@ -680,6 +769,12 @@ async fn update_etag_cache_from_responses(
 /// replay it". Reporting `Failed(ContractViolation)` instead classified
 /// terminal, so the engine recorded `failed_terminal` with no read-back
 /// and permanently mis-stated an applied mutation as a lost one.
+///
+/// The chunk stream composes `response_outcome` and `unanswered_outcomes`
+/// itself, because it releases the answers before the source-absence
+/// probes; this whole-envelope projection is the tests' view of the same two
+/// functions.
+#[cfg(test)]
 fn reconcile_mutation_responses(
     request_ids: &[ObjectId],
     responses: Vec<(usize, crate::types::BatchResponseItem)>,
@@ -691,120 +786,145 @@ fn reconcile_mutation_responses(
     replayable: &[bool],
     absent_sources: &HashSet<usize>,
 ) {
-    let mut seen_indices: HashSet<usize> = HashSet::new();
+    let answered: HashSet<usize> = responses.iter().map(|(index, _)| *index).collect();
     for (index, item) in responses {
-        seen_indices.insert(index);
-        let id = request_ids[index].clone();
-        let scope = ErrorScope::Message {
-            id: (id.0.clone()).into(),
-        };
-        let (headers, body, retry_after) = super::batch::response_parts(&item);
-        item_outcomes.push(mutation_item_outcome(
-            item.status,
-            headers,
-            body,
-            retry_after,
-            if skips_absent_write(operation_for_kind(kind), absent_sources.contains(&index)) {
-                crate::account::batch::AbsentMeans::Success
-            } else {
-                crate::account::batch::AbsentMeans::Failure
-            },
-            id.clone(),
-            operation_for_kind(kind),
-            scope,
-            budget_for(&id),
+        item_outcomes.push(response_outcome(
+            &request_ids[index],
+            item,
+            kind,
+            budget_for,
+            absent_sources.contains(&index),
         ));
     }
+    item_outcomes.extend(unanswered_outcomes(
+        request_ids,
+        &answered,
+        kind,
+        replayable,
+    ));
+}
 
-    for (index, id) in request_ids.iter().enumerate() {
-        if seen_indices.contains(&index) {
-            continue;
-        }
-        item_outcomes.push(ItemOutcome::Uncertain(BatchUncertain::new(
-            id.clone(),
-            super::graph_error::batch_response_missing(
-                operation_for_kind(kind),
-                Some(ErrorScope::Message {
-                    id: (id.0.clone()).into(),
-                }),
-                format!(
-                    "Graph $batch returned no response for {}; the item's fate is unknown",
-                    id.0
+/// One resolved `$batch` answer projected onto its submitted id.
+/// `absent_source` is the source-absence probe's verdict for a move `404`.
+fn response_outcome(
+    id: &ObjectId,
+    item: crate::types::BatchResponseItem,
+    kind: &MutationKind,
+    budget_for: &dyn Fn(&ObjectId) -> Option<bifrost_types::ThrottleBudget>,
+    absent_source: bool,
+) -> ItemOutcome<MutationSuccess> {
+    let scope = ErrorScope::Message {
+        id: (id.0.clone()).into(),
+    };
+    let (headers, body, retry_after) = super::batch::response_parts(&item);
+    mutation_item_outcome(
+        item.status,
+        headers,
+        body,
+        retry_after,
+        if skips_absent_write(operation_for_kind(kind), absent_source) {
+            crate::account::batch::AbsentMeans::Success
+        } else {
+            crate::account::batch::AbsentMeans::Failure
+        },
+        id.clone(),
+        operation_for_kind(kind),
+        scope,
+        budget_for(id),
+    )
+}
+
+/// The uncertain outcome of every submitted id the decoded envelope never
+/// answered.
+fn unanswered_outcomes(
+    request_ids: &[ObjectId],
+    answered: &HashSet<usize>,
+    kind: &MutationKind,
+    replayable: &[bool],
+) -> Vec<ItemOutcome<MutationSuccess>> {
+    request_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !answered.contains(index))
+        .map(|(index, id)| {
+            ItemOutcome::Uncertain(BatchUncertain::new(
+                id.clone(),
+                super::graph_error::batch_response_missing(
+                    operation_for_kind(kind),
+                    Some(ErrorScope::Message {
+                        id: (id.0.clone()).into(),
+                    }),
+                    format!(
+                        "Graph $batch returned no response for {}; the item's fate is unknown",
+                        id.0
+                    ),
+                    replayable.get(index).copied().unwrap_or(false),
                 ),
-                replayable.get(index).copied().unwrap_or(false),
-            ),
-        )));
+            ))
+        })
+        .collect()
+}
+
+/// Fetch the etag of one id that requires one and has no cached value.
+/// Returns its outcome instead when the fetch fails (`Failed`) or proves the
+/// subject absent (`Skipped`).
+async fn refresh_etag(
+    account: &GraphAccount,
+    id: &ObjectId,
+    kind: &MutationKind,
+) -> Result<GraphETag, ItemOutcome<MutationSuccess>> {
+    let id = id.clone();
+    match fetch_message_observation(account, &id, "id", operation_for_kind(kind)).await {
+        Ok(value) => {
+            if let Some(etag) = graph_etag(&value) {
+                Ok(etag)
+            } else {
+                // Missing etag after a refresh is a Graph
+                // contract violation (`Protocol(MissingField)`),
+                // not an `Unsupported` op. Surface it on the
+                // failed lane so the consumer sees structured
+                // evidence rather than a misclassified terminal.
+                Err(ItemOutcome::Failed(BatchFailure::new(
+                    id.clone(),
+                    protocol_violation(
+                        ProtocolErrorKind::MissingField,
+                        operation_for_kind(kind),
+                        Some(ErrorScope::Message {
+                            id: (id.0.clone()).into(),
+                        }),
+                        // The refresh was answered; this item's write is
+                        // left out of the batch, so it was never sent.
+                        bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                        format!(
+                            "Graph message {} did not expose an etag after refresh",
+                            id.0
+                        ),
+                    ),
+                )))
+            }
+        }
+        Err(error) if skips_absent_message(&error, operation_for_kind(kind)) => {
+            Err(ItemOutcome::Succeeded(bifrost_types::BatchSuccess::new(
+                id,
+                MutationSuccess::Skipped,
+            )))
+        }
+        Err(error) => Err(ItemOutcome::Failed(BatchFailure::new(id, error))),
     }
 }
 
-/// Fetch etags for ids that require one but don't have a cached value.
-/// Returns per-item `ItemOutcome::Failed` for ids where the fetch fails, and
-/// `MutationSuccess::Skipped` for subjects the fetch proved absent.
-async fn refresh_missing_etags(
-    account: &GraphAccount,
-    ids: &[ObjectId],
-    kind: &MutationKind,
-    etags: &mut HashMap<String, GraphETag>,
-) -> Vec<ItemOutcome<MutationSuccess>> {
-    if !matches!(kind, MutationKind::SetFlags(_) | MutationKind::Move(_)) {
-        return Vec::new();
+/// Whether a resolved `$batch` answer is a move `404` that only a probe of
+/// the source can classify: `ErrorItemNotFound` (or no code) can name either
+/// end of the move.
+fn probes_move_source(operation: AccountOperation, item: &crate::types::BatchResponseItem) -> bool {
+    if !is_move_operation(operation) || item.status != 404 {
+        return false;
     }
-
-    let missing = ids
-        .iter()
-        .filter(|id| !etags.contains_key(&id.0))
-        .cloned()
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Vec::new();
-    }
-
-    let mut failed = Vec::new();
-    for id in missing {
-        match fetch_message_observation(account, &id, "id", operation_for_kind(kind)).await {
-            Ok(value) => {
-                if let Some(etag) = graph_etag(&value) {
-                    etags.insert(id.0.clone(), etag.clone());
-                } else {
-                    // Missing etag after a refresh is a Graph
-                    // contract violation (`Protocol(MissingField)`),
-                    // not an `Unsupported` op. Surface it on the
-                    // failed lane so the consumer sees structured
-                    // evidence rather than a misclassified terminal.
-                    failed.push(ItemOutcome::Failed(BatchFailure::new(
-                        id.clone(),
-                        protocol_violation(
-                            ProtocolErrorKind::MissingField,
-                            operation_for_kind(kind),
-                            Some(ErrorScope::Message {
-                                id: (id.0.clone()).into(),
-                            }),
-                            // The refresh was answered; this item's write is
-                            // left out of the batch, so it was never sent.
-                            bifrost_types::AttemptCause::new(
-                                bifrost_types::TransmissionState::Unsent,
-                            ),
-                            format!(
-                                "Graph message {} did not expose an etag after refresh",
-                                id.0
-                            ),
-                        ),
-                    )));
-                }
-            }
-            Err(error) if skips_absent_message(&error, operation_for_kind(kind)) => {
-                failed.push(ItemOutcome::Succeeded(bifrost_types::BatchSuccess::new(
-                    id.clone(),
-                    MutationSuccess::Skipped,
-                )));
-            }
-            Err(error) => {
-                failed.push(ItemOutcome::Failed(BatchFailure::new(id.clone(), error)));
-            }
-        }
-    }
-
-    failed
+    let code = item
+        .body
+        .as_ref()
+        .and_then(|body| body["error"]["code"].as_str());
+    !code.is_some_and(|code| code != "ErrorItemNotFound")
 }
 
 fn is_move_operation(operation: AccountOperation) -> bool {
@@ -828,14 +948,7 @@ pub(crate) async fn confirm_move_source_absence(
 ) -> bool {
     // ErrorItemNotFound can name either end of the move. Outlook users
     // expect an error when the destination vanished and their mail remains.
-    if !is_move_operation(operation) || item.status != 404 {
-        return false;
-    }
-    let code = item
-        .body
-        .as_ref()
-        .and_then(|body| body["error"]["code"].as_str());
-    if code.is_some_and(|code| code != "ErrorItemNotFound") {
+    if !probes_move_source(operation, item) {
         return false;
     }
     fetch_message_observation(account, source, "id", operation)
@@ -1026,15 +1139,14 @@ pub(crate) async fn fetch_message_observation(
             if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) {
                 account
                     .etag_index
-                    .write()
-                    .await
+                    .lock()
                     .observe(&id.0, super::EtagObservation::Invalidated);
             }
             return Err(into_account_error(error, context));
         }
     };
     if let Some(etag) = graph_etag(&value) {
-        account.etag_index.write().await.insert(id.0.clone(), etag);
+        account.etag_index.lock().insert(id.0.clone(), etag);
     }
     Ok(value)
 }
@@ -1434,7 +1546,7 @@ mod tests {
             "AAMkItem=",
         );
         {
-            let mut cache = account.etag_index.write().await;
+            let mut cache = account.etag_index.lock();
             cache.insert(
                 public.0.clone(),
                 GraphETag::from_odata_annotation("W/\"pub\""),
@@ -1458,6 +1570,7 @@ mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        let events = merged_batches(events);
         let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -1702,7 +1815,7 @@ mod tests {
             bifrost_types::MutationConcurrency::ExpectedVersion(
                 bifrost_types::VersionedDoors::NONE,
             );
-        account.etag_index.write().await.insert(
+        account.etag_index.lock().insert(
             "m2".into(),
             GraphETag::from_odata_annotation("W/\"observed\""),
         );
@@ -1783,8 +1896,7 @@ mod tests {
         let account = shared_account();
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("m1".into(), GraphETag::from_odata_annotation("W/\"new\""));
         account.mailboxes.primary().script_rest([crate::client::ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
@@ -1817,6 +1929,7 @@ mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        let events = merged_batches(events);
         let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -1851,7 +1964,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_targets_keep_distinct_guards_and_absent_versions_use_cache() {
         let account = shared_account();
-        account.etag_index.write().await.insert(
+        account.etag_index.lock().insert(
             "m2".into(),
             GraphETag::from_odata_annotation("W/\"cached\""),
         );
@@ -2016,12 +2129,7 @@ mod tests {
                 .any(|event| matches!(event, bifrost_types::SyncEvent::Batch(_)))
         );
         let id = ObjectId("m1".into());
-        let cached = account
-            .etag_index
-            .write()
-            .await
-            .get(&id.0)
-            .expect("delta etag");
+        let cached = account.etag_index.lock().get(&id.0).expect("delta etag");
         let kind = MutationKind::SetFlags(FlagOp::Set(FlagSet::new()));
         let before = request_for_mutation(
             &account,
@@ -2031,13 +2139,13 @@ mod tests {
         )
         .expect("route")
         .expect("request");
-        account.etag_index.write().await.remove(&id.0);
-        let mut refreshed = HashMap::new();
-        assert!(
-            refresh_missing_etags(&account, std::slice::from_ref(&id), &kind, &mut refreshed)
+        account.etag_index.lock().remove(&id.0);
+        let refreshed = HashMap::from([(
+            id.0.clone(),
+            refresh_etag(&account, &id, &kind)
                 .await
-                .is_empty()
-        );
+                .expect("the refresh reads the etag"),
+        )]);
         let after = request_for_mutation(&account, &id, &kind, &refreshed)
             .expect("route")
             .expect("request");
@@ -2258,8 +2366,7 @@ mod tests {
         let account = shared_account();
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
         let responses = vec![crate::types::BatchResponseItem {
             id: "0".to_string(),
@@ -2274,12 +2381,8 @@ mod tests {
             &ids,
             &resolve_batch_responses(&ids, responses),
             &MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
-        )
-        .await;
-        assert_eq!(
-            account.etag_index.write().await.get("m0").as_deref(),
-            Some("new")
         );
+        assert_eq!(account.etag_index.lock().get("m0").as_deref(), Some("new"));
 
         let conflict = vec![crate::types::BatchResponseItem {
             id: "0".to_string(),
@@ -2293,9 +2396,8 @@ mod tests {
             &ids,
             &resolve_batch_responses(&ids, conflict),
             &MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
-        )
-        .await;
-        assert_eq!(account.etag_index.write().await.get("m0"), None);
+        );
+        assert_eq!(account.etag_index.lock().get("m0"), None);
     }
 
     #[tokio::test]
@@ -2303,8 +2405,7 @@ mod tests {
         let account = shared_account();
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
         let ids = [ObjectId("m0".to_string())];
         let responses = vec![crate::types::BatchResponseItem {
@@ -2320,10 +2421,9 @@ mod tests {
             &ids,
             &resolve_batch_responses(&ids, responses),
             &MutationKind::Destroy,
-        )
-        .await;
+        );
 
-        assert_eq!(account.etag_index.write().await.get("m0"), None);
+        assert_eq!(account.etag_index.lock().get("m0"), None);
     }
 
     /// A malformed `$batch` answering one request twice - a `412`
@@ -2337,8 +2437,7 @@ mod tests {
         let account = shared_account();
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
         let ids = [ObjectId("m0".to_string())];
         let resolved = resolve_batch_responses(
@@ -2361,7 +2460,7 @@ mod tests {
             ],
         );
         let kind = MutationKind::SetFlags(FlagOp::Set(FlagSet::new()));
-        update_etag_cache_from_responses(&account, &ids, &resolved, &kind).await;
+        update_etag_cache_from_responses(&account, &ids, &resolved, &kind);
         let mut outcomes = Vec::new();
         reconcile_mutation_responses(
             &ids,
@@ -2374,7 +2473,7 @@ mod tests {
         );
 
         assert_eq!(
-            account.etag_index.write().await.get("m0"),
+            account.etag_index.lock().get("m0"),
             None,
             "the conflict evicted the etag and the duplicate did not reinstall it"
         );
@@ -2846,8 +2945,7 @@ mod tests {
             let id = ObjectId("m1".to_string());
             account
                 .etag_index
-                .write()
-                .await
+                .lock()
                 .insert("m1".into(), GraphETag::from_odata_annotation("W/\"e\""));
             account
                 .mailboxes
@@ -2891,8 +2989,7 @@ mod tests {
         let id = ObjectId("m1".to_string());
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("m1".into(), GraphETag::from_odata_annotation("W/\"e\""));
         account
             .mailboxes
@@ -3272,7 +3369,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_batch_keeps_a_failed_etag_preflight() {
         let account = shared_account();
-        account.etag_index.write().await.insert(
+        account.etag_index.lock().insert(
             "cached".to_string(),
             GraphETag::from_odata_annotation("etag"),
         );
@@ -3292,6 +3389,7 @@ mod tests {
         )
         .await
         .expect("envelope failures are per item");
+        let events = merged_batches(events);
         let [SyncEvent::Batch(batch)] = events.as_slice() else {
             panic!("expected batch")
         };
@@ -3315,6 +3413,58 @@ mod tests {
         );
     }
 
+    /// A decoded `$batch` envelope releases every final answer and every
+    /// omitted leg in one batch before the source-absence probe of an
+    /// ambiguous move `404` starts. A consumer that stops there keeps the
+    /// acknowledged move.
+    #[tokio::test]
+    async fn a_dropped_bulk_move_keeps_the_envelope_answers_released_before_the_probe() {
+        let account = shared_account();
+        let ids = ["m0", "m1", "m2"].map(|id| ObjectId(id.to_string()));
+        for id in &ids {
+            account
+                .etag_index
+                .lock()
+                .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
+        }
+        account.mailboxes.primary().script_rest([
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "archive"}),
+            ),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"responses": [
+                    {"id": "0", "status": 201, "body": {"id": "moved0"}},
+                    {"id": "2", "status": 404, "body": {"error": {"code": "ErrorItemNotFound"}}},
+                ]}),
+            ),
+        ]);
+        let mut stream = bulk_move_stream(
+            account.clone(),
+            Box::pin(futures::stream::iter(ids.clone())),
+            MembershipScope::Folder(FolderId("archive".to_string())),
+        );
+        let Some(SyncEvent::Batch(batch)) = stream.next().await else {
+            panic!("the first event is the envelope's answers");
+        };
+        drop(stream);
+        let [
+            ItemOutcome::Succeeded(moved),
+            ItemOutcome::Uncertain(omitted),
+        ] = batch.items.as_slice()
+        else {
+            panic!("{:?}", batch.items);
+        };
+        assert_eq!(moved.item, ids[0]);
+        assert_eq!(omitted.item, ids[1]);
+        assert_eq!(
+            account.mailboxes.primary().take_rest_requests().len(),
+            2,
+            "the destination proof and the envelope, and no probe yet"
+        );
+    }
+
     #[tokio::test]
     async fn rejected_batch_keeps_a_cross_mailbox_move_refusal() {
         let account = shared_account();
@@ -3323,8 +3473,7 @@ mod tests {
         for id in [&foreign, &local] {
             account
                 .etag_index
-                .write()
-                .await
+                .lock()
                 .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
         }
         account.mailboxes.primary().script_rest([
@@ -3341,6 +3490,7 @@ mod tests {
         )
         .await
         .expect("envelope failures are per item");
+        let events = merged_batches(events);
         let [SyncEvent::Batch(batch)] = events.as_slice() else {
             panic!("expected batch")
         };

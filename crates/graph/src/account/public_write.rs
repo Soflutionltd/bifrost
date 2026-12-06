@@ -307,7 +307,7 @@ pub(super) async fn submit_move(
     };
     if matches!(outcome, ItemOutcome::Succeeded(_)) {
         // The REST validator named the item in its old folder.
-        account.etag_index.write().await.remove(&id.0);
+        account.etag_index.lock().remove(&id.0);
     }
     outcome
 }
@@ -541,7 +541,11 @@ pub(super) async fn submit(
                 unreachable!("only a move can return a replacement");
             };
             // The acknowledgment is fixed before the optional lookup: a
-            // failed or unusable conversion loses only the correlation.
+            // failed or unusable conversion loses only the correlation. A
+            // bulk stream dropped during the lookup does lose the verdict,
+            // since verdict and replacement are one outcome; the bulk lane
+            // keeps the correlation over closing that window until the owner
+            // rules otherwise (see `chunk_events` in `mutate.rs`).
             let replacement = match (landing, replacement) {
                 (_, None) => None,
                 (Landing::Public(destination), Some(native)) => {
@@ -1296,6 +1300,71 @@ mod tests {
         assert!(xml.contains(r#"<t:ItemId Id="item"/>"#));
     }
 
+    /// Each EWS write's verdict is released before the next write starts, so
+    /// a consumer that stops after the first acknowledgment keeps it: the
+    /// stream it drops holds no decided outcome.
+    #[tokio::test]
+    async fn a_dropped_bulk_stream_keeps_every_acknowledged_ews_verdict() {
+        use crate::account::{GraphClient, PushMode};
+        use crate::account::{cursor::PublicFolderRouting, foreign::encode_public_item_id, mutate};
+        use reqwest::{StatusCode, header::HeaderMap};
+
+        let script = ScriptedDispatch::new(
+            [
+                answer("DeleteItem", "Success", "NoError", ""),
+                answer("DeleteItem", "Success", "NoError", ""),
+            ]
+            .map(|xml| Canned::Response {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: xml.into(),
+            }),
+        );
+        let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+        let net = scripted_net(&script, NetConfig::default()).attach_account(
+            AccountId("public-drop".into()),
+            AccountSpec::new(Some(Arc::clone(&token))),
+        );
+        let client = GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token);
+        let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
+        let folder = FolderId("folder".into());
+        account
+            .seed_public_folder_for_tests(
+                folder.clone(),
+                PublicFolderRouting {
+                    anchor_mailbox: "content@contoso.com".into(),
+                    public_folder_mailbox: Some("pf@contoso.com".into()),
+                },
+            )
+            .await;
+        let first = encode_public_item_id(&folder, "one");
+        let mut stream = mutate::bulk_destroy_stream(
+            account,
+            Box::pin(futures::stream::iter([
+                first.clone(),
+                encode_public_item_id(&folder, "two"),
+            ])),
+        );
+        let Some(SyncEvent::Batch(batch)) = stream.next().await else {
+            panic!("the first event is the first write's verdict");
+        };
+        drop(stream);
+        let [ItemOutcome::Succeeded(success)] = batch.items.as_slice() else {
+            panic!("{:?}", batch.items);
+        };
+        assert_eq!(success.item, first);
+        assert_eq!(success.output, MutationSuccess::Applied);
+        assert!(
+            batch.bytes_in > 0,
+            "the write's bytes travel with its verdict"
+        );
+        assert_eq!(
+            script.requests().len(),
+            1,
+            "the verdict was released before the second write started"
+        );
+    }
+
     #[tokio::test]
     async fn public_bulk_write_uses_single_ews_verdicts_and_never_replays() {
         use crate::account::{GraphClient, PushMode};
@@ -1385,6 +1454,7 @@ mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        let events = mutate::merged_batches(events);
         let [
             SyncEvent::Warning(_),
             SyncEvent::Batch(batch),
@@ -1436,6 +1506,7 @@ mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        let events = mutate::merged_batches(events);
         let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -1580,6 +1651,7 @@ mod tests {
             ],
         )
         .await;
+        let events = mutate::merged_batches(events);
         let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -1624,6 +1696,7 @@ mod tests {
             ),
         ] {
             let events = collect(target, vec![id]).await;
+            let events = mutate::merged_batches(events);
             let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
                 panic!("{events:?}");
             };
@@ -1771,6 +1844,7 @@ mod tests {
             .collect::<Vec<_>>()
         };
         let items = |events: Vec<SyncEvent<ItemOutcome<MutationSuccess>>>| {
+            let events = mutate::merged_batches(events);
             let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
                 panic!("{events:?}");
             };

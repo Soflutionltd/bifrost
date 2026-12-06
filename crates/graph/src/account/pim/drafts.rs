@@ -230,7 +230,7 @@ pub(super) async fn evict_draft_etag(
     draft: &DraftHandle,
 ) {
     let id = crate::account::foreign::qualify_with_owner(owner, &draft.0);
-    account.etag_index.write().await.remove(&id);
+    account.etag_index.lock().remove(&id);
 }
 
 pub(super) fn message_from_send_request(

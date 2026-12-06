@@ -73,7 +73,7 @@ use crate::types::GraphMailFolder;
 #[cfg(test)]
 pub(crate) use self::autodiscover::{autodiscover_soap_url, autodiscover_xml_url};
 
-use self::etag_index::{EtagIndex, EtagObservation};
+use self::etag_index::{EtagLock, EtagObservation};
 use self::push::PushEndpoint;
 use self::scopes::{CursorIndex, FolderTree};
 
@@ -125,7 +125,7 @@ pub(crate) struct GraphAccount {
     pub(crate) cursor_index: Arc<RwLock<CursorIndex>>,
     pub(crate) folder_tree: Arc<RwLock<FolderTree>>,
     pub(crate) shutdown: CancellationToken,
-    pub(crate) etag_index: Arc<RwLock<EtagIndex>>,
+    pub(crate) etag_index: Arc<EtagLock>,
     pub(crate) public_folders: public_folders::PublicFolders,
     /// The account's primary SMTP, captured at open from the Graph
     /// profile. Seeds the `GetUserSettings` Autodiscover lookups.
@@ -1405,31 +1405,12 @@ impl Account for GraphAccount {
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
         let account = self.clone();
-        Box::pin(async move {
-            // Server-side state first, while the account is still usable:
-            // cancelling the token stops the workers that would otherwise be
-            // the ones retiring it, and both webhook subscriptions and EWS
-            // streaming subscriptions outlive this process if nobody asks the
-            // server to drop them.
-            //
-            // The retire walk is also what cancels the shutdown token, and
-            // it does so BEFORE it walks: the ordering is load-bearing for
-            // `push_subscribe` and the renewal recreate, both of which check
-            // the token under the lock they register under. There is no
-            // second `cancel()` here because the walk is infallible and
-            // cancels unconditionally as its first step.
-            push::retire_all_graph_subscriptions(&account).await;
-            // Claim a release for every live or orphaned EWS subscription,
-            // then join every account-owned push task (those releases and any
-            // Graph recreate install-or-undo) under ONE bound. A handle still
-            // running at the bound is dropped, never aborted: dropping a
-            // `JoinHandle` detaches its task, which then runs to completion,
-            // and those tasks own server-side cleanup that must not be cut
-            // short.
-            account.ews.retire(&account.push_tasks);
-            account.push_tasks.join().await;
-            Ok(())
-        })
+        // Server-side state first: both webhook subscriptions and EWS
+        // streaming subscriptions outlive this process if nobody asks the
+        // server to drop them. `close_account` cancels the shutdown token,
+        // seals push admission, publishes the retirement and waits for every
+        // admitted push effect under one bound; see `push_tasks`.
+        Box::pin(async move { push_tasks::close_account(&account).await })
     }
 }
 

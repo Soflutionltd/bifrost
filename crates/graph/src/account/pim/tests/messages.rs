@@ -50,8 +50,7 @@ async fn an_extended_property_clear_evicts_the_message_etag() {
     let refused = ObjectId("refused".to_string());
     account
         .etag_index
-        .write()
-        .await
+        .lock()
         .insert(cleared.0.clone(), GraphETag::from_odata_annotation("tag"));
     let error = delete_extended_property(
         &account,
@@ -61,7 +60,7 @@ async fn an_extended_property_clear_evicts_the_message_etag() {
     )
     .await
     .unwrap_err();
-    assert_eq!(account.etag_index.write().await.get(&cleared.0), None);
+    assert_eq!(account.etag_index.lock().get(&cleared.0), None);
     let record = error.partial_commit().expect("one clear committed");
     assert_eq!(
         record.primary().targets.refs[0].scope,
@@ -88,7 +87,7 @@ async fn write_batch_drains_past_a_failure_to_evict_a_later_destroy_etag() {
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let failed = ObjectId("failed".to_string());
     let destroyed = ObjectId("destroyed".to_string());
-    account.etag_index.write().await.insert(
+    account.etag_index.lock().insert(
         destroyed.0.clone(),
         GraphETag::from_odata_annotation("stale"),
     );
@@ -119,7 +118,7 @@ async fn write_batch_drains_past_a_failure_to_evict_a_later_destroy_etag() {
     .unwrap();
     assert_eq!(progress.failed.len(), 1);
     assert_eq!(progress.committed.len(), 1);
-    assert_eq!(account.etag_index.write().await.get(&destroyed.0), None);
+    assert_eq!(account.etag_index.lock().get(&destroyed.0), None);
     assert_eq!(client.take_rest_requests().len(), 1);
 }
 
@@ -473,7 +472,7 @@ async fn successful_pim_patches_discard_the_pre_write_validator() {
         set_is_read(account.clone(), MutationTarget::Message(id.clone()), true)
             .await
             .expect("the PATCH succeeded");
-        assert_eq!(account.etag_index.write().await.get(&id.0), None);
+        assert_eq!(account.etag_index.lock().get(&id.0), None);
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(

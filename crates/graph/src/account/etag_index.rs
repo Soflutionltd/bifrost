@@ -16,7 +16,7 @@ struct EtagEntry {
 /// Bounded LRU over entity tags.
 ///
 /// Every operation is one hash lookup plus one or two `BTreeMap` node
-/// operations - no scan of the cache. That matters because the write lock
+/// operations - no scan of the cache. That matters because the lock
 /// guarding this index is taken once per hydrated page and once per mutation
 /// preflight: a recency policy that walked the entries would make a full
 /// inventory pass cost `messages * capacity` comparisons, serialized, which
@@ -30,6 +30,27 @@ pub(crate) struct EtagIndex {
     /// keyed by that row's current `seq`, so eviction is `pop_first`.
     order: BTreeMap<u64, Arc<str>>,
     next_seq: u64,
+}
+
+/// The account's shared `EtagIndex`, behind a synchronous lock.
+///
+/// Taking it never suspends. The bulk mutation lane records a write's cache
+/// consequence between decoding the acknowledgment and yielding the verdict;
+/// an awaited lock there was a cancellation point at which a dropped stream
+/// lost an acknowledged verdict. No caller holds the guard across an await,
+/// and the guard is not `Send`, so a `Send` future that tried would not
+/// compile. Every critical section is a handful of map operations.
+#[derive(Default)]
+pub(crate) struct EtagLock(std::sync::Mutex<EtagIndex>);
+
+impl EtagLock {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, EtagIndex> {
+        // A panic mid-update leaves at worst a stale or missing validator,
+        // which the next write's precondition or preflight GET corrects.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// Reads learn a validator; writes consume the old one even without a new

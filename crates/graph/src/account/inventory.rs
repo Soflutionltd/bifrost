@@ -774,8 +774,7 @@ mod tests {
         let account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("gone".to_string(), GraphETag::from_odata_annotation("old"));
         let scope = CursorScope::FolderType {
             folder: FolderId("inbox".to_string()),
@@ -792,7 +791,7 @@ mod tests {
         assert_eq!(batch.removed, vec![ObjectId("gone".into())]);
         assert!(batch.checkpoint.accepted(false).is_some());
         let _ = stream.next().await;
-        assert_eq!(account.etag_index.write().await.get("gone"), None);
+        assert_eq!(account.etag_index.lock().get("gone"), None);
     }
 
     #[tokio::test]
@@ -1407,7 +1406,7 @@ mod tests {
                 ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
             ]);
             let account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
-            account.etag_index.write().await.insert(
+            account.etag_index.lock().insert(
                 "item".into(),
                 GraphETag::from_odata_annotation("mail-version"),
             );
@@ -1479,7 +1478,7 @@ mod tests {
             assert!(!ids.is_empty(), "changes stream events: {event_summary:?}");
             assert!(ids.iter().all(|id| id.0 == expected));
             assert_eq!(
-                account.etag_index.write().await.get("item").as_deref(),
+                account.etag_index.lock().get("item").as_deref(),
                 Some("mail-version")
             );
         }

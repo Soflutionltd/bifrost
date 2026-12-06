@@ -395,7 +395,7 @@ async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
                     (&primary_key, &shared_key)
                 };
                 {
-                    let mut cache = account.etag_index.write().await;
+                    let mut cache = account.etag_index.lock();
                     for key in [&primary_key, &shared_key] {
                         cache.insert(key.clone(), GraphETag::from_change_key("before"));
                     }
@@ -412,7 +412,7 @@ async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
                 )
                 .await;
                 assert_eq!(result.is_ok(), succeeds);
-                let mut cache = account.etag_index.write().await;
+                let mut cache = account.etag_index.lock();
                 assert_eq!(
                     cache.get(target).as_deref(),
                     if succeeds { None } else { Some("W/\"before\"") },
@@ -463,7 +463,7 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
                 "draft",
             );
             {
-                let mut cache = account.etag_index.write().await;
+                let mut cache = account.etag_index.lock();
                 cache.insert(key.clone(), GraphETag::from_change_key("before"));
                 cache.insert(sibling.clone(), GraphETag::from_change_key("sibling"));
             }
@@ -473,7 +473,7 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
             )
             .await;
             assert_eq!(result.is_ok(), succeeds);
-            let mut cache = account.etag_index.write().await;
+            let mut cache = account.etag_index.lock();
             assert_eq!(
                 cache.get(&key).as_deref(),
                 if succeeds { None } else { Some("W/\"before\"") },
@@ -667,8 +667,7 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
         account
             .etag_index
-            .write()
-            .await
+            .lock()
             .insert("draft".into(), GraphETag::from_change_key("before"));
         if raw {
             send_raw_message(
@@ -691,7 +690,7 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
                 ))
             );
         }
-        assert_eq!(account.etag_index.write().await.get("draft"), None);
+        assert_eq!(account.etag_index.lock().get("draft"), None);
         assert_eq!(client.take_rest_requests().len(), 2);
     }
 }
