@@ -428,7 +428,7 @@ fn query_term(value: &str) -> String {
 // name spelling (space and `/` become `-`) can make two labels collide, and a
 // stored rule written by name drifts on rename. `labelIds` on the list calls
 // only expresses a positive top-level conjunct.
-pub(super) fn container_query(id: &str) -> String {
+fn container_query(id: &str) -> String {
     super::flags::container_search_operator(id)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("label:{}", query_term(id)))
@@ -473,6 +473,18 @@ mod tests {
 
     fn filter_query(filter: &SearchFilter) -> Result<String, AccountError> {
         super::filter_query(filter, AccountOperation::Search)
+    }
+
+    #[test]
+    fn container_queries_share_case_insensitive_system_vocabulary() {
+        for id in ["inbox", "sent", "draft", "trash", "spam", "Archive"] {
+            assert_eq!(
+                container_query(id),
+                container_query(&id.to_ascii_uppercase())
+            );
+        }
+        assert!(container_query("Archive").starts_with("-in:inbox"));
+        assert_eq!(container_query("Label_Case"), "label:Label_Case");
     }
 
     #[test]

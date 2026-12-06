@@ -302,17 +302,10 @@ Calendar shares a HOST with Gmail but not a path root, so it cannot ride the
 Gmail base; People differs in both. All four compose, so a harness can redirect
 any subset.
 
-`RATATOSKR_TEST_GCAL_ENDPOINT` still sets the Calendar base when
-`with_calendar_api_base` is not called. It is **legacy, kept working
-deliberately**: downstream harnesses set it, and removing it would not fail
-their builds - it would silently stop redirecting and send their test traffic to
-the real Google Calendar API. It is now read ONCE per client construction
-(`default_calendar_base`) rather than on every request. It was previously a
-`std::env::var` read per call, which meant a `getenv` on a hot path,
-process-global state read from inside a library, no way to point two accounts at
-two Calendar endpoints in one process, and a bifrost crate naming its downstream
-consumer in an identifier. An explicit `with_calendar_api_base` always wins; a
-variable set after a client is built does not affect that client.
+Calendar defaults to its production base. A harness supplies the full Calendar
+API base, including its path root, through `with_calendar_api_base`. The
+override is per factory, so accounts in one process can use different
+Calendar endpoints.
 
 Rate limits are registered against hosts derived from the configured bases.
 Each bucket is scoped by engine account identity AND API surface (Gmail, People,
@@ -665,11 +658,13 @@ and in stored rules alike, judged on the tree as written, before constant
 folding: it would render as a valueless operator (`subject:`) Gmail gives no
 meaning to, and folding it to "every message" could widen a rule that moves or
 deletes mail. A rule listed from Gmail with a blank criterion is read back
-unchanged, so recreating it is refused rather than guessed at. `Body` has no body-only
-Gmail operator and is sent as a free-text term, which Gmail also matches
-against headers such as the subject: a `Body` search can return a
-subject-only hit, and beneath `Not` it drops one. That is Gmail's own
-message-text search, kept so Gmail accounts have body search at all. A value
+unchanged, so recreating it is refused rather than guessed at.
+The shared search contract permits providers to widen `Body` to message text.
+Gmail has no body-only operator, so searches and stored rules send `Body`
+as a free-text term. Gmail also matches headers such as the subject. A
+subject-only hit can appear in search results or trigger a stored rule, and
+`Not(Body(...))` excludes it. This follows Gmail's own message-text search
+and keeps body search available on Gmail accounts. A value
 that would lex as syntax (a colon, a leading `-` or `+`, a bare `OR` / `AND`)
 is quoted in every field, so `Body("in:trash")` is a phrase, not the folder
 operator. User labels (`Labeled`, and `In` for a non-system id) are sent as

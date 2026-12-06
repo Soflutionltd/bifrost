@@ -20,8 +20,6 @@ use crate::types::{
 use super::error::{GmailErrorContext, into_account_error};
 use super::flags;
 use super::flags::{LABEL_STARRED, LABEL_TRASH, LABEL_UNREAD};
-#[cfg(test)]
-use super::query::container_query;
 use super::query::{condition_query, gmail_expression, refuse_blank_operands, sanitize_term};
 
 pub(crate) fn list(
@@ -569,18 +567,6 @@ mod tests {
                 "{blank:?} must be refused"
             );
         }
-    }
-
-    #[test]
-    fn container_queries_share_case_insensitive_system_vocabulary() {
-        for id in ["inbox", "sent", "draft", "trash", "spam", "Archive"] {
-            assert_eq!(
-                container_query(id),
-                container_query(&id.to_ascii_uppercase())
-            );
-        }
-        assert!(container_query("Archive").starts_with("-in:inbox"));
-        assert_eq!(container_query("Label_Case"), "label:Label_Case");
     }
 
     #[test]

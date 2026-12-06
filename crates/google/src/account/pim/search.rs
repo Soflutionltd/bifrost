@@ -152,21 +152,8 @@ fn page_token(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::query::container_query;
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
-
-    #[test]
-    fn container_queries_share_case_insensitive_system_vocabulary() {
-        for id in ["inbox", "sent", "draft", "trash", "spam", "Archive"] {
-            assert_eq!(
-                container_query(id),
-                container_query(&id.to_ascii_uppercase())
-            );
-        }
-        assert!(container_query("Archive").starts_with("-in:inbox"));
-        assert_eq!(container_query("Label_Case"), "label:Label_Case");
-    }
 
     #[test]
     fn search_query_combines_structured_and_provider_terms() {

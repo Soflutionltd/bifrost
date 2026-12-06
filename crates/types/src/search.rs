@@ -5,8 +5,10 @@
 //! into the provider's native query and matches each leaf the way the
 //! provider's own search matches it, so tokenization, stemming and case
 //! handling are the provider's. A leaf a provider has no operator for is
-//! refused as `Unsupported`, never approximated by a search over a
-//! different field. Operators outside the AST are reached through the
+//! refused as `Unsupported`. Providers may widen `Body` to message text.
+//! Gmail does this, so the term can also match headers such as the subject.
+//! Other leaves require a search of the requested field.
+//! Operators outside the AST are reached through the
 //! protocol-specific raw query, either request-wide
 //! (`SearchRequest::provider_query`) or as a composable leaf
 //! (`SearchFilter::ProviderQuery`). The raw string means the same thing in
@@ -41,7 +43,8 @@ pub enum SearchFilter {
     To(String),
     /// Free-text in the `Subject` header.
     Subject(String),
-    /// Free-text anywhere in the body.
+    /// Free-text in the body. Providers may widen this to message text,
+    /// as Gmail does by also matching headers such as the subject.
     Body(String),
     /// Attachment search. See [`AttachmentFilter`] for what each form
     /// means and which providers evaluate it.
