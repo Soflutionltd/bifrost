@@ -134,11 +134,13 @@ cannot be cleared by decoration.
 optional scope, budget identities and local-hold provenance. These fields
 cannot occur on other primary failures. `StateCause::{CursorInvalid,
 ScopeRevoked, ScopeCapabilityLost}` each require a `CursorScope`. The cause
-owns the error's scope and recovery target. An explicit `.scope(Cursor(..))`
-rebind updates that typed target, preserving DAV's collection-to-account cursor
-routing; unrelated diagnostic scope cannot erase it. An enterprise user losing
-one delegated folder expects only that folder quarantined, and an expired
-collection token must restart the exact cursor advertised by the account.
+owns the error's scope and recovery target through construction and
+decoration. `.scope(..)` sets diagnostic scope when the primary cause does
+not already own it. An enterprise user losing one delegated folder expects
+only that folder quarantined. DAV explicitly calls
+`AccountError::rebind_cursor_invalidation` so an expired collection token
+restarts the exact active cursor key, including legacy keys and equivalent
+URL spellings. Rebinding retains the error's evidence.
 
 `ServerCause::Error { status }` owns the classification status. Its kind is
 recomputed on every build; a missing primary status never borrows another
@@ -947,7 +949,8 @@ count and the fields written, so the count cannot drift from the body
 across the variable-width cursor shapes - a drift that self-describing
 JSON hides but length-prefixed formats turn into corrupt output.
 `AccountOperation` is the large
-`#[non_exhaustive]` operation enum; `is_idempotent()` is the
+`#[non_exhaustive]` operation enum; its exhaustive `is_idempotent()` table
+requires an explicit replay classification for each new operation. It is the
 default idempotency source `derive` consults when no explicit
 `idempotency_override` is supplied. This is a logical-operation recovery
 policy, not proof that every HTTP leg of that operation is replayable.

@@ -570,49 +570,97 @@ impl AccountOperation {
         // branch; a provider that renames by id can widen its own case with
         // `idempotency_override(true)`.
         //
-        // Absolute-state writes against known ids are idempotent and stay OUT
-        // of this set:
-        // re-applying `UpdateFlags` / `SetKeyword` / `SetLabelMembership` /
-        // `SetCategory` / `SetExtendedProperty` / `SetImportance` /
-        // `SetIsRead`, the `*Update` family, and the singleton settings
-        // writers drive the target to the same value, so a blind retry
-        // is safe (pinned by the JMAP `UpdateFlags` contract test).
-        // `FilterUpdate` is the one `*Update` exception, in the set below:
-        // it is not an id-keyed absolute-state write on every protocol -
-        // Gmail filter "update" is delete+create, and ManageSieve keys on
-        // the script name - so a blind replay can double-apply.
-        // Read-only and discovery operations are idempotent by omission.
-        !matches!(
-            self,
+        // Reads, discovery and absolute-state writes against known ids are
+        // repeatable. Reapplying flag edits, id-keyed updates and singleton
+        // settings drives the target to the same value.
+        // FilterUpdate is an exception: Gmail implements it as delete+create,
+        // and ManageSieve keys on script name, so replay can double-apply.
+        match self {
             Self::PushSubscribe
-                | Self::Send
-                | Self::BulkMove
-                | Self::BulkDestroy
-                | Self::MoveThread
-                | Self::DeleteThread
-                | Self::AddToContainer
-                | Self::RemoveFromContainer
-                | Self::AttachmentUpload
-                | Self::HostAttachment
-                | Self::DraftCreate
-                | Self::DraftDiscard
-                | Self::DraftSend
-                | Self::CancelScheduledSend
-                | Self::RescheduleSend
-                | Self::ContainerCreate
-                | Self::ContainerRename
-                | Self::ContainerMove
-                | Self::ContainerDelete
-                | Self::FilterCreate
-                | Self::FilterUpdate
-                | Self::FilterDelete
-                | Self::ContactCreate
-                | Self::ContactDelete
-                | Self::EventCreate
-                | Self::EventDelete
-                | Self::EventRsvp
-                | Self::Expunge
-        )
+            | Self::Send
+            | Self::BulkMove
+            | Self::BulkDestroy
+            | Self::MoveThread
+            | Self::DeleteThread
+            | Self::AddToContainer
+            | Self::RemoveFromContainer
+            | Self::AttachmentUpload
+            | Self::HostAttachment
+            | Self::DraftCreate
+            | Self::DraftDiscard
+            | Self::DraftSend
+            | Self::CancelScheduledSend
+            | Self::RescheduleSend
+            | Self::ContainerCreate
+            | Self::ContainerRename
+            | Self::ContainerMove
+            | Self::ContainerDelete
+            | Self::FilterCreate
+            | Self::FilterUpdate
+            | Self::FilterDelete
+            | Self::ContactCreate
+            | Self::ContactDelete
+            | Self::EventCreate
+            | Self::EventDelete
+            | Self::EventRsvp
+            | Self::Expunge => false,
+            Self::CategoryDefinitionsList
+            | Self::MessageReactionsRead
+            | Self::Discover
+            | Self::EstablishCursor
+            | Self::DiscoverCursorScopes
+            | Self::DiscoverMemberships
+            | Self::ScopeLifecycle
+            | Self::SyncInventory
+            | Self::SyncChanges
+            | Self::Hydrate
+            | Self::HydrateThread
+            | Self::HydrateMessage
+            | Self::OpenBlob
+            | Self::OpenBlobRange
+            | Self::OpenRawRfc822
+            | Self::PushUnsubscribe
+            | Self::PushStream
+            | Self::UpdateFlags
+            | Self::SetStarred
+            | Self::MarkReplied
+            | Self::MarkForwarded
+            | Self::MarkMdnSent
+            | Self::SetKeyword
+            | Self::SetLabelMembership
+            | Self::SetCategory
+            | Self::SetExtendedProperty
+            | Self::SetImportance
+            | Self::SetIsRead
+            | Self::DraftUpdate
+            | Self::Search
+            | Self::SearchMessages
+            | Self::ContainersList
+            | Self::IdentitiesList
+            | Self::IdentityUpdate
+            | Self::VacationGet
+            | Self::VacationSet
+            | Self::QuotaGet
+            | Self::FiltersList
+            | Self::FilterValidate
+            | Self::AddressBooksList
+            | Self::ContactsList
+            | Self::ContactGet
+            | Self::ContactUpdate
+            | Self::ContactSearch
+            | Self::ContactAutocomplete
+            | Self::DirectorySearch
+            | Self::DirectoryGroupsList
+            | Self::DirectoryGroupExpand
+            | Self::CalendarsList
+            | Self::EventsInRange
+            | Self::EventGet
+            | Self::EventUpdate
+            | Self::EventSearch
+            | Self::EventAutocomplete
+            | Self::Close
+            | Self::ScheduledSendsList => true,
+        }
     }
 }
 

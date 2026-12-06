@@ -114,6 +114,32 @@ impl AccountError {
         .expect("valid page cursor classification")
     }
 
+    /// Route a cursor invalidation to the exact active cursor key.
+    ///
+    /// DAV may accept a legacy key or an equivalent URL spelling. An expired
+    /// token must restart the cursor the user actually has stored. This
+    /// explicitly changes the recovery target and retains diagnostics and secondary
+    /// causes. Errors other than cursor invalidations pass through.
+    #[must_use]
+    pub fn rebind_cursor_invalidation(self, scope: &crate::CursorScope) -> Self {
+        let PrimaryCause::State(super::cause::StateCause::CursorInvalid { scope: current }) =
+            &self.inner.primary_cause
+        else {
+            return self;
+        };
+        if current == scope {
+            return self;
+        }
+
+        let mut parts = self.into_rebuild_parts();
+        parts.primary_cause = PrimaryCause::State(super::cause::StateCause::CursorInvalid {
+            scope: scope.clone(),
+        });
+        super::builder::AccountErrorBuilder::from_rebuild(parts)
+            .try_build()
+            .expect("rebinding a cursor invalidation preserves its classification")
+    }
+
     /// Quarantine a denied foreign scope while retaining the original evidence.
     /// Non-permission errors and scopes without a foreign owner pass unchanged.
     #[must_use]
@@ -497,10 +523,9 @@ impl AccountError {
     ///
     /// `into_builder` is for *decoration*, not reclassification: the
     /// returned builder carries the original `PrimaryCause` and exposes no
-    /// kind-changing path. `push_cause` only
-    /// appends secondary evidence to the chain. If a caller needs a
-    /// different primary `kind` or a different outermost `Cause`, it
-    /// must construct a fresh builder via `AccountErrorBuilder::new`.
+    /// way to replace it. `push_cause` only appends secondary evidence to
+    /// the chain. Use `AccountErrorBuilder::new` to classify a fresh failure
+    /// or `Self::rebind_cursor_invalidation` to route an expired cursor.
     ///
     /// Derived fields (`recovery`, `remediation`, `message_key`) are
     /// recomputed on `try_build()` using only the original classification
@@ -509,11 +534,15 @@ impl AccountError {
     /// survive the round-trip.
     #[must_use]
     pub fn into_builder(self) -> super::builder::AccountErrorBuilder {
+        super::builder::AccountErrorBuilder::from_rebuild(self.into_rebuild_parts())
+    }
+
+    fn into_rebuild_parts(self) -> super::builder::RebuildParts {
         let inner = Arc::try_unwrap(self.inner).unwrap_or_else(|arc| (*arc).clone());
         let mut causes = inner.chain.into_vec();
         causes.remove(0);
         let primary_cause = inner.primary_cause;
-        super::builder::AccountErrorBuilder::from_rebuild(super::builder::RebuildParts {
+        super::builder::RebuildParts {
             original_error: inner.original_error,
             partial_commit: inner.partial_commit,
             primary_cause,
@@ -528,7 +557,7 @@ impl AccountError {
             unsupported_reason: inner.unsupported_reason,
             field_violations: inner.field_violations,
             displaced_holds: inner.displaced_holds,
-        })
+        }
     }
 }
 

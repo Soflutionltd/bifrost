@@ -247,19 +247,10 @@ impl AccountErrorBuilder {
         self
     }
 
-    /// Sets the diagnostic scope. A `Cursor` scope also retargets a
-    /// scope-directed state cause, so a producer can rebind it to the exact
-    /// stored cursor key (dav-core's collection-to-account routing). The
-    /// cause type always carries a target, so there is no scope-less shape
-    /// left to reject here; a producer must mint the cause with a truthful
-    /// scope, never a placeholder it expects a later call to fix.
+    /// Sets diagnostic scope. Scope-directed causes keep their own scope
+    /// so decoration cannot redirect cursor recovery.
     #[must_use]
     pub fn scope(mut self, scope: ErrorScope) -> Self {
-        if let ErrorScope::Cursor(target) = &scope
-            && let Some(primary) = self.primary_cause.cursor_scope_mut()
-        {
-            *primary = target.clone();
-        }
         self.scope = Some(scope);
         self
     }
@@ -447,8 +438,8 @@ impl AccountErrorBuilder {
     /// bug, not recoverable runtime state.
     pub fn try_build(mut self) -> Result<AccountError, AccountErrorBuildError> {
         let kind = self.primary_cause.kind();
-        // Scope-directed failures own their routing identity. A cursor rebind
-        // updates this typed identity; unrelated diagnostic scope cannot erase it.
+        // Scope-directed failures own their routing identity. Decoration
+        // cannot redirect an enterprise user's recovery to a different cursor.
         if let Some(scope) = self.primary_cause.cursor_scope() {
             self.scope = Some(ErrorScope::Cursor(scope.clone()));
         }
@@ -1028,7 +1019,7 @@ mod primary_cause_tests {
     }
 
     #[test]
-    fn primary_state_scope_survives_decoration_and_explicit_rebinding() {
+    fn primary_state_scope_survives_decoration() {
         let original = CursorScope::Folder(FolderId("original".into()));
         let rebound = CursorScope::Folder(FolderId("rebound".into()));
         for (state, directive) in [
@@ -1059,7 +1050,8 @@ mod primary_cause_tests {
                 .try_build()
                 .unwrap();
             assert_eq!(error.scope(), Some(&ErrorScope::Cursor(original.clone())));
-            assert_eq!(error.recovery(), &RecoveryClass::Engine(directive));
+            let recovery = RecoveryClass::Engine(directive);
+            assert_eq!(error.recovery(), &recovery);
             // Cover both the shared Arc and uniquely owned rebuild paths.
             let shared = error.clone();
             let mut rebuilt = error;
@@ -1069,15 +1061,43 @@ mod primary_cause_tests {
                     .scope(ErrorScope::Cursor(rebound.clone()))
                     .try_build()
                     .unwrap();
-                assert_eq!(rebuilt.scope(), Some(&ErrorScope::Cursor(rebound.clone())));
-                assert!(matches!(rebuilt.recovery(), RecoveryClass::Engine(d)
-                    if d.target_scope() == Some(rebound.clone())));
+                assert_eq!(rebuilt.scope(), Some(&ErrorScope::Cursor(original.clone())));
+                assert_eq!(rebuilt.recovery(), &recovery);
                 assert!(matches!(rebuilt.chain().outermost(), Cause::State(
                     StateCause::CursorInvalid { scope } | StateCause::ScopeCapabilityLost { scope }
-                    | StateCause::ScopeRevoked { scope }) if scope == &rebound));
+                    | StateCause::ScopeRevoked { scope }) if scope == &original));
             }
             assert_eq!(shared.scope(), Some(&ErrorScope::Cursor(original.clone())));
         }
+    }
+
+    #[test]
+    fn cursor_invalidation_explicitly_rebinds_with_evidence() {
+        let stored = CursorScope::Folder(FolderId("stored".into()));
+        let canonical = CursorScope::Folder(FolderId("canonical".into()));
+        let error = AccountErrorBuilder::new(PrimaryCause::State(StateCause::CursorInvalid {
+            scope: canonical.clone(),
+        }))
+        .scope(ErrorScope::Cursor(stored.clone()))
+        .status(Some(403))
+        .push_cause(Cause::State(StateCause::SchemaIncompatible))
+        .try_build()
+        .unwrap();
+        assert_eq!(error.scope(), Some(&ErrorScope::Cursor(canonical)));
+
+        let rebound = error.rebind_cursor_invalidation(&stored);
+        assert_eq!(rebound.scope(), Some(&ErrorScope::Cursor(stored.clone())));
+        assert_eq!(
+            rebound.recovery(),
+            &RecoveryClass::Engine(EngineDirective::RestartScope(stored.clone()))
+        );
+        assert!(matches!(rebound.chain().outermost(), Cause::State(
+            StateCause::CursorInvalid { scope }) if scope == &stored));
+        assert!(matches!(
+            rebound.chain().iter().nth(1),
+            Some(Cause::State(StateCause::SchemaIncompatible))
+        ));
+        assert_eq!(rebound.telemetry_fields().status, Some(403));
     }
 
     #[test]

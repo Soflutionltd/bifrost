@@ -174,17 +174,6 @@ impl PrimaryCause {
         }
     }
 
-    pub(crate) fn cursor_scope_mut(&mut self) -> Option<&mut CursorScope> {
-        match self {
-            Self::State(
-                StateCause::CursorInvalid { scope }
-                | StateCause::ScopeRevoked { scope }
-                | StateCause::ScopeCapabilityLost { scope },
-            ) => Some(scope),
-            _ => None,
-        }
-    }
-
     #[must_use]
     pub fn cursor_scope(&self) -> Option<&CursorScope> {
         match self {
