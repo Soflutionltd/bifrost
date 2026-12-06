@@ -4233,6 +4233,7 @@ mod tests {
             Vec::new(),
             RetryPolicy::default(),
         );
+        let started = tokio::time::Instant::now();
         let error = match account
             .get("https://retry.test/resource")
             .without_bearer_auth()
@@ -4243,6 +4244,9 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("the deadline leaves no retry"),
         };
+        // The post-sleep check returns the same error, so only the clock
+        // tells a wait refused up front from one slept into the deadline.
+        assert_eq!(started.elapsed(), Duration::ZERO, "nothing slept");
         assert!(matches!(
             error.terminal(),
             Error::RetryBudgetExhausted {
