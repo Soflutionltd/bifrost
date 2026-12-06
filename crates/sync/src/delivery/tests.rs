@@ -9,6 +9,87 @@ fn account_cursor_and_attachment_events_are_distinct() {
     assert_eq!(EventScope::Account.cursor(), None);
 }
 
+fn inventory_entry(id: &str) -> bifrost_types::InventoryEntry {
+    bifrost_types::InventoryEntry {
+        id: bifrost_types::ObjectId(id.into()),
+        memberships: vec![bifrost_types::MembershipScope::Folder(
+            bifrost_types::FolderId("inbox".into()),
+        )],
+        blob_id: Some(bifrost_types::BlobId("blob".into())),
+        fingerprint: bifrost_types::Fingerprint {
+            server_version: bifrost_types::ServerVersion::Unavailable,
+            size: Some(42),
+            flags_hash: bifrost_types::canonical_flags_hash(["\\Seen"]),
+        },
+        thread_id: Some(bifrost_types::ThreadId("thread".into())),
+        message_id: Some("m@example.test".into()),
+        references: vec!["r@example.test".into()],
+        in_reply_to: Some("r@example.test".into()),
+    }
+}
+
+/// A walk page hands the consumer each listed entry whole, ahead of its
+/// removals, in the page's one batch. The id-only
+/// projection threw memberships, fingerprint and threading away here, and the
+/// consumer had to fetch them again.
+#[test]
+fn an_inventory_page_carries_each_entry_whole() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let (writer_tx, writer_rx) = mpsc::channel(4);
+    drop(writer_rx);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let scope = CursorScope::Account;
+    let entry = inventory_entry("listed");
+    let batch = bifrost_types::InventoryBatch {
+        items: vec![entry.clone()],
+        removed: vec![bifrost_types::ObjectId("gone".into())],
+        page_boundary: bifrost_types::PageBoundary::Page,
+        server_latency: std::time::Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: bifrost_types::PageCheckpoint::None,
+        coverage: bifrost_types::InventoryCoverageReport::complete(
+            bifrost_types::CoverageDomain::full(scope.clone()),
+        ),
+        identity: None,
+    };
+    let result = publisher
+        .publish_inventory(
+            publisher.delivery.try_reserve().unwrap(),
+            &scope,
+            &batch,
+            batch.items.iter(),
+            batch.removed.iter(),
+            None,
+            h.coverage.next_generation(),
+            h.coverage.scope_fence(&scope),
+            None,
+            crate::delivery::PageClaim::Debt,
+            None,
+        )
+        .expect("valid inventory projection");
+    assert!(matches!(result, InventoryPublication::Published));
+    let event = receiver.try_recv().expect("page");
+    let SyncEvent::Batch(page) = event.event.as_ref() else {
+        panic!("expected a batch");
+    };
+    let [
+        bifrost_types::Change::Inventory(delivered),
+        bifrost_types::Change::ObjectChange(removal),
+    ] = page.items.as_slice()
+    else {
+        panic!("expected the entry then the removal, got {:?}", page.items);
+    };
+    assert!(!delivered.differs_from(&entry), "the entry arrives whole");
+    assert_eq!(removal.id, bifrost_types::ObjectId("gone".into()));
+    assert_eq!(removal.kind, bifrost_types::ObjectChangeKind::Destroyed);
+}
+
 fn warning_event(message: &str) -> MultiplexerEvent {
     MultiplexerEvent {
         scope: EventScope::Account,
@@ -218,7 +299,7 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
             ),
             identity: None,
         };
-        let id = bifrost_types::ObjectId("stale".into());
+        let id = inventory_entry("stale");
         let ids = std::iter::once_with(|| {
             if account_reset {
                 h.coverage.raise_account_fence();
@@ -404,7 +485,7 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
         ),
         identity: None,
     };
-    let id = bifrost_types::ObjectId("item".into());
+    let id = inventory_entry("item");
     let result = publisher
         .publish_inventory(
             publisher.delivery.try_reserve().unwrap(),
@@ -678,6 +759,39 @@ fn the_ledgerless_door_refuses_a_token_bearing_event() {
         Err(broadcast::error::TryRecvError::Empty)
     ));
     assert!(h.delivery.publish_acknowledgeable(event(None)));
+    assert!(receiver.try_recv().is_ok());
+}
+
+/// An inventory entry reaches a consumer only on a walk page. A caller-built
+/// batch carrying one is refused at the caller doors, as a caller-built
+/// retirement is, while the same batch without it goes through.
+#[test]
+fn caller_doors_refuse_a_caller_built_inventory_entry() {
+    let h = delivery_harness(4);
+    let mut receiver = h.subscribe();
+    let event = |items| {
+        MultiplexerEvent::unacked(
+            EventScope::Cursor(CursorScope::Account),
+            Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                items,
+                page_boundary: bifrost_types::PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: None,
+            })),
+        )
+    };
+    let entry = || vec![bifrost_types::Change::Inventory(inventory_entry("forged"))];
+    assert!(!h.delivery.publish_acknowledgeable(event(entry())));
+    assert!(matches!(
+        h.delivery.publish_unacked(event(entry())),
+        UnackedPublication::Refused
+    ));
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(h.delivery.publish_acknowledgeable(event(Vec::new())));
     assert!(receiver.try_recv().is_ok());
 }
 

@@ -25,9 +25,8 @@ pub(super) struct BackfillWiring {
 /// Backfill orchestrator. Walks the registered cursor scopes and runs
 /// one partition pass per scope via `BackfillRunner::run_partition`.
 ///
-/// The runner uses the slot's shared `LiveSupersedes` set so live
-/// `Created` events from the multiplexer skip over inventory entries
-/// the user has already seen.
+/// The runner filters through the slot's shared `LiveSupersedes` set,
+/// which no production path populates (see `LiveSupersedes`).
 ///
 /// Resume: the in-memory `BackfillRegistry` is wiped on detach, so the
 /// only durable record of backfill progress is the consumer-acked

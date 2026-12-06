@@ -361,12 +361,15 @@ pub(crate) async fn drive_changes_stream_admitted(
         // A retirement is the engine's to announce, under the scope's durable
         // lineage; a provider that yields one itself is breaking the `Change`
         // contract, and forwarding it would sweep the consumer's rows on no
-        // authority at all. Refused like any other contract violation.
+        // authority at all. Refused like any other contract violation. So is
+        // an inventory entry: only a walk page carries one, and a live batch
+        // that did would hand the consumer a baseline observation outside any
+        // walk.
         if let SyncEvent::Batch(batch) = &event
             && batch
                 .items
                 .iter()
-                .any(|item| matches!(item, Change::MembershipGeneration(_)))
+                .any(|item| matches!(item, Change::MembershipGeneration(_) | Change::Inventory(_)))
         {
             let error = crate::engine_errors::fresh_cursor_contract_error(
                 batch.checkpoint.as_ref(),

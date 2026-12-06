@@ -10,13 +10,24 @@
 //! belong to the walk. Checkpoint minting and completion stay with each front
 //! end: fusion accepts provider cursors; backfill uses partition coordinates.
 //! Repair is not another walk: it resolves named obligations without advancing
-//! an enumeration checkpoint, and shares only the Created-id projection.
+//! an enumeration checkpoint, and publishes ids only (`created`).
 
 use bifrost_types::{Checkpoint, InventoryCoverageReport};
 
 use crate::error::Error;
 
-/// Inventory and repair announce existence, leaving hydration to the consumer.
+/// A walk page hands each listed entry to the consumer whole, as an
+/// observation (see `Change::Inventory`). The engine adds no freshness claim:
+/// it cannot order the walk's read against reads the consumer issues itself.
+pub(crate) fn listed<'a>(
+    entries: impl IntoIterator<Item = &'a bifrost_types::InventoryEntry>,
+) -> impl Iterator<Item = bifrost_types::Change> {
+    entries
+        .into_iter()
+        .map(|entry| bifrost_types::Change::Inventory(entry.clone()))
+}
+
+/// Repair announces existence only, leaving hydration to the consumer.
 pub(crate) fn created<'a>(
     ids: impl IntoIterator<Item = &'a bifrost_types::ObjectId>,
 ) -> impl Iterator<Item = bifrost_types::Change> {

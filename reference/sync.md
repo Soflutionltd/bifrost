@@ -1562,7 +1562,8 @@ or refresh the object before acknowledging the batch.
 
 `InventoryBatch::removed` carries removals observed while walking inventory.
 Both `InventoryFusion` and `BackfillRunner` put them in the SAME synthetic
-change batch as the page entries and accepted checkpoint. Folder and
+change batch as the page entries (`Change::Inventory`, see "Inventory
+entries") and accepted checkpoint. Folder and
 folder-type scopes emit `ScopeChange::Removed` for that folder; query scopes
 remove query membership; account and type scopes emit `ObjectChange::Destroyed`.
 A scope removal does not assert global destruction. Consumers apply the whole
@@ -2496,7 +2497,7 @@ completion on its establishment window
 lane generation the walk read), and the change-row write that confirms that
 window is followed by a `complete:v2` write (`Writer::record_fused_completion`).
 Without it the next attach finds the cursor, answers `Ready`, and inventories
-every Graph scope and IMAP folder again, re-announcing each id as `Created`.
+every Graph scope and IMAP folder again, re-announcing each id.
 The marker is withheld under the same conditions as the orchestrator's (open
 debt, an outstanding backfill loss, an owed or in-flight backfill retirement
 or purge) and is a second store write after the cursor's: a failure between
@@ -2671,12 +2672,12 @@ so retirement, boundary tracking and delivery stamping share that owner.
 `publish_page` conditionally registers under the original walk fence, sends and
 stamps backfill pages, and retires unreachable claims synchronously. A backfill
 page that reaches no numbered reader advances the undelivered watermark.
-`publish_inventory` owns the common Created-id and removal projection, preserves
+`publish_inventory` owns the common entry and removal projection, preserves
 page metadata, and checks the original walk fence before forwarding a
 checkpoint-free page, including a barrier page. Checkpoint-bearing pages use
 conditional registration instead. This is a point-in-time comparison for a
-checkpoint-free page; it mints no durable evidence. Repair shares the Created-id
-projection but retains its separate obligation-discharge publication: it has no
+checkpoint-free page; it mints no durable evidence. Repair publishes ids only
+(`inventory_walk::created`) and retains its separate obligation-discharge publication: it has no
 page walk or progress checkpoint to judge.
 `publish_marker` applies the same delivery and retirement rule to completion;
 an unreachable marker returns `Withheld`, never `Published`. A user must get a
@@ -3296,11 +3297,12 @@ insertion.
 
 **Nothing populates it, and that is deliberate.** No production
 path calls `add`, so the filter is a no-op and every inventory
-entry and removal is forwarded. Cold-start can therefore re-emit a `Created`
-for an object the live stream already announced. That duplicate is
-accepted: consumers must already tolerate a repeated `Created`,
-because a crash mid-plan re-walks every partition and re-emits
-consumer-acked pages.
+entry and removal is forwarded. Cold-start can therefore re-emit an
+entry for an object the live stream already announced, possibly older
+than what the consumer holds. That is accepted: consumers must already
+tolerate a repeated entry, because a crash mid-plan re-walks every
+partition and re-emits consumer-acked pages, and an entry carries no
+freshness claim in any case ("Inventory entries").
 
 Populating it from `drive_changes_stream` looks obvious and is
 wrong, for two independent reasons:
@@ -4418,16 +4420,65 @@ account that never reopens waited for the consumer's next
 
 ## Hydration passthrough
 
-The engine broadcast is id-only. A live `Change` already carries
-`{ id, kind }`; both `InventoryFusion` and `BackfillRunner` deliberately
-down-convert each `InventoryEntry` to
-`Change::ObjectChange { id, Created }`. Fingerprints, threading headers,
-and inventory memberships do not reach consumers through
-`MultiplexerEvent`. A consumer that turns those signals into real rows
-must call `get_stream`, normally with `Projection::Metadata` first and
-then a fuller projection as needed. This repeats metadata the protocol
-may already have fetched during cold start, but keeps one event
-vocabulary and is the explicit v1 design.
+A live `Change` carries ids and kinds (object changes, membership
+edges, and engine-announced identity generations). A walk page (`InventoryFusion` or
+`BackfillRunner`) carries each listed `InventoryEntry` whole as
+`Change::Inventory` (see "Inventory entries" below), so memberships,
+fingerprint, blob id, thread id and threading headers reach the consumer
+without a second metadata fetch. Message content never rides the
+broadcast. A consumer that needs more than the entry, or that must
+reconcile an entry against state it already holds, calls `get_stream`,
+normally with `Projection::Metadata` first and then a fuller projection
+as needed.
+
+### Inventory entries
+
+`PagePublisher::publish_inventory` projects each entry a walk page kept
+(after `filter_inventory_supersedes`) to `Change::Inventory(entry)`, in
+provider order, ahead of the page's projected removals, in the page's one
+batch (with its checkpoint, when the page carries one). The caller doors
+(`publish_page`, `publish_backfill`, `publish_acknowledgeable`,
+`publish_unacked`) refuse a caller-built batch carrying one, as they
+refuse a caller-built retirement. Repair alone keeps the id-only
+`ObjectChange::Created` (see the repair section). A live
+`changes_stream` batch carrying `Change::Inventory` is refused at ingress
+as a contract violation, like a provider-authored `MembershipGeneration`:
+an entry outside a walk would be a baseline observation no walk vouches
+for.
+
+The entry is an observation at walk time, and the engine makes no
+freshness claim about it. This was argued and rejected: a publication
+journal under the delivery lock can prove that no batch naming an id was
+published between a walk's open and its page's send, but it orders
+envelopes, not reads. A consumer that hydrates an id from an earlier
+`Updated` after the walk read the same id holds state newer than the
+entry, and nothing the engine sees records that; a resumed provider
+traversal (Graph `nextLink`) carries no freshness at all. So the contract
+is the consumer's:
+
+- For existence the entry means what `Created` means: the id existed when
+  the walk read it, and a known id must be tolerated.
+- Seeding rows and membership edges directly from entries is sound only
+  where the consumer itself tracks the writes that can conflict on those
+  keys while the baseline is built - live changes, hydrations, and
+  removals that met no row. "The store holds nothing for this scope" is
+  not that condition: a live `Destroyed` applied to an absent row leaves
+  the store empty, and a later stale entry would then insert a ghost.
+- Otherwise the entry is a hydration hint. Where
+  `InventoryEntry::differs_from` finds the consumer's stored projection
+  equal, the read this hint alone would trigger can be skipped; equality
+  proves only that the observations match, not freshness, and never
+  clears an invalidation from elsewhere. `fingerprint.flags_hash` is a comparison value, not flag
+  state.
+- Every edge written from `memberships` honours the membership's
+  installed identity generation, like every other edge write.
+- Fields a provider leaves empty are absent observations, never a
+  clearing of a known value (IMAP inventory, for example, fetches no
+  `References`). Which fields are immutable for a given id is a provider
+  property, not a property of this type.
+- An id named both as an entry and as a removal on one page carries no
+  ordering between the two: the layout (entries first) is not evidence
+  that the removal is newer.
 The `Account` handle that can do so lives behind `slot.current`
 (`ArcSwap<Arc<dyn Account>>`) and is otherwise private, so `SyncEngine`
 exposes a read-only passthrough cluster as the consumer's single door
@@ -5380,12 +5431,12 @@ or diagnostic facts, and the error in particular must never serve as a repair
 descriptor because classifications change between revisions.
 
 **Repair publishes ids, never object state, and that is what removes the race it
-looks like it should have.** No inventory path delivers an `InventoryEntry` to a
-consumer: `InventoryFusion` and `BackfillRunner` both keep the id, discard the
-entry, and publish `ObjectChange::Created`. Repair mirrors that exactly. A
-repair publication therefore carries no payload that could overwrite a newer
+looks like it should have.** Walk pages deliver entries as `Change::Inventory`
+observations a consumer may seed a baseline from; repair runs outside any
+baseline walk and guarantees only that its event carries an id, so it keeps the id, discards the entry and publishes
+`ObjectChange::Created`. A repair publication therefore carries no payload that could overwrite a newer
 representation and nothing to insert after a tombstone; a stale repair `Created`
-is resolved the way a stale backfill `Created` already is, by hydration
+is resolved, like a stale walk entry a consumer treats as a hint, by hydration
 returning not-found. So there is no conditional application, no tombstone
 requirement, no version-relation hook, and no lease held against polling. This
 matters because `ServerVersion` could not have arbitrated it anyway - `ETag` and
@@ -5417,7 +5468,7 @@ Neither alone suffices: an account recovery nobody was told about leaves the
 consumer unaware, and a published id with no successful account result merely
 repeats an id. An unacknowledged recovery costs an attempt and stays owed. The
 bar is deliberately no higher than the successful path's: a durably acknowledged
-`Created` is the most any walk ever achieves for any object, so demanding proof
+announcement of the object is the most any walk ever achieves for it, so demanding proof
 of successful hydration would fuse two failure domains - coverage asks whether
 enumeration announced the object, hydration asks whether a projection can be
 fetched now, and a later hydration failure belongs to the hydration lane and its

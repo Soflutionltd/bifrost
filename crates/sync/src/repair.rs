@@ -8,19 +8,17 @@
 //!
 //! It looks like it should. A repaired object is read at one moment and applied
 //! at another, so a live deletion in between could be overwritten - the classic
-//! resurrection. The reason it cannot happen here is a property of the existing
-//! inventory contract rather than anything this module does:
+//! resurrection. The reason it cannot happen here is that repair delivers no
+//! object state:
 //!
-//! **No inventory path delivers object state to a consumer.** `InventoryFusion`
-//! and `BackfillRunner` both take the account's `InventoryEntry`, keep the id,
-//! discard the entry, and publish `ObjectChange::Created`. The consumer
-//! hydrates from the id.
-//!
-//! Repair mirrors that exactly. A repair publication carries ids and nothing
-//! else, so there is no payload that could overwrite a newer representation and
-//! nothing to insert after a tombstone. A stale repair `Created` is resolved
-//! the same way a stale backfill `Created` already is: hydration returns
-//! not-found and the consumer stores nothing. That is why there is no
+//! **A repair publication carries ids and nothing else.** Walk pages hand the
+//! consumer each `InventoryEntry` as `Change::Inventory`, an observation with
+//! no freshness claim that a consumer may seed a baseline from. Repair runs
+//! outside any baseline walk, so it keeps the id, discards the entry and
+//! publishes `ObjectChange::Created`. There is no payload that could overwrite
+//! a newer representation and nothing to insert after a tombstone. A stale
+//! repair `Created` is resolved by hydration returning not-found, and the
+//! consumer stores nothing. That is why there is no
 //! conditional application here, no tombstone requirement, no version-relation
 //! hook, and no lease held against polling.
 //!

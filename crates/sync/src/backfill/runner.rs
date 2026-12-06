@@ -96,7 +96,7 @@ pub const LIVE_SUPERSEDES_DEFAULT_CAP: usize = 100_000;
 ///    a correct record trigger, backfill decides to keep an entry and
 ///    broadcasts it much later. A live change landing in that gap is
 ///    recorded too late to suppress anything, so the runner still
-///    emits a `Created` for an object the live stream just destroyed.
+///    emits an entry for an object the live stream just destroyed.
 ///    Any working design has to make "decide + publish" indivisible for
 ///    a given id on both sides.
 ///
@@ -110,10 +110,12 @@ pub const LIVE_SUPERSEDES_DEFAULT_CAP: usize = 100_000;
 /// promoted, and a bound on the pending buffer.
 ///
 /// That is worth building only if the duplicate is expensive, and it is
-/// not: consumers must already tolerate a repeated `Created`, because a
+/// not: consumers must already tolerate a repeated entry, because a
 /// crash mid-plan re-walks every partition and re-emits acked pages
-/// (see the module docs). An unpopulated set costs duplicates the
-/// consumer already absorbs. A wrongly populated one drops mail.
+/// (see the module docs), and an entry is an observation with no
+/// freshness claim, which a consumer already reconciles against what it
+/// holds (see `Change::Inventory`). An unpopulated set costs duplicates
+/// the consumer already absorbs. A wrongly populated one drops mail.
 #[derive(Debug)]
 pub struct LiveSupersedes {
     inner: Mutex<LiveSupersedesInner>,
@@ -296,7 +298,7 @@ pub struct BackfillPartitionOutcome {
 
 impl BackfillRunner {
     /// Walk one inventory pass to completion. Forwards each `Batch`
-    /// onto the per-account `changes_tx` broadcast as `Created` changes and
+    /// onto the per-account delivery as `Change::Inventory` entries and
     /// projected removals (skipping superseded ids), each page carrying a
     /// `BackfillCheckpoint`.
     /// Does NOT write to `CheckpointStore`: durable advance is
@@ -472,7 +474,7 @@ impl BackfillRunner {
                             reservation,
                             &scope,
                             &batch,
-                            kept.iter().map(|entry| &entry.id),
+                            kept.iter().copied(),
                             kept_removed.iter().copied(),
                             None,
                             generation,
@@ -833,7 +835,7 @@ impl HeldPage {
             reservation,
             &mint.scope,
             &self.batch,
-            kept.iter().map(|entry| &entry.id),
+            kept.iter().copied(),
             kept_removed.iter().copied(),
             Some(expected),
             mint.generation,

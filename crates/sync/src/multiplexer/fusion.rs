@@ -21,7 +21,7 @@
 //! publication is refused, restarting the scope.
 //!
 //! Inventory data: every `Batch` is forwarded to the per-account
-//! broadcast as an `ObjectChange::Created` signal before the cursor
+//! broadcast, each entry whole as `Change::Inventory`, before the cursor
 //! is persisted, so cold-start inventory (Graph all scopes,
 //! IMAP-Basic / CONDSTORE-only folders) does not vanish.
 
@@ -115,7 +115,7 @@ impl InventoryFusion {
 
     /// Same contract as `run`: each `Batch` of inventory entries
     /// is fanned out on the account's change delivery as
-    /// `Change::ObjectChange::Created` events BEFORE the terminal cursor is
+    /// `Change::Inventory` items BEFORE the terminal cursor is
     /// acknowledged. This is the only path inventory data flows to consumers
     /// for `EstablishViaInventory` scopes - dropping it would lose every
     /// Graph object and every IMAP-Basic / CONDSTORE-only folder's
@@ -578,7 +578,7 @@ impl InventoryFusion {
                     // also earns the scope's backfill completion marker, or the
                     // next attach - which finds the cursor, answers `Ready` and
                     // no longer treats the scope as fusion-owned - inventories
-                    // it all over again and re-announces every id as `Created`.
+                    // it all over again and re-announces every id.
                     // An Outlook user whose folders were read once does not
                     // expect each of them to be read again at the next start.
                     // A resumed walk authorizes nothing: it walked only the
@@ -953,7 +953,7 @@ impl InventoryFusion {
             reservation,
             scope,
             batch,
-            batch.items.iter().map(|entry| &entry.id),
+            batch.items.iter(),
             batch.removed.iter(),
             checkpoint,
             self.generation,
@@ -1847,8 +1847,8 @@ mod tests {
             }
         }
         assert!(
-            matches!(forwarded.as_slice(), [bifrost_types::Change::ObjectChange(change)]
-                if change.id.0 == "observed"),
+            matches!(forwarded.as_slice(), [bifrost_types::Change::Inventory(entry)]
+                if entry.id.0 == "observed"),
             "{forwarded:?}"
         );
     }

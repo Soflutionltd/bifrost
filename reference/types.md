@@ -500,6 +500,12 @@ Membership order and duplicate memberships do not change the set. Size lives
 only in `Fingerprint::size`; Graph leaves it absent. Comparing `Fingerprint` alone is insufficient: JMAP mailbox
 membership can change without keyword state changing.
 
+Consumers receive entries as `Change::Inventory` on the sync engine's walk
+pages. The variant is engine-only (a provider's `changes_stream` never yields
+it) and is an observation at walk time with no freshness claim;
+`reference/sync.md` ("Inventory entries") states what a consumer may and may
+not do with it.
+
 ## Mutation outcomes
 
 `Flag` owns flag identity and retains the original spelling for provider writes.

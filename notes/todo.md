@@ -83,44 +83,40 @@ happen, plus one surface gap that matters if the consumer relies on it.
   replacement topology. The next explicit view update still takes effect.
   Decide separately whether to expose replacement to consumers and what
   topology information should accompany it.
-- **Proposal: let a prior attachment's late change ack become durable again
-  (settled design, not built).** The writer withholds every position a prior
-  attachment's receipt names (`Withheld(Unvouchable)`; debt imported, proof
-  dropped, no row). Cost: the stale-deletion window on snapshot-diff providers
-  (CardDAV, CalDAV without a sync token, the IMAP known-UID diff): an object
-  committed in between and deleted since is never reported deleted. The window
-  predates the fence work and also opens at a crash. The generation field
-  already rides receipt v6. What to build:
-  - Carrier: an optional base `RowTag` in ack token v7 (`cursor/ack_token.rs`),
-    older versions decode with no base, which is never eligible.
-  - Eligibility of a foreign receipt: base is a tagged row (not absence, not
-    legacy); stored generation and tag equal it; not from an establishment
-    walk; no provisional row and no owed purge on the scope; this attachment
-    has not written the scope. First eligible advance wins; a later sibling
-    receipt is withheld.
-  - Base capture must not be sampled late: a drive that starts from row A and
-    sees B become durable before minting must not stamp B. Capture with the
-    drive's input authority or advance only on ordered commit evidence for the
-    same stream; a byte-equal registry lookup cannot establish it. Smallest
-    defensible issuer: stamp only the first vouchable publication directly
-    descended from a tagged, non-provisional durable input; exclude
-    establishment walks.
-  - Fenced-foreign distinguishability: a raised coverage fence turns a foreign
-    claim into `Unknown` and debt is still imported. Eligibility added after
-    the lookup must keep the positional refusal of a fenced receipt even when
-    generation and tag match.
-  - Live cutover: "this attachment has not written the scope" does not mean no
-    drive or publication rests on the old row. The handoff must close old-drive
-    publication admission, retire its publications with debt carried, stop
-    their queued acks advancing the row, keep replacement work out until an
-    authoritative read installs, and yield to a concurrent deletion or restart.
-    A terminal `Err` means resume from a fresh classified read.
-  - Smallest slice first: accept saved receipts during initial attach, after
-    the fence claim and before any Ready cursor seeds a drive; needs an
-    explicit way to hand saved receipts to attach.
-  - Tests owed: the positive late advance; refusals including equal cursor
-    bytes under a different tag; failed-write resume against the actual
-    durable row; each guard ablated.
+- **A crash before an inventory establishment's `Done` is durable leaves
+  ghosts on every inventory-established provider.** The consumer commits a
+  fusion walk (IMAP folders, Graph scopes), the process dies before the
+  `Done` acknowledgement lands, and an object is deleted on the server
+  meanwhile: the next attach walks the scope again, and the new inventory
+  never names, so never removes, the object the consumer holds. Not
+  snapshot-diff specific, and attach-time adoption of saved tokens cannot
+  help (no durable row to descend from). A related coverage gap: when the
+  walk's final page was acknowledged but not its `Done`, the page's row is
+  not the live chain's depth 0 (`cursor::chain`), so a saved live token of
+  the next batches is not adoptable either. Needs an authoritative-membership
+  sweep on re-establishment (the reconciliation walk BUG-549 also asks for),
+  or a chain link for a final page whose checkpoint the provider guarantees
+  equal to its `Done` (IMAP `finish_inventory`, the DAV kernel). Filed from
+  the snapshot-diff ghost work (`crates/sync/tests/snapshot_diff_ghost.rs`).
+- **`attach_resuming` can hand back a token that can never be adopted.** A
+  change token of a scope absent from this attach's discovery is returned
+  unsettled whenever it carries a chain position and its account accepts it,
+  without checking its lane generation against the stored row; a token of a
+  retired generation (a lane retirement, or the account-wide schema reset
+  attach runs on an unreadable row) is then handed back at every attach while
+  the scope stays
+  absent, each time replaying its debt and writing the ledger
+  (`crates/sync/src/engine/attach.rs`, the unsettled loop). Needs a
+  side-effect-free change-metadata read through the writer to compare the
+  generation.
+- **A retried live acknowledgement can rewind the change row.** Two
+  acknowledgements of one scope both land with lost replies (the store
+  contract allows an error after commit); the consumer retries the older one,
+  the claim falls back to its receipt, and the writer writes the older
+  position over the newer: a snapshot-diff scope then misses deletions of
+  objects created in between. Live positions now carry a chain position
+  (`cursor::chain`), so an own receipt on the stored row's chain at a lower
+  depth can be recognised as already covered and not written.
 - **The value-only `SyncControl::record_checkpoint` announces with no lane
   authority.** It writes into the durable snapshot without a lane generation
   and bypasses the retirement gate, so a caller can announce a retired lane's
@@ -381,7 +377,13 @@ by the yardstick, then build.
   from its last durable checkpoint" and names no door that does it. Numbered
   receivers can no longer lag, so only observers read it; reword it for a
   lossy tap (re-read from the store) or drop the recovery advice. (TLAG scout
-  lateral L3.)
+  lateral L3.) Correction found by the accountant at b5772ac4: the observer
+  lag text is now plain ("observer stream lagged and lost N batches", no
+  advice). The advice without a door lives in the departure warning instead
+  (`ChangesReceiver` drop: the tracing line "the consumer should reconcile
+  from its last durable checkpoint" and the `next_action` "re-read from the
+  last durable checkpoint", `crates/sync/src/delivery/mod.rs`); reword that
+  one, and the observer half of this entry is moot.
 
 - **bifrost-sync still compiles an HTTP stack for bandwidth types only.** Its
   one normal edge to `bifrost-net` is for `BandwidthMeter`, `BandwidthRegistry`
@@ -542,6 +544,23 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
+
+- **JMAP inventory reports a missing Email size as zero.** Now that
+  inventory entries reach consumers (`Change::Inventory`), the JMAP
+  projection (`crates/jmap/src/sync/inventory.rs`) fills
+  `Fingerprint::size` through the Email size accessor
+  (`crates/jmap/src/email/get.rs`), which maps an absent `size` to 0, so the
+  entry claims `Some(0)` rather than an unknown size. Preserve absence, or
+  refuse the field's absence, before a consumer trusts the value. Found by
+  the inventory-content spar.
+- **An id named both as an entry and as a removal on one inventory page has
+  no order.** `publish_inventory` lays entries before removals; Graph delta
+  splits values and tombstones into separate vectors
+  (`crates/graph/src/account/delta.rs`), so provider order between the two
+  is lost. The consumer contract (reference/sync.md, "Inventory entries")
+  now says the layout is not evidence; preserving provider order, or
+  reconciling the conflict at the producer, would make it so. Found by the
+  inventory-content spar.
 
 - **Graph writes a References entry verbatim.** The shared entry rule
   (`bifrost_types::message_id`) now refuses lone brackets and `<>()"\` inside

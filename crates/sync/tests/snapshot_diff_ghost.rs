@@ -214,6 +214,9 @@ impl Consumer {
     fn commit(&mut self, event: &MultiplexerEvent, keys: &AckKeyring) {
         if let SyncEvent::Batch(batch) = event.event.as_ref() {
             for change in &batch.items {
+                if let Change::Inventory(entry) = change {
+                    self.objects.insert(entry.id.0.clone());
+                }
                 if let Change::ObjectChange(object) = change {
                     match object.kind {
                         ObjectChangeKind::Destroyed => {

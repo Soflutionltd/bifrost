@@ -826,6 +826,30 @@ pub enum Change {
     ScopeChange(ScopeChange),
     /// Identity retirement for one membership. See [`MembershipGeneration`].
     MembershipGeneration(MembershipGeneration),
+    /// One object an inventory walk listed, with the projection the walk
+    /// fetched. Emitted only by the sync engine on inventory pages (backfill
+    /// and inventory fusion); a provider's `changes_stream` never yields it,
+    /// and the engine refuses one there as a contract violation.
+    ///
+    /// For existence it means what `ObjectChangeKind::Created` means: the id
+    /// existed when the walk read it, and a consumer must tolerate an id it
+    /// already holds. The entry is an OBSERVATION at walk time, not current
+    /// state, and the engine makes no freshness claim about it: walks run
+    /// concurrently with live change drives and with the consumer's own
+    /// hydration reads, so a change the consumer has already applied
+    /// (including a deletion or an edge removal that met no row) can be newer
+    /// than the entry. Applying `memberships` or existence blindly can
+    /// therefore resurrect a deleted object or re-add a removed edge. A
+    /// consumer may seed rows and edges directly from entries only where it
+    /// tracks conflicting writes for those keys itself; otherwise it treats
+    /// the entry as a hydration hint: where [`InventoryEntry::differs_from`]
+    /// finds its stored projection equal, the read this hint alone would
+    /// trigger can be skipped. Equality proves the observations match, not
+    /// freshness; it never clears a pending invalidation from elsewhere. `fingerprint.flags_hash` is a comparison value, not flag
+    /// state. Any edge write from `memberships` honours the membership's
+    /// installed identity generation like every other edge write.
+    /// `reference/sync.md` ("Inventory entries") states the full contract.
+    Inventory(InventoryEntry),
 }
 
 /// Inventory entry yielded by `inventory_stream`.

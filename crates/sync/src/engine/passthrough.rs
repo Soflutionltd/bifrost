@@ -6,11 +6,12 @@ use bifrost_types::AccountConveniences;
 impl SyncEngine {
     // ---------- hydration passthrough ----------
     //
-    // The change and inventory streams the engine broadcasts are
-    // projection-only: a `Change` carries `{ id, kind }` and an
-    // inventory entry carries a fingerprint, never message content. A
-    // consumer that turns those signals into real rows therefore has to
-    // fetch full content out-of-band. The `Account` handle that can do
+    // The changes the engine publishes are projection-only: a live
+    // `Change` carries `{ id, kind }`, and a walk page's
+    // `Change::Inventory` carries the inventory projection (memberships,
+    // fingerprint, threading headers), never message content. A consumer
+    // that turns those signals into real rows therefore has to fetch
+    // content out-of-band. The `Account` handle that can do
     // so lives behind the slot's `ArcSwap` and is otherwise private, so
     // the engine exposes this read-only passthrough cluster as the
     // consumer's single door to hydration.

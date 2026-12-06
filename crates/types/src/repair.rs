@@ -8,10 +8,9 @@
 //!
 //! # What crosses which boundary
 //!
-//! A successful inventory walk does NOT deliver `InventoryEntry` values to a
-//! consumer. The engine takes each entry, keeps the id, discards the rest, and
-//! publishes `ObjectChange::Created`; the consumer hydrates from there. Repair
-//! mirrors that exactly:
+//! A walk page delivers each `InventoryEntry` to the consumer as
+//! `Change::Inventory`, an observation the consumer may seed a baseline from.
+//! Repair does not: it publishes the id alone.
 //!
 //! ```text
 //! account  ->  ObjectRecovered { entry }
@@ -22,13 +21,17 @@
 //! The entry still crosses the ACCOUNT boundary, because constructing it is the
 //! proof that the representation failure which raised the obligation has
 //! actually healed - an id alone would only prove the object still exists. It
-//! does not cross the CONSUMER boundary, because no inventory path does.
+//! does not cross the CONSUMER boundary: repair's guarantee is that its event
+//! carries an id and nothing else, so it needs none of the reconciliation an
+//! observation would. A repair runs after its scope went live, outside any
+//! baseline walk a consumer could be seeding.
 //!
 //! That is what makes repair free of the version race it looks like it should
 //! have. A repair signal carries no object state, so it cannot overwrite a
 //! newer representation or resurrect a deleted object: a stale `Created` is
-//! resolved by hydration returning not-found, exactly as it already is for a
-//! backfill page that races a live deletion. Repair needs no conditional
+//! resolved by hydration returning not-found, exactly as a consumer that
+//! treats a backfill page's entry as a hint resolves one that races a live
+//! deletion. Repair needs no conditional
 //! application, no tombstones, no version-relation hook, and no exclusive lease
 //! against the live change stream.
 //!

@@ -912,6 +912,71 @@ async fn a_provider_supplied_retirement_is_refused() {
     );
 }
 
+/// An inventory entry is a walk page's observation. A provider that yields one
+/// on its live change stream is breaking the `Change` contract, and nothing of
+/// that batch reaches the consumer.
+#[tokio::test]
+async fn a_provider_supplied_inventory_entry_is_refused() {
+    let (mut h, _) = Harness::seeded().await;
+    h.writer.load_lineage(scope()).await.expect("read");
+    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+    account.cursor_identity = Some(classify);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(bifrost_types::Batch {
+            items: vec![bifrost_types::Change::Inventory(
+                bifrost_types::InventoryEntry {
+                    id: bifrost_types::ObjectId("g:1".into()),
+                    memberships: vec![MembershipScope::Folder(bifrost_types::FolderId(
+                        "inbox".into(),
+                    ))],
+                    blob_id: None,
+                    fingerprint: bifrost_types::Fingerprint {
+                        server_version: bifrost_types::ServerVersion::Unavailable,
+                        size: None,
+                        flags_hash: bifrost_types::canonical_flags_hash(std::iter::empty::<&str>()),
+                    },
+                    thread_id: None,
+                    message_id: None,
+                    references: Vec::new(),
+                    in_reply_to: None,
+                },
+            )],
+            page_boundary: bifrost_types::PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
+        })]
+    }));
+    let (_boundary, view) = crate::cancel::Boundary::new();
+    let outcome = crate::multiplexer::changes::drive_changes_stream(
+        &account,
+        scope(),
+        cursor(b"G1"),
+        Arc::new(CursorRegistry::new()),
+        Arc::clone(&h.delivery),
+        view,
+        Some(h.control.clone()),
+        None,
+    )
+    .await
+    .expect("drive");
+    let crate::multiplexer::changes::ChangesEvent::Terminated(error) = outcome else {
+        panic!("a provider inventory entry must stop the drive: {outcome:?}");
+    };
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Internal(
+            bifrost_types::InternalErrorKind::AccountContract
+        )
+    );
+    assert!(
+        h.drain()
+            .iter()
+            .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_))),
+        "nothing of the batch is forwarded"
+    );
+}
+
 /// The public page door announces nothing, and it refuses a caller-built page
 /// that carries a retirement of its own - even on a scope with no lineage,
 /// where the gate alone would admit it.

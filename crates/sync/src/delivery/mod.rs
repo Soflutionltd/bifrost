@@ -207,17 +207,30 @@ pub struct ChangeDelivery {
 /// Whether a caller-built event carries a `Change::MembershipGeneration` of its
 /// own. A retirement is destructive and the engine announces it only through
 /// the lineage-admitted sends (see `crate::cursor::lineage`), so every public
-/// door that sends a caller's event unadmitted refuses one.
+/// door that sends a caller's event unadmitted refuses one. The same doors
+/// refuse a `Change::Inventory`: an entry is a walk page's observation and
+/// reaches a consumer only through `PagePublisher::publish_inventory`.
 fn carries_retirement(event: &MultiplexerEvent) -> bool {
-    let carries = matches!(event.event.as_ref(), SyncEvent::Batch(batch)
-        if batch
-            .items
-            .iter()
-            .any(|item| matches!(item, bifrost_types::Change::MembershipGeneration(_))));
-    if carries {
+    let SyncEvent::Batch(batch) = event.event.as_ref() else {
+        return false;
+    };
+    if batch
+        .items
+        .iter()
+        .any(|item| matches!(item, bifrost_types::Change::MembershipGeneration(_)))
+    {
         tracing::error!("refusing a caller-built retirement");
+        return true;
     }
-    carries
+    if batch
+        .items
+        .iter()
+        .any(|item| matches!(item, bifrost_types::Change::Inventory(_)))
+    {
+        tracing::error!("refusing a caller-built inventory entry");
+        return true;
+    }
+    false
 }
 
 /// Required safety services for an inventory walk. The writer channel can be
@@ -338,8 +351,8 @@ impl PagePublisher {
             .await
     }
 
-    /// Both inventory front ends use this projection and fence-before-forward
-    /// rule. The caller supplies only its accepted or minted checkpoint.
+    /// Both inventory front ends use this projection (each kept entry whole as
+    /// `Change::Inventory`, then the removals) and fence-before-forward rule. The caller supplies only its accepted or minted checkpoint.
     ///
     /// `announced` is the identity generation the page belongs to, as the walk
     /// established it. For a scope the engine announces for (see
@@ -368,7 +381,7 @@ impl PagePublisher {
         reservation: DeliveryReservation,
         scope: &CursorScope,
         batch: &bifrost_types::InventoryBatch,
-        ids: impl IntoIterator<Item = &'a bifrost_types::ObjectId>,
+        entries: impl IntoIterator<Item = &'a bifrost_types::InventoryEntry>,
         removed: impl IntoIterator<Item = &'a bifrost_types::ObjectId>,
         checkpoint: Option<Checkpoint>,
         generation: crate::cursor::WalkGeneration,
@@ -398,7 +411,7 @@ impl PagePublisher {
         let synthetic = bifrost_types::Batch {
             items: head
                 .into_iter()
-                .chain(crate::inventory_walk::created(ids))
+                .chain(crate::inventory_walk::listed(entries))
                 .chain(removals)
                 .collect(),
             page_boundary: batch.page_boundary,

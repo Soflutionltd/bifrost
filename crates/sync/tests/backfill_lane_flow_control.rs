@@ -510,6 +510,7 @@ fn batch_ids(event: &MultiplexerEvent) -> Vec<String> {
             .iter()
             .filter_map(|change| match change {
                 Change::ObjectChange(object) => Some(object.id.0.clone()),
+                Change::Inventory(entry) => Some(entry.id.0.clone()),
                 _ => None,
             })
             .collect(),
