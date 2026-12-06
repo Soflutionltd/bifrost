@@ -1445,7 +1445,8 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
             .events_in_range(EventRange {
                 calendar_id: crate::sync::foreign::encode_object(CALENDARS, "cal-1").into(),
                 start: time(),
-                end: time(),
+                end: EventTime::from_observed("2026-06-02T10:00:00Z".to_string(), None),
+                viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
                 page_cursor: None,
                 limit: None,
             })

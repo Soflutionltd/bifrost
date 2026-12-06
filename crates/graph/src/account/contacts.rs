@@ -3827,6 +3827,7 @@ mod tests {
                         "2026-02-01T00:00:00Z".to_string(),
                         None,
                     ),
+                    viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
                     page_cursor: Some(foreign),
                     limit: None,
                 },

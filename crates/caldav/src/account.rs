@@ -24,7 +24,6 @@ use bifrost_types::*;
 use bytes::Bytes;
 #[cfg(test)]
 use futures::StreamExt;
-use jiff::civil;
 use jiff::tz::Offset;
 
 use crate::capabilities::{caldav_capabilities, scheduling_available};
@@ -546,12 +545,12 @@ impl Account for CalDavAccount {
                 AccountOperation::EventsInRange,
             )?;
             let calendar_url = client.resolve_url(&range.calendar_id.0);
-            // Named window bounds are resolved once, for the wire filter and
-            // the local guard alike.
+            // Named window bounds are resolved once, then planned on the
+            // viewer's clock, for the wire filter and the local guard alike.
             let mut range = range;
             range.start = crate::ical::resolve_bound(range.start);
             range.end = crate::ical::resolve_bound(range.end);
-            let (range_start, range_end) = caldav_query_range(&range.start, &range.end)?;
+            let window = range_window(&range)?;
             // An omitted `limit` means `EVENT_PAGE_SIZE`; an explicit one is
             // honoured as given (a `u32` that does not fit `usize` saturates,
             // which truncates nothing).
@@ -559,12 +558,32 @@ impl Account for CalDavAccount {
                 usize::try_from(value).unwrap_or(usize::MAX)
             });
             // Query hrefs before hydration. The shared guard only rejects
-            // provably disjoint intervals; the server resolves recurrences
-            // and floating dates using the calendar's timezone context.
-            let candidates = match client
-                .query_event_hrefs_in_range(&calendar_url, Some(&range_start), Some(&range_end))
-                .await?
-            {
+            // provably disjoint intervals; the server resolves recurrences,
+            // floating times and dates on the viewer's zone, which the query
+            // carries as its CALDAV:timezone.
+            let filtered = match caldav_query_range(&window) {
+                Some((range_start, range_end)) => {
+                    let until = window
+                        .end()
+                        .checked_add(VIEWER_ZONE_HORIZON)
+                        .unwrap_or(jiff::Timestamp::MAX);
+                    let timezone = crate::ical::viewer_timezone_calendar(window.zone(), until);
+                    client
+                        .query_event_hrefs_in_range(
+                            &calendar_url,
+                            Some(&range_start),
+                            Some(&range_end),
+                            Some(&timezone),
+                        )
+                        .await?
+                }
+                // A date the viewer's zone skipped has no instant to put in
+                // a time-range (RFC 4791 needs end after start), but its
+                // all-day rows still belong to it: the listing and the guard
+                // find them by label.
+                None => FilteredHrefs::FilterUnsupported,
+            };
+            let candidates = match filtered {
                 FilteredHrefs::Matched(query) => query,
                 // A server that will not run the filter must not fail the
                 // call. Listing the collection is the degrade: it costs one
@@ -582,7 +601,7 @@ impl Account for CalDavAccount {
                 watermark.as_deref(),
                 page_size,
                 AccountOperation::EventsInRange,
-                |events| select_range_resource(&range, events),
+                |events| select_range_resource(&window, events),
             )
             .await
         })
@@ -1006,12 +1025,15 @@ async fn listing_candidates(
 /// attaches to TZID wall clocks: those come from the tz database, while the
 /// server selected the resource by its own VTIMEZONE, and the two can
 /// disagree. A meeting the server returned is not dropped on that guess.
-fn select_range_resource(range: &EventRange, events: Vec<CalendarEvent>) -> Vec<CalendarEvent> {
+fn select_range_resource(
+    window: &bifrost_types::calendar::RangeWindow,
+    events: Vec<CalendarEvent>,
+) -> Vec<CalendarEvent> {
     let admitted = events.iter().any(|event| {
         let mut event = event.clone();
         event.start = event.start.without_resolution();
         event.end = event.end.map(EventTime::without_resolution);
-        range.admits(&event)
+        window.admits(&event)
     });
     if admitted { events } else { Vec::new() }
 }
@@ -1481,47 +1503,45 @@ fn apply_sync_report_with_key(
     changes
 }
 
-/// A window bound on the whole-second wire: an explicit instant, or a TZID
-/// wall clock resolved in the tz database. The end rounds up, so a fractional
-/// window still selects every resource the exact one overlaps.
-fn caldav_query_time(time: &EventTime, round_up: bool) -> Option<String> {
-    let mut instant = if let bifrost_types::EventTimeKind::Date(date) = time.kind() {
-        Offset::UTC
-            .to_timestamp(date.to_datetime(civil::Time::MIN))
-            .ok()?
-    } else {
-        time.resolved_instant()?
-    };
+/// How far past the window end the query's VTIMEZONE carries the viewer
+/// zone's transitions (`viewer_timezone_calendar`).
+const VIEWER_ZONE_HORIZON: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 366 * 10);
+
+/// A window instant on the whole-second UTC wire. The end rounds up, so a
+/// fractional window still selects every resource the exact one overlaps.
+fn caldav_query_time(instant: jiff::Timestamp, round_up: bool) -> String {
+    let mut instant = instant;
     if round_up && instant.subsec_nanosecond() != 0 {
         instant = instant
             .checked_add(jiff::SignedDuration::from_secs(1))
-            .ok()?;
+            .unwrap_or(instant);
     }
-    Some(
-        Offset::UTC
-            .to_datetime(instant)
-            .strftime("%Y%m%dT%H%M%SZ")
-            .to_string(),
-    )
+    Offset::UTC
+        .to_datetime(instant)
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string()
 }
 
-fn caldav_query_range(
-    start: &EventTime,
-    end: &EventTime,
-) -> Result<(String, String), AccountError> {
-    let start = caldav_query_time(start, false).ok_or_else(|| {
+/// The range on the viewer's clock, refused before any request when its
+/// bounds name no window there.
+fn range_window(range: &EventRange) -> Result<bifrost_types::calendar::RangeWindow, AccountError> {
+    range.window().map_err(|error| {
         crate::client::local_error(
             AccountOperation::EventsInRange,
-            format!("invalid event range start: {}", start.value()),
+            format!("invalid event range: {error}"),
         )
-    })?;
-    let end = caldav_query_time(end, true).ok_or_else(|| {
-        crate::client::local_error(
-            AccountOperation::EventsInRange,
-            format!("invalid event range end: {}", end.value()),
+    })
+}
+
+/// The window's time-range, or `None` for a window with no instant in it
+/// (a date the viewer's zone skipped).
+fn caldav_query_range(window: &bifrost_types::calendar::RangeWindow) -> Option<(String, String)> {
+    (window.end() > window.start()).then(|| {
+        (
+            caldav_query_time(window.start(), false),
+            caldav_query_time(window.end(), true),
         )
-    })?;
-    Ok((start, end))
+    })
 }
 
 fn event_matches(event: &CalendarEvent, needle: &str) -> bool {
@@ -2105,6 +2125,7 @@ mod tests {
             calendar_id: CalendarId("https://dav.example.test/cal/".to_string()),
             start: time("2026-01-01T00:00:00Z"),
             end: time("2027-01-01T00:00:00Z"),
+            viewer_zone: bifrost_types::calendar::ViewerZone::new("Europe/Oslo").unwrap(),
             limit: Some(2),
             page_cursor: None,
         }
@@ -2161,6 +2182,13 @@ mod tests {
             "the filter must reach the server: {}",
             requests[0].body
         );
+        // Floating times and dates are selected on the viewer's clock.
+        assert!(
+            requests[0].body.contains("<C:timezone>")
+                && requests[0].body.contains("TZID:Europe/Oslo"),
+            "the viewer zone must reach the server: {}",
+            requests[0].body
+        );
         assert!(
             !requests[0].body.contains("<C:calendar-data/>"),
             "the filtered query must not hydrate: {}",
@@ -2202,6 +2230,7 @@ mod tests {
             calendar_id: CalendarId("https://dav.example.test/cal/".to_string()),
             start: time("2026-01-01T00:00:00Z"),
             end: time("2027-01-01T00:00:00Z"),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
             limit,
             page_cursor,
         }
@@ -2835,7 +2864,7 @@ mod tests {
         let event = event("2026-06-02", "2026-06-03", true);
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -2844,18 +2873,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn range_filter_keeps_all_day_dates_when_the_window_has_an_offset() {
-        let event = event("2026-06-02", "2026-06-03", true);
+    fn utc_range(
+        calendar_id: CalendarId,
+        start: EventTime,
+        end: EventTime,
+    ) -> bifrost_types::calendar::RangeWindow {
+        viewer_range(calendar_id, start, end, "Etc/UTC")
+    }
 
+    fn viewer_range(
+        calendar_id: CalendarId,
+        start: EventTime,
+        end: EventTime,
+        zone: &str,
+    ) -> bifrost_types::calendar::RangeWindow {
+        EventRange::new(
+            calendar_id,
+            start,
+            end,
+            bifrost_types::calendar::ViewerZone::new(zone).unwrap(),
+        )
+        .window()
+        .unwrap()
+    }
+
+    /// An all-day row is on the dates the viewer's clock reads in the
+    /// window: 23:30 to 01:00 Oslo time touches June 2 for an Oslo viewer,
+    /// while the same instants are June 1 on a UTC clock.
+    #[test]
+    fn range_filter_matches_all_day_dates_on_the_viewers_clock() {
+        let event = event("2026-06-02", "2026-06-03", true);
+        let start = time("2026-06-01T23:30:00+02:00");
+        let end = time("2026-06-02T01:00:00+02:00");
         assert!(
-            EventRange::new(
+            viewer_range(
                 event.calendar_id.clone(),
-                time("2026-06-01T23:30:00+02:00"),
-                time("2026-06-02T01:00:00+02:00"),
+                start.clone(),
+                end.clone(),
+                "Europe/Oslo"
             )
             .admits(&event)
         );
+        assert!(!utc_range(event.calendar_id.clone(), start, end).admits(&event));
     }
 
     #[test]
@@ -2863,7 +2922,7 @@ mod tests {
         let event = event("2026-06-01T23:00:00Z", "2026-06-02T01:00:00Z", false);
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-02T23:59:59Z"),
@@ -2877,7 +2936,7 @@ mod tests {
         let event = event("2026-06-04T00:00:00Z", "2026-06-04T01:00:00Z", false);
 
         assert!(
-            !EventRange::new(
+            !utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -2894,7 +2953,7 @@ mod tests {
         let event = event("2026-06-02T00:00:00Z", "2026-06-02T00:00:00Z", false);
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -2910,7 +2969,7 @@ mod tests {
         let event = event("2026-06-03T00:00:00Z", "2026-06-03T00:00:00Z", false);
 
         assert!(
-            !EventRange::new(
+            !utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -2926,7 +2985,7 @@ mod tests {
         let event = event("2026-06-01T23:59:59Z", "2026-06-01T23:59:59Z", false);
 
         assert!(
-            !EventRange::new(
+            !utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -2937,13 +2996,10 @@ mod tests {
 
     #[test]
     fn range_filter_excludes_event_ending_at_window_start() {
-        // Timed, not all-day: all-day DATE events are deliberately kept by the
-        // local guard (see `range_filter_keeps_all_day_dates_when_the_window_
-        // has_an_offset`), so the half-open end boundary is pinned with instants.
         let event = event("2026-06-01T00:00:00Z", "2026-06-02T00:00:00Z", false);
 
         assert!(
-            !EventRange::new(
+            !utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-02T00:00:00Z"),
                 time("2026-06-03T00:00:00Z"),
@@ -3022,7 +3078,7 @@ mod tests {
         );
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-01T00:00:00Z"),
                 time("2026-06-08T00:00:00Z"),
@@ -3042,7 +3098,7 @@ mod tests {
         );
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-01T00:00:00Z"),
                 time("2026-06-08T00:00:00Z"),
@@ -3060,7 +3116,7 @@ mod tests {
         );
 
         assert!(
-            EventRange::new(
+            utc_range(
                 event.calendar_id.clone(),
                 time("2026-06-01T00:00:00Z"),
                 time("2026-06-08T00:00:00Z"),
@@ -3076,7 +3132,7 @@ mod tests {
     /// wall clock's tz-database instant never excludes one.
     #[test]
     fn a_range_keeps_a_recurring_resource_whole() {
-        let window = EventRange::new(
+        let window = utc_range(
             CalendarId("/cal/".to_string()),
             time("2026-06-01T00:00:00Z"),
             time("2026-06-08T00:00:00Z"),
@@ -3109,19 +3165,39 @@ mod tests {
     }
 
     #[test]
-    fn caldav_query_time_formats_rfc3339_as_utc_basic() {
+    fn caldav_query_range_formats_the_window_as_utc_basic() {
+        let window = utc_range(
+            CalendarId("/cal/".into()),
+            time("2026-06-02T02:30:00+02:00"),
+            time("2026-06-02T03:00:00.5+02:00"),
+        );
         assert_eq!(
-            caldav_query_time(&time("2026-06-02T02:30:00+02:00"), false).as_deref(),
-            Some("20260602T003000Z")
+            caldav_query_range(&window),
+            Some(("20260602T003000Z".to_owned(), "20260602T010001Z".to_owned()))
         );
     }
 
+    /// A date is the viewer's midnight, not UTC's.
     #[test]
-    fn caldav_query_time_formats_dates_as_utc_midnight() {
-        assert_eq!(
-            caldav_query_time(&time("2026-06-02"), false).as_deref(),
-            Some("20260602T000000Z")
+    fn caldav_query_range_puts_dates_on_the_viewers_midnight() {
+        let window = viewer_range(
+            CalendarId("/cal/".into()),
+            time("2026-06-02"),
+            time("2026-06-03"),
+            "Europe/Oslo",
         );
+        assert_eq!(
+            caldav_query_range(&window),
+            Some(("20260601T220000Z".to_owned(), "20260602T220000Z".to_owned()))
+        );
+        // Samoa skipped 2011-12-30: no instant, so no time-range.
+        let skipped = viewer_range(
+            CalendarId("/cal/".into()),
+            time("2011-12-30"),
+            time("2011-12-31"),
+            "Pacific/Apia",
+        );
+        assert_eq!(caldav_query_range(&skipped), None);
     }
 
     #[test]
@@ -3146,8 +3222,13 @@ mod tests {
 
     #[test]
     fn invalid_query_range_is_rejected_before_report_construction() {
-        let error = caldav_query_range(&time("not-a-time"), &time("2026-06-03T00:00:00Z"))
-            .expect_err("invalid start is rejected");
+        let error = range_window(&EventRange::new(
+            CalendarId("/cal/".into()),
+            time("not-a-time"),
+            time("2026-06-03T00:00:00Z"),
+            bifrost_types::calendar::ViewerZone::utc(),
+        ))
+        .expect_err("invalid start is rejected");
 
         assert_eq!(
             error.kind(),

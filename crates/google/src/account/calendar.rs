@@ -34,7 +34,7 @@ use crate::client::GmailClient;
 
 use super::error::{self, GmailErrorContext};
 use bifrost_types::calendar::recurrence_dates::DateProperty;
-use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate};
+use bifrost_types::calendar::{OccurrenceKey, RangeWindow, RecurrenceDate};
 
 mod recurrence;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
@@ -119,11 +119,12 @@ pub(crate) fn events_in_range(
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        let page_token = decode_page_token(range.page_cursor, AccountOperation::EventsInRange)?;
+        let page_token =
+            decode_page_token(range.page_cursor.clone(), AccountOperation::EventsInRange)?;
+        let window = google_range_window(&range)?;
         let calendar_id = range.calendar_id.0;
         let encoded = bifrost_net::url::encode_path_component(&calendar_id);
-        let time_min = google_range_bound(&range.start, "timeMin")?;
-        let time_max = google_range_bound(&range.end, "timeMax")?;
+        let (time_min, time_max) = google_range_cover(&window);
         let mut url = format!(
             "{}/calendars/{encoded}/events?singleEvents=true&showDeleted=true&orderBy=startTime&timeMin={}&timeMax={}",
             client.calendar_base(),
@@ -143,7 +144,14 @@ pub(crate) fn events_in_range(
             .get(&url)
             .await
             .map_err(|error| collection_error(error, AccountOperation::EventsInRange))?;
-        page_from_events(calendar_id, response, AccountOperation::EventsInRange)
+        let mut page = page_from_events(calendar_id, response, AccountOperation::EventsInRange)?;
+        // The cover reaches past the viewer's window on both sides; rows it
+        // let in are dropped on evidence. A cancelled row is deletion
+        // evidence for an occurrence the consumer may hold, never pruned.
+        page.items.retain(|event| {
+            matches!(event.status, bifrost_types::EventStatus::Cancelled) || window.admits(event)
+        });
+        Ok(page)
     })
 }
 
@@ -1505,31 +1513,65 @@ fn reject_malformed_time_shape(
     ))
 }
 
-fn google_range_bound(time: &EventTime, field: &'static str) -> Result<String, AccountError> {
-    if time.is_all_day() {
-        return Ok(format!("{}T00:00:00Z", time.value()));
-    }
-    if time.instant().is_some() {
-        return Ok(time.value().to_owned());
-    }
-    // A zoned bound another provider resolved names its instant outright.
-    if let Some(at) = time.resolved_instant() {
-        return Ok(jiff::tz::Offset::UTC
-            .to_datetime(at)
-            .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
-            .to_string());
-    }
-    if matches!(time.kind(), EventTimeKind::Zoned(_))
-        && time
-            .timezone()
-            .is_some_and(|timezone| matches!(timezone, "UTC" | "Etc/UTC" | "Etc/GMT"))
+/// The range on the viewer's clock. A zoned bound is resolved in the tz
+/// database first; one whose zone it does not know, like a missing or
+/// malformed bound, is refused before any request.
+fn google_range_window(range: &EventRange) -> Result<RangeWindow, AccountError> {
+    let resolve = |time: &EventTime| match time
+        .timezone()
+        .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
     {
-        return Ok(format!("{}Z", time.value()));
-    }
-    Err(caller_input_error(
-        AccountOperation::EventsInRange,
-        format!("Google Calendar range bound `{field}` requires an RFC 3339 offset"),
-    ))
+        Some(zone) => time.clone().resolved_in(&zone),
+        None => time.clone(),
+    };
+    let mut range = range.clone();
+    range.start = resolve(&range.start);
+    range.end = resolve(&range.end);
+    range.window().map_err(|error| {
+        caller_input_error(
+            AccountOperation::EventsInRange,
+            format!("Google Calendar range: {error}"),
+        )
+    })
+}
+
+/// Google selects an all-day event by the midnights of the CALENDAR's zone,
+/// not the viewer's, so a June 2 birthday on a calendar fourteen hours
+/// ahead of the viewer can end before the viewer's June 2 begins. The query
+/// covers both: the viewer's timed window, and the viewer's dates read at
+/// every midnight from UTC+14 to UTC-12 (with two hours to spare). `timeMin`
+/// compares event ends strictly, so it sits a second below the window, and
+/// Google ignores fractions, so both edges are whole seconds rounded
+/// outward. The rows the cover lets in are pruned by the window's guard.
+fn google_range_cover(window: &RangeWindow) -> (String, String) {
+    let span = jiff::SignedDuration::from_hours(14);
+    let midnight = |date: jiff::civil::Date| {
+        jiff::tz::Offset::UTC
+            .to_timestamp(date.to_datetime(jiff::civil::Time::MIN))
+            .unwrap_or(jiff::Timestamp::MIN)
+    };
+    let (first, last) = window.dates();
+    let early = |at: jiff::Timestamp, by: jiff::SignedDuration| {
+        at.checked_sub(by).unwrap_or(jiff::Timestamp::MIN)
+    };
+    let late = |at: jiff::Timestamp, by: jiff::SignedDuration| {
+        at.checked_add(by).unwrap_or(jiff::Timestamp::MAX)
+    };
+    let min =
+        early(window.start(), jiff::SignedDuration::from_secs(1)).min(early(midnight(first), span));
+    let max = window.end().max(late(midnight(last), span));
+    let max = if max.subsec_nanosecond() == 0 {
+        max
+    } else {
+        late(max, jiff::SignedDuration::from_secs(1))
+    };
+    let stamp = |at: jiff::Timestamp| {
+        jiff::tz::Offset::UTC
+            .to_datetime(at)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    (stamp(min), stamp(max))
 }
 
 /// The `recurrence_id` an `originalStartTime` names: the shared key, on the
@@ -1964,11 +2006,13 @@ mod tests {
                 .expect_err("an event id without a calendar id is refused"),
         );
         assert_client_bug(
-            google_range_bound(
-                &EventTime::from_observed("2026-09-29T10:00:00", Some("Europe/Oslo".into())),
-                "timeMin",
-            )
-            .expect_err("a floating bound in a non-UTC zone is refused"),
+            google_range_window(&EventRange::new(
+                CalendarId("primary".into()),
+                EventTime::from_observed("2026-09-29T10:00:00", Some("Not/AZone".into())),
+                EventTime::from_observed("2026-09-30T10:00:00Z", None),
+                bifrost_types::calendar::ViewerZone::utc(),
+            ))
+            .expect_err("a bound in a zone nobody resolves is refused"),
         );
         assert_client_bug(
             decode_page_token(Some(vec![0xff].into()), AccountOperation::EventSearch)
@@ -2574,6 +2618,7 @@ mod tests {
                 None,
             ),
             end: bifrost_types::EventTime::from_observed("2026-06-03T00:00:00Z".to_string(), None),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
             limit: None,
             page_cursor: None,
         };
@@ -2615,6 +2660,7 @@ mod tests {
                 None,
             ),
             end: bifrost_types::EventTime::from_observed("2026-06-03T00:00:00Z".to_string(), None),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
             limit: None,
             page_cursor: None,
         };
@@ -2636,6 +2682,7 @@ mod tests {
             calendar_id: CalendarId("primary".to_string()),
             start: EventTime::from_observed("2026-06-01T00:00:00Z".to_string(), None),
             end: EventTime::from_observed("2026-06-03T00:00:00Z".to_string(), None),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
             limit: None,
             page_cursor: None,
         }
@@ -4391,11 +4438,25 @@ mod tests {
         assert_eq!(body["summary"], json!("Renamed"));
     }
 
+    fn viewer_range(start: &str, end: &str, zone: &str, start_zone: Option<&str>) -> EventRange {
+        EventRange::new(
+            CalendarId("primary".to_string()),
+            EventTime::from_observed(start, start_zone.map(str::to_owned)),
+            EventTime::from_observed(end, None),
+            bifrost_types::calendar::ViewerZone::new(zone).unwrap(),
+        )
+    }
+
     #[test]
     fn google_range_bounds_reject_malformed_observations_even_with_utc() {
         for value in ["tomorrow", "2026-02-30", "2026-06-02T99:00:00Z", ""] {
-            let time = EventTime::from_observed(value, Some("UTC".to_string()));
-            let error = google_range_bound(&time, "timeMin").unwrap_err();
+            let error = google_range_window(&viewer_range(
+                value,
+                "2026-06-03T00:00:00Z",
+                "Etc/UTC",
+                Some("UTC"),
+            ))
+            .unwrap_err();
             assert!(
                 matches!(error.kind(), AccountErrorKind::Request(_)),
                 "{value}"
@@ -4403,59 +4464,101 @@ mod tests {
         }
     }
 
+    /// Floating and date bounds are the viewer's, and a zoned bound is its
+    /// own zone's: none is refused or read as UTC any more.
     #[test]
-    fn google_range_bound_expands_all_day_dates() {
-        assert_eq!(
-            google_range_bound(
-                &EventTime::from_observed("2026-06-02".to_string(), None),
-                "timeMin"
-            )
-            .unwrap(),
-            "2026-06-02T00:00:00Z"
-        );
-    }
-
-    #[test]
-    fn google_range_bound_keeps_existing_offsets() {
-        assert_eq!(
-            google_range_bound(
-                &EventTime::from_observed(
-                    "2026-06-02T12:00:00+02:00".to_string(),
-                    Some("Europe/Oslo".to_string())
-                ),
-                "timeMin"
-            )
-            .unwrap(),
-            "2026-06-02T12:00:00+02:00"
-        );
-    }
-
-    #[test]
-    fn google_range_bound_adds_utc_offset_when_timezone_is_utc() {
-        assert_eq!(
-            google_range_bound(
-                &EventTime::from_observed(
-                    "2026-06-02T12:00:00".to_string(),
-                    Some("UTC".to_string())
-                ),
-                "timeMin"
-            )
-            .unwrap(),
-            "2026-06-02T12:00:00Z"
-        );
-    }
-
-    #[test]
-    fn google_range_bound_rejects_offsetless_non_utc_datetime() {
+    fn google_range_bounds_are_placed_on_the_viewers_clock() {
+        let floating = google_range_window(&viewer_range(
+            "2026-06-02T09:00:00",
+            "2026-06-02T10:00:00",
+            "Europe/Oslo",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(floating.start(), "2026-06-02T07:00:00Z".parse().unwrap());
+        let zoned = google_range_window(&viewer_range(
+            "2026-06-02T12:00:00",
+            "2026-06-02T13:00:00Z",
+            "Etc/UTC",
+            Some("Europe/Oslo"),
+        ))
+        .unwrap();
+        assert_eq!(zoned.start(), "2026-06-02T10:00:00Z".parse().unwrap());
         assert!(
-            google_range_bound(
-                &EventTime::from_observed(
-                    "2026-06-02T12:00:00".to_string(),
-                    Some("Europe/Oslo".to_string())
-                ),
-                "timeMin",
-            )
+            google_range_window(&viewer_range(
+                "2026-06-02T12:00:00",
+                "2026-06-02T13:00:00Z",
+                "Etc/UTC",
+                Some("Not/AZone"),
+            ))
             .is_err()
+        );
+    }
+
+    /// The cover reaches every calendar zone's midnights for the viewer's
+    /// dates, and sits strictly below a timed window's start.
+    #[test]
+    fn google_range_cover_reaches_every_calendar_zones_dates() {
+        let days = google_range_window(&viewer_range(
+            "2026-06-02",
+            "2026-06-03",
+            "Pacific/Kiritimati",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            google_range_cover(&days),
+            (
+                "2026-06-01T09:59:59Z".to_owned(),
+                "2026-06-03T14:00:00Z".to_owned()
+            )
+        );
+        let narrow = google_range_window(&viewer_range(
+            "2026-06-02T09:00:00Z",
+            "2026-06-02T10:00:00.5Z",
+            "Etc/UTC",
+            None,
+        ))
+        .unwrap();
+        let (min, max) = google_range_cover(&narrow);
+        assert_eq!(min, "2026-06-01T10:00:00Z");
+        assert_eq!(max, "2026-06-03T14:00:00Z");
+    }
+
+    /// The rows the cover lets in are pruned by the viewer's window; a
+    /// cancelled row never is.
+    #[tokio::test]
+    async fn a_covered_range_prunes_rows_outside_the_viewers_window() {
+        let (client, _script) = scripted_client(vec![canned_json(
+            StatusCode::OK,
+            json!({
+                "items": [
+                    {"id": "inside", "status": "confirmed",
+                     "start": {"dateTime": "2026-06-02T09:00:00Z"},
+                     "end": {"dateTime": "2026-06-02T10:00:00Z"}},
+                    {"id": "day-before", "status": "confirmed",
+                     "start": {"date": "2026-06-01"}, "end": {"date": "2026-06-02"}},
+                    {"id": "early", "status": "confirmed",
+                     "start": {"dateTime": "2026-06-01T20:00:00Z"},
+                     "end": {"dateTime": "2026-06-01T21:00:00Z"}},
+                    {"id": "gone", "status": "cancelled",
+                     "originalStartTime": {"dateTime": "2026-06-01T20:00:00Z"}}
+                ]
+            }),
+        )]);
+        let range = viewer_range("2026-06-02", "2026-06-03", "Etc/UTC", None);
+        let page = events_in_range(client, range).await.expect("range loads");
+        let ids: Vec<String> = page
+            .items
+            .iter()
+            .map(|event| event.native_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                join_event_id("primary", "inside"),
+                join_event_id("primary", "gone")
+            ]
         );
     }
 }

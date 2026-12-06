@@ -2365,19 +2365,20 @@ pub(super) fn refuse_rekeyed_overrides(
 // date-time is already a LocalDateTime. An empty or unparseable bound is
 // `Request(Malformed)` naming `field`, refused before any request as the
 // google and caldav range reads refuse theirs, never sent to the server raw.
-pub(super) fn jmap_utc_filter_time(
-    time: &EventTime,
+/// A range window's planning failure, named on the bound at fault.
+pub(super) fn range_window_error(error: bifrost_types::calendar::RangeWindowError) -> AccountError {
+    malformed_time(
+        AccountOperation::EventsInRange,
+        error.field().unwrap_or("end"),
+        error.to_string(),
+    )
+}
+
+/// A range filter label: a wall clock on the query's `timeZone` clock.
+pub(super) fn jmap_filter_label(
+    wall: civil::DateTime,
     field: &'static str,
 ) -> Result<LocalDateTime, AccountError> {
-    let wall = match parse_time(time, field, false, AccountOperation::EventsInRange)? {
-        Moment::Date(date) => date.to_datetime(civil::Time::MIN),
-        // A zoned bound the range lane resolved (`resolve_bound`) is sent as
-        // the instant it names, the same one the post-hydration guard reads.
-        Moment::Local(datetime) => time
-            .resolved_instant()
-            .map_or(datetime, |at| Offset::UTC.to_datetime(at)),
-        Moment::Instant(instant) => Offset::UTC.to_datetime(instant),
-    };
     LocalDateTime::from_civil(wall)
         .map_err(|error| malformed_time(AccountOperation::EventsInRange, field, error.into()))
 }

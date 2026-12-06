@@ -873,8 +873,25 @@ the complete `.` and `..` components, which the path encoder
 double-escapes so the URL parser cannot resolve a provider id as path
 navigation; in a query value dots carry no structural meaning. Cross-calendar
 search respects the requested `limit`, never over-fetching at a calendar
-boundary and clipping any loose provider page. `events_in_range` requests
-`showDeleted=true` alongside `singleEvents=true`, so cancelled recurring
+boundary and clipping any loose provider page.
+
+`events_in_range` reads the window on the viewer's clock (`EventRange::window`,
+`reference/types.md`): a floating or date bound is the viewer's wall clock or
+start of day, a zoned bound resolves in its tz-database zone (one nobody
+resolves, and any missing or malformed bound, is refused `Request(Malformed)`
+before any request). Google selects an all-day event by the midnights of the
+CALENDAR's zone, not the viewer's, so a June 2 birthday on a calendar fourteen
+hours ahead of the viewer can end before the viewer's June 2 begins; the query
+therefore covers both the viewer's timed window and the viewer's dates read
+at every midnight from UTC+14 to UTC-12 (fourteen hours each side), whole
+seconds rounded outward with `timeMin` a second below the start (it compares
+event ends strictly). `RangeWindow::admits` prunes the rows that cover let in:
+timed rows by instant, all-day rows by their date labels against the viewer's
+dates. A cancelled row is never pruned: it is deletion evidence for an
+occurrence the consumer may hold. A page the pruning empties still carries
+its continuation.
+
+`events_in_range` requests `showDeleted=true` alongside `singleEvents=true`, so cancelled recurring
 instances remain visible as `EventStatus::Cancelled` instead of disappearing
 from a range reread. Google may return such tombstones with only
 `originalStartTime`; the projection uses that value for both time fields so
@@ -938,7 +955,7 @@ spelled. A zoned bound carrying an instant another provider attached (an end in
 the second pass of a fall-back hour, read from JMAP or CalDAV) is written as
 that instant with its offset in the zone (UTC when a historical offset has
 seconds), since Google reads a bare `dateTime` compatibly and would move it to
-the first pass; a range bound carrying one is sent as its UTC instant. Calendar update
+the first pass. Calendar update
 uses `events.move` when `EventPatch.calendar_id` targets a different
 calendar, then applies any remaining field patch against the destination.
 Patch-local validation runs before the move, so a patch that could never
@@ -1880,8 +1897,8 @@ Mapping highlights:
   - `InvalidRequest` (caller input this crate cannot use, refused before
     the request it would shape is sent) -> `Request(Malformed)` ->
     `ClientBug`. Google Calendar and People route an event id without a
-    calendar id, a non-UTF-8 page cursor, a range bound with no RFC 3339
-    offset, and an unsupported address-book id here (`caller_input_error`). A
+    calendar id, a non-UTF-8 page cursor, a range bound that names no
+    window on the viewer's clock, and an unsupported address-book id here (`caller_input_error`). A
     cross-calendar search cursor naming a calendar no longer listed is
     state that moved rather than caller input: `ConcurrencyConflict` with
     `AttemptCause(Unsent)`, retried after a state refresh.

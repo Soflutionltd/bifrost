@@ -8,6 +8,7 @@ use crate::calendar_event::{
 };
 use crate::core::query::Filter as QueryFilter;
 use crate::sync::page_cursor::PageKind;
+use bifrost_types::calendar::RangeWindow;
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, Calendar, CalendarEvent, EventCreate, EventId,
     EventPatch, EventRange, EventSearchRequest, EventStatus, Page, RsvpStatus,
@@ -63,13 +64,23 @@ pub(crate) fn events_in_range(
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        // Named window bounds are resolved once, so the wire filter and the
-        // post-hydration guard read the same instants.
+        // Named window bounds are resolved once, then planned on the viewer's
+        // clock, so the wire filter and the post-hydration guard read one
+        // window.
         let mut range = range;
         range.start = resolve_bound(range.start);
         range.end = resolve_bound(range.end);
-        let filter = range_filter(&range)?;
-        let criteria = super::page_cursor::walk_criteria(&filter);
+        let window = range.window().map_err(range_window_error)?;
+        let filter = range_filter(&range.calendar_id, &window)?;
+        // Two viewers can send the same labels, and two windows can widen to
+        // the same filter: a continuation belongs to the whole plan.
+        let criteria = super::page_cursor::walk_criteria(&(
+            &filter,
+            window.zone().name(),
+            window.start(),
+            window.end(),
+            window.dates(),
+        ));
         let cursor = CalendarPages::decode_page_cursor(
             super::page_cursor::unbind_account(
                 range.page_cursor.clone(),
@@ -81,6 +92,9 @@ pub(crate) fn events_in_range(
         )?;
         let query = crate::calendar_event::CalendarEventQuery::new()
             .filter(filter)
+            // Floating rows and the filter labels are read on the viewer's
+            // clock (draft-ietf-jmap-calendars section 5.4), not Etc/UTC.
+            .time_zone(window.zone().name())
             .limit(limit(range.limit))
             .calculate_total(true);
         let query = CalendarPages::anchor_query(query, cursor.as_ref());
@@ -132,7 +146,7 @@ pub(crate) fn events_in_range(
         let events = hydrated
             .series
             .into_iter()
-            .filter(|series| range_admits_series(&range, series))
+            .filter(|series| range_admits_series(&window, series))
             .flat_map(Series::into_events)
             .map(|event| qualify_event(&calendars, event))
             .collect::<Vec<_>>();
@@ -151,20 +165,24 @@ pub(crate) fn events_in_range(
 }
 
 /// A series is in range when its master or any patched occurrence is.
-fn range_admits_series(range: &EventRange, series: &Series) -> bool {
-    range.admits(&series.master) || series.instances.iter().any(|event| range.admits(event))
+fn range_admits_series(window: &RangeWindow, series: &Series) -> bool {
+    window.admits(&series.master) || series.instances.iter().any(|event| window.admits(event))
 }
 
-fn range_filter(range: &EventRange) -> Result<QueryFilter<EventFilter>, AccountError> {
+/// The server compares event ends and starts as wall clocks on the query's
+/// `timeZone` clock, so the labels are `RangeWindow::label_cover`'s: the
+/// window widened across any fold or gap that could put an overlapping row's
+/// label outside it, and one second below the start for the strict `after`.
+/// The guard prunes what the widening lets in.
+fn range_filter(
+    calendar: &bifrost_types::CalendarId,
+    window: &RangeWindow,
+) -> Result<QueryFilter<EventFilter>, AccountError> {
+    let (after, before) = window.label_cover();
     Ok(QueryFilter::and(vec![
-        QueryFilter::from(EventFilter::in_calendar(range.calendar_id.0.clone())),
-        QueryFilter::from(EventFilter::after(jmap_utc_filter_time(
-            &range.start,
-            "start",
-        )?)),
-        QueryFilter::from(EventFilter::before(jmap_utc_filter_time(
-            &range.end, "end",
-        )?)),
+        QueryFilter::from(EventFilter::in_calendar(calendar.0.clone())),
+        QueryFilter::from(EventFilter::after(jmap_filter_label(after, "start")?)),
+        QueryFilter::from(EventFilter::before(jmap_filter_label(before, "end")?)),
     ]))
 }
 

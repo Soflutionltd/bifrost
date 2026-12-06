@@ -1,7 +1,7 @@
 use crate::calendar::recurrence::*;
 use crate::calendar::time_zone::*;
 use crate::calendar::wire::*;
-use bifrost_types::calendar::{OccurrenceKey, SeriesClock};
+use bifrost_types::calendar::{OccurrenceKey, RangeWindow, SeriesClock};
 
 #[path = "calendar_public.rs"]
 mod public;
@@ -107,8 +107,9 @@ pub(crate) async fn events_in_range(
     account: GraphAccount,
     range: EventRange,
 ) -> Result<Page<CalendarEvent>, AccountError> {
+    let window = graph_range_window(&range)?;
     if let Some(folder) = super::foreign::parse_public_calendar(&range.calendar_id.0) {
-        return public::range(&account, folder, &range).await;
+        return public::range(&account, folder, &range, &window).await;
     }
     let operation = AccountOperation::EventsInRange;
     let cursor = crate::paging::decode_link_cursor(
@@ -128,8 +129,8 @@ pub(crate) async fn events_in_range(
                 .mailboxes.primary()
                 .api_url(&format!(
                     "{prefix}/calendars/{calendar}/calendarView?startDateTime={}&endDateTime={}&$select={EVENT_SELECT}&$top={}",
-                    bifrost_net::url::encode_query_value(&graph_range_bound(&range.start)),
-                    bifrost_net::url::encode_query_value(&graph_range_bound(&range.end)),
+                    bifrost_net::url::encode_query_value(&graph_range_bound(window.start())),
+                    bifrost_net::url::encode_query_value(&graph_range_bound(window.end())),
                     range.limit.unwrap_or(250).clamp(1, 250)
                 ))
                 .map_err(|error| into_error(error, operation))?
@@ -340,19 +341,48 @@ fn reject_unusable_write_times(
     Ok(())
 }
 
-/// A calendarView window bound. A bound that names an instant (an explicit
-/// offset, a zoned wall clock this crate or another provider resolved) is
-/// sent as that instant in UTC: Graph reads a zoneless `startDateTime` as
-/// UTC, so the bare wall clock of an Oslo bound would query a window two
-/// hours off. Any other bound is sent as spelled.
-fn graph_range_bound(time: &EventTime) -> String {
-    match resolve_bound(time).resolved_instant() {
-        Some(at) => jiff::tz::Offset::UTC
-            .to_datetime(at)
-            .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
-            .to_string(),
-        None => time.value().to_owned(),
-    }
+/// The range on the viewer's clock: a floating or date bound is the
+/// viewer's, a zoned bound resolves in its own zone (Windows names
+/// included), and one whose zone nothing resolves is refused before any
+/// request rather than read as UTC.
+///
+/// The window's timed interval is all the calendarView and the public
+/// CalendarView lanes receive. An all-day row on a calendar kept in a zone
+/// far from the viewer's can therefore fall outside a June 2 query though it
+/// is labelled June 2: Graph's all-day selection basis is not established
+/// here, and the REST projection takes an all-day row's dates from the UTC
+/// clock it requests, so the labels cannot yet back a covering query's
+/// local pruning. The viewer's own zone, the common case, selects exactly.
+pub(crate) fn graph_range_window(range: &EventRange) -> Result<RangeWindow, AccountError> {
+    let resolve = |time: &EventTime| match time.kind() {
+        bifrost_types::EventTimeKind::Zoned(_) => match time
+            .timezone()
+            .and_then(crate::calendar::time_zone::resolve_time_zone)
+        {
+            Some(zone) => time.clone().resolved_in(&zone),
+            None => time.clone(),
+        },
+        _ => time.clone(),
+    };
+    let mut range = range.clone();
+    range.start = resolve(&range.start);
+    range.end = resolve(&range.end);
+    range.window().map_err(|error| {
+        graph_error::invalid_argument_account_error(
+            AccountOperation::EventsInRange,
+            "range",
+            error.to_string(),
+        )
+    })
+}
+
+/// A calendarView window bound, as its instant in UTC: Graph reads a
+/// zoneless `startDateTime` as UTC.
+fn graph_range_bound(at: jiff::Timestamp) -> String {
+    jiff::tz::Offset::UTC
+        .to_datetime(at)
+        .strftime("%Y-%m-%dT%H:%M:%S%.fZ")
+        .to_string()
 }
 
 /// A bound with the instant its zone gives it, so a pair orders by instant

@@ -298,8 +298,9 @@ impl CalDavClient {
         calendar_url: &str,
         start: Option<&str>,
         end: Option<&str>,
+        timezone: Option<&str>,
     ) -> Result<FilteredHrefs, AccountError> {
-        let body = calendar_query_body(start, end);
+        let body = calendar_range_query_body(start, end, timezone);
         match self
             .href_query_leg(calendar_url, &body, AccountOperation::EventsInRange)
             .await
@@ -515,6 +516,20 @@ fn schedule_address(address: &str) -> String {
 }
 
 fn calendar_query_body(start: Option<&str>, end: Option<&str>) -> String {
+    calendar_range_query_body(start, end, None)
+}
+
+/// A time-range calendar-query, with the `CALDAV:timezone` (RFC 4791
+/// section 7.3: after the filter) the server reads floating times and dates
+/// in, when one is given.
+fn calendar_range_query_body(
+    start: Option<&str>,
+    end: Option<&str>,
+    timezone: Option<&str>,
+) -> String {
+    let timezone = timezone.map_or_else(String::new, |calendar| {
+        format!("  <C:timezone>{}</C:timezone>\n", escape_xml(calendar))
+    });
     let time_range = match (start, end) {
         (Some(start), Some(end)) => format!(
             "      <C:time-range start=\"{}\" end=\"{}\"/>\n",
@@ -535,6 +550,7 @@ fn calendar_query_body(start: Option<&str>, end: Option<&str>) -> String {
 {time_range}      </C:comp-filter>\n\
     </C:comp-filter>\n\
   </C:filter>\n\
+{timezone}\
 </C:calendar-query>"
     )
 }
@@ -2820,6 +2836,7 @@ mod tests {
                 "https://dav.example.test/calendar/",
                 Some("20260101T000000Z"),
                 Some("20260201T000000Z"),
+                None,
             )
             .await
             .err()
@@ -2860,6 +2877,7 @@ mod tests {
                 .query_event_hrefs_in_range(
                     "https://dav.example.test/calendar/",
                     Some("20260101T000000Z"),
+                    None,
                     None,
                 )
                 .await
@@ -2918,6 +2936,23 @@ mod tests {
         let body = calendar_query_body(Some("20260602T000000Z"), Some("bad\"&value"));
 
         assert!(body.contains("end=\"bad&quot;&amp;value\""));
+    }
+
+    /// RFC 4791 section 7.3: the timezone follows the filter, as escaped
+    /// text, inside the calendar-query.
+    #[test]
+    fn a_range_query_carries_the_viewer_timezone_after_its_filter() {
+        let body = calendar_range_query_body(
+            Some("20260602T000000Z"),
+            Some("20260603T000000Z"),
+            Some("BEGIN:VCALENDAR\r\nTZID:A&B\r\nEND:VCALENDAR\r\n"),
+        );
+        let filter_end = body.find("</C:filter>").expect("filter");
+        let timezone = body.find("<C:timezone>").expect("timezone");
+        assert!(timezone > filter_end, "{body}");
+        assert!(body.contains("TZID:A&amp;B"), "{body}");
+        assert!(body.trim_end().ends_with("</C:calendar-query>"));
+        assert!(!calendar_query_body(None, None).contains("<C:timezone>"));
     }
 
     #[test]

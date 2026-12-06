@@ -5,7 +5,7 @@ use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
 use crate::sync::page_cursor::PageKind;
-use bifrost_types::calendar::OccurrenceKey;
+use bifrost_types::calendar::{OccurrenceKey, ViewerZone};
 use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarEvent, CalendarId,
     CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
@@ -198,6 +198,7 @@ async fn read_minted_event_versions_round_trip_through_writes() {
         CalendarId("cal".into()),
         EventTime::from_observed("2026-06-01T00:00:00Z", None),
         EventTime::from_observed("2026-06-02T00:00:00Z", None),
+        ViewerZone::utc(),
     );
     let events = [
         get(transport.account(), EventId("one".into()))
@@ -1130,103 +1131,149 @@ fn an_unparseable_start_is_refused_not_written_raw() {
     }
 }
 
+fn utc_window(start: &str, end: &str) -> RangeWindow {
+    viewer_window(start, end, ViewerZone::utc())
+}
+
+fn viewer_window(start: &str, end: &str, zone: ViewerZone) -> RangeWindow {
+    EventRange::new(CalendarId("cal".to_string()), time(start), time(end), zone)
+        .window()
+        .expect("plannable window")
+}
+
+fn filter_labels(window: &RangeWindow) -> (String, String) {
+    let value =
+        serde_json::to_value(range_filter(&CalendarId("cal".to_string()), window).expect("filter"))
+            .expect("filter json");
+    (
+        value["conditions"][1]["after"].as_str().unwrap().to_owned(),
+        value["conditions"][2]["before"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+}
+
+/// Filter labels are on the viewer's clock: an Oslo viewer's June 2 is
+/// Oslo's midnights, an offset bound is its instant's Oslo wall clock, and
+/// the lower label sits one second below the start for the strict `after`.
 #[test]
-fn filter_time_normalizes_offset_to_bare_utc_local_datetime() {
+fn range_filter_labels_are_on_the_viewers_clock() {
+    let oslo = ViewerZone::new("Europe/Oslo").unwrap();
     assert_eq!(
-        jmap_utc_filter_time(
-            &EventTime::from_observed(
-                "2026-06-02T12:00:00+02:00".to_string(),
-                Some("Europe/Oslo".to_string())
-            ),
-            "start",
+        filter_labels(&viewer_window("2026-06-02", "2026-06-03", oslo.clone())),
+        (
+            "2026-06-01T23:59:59".to_owned(),
+            "2026-06-03T00:00:00".to_owned()
         )
-        .expect("parseable"),
-        "2026-06-02T10:00:00"
+    );
+    let offset = EventRange::new(
+        CalendarId("cal".to_string()),
+        EventTime::from_observed("2026-06-02T12:00:00+02:00", Some("Europe/Oslo".into())),
+        time("2026-06-02T13:00:00+02:00"),
+        oslo,
+    )
+    .window()
+    .unwrap();
+    assert_eq!(
+        filter_labels(&offset),
+        (
+            "2026-06-02T11:59:59".to_owned(),
+            "2026-06-02T13:00:00".to_owned()
+        )
     );
 }
 
-/// Every range bound reaches the server as a LocalDateTime: a bare date is
-/// midnight, a zoneless date-time passes as itself, and an empty or
-/// unparseable bound is refused before any request instead of being sent
-/// raw. Restoring the pass-through sends `2026-06-02` and `soon` as-is.
+/// The query names the viewer's zone, so the server reads floating events
+/// and the filter labels on the viewer's clock rather than Etc/UTC.
+#[tokio::test]
+async fn a_range_query_names_the_viewers_time_zone() {
+    let transport = ScriptedQueryTransport::new(vec![ScriptedPage {
+        ids: vec![],
+        position: 0,
+        total: 0,
+        query_state: "q",
+    }]);
+    let range = EventRange::new(
+        CalendarId("cal".into()),
+        time("2026-06-02"),
+        time("2026-06-03"),
+        ViewerZone::new("Europe/Oslo").unwrap(),
+    );
+    events_in_range(transport.account(), range)
+        .await
+        .expect("range");
+    let query = &transport.queries()[0];
+    assert_eq!(query["timeZone"], "Europe/Oslo", "{query}");
+    assert_eq!(
+        query["filter"]["conditions"][1]["after"],
+        "2026-06-01T23:59:59"
+    );
+}
+
+/// An empty or unparseable bound is refused before any request, naming the
+/// bound, instead of being sent raw; so is a zoned bound nobody resolves.
 #[test]
-fn range_bounds_are_local_datetimes_or_refused() {
-    assert_eq!(
-        jmap_utc_filter_time(&time("2026-06-02"), "start").expect("date"),
-        "2026-06-02T00:00:00"
-    );
-    assert_eq!(
-        jmap_utc_filter_time(&time("2026-06-02T08:30:00"), "end").expect("local"),
-        "2026-06-02T08:30:00"
-    );
+fn range_bounds_are_planned_or_refused() {
     for value in ["", "soon", "2026-06-02T25:00:00"] {
-        let error = range_filter(&EventRange {
-            calendar_id: CalendarId("cal".to_string()),
-            start: time("2026-06-02T00:00:00Z"),
-            end: time(value),
-            page_cursor: None,
-            limit: None,
-        })
+        let error = EventRange::new(
+            CalendarId("cal".to_string()),
+            time("2026-06-02T00:00:00Z"),
+            time(value),
+            ViewerZone::utc(),
+        )
+        .window()
+        .map_err(range_window_error)
         .expect_err("an unparseable bound is refused");
         assert_malformed_field(&error, "end");
         assert_eq!(error.operation(), Some(AccountOperation::EventsInRange));
     }
+    let error = EventRange::new(
+        CalendarId("cal".to_string()),
+        EventTime::from_observed("2026-06-02T00:00:00", Some("Not/AZone".into())),
+        time("2026-06-03T00:00:00Z"),
+        ViewerZone::utc(),
+    )
+    .window()
+    .map_err(range_window_error)
+    .expect_err("an unresolved zone is refused");
+    assert_malformed_field(&error, "start");
 }
 
 #[test]
 fn range_filter_uses_overlap_not_lexicographic_start() {
     let event = event("2026-06-01T23:00:00Z", "2026-06-02T01:00:00Z", false);
-
-    assert!(
-        EventRange::new(
-            event.calendar_id.clone(),
-            time("2026-06-02T00:00:00Z"),
-            time("2026-06-02T23:59:59Z"),
-        )
-        .admits(&event)
-    );
+    assert!(utc_window("2026-06-02T00:00:00Z", "2026-06-02T23:59:59Z").admits(&event));
 }
 
 #[test]
 fn range_filter_includes_all_day_on_window_start() {
     // Single all-day event on 2026-06-02 under the exclusive contract:
     // start 2026-06-02, end 2026-06-03.
-    let event = event("2026-06-02", "2026-06-03", true);
-
-    assert!(
-        EventRange::new(
-            event.calendar_id.clone(),
-            time("2026-06-02T00:00:00Z"),
-            time("2026-06-03T00:00:00Z"),
-        )
-        .admits(&event)
-    );
+    let on_the_day = event("2026-06-02", "2026-06-03", true);
+    // The day before is what the one-second widening lets in; the guard
+    // drops it by its label.
+    let before = event("2026-06-01", "2026-06-02", true);
+    assert!(utc_window("2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z").admits(&on_the_day));
+    assert!(!utc_window("2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z").admits(&before));
 }
 
 #[test]
 fn range_filter_excludes_events_touching_only_an_exclusive_boundary() {
     let before = event("2026-06-01T23:00:00Z", "2026-06-02T00:00:00Z", false);
     let after = event("2026-06-03T00:00:00Z", "2026-06-03T01:00:00Z", false);
-    let start = time("2026-06-02T00:00:00Z");
-    let end = time("2026-06-03T00:00:00Z");
-    assert!(
-        !EventRange::new(before.calendar_id.clone(), start.clone(), end.clone(),).admits(&before)
-    );
-    assert!(
-        !EventRange::new(after.calendar_id.clone(), start.clone(), end.clone(),).admits(&after)
-    );
+    let window = utc_window("2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z");
+    assert!(!window.admits(&before));
+    assert!(!window.admits(&after));
 }
 
 #[test]
 fn range_query_filter_includes_calendar_and_time_bounds() {
     let value = serde_json::to_value(
-        range_filter(&EventRange {
-            calendar_id: CalendarId("cal".to_string()),
-            start: time("2026-06-02T00:00:00Z"),
-            end: time("2026-06-03T00:00:00Z"),
-            page_cursor: None,
-            limit: None,
-        })
+        range_filter(
+            &CalendarId("cal".to_string()),
+            &utc_window("2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z"),
+        )
         .expect("parseable bounds"),
     )
     .expect("filter json");
@@ -1235,7 +1282,7 @@ fn range_query_filter_includes_calendar_and_time_bounds() {
     assert_eq!(value["conditions"][0]["inCalendar"].as_str(), Some("cal"));
     assert_eq!(
         value["conditions"][1]["after"].as_str(),
-        Some("2026-06-02T00:00:00")
+        Some("2026-06-01T23:59:59")
     );
     assert_eq!(
         value["conditions"][2]["before"].as_str(),
@@ -1523,6 +1570,7 @@ fn walked_range(page_cursor: Option<bifrost_types::PageCursor>) -> EventRange {
         calendar_id: CalendarId("cal".to_string()),
         start: time("2026-01-01T00:00:00Z"),
         end: time("2027-01-01T00:00:00Z"),
+        viewer_zone: ViewerZone::utc(),
         limit: Some(2),
         page_cursor,
     }
@@ -1530,7 +1578,15 @@ fn walked_range(page_cursor: Option<bifrost_types::PageCursor>) -> EventRange {
 
 /// The criteria `walk_range` binds its cursors to.
 fn walked_range_criteria() -> String {
-    crate::sync::page_cursor::walk_criteria(&range_filter(&walked_range(None)).expect("filter"))
+    let range = walked_range(None);
+    let window = range.window().expect("window");
+    crate::sync::page_cursor::walk_criteria(&(
+        &range_filter(&range.calendar_id, &window).expect("filter"),
+        window.zone().name(),
+        window.start(),
+        window.end(),
+        window.dates(),
+    ))
 }
 
 async fn walk_range(
@@ -2534,8 +2590,7 @@ fn a_range_admits_a_series_whole() {
     // The projection's own zoned times decide: each carries the instant its
     // Oslo wall clock names, so the guard can exclude a zoned row.
     let series = series_from_jmap(one_off, AccountOperation::EventsInRange).expect("series");
-    let range =
-        |start: &str, end: &str| EventRange::new(CalendarId("cal".into()), time(start), time(end));
+    let range = utc_window;
     // Only the edited addition falls in July; the whole series comes back.
     let july = range("2026-07-01T00:00:00Z", "2026-07-02T00:00:00Z");
     assert!(!july.admits(&series.master));

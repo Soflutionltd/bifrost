@@ -431,7 +431,8 @@ its scope and action.
   so it is never anchored to UTC. A bare absolute `TRIGGER` is the exception
   and reads as UTC, since RFC 5545 defines absolute triggers in UTC. A
   floating event has no instant, so the range guard retains it on the
-  list-and-filter fallback, leaving the selection to the provider; Microsoft/Windows zone names
+  list-and-filter fallback; the range query selects it on the viewer's clock
+  (`events_in_range` below); Microsoft/Windows zone names
   (e.g. `W. Europe Standard Time`) are mapped to IANA via caldata's
   proprietary-TZID table. A non-ASCII DATE or DATE-TIME grammar value is
   preserved verbatim rather than sliced at fixed byte offsets. `DTSTART`
@@ -678,9 +679,22 @@ Supported calendar primitives:
   window's start is IN the window. Missing ends remain uncertain and are
   retained rather than assumed to be zero-length. Invalid time bounds fail locally
   before a REPORT is sent, and the encoder preserves legal one-sided ranges.
-  All-day DATE values have no timezone with which this client can construct an
-  instant. The local guard keeps them when the REPORT returns them instead of
-  interpreting local midnight as UTC and dropping a server-matched date.
+  **The window is the viewer's** (`EventRange::viewer_zone`,
+  `reference/types.md`): a floating or date bound is the viewer's wall clock
+  or start of day, and the query carries a `CALDAV:timezone` (RFC 4791
+  section 7.3, after the filter) whose VTIMEZONE is the viewer's zone, so the
+  server reads floating times and DATE values on the viewer's clock rather
+  than UTC (section 9.9). The VTIMEZONE (`viewer_timezone_calendar`) holds
+  the zone's whole transition history up to ten years past the window end, as
+  discrete observances with RDATE lists: a recurring master whose DTEND
+  crossed a transition years earlier fixes the exact duration its in-window
+  occurrences inherit, so a definition clipped to the window could misjudge
+  one. A master more than ten years after the window shaping an in-window
+  occurrence (an RDATE before its own DTSTART) is the accepted residue. A
+  pair of dates the viewer's zone skipped (Samoa's 2011-12-30) has no instant
+  for a time-range, which RFC 4791 requires to be nonempty, so it goes to the
+  listing fallback and the guard finds its all-day rows by label. All-day
+  rows are matched by their date labels against the viewer's dates.
   Query REPORTs use `Depth: 1`; `calendar-multiget` REPORTs enumerate their
   hrefs in the body and use `Depth: 0`.
 
@@ -773,11 +787,12 @@ Supported calendar primitives:
   `estimated_total` is the number of candidate resources the server named -
   an upper bound on the items, not a count of them. A short or empty page that
   still carries a cursor is normal.
-  `EventRange::new(calendar_id, start, end)` constructs an unlimited first
-  window without validating provider time forms. A window bound under a zone
-  the tz database knows is resolved once and the same instant feeds the
-  server filter and the local guard; the wire's whole-second end rounds up.
-  The local guard is `EventRange::admits`, shared with JMAP, run over each
+  `EventRange::new(calendar_id, start, end, viewer_zone)` constructs an
+  unlimited first window. A window bound under a zone the tz database knows
+  is resolved once, the range is planned once (`EventRange::window`), and the
+  same window feeds the server filter and the local guard; the wire's
+  whole-second end rounds up.
+  The local guard is `RangeWindow::admits`, shared with JMAP, run over each
   resource's projected events together (`select_range_resource`): a resource
   is kept whole, a recurring master with every override VEVENT it holds, when
   any of them is admitted, and dropped whole otherwise. Filtering an override
@@ -786,9 +801,9 @@ Supported calendar primitives:
   only explicit offsets, never the tz-database instants attached to TZID wall
   clocks: the server selected the resource through its own VTIMEZONE, which
   can disagree, and a meeting it returned is not dropped on that guess. It
-  compares explicit nonrecurring instant intervals, retaining recurring masters
-  (RRULE or RDATE), floating and zoned times and unknown ends for the
-  provider's decision.
+  compares explicit nonrecurring instant intervals and all-day date labels,
+  retaining recurring masters (RRULE or RDATE), floating and zoned times and
+  unknown ends for the provider's decision.
   UNTIL bounds occurrence starts, not ends, and explicit dates can extend a
   series. Without recurrence expansion a listing fallback can include extra
   candidates; discarding a matching meeting would be worse for a calendar user.
@@ -1863,7 +1878,7 @@ RFC 5545 grammar before emitting RRULE, reporting malformed text as a write
 request fault. Valid rules beyond Graph or JMAP's supported vocabulary still
 write unchanged through CalDAV. Read projection preserves the server's raw
 RRULE text so malformed provider data need not erase a user's meeting.
-There is no separate UNTIL range parser: `EventRange::admits` retains recurring
+There is no separate UNTIL range parser: `RangeWindow::admits` retains recurring
 masters, including rules bounded by UNTIL, because occurrence starts do not
 bound their ends and RDATE can extend a series.
 

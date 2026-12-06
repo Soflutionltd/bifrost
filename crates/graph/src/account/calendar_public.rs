@@ -123,28 +123,9 @@ struct Position {
     ready: Vec<String>,
     requests: u32,
 }
-fn ticks(time: &EventTime, op: AccountOperation) -> Result<i64, AccountError> {
-    let invalid = || {
-        graph_error::invalid_argument_account_error(
-            op,
-            "range",
-            "public CalendarView needs valid start/end instants and a resolvable zone",
-        )
-    };
-    // An instant the bound already names (an explicit offset, or one a
-    // provider attached to a zoned wall clock, such as the second pass of a
-    // fall-back hour) is the boundary itself.
-    let instant = match time.resolved_instant() {
-        Some(instant) => instant,
-        None => {
-            let local = time.local_datetime().ok_or_else(invalid)?;
-            let zone = resolve_time_zone(time.timezone().unwrap_or("UTC")).ok_or_else(invalid)?;
-            local
-                .to_zoned_datetime(zone)
-                .map_err(|_| invalid())?
-                .timestamp()
-        }
-    };
+/// A window instant (`graph_range_window`: a floating or date bound on the
+/// viewer's clock, a zoned one in its own zone) in CalendarView ticks.
+fn ticks(instant: jiff::Timestamp, op: AccountOperation) -> Result<i64, AccountError> {
     let nanos = instant.as_nanosecond();
     if nanos % 100 != 0 {
         return Err(graph_error::invalid_argument_account_error(
@@ -166,11 +147,12 @@ pub(super) async fn range(
     account: &GraphAccount,
     folder: &str,
     query: &EventRange,
+    window: &bifrost_types::calendar::RangeWindow,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     let op = AccountOperation::EventsInRange;
     let map = |e| graph_error::ews_error_to_account_error(e, context(op, folder));
-    let start = ticks(&query.start, op)?;
-    let end = ticks(&query.end, op)?;
+    let start = ticks(window.start(), op)?;
+    let end = ticks(window.end(), op)?;
     if start >= end {
         return Err(graph_error::invalid_argument_account_error(
             op,
@@ -882,6 +864,7 @@ mod tests {
             calendar_id: foreign::public_calendar("cal"),
             start: EventTime::from_observed("2026-10-20T00:00:00Z", None),
             end: EventTime::from_observed("2026-10-22T00:00:00Z", None),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
             page_cursor: None,
             limit: Some(2),
         }

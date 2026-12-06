@@ -1796,6 +1796,71 @@ fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), W
     Ok(())
 }
 
+/// The `CALDAV:timezone` text of a range read (RFC 4791 sections 7.3 and
+/// 9.9): a VCALENDAR holding one VTIMEZONE for the viewer's zone, on which
+/// the server reads floating times and DATE values.
+///
+/// The definition carries the zone's whole history up to `until`, not just
+/// the window: a recurring master whose DTEND crosses a transition years
+/// before the window sets the exact duration every occurrence inside it
+/// inherits (RFC 5545 section 3.8.5.3), so a clipped definition would let
+/// the server misjudge an occurrence the viewer sees. The caller passes the
+/// window end plus a margin; a master later than that cannot shape an
+/// occurrence in the window short of an RDATE before its own DTSTART.
+/// Transitions are discrete observances, one block per offset pair with the
+/// rest of its onsets as RDATEs, each onset on the clock before it (RFC 5545
+/// section 3.6.5).
+pub(crate) fn viewer_timezone_calendar(
+    zone: &bifrost_types::calendar::ViewerZone,
+    until: Timestamp,
+) -> String {
+    let tz = zone.time_zone();
+    let onsets: Vec<_> = zone.transitions(Timestamp::MIN, until).collect();
+    let base = match onsets.first() {
+        Some(first) => first.before,
+        None => tz.to_offset(until),
+    };
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//folknor//bifrost//EN".to_string(),
+        "BEGIN:VTIMEZONE".to_string(),
+        format!("TZID:{}", zone.name()),
+        // The offset in force before the first recorded transition.
+        "BEGIN:STANDARD".to_string(),
+        "DTSTART:16010101T000000".to_string(),
+        format!("TZOFFSETFROM:{}", format_utc_offset(base)),
+        format!("TZOFFSETTO:{}", format_utc_offset(base)),
+        "END:STANDARD".to_string(),
+    ];
+    let mut groups: Vec<((Offset, Offset), Vec<civil::DateTime>)> = Vec::new();
+    for onset in onsets {
+        let local = onset.before.to_datetime(onset.at);
+        let key = (onset.before, onset.after);
+        match groups.iter_mut().find(|(group, _)| *group == key) {
+            Some((_, locals)) => locals.push(local),
+            None => groups.push((key, vec![local])),
+        }
+    }
+    let stamp = |local: &civil::DateTime| local.strftime("%Y%m%dT%H%M%S").to_string();
+    for ((from, to), locals) in groups {
+        // Only the offsets decide a server's reading; the block name is the
+        // conventional one for a forward or backward change.
+        let block = if to > from { "DAYLIGHT" } else { "STANDARD" };
+        lines.push(format!("BEGIN:{block}"));
+        lines.push(format!("DTSTART:{}", stamp(&locals[0])));
+        if locals.len() > 1 {
+            let rest: Vec<String> = locals[1..].iter().map(stamp).collect();
+            lines.push(format!("RDATE:{}", rest.join(",")));
+        }
+        lines.push(format!("TZOFFSETFROM:{}", format_utc_offset(from)));
+        lines.push(format!("TZOFFSETTO:{}", format_utc_offset(to)));
+        lines.push(format!("END:{block}"));
+    }
+    lines.extend(["END:VTIMEZONE".to_string(), "END:VCALENDAR".to_string()]);
+    fold_ical_lines(lines)
+}
+
 /// Derive the wall-clock `NaiveDateTime` an event time names. With a TZID the
 /// stored value is a local wall-clock instant (mirrors `push_time`, which
 /// strips the trailing `Z` and emits the date/time verbatim under the zone).
@@ -4182,6 +4247,31 @@ mod tests {
         // lines, stays within the RFC 5545 75-octet budget.
         assert!(body.lines().all(|line| line.len() <= 75));
         assert!(body.lines().filter(|line| line.starts_with(' ')).count() >= 1);
+    }
+
+    /// The range query's VTIMEZONE carries the viewer zone's history, not a
+    /// slice around the window: a 2026 window still holds the 1970s
+    /// transitions a recurring master from then would be measured on.
+    #[test]
+    fn the_viewer_timezone_carries_the_zones_history() {
+        let zone = bifrost_types::calendar::ViewerZone::new("America/New_York").unwrap();
+        let body = super::viewer_timezone_calendar(&zone, "2027-01-01T00:00:00Z".parse().unwrap());
+        assert!(body.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(body.contains("TZID:America/New_York"));
+        assert!(body.contains("BEGIN:DAYLIGHT"));
+        assert!(body.contains("TZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400"));
+        assert!(body.contains("TZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500"));
+        let unfolded = body.replace("\r\n ", "");
+        // The 1975 fall-back onset is written on the EDT clock it ended.
+        assert!(unfolded.contains("19751026T020000"), "{unfolded}");
+        assert!(unfolded.contains("20261101T020000"));
+        assert!(!unfolded.contains("20271107T020000"));
+        assert!(body.lines().all(|line| line.len() <= 75));
+        let utc = super::viewer_timezone_calendar(
+            &bifrost_types::calendar::ViewerZone::utc(),
+            "2027-01-01T00:00:00Z".parse().unwrap(),
+        );
+        assert!(utc.contains("TZOFFSETTO:+0000"));
     }
 
     #[test]

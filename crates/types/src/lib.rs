@@ -40,8 +40,8 @@ pub mod flag;
 pub use flag::{Flag, FlagSet};
 pub mod hydration;
 pub mod ids;
-pub mod mutation;
 pub mod message_id;
+pub mod mutation;
 pub mod page;
 pub mod push;
 pub use push::{

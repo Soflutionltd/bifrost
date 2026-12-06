@@ -923,23 +923,54 @@ retains nominal days separately from exact hours. `Absolute` carries a
 `Timestamp`. Invalid provider triggers remain explicit `Unparsed` observations,
 so event detail can report damaged data without inventing or dropping an alarm.
 
-`EventRange::new(calendar_id, start, end)` constructs a first window with no
-page cursor or result limit. It preserves the supplied bounds without validation;
-provider query boundaries retain responsibility for supported time forms.
+`EventRange::new(calendar_id, start, end, viewer_zone)` constructs a first
+window with no page cursor or result limit, preserving the supplied bounds.
+`viewer_zone` is required: a range is read on the clock of the person looking
+at the calendar, as Outlook reads it, so a floating 23:30 meeting is on their
+23:30 and a June 2 birthday on their June 2. An optional zone defaulting to UTC
+was the defect this replaced: floating rows and date or floating bounds were
+selected against UTC for every non-UTC viewer. `ViewerZone` (in
+`bifrost_types::calendar`) is a tz-database zone with its IANA name, since
+protocols name it on the wire; `ViewerZone::utc()` is the explicit UTC viewer.
 
-`EventRange::admits` is the shared defensive guard used by CalDAV and JMAP
-range reads after provider selection. It rejects provably disjoint timed,
-nonrecurring intervals whose bounds and ends all name instants
-(`resolved_instant`: explicit offsets, and zoned clocks a provider resolved).
-Ends are exclusive; a zero-length event includes the window start and excludes
-its end. It retains all-day dates, floating and unresolved zoned local times, unknown or malformed
-ends and recurring masters (RRULE or RDATE), because this seam cannot reproduce
-the provider's timezone and recurrence matching. UNTIL limits occurrence starts,
-not their ends, and explicit dates can extend a series. Calendar users expect
-matching meetings to stay visible rather than disappear under an incomplete
-local comparison. This is a conservative guard, not occurrence expansion or
-request validation. A CalDAV listing fallback can therefore include candidates
-whose overlap cannot be established locally.
+`EventRange::window()` is the one planning rule every provider derives its wire
+bounds and row guard from, after attaching the instants its own zone rules give
+the range's zoned bounds. The resulting `RangeWindow` holds the timed interval
+`[start, end)` as instants (an offset is itself, a zoned bound its resolved
+instant, a floating bound the viewer's wall clock, a date the viewer's start
+of that day) and the viewer's dates the window covers (the requested dates for
+a pair of dates, otherwise the hull of the dates the viewer's clock reads
+inside it). A zoned bound nobody resolved, a missing or malformed bound and an
+end not after its start are refused (`RangeWindowError`); a pair of dates may
+have an empty timed interval when the viewer's zone skipped the date (Samoa's
+2011-12-30), which is still a day request.
+
+`RangeWindow::label_cover()` gives viewer-clock wall clocks that cover the
+window for a provider comparing rows by their labels (a JMAP query in the
+viewer's `timeZone`): the lower label is lowered past any fall-back transition
+within two days after the start (a row ending in the repeated hour reads below
+the start) and past a spring-forward gap just before it (a floating label in
+the gap names a later instant), then one second for a strict `after`; the upper
+label is raised to the old clock's limit at any transition within two days
+before the end, the end itself included. Two days exceeds the difference
+between any two tz-database offsets. A pair of dates also covers its own
+midnights.
+
+`RangeWindow::admits` is the shared defensive guard run after provider
+selection. A non-recurring all-day row is matched by its date labels against
+the window's dates, since a label means the same day in any zone; one whose
+labels are missing or name no span (deletion evidence) is kept. A timed row is
+compared by instants only when its start and end both name one
+(`resolved_instant`: explicit offsets and provider-resolved zoned clocks); ends
+are exclusive, a zero-length event includes the window start and excludes its
+end, and a window with no instant (a skipped date) holds no timed row. Floating
+rows, unresolved zoned rows, unknown or malformed ends and recurring series
+(RRULE, RDATE or `incomplete`) are retained: a floating row's end may come from
+civil arithmetic across a transition, and UNTIL limits occurrence starts, not
+their ends. Calendar users expect matching meetings to stay visible rather than
+disappear under an incomplete local comparison. This is a conservative guard,
+not occurrence expansion or request validation. A CalDAV listing fallback can
+therefore include candidates whose overlap cannot be established locally.
 
 ## Submission validation and reverse paths
 
@@ -1089,7 +1120,7 @@ make a malformed rule erase a meeting or block an unrelated scalar edit.
 shared parsed rule into their supported provider vocabulary; CalDAV validates
 it before writing RECUR text. Malformed caller rules are request faults;
 valid rules a provider cannot express remain Unsupported. This does not change
-`EventRange::admits`, which retains recurring masters without expanding them.
+`RangeWindow::admits`, which retains recurring masters without expanding them.
 
 **Recurrence date keys.** `EventRecurrence::rdate`, `exdate` and
 `recurrence_id` are typed keys (`OccurrenceKey`: a date, or a wall clock;
@@ -1119,7 +1150,7 @@ A value that cannot be put on the series clock is dropped and
 `EventRecurrence::incomplete` is set, as it is when two explicit keys name one
 instant (`aliased_keys`: a spring-forward gap time and the time after the gap):
 the date lists are then partial and the source is authoritative, and
-`EventRange::admits` keeps such a series rather than prune it on a master that
+`RangeWindow::admits` keeps such a series rather than prune it on a master that
 may have lost the very RDATE that put it in the window. Nothing is guessed.
 
 One accepted limit: Graph's EWS public-folder lane reads `CalendarView`, which

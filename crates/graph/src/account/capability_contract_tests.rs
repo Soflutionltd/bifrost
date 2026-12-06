@@ -157,7 +157,8 @@ fn event_range() -> EventRange {
     EventRange {
         calendar_id: "cal-1".into(),
         start: event_time(),
-        end: event_time(),
+        end: EventTime::from_observed("2026-06-02T10:00:00Z".to_string(), None),
+        viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
         page_cursor: None,
         limit: None,
     }

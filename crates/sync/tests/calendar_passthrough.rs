@@ -535,6 +535,7 @@ async fn calendar_pages_preserve_loss_and_announce_only_degraded_pages() {
                     CalendarId("calendar".into()),
                     EventTime::from_observed("2026-11-16", None),
                     EventTime::from_observed("2026-11-17", None),
+                    bifrost_types::calendar::ViewerZone::utc(),
                 );
                 range.limit = Some(7);
                 engine.events_in_range(&id, range).await.unwrap()

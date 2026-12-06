@@ -651,10 +651,20 @@ through shared validation before I/O, each bound first resolved in its zone
 instant. A timed zoned bound carrying an instant its wall clock does not
 resolve to (the second pass of a fall-back hour, attached by another provider)
 is refused `Unsupported`: a Graph `dateTime` names that wall clock's earlier
-hour. A REST `calendarView` window bound that names an instant (explicit, or
-a zoned clock resolved in its zone) is sent as that UTC instant, since Graph
-reads a zoneless bound as UTC; the public-folder CalendarView reads the same
-instant. A patch's requested mode is its explicit `is_all_day`, else the kind
+hour. A range is read on the viewer's clock (`EventRange::window`,
+`reference/types.md`, planned in `graph_range_window`): a floating or date
+bound is the viewer's wall clock or start of day, a zoned bound resolves in
+its zone (Windows names included), and one nothing resolves is refused
+`Request(InvalidArgument)` before any request rather than read as UTC. The
+REST `calendarView` receives the window's instants in UTC, since Graph reads
+a zoneless bound as UTC; the public-folder CalendarView reads the same
+instants. Accepted limit: only the timed window is sent and no local guard
+runs on these lanes, so an all-day row on a calendar kept in a zone far from
+the viewer's can fall outside a query for its own date. Graph's all-day
+selection basis is not established here, and the REST projection takes an
+all-day row's dates from the UTC clock it requests, so those labels cannot
+yet back the covering query and label pruning bifrost-google uses; the
+viewer's own zone, the common case, selects exactly. A patch's requested mode is its explicit `is_all_day`, else the kind
 of its supplied start, else of its supplied non-empty end. A patch carrying
 both bounds sends that mode as `isAllDay` beside them. A patch carrying fewer
 is `Unsupported` when its requested mode differs from the fetched item's own

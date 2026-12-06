@@ -460,6 +460,13 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
+- **A bare References entry does not survive an IMAP read-back.** The mime
+  renderer writes an entry given without angle brackets (`a@b`) as a bare
+  id, but the mime reader only extracts ids inside angle brackets, so the
+  entry disappears when the message is read back. Found while working
+  BUG-683 (commit 674ef3f7, which made every provider refuse whitespace in
+  an entry); unverified beyond that report. Fix shape to decide: bracket
+  bare entries on render, or read bare ids.
 - **IMAP raw sends transmit `Resent-Bcc` and ARC signatures that copy Bcc.**
   `strip_bcc_header` (`crates/imap/src/account/compose/headers.rs`) drops
   `Bcc` and every `DKIM-Signature` whose `z=` copies a `Bcc` field, but not
@@ -814,16 +821,37 @@ Narrow edge cases, audits with no known defect, and design work.
     operator override is admin configuration; an enterprise user is not shown
     their IT department's tuning, and support is.
 
-- **Calendar range reads have no viewer timezone.** Now that CalDAV and JMAP
-  project floating (and JMAP zoned) times as bare wall clocks, a range query
-  still selects floating events against UTC: CalDAV sends no
-  `CALDAV:timezone` in the calendar-query (RFC 4791 s7.3), and JMAP sends
-  `after`/`before` under the default `Etc/UTC` query `timeZone`
-  (`jmap_utc_filter_time`), so a zoneless or zoned caller bound is read as
-  UTC wall clock. A floating 23:30 event can be selected into, or out of, the
-  wrong day for a non-UTC viewer, and the post-hydration range guard cannot
-  recover a row the server excluded. Wants a viewer-timezone input on
-  `EventRange` (or the range call) threaded into both queries.
+- **Graph range reads can miss an all-day row from a far-off calendar
+  zone.** `EventRange` now carries a required viewer zone, and Graph's
+  `calendarView` and the EWS public `CalendarView` receive the viewer's timed
+  window only (`graph_range_window`). If Graph selects all-day items by the
+  calendar's own midnights, as Google documents for itself, a June 2 all-day
+  item on a calendar more than a day's offset from the viewer falls outside
+  the viewer's June 2 query (unverified for Graph). bifrost-google closes the
+  same gap with a covering query (`google_range_cover`) plus label pruning;
+  Graph cannot copy it yet because `event_from_graph` takes an all-day row's
+  dates from the UTC clock it requests (`converted(true)` of the returned
+  clock, `originalEndTimeZone` not selected), so its labels cannot back the
+  pruning, and EWS splits windows and caps requests before hydration, so a
+  blind 28-hour widening can turn a short query into a limit error. Needs
+  Graph's all-day selection semantics established, authoritative all-day
+  labels on the REST projection, then the cover.
+
+- **A range continuation does not bind the window on CalDAV and Graph.**
+  JMAP's range cursor hashes the filter, the viewer zone and the planned
+  window; CalDAV's href watermark and Graph's `nextLink` / EWS position do
+  not, so a caller reusing a cursor with a different viewer zone or bounds
+  continues a different walk (CalDAV can skip newly eligible resources, Graph
+  keeps fetching the old interval). Pre-existing for bounds; the viewer zone
+  adds one more input.
+
+- **CalDAV event writes emit a one-offset VTIMEZONE.** `push_vtimezones`
+  writes a single STANDARD block at the event's own offset (documented
+  limit in `reference/caldav.md`), so a server that trusts the supplied
+  component misreads a recurring event across a DST change.
+  `viewer_timezone_calendar` (the range query's VTIMEZONE) now builds the
+  zone's full transition history from jiff; the writer could use the same
+  builder.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the

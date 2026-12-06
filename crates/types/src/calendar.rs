@@ -5,8 +5,10 @@
 //! etags, recurrence text, and provenance while keeping the shared
 //! Account surface small.
 
+pub mod range;
 pub mod recurrence;
 pub mod recurrence_dates;
+pub use range::{RangeWindow, RangeWindowError, Transition, ViewerZone, ViewerZoneError};
 pub use recurrence::{RecurrenceDay, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil};
 pub use recurrence_dates::{
     OccurrenceKey, OccurrenceKeyError, Period, PeriodEnd, RecurrenceDate, SeriesClock,
@@ -671,83 +673,49 @@ impl CalendarEvent {
 }
 
 /// Provider-side event range query.
+///
+/// `viewer_zone` is the clock the window is read on, and it is required:
+/// floating meetings, all-day rows and date or floating bounds only name a
+/// time on some clock, and the person looking at the calendar expects their
+/// own (a floating 23:30 on their 23:30, a June 2 birthday on their June 2).
+/// A caller whose clock really is UTC says so with `ViewerZone::utc()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRange {
     pub calendar_id: CalendarId,
     pub start: EventTime,
     pub end: EventTime,
+    pub viewer_zone: ViewerZone,
     pub page_cursor: Option<crate::PageCursor>,
     pub limit: Option<u32>,
 }
 
 impl EventRange {
     /// Construct a calendar window without pagination or a result limit.
-    /// Bounds are retained verbatim; providers validate their supported time
-    /// forms when executing the query. `admits` remains a conservative guard.
+    /// Bounds are retained verbatim; providers resolve their zoned bounds and
+    /// plan the window (`window`) when executing the query.
     #[must_use]
-    pub fn new(calendar_id: CalendarId, start: EventTime, end: EventTime) -> Self {
+    pub fn new(
+        calendar_id: CalendarId,
+        start: EventTime,
+        end: EventTime,
+        viewer_zone: ViewerZone,
+    ) -> Self {
         Self {
             calendar_id,
             start,
             end,
+            viewer_zone,
             page_cursor: None,
             limit: None,
         }
     }
 
-    /// Defensive overlap guard for provider-selected candidates, not a recurrence
-    /// expander or a replacement for the provider's range query. `true` means
-    /// overlap is possible; it does not prove an occurrence exists in the window.
-    /// Calendar membership and request validation remain the caller's job.
-    ///
-    /// Bounds are compared by `EventTime::resolved_instant`: explicit offsets,
-    /// and zoned wall clocks a provider resolved. Dates, floating times, zoned
-    /// times nobody resolved, unknown ends and recurring masters retain the
-    /// provider's decision. Calendar users expect matching appointments to
-    /// remain visible when their timezone or recurrence cannot be resolved here.
-    #[must_use]
-    pub fn admits(&self, event: &CalendarEvent) -> bool {
-        if event.is_all_day()
-            || event
-                .recurrence
-                .rrule
-                .as_ref()
-                .is_some_and(|rule| !rule.is_empty())
-            || !event.recurrence.rdate.is_empty()
-            || event.recurrence.incomplete
-        {
-            // UNTIL bounds occurrence starts, not ends; RDATE and overrides can
-            // also extend a series. Comparing the master loses valid meetings.
-            // An incomplete recurrence may have lost the very RDATE that put
-            // it in the window.
-            return true;
-        }
-        let instant = EventTime::resolved_instant;
-        let (Some(start), Some(end), Some(event_start)) = (
-            instant(&self.start),
-            instant(&self.end),
-            instant(&event.start),
-        ) else {
-            return true;
-        };
-        let event_end = match event.end.as_ref() {
-            Some(end) => match instant(end) {
-                Some(end) => end,
-                None => return true,
-            },
-            // Missing end can mean an unknown duration, not only an instant.
-            None => return true,
-        };
-        if end <= start || event_end < event_start {
-            return true;
-        }
-        // RFC 4791 section 9.9: instants include the window start; intervals
-        // have exclusive ends. Neither shape includes the window end.
-        if event_start == event_end {
-            start <= event_start && event_start < end
-        } else {
-            event_start < end && event_end > start
-        }
+    /// The window on the viewer's clock: the one rule every provider derives
+    /// its wire bounds and its row guard from. Call it after attaching the
+    /// instants the provider's zone rules give the zoned bounds: a zoned bound
+    /// still unresolved is refused rather than read on some other clock.
+    pub fn window(&self) -> Result<RangeWindow, RangeWindowError> {
+        RangeWindow::new(&self.start, &self.end, self.viewer_zone.clone())
     }
 }
 
@@ -1071,14 +1039,15 @@ mod tests {
         }
     }
 
-    fn range() -> EventRange {
-        EventRange {
-            calendar_id: CalendarId("/cal/".to_string()),
-            start: time("2026-06-02T00:00:00Z"),
-            end: time("2026-06-03T00:00:00Z"),
-            page_cursor: None,
-            limit: None,
-        }
+    fn range() -> RangeWindow {
+        EventRange::new(
+            CalendarId("/cal/".to_string()),
+            time("2026-06-02T00:00:00Z"),
+            time("2026-06-03T00:00:00Z"),
+            ViewerZone::utc(),
+        )
+        .window()
+        .unwrap()
     }
 
     #[test]
@@ -1108,22 +1077,19 @@ mod tests {
     #[test]
     fn range_retains_provider_timezone_and_unknown_end_decisions() {
         let range = range();
+        // A floating row's end may come from civil arithmetic across a
+        // transition, so it is never compared; an all-day row with no
+        // usable span keeps its provider's decision.
         for (start, end, all_day) in [
-            ("2026-06-01", "2026-06-02", true),
             ("2026-06-01T23:30:00", "2026-06-01T23:45:00", false),
             ("2026-06-01T23:00:00Z", "", false),
             ("2026-06-01T23:00:00Z", "unknown", false),
             ("", "", false),
+            ("2026-06-01", "2026-06-01", true),
+            ("2026-06-01", "", true),
         ] {
             assert!(range.admits(&event(start, end, all_day)), "{start} / {end}");
         }
-        let mut floating_range = range;
-        floating_range.start = time("2026-06-02T00:00:00");
-        assert!(floating_range.admits(&event(
-            "2026-06-01T23:00:00Z",
-            "2026-06-02T00:00:00Z",
-            false,
-        )));
     }
 
     #[test]
