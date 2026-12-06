@@ -313,6 +313,36 @@ async fn unsubscribe_graph_deletes_every_server_row() {
     assert!(requests[1].url.ends_with("/subscriptions/two"));
 }
 
+/// A release whose DELETE has not answered must not hold the factory-shared
+/// exchange: a reattach that stopped waiting for it would otherwise find its
+/// RECREATE ask stalled behind it. The row it is deleting reads `Unowned`
+/// meanwhile, so a subscribe replaces it instead of attaching.
+#[tokio::test]
+async fn a_release_waiting_on_its_delete_does_not_hold_the_exchange() {
+    let client = GraphClient::new("token");
+    client.script_aux_pending(1);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "h", "/me/messages", "old");
+    let release = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("h".to_string()),
+    ));
+    assert!(settle(|| client.wire_attempts() == 1).await);
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let mut exchange = Box::pin(store.exchange());
+    let futures::task::Poll::Ready(exchange) = futures::poll!(&mut exchange) else {
+        panic!("the release holds the exchange across its DELETE");
+    };
+    assert_eq!(
+        store.status(&exchange, "/me/messages"),
+        crate::account::push::registry::RowStatus::Unowned {
+            server_id: "old".to_string()
+        }
+    );
+    drop(exchange);
+    release.abort();
+}
+
 #[tokio::test]
 async fn close_continues_after_one_subscription_delete_fails() {
     let client = GraphClient::new("token");

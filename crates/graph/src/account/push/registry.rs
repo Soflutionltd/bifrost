@@ -21,13 +21,17 @@
 //!
 //! - A subscribe attaches to a live row without a POST, or creates the row.
 //! - A release removes the lease and DELETEs the row only when no other live
-//!   lease remains. A failed DELETE condemns the lease, which keeps it
-//!   reachable for a retry and for `close()`.
+//!   lease remains, condemning every lease on it first. A failed DELETE
+//!   leaves the condemned leases, which keep it reachable for a retry and for
+//!   `close()`.
 //! - A lease is live only while it is not condemned AND its instance is still
 //!   alive, so a dropped, never-closed account cannot pin a row forever.
 //! - Every row-lifecycle network effect (create, attach recovery, renewal,
-//!   recreate, delete) runs under one async exchange lock, held through its
-//!   local commit, inside a task the caller's cancellation cannot reach.
+//!   recreate) runs under one async exchange lock, held through its local
+//!   commit, inside a task the caller's cancellation cannot reach. A RELEASE
+//!   is the exception: it condemns the row under the exchange, DELETEs
+//!   without it, and retakes it only to forget the row, so a release the
+//!   engine stopped waiting for cannot hold up another account's subscribe.
 //! - Generations come from one counter that never resets, so a queued event
 //!   naming `(resource, generation)` can never match a later incarnation.
 //!
@@ -477,46 +481,99 @@ impl WebhookStore {
         handles
     }
 
-    /// Whether some live lease other than `handle`'s holds the row.
-    pub(crate) fn shared_with_others(
+    /// Phase one of a release, under the exchange and ONE state lock: if
+    /// another live lease holds the row, only `handle`'s lease goes and
+    /// `None` is returned. Otherwise every lease on the row is condemned and
+    /// the server id to DELETE is returned.
+    ///
+    /// The DELETE then runs WITHOUT the exchange (a release the engine may no
+    /// longer be waiting for must not hold up the factory's other row work),
+    /// so the row has to be unattachable while it is in flight. Condemning
+    /// EVERY lease is what makes it so: the row reads `Unowned`, so a
+    /// subscribe deletes and replaces it rather than attaching; renewal and
+    /// the reconcile fast path both require a live, uncondemned lease. A
+    /// sibling lease that is merely not live now (a withdrawn scope) is
+    /// condemned too, as the final `remove_row` would have dropped it anyway;
+    /// its restoration reacquires a row with a gap. Scope-mask changes take
+    /// this same state lock (`WebhookRegistry::set_scope_withdrawn`), so a
+    /// restoration is ordered wholly before or after this decision; `abandon`
+    /// runs under it too, so a caller whose own decision to release rests on
+    /// the mask (a withdrawal pass) re-checks it there and backs out of a
+    /// restoration that won.
+    ///
+    /// No DELETE claim is recorded: a second release (or close's walk) that
+    /// meets a row another release is already deleting sends its own DELETE.
+    /// That costs a redundant request, but every caller then holds its own
+    /// verdict; a claim that let the second caller skip reported success for
+    /// a DELETE that might still fail, and left a skipped close nothing to
+    /// retry.
+    pub(crate) fn begin_release(
         &self,
         _exchange: &Exchange,
         resource: &str,
         handle: &SubscriptionHandle,
-    ) -> bool {
-        let state = self.state();
-        state.rows.get(resource).is_some_and(|row| {
+        abandon: impl FnOnce() -> bool,
+    ) -> Option<String> {
+        let mut state = self.state();
+        let shared = {
+            let row = state.rows.get(resource)?;
             row.leases
                 .iter()
                 .any(|(other, lease)| other != handle && state.lease_live(lease))
-        })
+        };
+        if abandon() {
+            return None;
+        }
+        let row = state.rows.get_mut(resource)?;
+        if shared {
+            row.leases.remove(handle);
+            return None;
+        }
+        Self::condemn_all(row);
+        Some(row.server_id.clone())
     }
 
-    pub(crate) fn remove_lease(
+    /// Phase one of `close()`'s sweep of a row nobody holds live: re-check,
+    /// under the state lock, that no live lease and no lease of `closing`
+    /// holds it, condemn every lease, and return the server id to DELETE.
+    pub(crate) fn begin_sweep(
         &self,
         _exchange: &Exchange,
         resource: &str,
-        handle: &SubscriptionHandle,
-    ) {
-        if let Some(row) = self.state().rows.get_mut(resource) {
-            row.leases.remove(handle);
+        closing: InstanceId,
+    ) -> Option<String> {
+        let mut state = self.state();
+        let eligible = {
+            let row = state.rows.get(resource)?;
+            !state.row_has_live_lease(row)
+                && !row.leases.values().any(|lease| lease.instance == closing)
+        };
+        if !eligible {
+            return None;
+        }
+        let row = state.rows.get_mut(resource)?;
+        Self::condemn_all(row);
+        Some(row.server_id.clone())
+    }
+
+    fn condemn_all(row: &mut Row) {
+        for lease in row.leases.values_mut() {
+            lease.condemned = true;
+            lease.scopes.clear();
         }
     }
 
-    pub(crate) fn condemn(
-        &self,
-        _exchange: &Exchange,
-        resource: &str,
-        handle: &SubscriptionHandle,
-    ) {
-        if let Some(lease) = self
-            .state()
+    /// Phase three: the DELETE of `server_id` succeeded. Forget the row only
+    /// if it still names that id; a subscribe that replaced it while the
+    /// DELETE was in flight installed a new id, which must stay.
+    pub(crate) fn finish_release(&self, _exchange: &Exchange, resource: &str, server_id: &str) {
+        let mut state = self.state();
+        if state
             .rows
-            .get_mut(resource)
-            .and_then(|row| row.leases.get_mut(handle))
+            .get(resource)
+            .is_some_and(|row| row.server_id == server_id)
         {
-            lease.condemned = true;
-            lease.scopes.clear();
+            state.rows.remove(resource);
         }
     }
 
@@ -821,6 +878,10 @@ impl WebhookRegistry {
     }
 
     pub(super) fn set_scope_withdrawn(&self, scope: &CursorScope, withdrawn: bool) -> Option<u64> {
+        // Store state before the sink's scopes, the order every reader of
+        // lease liveness uses: a mask change is then ordered wholly before or
+        // after a release's decide-and-condemn (`WebhookStore::begin_release`).
+        let _state = self.store.state();
         let mut control = self.sink.scopes();
         let changed = if withdrawn {
             control.withdrawn.insert(scope.clone())

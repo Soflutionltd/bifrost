@@ -363,8 +363,11 @@ async fn a_session_start_releases_orphaned_subscriptions() {
     assert!(requests.try_recv().is_err());
 }
 
+/// A Subscribe still in flight when `close()` runs is owned by the account:
+/// close waits for its answer and for the release attempt on the id, so a
+/// returned `Ok` certifies that cleanup settled.
 #[tokio::test]
-async fn a_subscribe_answered_after_close_is_released_not_recorded() {
+async fn close_waits_for_a_subscribe_in_flight_and_its_release() {
     use bifrost_types::Account;
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
     register(&account, "h", vec![ews_scope("rest", "ews")]).await;
@@ -377,11 +380,74 @@ async fn a_subscribe_answered_after_close_is_released_not_recorded() {
     let mut next = Box::pin(session.next());
     assert!(futures::poll!(&mut next).is_pending());
     assert!(requests.recv().await.unwrap().contains("Subscribe"));
-    account.close().await.unwrap();
-    ready.notify_one();
+    let closer = account.clone();
+    let mut close = Box::pin(async move { closer.close().await });
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut close).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        futures::poll!(&mut close).is_pending(),
+        "close must wait for the Subscribe it admitted",
+    );
     assert!(matches!(next.await, Some(E::Ended(End::Stopped))));
+    ready.notify_one();
+    close.await.unwrap();
     assert!(account.ews.ledger.lock().unwrap().entries.is_empty());
     assert!(requests.recv().await.unwrap().contains("Unsubscribe"));
+}
+
+/// A session dropped while its Subscribe is in flight does not leave the
+/// answer orphaned: the owning task releases it, and a second session's
+/// Subscribe waits its turn rather than stacking beside it.
+#[tokio::test]
+async fn an_abandoned_subscribe_answer_is_released_before_the_next_subscribe() {
+    let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
+    register(&account, "h", vec![ews_scope("rest", "ews")]).await;
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let (transport, mut requests) = scripted(vec![
+        ScriptStep::Delayed(Arc::clone(&ready), subscribe_response_xml("first")),
+        ScriptStep::Respond(unsubscribe_response_xml()),
+        ScriptStep::Respond(subscribe_response_xml("second")),
+        ScriptStep::Hang,
+    ]);
+    let transport = Arc::new(transport);
+    let mut first = ews_session(
+        account.clone(),
+        Arc::clone(&transport),
+        SessionStop::never(),
+    );
+    {
+        let mut next = Box::pin(first.next());
+        assert!(futures::poll!(&mut next).is_pending());
+    }
+    assert!(requests.recv().await.unwrap().contains("<m:Subscribe>"));
+    drop(first);
+    let mut second = ews_session(account.clone(), transport, SessionStop::never());
+    let mut next = Box::pin(second.next());
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "the second Subscribe must wait for the abandoned one to be disposed of",
+    );
+    ready.notify_one();
+    assert!(matches!(next.await, Some(E::Established)));
+    let bodies: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[0].contains("Unsubscribe"));
+    assert!(bodies[1].contains("<m:Subscribe>"));
+    assert!(
+        !account
+            .ews
+            .ledger
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key("first")
+    );
 }
 
 #[tokio::test]

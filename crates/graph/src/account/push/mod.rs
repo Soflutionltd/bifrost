@@ -19,7 +19,9 @@ mod tests;
 pub(crate) use common::PushEndpoint;
 pub(crate) use dispatch::{push_subscribe, push_unsubscribe};
 pub(crate) use ews::{EwsSubscriptionScope, EwsSubscriptionState};
+#[cfg(test)]
 pub(crate) use webhook::retire_all_graph_subscriptions;
+pub(crate) use webhook::retire_walk;
 
 pub(crate) fn set_scope_withdrawn(
     account: &super::GraphAccount,

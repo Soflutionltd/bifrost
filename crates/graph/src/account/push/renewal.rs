@@ -203,12 +203,18 @@ pub(super) enum RowOutcome {
 pub(super) async fn maintain_row(account: &GraphAccount, snapshot: DueRow) -> RowOutcome {
     let owner = account.clone();
     let (reply, response) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        let store = std::sync::Arc::clone(owner.webhooks.store());
-        let exchange = store.exchange().await;
-        let _ = reply.send(maintain_locked(&owner, &exchange, &snapshot).await);
+    // A producer: once `close()` has sealed the account its walk owns the
+    // row, and a renewal started after it would be work close cannot see.
+    let admitted = account.push_tasks.admit(move || {
+        tokio::spawn(async move {
+            let store = std::sync::Arc::clone(owner.webhooks.store());
+            let exchange = store.exchange().await;
+            let _ = reply.send(maintain_locked(&owner, &exchange, &snapshot).await);
+        })
     });
-    crate::account::push_tasks::track(account, task);
+    if !admitted {
+        return RowOutcome::Settled;
+    }
     response.await.unwrap_or_else(|_| {
         // The task panicked or the runtime is shutting down under it.
         RowOutcome::Failed(into_account_error(

@@ -53,6 +53,12 @@ pub(crate) struct EwsRegistry {
     topology: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     ledger: std::sync::Arc<std::sync::Mutex<EwsLedger>>,
     withdrawn: std::sync::Arc<std::sync::Mutex<HashSet<CursorScope>>>,
+    /// One Subscribe at a time per account, held from the request through
+    /// its disposition (handed to a session, or released). A session dropped
+    /// while its Subscribe is in flight frees the lane lease at once; without
+    /// this, its replacement's Subscribe would stack beside the abandoned one
+    /// and, repeated, burn Exchange's per-mailbox streaming subscription cap.
+    subscribe_turn: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Default for EwsRegistry {
     fn default() -> Self {
@@ -61,6 +67,7 @@ impl Default for EwsRegistry {
             topology: std::sync::Arc::new(tokio::sync::watch::Sender::new(0)),
             ledger: std::sync::Arc::default(),
             withdrawn: std::sync::Arc::default(),
+            subscribe_turn: std::sync::Arc::default(),
         }
     }
 }
@@ -142,6 +149,18 @@ impl EwsRegistry {
             .entries
             .iter()
             .filter(|(_, e)| matches!(e.state, EwsEntryState::Orphaned))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    /// Every id not held live by a session: orphaned, or with a release in
+    /// flight.
+    fn unheld(&self) -> Vec<String> {
+        self.ledger
+            .lock()
+            .expect("EWS ledger lock")
+            .entries
+            .iter()
+            .filter(|(_, e)| !matches!(e.state, EwsEntryState::Live))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -256,28 +275,67 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
     stop: bifrost_types::SessionStop,
 ) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
-    use futures::FutureExt;
     Box::pin(async_stream::stream! {
         let Some(_lease) = account.push_lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Ews, bifrost_types::PushLane(0), "already driven")); return; };
         let orphans = account.ews.orphans();
         for id in orphans { drop(account.ews.release(&account.push_tasks, &id)); }
         let mut topology = account.ews.topology();
-        let scopes = loop {
+        // Park until something is registered. The Subscribe task re-reads the
+        // union once it holds the subscribe turn, which it may wait for.
+        loop {
             topology.borrow_and_update();
-            let scopes = account.ews.active_scopes().await;
-            if !scopes.is_empty() { break scopes; }
+            if !account.ews.active_scopes().await.is_empty() { break; }
             tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, () = account.shutdown.cancelled() => { yield E::Ended(End::Stopped); return; }, _ = topology.changed() => {} }
+        }
+        // The Subscribe runs in an account-owned task admitted through the
+        // push registry (see `subscribe_task`), so `close()` waits for it and
+        // for the release of an answer nobody can use. Refused once close
+        // has sealed the account.
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = subscribe_task(account.clone(), std::sync::Arc::clone(&ews), stop.clone(), answer_tx, ack_rx);
+        if !account.push_tasks.admit(move || tokio::spawn(task)) { yield E::Ended(End::Stopped); return; }
+        // Stop and close need not wait for the answer: the task owns it, and
+        // releases it when this side is gone. Both handoff ends are dropped
+        // BEFORE the terminal yield: a caller may hold the ended stream
+        // without polling it again, and an answer queued in the receiver
+        // must not wait on that caller to be released.
+        // Biased: a stop or close already pending wins over a queued answer,
+        // so the session never waits on a cleanup the task owns anyway.
+        let mut answer_rx = answer_rx;
+        let answer = tokio::select! {
+            biased;
+            () = stop.stopped() => None,
+            () = account.shutdown.cancelled() => None,
+            answer = &mut answer_rx => Some(answer),
         };
-        // Let Subscribe finish so its server id can be recorded and released.
-        let id = match subscribe(ews.as_ref(), &scopes).await { Ok(id) => id, Err(e) => { yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; } };
-        let transport = std::sync::Arc::clone(&ews);
-        let releaser: EwsReleaser = std::sync::Arc::new(move |id| {
-            let transport = std::sync::Arc::clone(&transport);
-            async move { transport.execute(&build_unsubscribe_request(&id), &EwsHeaders::default(), bifrost_net::ReplayPolicy::Idempotent).await.map(|_| ()) }.boxed()
-        });
-        let retired = account.ews.record(id.clone(), releaser);
+        let Some(answer) = answer else {
+            drop(ack_tx);
+            // A Subscribe failure already queued is still evidence the caller
+            // needs (an uncertain one may have left a subscription nobody
+            // can name); anything else queued dies with the receiver, and
+            // the task releases an id it handed over unacked.
+            // Close first: a send racing this drain is then either seen
+            // here or rejected, which makes the task log it.
+            answer_rx.close();
+            let queued = answer_rx.try_recv();
+            drop(answer_rx);
+            if let Ok(SubscribeAnswer::Failed(e)) = queued { yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
+            yield E::Ended(End::Stopped);
+            return;
+        };
+        let id = match answer {
+            Ok(SubscribeAnswer::Subscribed(id)) => id,
+            Ok(SubscribeAnswer::Stopped) => { yield E::Ended(End::Stopped); return; }
+            Ok(SubscribeAnswer::Reconfigure) => { yield E::Ended(End::Reconfigure); return; }
+            Ok(SubscribeAnswer::Failed(e)) => { yield E::Failed(ews_error_to_account_error(e, GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
+            Err(_) => { yield E::Failed(ews_error_to_account_error(EwsError::Internal("the EWS Subscribe task ended without an answer".into()), GraphErrorContext::ews(AccountOperation::PushSubscribe))); return; }
+        };
+        // Ack in the same synchronous step that took the id, and guard it
+        // before the next await: no drop point between "received" and owned.
+        let _ = ack_tx.send(());
         let _live = LiveSubscription { account: account.clone(), id: id.clone() };
-        if retired || stop.is_stopped() || account.shutdown.is_cancelled() { account.ews.release(&account.push_tasks, &id).await; yield E::Ended(End::Stopped); return; }
+        if stop.is_stopped() || account.shutdown.is_cancelled() { account.ews.release(&account.push_tasks, &id).await; yield E::Ended(End::Stopped); return; }
         yield E::Established;
         let outcome = 'poll: loop {
             let body = build_get_streaming_events_request(&id, 30);
@@ -314,6 +372,144 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
         account.ews.release(&account.push_tasks, &id).await;
         yield outcome;
     })
+}
+
+/// What the Subscribe task hands its session.
+enum SubscribeAnswer {
+    Subscribed(String),
+    /// Stop or close won before the session could use a subscription; any
+    /// id was released.
+    Stopped,
+    /// Every registration went away while the task waited for its turn.
+    Reconfigure,
+    Failed(EwsError),
+}
+
+/// The owned half of a session's Subscribe: take the account's subscribe
+/// turn, send the request, record the id, and hand it over - or release it
+/// when nobody can use it.
+///
+/// The turn wait yields to shutdown, the session's stop and the session
+/// going away, and those are re-checked once the turn is held: that check is
+/// the start boundary, after which the task owns the request through its
+/// answer and disposition. A Subscribe cannot be abandoned mid-flight, since
+/// an unread answer is a subscription nobody can name.
+///
+/// Disposition of a recorded id, against `close()`: a record before the
+/// ledger is retired is in retirement's snapshot, so close releases it; a
+/// record after it sees `retired` and this task awaits the release itself.
+/// An answer the session never took (it was dropped, or the value died
+/// unread) is released here at once, not left orphaned for a next session
+/// that may already have scanned.
+async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
+    account: GraphAccount,
+    ews: std::sync::Arc<E>,
+    stop: bifrost_types::SessionStop,
+    mut answer_tx: tokio::sync::oneshot::Sender<SubscribeAnswer>,
+    ack_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    use futures::FutureExt;
+    let turn = std::sync::Arc::clone(&account.ews.subscribe_turn);
+    let turn = tokio::select! {
+        turn = turn.lock_owned() => Some(turn),
+        () = account.shutdown.cancelled() => None,
+        () = stop.stopped() => None,
+        () = answer_tx.closed() => None,
+    };
+    let Some(_turn) = turn else {
+        let _ = answer_tx.send(SubscribeAnswer::Stopped);
+        return;
+    };
+    // Free the mailbox slots this account no longer holds before taking
+    // another: an orphan left after the session's start-of-session scan (an
+    // abandoned Subscribe's failed Unsubscribe), and any release still in
+    // flight (joined through its shared claim, not sent twice).
+    for id in account.ews.unheld() {
+        account.ews.release(&account.push_tasks, &id).await;
+    }
+    // Read the union only now: the turn may have been held by an abandoned
+    // Subscribe while registrations changed, and a stale folder list could
+    // name a folder that is gone. A change after this read is the session's
+    // topology watch's to act on, as before.
+    let scopes = account.ews.active_scopes().await;
+    // The start boundary: nothing after this check awaits before the request
+    // goes out, so stop, close or an abandoned session never meet a fresh
+    // Subscribe.
+    if account.shutdown.is_cancelled() || stop.is_stopped() || answer_tx.is_closed() {
+        let _ = answer_tx.send(SubscribeAnswer::Stopped);
+        return;
+    }
+    if scopes.is_empty() {
+        let _ = answer_tx.send(SubscribeAnswer::Reconfigure);
+        return;
+    }
+    let id = match subscribe(ews.as_ref(), &scopes).await {
+        Ok(id) => id,
+        Err(error) => {
+            // A session that stopped meanwhile cannot surface the failure; an
+            // uncertain one may have left a subscription whose id nobody
+            // read, so it is logged rather than dropped silently.
+            if let Err(SubscribeAnswer::Failed(error)) =
+                answer_tx.send(SubscribeAnswer::Failed(error))
+            {
+                let error = ews_error_to_account_error(
+                    error,
+                    GraphErrorContext::ews(AccountOperation::PushSubscribe),
+                );
+                let telemetry = error.telemetry_fields();
+                tracing::warn!(
+                    target: "bifrost_graph::push",
+                    message_key = telemetry.message_key,
+                    recovery = telemetry.recovery_discriminant,
+                    "an EWS Subscribe failed after its session stopped; \
+                     an uncertain one may have left an unreadable subscription"
+                );
+            }
+            return;
+        }
+    };
+    let transport = std::sync::Arc::clone(&ews);
+    let releaser: EwsReleaser = std::sync::Arc::new(move |id| {
+        let transport = std::sync::Arc::clone(&transport);
+        async move {
+            transport
+                .execute(
+                    &build_unsubscribe_request(&id),
+                    &EwsHeaders::default(),
+                    bifrost_net::ReplayPolicy::Idempotent,
+                )
+                .await
+                .map(|_| ())
+        }
+        .boxed()
+    });
+    let retired = account.ews.record(id.clone(), releaser);
+    if retired || stop.is_stopped() || account.shutdown.is_cancelled() {
+        account.ews.release(&account.push_tasks, &id).await;
+        let _ = answer_tx.send(SubscribeAnswer::Stopped);
+        return;
+    }
+    if answer_tx
+        .send(SubscribeAnswer::Subscribed(id.clone()))
+        .is_err()
+    {
+        account.ews.release(&account.push_tasks, &id).await;
+        return;
+    }
+    let received = tokio::select! {
+        biased;
+        ack = ack_rx => ack.is_ok(),
+        // Recorded before retirement, so `close()` releases it; a session
+        // that took it releases it too, through the same claim.
+        () = account.shutdown.cancelled() => return,
+        // A stopped session may be kept unpolled: release rather than wait
+        // on it. If it later takes the id it sees the stop and releases
+        // through the same claim.
+        () = stop.stopped() => false,
+    };
+    if !received {
+        account.ews.release(&account.push_tasks, &id).await;
+    }
 }
 
 async fn subscribe<E: EwsExecute>(

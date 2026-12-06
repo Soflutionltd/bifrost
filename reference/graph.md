@@ -117,7 +117,8 @@ through discovery. Bare public cursors cannot resume under the old scope.
   with one verdict per submitted item.
 - `translate.rs` - `translateExchangeIds` wire types, per-answer verdict, and the owner-scoped call
   (`/me` or `/users/{key}`) shared by EWS push and mixed public-folder moves.
-- `etag_index.rs` - the bounded `EtagIndex` and its observation transitions.
+- `etag_index.rs` - the bounded `EtagIndex`, its observation transitions, and
+  `EtagLock`, the synchronous lock the account shares it behind.
 - `capabilities.rs` - `build_capabilities` per `PushConfig`.
 - `cursor.rs` - `GraphCursorKind`, `GraphCursorPayload`,
   `GraphPageMarker`, envelope encode/decode and collection kinds.
@@ -171,7 +172,7 @@ resumes within an over-delivered page (see "Bounded `nextLink` traversal").
   outcomes or cached validators.
 - `push/` - the push subscription surface, split by arm. `mod.rs` declares the
   modules and re-exports the `pub(crate)` doors the rest of `account/` calls
-  (`push_subscribe` / `push_unsubscribe`, `retire_all_graph_subscriptions`,
+  (`push_subscribe` / `push_unsubscribe`, `retire_walk`,
   `PushEndpoint`, `WebhookRegistry`, `WebhookStore` and
   `EwsSubscriptionState` / `EwsSubscriptionScope`). Arm helpers stay inside
   `push`.
@@ -186,8 +187,8 @@ resumes within an over-delivered page (see "Bounded `nextLink` traversal").
     (`graph_handle` / `ews_handle` / `decode_handle`, `new_handle_token`).
   - `push/webhook.rs` - the Graph `/subscriptions` arm: resources from `GraphScope`,
     `subscribe_graph` (lease a shared row or create it, with rollback of what
-    it created), and release - `unsubscribe_graph` and `close()`'s
-    `retire_all_graph_subscriptions`.
+    it created), and the three-phase release - `unsubscribe_graph` and
+    `close()`'s `retire_walk`.
   - `push/registry.rs` - `WebhookStore`, the factory-shared row store (rows
     keyed by resource, each with its leases, generation and terminal flag, plus
     the exchange lock every row-lifecycle effect holds), and `WebhookRegistry`,
@@ -211,8 +212,9 @@ resumes within an over-delivered page (see "Bounded `nextLink` traversal").
     the whole-request faults, which run in both push modes and belong to
     neither arm.
 - `push_stream.rs` - lane declarations and session dispatch by push mode.
-- `push_tasks.rs` - `PushTasks` tracks account-owned effects that survive
-  session drop and joins them under one five-second close budget.
+- `push_tasks.rs` - `PushTasks` admits and tracks account-owned push effects
+  that survive their caller, and `close_account`, the whole `close()`: seal,
+  retire, and wait for every admitted effect under one five-second budget.
 - `ews_stream.rs` - EWS Streaming Notifications fallback:
   scope recovery, sessions and `EwsRegistry` (registrations, topology and the
   private release ledger) - generic over the crate-private
@@ -1333,7 +1335,7 @@ those transitions therefore live on the registry holding the relevant lock.
   evict their old-id keys). It is
   a `HashMap<Arc<str>, _>` paired with a `BTreeMap<u64, Arc<str>>` of recency
   tickets, so insert / hit / evict are each one hash lookup plus a couple of
-  tree nodes and never a scan: the write lock is taken once per hydrated page
+  tree nodes and never a scan: the lock is taken once per hydrated page
   and once per mutation preflight, where a scanning policy would cost
   `messages * capacity` comparisons serialized behind it. Alongside it,
   `MailboxRouter`'s per-mailbox Trash cache resolves `deletedItems` once per
@@ -1420,33 +1422,83 @@ EWS ledger, pending gaps and shutdown token. The engine drains the retiring
 session set before starting the replacement's lanes. Health lives in the engine;
 there is no provider terminal latch or event broadcast adapter.
 
-`close()` retires SERVER-side state first, because neither kind of
-subscription dies because this process did. In order:
-`retire_all_graph_subscriptions` cancels the shutdown token (its first step,
-before it takes the store's exchange, and `close()`'s only cancel), then
-releases every lease this account holds, live or condemned (best-effort - a
-DELETE failure is logged, never returned, since `close()` must still complete
-and the engine has no recovery for "the server kept a subscription"). A row
-another account of the factory still holds live - the replacement of a reopen -
-is not deleted; only this account's lease goes. The same walk retries the
-DELETE of every row nobody holds live (a failed rollback's debt, or leases of
-an account dropped unclosed), which no handle will ever release. `close()` then
-marks the EWS release ledger retired and claims a release for every `Live` and
-`Orphaned` streaming subscription (Exchange caps streaming subscriptions per
-mailbox, so a reopen that skipped this burned one until it timed out); and
-finally awaits every handle in `push_tasks` (those releases and any webhook
-recreate install-or-undo) under one five-second `PushTasks::join` budget. A handle still
-running at the bound is dropped, never aborted, so its task runs to completion
-detached; the close logs how many were left. Without the walk, each reopen
-stranded one live webhook subscription per resource still POSTing to the
-consumer's receiver.
+#### `close()` certifies push cleanup
 
-Every EWS session exit - stop, topology change, transport loss, classified
-failure - awaits the release of the subscription it created before yielding its
-terminal item. Leaking on a terminal exit would be worse than leaking on a
+`close()` retires SERVER-side state first, because neither kind of
+subscription dies because this process did. It is `push_tasks::close_account`,
+and everything before its final wait runs without an await, so a close future
+dropped at any point after its first poll has already published the whole
+retirement (one dropped unpolled has started nothing; `ClosingAccount` has
+still refused new work):
+
+1. Cancel the shutdown token (`close()`'s only cancel; webhook subscribes
+   check it under the exchange and again right before their commit).
+2. Seal the account's push registry (`PushTasks`) and, in the same critical
+   section, spawn and track a retirement root. Every close publishes one, so
+   a repeated close retries webhook rows an earlier walk failed to DELETE;
+   the walk and the EWS retirement are idempotent, and each close waits on
+   every root still running.
+3. The root marks the EWS release ledger retired and claims a release for
+   every `Live` and `Orphaned` streaming subscription (Exchange caps streaming
+   subscriptions per mailbox, so a reopen that skipped this burned one until
+   it timed out), then walks the webhook leases: under one exchange hold it
+   plans the release of every lease this account holds, live or condemned,
+   and condemns every row nobody holds live (a failed rollback's debt, or
+   leases of an account dropped unclosed, which no handle will ever release);
+   then it DELETEs them without the exchange. A row another account of the
+   factory still holds live - the replacement of a reopen - is not deleted;
+   only this account's lease goes. Without the walk, each reopen stranded one
+   live webhook subscription per resource still POSTing to the consumer's
+   receiver.
+4. Wait, under one five-second budget, until no tracked task is unfinished,
+   rescanning after every pass.
+
+The registry has two doors. PRODUCERS - work that may touch the server on its
+own initiative: a webhook subscribe transaction, `push_unsubscribe`'s release,
+a renewal step, a withdrawal pass, an EWS Subscribe - go through `admit`,
+which refuses once sealed, atomically with the seal; a refused
+`push_unsubscribe` answers `AccountClosed` (the walk owns every lease), a
+refused renewal or withdrawal pass does nothing. CHILDREN - cleanup owed by
+work already counted: an EWS release claimed under the ledger lock - go
+through `track`, which always succeeds; each is published before its parent
+can finish, so the rescan cannot miss one.
+
+What `Ok` certifies: every push effect this account admitted has SETTLED (run
+to completion). It does not certify server-side success: a DELETE or
+Unsubscribe failure is logged, and webhook rows stay condemned debt that the
+next close of any account of the factory retries, because the engine has no
+recovery for "the server kept a subscription". An Outlook user removing an
+account expects its teardown to be over when the client says so, not still
+running; a server that refused a delete is not something they can act on.
+`Err(Internal(LimitExceeded))` at `AccountOperation::Close` says the budget ran
+out with cleanup still running: the tasks are never aborted, they run to
+completion and stay registered, so a later close waits for them again. `Err(Internal(RuntimeFailure))` says a
+cleanup task panicked; the failure is latched before its entry is pruned, so
+every later close reports it too.
+
+Every exit of an EWS session that has taken its subscription id - stop,
+topology change, transport loss, classified failure - awaits the release of
+that subscription before yielding its terminal item. (A session stopped while
+its Subscribe is still outstanding returns at once; the owned Subscribe task
+below disposes of the answer, and `close()` waits for that task.) Leaking on a terminal exit would be worse than leaking on a
 reconnect: no later session of a parked lane comes back for it. A session
-dropped before it could release leaves the entry `Orphaned` for the next
-session's start or `close()`. EWS `ErrorSubscriptionAccessDenied` is a typed
+dropped after it took its id leaves the entry `Orphaned` for the next session's
+start or `close()`.
+
+The Subscribe itself runs in an admitted task (`subscribe_task`), not in the
+session body: a Subscribe cannot be abandoned mid-flight, since an unread
+answer is a subscription nobody can name, so it must be owned by something
+`close()` waits for. The task takes the account's one subscribe turn (held from
+the request through its disposition, so a session dropped mid-Subscribe and its
+replacement cannot stack requests against the mailbox cap), awaits the release
+of every id no session holds (orphans, and releases still in flight, joined
+through their shared claim), re-reads the registered folders, re-checks
+shutdown, stop and the session's presence with no await before the request
+(the start boundary), then sends, records the id, and hands it over with a
+two-phase ack. A record before the ledger is retired is in retirement's claim; a record
+after sees `retired` and the task awaits the release itself. An answer the
+session never took is released at once. The session itself returns `Stopped`
+on stop or shutdown without waiting for the answer. EWS `ErrorSubscriptionAccessDenied` is a typed
 ownership refusal. Account error translation yields terminal
 `Authorization(PermissionDenied)` with `NoPermission` for
 `PushSubscription`. Restoring push requires a subscription under the
@@ -2115,11 +2167,26 @@ covered scopes, condemned}`. The rules:
   renews. A row with no live lease (only condemned leases, or a failed
   rollback's debt) may or may not still exist on Graph, so it is DELETEd
   before a fresh create; creating beside it would 409. No row: create.
-- Release (`push_unsubscribe`, `close()`): a row another live lease holds only
-  loses this lease. A row left with no other live holder is DELETEd (404/410
-  count as gone) and forgotten with every condemned lease on it; a failed
-  DELETE condemns this lease, keeping it reachable for a retry and `close()`.
-  Every row is attempted and the first failure returned.
+- Release (`push_unsubscribe`, `close()`, a withdrawal pass): a row another
+  live lease holds only loses this lease. A row left with no other live holder
+  has EVERY lease on it condemned under the exchange (one store-state lock
+  decides and condemns, and scope-mask changes take the same lock, so a
+  restoration lands wholly before or after it), then is DELETEd WITHOUT the
+  exchange (404/410 count as gone), and the exchange is retaken only to forget
+  the row, and only if it still names the deleted id. A failed DELETE leaves
+  the condemned leases, keeping the row reachable for a retry and `close()`.
+  No DELETE claim is kept: a second release or the close walk meeting a row
+  already being deleted sends its own DELETE, a redundant request accepted so
+  that every caller holds its own verdict. A withdrawal pass re-checks its handle's wanted scopes and
+  revision under the same store lock, so a restoration that landed since its
+  read keeps the row. Every row is attempted and the first failure returned. The release is the
+  effect the engine most often stops waiting for (a reattach's bounded
+  teardown of the old handle); held across its DELETE, the factory-shared
+  exchange stalled the replacement's RECREATE ask and every other row step
+  until Graph answered. While the DELETE is in flight the row reads unowned, so
+  a subscribe for the same resource sends its own DELETE and creates afresh
+  rather than attaching - the accepted cost, since Graph would 409 a create
+  beside the old row anyway.
 - A lease is live only while it is not condemned AND its account is still
   alive (the store holds accounts weakly), and while it covers at least one
   scope that the account has not withdrawn. The last live holder's release
@@ -2135,9 +2202,10 @@ covered scopes, condemned}`. The rules:
   push for their other folders.
 - Every row-lifecycle network effect - a subscribe's whole multi-resource
   transaction, a release, a renewal step, a recreate - runs in a task the
-  account owns, holding the store's exchange lock through its local commit.
-  A dropped caller cannot leave a server effect unrecorded, and two effects on
-  one row never interleave.
+  account owns. All but the release hold the store's exchange lock through
+  their local commit; the release condemns under it and DELETEs outside it
+  (above). A dropped caller cannot leave a server effect unrecorded, and two
+  effects on one live row never interleave.
 - Generations come from one store-wide counter that never resets, so an event
   queued against `(resource, generation)` can never match a later incarnation.
 
@@ -2334,16 +2402,21 @@ The result hand-off is two-phase: a successful `oneshot::send` is not receipt
 the same synchronous step that takes the result, and the task treats a failed
 send or a missing ack as "no caller holds this handle" and releases it through
 `unsubscribe_graph`. If a DELETE fails there the lease is condemned, so
-`close()` retries it. On the normal path the ack disarms the cleanup.
+`close()` retries it. On the normal path the ack disarms the cleanup. The ack
+wait yields to the shutdown token: a committed lease preceded the cancel, so
+the close walk owns it, and a waiter alive but never polled again must not
+hold `close()`.
 
-`close()` interaction: `retire_all_graph_subscriptions` cancels the account
-shutdown token BEFORE taking the exchange. The token gates only lease
+`close()` interaction: `close_account` cancels the account shutdown token
+before the retirement walk takes the exchange. The token gates only lease
 ACQUISITION: a subscribe checks it after taking the exchange and again
 immediately before its commit, with no await between that check and the
 commit. A subscribe that commits first is released by the retire; one that
 reaches its commit after sees the cancel, rolls back the rows it created and
 returns an error. Release, rollback and recreate never consult the token. A
-subscribe on an already closed account is refused before its first request.
+subscribe on an already closed account is refused before its first request,
+and its task is admitted through the push registry, which refuses it once
+close has sealed it.
 
 Not made safe: a create whose response never arrived (timeout, reset) may have
 succeeded on Graph, but the subscription id exists only in the unread response,
@@ -2358,13 +2431,14 @@ The same holds for the renewal recreate below.
 Every renewal step (renew, recreate install-or-undo, terminal flag) runs in an
 account-owned task tracked in `push_tasks`, holding the exchange through its
 commit. A dropped session cannot cancel the task or erase a committed gap or
-verdict. Close awaits tracked tasks under one bounded join, dropping remaining
-handles without aborting the effects if the bound expires. The registry holds
+verdict. Close awaits tracked tasks under one bounded join and, if the bound
+expires, stops waiting without aborting the effects. The registry holds
 shared wrappers over the handles and a join clones them rather than taking
 them, so concurrent closes wait on the same tasks (each under its own bound)
 and dropping one close future detaches nothing another is waiting on. A join
-covers the tasks tracked when it starts; a task tracked later, such as the
-release of a late EWS Subscribe answer, is collected by a later close.
+rescans until nothing tracked is unfinished, so a child tracked while it
+waits (the release of a late EWS Subscribe answer) is waited for too; see
+"`close()` certifies push cleanup" below.
 
 ### EWS streaming mode (`PushConfig::EwsStreaming`)
 
@@ -2571,7 +2645,7 @@ token Graph does not model (no `graph_flag_field` alias, no category token;
 `unsupported_flag_tokens`), each acknowledged id is
 reported `Downgraded { FlagsPartiallyApplied { unsupported } }` with those
 tokens sorted, never `Applied`, and the chunk's events open with one
-`StrategyDowngraded` warning. 412, failed and uncertain outcomes are
+`StrategyDowngraded` warning, emitted before the chunk's first request. 412, failed and uncertain outcomes are
 unchanged, and the etag cache still consumes the acknowledged response. This
 matches Gmail's partial-flag lane.
 
@@ -2689,6 +2763,49 @@ construction and advances no cursor, so there is nothing for a `Final` tag to
 close - and producing one would mean buffering a chunk just to discover it is
 last, buying the consumer nothing. Pinned by
 `mutation_batches_are_paged_and_the_stream_end_is_the_terminus`.
+
+### A chunk releases each outcome as soon as it is decided
+
+A chunk is not one `Batch`. `chunk_events` holds no decided outcome across a
+network await: the pending outcomes go out as a `Batch` before every request
+the chunk makes and at its end. A released batch has reached the consumer
+before the next request starts, so a drop - whether mid-request or right after
+taking a batch - never takes a decided verdict with it. An enterprise user whose sync is cancelled
+mid-chunk expects the changes the server already committed to be reported
+committed, not unconfirmed. Concretely:
+
+- each EWS write (public flags, destroy, every public-side move) is released
+  alone right after its acknowledgment, and local refusals ahead of it go out
+  before it starts;
+- each etag preflight `GET`'s failure or `Skipped` goes out before the next
+  `GET`, and everything pending goes out before the `/$batch`;
+- a decoded `/$batch` envelope releases every final answer and every omitted
+  leg (`Uncertain`) in one batch before any source-absence probe of an
+  ambiguous move `404`, and each probe's verdict goes out before the next
+  probe. Two releases with nothing between them would still be two drop
+  points, so the envelope is not split further.
+
+The etag cache's consequence of a response is recorded before its verdict is
+released, and taking the cache never suspends: `etag_index` is a synchronous
+lock (`EtagLock`), because an awaited lock between an acknowledgment and its
+release was itself a drop point. No guard is held across an await; the guard
+is not `Send`, so a `Send` future cannot hold one.
+
+The `StrategyDowngraded` warning of a partially expressible flag op opens the
+chunk, before any request, and its text claims nothing landed; the
+`FlagsPartiallyApplied` rewrite is applied to each released batch. Each
+release takes the chunk's byte tally, so the batches sum to the chunk's
+traffic. Pinned by `a_dropped_bulk_stream_keeps_every_acknowledged_ews_verdict`
+and `a_dropped_bulk_move_keeps_the_envelope_answers_released_before_the_probe`.
+
+Two losses remain. A request still in flight has no decoded verdict, and its
+target is honestly unconfirmed. And an EWS move landing in a Graph mailbox
+translates the returned EWS id to the destination REST id after Exchange
+acknowledged the move; the verdict and its replacement are one outcome, so a
+drop during that translation loses the acknowledged move. Releasing the
+verdict first would mean giving up the bulk lane's destination correlation,
+which only the owner can rule away; no non-network conversion from a
+`MoveItem` EWS id to a Graph REST id is documented.
 
 ## PIM primitives
 
