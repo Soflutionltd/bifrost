@@ -1638,7 +1638,7 @@ pub(in crate::engine) async fn reattach_phased(
                 ctx.deferred_repairs.park_until_run(
                     scope,
                     epoch,
-                    installed_generation,
+                    Some(installed_generation),
                     crate::engine::recovery::ScopeRepair::Restart,
                     ctx.slot,
                 );
@@ -1788,7 +1788,7 @@ pub(in crate::engine) async fn reattach_phased(
                 StagedWait::Capacity => ctx.deferred_repairs.park_capacity(
                     scope,
                     epoch,
-                    installed_generation,
+                    Some(installed_generation),
                     crate::engine::recovery::ScopeRepair::Resume,
                     ctx.slot,
                 ),
@@ -1797,12 +1797,13 @@ pub(in crate::engine) async fn reattach_phased(
                     epoch,
                     crate::engine::recovery::ScopeRepair::Resume,
                     true,
+                    Some(installed_generation),
                     ctx.slot,
                 ),
                 StagedWait::Purge => ctx.deferred_repairs.park_capacity(
                     scope,
                     epoch,
-                    installed_generation,
+                    Some(installed_generation),
                     crate::engine::recovery::ScopeRepair::Restart,
                     ctx.slot,
                 ),

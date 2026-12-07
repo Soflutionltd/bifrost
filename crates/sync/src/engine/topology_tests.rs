@@ -606,6 +606,7 @@ async fn a_topology_cut_blocks_a_fresh_supervisor_establishment() {
                 epoch: slot.cursors.lifecycle_epoch(&gone),
                 generation: Some(slot.current.load().generation()),
                 repair: ScopeRepair::Restart,
+                observed_reset: slot.deferred_schema_reset.completed(),
             },
             slot.deferred_schema_reset.completed(),
         )

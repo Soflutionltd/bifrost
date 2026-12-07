@@ -207,6 +207,7 @@ async fn a_quarantine_revokes_an_establishment_recorded_before_it() {
             epoch: recorded,
             generation: None,
             repair: ScopeRepair::Restart,
+            observed_reset: harness.slot.deferred_schema_reset.completed(),
         },
         harness.slot.deferred_schema_reset.completed(),
     )
@@ -477,7 +478,7 @@ async fn a_schema_clear_absorbs_a_parked_restart() {
         ctx.deferred_repairs.park_capacity(
             waiting.clone(),
             epoch,
-            generation,
+            Some(generation),
             ScopeRepair::Restart,
             ctx.slot,
         );
@@ -524,7 +525,7 @@ async fn a_parked_scope_wake_yields_to_a_pending_schema_clear() {
     slot.deferred_repairs.park_until_run(
         waiting.clone(),
         epoch,
-        generation,
+        Some(generation),
         ScopeRepair::Resume,
         slot,
     );
@@ -618,6 +619,7 @@ async fn one_shot_establishments_yield_to_a_pending_schema_clear() {
             epoch: slot.cursors.lifecycle_epoch(&recorded),
             generation: Some(generation),
             repair: ScopeRepair::Resume,
+            observed_reset: harness.slot.deferred_schema_reset.completed(),
         },
         slot.deferred_schema_reset.completed(),
     )
@@ -795,14 +797,14 @@ async fn a_hold_park_moves_a_pending_restart_behind_the_hold() {
     slot.deferred_repairs.park_capacity(
         held.clone(),
         epoch,
-        generation,
+        Some(generation),
         ScopeRepair::Restart,
         slot,
     );
     slot.deferred_repairs.park_hold(
         held.clone(),
         epoch,
-        generation,
+        Some(generation),
         ScopeRepair::Resume,
         tokio::time::Instant::now() + Duration::from_secs(300),
         slot,
@@ -1062,7 +1064,7 @@ async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
     harness.slot.deferred_repairs.park_capacity(
         scope.clone(),
         epoch,
-        generation,
+        Some(generation),
         ScopeRepair::Restart,
         &harness.slot,
     );
@@ -1372,4 +1374,171 @@ async fn classified_restart_ingress_carries_an_outstanding_backfill_loss() {
     let ledger = inner.get_ledger(&harness.id).await.unwrap();
     assert!(ledger.purge_owed(&scope, crate::PurgeLane::Backfill));
     harness.engine.detach(&harness.id).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn oneshot2_merged_restarts_keep_the_lifecycle_binding_in_both_orders() {
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![account]).await;
+    let slot = &harness.slot;
+    let installed = slot.current.load().generation();
+    let replacement = crate::types::AccountGeneration::for_test(100);
+    let lock = slot.reopen_lock.lock().await;
+    for lifecycle_first in [true, false] {
+        let scope = folder(if lifecycle_first {
+            "lifecycle-first"
+        } else {
+            "capacity-first"
+        });
+        let epoch = slot.cursors.lifecycle_epoch(&scope);
+        let lifecycle = || slot.deferred_repairs.park(scope.clone(), epoch, slot);
+        let capacity = || {
+            slot.deferred_repairs.park_capacity(
+                scope.clone(),
+                epoch,
+                Some(installed),
+                if lifecycle_first {
+                    ScopeRepair::Resume
+                } else {
+                    ScopeRepair::Restart
+                },
+                slot,
+            );
+        };
+        if lifecycle_first {
+            lifecycle();
+            capacity();
+        } else {
+            capacity();
+            lifecycle();
+        }
+        assert!(slot.deferred_repairs.owns(&scope, epoch, replacement));
+        assert_eq!(
+            slot.deferred_repairs.parked_repair(&scope),
+            Some(ScopeRepair::Restart)
+        );
+    }
+    drop(lock);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn oneshot2_created_scope_survives_capacity_then_reader_deferral_and_reattach() {
+    let scope = folder("new-folder");
+    let mut first = inventory_account(vec![]);
+    let capacity = Arc::new(AtomicBool::new(false));
+    first.defer_establishment_hook = Some({
+        let capacity = Arc::clone(&capacity);
+        Arc::new(move |_| !capacity.load(Ordering::SeqCst))
+    });
+    let first = Arc::new(first);
+    let replacement = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&first), Arc::clone(&replacement)]).await;
+    let slot = &harness.slot;
+    crate::engine::supervisor::dispatch(
+        slot,
+        ReopenRequest::ScopeCreated {
+            scope: scope.clone(),
+        }
+        .into(),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert_eq!(first.inventory_calls.load(Ordering::SeqCst), 0);
+    capacity.store(true, Ordering::SeqCst);
+    turns().await;
+    step(30).await;
+    assert_eq!(first.inventory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&scope),
+        Some(ScopeRepair::Resume)
+    );
+    // Discovery on the replacement has no proof that the new folder vanished.
+    harness
+        .engine
+        .reattach(&harness.id)
+        .await
+        .expect("reattach");
+    let _reader = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    turns().await;
+    assert_eq!(replacement.inventory_calls.load(Ordering::SeqCst), 1);
+    assert!(slot.cursors.snapshot(&scope).is_some());
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn oneshot2_schema_replay_leaves_the_current_scope_wait_in_place() {
+    let scope = folder("parked");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let slot = &harness.slot;
+    let epoch = slot.cursors.lifecycle_epoch(&scope);
+    let _reader = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let writer = slot.writer();
+    let ctx = slot.recovery(&writer);
+    {
+        let _lock = slot.reopen_lock.lock().await;
+        let observed = slot.deferred_schema_reset.completed();
+        handle_schema_incompatible(&ctx, HashMap::new()).await;
+        slot.deferred_repairs
+            .park_capacity(scope.clone(), epoch, None, ScopeRepair::Resume, slot);
+        let revision = slot
+            .deferred_repairs
+            .parked_revision(&scope)
+            .expect("parked");
+        run_parked_schema_reset(&ctx, HashMap::from([(scope.clone(), epoch)]), observed).await;
+        assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            slot.deferred_repairs.parked_revision(&scope),
+            Some(revision)
+        );
+    }
+    drop(writer);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn oneshot2_queued_restart_can_establish_after_clear_without_resetting_again() {
+    let scope = folder("not-in-the-clear");
+    let store = Arc::new(RefusingPurgeStore {
+        inner: Arc::new(InMemoryCheckpointStore::new()),
+        fail: Arc::new(AtomicBool::new(false)),
+        ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
+    });
+    let harness = Harness::new(
+        Some(Arc::clone(&store) as Arc<DynCheckpointStore>),
+        vec![Arc::new(inventory_account(vec![]))],
+    )
+    .await;
+    let slot = &harness.slot;
+    let _reader = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    let observed_reset = slot.deferred_schema_reset.completed();
+    let request = SupervisorRequest::EstablishIfAbsent {
+        scope: scope.clone(),
+        epoch: slot.cursors.lifecycle_epoch(&scope),
+        generation: Some(slot.current.load().generation()),
+        repair: ScopeRepair::Restart,
+        observed_reset,
+    };
+    {
+        let _lock = slot.reopen_lock.lock().await;
+        let writer = slot.writer();
+        let ctx = slot.recovery(&writer);
+        handle_schema_incompatible(&ctx, HashMap::new()).await;
+    }
+    let resets = store.ops.lock().unwrap().len();
+    crate::engine::supervisor::dispatch(slot, request, observed_reset).await;
+    assert!(slot.cursors.snapshot(&scope).is_some());
+    assert_eq!(store.ops.lock().unwrap().len(), resets);
+    harness.engine.detach(&harness.id).await.expect("detach");
 }

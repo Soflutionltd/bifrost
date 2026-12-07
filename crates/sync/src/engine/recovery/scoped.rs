@@ -102,11 +102,14 @@ pub(crate) async fn establish_if_absent(
                 // The read only classifies the row; it never supplies a resume
                 // position. The restart is still owed, on the capacity recheck so
                 // a running store failure does not spin.
-                ctx.deferred_repairs.owe_purge(scope, epoch, ctx.slot);
+                let generation = ctx.establishment_generation(&scope);
+                ctx.deferred_repairs
+                    .owe_purge(scope, epoch, generation, ctx.slot);
                 return RecoveryFollowUp::None;
             }
         };
         if incompatible {
+            preserve_lifecycle_for_clear(ctx, &scope, epoch, ScopeRepair::Restart);
             drop(owner);
             return Box::pin(super::schema::handle_schema_incompatible(
                 ctx,
@@ -135,6 +138,20 @@ pub(crate) async fn establish_if_absent(
     )
     .await;
     RecoveryFollowUp::None
+}
+
+// Keep lifecycle evidence in the scope table until the clear commits. An
+// exhausted clear can outlive its connection, but its discovery map cannot.
+fn preserve_lifecycle_for_clear(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+    epoch: crate::cursor::LifecycleEpoch,
+    repair: ScopeRepair,
+) {
+    if ctx.establishment_generation(scope).is_none() {
+        ctx.deferred_repairs
+            .park_capacity(scope.clone(), epoch, None, repair, ctx.slot);
+    }
 }
 
 /// Whether an account schema clear is pending for the installed incarnation,
@@ -217,8 +234,12 @@ async fn finish_restart_purge(
             // A deletion that landed during the reset owns the scope now.
             if ctx.cursors.lifecycle_epoch(scope) == epoch {
                 ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
-                ctx.deferred_repairs
-                    .owe_purge(scope.clone(), epoch, ctx.slot);
+                ctx.deferred_repairs.owe_purge(
+                    scope.clone(),
+                    epoch,
+                    ctx.establishment_generation(scope),
+                    ctx.slot,
+                );
             }
             false
         }
@@ -380,7 +401,7 @@ pub(super) async fn defer_or_park(
         ctx.deferred_repairs.park_capacity(
             scope.clone(),
             epoch,
-            current.generation(),
+            ctx.establishment_generation(scope),
             repair,
             ctx.slot,
         );
@@ -769,11 +790,13 @@ fn park_for_reader(
         scope = ?scope,
         "scope establishment reached no reader; parked until one subscribes"
     );
+    let generation = ctx.establishment_generation(&scope);
     ctx.deferred_repairs.park_reader(
         scope,
         continuation.epoch,
         continuation.reader_repair(),
         continuation.origin == Origin::Resume,
+        generation,
         ctx.slot,
     );
 }
@@ -813,7 +836,7 @@ async fn park_for_retry(
     {
         return false;
     }
-    let generation = ctx.current.load().generation();
+    let generation = ctx.establishment_generation(scope);
     if let Some(not_before) = not_before {
         tracing::debug!(
             target: "bifrost.sync.changes",
@@ -949,8 +972,9 @@ async fn re_establish_scope_inner(
                 if ctx.cursors.lifecycle_epoch(&scope) == continuation.epoch {
                     ctx.deferred_repairs
                         .record_purge(scope.clone(), continuation.epoch, op);
+                    let generation = ctx.establishment_generation(&scope);
                     ctx.deferred_repairs
-                        .owe_purge(scope, continuation.epoch, ctx.slot);
+                        .owe_purge(scope, continuation.epoch, generation, ctx.slot);
                 }
                 return;
             }
@@ -972,10 +996,11 @@ async fn re_establish_scope_inner(
                 if ctx.cursors.lifecycle_epoch(&scope) == continuation.epoch
                     && ctx.cursors.snapshot(&scope).is_none()
                 {
+                    let generation = ctx.establishment_generation(&scope);
                     ctx.deferred_repairs.park_capacity(
                         scope,
                         continuation.epoch,
-                        ctx.current.load().generation(),
+                        generation,
                         continuation.reader_repair(),
                         ctx.slot,
                     );
@@ -1056,6 +1081,12 @@ async fn re_establish_scope_inner(
                         // the same unreadable per-scope row. Box the recursive
                         // establishment edge; the account clear precedes it.
                         // The entry epoch, checked above, not a fresh read.
+                        preserve_lifecycle_for_clear(
+                            ctx,
+                            &scope,
+                            continuation.epoch,
+                            continuation.reader_repair(),
+                        );
                         let followup = Box::pin(super::schema::handle_schema_incompatible(
                             ctx,
                             HashMap::from([(scope, continuation.epoch)]),

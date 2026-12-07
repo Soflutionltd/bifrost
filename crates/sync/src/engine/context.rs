@@ -403,6 +403,7 @@ impl AccountSlot {
             observed_schema_reset: None,
             slot: self,
             writer,
+            unbound_establishment: None,
             expected_generation: None,
             attributed: None,
             scope_presence: None,

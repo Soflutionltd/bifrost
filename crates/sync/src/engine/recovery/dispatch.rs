@@ -230,18 +230,11 @@ async fn handle_engine_directive(
                     return RecoveryFollowUp::None;
                 }
                 let pinned = RecoveryContext {
-                    slot: ctx.slot,
-                    writer: ctx.writer,
                     expected_generation: Some(
                         ctx.expected_generation
                             .unwrap_or_else(|| ctx.current.load().generation()),
                     ),
-                    attributed: ctx.attributed.clone(),
-                    scope_presence: ctx.scope_presence,
-                    failed_drive: ctx.failed_drive,
-                    attributed_fence: ctx.attributed_fence,
-                    observed_schema_reset: ctx.observed_schema_reset,
-                    superseded: ctx.superseded,
+                    ..ctx.clone()
                 };
                 let sampled = match error.scope() {
                     Some(ErrorScope::Cursor(scoped)) => {
@@ -456,17 +449,13 @@ pub(super) fn tail_context<'a>(
         }
     }
     Some(RecoveryContext {
-        slot: ctx.slot,
-        writer: ctx.writer,
-        expected_generation: ctx.expected_generation,
         attributed_fence: ctx
             .attributed_fence
             .filter(|_| attributed == ctx.attributed),
         attributed,
         scope_presence,
         failed_drive: None,
-        observed_schema_reset: ctx.observed_schema_reset,
-        superseded: ctx.superseded,
+        ..ctx.clone()
     })
 }
 
@@ -640,7 +629,7 @@ pub(in crate::engine) fn retain_walked_scope(ctx: &RecoveryContext<'_>) {
     ctx.deferred_repairs.park_until_run(
         scope.clone(),
         *epoch,
-        generation,
+        Some(generation),
         ScopeRepair::Resume,
         ctx.slot,
     );

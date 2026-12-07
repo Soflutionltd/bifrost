@@ -30,6 +30,14 @@ async fn establish_owed(
 ) -> RecoveryFollowUp {
     let mut declined = HashMap::new();
     for (scope, epoch) in reestablish {
+        // The parked scope owns this retry, including its wait and binding.
+        // Users keep the progress it has already made rebuilding the folder.
+        if ctx
+            .deferred_repairs
+            .owns(&scope, epoch, ctx.current.load().generation())
+        {
+            continue;
+        }
         if let RecoveryFollowUp::ParkScope { scope, epoch } =
             scoped::establish_without_reset(ctx, scope, epoch, ScopeRepair::AfterSchemaReset).await
         {
@@ -140,12 +148,12 @@ pub(in crate::engine) async fn handle_schema_incompatible(
                 // is held from before the clear through here, so no wake
                 // claims an entry in between, and the take revokes the
                 // revisions of wakes already queued.
-                for (scope, epoch) in ctx
+                let taken = ctx
                     .deferred_repairs
-                    .take_for_clear(ctx.current.load().generation())
-                {
-                    let entry = owed.entry(scope).or_insert(epoch);
-                    *entry = (*entry).max(epoch);
+                    .take_for_clear(ctx.current.load().generation());
+                for (scope, stamp) in &taken {
+                    let entry = owed.entry(scope.clone()).or_insert(stamp.epoch);
+                    *entry = (*entry).max(stamp.epoch);
                 }
                 for (scope, epoch) in owed {
                     // Fence BEFORE the epoch, for the reason `establish_if_absent`
@@ -159,11 +167,27 @@ pub(in crate::engine) async fn handle_schema_incompatible(
                     {
                         continue;
                     }
-                    if !defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::AfterSchemaReset)
-                        .await
+                    let establishment = RecoveryContext {
+                        unbound_establishment: taken
+                            .get(&scope)
+                            .filter(|stamp| stamp.epoch == epoch && stamp.generation.is_none())
+                            .map(|_| scope.clone()),
+                        ..ctx.clone()
+                    };
+                    if !defer_scope_establishment(
+                        &establishment,
+                        &scope,
+                        epoch,
+                        ScopeRepair::AfterSchemaReset,
+                    )
+                    .await
                     {
                         re_establish_scope_after_schema_reset(
-                            ctx, scope, &admitted, walk_fence, epoch,
+                            &establishment,
+                            scope,
+                            &admitted,
+                            walk_fence,
+                            epoch,
                         )
                         .await;
                     }

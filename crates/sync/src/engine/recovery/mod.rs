@@ -37,9 +37,12 @@ pub(super) use scoped::{Continuation, Origin};
 
 /// One recovery dispatch borrows the account slot and its writer endpoint.
 /// Only the request's incarnation stamp varies between dispatches.
+#[derive(Clone)]
 pub(crate) struct RecoveryContext<'a> {
     pub slot: &'a AccountSlot,
     pub writer: &'a WriterHandle,
+    /// A lifecycle obligation survives reconnects for this scope.
+    pub unbound_establishment: Option<CursorScope>,
     pub expected_generation: Option<crate::types::AccountGeneration>,
     /// The scope and lifecycle epoch the failure is about, when the producer
     /// knows them (a deferred inventory walk): the dispatch declines it once
@@ -95,6 +98,16 @@ impl ScopePresence {
             Self::Registered(incarnation) => current != Some(incarnation),
             Self::Absent => current.is_some(),
         }
+    }
+}
+
+impl RecoveryContext<'_> {
+    fn establishment_generation(
+        &self,
+        scope: &CursorScope,
+    ) -> Option<crate::types::AccountGeneration> {
+        (self.unbound_establishment.as_ref() != Some(scope))
+            .then(|| self.current.load().generation())
     }
 }
 

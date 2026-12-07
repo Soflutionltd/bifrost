@@ -7,9 +7,10 @@ use crate::engine::*;
 ///
 /// The multiplexer only polls registered scopes. Each parked scope therefore
 /// has a task that waits for its condition and then wakes the listener with a
-/// [`SupervisorRequest::ParkedRepair`] naming the obligation's revision. A
-/// capacity or reader wait carries the incarnation that parked it. The
-/// listener claims the revision under the reopen lock, then rechecks absence,
+/// [`SupervisorRequest::ParkedRepair`] naming the obligation's revision.
+/// Each wait carries its obligation's binding, including lifecycle reports
+/// that survive a reconnect. The listener claims the revision under the
+/// reopen lock, then rechecks absence,
 /// lifecycle and incarnation. The task holds no repair resources during the
 /// wait and leaves on shutdown or when its obligation is replaced or removed.
 ///
@@ -164,19 +165,17 @@ impl DeferredScopeRepairs {
         self.park_inner(scope, epoch, None, ScopeRepair::Restart, Wait::Run, slot);
     }
 
-    /// Park an obligation declined by a pause until the account runs, bound
-    /// to the incarnation that recorded it (a replacement's own discovery owns
-    /// the scope after a reattach). No capacity recheck: a pause decline says
-    /// nothing about provider capacity.
+    /// Park an obligation declined by a pause until the account runs, keeping
+    /// its existing binding. A pause decline says nothing about capacity.
     pub(in crate::engine) fn park_until_run(
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
-        generation: crate::types::AccountGeneration,
+        generation: Option<crate::types::AccountGeneration>,
         repair: ScopeRepair,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, Some(generation), repair, Wait::Run, slot);
+        self.park_inner(scope, epoch, generation, repair, Wait::Run, slot);
     }
 
     /// Park a cursorless scope whose establishment walked inventory to no
@@ -204,9 +203,10 @@ impl DeferredScopeRepairs {
         epoch: crate::cursor::LifecycleEpoch,
         repair: ScopeRepair,
         inherit: bool,
+        generation: Option<crate::types::AccountGeneration>,
         slot: &AccountSlot,
     ) {
-        let generation = slot.current.load().generation();
+        let installed = slot.current.load().generation();
         let era = slot.deferred_schema_reset.completed();
         let mut state = self.guard();
         let repair = match state.parked.get(&scope) {
@@ -217,7 +217,7 @@ impl DeferredScopeRepairs {
                     && pending.stamp.epoch == epoch
                     && pending.stamp.repair == ScopeRepair::Restart
                     && pending.stamp.era == era
-                    && pending.stamp.generation.is_none_or(|g| g == generation) =>
+                    && pending.stamp.generation.is_none_or(|g| g == installed) =>
             {
                 ScopeRepair::Restart
             }
@@ -228,7 +228,7 @@ impl DeferredScopeRepairs {
         }
         let stamp = RepairStamp {
             epoch,
-            generation: Some(generation),
+            generation: Self::merge_binding(&state, &scope, epoch, generation),
             repair,
             wait: Wait::Reader,
             era,
@@ -246,7 +246,7 @@ impl DeferredScopeRepairs {
         self.park_capacity(
             scope,
             epoch,
-            generation,
+            Some(generation),
             ScopeRepair::AfterSchemaReset,
             slot,
         );
@@ -256,17 +256,17 @@ impl DeferredScopeRepairs {
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
-        generation: crate::types::AccountGeneration,
+        generation: Option<crate::types::AccountGeneration>,
         repair: ScopeRepair,
         slot: &AccountSlot,
     ) {
-        self.park_inner(scope, epoch, Some(generation), repair, Wait::Capacity, slot);
+        self.park_inner(scope, epoch, generation, repair, Wait::Capacity, slot);
     }
 
     /// Park a cursorless scope whose establishment ran out its cumulative
     /// throttle wait allowance, until the hold it observed ends (`not_before`,
     /// for the pinned account and scope) and at least [`CAPACITY_RECHECK`]
-    /// has passed, bound to the current incarnation.
+    /// has passed, keeping its existing binding.
     ///
     /// Exhaustion used to warn and return with nothing owed, and nothing
     /// polls a cursorless scope, so a long provider throttle left the folder
@@ -280,7 +280,7 @@ impl DeferredScopeRepairs {
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
-        generation: crate::types::AccountGeneration,
+        generation: Option<crate::types::AccountGeneration>,
         repair: ScopeRepair,
         not_before: tokio::time::Instant,
         slot: &AccountSlot,
@@ -289,7 +289,7 @@ impl DeferredScopeRepairs {
         self.park_inner(
             scope,
             epoch,
-            Some(generation),
+            generation,
             repair,
             Wait::Until(deadline),
             slot,
@@ -324,6 +324,21 @@ impl DeferredScopeRepairs {
         true
     }
 
+    // A lifecycle report remains owed through a reconnect with incomplete
+    // discovery. Merging waits or restart kinds must keep that lifetime.
+    fn merge_binding(
+        state: &ParkedRepairs,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        incoming: Option<crate::types::AccountGeneration>,
+    ) -> Option<crate::types::AccountGeneration> {
+        incoming.filter(|_| {
+            !state.parked.get(scope).is_some_and(|pending| {
+                pending.stamp.epoch == epoch && pending.stamp.generation.is_none()
+            })
+        })
+    }
+
     fn park_inner(
         &self,
         scope: CursorScope,
@@ -333,14 +348,16 @@ impl DeferredScopeRepairs {
         wait: Wait,
         slot: &AccountSlot,
     ) {
+        let era = slot.deferred_schema_reset.completed();
+        let mut state = self.guard();
+        let generation = Self::merge_binding(&state, &scope, epoch, generation);
         let stamp = RepairStamp {
             epoch,
             generation,
             repair,
             wait,
-            era: slot.deferred_schema_reset.completed(),
+            era,
         };
-        let mut state = self.guard();
         if repair == ScopeRepair::Restart {
             Self::condemn(&mut state, &scope, epoch);
         }
@@ -359,7 +376,10 @@ impl DeferredScopeRepairs {
             && pending.epoch == epoch
             && (wait == Wait::Run || repair != ScopeRepair::Restart)
             && pending.repair == ScopeRepair::Restart
-            && pending.generation == Some(slot.current.load().generation());
+            && pending.era == era
+            && pending
+                .generation
+                .is_none_or(|g| g == slot.current.load().generation());
         if !keeps_restart {
             self.install(&mut state, scope, stamp, slot);
             return;
@@ -369,14 +389,19 @@ impl DeferredScopeRepairs {
         // the restart purges the row before pacing ever runs, so waking it
         // early would empty the folder and then stall the listener on the
         // hold. A later deadline already pending stands.
-        if let Wait::Until(deadline) = wait
-            && !matches!(pending.wait, Wait::Until(later) if later >= deadline)
-        {
-            let stamp = RepairStamp {
-                wait: Wait::Until(deadline),
-                ..pending
-            };
-            self.install(&mut state, scope, stamp, slot);
+        let wait = match wait {
+            Wait::Until(deadline) if !matches!(pending.wait, Wait::Until(later) if later >= deadline) => {
+                wait
+            }
+            _ => pending.wait,
+        };
+        let merged = RepairStamp {
+            wait,
+            generation,
+            ..pending
+        };
+        if merged != pending {
+            self.install(&mut state, scope, merged, slot);
         }
     }
 
@@ -454,7 +479,7 @@ impl DeferredScopeRepairs {
 
     /// Record that `scope`'s durable row at `epoch` is condemned and its purge
     /// did not commit, and park the `Restart` that retries it on the capacity
-    /// recheck under the current incarnation.
+    /// recheck with its existing binding.
     ///
     /// A restart whose reset fails used to walk anyway and could resume or
     /// install as Ready the very row it condemned. An enterprise user whose
@@ -482,15 +507,10 @@ impl DeferredScopeRepairs {
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
+        generation: Option<crate::types::AccountGeneration>,
         slot: &AccountSlot,
     ) {
-        self.park_capacity(
-            scope,
-            epoch,
-            slot.current.load().generation(),
-            ScopeRepair::Restart,
-            slot,
-        );
+        self.park_capacity(scope, epoch, generation, ScopeRepair::Restart, slot);
     }
 
     /// Record a condemnation found by a reattach without parking a wake: the
@@ -608,7 +628,7 @@ impl DeferredScopeRepairs {
     pub(in crate::engine) fn take_for_clear(
         &self,
         generation: crate::types::AccountGeneration,
-    ) -> HashMap<CursorScope, crate::cursor::LifecycleEpoch> {
+    ) -> HashMap<CursorScope, RepairStamp> {
         let mut state = self.guard();
         let taken: Vec<CursorScope> = state
             .parked
@@ -620,7 +640,7 @@ impl DeferredScopeRepairs {
         for scope in taken {
             if let Some(parked) = state.parked.remove(&scope) {
                 parked.cancel.cancel();
-                owed.insert(scope, parked.stamp.epoch);
+                owed.insert(scope, parked.stamp);
             }
         }
         owed
