@@ -1,5 +1,7 @@
-//! Queue order shared by both admission points: `ConcurrencyLimit` and the
-//! rate governor's per-bucket queue.
+//! Queue order shared by every admission point that ranks work by class:
+//! `bifrost-net`'s `ConcurrencyLimit` and its rate governor's per-bucket
+//! queue, and `bifrost-imap`'s session pool, whose returned sessions go to
+//! the best-ranked waiter.
 //!
 //! - An Interactive waiter (a request a user is waiting for, see
 //!   `bifrost_types::WorkClass`) queues behind earlier Interactive waiters and
@@ -24,18 +26,20 @@ use bifrost_types::{Priority, WorkClass};
 
 /// How many times a queued non-Interactive waiter may be passed by later
 /// non-Interactive arrivals.
-pub(crate) const MAX_OVERTAKES: u8 = 8;
+pub const MAX_OVERTAKES: u8 = 8;
 
 /// A waiter's standing in an admission queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Precedence {
+pub struct Precedence {
     interactive: bool,
     /// Lower is better: `Priority`'s discriminant.
     rank: u8,
 }
 
 impl Precedence {
-    pub(crate) fn new(class: WorkClass, account: Priority) -> Self {
+    /// The standing of work of `class` on an account at priority `account`.
+    #[must_use]
+    pub fn new(class: WorkClass, account: Priority) -> Self {
         Self {
             interactive: class == WorkClass::Interactive,
             rank: class.priority(account) as u8,
@@ -43,7 +47,8 @@ impl Precedence {
     }
 
     /// Whether this waiter may use capacity reserved for interactive work.
-    pub(crate) fn interactive(self) -> bool {
+    #[must_use]
+    pub fn interactive(self) -> bool {
         self.interactive
     }
 }
@@ -51,7 +56,7 @@ impl Precedence {
 /// Insert `entry` into `queue` by the rules above, charging an overtake to
 /// every waiter it passes. `standing` reads an entry's precedence and its
 /// overtake count.
-pub(crate) fn insert<T>(
+pub fn insert<T>(
     queue: &mut VecDeque<T>,
     entry: T,
     precedence: Precedence,
