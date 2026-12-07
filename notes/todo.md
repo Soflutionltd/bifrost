@@ -75,19 +75,19 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **A deferred walk's recovery declined for naming another scope strands its
-  own.** `stale_attribution` declines a walk-attributed `RestartScope`,
-  `DisableScope` or `DowngradeCapabilityForScope` whose target is not the
-  walked scope, with the fence unchanged, so no `SupersededWalk` handoff
-  follows and the walked cursorless scope has no wakeup. Needs a policy for a
-  mismatched directive (treat as an ordinary failed walk and retry, or hand
-  the walked scope on). Filed by the SYNCRES6 pass (spar finding, not
-  reproduced).
-- **A walk's `RestartAccount` that exhausts its budget does not retain the
-  walked scope.** `restart_account` gives up and pauses without installing a
-  replacement; the walked cursorless scope is neither parked nor owed, so
-  resume does not re-offer it. Filed by the SYNCRES6 pass (spar finding, not
-  reproduced).
+- **A scoped establishment's wait-budget exhaustion strands a cursorless
+  scope.** `re_establish_scope_inner`'s `WaitBudgetExhausted` exit (in
+  `crates/sync/src/engine/recovery/scoped.rs`) warns and returns with neither
+  a termination nor a retained obligation, so a provider hold can leave a
+  walked or handed-on cursorless scope with no wakeup before its attempt
+  budget is spent. Filed by the SYNCRES7 pass (spar finding, not reproduced).
+- **A parked scope wake does not yield to a schema clear parked after it.**
+  The `ParkedRepair` arm claims and establishes without rechecking
+  `deferred_schema_reset.adopt`, so on resume a parked scope can establish
+  from its old row ahead of a clear queued during the pause; the clear then
+  re-establishes it. Cost is a spare walk and brief old-row visibility, never
+  a lost scope. Pre-existing for every parked obligation. Filed by the
+  SYNCRES7 pass (spar finding, not reproduced).
 
 ## 2. Blocked on a live probe
 
@@ -313,27 +313,34 @@ by the yardstick, then build.
   clearing write behaves as a post-clear one). Found by the REBASERES2 link 2
   spar (01a25057-95f1-7153-a0b1-eaab8b436f3f).
 
-- **An EWS public-folder listed row with incomplete flags can certify over a
-  read-state change.** `reduce_public_folder_poll` compares a listed scan
-  row's flags through `item_flags_hash`, which hashes an absent or
-  malformed `IsRead` as unknown; `keyed_scan` checks only the ChangeKey. If
-  EWS keeps the ChangeKey across a per-user read-state change in a public
-  folder (unverified, see the live-verification entry), a row listed twice
-  without a usable read bit compares equal and the cycle certifies while
-  the consumer shows the old state. The kept-probe path already refuses
-  this (`ProbeObservation::of` runs `ews_complete_flags`); the listed-row
-  path and the repair admission do not. Found by the PROBEKEPT spar
-  (01a250a4-0e09-77a2-ad90-999004e65fcb).
+- **An EWS public-folder certificate cannot see a read toggle the consumer
+  hydrated inside.** A hydration that returns an intermediate read state,
+  reverted before the next scan under an unchanged ChangeKey, leaves the
+  cursor baseline and the listing equal, so a certifying cycle announces
+  nothing while the consumer shows the intermediate state. The certificate
+  is now documented as covering the scan-based reconciliation only
+  (`reduce_public_folder_poll` doc, reference/graph.md certification text).
+  Closes for this case if the live-verification entry shows EWS moves the
+  ChangeKey on per-user read state across a read/unread round trip, in both
+  the listing and the flag read-back. Otherwise it needs a consumer apply
+  fence: the consumer acknowledging which observation it applied, tied to
+  the checkpoint, with older hydration and write results fenced out; that
+  is a bifrost-types / bifrost-sync contract change. Rejected in Graph: an
+  account-side hydration ledger (records fetches, not application; a
+  dropped stream or reordered result defeats it) and re-announcing every
+  observed item at each certifying scan (a full-folder refresh every scan
+  interval). A narrower mitigation, forcing a refresh only for ids whose
+  hydrated state differed from the baseline, was judged a mitigation, not
+  a proof. Found by the PROBEKEPT spar; settled by the PFFLAGS spar
+  (01a250b7-820a-78f1-9684-1b8b42f8d969).
 
-- **An EWS public-folder admission's baseline is observed before the
-  consumer hydrates it.** Every admission (poll row, scan row or kept
-  probe) seeds the cursor's key and flags from an observation made before
-  the consumer's hydration. A read toggle that keeps the ChangeKey, landing
-  between that observation and the hydration and reverted before the next
-  frontier, compares equal next cycle and can certify while the consumer
-  shows the intermediate state. Only matters if EWS keeps the ChangeKey
-  across per-user read state in public folders. Found by the PROBEKEPT spar
-  (01a250a4-0e09-77a2-ad90-999004e65fcb).
+- **CaughtUp's documented meaning is wider than an EWS public folder can
+  deliver.** The bifrost-types `CaughtUp` / `LiveFrontier` docs and the
+  rebaseline children proof in reference/sync.md read as "the consumer holds
+  everything through the frontier"; the Graph public-folder lane now states
+  it certifies scan-based reconciliation only (entry above). The shared
+  docs should say which of the two the engine's proof relies on. Lateral
+  from the PFFLAGS spar (01a250b7-820a-78f1-9684-1b8b42f8d969).
 
 - **Rebaseline attempts are not drained before detach closes the
   provider.** The repair worker's `JoinSet` aborts its attempt tasks when the
@@ -598,32 +605,31 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **Copying a read recurrence with no rule into a patch clears the series.**
-  A series whose rule cannot be read (Graph's unknown pattern kind, EWS's
-  unknown pattern element) is delivered as `EventRecurrence { rrule: None,
-  incomplete: true }`. A consumer that copies that value into
-  `EventPatch.recurrence` while editing only the title gets `"recurrence":
-  null` from Graph's `patch_recurrence`: the series becomes a one-off.
-  `incomplete` is documented "Ignored on writes" in `crates/types`, so the
-  writer cannot tell a copied unreadable recurrence from an intentional
-  clear. Needs a shared-contract ruling (an explicit clear operation, or
-  write semantics for `incomplete`); applies to every provider that delivers
-  rule-less incomplete series.
+- **An explicit recurrence write on an occurrence row is not refused.**
+  A `RecurrenceEdit::Set` carrying a rule, or `RecurrenceEdit::Clear`, on
+  an event id naming one occurrence or exception reaches Graph and Google
+  writers as a schedule write on that instance (JMAP refuses occurrence ids
+  before I/O; CalDAV refuses on override VEVENTs). Changing the repeat
+  schedule belongs to the master; an Outlook user editing one meeting
+  expects only that meeting touched. Decide: refuse `Unsupported` before
+  I/O on a known instance, as JMAP does. (A copied identity-only recurrence
+  is already no edit.)
 
-- **A REST series master with no `recurrence` object reads as a one-off.**
-  `event_from_graph` (`crates/graph/src/account/calendar.rs`) flags a
-  present-but-unreadable recurrence `incomplete`, but a `seriesMaster` row
-  whose `recurrence` is absent or null bypasses the projector, and neither
-  `EVENT_SELECT`, the delta field list nor `GraphEvent` carries Graph's
-  `type`, so the row cannot be recognised as a master. The EWS lane already
-  delivers a `RecurringMaster` lacking `Recurrence` as an incomplete series.
+- **Graph treats an echoed, unchanged start as a series move.**
+  `restarted_series` (`crates/graph/src/account/calendar.rs`) re-sends the
+  stored recurrence with its range start moved to any supplied `start`,
+  without comparing it to the fetched start. A consumer copying the read
+  start into a title edit can reset a range that Graph holds earlier than
+  the first occurrence, shifting the interval phase or a `COUNT` origin.
+  CalDAV already treats an echoed start as no move (`start_is_echo`).
 
-- **A startless Graph recurrence replacement needs a stored range.**
-  `CurrentSeries::start_anchor` (`crates/graph/src/account/calendar.rs`)
-  returns `None` when the stored recurrence has no `range`, though the anchor
-  only needs the fetched start, its mode and a resolvable clock
-  (`originalStartTimeZone`). Such a patch is refused as `Unsupported` where
-  it could be compiled.
+- **A copied partial recurrence can be replayed onto another snapshot.**
+  A `RecurrenceEdit::Set` built from an `incomplete` read that still has a
+  rule or dates (Google/CalDAV lost RDATE or EXDATE values, aliased keys) is
+  a schedule write. The Google, CalDAV and JMAP guards check the snapshot
+  being written over, not whether the input itself is complete, so a copy
+  replayed against a repaired or different snapshot can rewrite the series
+  with the partial dates.
 
 - **The zoneless-offset-rule entry names a CalDAV reader gap that is closed.**
   "A zoneless offset start's rule is refused wherever UTC changes its
