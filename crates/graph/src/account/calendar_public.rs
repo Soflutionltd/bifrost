@@ -324,13 +324,115 @@ pub(super) async fn get(
     if nodes.len() != 1 {
         return Err(map(malformed("GetItem must return exactly one item")));
     }
-    materialize(folder, item, &nodes[0], op)
+    let basis = if is_instance(&nodes[0]) {
+        let legs = client
+            .get_recurring_masters(&[item.to_string()], &headers)
+            .await
+            .map_err(map)?;
+        let leg = legs
+            .into_iter()
+            .next()
+            .ok_or_else(|| map(malformed("master lookup returned no response")))?;
+        series_basis(leg).map_err(map)?
+    } else {
+        None
+    };
+    materialize(folder, item, &nodes[0], basis.as_ref(), op)
+}
+
+/// The series clock an instance is keyed on: its recurring master's
+/// `StartTimeZone`, and the master's all-day mode for the key's type.
+///
+/// An exception moved to another zone carries that zone as its own
+/// `StartTimeZone`, and an occurrence's own zone is not documented to be its
+/// master's, so neither row's zone is trusted for the key: the master is read
+/// through `RecurringMasterItemId`. Its `StartTimeZone` is also the clock this
+/// lane projects a master's start on (search and direct get), so the key and
+/// the `DTSTART` a consumer expands agree by construction.
+struct SeriesBasis {
+    name: String,
+    zone: jiff::tz::TimeZone,
+    all_day: bool,
+}
+
+/// One master-lookup response message. `Err` fails the read as a request
+/// failure, so the caller's cursor stays replayable: a throttle, an
+/// unavailable mailbox or a lost credential must not permanently cost an
+/// instance its key. `Ok(None)` is a series that cannot be read or does not
+/// say its clock (the master is gone or denied to this caller, or answered
+/// without a resolvable zone or all-day mode): the instance is still
+/// delivered, keyless and `incomplete`, because an Outlook user expects the
+/// meeting on the calendar even when its series link is lost, and nothing is
+/// guessed.
+fn series_basis(leg: Result<Node, ews::EwsError>) -> Result<Option<SeriesBasis>, ews::EwsError> {
+    let node = match leg {
+        Ok(node) => node,
+        Err(ews::EwsError::SoapFault {
+            code: ews::SoapFaultCode::ErrorItemNotFound | ews::SoapFaultCode::ErrorAccessDenied,
+            ..
+        }) => {
+            tracing::warn!("recurring master unreadable; occurrence key left absent");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let basis = (is_calendar(&node)
+        && node.value("CalendarItemType").as_deref() == Some("RecurringMaster"))
+    .then(|| {
+        let (name, zone) = node
+            .child("StartTimeZone")
+            .and_then(|n| n.id.as_deref())
+            .and_then(series_zone_named)?;
+        Some(SeriesBasis {
+            name,
+            zone,
+            all_day: all_day_flag(&node)?,
+        })
+    })
+    .flatten();
+    if basis.is_none() {
+        tracing::warn!(
+            "recurring master names no resolvable series clock; occurrence key left absent"
+        );
+    }
+    Ok(basis)
+}
+
+/// `xs:boolean`, both spellings; `None` when absent or malformed.
+fn all_day_flag(node: &Node) -> Option<bool> {
+    match node.value("IsAllDayEvent").as_deref() {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_instance(node: &Node) -> bool {
+    matches!(
+        node.value("CalendarItemType").as_deref(),
+        Some("Occurrence" | "Exception")
+    )
+}
+
+/// `original` (an instant) as the occurrence key on the series clock: the
+/// date there for an all-day series, the wall clock otherwise (`None` on the
+/// second pass of a fall-back hour, which has no key of its own).
+fn instance_key(original: &str, basis: &SeriesBasis) -> Option<OccurrenceKey> {
+    let at = original.parse::<jiff::Timestamp>().ok()?;
+    if basis.all_day {
+        Some(OccurrenceKey::Date(basis.zone.to_datetime(at).date()))
+    } else {
+        SeriesClock::named(basis.name.as_str(), Some(basis.zone.clone()))
+            .key_of_instant(at)
+            .map(OccurrenceKey::DateTime)
+    }
 }
 
 fn materialize(
     folder: &str,
     item: &str,
     node: &Node,
+    basis: Option<&SeriesBasis>,
     op: AccountOperation,
 ) -> Result<CalendarEvent, AccountError> {
     let scope = ErrorScope::Event {
@@ -347,7 +449,7 @@ fn materialize(
     if !is_calendar(node) {
         return Err(graph_error::unsupported_item_error(op, scope));
     }
-    project(folder, node).map_err(|e| {
+    project(folder, node, basis).map_err(|e| {
         graph_error::ews_error_to_account_error(e, GraphErrorContext::ews(op).with_scope(scope))
     })
 }
@@ -372,18 +474,34 @@ async fn hydrate(
         .map(move |chunk| {
             let client = std::sync::Arc::clone(&client);
             let headers = headers.clone();
+            // Both reads run inside the chunk's future, so the master lookup
+            // shares the HYDRATE_CONCURRENCY in-flight bound.
             async move {
-                let result = client.get_calendar_items(&chunk, &headers).await;
-                (chunk, result)
+                let rows = client.get_calendar_items(&chunk, &headers).await?;
+                let instances = chunk
+                    .iter()
+                    .zip(&rows)
+                    .filter(|(_, row)| row.as_ref().is_ok_and(is_instance))
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                let mut bases = std::collections::HashMap::new();
+                if !instances.is_empty() {
+                    let legs = client.get_recurring_masters(&instances, &headers).await?;
+                    for (id, leg) in instances.into_iter().zip(legs) {
+                        bases.insert(id, series_basis(leg)?);
+                    }
+                }
+                Ok::<_, ews::EwsError>((chunk, rows, bases))
             }
         })
         .buffered(HYDRATE_CONCURRENCY);
     let mut items = Vec::new();
     let mut failed = Vec::new();
-    while let Some((chunk, response)) = pending.next().await {
-        let rows = response
+    while let Some(response) = pending.next().await {
+        let (chunk, rows, bases) = response
             .map_err(|e| graph_error::ews_error_to_account_error(e, context(op, folder)))?;
         for (native, row) in chunk.iter().zip(rows) {
+            let basis = bases.get(native).and_then(Option::as_ref);
             let result = row
                 .map_err(|e| {
                     graph_error::ews_error_to_account_error(
@@ -393,7 +511,7 @@ async fn hydrate(
                         }),
                     )
                 })
-                .and_then(|node| materialize(folder, native, &node, op));
+                .and_then(|node| materialize(folder, native, &node, basis, op));
             match result {
                 Ok(item) => items.push(item),
                 Err(error) => {
@@ -652,7 +770,11 @@ fn recurrence_rule(node: &Node) -> Result<Option<String>, ews::EwsError> {
         .ok_or_else(|| malformed("unrepresentable calendar recurrence"))
 }
 
-fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
+fn project(
+    folder: &str,
+    node: &Node,
+    basis: Option<&SeriesBasis>,
+) -> Result<CalendarEvent, ews::EwsError> {
     if !is_calendar(node) {
         return Err(malformed("CalendarView returned a non-calendar item"));
     }
@@ -663,7 +785,7 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
         .id
         .clone()
         .ok_or_else(|| malformed("calendar item missing id"))?;
-    let all_day = node.value("IsAllDayEvent").as_deref() == Some("true");
+    let all_day = all_day_flag(node) == Some(true);
     let time = |field: &str, zone: &str| -> Result<EventTime, ews::EwsError> {
         let mut value = node
             .value(field)
@@ -707,18 +829,40 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
             }
         }
     }
-    let start = time("Start", "StartTimeZone")?;
-    // `OriginalStart` is an instant; the shared key is on the clock the item's
-    // start projects to (its `StartTimeZone`), an all-day one the date there.
-    let recurrence_id = match node.value("CalendarItemType").as_deref() {
-        Some("Occurrence" | "Exception") => {
-            let original = node
-                .value("OriginalStart")
-                .ok_or_else(|| malformed("occurrence missing OriginalStart"))?;
-            let zone = node.child("StartTimeZone").and_then(|n| n.id.clone());
-            occurrence_key(&original, &start, zone.as_deref(), all_day)
+    let master = node.value("CalendarItemType").as_deref() == Some("RecurringMaster");
+    // A timed master's start is put on its `StartTimeZone` wall clock (EWS
+    // sends the instant in UTC): that wall clock is the `DTSTART` a consumer
+    // expands the rule on, and the clock every instance key below is on.
+    let on_own_clock = |time: EventTime, zone: &str| -> EventTime {
+        let named = node
+            .child(zone)
+            .and_then(|n| n.id.as_deref())
+            .and_then(series_zone_named);
+        match (master && !all_day, time.resolved_instant(), named) {
+            (true, Some(at), Some((name, zone))) => {
+                EventTime::zoned_at(zone.to_datetime(at), name, at)
+            }
+            _ => time,
         }
-        _ => None,
+    };
+    let start = on_own_clock(time("Start", "StartTimeZone")?, "StartTimeZone");
+    // `OriginalStart` is an instant; the shared key is on the series clock
+    // (`SeriesBasis`), never the row's own `StartTimeZone`, which an exception
+    // moved to another zone carries instead of the series'.
+    let recurrence_id = if is_instance(node) {
+        let original = node
+            .value("OriginalStart")
+            .ok_or_else(|| malformed("occurrence missing OriginalStart"))?;
+        let key = basis.and_then(|basis| instance_key(&original, basis));
+        if key.is_none() {
+            tracing::warn!(
+                original_start = original,
+                "EWS OriginalStart cannot be put on the series clock; recurrence_id left absent"
+            );
+        }
+        key
+    } else {
+        None
     };
     Ok(CalendarEvent {
         id: foreign::public_event(folder, &native),
@@ -744,7 +888,7 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
         start,
         end: node
             .value("End")
-            .map(|_| time("End", "EndTimeZone"))
+            .map(|_| time("End", "EndTimeZone").map(|end| on_own_clock(end, "EndTimeZone")))
             .transpose()?,
         status: if node.value("IsCancelled").as_deref() == Some("true") {
             EventStatus::Cancelled
@@ -774,10 +918,7 @@ fn project(folder: &str, node: &Node) -> Result<CalendarEvent, ews::EwsError> {
             rrule: recurrence_rule(node)?,
             // An occurrence whose original slot has no key lost its link to
             // the series.
-            incomplete: matches!(
-                node.value("CalendarItemType").as_deref(),
-                Some("Occurrence" | "Exception")
-            ) && recurrence_id.is_none(),
+            incomplete: is_instance(node) && recurrence_id.is_none(),
             recurrence_id,
             ..Default::default()
         },
@@ -861,6 +1002,16 @@ mod tests {
             r#"<t:CalendarItem><t:ItemId Id="{id}" ChangeKey="v1"/><t:ItemClass>IPM.Appointment.Custom</t:ItemClass><t:CalendarItemType>{kind}</t:CalendarItemType><t:UID>series</t:UID><t:Subject>Design &amp; build</t:Subject><t:Start>2026-10-20T10:00:00Z</t:Start><t:End>2026-10-20T12:00:00Z</t:End><t:OriginalStart>2026-10-20T09:00:00Z</t:OriginalStart><t:StartTimeZone Id="UTC"/><t:EndTimeZone Id="UTC"/><t:IsAllDayEvent>false</t:IsAllDayEvent><t:Location>Room</t:Location><t:Preview>Short</t:Preview><t:Body>Full text</t:Body><t:LegacyFreeBusyStatus>OOF</t:LegacyFreeBusyStatus><t:MyResponseType>Accept</t:MyResponseType><t:Organizer><t:Mailbox><t:Name>Ada</t:Name><t:EmailAddress>ada@example.test</t:EmailAddress><t:RoutingType>SMTP</t:RoutingType></t:Mailbox></t:Organizer><t:RequiredAttendees><t:Attendee><t:Mailbox><t:Name>Grace</t:Name><t:EmailAddress>grace@example.test</t:EmailAddress></t:Mailbox><t:ResponseType>Tentative</t:ResponseType></t:Attendee></t:RequiredAttendees></t:CalendarItem>"#
         )
     }
+    /// One master-lookup response message: the series' start zone and
+    /// all-day mode, as `RecurringMasterItemId` returns them.
+    fn master_leg(zone: &str, all_day: &str) -> String {
+        get_soap(&format!(
+            r#"<t:CalendarItem><t:ItemId Id="series-master" ChangeKey="m1"/><t:ItemClass>IPM.Appointment</t:ItemClass><t:CalendarItemType>RecurringMaster</t:CalendarItemType><t:StartTimeZone Id="{zone}"/><t:IsAllDayEvent>{all_day}</t:IsAllDayEvent></t:CalendarItem>"#
+        ))
+    }
+    fn utc_master() -> String {
+        master_leg("UTC", "false")
+    }
     fn batch_soap(responses: &[String]) -> String {
         let frames = responses
             .iter()
@@ -919,12 +1070,22 @@ mod tests {
     #[tokio::test]
     async fn nc2c_expands_instances_and_resolves_each_occurrence_independently() {
         let a = item("occurrence-1", "Occurrence");
-        let b = item("exception-2", "Exception");
+        // An exception moved to another zone: its own `StartTimeZone` is not
+        // the series'. Its key must still be on the master's clock.
+        let b = item("exception-2", "Exception").replacen(
+            r#"<t:StartTimeZone Id="UTC"/>"#,
+            r#"<t:StartTimeZone Id="Pacific Standard Time"/>"#,
+            1,
+        );
+        let berlin = || master_leg("W. Europe Standard Time", "false");
         let (script, account) = account(vec![
             soap(&format!("{a}{b}"), true),
             batch_soap(&[get_soap(&a), get_soap(&b)]),
+            batch_soap(&[berlin(), berlin()]),
             get_soap(&a),
+            berlin(),
             get_soap(&b),
+            berlin(),
         ]);
         seed(&account, "cal", "IPF.Appointment", true).await;
         let page = super::super::events_in_range(account.clone(), query())
@@ -937,17 +1098,18 @@ mod tests {
             assert_eq!(event.title.as_deref(), Some("Design & build"));
             assert_eq!(event.description.as_deref(), Some("Full text"));
             assert_eq!(event.location.as_deref(), Some("Room"));
-            assert_eq!(event.start.timezone(), Some("UTC"));
             assert_eq!(event.end.as_ref().unwrap().value(), "2026-10-20T12:00:00Z");
-            // The occurrence key is on the item's (UTC) start clock.
+            // `OriginalStart` 09:00Z on the series' Berlin clock (CEST),
+            // whatever zone the row itself carries.
             assert_eq!(
                 event
                     .recurrence
                     .recurrence_id
                     .map(|key| key.to_string())
                     .as_deref(),
-                Some("2026-10-20T09:00:00")
+                Some("2026-10-20T11:00:00")
             );
+            assert!(!event.recurrence.incomplete);
             assert_eq!(event.organizer.as_ref().unwrap().email, "ada@example.test");
             assert_eq!(event.attendees[0].status, RsvpStatus::Tentative);
             assert_eq!(event.self_response, RsvpStatus::Accepted);
@@ -965,8 +1127,14 @@ mod tests {
         assert!(bodies[0].contains("StartDate=\"2026-10-20T00:00:00Z\""));
         assert!(bodies[0].contains("EndDate=\"2026-10-22T00:00:00Z\""));
         assert!(!bodies[0].contains("IndexedPageItemView"));
-        assert!(bodies[2].contains("<t:ItemId Id=\"occurrence-1\""));
-        assert!(bodies[3].contains("<t:ItemId Id=\"exception-2\""));
+        assert!(bodies[2].contains(
+            "<t:RecurringMasterItemId OccurrenceId=\"occurrence-1\"/><t:RecurringMasterItemId OccurrenceId=\"exception-2\"/>"
+        ));
+        assert!(bodies[2].contains("calendar:StartTimeZone") && !bodies[2].contains("item:Body"));
+        assert!(bodies[3].contains("<t:ItemId Id=\"occurrence-1\""));
+        assert!(bodies[4].contains("OccurrenceId=\"occurrence-1\""));
+        assert!(bodies[5].contains("<t:ItemId Id=\"exception-2\""));
+        assert!(bodies[6].contains("OccurrenceId=\"exception-2\""));
         assert!(
             bodies[1].contains("calendar:RequiredAttendees") && bodies[1].contains("item:Body")
         );
@@ -990,6 +1158,7 @@ mod tests {
             get_soap(&a),
             soap(&format!("{a}{b}"), true),
             get_soap(&b),
+            utc_master(),
         ]);
         seed(&account, "cal", "IPF.Appointment", true).await;
         let first = super::super::events_in_range(account.clone(), query())
@@ -1029,7 +1198,7 @@ mod tests {
         assert_eq!(second.items[0].native_id, "later");
         assert!(second.next_cursor.is_none());
         let b = bodies(&script);
-        assert_eq!(b.len(), 5);
+        assert_eq!(b.len(), 6);
         assert!(b[1].contains("EndDate=\"2026-10-21T00:00:00Z\""));
         assert!(b[3].contains("StartDate=\"2026-10-21T00:00:00Z\""));
     }
@@ -1040,7 +1209,9 @@ mod tests {
         let (script, account) = account(vec![
             soap(&format!("{a}{b}"), true),
             get_soap(&a),
+            utc_master(),
             get_soap(&b),
+            utc_master(),
         ]);
         seed(&account, "cal", "IPF.Appointment", true).await;
         let mut q = query();
@@ -1248,6 +1419,106 @@ mod tests {
         assert!(result.is_all_day());
     }
     #[tokio::test]
+    async fn instance_key_follows_master_all_day_mode_and_master_starts_on_its_clock() {
+        // A timed exception to an all-day series: its key is the date its
+        // original slot falls on in the series zone (22:00Z is the 20th in
+        // Berlin), not a date-time on its own clock.
+        let moved = item("x", "Exception").replace("2026-10-20T09:00:00Z", "2026-10-19T22:00:00Z");
+        let (_, a) = account(vec![
+            get_soap(&moved),
+            master_leg("W. Europe Standard Time", "1"),
+        ]);
+        seed(&a, "cal", "IPF.Appointment", true).await;
+        let event = super::super::get(a, foreign::public_event("cal", "x"))
+            .await
+            .unwrap();
+        assert_eq!(
+            event.recurrence.recurrence_id,
+            Some(OccurrenceKey::Date("2026-10-20".parse().unwrap()))
+        );
+        // The master's timed start is its `StartTimeZone` wall clock, the
+        // clock the instance keys above are on.
+        let master = item("m", "RecurringMaster")
+            .replace("Id=\"UTC\"", "Id=\"W. Europe Standard Time\"")
+            .replace("<t:Subject>", "<t:Recurrence><t:DailyRecurrence><t:Interval>1</t:Interval></t:DailyRecurrence><t:NoEndRecurrence><t:StartDate>2026-10-20</t:StartDate></t:NoEndRecurrence></t:Recurrence><t:Subject>");
+        let (script, a) = account(vec![get_soap(&master)]);
+        seed(&a, "cal", "IPF.Appointment", true).await;
+        let event = super::super::get(a, foreign::public_event("cal", "m"))
+            .await
+            .unwrap();
+        assert_eq!(event.start.timezone(), Some("Europe/Berlin"));
+        assert_eq!(
+            event.start.local_datetime(),
+            Some("2026-10-20T12:00:00".parse().unwrap())
+        );
+        assert_eq!(
+            event.start.resolved_instant(),
+            Some("2026-10-20T10:00:00Z".parse().unwrap())
+        );
+        // A master is not an instance: no lookup for its own master.
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unreadable_series_degrades_the_key_and_a_throttled_lookup_replays() {
+        // Gone, denied, or naming no resolvable clock: delivered, keyless and
+        // incomplete, never keyed on the row's own clock.
+        for leg in [
+            item_error("ErrorItemNotFound"),
+            item_error("ErrorAccessDenied"),
+            master_leg("Not A Zone", "false"),
+            master_leg("UTC", "maybe"),
+            get_soap(&item("not-a-master", "Single")),
+        ] {
+            let (_, a) = account(vec![get_soap(&item("x", "Exception")), leg]);
+            seed(&a, "cal", "IPF.Appointment", true).await;
+            let event = super::super::get(a, foreign::public_event("cal", "x"))
+                .await
+                .unwrap();
+            assert_eq!(event.recurrence.recurrence_id, None);
+            assert!(event.recurrence.incomplete);
+        }
+        // A throttled master lookup fails the page; the saved cursor replays
+        // and the retry keys the instance.
+        let x = item("x", "Occurrence");
+        let y = item("y", "Single");
+        let (_, a) = account(vec![
+            soap(&format!("{y}{x}"), true),
+            get_soap(&y),
+            get_soap(&x),
+            item_error("ErrorServerBusy"),
+            get_soap(&x),
+            utc_master(),
+        ]);
+        seed(&a, "cal", "IPF.Appointment", true).await;
+        let mut q = query();
+        q.limit = Some(1);
+        q.page_cursor = super::super::events_in_range(a.clone(), q.clone())
+            .await
+            .unwrap()
+            .next_cursor;
+        let error = super::super::events_in_range(a.clone(), q.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Server(bifrost_types::ServerErrorKind::RateLimited)
+        );
+        let retry = super::super::events_in_range(a, q).await.unwrap();
+        assert_eq!(retry.items[0].native_id, "x");
+        assert_eq!(
+            retry.items[0]
+                .recurrence
+                .recurrence_id
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("2026-10-20T09:00:00")
+        );
+        assert!(retry.next_cursor.is_none());
+    }
+
+    #[tokio::test]
     async fn nc2c_review_saved_ready_deletion_reports_native_failure_and_advances() {
         let a = item("a", "Single");
         let b = item("b", "Occurrence");
@@ -1257,6 +1528,7 @@ mod tests {
             soap(&format!("{a}{b}{c}{d}"), true),
             get_soap(&a),
             batch_soap(&[item_error("ErrorItemNotFound"), get_soap(&c)]),
+            utc_master(),
             get_soap(&d),
         ]);
         seed(&account, "cal", "IPF.Appointment", true).await;

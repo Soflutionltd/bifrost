@@ -147,6 +147,26 @@ impl EwsClient {
         super::calendar::parse_get_items(&xml, ids.len())
     }
 
+    /// The recurring master of each occurrence or exception id, one response
+    /// message per id in request order, framed like `get_calendar_items`.
+    pub(crate) async fn get_recurring_masters(
+        &self,
+        ids: &[String],
+        headers: &EwsHeaders,
+    ) -> Result<Vec<Result<super::contacts::Node, EwsError>>, EwsError> {
+        let body = super::calendar::get_masters_body(ids);
+        let xml = self
+            .execute_envelope(
+                super::xml_helpers::get_items_envelope(&body),
+                headers,
+                bifrost_net::ReplayPolicy::Idempotent,
+            )
+            .await?;
+        let xml = String::from_utf8_lossy(&xml);
+        check_soap_fault(&xml)?;
+        super::calendar::parse_get_items(&xml, ids.len())
+    }
+
     async fn execute_envelope(
         &self,
         envelope: String,

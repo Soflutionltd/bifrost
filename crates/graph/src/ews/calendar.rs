@@ -67,6 +67,34 @@ pub(super) fn get_many_body(ids: &[String]) -> String {
     )
 }
 
+/// The recurring master of each occurrence or exception in `ids`, one
+/// response message per id in request order. Only what keys an instance on
+/// its series clock is asked for: the master's kind, start zone and all-day
+/// mode.
+pub(super) fn get_masters_body(ids: &[String]) -> String {
+    let items = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"<t:RecurringMasterItemId OccurrenceId="{}"/>"#,
+                xml_escape(id)
+            )
+        })
+        .collect::<String>();
+    let fields = [
+        "item:ItemClass",
+        "calendar:CalendarItemType",
+        "calendar:StartTimeZone",
+        "calendar:IsAllDayEvent",
+    ]
+    .iter()
+    .map(|field| format!(r#"<t:FieldURI FieldURI="{field}"/>"#))
+    .collect::<String>();
+    format!(
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>{fields}</t:AdditionalProperties></m:ItemShape><m:ItemIds>{items}</m:ItemIds></m:GetItem>"
+    )
+}
+
 fn malformed(detail: &str) -> super::EwsError {
     super::EwsError::MalformedXml(bifrost_types::DiagnosticText::support_only(
         detail.to_string(),

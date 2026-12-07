@@ -983,9 +983,26 @@ local all-day dates, location, organizer, required/optional/resource attendees
 and response status, text body with preview fallback, UID/change key,
 cancellation, sensitivity and free/busy status. Occurrence and exception
 `OriginalStart` becomes `EventRecurrence::recurrence_id` as the shared key on
-the clock the item's start projects to (its `StartTimeZone`), an all-day one
-the date there; a missing original start refuses parsing rather than inventing
-a different identity.
+the SERIES clock, never the row's own `StartTimeZone`: an exception moved to
+another zone carries that zone instead of the series'. Hydration therefore
+reads each instance's recurring master through `RecurringMasterItemId`
+(`EwsClient::get_recurring_masters`, IdOnly plus kind, `StartTimeZone` and
+`IsAllDayEvent`), one extra GetItem per hydration chunk holding instances, run
+inside the same chunk future so it shares the four-chunk bound; a single
+instance `get` does the same. The key is the original instant's wall clock on
+the master's `StartTimeZone`, or the date there when the master is all-day
+(the master's mode decides the key type, whatever the instance's own). A timed
+master's start and end are projected as the wall clock on their own zones,
+named by IANA id with the instant attached, so the `DTSTART` a consumer expands
+and the instance keys are on one clock. A master lookup that fails as a
+request, or answers a leg with any error other than `ErrorItemNotFound` or
+`ErrorAccessDenied` (a throttle, an unavailable mailbox), fails the read and
+leaves a saved cursor replayable, so a transient refusal never costs an
+instance its key. A master gone or denied, or one naming no resolvable zone or
+no readable all-day mode, delivers the instance keyless with
+`recurrence.incomplete` set: an Outlook user expects the meeting on the
+calendar even when its series link is lost, and nothing is guessed. A missing
+original start refuses parsing rather than inventing a different identity.
 Expanded instances do not carry a master RRULE. All-day UTC boundaries are
 converted into the supplied item zone before taking their dates; an unresolved
 all-day zone is refused rather than shifted silently.
