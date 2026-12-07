@@ -23,21 +23,25 @@
 //!
 //! Two structural invariants gate everything:
 //!
-//! - **A walk drives state only if it COMPLETED.** `fetch_all_items`
-//!   returns `complete = false` when the page walk stalled (the server
-//!   never advances its offset / `IncludesLastItemInRange` stays false)
-//!   or hit `PUBLIC_FOLDER_PAGE_CAP` before the last page. A partial set
-//!   must never advance the watermark, never diff deletions, never update
-//!   the baseline, and never checkpoint. Both streams terminate on an
-//!   incomplete walk (condition e): a stalled offset as a retryable
-//!   transient, the page cap as `Internal(LimitExceeded)`.
+//! - **Timestamped rows are read by keyset, not offset.** `fetch_live_items`
+//!   walks rows carrying a `DateTimeReceived` oldest first, each page a fresh
+//!   `>=` query from offset zero (`keyset_walk`), so a deletion between pages
+//!   cannot shift an unread row out of reach and let the watermark pass it.
+//!   Only the untimestamped complement is offset-paged, and the full scan
+//!   admits untimestamped additions in every mode.
+//! - **A walk drives state only if it COMPLETED.** `fetch_live_items`
+//!   returns `complete = false` when the walk stalled (an offset the server
+//!   never advances, or a dense received instant no single response can
+//!   pass) or hit `PUBLIC_FOLDER_PAGE_CAP` before the last page. A partial
+//!   set must never advance the watermark, never diff deletions, never
+//!   update the baseline, and never checkpoint (condition e).
 //! - **Deletion diffing needs the FULL baseline vs. the FULL scan.**
 //!   Diffing a complete baseline against a partial scan would falsely
 //!   emit the unvisited tail as `Destroyed`; diffing a degraded (empty)
-//!   baseline emits nothing. Even a COMPLETE offset-paged walk can skip a
-//!   live row when the folder shifts between pages, so an absence is only a
-//!   candidate: `Destroyed` needs the item's own point read to answer
-//!   not-found or non-mail (`scan_candidates`, `Probe`).
+//!   baseline emits nothing. Even a COMPLETE walk can miss a live row (a
+//!   torn complement page, a row moved in behind the keyset frontier), so an
+//!   absence is only a candidate: `Destroyed` needs the item's own point read
+//!   to answer not-found or non-mail (`scan_candidates`, `Probe`).
 //!
 //! Conditions:
 //!
@@ -65,7 +69,7 @@
 //! - **(c) Degraded (over-cap) folder** (`degraded = true`, `live_ids`
 //!   empty): the deletion diff is skipped (no `Destroyed`) and the over-cap
 //!   `Warning` fires once, only on the transition into degraded mode. That
-//!   transition applies UNIFORMLY to whichever path grows the persisted
+//!   transition applies uniformly to whichever path grows the persisted
 //!   baseline past `PUBLIC_FOLDER_LIVE_IDS_CAP` - the full-scan reassignment
 //!   or the incremental admission fold - through the shared `capped_baseline`.
 //!   Additions still flow while degraded: timestamped items via the
@@ -75,8 +79,10 @@
 //!   baseline-free mode can do; the incremental fold is skipped while
 //!   degraded (the baseline stays empty by contract). A recovery scan that
 //!   drops back below the cap re-installs the baseline and clears
-//!   `degraded`; new additions emit BEFORE the baseline is reassigned, so
-//!   recovery never silently absorbs them. Without a baseline, degraded mode
+//!   `degraded`; it emits every row it lists as `Added` (it cannot tell
+//!   which ones the consumer missed), keeps this cycle's poll admissions
+//!   tracked, and leaves the next poll due to scan, so recovery never
+//!   silently absorbs a row. Without a baseline, degraded mode
 //!   cannot promise deletions, class retirements, in-place edit detection,
 //!   sub-watermark timestamped admissions, or deduplication of scan additions.
 //! - **(d) Page carrying unhandled item classes** (`Task`,
@@ -87,16 +93,18 @@
 //!   the cursor); both the incremental poll and the full scan contribute
 //!   observed classes, so a class only the unrestricted scan sees still
 //!   warns.
-//! - **(e) Incomplete page walk** (stalled offset, or page cap hit before
-//!   `IncludesLastItemInRange`): the collected set is PARTIAL. The walk
-//!   returns `complete = false`; the caller emits NO `Added`/`Destroyed`
-//!   off it, does NOT advance the watermark or baseline, and does NOT
-//!   checkpoint. A stalled offset terminates retryably so the engine
-//!   re-polls next cycle. The page cap terminates as the crate's own
-//!   `Internal(LimitExceeded)`: a folder that outgrew it reaches it again on
-//!   every poll, so retrying it as a network fault would loop forever. This
-//!   prevents permanently skipping later pages and prevents diffing the full
-//!   baseline against a partial scan.
+//! - **(e) Incomplete page walk** (stalled offset, a dense instant no
+//!   response can pass, or page cap hit before `IncludesLastItemInRange`):
+//!   the collected set is PARTIAL. The walk returns `complete = false`, and
+//!   nothing is emitted, advanced or checkpointed off it. An incomplete
+//!   incremental poll terminates the cycle: a stalled offset retryably so
+//!   the engine re-polls, the crate's limit as `Internal(LimitExceeded)`
+//!   since it recurs every poll and retrying it as a network fault would
+//!   loop forever. An incomplete FULL SCAN does not hold back a complete
+//!   poll: the cycle applies as a scanless one, the scan stays due, and a
+//!   limit-bound scan warns the operator. This prevents permanently skipping
+//!   later pages and prevents diffing the full baseline against a partial
+//!   scan.
 //!
 //! In-place edits and domain transitions below the watermark surface on a
 //! complete scan. Over-cap mode cannot promise those transitions or deletions.
@@ -277,17 +285,25 @@ fn parse_received(raw: &str) -> Option<jiff::Timestamp> {
     raw.parse::<jiff::Timestamp>().ok()
 }
 
-/// Collect the ids of items whose `received_at` equals `watermark`.
-/// These sit on the inclusive (`>=`) restriction boundary and would be
-/// re-fetched on every subsequent poll; the cursor remembers them so the
-/// next poll can skip re-emitting the ones it already saw.
+/// An item's received time as an instant. A missing or unparseable value is
+/// `None` everywhere in this module: such a row is untimestamped, left to the
+/// full scan, which admits untimestamped additions in every mode.
+fn received_instant(item: &EwsItem) -> Option<jiff::Timestamp> {
+    item.received_at.as_deref().and_then(parse_received)
+}
+
+/// Collect the ids of items received at the `watermark` instant (compared
+/// as instants, so two spellings of one time agree). These sit on the
+/// inclusive (`>=`) restriction boundary and would be re-fetched on every
+/// subsequent poll; the cursor remembers them so the next poll can skip
+/// re-emitting the ones it already saw.
 pub(crate) fn boundary_ids_at(watermark: Option<&str>, items: &[EwsItem]) -> Vec<String> {
-    let Some(watermark) = watermark else {
+    let Some(watermark) = watermark.and_then(parse_received) else {
         return Vec::new();
     };
     items
         .iter()
-        .filter(|item| item.received_at.as_deref() == Some(watermark))
+        .filter(|item| received_instant(item) == Some(watermark))
         .map(|item| item.item_id.clone())
         .collect()
 }
@@ -449,7 +465,7 @@ pub(crate) fn scan_additions(
     let live: HashSet<&str> = prior_live.iter().map(String::as_str).collect();
     scan_items
         .iter()
-        .filter(|item| include_timestamped || item.received_at.is_none())
+        .filter(|item| include_timestamped || received_instant(item).is_none())
         .filter(|item| !live.contains(item.item_id.as_str()))
         .filter(|item| !emitted.contains(&item.item_id))
         .map(|item| item.item_id.clone())
@@ -466,6 +482,13 @@ pub(crate) fn scan_additions(
 /// a watermark is set the restriction bounds the set to genuinely-new
 /// items, so the baseline filter is a no-op there and is not applied.
 ///
+/// With a watermark the poll's read starts a step BEFORE it
+/// (`KEYSET_STEP_BACK`), so rows below the watermark come back as paging
+/// overlap. Admission is judged against the persisted watermark itself, as
+/// instants: after it is admitted, at it only off the prior boundary, below
+/// it never (that is the full scan's territory, as it always was). A row
+/// with no parseable received time is likewise the scan's.
+///
 /// This lane emits ARRIVALS only. An item edited in place without its
 /// `DateTimeReceived` moving never reaches here, by construction of the
 /// `>=` timestamp restriction upstream; the complete scan is what catches
@@ -480,11 +503,18 @@ pub(crate) fn incremental_added_ids(
     use std::collections::HashSet;
     let boundary: HashSet<&str> = prior_boundary.iter().map(String::as_str).collect();
     let known: HashSet<&str> = live_ids.iter().map(String::as_str).collect();
-    let filter_known = watermark.is_none();
+    let floor = watermark.and_then(parse_received);
     items
         .iter()
         .filter(|item| !boundary.contains(item.item_id.as_str()))
-        .filter(|item| !(filter_known && known.contains(item.item_id.as_str())))
+        .filter(|item| match watermark {
+            None => !known.contains(item.item_id.as_str()),
+            Some(_) => match (received_instant(item), floor) {
+                (Some(at), Some(floor)) => at >= floor,
+                (Some(_), None) => true,
+                (None, _) => false,
+            },
+        })
         .map(|item| item.item_id.clone())
         .collect()
 }
@@ -855,9 +885,10 @@ impl ItemWalk {
     fn incomplete_error(&self, folder_id: &str) -> EwsError {
         if self.capped {
             EwsError::LimitExceeded(format!(
-                "public folder {folder_id} has more than {PUBLIC_FOLDER_PAGE_CAP} pages of \
-                 {PUBLIC_FOLDER_PAGE_SIZE} items; the walk stops at that cap and would \
-                 reach it again on every poll"
+                "public folder {folder_id} cannot be paged: it needs more than \
+                 {PUBLIC_FOLDER_PAGE_CAP} pages, or one received instant holds more rows \
+                 than a {FIND_ITEM_RESPONSE_LIMIT}-row response can pass; the walk would \
+                 stop there again on every poll"
             ))
         } else {
             incomplete_walk_error(folder_id)
@@ -865,77 +896,267 @@ impl ItemWalk {
     }
 }
 
-/// Walk every `FindItem` page for a folder, optionally restricted to
-/// `since`, collecting all items in received-descending order. Also
-/// returns the deduped set of item classes the parser does not collect
-/// (surfaced by the caller as a scoped warning) and whether the walk
-/// COMPLETED.
+/// What a live (non-repair) read covers.
+#[derive(Debug, Clone, Copy)]
+enum LiveRead<'a> {
+    /// The incremental poll: timestamped rows from the watermark on.
+    Since(&'a str),
+    /// Establishment, the full scan, and a None-watermark poll: every row.
+    Whole,
+}
+
+/// How far each keyset bound steps back from the last row it read.
+///
+/// The bound is the server's own rendering of a received time, sent back as
+/// a restriction constant. If the store sorts at a finer precision than the
+/// response renders and the rendering rounded UP, `>=` on it would jump
+/// unread rows of the same instant. Stepping back covers any rendering and
+/// comparison error up to this margin, which is the precision assumption
+/// the walk rests on; the overlap it re-reads is deduplicated by
+/// `settle_rows` and kept out of admission by the persisted watermark
+/// (`incremental_added_ids`).
+const KEYSET_STEP_BACK: jiff::SignedDuration = jiff::SignedDuration::from_secs(1);
+
+/// The most rows one `FindItem` response is asked for: Exchange's default
+/// per-response limit. A server may still answer fewer; every caller checks
+/// what the response proves rather than assuming the request was honored.
+const FIND_ITEM_RESPONSE_LIMIT: u32 = 1_000;
+
+/// The next step of a keyset walk (`ItemRange::Received`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeysetStep {
+    /// The server marked the last row in range: the walk is complete.
+    Complete,
+    /// Read on from this lower bound.
+    Continue(jiff::Timestamp),
+    /// The page does not move the bound forward: one dense instant fills it,
+    /// it came back short or empty without being the last, or its last wire
+    /// row carries no parseable received time. No progress is proven.
+    Stalled,
+}
+
+/// Decide a keyset page's next step. Progress is defined by the next query
+/// bound strictly passing the current one; the bound is the LAST WIRE ROW's
+/// received time (any class, `last_row_received`) stepped back by
+/// `KEYSET_STEP_BACK`, so rows tied at that instant stay eligible.
+fn keyset_step(
+    includes_last: bool,
+    last_row_received: Option<&str>,
+    bound: Option<jiff::Timestamp>,
+) -> KeysetStep {
+    if includes_last {
+        return KeysetStep::Complete;
+    }
+    let Some(next) = last_row_received
+        .and_then(parse_received)
+        .and_then(|last| last.checked_sub(KEYSET_STEP_BACK).ok())
+    else {
+        return KeysetStep::Stalled;
+    };
+    if bound.is_none_or(|bound| next > bound) {
+        KeysetStep::Continue(next)
+    } else {
+        KeysetStep::Stalled
+    }
+}
+
+/// Rows a walk has collected so far.
+#[derive(Default)]
+struct Collected {
+    rows: Vec<EwsItem>,
+    unhandled: Vec<String>,
+    pages: usize,
+}
+
+impl Collected {
+    fn take(&mut self, page: crate::ews::FindItemsResult) {
+        for class in page.unhandled_classes {
+            if !self.unhandled.contains(&class) {
+                self.unhandled.push(class);
+            }
+        }
+        self.rows.extend(page.items);
+        self.pages += 1;
+    }
+
+    fn incomplete(self, capped: bool) -> ItemWalk {
+        ItemWalk {
+            items: self.rows,
+            unhandled_classes: self.unhandled,
+            complete: false,
+            capped,
+            unresolved: Vec::new(),
+        }
+    }
+}
+
+/// How a walk segment ended. `Err(capped)` is incomplete.
+type SegmentEnd = Result<(), bool>;
+
+/// Walk the timestamped rows oldest first, each page a fresh query from
+/// offset zero (`ItemRange::Received`). A page that does not advance the
+/// bound is asked once more at `FIND_ITEM_RESPONSE_LIMIT` rows; if that
+/// single response cannot pass the dense range either, the walk ends
+/// incomplete as the crate's limit, since the same range stalls it every
+/// cycle.
+async fn keyset_walk(
+    ews: &EwsClient,
+    folder_id: &str,
+    start: Option<&str>,
+    headers: &crate::ews::EwsHeaders,
+    out: &mut Collected,
+) -> Result<SegmentEnd, EwsError> {
+    let mut bound_text: Option<String> = start.map(|start| {
+        parse_received(start)
+            .and_then(|at| at.checked_sub(KEYSET_STEP_BACK).ok())
+            .map_or_else(|| start.to_string(), |at| at.to_string())
+    });
+    let mut bound = bound_text.as_deref().and_then(parse_received);
+    loop {
+        if out.pages >= PUBLIC_FOLDER_PAGE_CAP {
+            return Ok(Err(true));
+        }
+        let range = crate::ews::ItemRange::Received(bound_text.as_deref());
+        let page = ews
+            .find_items(folder_id, range, 0, PUBLIC_FOLDER_PAGE_SIZE, headers)
+            .await?;
+        // Every row here matched `Exists(DateTimeReceived)`. One whose time
+        // does not parse could never be admitted by the watermark, which
+        // would still advance past it, so the walk proves nothing. Exchange
+        // renders `xs:dateTime`; a reply that does not is the crate's limit.
+        if page
+            .items
+            .iter()
+            .any(|item| received_instant(item).is_none())
+        {
+            out.take(page);
+            return Ok(Err(true));
+        }
+        let mut step = keyset_step(page.includes_last, page.last_row_received.as_deref(), bound);
+        out.take(page);
+        if step == KeysetStep::Stalled {
+            let page = ews
+                .find_items(folder_id, range, 0, FIND_ITEM_RESPONSE_LIMIT, headers)
+                .await?;
+            if page
+                .items
+                .iter()
+                .any(|item| received_instant(item).is_none())
+            {
+                out.take(page);
+                return Ok(Err(true));
+            }
+            step = keyset_step(page.includes_last, page.last_row_received.as_deref(), bound);
+            out.take(page);
+        }
+        match step {
+            KeysetStep::Complete => return Ok(Ok(())),
+            KeysetStep::Stalled => return Ok(Err(true)),
+            KeysetStep::Continue(next) => {
+                bound = Some(next);
+                bound_text = Some(next.to_string());
+            }
+        }
+    }
+}
+
+/// Walk the untimestamped rows (`ItemRange::Unreceived`) by offset. This
+/// complement can still tear, which is safe: the next complete scan admits
+/// untimestamped additions in every mode, bounded or degraded
+/// (`scan_additions`), and deletion takes a point read (`Probe`).
 ///
 /// Paging advances off the server's `IndexedPagingOffset` (`page_walk_step`),
 /// never off the parsed-item count - the parser omits unhandled classes, so
 /// a parsed count would under-advance a mixed page (duplicates) or falsely
-/// terminate an unsupported-only page. A stalled offset or a page-cap hit
-/// before the last page yields `complete = false`: an incomplete walk the
-/// caller must reject rather than treat as a full result.
-async fn fetch_all_items(
+/// terminate an unsupported-only page.
+async fn complement_walk(
     ews: &EwsClient,
     folder_id: &str,
-    since: Option<&str>,
-    routing: &PublicFolderRouting,
-) -> Result<ItemWalk, EwsError> {
-    let headers = routing.headers();
-    let mut all = Vec::new();
-    let mut unhandled: Vec<String> = Vec::new();
+    headers: &crate::ews::EwsHeaders,
+    out: &mut Collected,
+) -> Result<SegmentEnd, EwsError> {
     let mut offset = 0u32;
-    let mut pages = 0usize;
+    let mut walked = 0usize;
     loop {
         let page = ews
-            .find_items(folder_id, since, offset, PUBLIC_FOLDER_PAGE_SIZE, &headers)
+            .find_items(
+                folder_id,
+                crate::ews::ItemRange::Unreceived,
+                offset,
+                PUBLIC_FOLDER_PAGE_SIZE,
+                headers,
+            )
             .await?;
-        for class in page.unhandled_classes {
-            if !unhandled.contains(&class) {
-                unhandled.push(class);
-            }
-        }
-        all.extend(page.items);
-        pages += 1;
+        let (includes_last, next_offset) = (page.includes_last, page.next_offset);
+        out.take(page);
+        walked += 1;
         match page_walk_step(
-            page.includes_last,
-            page.next_offset,
+            includes_last,
+            next_offset,
             offset,
             PUBLIC_FOLDER_PAGE_SIZE,
-            pages,
+            walked,
             PUBLIC_FOLDER_PAGE_CAP,
         ) {
-            PageStep::Complete => {
-                let (items, unresolved) = settle_rows(all);
-                return Ok(ItemWalk {
-                    items,
-                    unhandled_classes: unhandled,
-                    complete: true,
-                    capped: false,
-                    unresolved,
-                });
-            }
-            step @ (PageStep::Incomplete | PageStep::CapReached) => {
-                // Stalled offset or page cap before the last page. Report
-                // the partial set as INCOMPLETE; the caller refuses to
-                // advance state off it.
-                return Ok(ItemWalk {
-                    items: all,
-                    unhandled_classes: unhandled,
-                    complete: false,
-                    capped: matches!(step, PageStep::CapReached),
-                    unresolved: Vec::new(),
-                });
-            }
+            PageStep::Complete => return Ok(Ok(())),
+            PageStep::Incomplete => return Ok(Err(false)),
+            PageStep::CapReached => return Ok(Err(true)),
             PageStep::Continue(next) => offset = next,
         }
     }
 }
 
+/// Read a folder for the live lane. Also returns the deduped set of item
+/// classes the parser does not collect (surfaced by the caller as a scoped
+/// warning) and whether the walk COMPLETED.
+///
+/// Timestamped rows come from the keyset walk, which an offset shift cannot
+/// tear: before it, a deletion above a page boundary could skip a live row
+/// the incremental watermark then advanced past, and a degraded folder never
+/// admits a timestamped row below its watermark, so that arrival was lost.
+/// `Whole` adds the untimestamped complement. A stalled or capped walk
+/// yields `complete = false`: an incomplete walk the caller must reject
+/// rather than treat as a full result.
+async fn fetch_live_items(
+    ews: &EwsClient,
+    folder_id: &str,
+    read: LiveRead<'_>,
+    routing: &PublicFolderRouting,
+) -> Result<ItemWalk, EwsError> {
+    let headers = routing.headers();
+    let mut out = Collected::default();
+    let start = match read {
+        LiveRead::Since(watermark) => Some(watermark),
+        LiveRead::Whole => None,
+    };
+    if let Err(capped) = keyset_walk(ews, folder_id, start, &headers, &mut out).await? {
+        return Ok(out.incomplete(capped));
+    }
+    if matches!(read, LiveRead::Whole)
+        && let Err(capped) = complement_walk(ews, folder_id, &headers, &mut out).await?
+    {
+        return Ok(out.incomplete(capped));
+    }
+    let (items, unresolved) = settle_rows(out.rows);
+    Ok(ItemWalk {
+        items,
+        unhandled_classes: out.unhandled,
+        complete: true,
+        capped: false,
+        unresolved,
+    })
+}
+
 /// Read the whole folder in one response so concurrent edits cannot shift
 /// rows across an offset boundary and leave Outlook with an incomplete sweep.
+///
+/// The response is asked for `FIND_ITEM_RESPONSE_LIMIT` rows, so a folder up
+/// to that size repairs. A larger one stays refused: a repair must list the
+/// folder's membership at ONE state, and neither an offset walk nor the
+/// live lane's keyset walk can prove that across requests (a row moved in
+/// behind a keyset frontier is live and unlisted). Lifting this needs a
+/// folder-wide fence the read can check before and after, which EWS does not
+/// document for public folders.
 async fn fetch_rebaseline_items(
     ews: &EwsClient,
     folder: &FolderId,
@@ -944,16 +1165,19 @@ async fn fetch_rebaseline_items(
     let page = ews
         .find_items(
             &folder.0,
-            None,
+            crate::ews::ItemRange::Whole,
             0,
-            PUBLIC_FOLDER_PAGE_SIZE,
+            FIND_ITEM_RESPONSE_LIMIT,
             &routing.headers(),
         )
         .await?;
     let mut ids = std::collections::HashSet::new();
     if !page.single_response_complete
-        || page.total_count > PUBLIC_FOLDER_PAGE_SIZE
+        || page.total_count > FIND_ITEM_RESPONSE_LIMIT
         || !page.items.iter().all(|item| ids.insert(&item.item_id))
+        // A row with no class has no settled mail eligibility: dropping it
+        // would certify a membership that omits a possibly live message.
+        || page.items.iter().any(|item| item.item_class.is_empty())
     {
         return Ok(None);
     }
@@ -1383,7 +1607,7 @@ fn public_folder_inventory(
         let observed = if rebaseline {
             fetch_rebaseline_items(&ews, &folder, &routing).await
         } else {
-            fetch_all_items(&ews, &folder.0, None, &routing).await.map(Some)
+            fetch_live_items(&ews, &folder.0, LiveRead::Whole, &routing).await.map(Some)
         };
         let walk = match observed {
             Ok(Some(walk)) => walk,
@@ -1541,6 +1765,12 @@ fn reduce_public_folder_poll(
     if !poll.complete {
         return PollOutcome::Retry;
     }
+    // (e) A PARTIAL scan would falsely emit the unvisited tail as Destroyed
+    // and drop it from the baseline, so it drives nothing: the cycle applies
+    // as a scanless one and the scan stays due. It does not hold back the
+    // complete incremental poll, or a range the scan cannot page through
+    // would stop every arrival reaching an Outlook user.
+    let scan = scan.filter(|scan| scan.complete);
     // Judged against the cursor as it stood, before this poll moves it.
     let candidates: HashSet<String> = scan
         .map(|scan| scan_candidates(&pf, poll, scan))
@@ -1579,17 +1809,24 @@ fn reduce_public_folder_poll(
         emitted.insert(id.clone());
         emit_item_added(&mut changes, id, &folder);
     }
+    let prior_watermark = pf.watermark.as_deref().and_then(parse_received);
     pf.watermark = advance_watermark(pf.watermark.take(), &poll.items);
-    pf.boundary_ids = boundary_ids_at(pf.watermark.as_deref(), &poll.items);
+    // While the watermark stands still, the ids already on its boundary stay
+    // there: the overlapping read re-lists them every poll, and forgetting
+    // one would replay it.
+    let mut boundary = if pf.watermark.as_deref().and_then(parse_received) == prior_watermark {
+        std::mem::take(&mut pf.boundary_ids)
+    } else {
+        Vec::new()
+    };
+    boundary = extend_live_ids(
+        boundary,
+        &boundary_ids_at(pf.watermark.as_deref(), &poll.items),
+    );
 
     // 2. Throttled deletion reconcile (only when a scan was due + fetched).
     let mut degrade_transition = false;
     if let Some(scan) = scan.as_ref() {
-        // (e) A PARTIAL scan would falsely emit the unvisited tail as
-        // Destroyed and drop it from the baseline. Reject the whole poll.
-        if !scan.complete {
-            return PollOutcome::Retry;
-        }
         for class in &scan.unhandled_classes {
             if !unhandled_seen.contains(class) {
                 unhandled_seen.push(class.clone());
@@ -1671,18 +1908,19 @@ fn reduce_public_folder_poll(
                 }));
             }
         }
-        // A complete scan admits any newly projected mail, even below the
-        // watermark. Degraded mode has no prior set and cannot distinguish
-        // old timestamped mail from new admissions; retain its additions-only
-        // behavior until a bounded baseline can be installed again.
-        for added in scan_additions(
-            &scan.items,
-            &pf.live_ids,
-            &emitted,
-            !pf.degraded || pf.watermark.is_none(),
-        ) {
-            emitted.insert(added.clone());
-            emit_item_added(&mut changes, &added, &folder);
+        // A degraded cursor ran no diff, so nothing above retained this
+        // cycle's poll admissions. If this scan recovers the baseline, an
+        // admission the scan did not list must still be tracked: the
+        // consumer is about to hold it, and only a tracked id can be probed
+        // and destroyed later.
+        if pf.degraded {
+            let listed: HashSet<&str> = scan_set.iter().map(String::as_str).collect();
+            retained.extend(
+                incremental_ids
+                    .iter()
+                    .filter(|id| !listed.contains(id.as_str()))
+                    .cloned(),
+            );
         }
         // The full scan is authoritative for the baseline (it already
         // includes this cycle's incremental emissions), so reassign from the
@@ -1721,12 +1959,42 @@ fn reduce_public_folder_poll(
             flags,
             pf.degraded,
         );
+        // A complete scan admits any newly projected mail, even below the
+        // watermark. Degraded mode has no prior set and cannot distinguish
+        // old timestamped mail from new admissions, so it stays
+        // additions-only while degraded. The scan that RECOVERS the baseline
+        // emits every row it lists instead (idempotent `Added`, at most the
+        // cap): the baseline it installs would otherwise silently absorb a
+        // timestamped row the consumer never got, such as one moved in below
+        // the watermark while the folder was degraded.
+        let recovered = pf.degraded && !baseline.degraded;
+        for added in scan_additions(
+            &scan.items,
+            &pf.live_ids,
+            &emitted,
+            !pf.degraded || pf.watermark.is_none() || recovered,
+        ) {
+            emitted.insert(added.clone());
+            emit_item_added(&mut changes, &added, &folder);
+        }
+        // A scan row at the watermark instant is re-listed by the next
+        // poll's overlapping read. Only one the consumer already holds or
+        // got this cycle joins the boundary: a degraded scan does not emit a
+        // timestamped arrival, and the boundary would then suppress it in
+        // the poll that is its only way in.
+        let delivered: Vec<String> = boundary_ids_at(pf.watermark.as_deref(), &scan.items)
+            .into_iter()
+            .filter(|id| emitted.contains(id) || pf.live_ids.contains(id))
+            .collect();
+        boundary = extend_live_ids(boundary, &delivered);
         pf.live_ids = baseline.live_ids;
         pf.live_versions = baseline.live_versions;
         pf.live_flags = baseline.live_flags;
         pf.degraded = baseline.degraded;
         degrade_transition = baseline.degrade_transition;
-        pf.last_full_scan_at = Some(now);
+        // A recovering cycle ran no probes, so the next poll scans at once:
+        // a retained admission the scan did not list is judged there.
+        pf.last_full_scan_at = if recovered { None } else { Some(now) };
     } else if !pf.degraded && !incremental_ids.is_empty() {
         // Persist every admission, including timestamped mail, so the next
         // full scan can distinguish it from a sub-watermark class transition.
@@ -1755,6 +2023,8 @@ fn reduce_public_folder_poll(
         pf.degraded = baseline.degraded;
         degrade_transition = baseline.degrade_transition;
     }
+
+    pf.boundary_ids = boundary;
 
     // (d) Warn once per folder lifetime on newly-seen unhandled classes,
     // pooling the incremental poll's and the full scan's observations.
@@ -1855,13 +2125,14 @@ pub(crate) fn public_folder_changes_stream(
         };
 
         // 1. Incremental timestamp poll: items at/after the watermark. An
-        // incomplete walk (or an incomplete scan below) drives no state -
-        // terminate retryably and re-poll next cycle (condition e). The
-        // async stream only fetches; `reduce_public_folder_poll` owns the
-        // state machine.
-        let poll = match fetch_all_items(
-            &ews, &pf.folder_id, pf.watermark.as_deref(), &pf.routing,
-        ).await {
+        // incomplete walk drives no state - terminate and re-poll next cycle
+        // (condition e). The async stream only fetches;
+        // `reduce_public_folder_poll` owns the state machine.
+        let read = match pf.watermark.as_deref() {
+            Some(watermark) => LiveRead::Since(watermark),
+            None => LiveRead::Whole,
+        };
+        let poll = match fetch_live_items(&ews, &pf.folder_id, read, &pf.routing).await {
             Ok(walk) => walk,
             Err(error) => {
                 let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
@@ -1881,7 +2152,7 @@ pub(crate) fn public_folder_changes_stream(
         // before spending a full scan).
         let now = now_unix_secs();
         let scan = if poll.complete && scan_due(&pf, now) {
-            match fetch_all_items(&ews, &pf.folder_id, None, &pf.routing).await {
+            match fetch_live_items(&ews, &pf.folder_id, LiveRead::Whole, &pf.routing).await {
                 Ok(walk) => Some(walk),
                 Err(error) => {
                     let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
@@ -1896,6 +2167,15 @@ pub(crate) fn public_folder_changes_stream(
         };
         if let Some(scan) = &scan {
             account.public_folders.record_public_item_classes(&folder, &scan.items).await;
+            // An incomplete scan applies nothing and stays due (the reducer
+            // drops it). A stalled offset heals on a later poll; the crate's
+            // own limit recurs, and the operator is told reconcile is stuck.
+            if !scan.complete && scan.capped {
+                yield SyncEvent::Warning(Warning::support_only(
+                    WarningKind::OperatorAttentionNeeded,
+                    scan.incomplete_error(&folder.0).to_string(),
+                ));
+            }
         }
 
         // 3. Judge every tracked id the scan did not settle before anything
@@ -1939,14 +2219,10 @@ pub(crate) fn public_folder_changes_stream(
                 // cycle (the folder id is stable across the moved cursor).
                 let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
                     .with_scope(ErrorScope::Cursor(scope.clone()));
-                // Whichever walk fell short names the error: a capped folder
-                // is the crate's limit, a stalled offset is a transient.
-                let incomplete = match &scan {
-                    Some(scan) if poll.complete => scan.incomplete_error(&folder.0),
-                    _ => poll.incomplete_error(&folder.0),
-                };
+                // Only the incremental walk can fall short here: a capped
+                // walk is the crate's limit, a stalled offset is a transient.
                 yield SyncEvent::Terminated(ews_shared_scope_error(
-                    incomplete, &scope, Some(&owner), ctx));
+                    poll.incomplete_error(&folder.0), &scope, Some(&owner), ctx));
                 return;
             }
             PollOutcome::Apply { changes, warnings, cursor: advanced_pf } => {
@@ -2027,6 +2303,8 @@ mod tests {
                 <t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>
                 </t:Items></m:RootFolder>"#,
             ),
+            // The live poll, then the scan's keyset walk and its complement.
+            find_item_response(empty),
             find_item_response(empty),
             find_item_response(empty),
             // The scan no longer lists it, so the probe reads it on its own.
@@ -2055,7 +2333,7 @@ mod tests {
             panic!("expected a complete live poll: {changes:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("added")]);
-        assert_eq!(script.requests().len(), 4);
+        assert_eq!(script.requests().len(), 5);
     }
 
     fn not_found_get_item() -> bifrost_net::test_support::Canned {
@@ -2080,11 +2358,11 @@ mod tests {
             .collect()
     }
 
-    /// The torn listing itself: the baseline is A..E, and between the scan's
-    /// two pages the folder shifted so C was never listed, while E really
-    /// was deleted. Absence alone used to destroy both. Now each unlisted id
-    /// is read on its own: C answers as live mail and stays, E answers
-    /// not-found and is destroyed.
+    /// A listing that misses a live row: the baseline is A..E, the scan never
+    /// lists C (a row the walk could not see, such as one moved in behind the
+    /// keyset frontier), while E really was deleted. Absence alone used to
+    /// destroy both. Now each unlisted id is read on its own: C answers as
+    /// live mail and stays, E answers not-found and is destroyed.
     #[tokio::test]
     async fn a_torn_scan_destroys_only_what_the_probe_proves_gone() {
         use bifrost_types::Account;
@@ -2102,6 +2380,9 @@ mod tests {
                 r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
                 rows(&["D"]),
             )),
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
+            ),
             present_get_item("C", "IPM.Note"),
             not_found_get_item(),
         ]);
@@ -2122,7 +2403,7 @@ mod tests {
             panic!("expected a complete live poll: {events:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("E")]);
-        assert_eq!(script.requests().len(), 5);
+        assert_eq!(script.requests().len(), 6);
         let Some(Checkpoint::Change(advanced)) = batch.checkpoint.as_ref() else {
             panic!("an applied poll checkpoints");
         };
@@ -2139,6 +2420,308 @@ mod tests {
         );
     }
 
+    fn request_body(script: &bifrost_net::test_support::ScriptedDispatch, index: usize) -> String {
+        String::from_utf8(script.requests()[index].body.clone().unwrap().to_vec()).unwrap()
+    }
+
+    fn received_rows(rows: &[(&str, &str)]) -> String {
+        rows.iter()
+            .map(|(id, at)| {
+                format!(
+                    r#"<t:Message><t:ItemId Id="{id}" ChangeKey="ck-{id}"/><t:ItemClass>IPM.Note</t:ItemClass><t:DateTimeReceived>{at}</t:DateTimeReceived></t:Message>"#
+                )
+            })
+            .collect()
+    }
+
+    /// The incremental poll pages by keyset: every page is a fresh ascending
+    /// query from offset zero, bounded one second before the last row read.
+    /// An offset walk is what let a deletion between pages shift a live row
+    /// past the cursor while the watermark advanced over it, which a
+    /// degraded folder never recovered. The overlap row is emitted once.
+    #[tokio::test]
+    async fn the_incremental_poll_pages_by_keyset_from_offset_zero() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, script) = scripted_ews_account([
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="3" IncludesLastItemInRange="false" IndexedPagingOffset="2"><t:Items>{}</t:Items></m:RootFolder>"#,
+                received_rows(&[("x", "2026-01-01T10:00:00Z"), ("y", "2026-01-01T10:00:05Z")]),
+            )),
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                received_rows(&[("y", "2026-01-01T10:00:05Z"), ("z", "2026-01-01T10:00:09Z")]),
+            )),
+        ]);
+        let mut pf = cursor(Some("2026-01-01T09:00:00Z"), Some(u64::MAX), &[]);
+        pf.degraded = true;
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(pf),
+        )
+        .unwrap();
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = events.as_slice() else {
+            panic!("expected a complete live poll: {events:?}");
+        };
+        for id in ["x", "y", "z"] {
+            assert_eq!(count_object_change(&batch.items, id, false), 1, "{id}");
+        }
+        let first = request_body(&script, 0);
+        assert!(first.contains(r#"Value="2026-01-01T08:59:59Z""#), "{first}");
+        assert!(first.contains(r#"Offset="0""#));
+        assert!(first.contains(r#"Order="Ascending""#));
+        let second = request_body(&script, 1);
+        assert!(
+            second.contains(r#"Value="2026-01-01T10:00:04Z""#),
+            "{second}"
+        );
+        assert!(second.contains(r#"Offset="0""#), "{second}");
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A page that cannot move the bound (one dense instant fills it) is
+    /// asked once more as a single large response. If that cannot pass the
+    /// instant either, the poll ends as the crate's limit, never as a
+    /// transient to loop on, and nothing applies.
+    #[tokio::test]
+    async fn a_dense_instant_is_retried_once_large_then_is_the_crates_limit() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let dense = || {
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="5000" IncludesLastItemInRange="false"><t:Items>{}</t:Items></m:RootFolder>"#,
+                received_rows(&[("a", "2026-01-01T10:00:00Z"), ("b", "2026-01-01T10:00:00Z")]),
+            ))
+        };
+        let (account, script) = scripted_ews_account([dense(), dense()]);
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(cursor(
+                Some("2026-01-01T10:00:00Z"),
+                Some(u64::MAX),
+                &[],
+            )),
+        )
+        .unwrap();
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Terminated(error)] = events.as_slice() else {
+            panic!("a stalled walk applies nothing: {events:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::LimitExceeded
+            ),
+            "{error:?}"
+        );
+        assert!(request_body(&script, 0).contains(r#"MaxEntriesReturned="100""#));
+        assert!(request_body(&script, 1).contains(r#"MaxEntriesReturned="1000""#));
+        assert_eq!(
+            request_body(&script, 0).replace("100\"", "1000\""),
+            request_body(&script, 1)
+        );
+    }
+
+    #[test]
+    fn keyset_step_needs_the_bound_to_move() {
+        let at = |raw: &str| raw.parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(keyset_step(true, None, None), KeysetStep::Complete);
+        assert_eq!(
+            keyset_step(false, Some("2026-01-01T10:00:05Z"), None),
+            KeysetStep::Continue(at("2026-01-01T10:00:04Z"))
+        );
+        assert_eq!(
+            keyset_step(
+                false,
+                Some("2026-01-01T10:00:05Z"),
+                Some(at("2026-01-01T10:00:03Z"))
+            ),
+            KeysetStep::Continue(at("2026-01-01T10:00:04Z"))
+        );
+        // The bound would not pass the current one.
+        assert_eq!(
+            keyset_step(
+                false,
+                Some("2026-01-01T10:00:05Z"),
+                Some(at("2026-01-01T10:00:04Z"))
+            ),
+            KeysetStep::Stalled
+        );
+        // No usable boundary row: no progress is proven, even unbounded.
+        assert_eq!(keyset_step(false, None, None), KeysetStep::Stalled);
+        assert_eq!(keyset_step(false, Some("junk"), None), KeysetStep::Stalled);
+    }
+
+    /// Admission is judged against the persisted watermark, not the
+    /// stepped-back read: overlap rows below it are the scan's, a row at it
+    /// is admitted only off the prior boundary, and a row with no parseable
+    /// received time is left to the scan too.
+    #[test]
+    fn incremental_admission_ignores_the_overlap_below_the_watermark() {
+        let rows = vec![
+            item("below", Some("2026-01-01T09:59:59.5Z"), false),
+            item("on-boundary", Some("2026-01-01T10:00:00.000Z"), false),
+            item("at", Some("2026-01-01T10:00:00Z"), false),
+            item("after", Some("2026-01-01T10:00:01Z"), false),
+            item("junk", Some("yesterday"), false),
+        ];
+        assert_eq!(
+            incremental_added_ids(
+                &rows,
+                Some("2026-01-01T10:00:00Z"),
+                &["on-boundary".to_string()],
+                &[]
+            ),
+            ["at", "after"]
+        );
+    }
+
+    /// While the watermark stands still the boundary keeps the ids it had,
+    /// and the next poll's overlap re-lists none of them as new.
+    #[test]
+    fn a_standing_watermark_keeps_its_boundary() {
+        let mut pf = cursor(Some("2026-01-01T10:00:00Z"), Some(1_000_000), &["p"]);
+        pf.boundary_ids = vec!["p".to_string()];
+        let poll = walk(
+            vec![item("q", Some("2026-01-01T10:00:00Z"), false)],
+            &[],
+            true,
+        );
+        let (changes, _, next) = unbox_apply(reduce_public_folder_poll(pf, &poll, None, 1_000_001));
+        assert_eq!(count_object_change(&changes, "q", false), 1);
+        assert_eq!(next.boundary_ids, ["p", "q"]);
+        let again = walk(
+            vec![
+                item("p", Some("2026-01-01T10:00:00Z"), false),
+                item("q", Some("2026-01-01T10:00:00Z"), false),
+            ],
+            &[],
+            true,
+        );
+        let (changes, _, _) = unbox_apply(reduce_public_folder_poll(next, &again, None, 1_000_002));
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    /// A degraded scan that lists an arrival at the watermark does not emit
+    /// it, so it must not mark it delivered either: the next poll is its
+    /// only way in.
+    #[test]
+    fn a_degraded_scan_does_not_put_an_unsent_arrival_on_the_boundary() {
+        let mut pf = cursor(Some("2026-01-01T10:00:00Z"), Some(1_000_000), &[]);
+        pf.degraded = true;
+        let at = "2026-01-01T10:00:00Z";
+        let filler: Vec<EwsItem> = (0..=PUBLIC_FOLDER_LIVE_IDS_CAP)
+            .map(|n| item(&format!("f{n}"), Some("2025-01-01T00:00:00Z"), false))
+            .collect();
+        let mut rows = filler;
+        rows.push(item("late", Some(at), false));
+        let scan = walk(rows, &[], true);
+        let empty = walk(Vec::new(), &[], true);
+        let (changes, _, next) = unbox_apply(reduce_public_folder_poll(
+            pf,
+            &empty,
+            Some(&scan),
+            9_000_000,
+        ));
+        assert!(next.degraded);
+        assert_eq!(count_object_change(&changes, "late", false), 0);
+        assert!(!next.boundary_ids.iter().any(|id| id == "late"));
+        let poll = walk(vec![item("late", Some(at), false)], &[], true);
+        let (changes, _, _) = unbox_apply(reduce_public_folder_poll(next, &poll, None, 9_000_001));
+        assert_eq!(count_object_change(&changes, "late", false), 1);
+    }
+
+    /// A timestamped read whose row carries a time that does not parse
+    /// proves nothing about that row, so it cannot let the watermark pass it.
+    #[tokio::test]
+    async fn an_unparseable_received_time_stops_the_keyset_walk() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, _) = scripted_ews_account([find_item_response(&format!(
+            r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+            received_rows(&[("odd", "soon"), ("ok", "2026-01-01T10:00:05Z")]),
+        ))]);
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(cursor(
+                Some("2026-01-01T10:00:00Z"),
+                Some(u64::MAX),
+                &[],
+            )),
+        )
+        .unwrap();
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Terminated(error)] = events.as_slice() else {
+            panic!("nothing applies past an unreadable row: {events:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::LimitExceeded
+            )
+        );
+    }
+
+    /// The scan that takes a degraded folder back under the cap emits every
+    /// row it lists, timestamped ones below the watermark included: the
+    /// baseline it installs would otherwise absorb a row the consumer never
+    /// got. A poll admission the scan did not list stays tracked with the
+    /// poll's observation, and the next poll scans at once to judge it.
+    #[test]
+    fn a_recovering_scan_emits_its_rows_and_keeps_the_polls_admissions() {
+        let mut pf = cursor(Some("2026-01-01T10:00:00Z"), Some(1_000_000), &[]);
+        pf.degraded = true;
+        let poll = walk(
+            vec![item("fresh", Some("2026-01-02T00:00:00Z"), true)],
+            &[],
+            true,
+        );
+        let scan = walk(
+            vec![item("old", Some("2025-06-01T00:00:00Z"), false)],
+            &[],
+            true,
+        );
+        let (changes, _, next) =
+            unbox_apply(reduce_public_folder_poll(pf, &poll, Some(&scan), 9_000_000));
+        assert_eq!(count_object_change(&changes, "old", false), 1);
+        assert_eq!(count_object_change(&changes, "fresh", false), 1);
+        assert!(!next.degraded);
+        let mut live = next.live_ids.clone();
+        live.sort();
+        assert_eq!(live, ["fresh", "old"]);
+        assert!(
+            next.live_versions
+                .contains(&("fresh".to_string(), "ck-fresh".to_string()))
+        );
+        assert_eq!(next.last_full_scan_at, None);
+    }
+
+    /// A repair now asks for one large response, so a folder past the old
+    /// 100-row bound repairs when that single response proves it exhausted.
+    #[tokio::test]
+    async fn graph_rebaseline_ews_repairs_a_folder_over_a_hundred_items() {
+        use bifrost_types::{Account, InventoryEvent};
+        use futures::StreamExt;
+
+        let ids: Vec<String> = (0..150).map(|n| format!("m{n}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (account, installed, script) = rebaseline_fixture([find_item_response(&format!(
+            r#"<m:RootFolder TotalItemsInView="150" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+            rows(&refs),
+        ))]);
+        let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = repair.as_slice() else {
+            panic!("expected one repair page and completion: {repair:?}");
+        };
+        assert_eq!(page.items.len(), 150);
+        assert!(done.coverage.is_complete());
+        assert!(request_body(&script, 0).contains(r#"MaxEntriesReturned="1000""#));
+    }
+
     /// A probe answer that is not about the one item stops the poll: nothing
     /// from the cycle applies, so no unproven absence turns into a removal.
     #[tokio::test]
@@ -2147,7 +2730,8 @@ mod tests {
         use futures::StreamExt;
 
         let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
-        let (account, _script) = scripted_ews_account([
+        let (account, script) = scripted_ews_account([
+            find_item_response(empty),
             find_item_response(empty),
             find_item_response(empty),
             bifrost_net::test_support::Canned::Response {
@@ -2169,6 +2753,8 @@ mod tests {
         let [SyncEvent::Terminated(_)] = events.as_slice() else {
             panic!("a failed probe must terminate the poll: {events:?}");
         };
+        // The failure was the probe's, after the poll and the whole scan.
+        assert_eq!(script.requests().len(), 4);
     }
 
     /// The probe's verdicts drive the pure reducer: a kept id stays tracked
@@ -2272,6 +2858,7 @@ mod tests {
             r#"<m:RootFolder IncludesLastItemInRange="true"/>"#,
             r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items></m:RootFolder>"#,
             r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items><t:Message><t:ItemId Id="outside"/></t:Message></m:RootFolder>"#,
+            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message><t:ItemId Id="classless"/></t:Message></t:Items></m:RootFolder>"#,
         ] {
             let (account, installed, script) = rebaseline_fixture([find_item_response(root)]);
             let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
@@ -2324,10 +2911,17 @@ mod tests {
     #[tokio::test]
     async fn nc2a_inventory_baseline_contains_only_returned_mail() {
         use futures::StreamExt;
-        let account = account_with_ews_response(r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>
+        let (account, _) = scripted_ews_account([
+            ews_response(r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>
 <t:MeetingRequest><t:ItemId Id="meeting" ChangeKey="mail-v"/><t:ItemClass>IPM.Schedule.Meeting.Request</t:ItemClass><t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:MeetingRequest>
 <t:Contact><t:ItemId Id="contact" ChangeKey="contact-v"/><t:ItemClass>IPM.Contact</t:ItemClass><t:DateTimeReceived>2026-12-01T00:00:00Z</t:DateTimeReceived></t:Contact>
-</t:Items></m:RootFolder>"#.to_string());
+</t:Items></m:RootFolder>"#.to_string()),
+            // The untimestamped complement.
+            ews_response(
+                r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#
+                    .to_string(),
+            ),
+        ]);
         let folder = FolderId("pf".to_string());
         account
             .seed_public_folder_for_tests(
@@ -3059,22 +3653,30 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_full_scan_makes_caller_retry_no_false_destroyed() {
+    fn incomplete_full_scan_applies_the_poll_and_stays_due() {
         // (e) caller contract: the incremental poll completed, but the
         // deletion scan came back partial. Diffing the full baseline
         // {a,b,c} against a partial scan {a} would falsely emit b,c as
-        // Destroyed; instead the whole poll retries (no changes, no
-        // checkpoint, baseline untouched).
-        let pf = cursor(None, Some(1_000_000), &["a", "b", "c"]);
-        let poll = walk(Vec::new(), &[], true);
-        let scan = walk(vec![item("a", None, false)], &[], false);
-        assert!(
-            matches!(
-                reduce_public_folder_poll(pf, &poll, Some(&scan), 6_000_000),
-                PollOutcome::Retry
-            ),
-            "an incomplete scan must retry, never emit false Destroyed"
+        // Destroyed; instead the scan is dropped: the poll's arrival still
+        // applies, the baseline only gains it, and the scan stays due.
+        let pf = cursor(
+            Some("2026-03-01T10:00:00Z"),
+            Some(1_000_000),
+            &["a", "b", "c"],
         );
+        let poll = walk(
+            vec![item("d", Some("2026-03-02T00:00:00Z"), false)],
+            &[],
+            true,
+        );
+        let scan = walk(vec![item("a", None, false)], &[], false);
+        let (changes, _, next) =
+            unbox_apply(reduce_public_folder_poll(pf, &poll, Some(&scan), 6_000_000));
+        assert!(destroyed_ids(&changes).is_empty());
+        assert_eq!(count_object_change(&changes, "d", false), 1);
+        assert_eq!(next.live_ids, ["a", "b", "c", "d"]);
+        assert_eq!(next.last_full_scan_at, Some(1_000_000));
+        assert!(scan_due(&next, 6_000_000));
     }
 
     #[test]

@@ -257,6 +257,11 @@ pub(crate) struct FindItemsResult {
     /// `PostItem`). Deduped, source order. The caller surfaces these as a
     /// scoped `Warning` so the silent omission is visible.
     pub(crate) unhandled_classes: Vec<String>,
+    /// The raw `DateTimeReceived` of the LAST direct row under `Items`,
+    /// whatever its class (unhandled classes included), or `None` when that
+    /// row carried none or the page had no rows. A keyset walk advances off
+    /// the wire page's own boundary, never off the parsed subset.
+    pub(crate) last_row_received: Option<String>,
 }
 
 fn malformed(detail: impl Into<String>) -> EwsError {
@@ -580,6 +585,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut includes_last = false;
     let mut next_offset: Option<u32> = None;
     let mut unhandled_classes: Vec<String> = Vec::new();
+    let mut last_row_received: Option<String> = None;
 
     let mut in_item = false;
     let mut in_from = false;
@@ -628,6 +634,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 if items_depth == Some(depth - 1) && root_depth == Some(depth - 2) {
                     wire_rows += 1;
                     supported_rows += usize::from(is_item_tag(local));
+                    last_row_received = None;
                 }
                 // A direct child of `<Items>` that is not a class we
                 // collect is an unhandled item class (Task, PostItem,
@@ -691,6 +698,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 if items_depth == Some(depth) && root_depth == Some(depth - 1) {
                     wire_rows += 1;
                     supported_rows += usize::from(is_item_tag(local));
+                    last_row_received = None;
                 }
                 // An Empty `ItemId` is a direct child of the currently-open
                 // element (at `depth`); accept it only when that element is
@@ -741,6 +749,14 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 }
                 if in_item && !(in_mailbox && in_from) {
                     flags.end(local, depth, item_depth, &buf);
+                }
+                // A row's own `DateTimeReceived` (a direct child of a direct
+                // `Items` row), recorded for every class.
+                if local == "DateTimeReceived"
+                    && items_depth == Some(depth - 2)
+                    && root_depth == Some(depth - 3)
+                {
+                    last_row_received = Some(trimmed.to_string());
                 }
 
                 if local == "FindItemResponseMessage" && response_depth == Some(depth) {
@@ -808,6 +824,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
         includes_last,
         next_offset,
         unhandled_classes,
+        last_row_received,
     })
 }
 
@@ -1505,6 +1522,45 @@ mod tests {
             result.items[1].received_at.as_deref(),
             Some("2026-02-28T14:15:00Z")
         );
+        // The keyset walk's boundary is the last wire row's received time.
+        assert_eq!(
+            result.last_row_received.as_deref(),
+            Some("2026-02-28T14:15:00Z")
+        );
+    }
+
+    /// The page boundary comes from the last WIRE row, whatever its class:
+    /// an unhandled trailing row still carries the boundary, and a trailing
+    /// row without a received time clears it rather than leaving an earlier
+    /// row's value standing.
+    #[test]
+    fn last_row_received_reads_the_last_wire_row_of_any_class() {
+        let page = |rows: &str| {
+            parse_find_items_response(&format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+ xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:RootFolder TotalItemsInView="9" IncludesLastItemInRange="false"><t:Items>{rows}</t:Items>
+</m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>
+</s:Body></s:Envelope>"#
+            ))
+            .unwrap()
+            .last_row_received
+        };
+        let message = r#"<t:Message><t:ItemId Id="M"/><t:DateTimeReceived>2026-03-01T10:00:00Z</t:DateTimeReceived></t:Message>"#;
+        assert_eq!(
+            page(&format!(
+                r#"{message}<t:Task><t:ItemId Id="T"/><t:DateTimeReceived>2026-03-02T10:00:00Z</t:DateTimeReceived></t:Task>"#
+            ))
+            .as_deref(),
+            Some("2026-03-02T10:00:00Z")
+        );
+        assert_eq!(
+            page(&format!(r#"{message}<t:Task><t:ItemId Id="T"/></t:Task>"#)),
+            None
+        );
+        assert_eq!(page(""), None);
     }
 
     #[test]

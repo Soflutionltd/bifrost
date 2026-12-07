@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures::Stream;
 use std::pin::Pin;
 
+pub(crate) use self::ops::ItemRange;
 pub(crate) use self::parse::*;
 pub(crate) use self::xml_helpers::*;
 

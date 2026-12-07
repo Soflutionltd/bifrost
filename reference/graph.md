@@ -139,14 +139,17 @@ keeps a resumed snapshot from certifying a later repair. [Microsoft Graph delta 
 
 EWS public-folder rebaseline repairs the tagged folder's mail edges using the
 installed cursor's routing. One unrestricted FindItem response, requested
-with the usual 100-row page bound, must explicitly exhaust the folder and
-account for its wire rows. That response supplies both
+at 1,000 rows (Exchange's default per-response limit), must explicitly
+exhaust the folder and account for its wire rows; a server that answers
+fewer rows is judged by what its response proves. That response supplies both
 the repair entries and the new cursor's watermark and deletion baseline.
 The first live poll reconciles against that baseline immediately, so Outlook
-can remove an item deleted after the repair saw it. Offset-based reads can
-shift between requests. A paged or otherwise unproven response produces a
-warning and degraded completion without a cursor, leaving the repair demand
-owed. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+can remove an item deleted after the repair saw it. A repair must list the
+folder's membership at one state, which no multi-request read can prove:
+offset reads shift between requests, and the live lane's keyset walk can miss
+a row moved in behind its frontier. A paged or otherwise unproven response,
+including every folder over 1,000 rows, produces a warning and degraded
+completion without a cursor, leaving the repair demand owed. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
 
 ## Module layout
 
@@ -1583,8 +1586,9 @@ cannot miss one.
 What `Ok` certifies: every push effect this account admitted has SETTLED (run
 to completion). It does not certify server-side success: a DELETE or
 Unsubscribe failure is logged, webhook rows stay condemned debt and handle-only
-ids stay bare debt in the DELETE ledger, either of which the next close of any
-account of the factory retries, and a failed EWS Unsubscribe leaves its id
+ids stay bare debt in the DELETE ledger, either of which the debt sweeper of
+any still-open account of the factory and the next close of any of them
+retry, and a failed EWS Unsubscribe leaves its id
 `Orphaned`, which the next close of this account (it re-runs retirement)
 retries, because the engine has no recovery for "the server kept a
 subscription". An Outlook user removing an
@@ -1795,8 +1799,23 @@ id with a changed key or flag observation emits `Updated`; a previously admitted
 or non-mail emits `Destroyed`; a newly admitted mail item emits the object
 and its folder membership even below the watermark. An excluded item disappearing
 emits nothing. Incomplete walks cannot advance or reconcile this baseline.
-The scan pages by `IndexedPagingOffset`, and a folder that changes between
-pages can make it skip a live row or repeat one; it never invents a row. So a
+Rows carrying a `DateTimeReceived` are read by keyset (`fetch_live_items`):
+oldest first, every page a fresh `Exists` plus `>=` query from offset zero,
+the next bound one second before the last wire row's received time (any
+class), so a deletion between pages cannot shift an unread row past the
+reader and let the watermark advance over it - before this, a degraded folder
+lost such an arrival for good. The one-second step-back absorbs rendering and
+comparison precision up to that margin; incremental admission is judged
+against the persisted watermark (after it, or at it off the boundary), so the
+re-read overlap is not re-emitted, and a standing watermark keeps its boundary
+ids. A page that cannot move the bound is asked once more as one
+1,000-row response; if that cannot pass the instant either, the walk is the
+crate's limit. Untimestamped rows (`Not Exists`) are offset-paged; the scan
+admits untimestamped additions in every mode, so a torn complement heals at the
+next scan. An incomplete full scan applies nothing and stays due, but does not
+hold back a complete incremental poll (a limit-bound scan warns the operator).
+A walk can still miss a live row (a torn complement page, a row moved in
+behind the keyset frontier) or repeat one; it never invents a row. So a
 listed row is evidence (repeats collapse to the first row; rows of one id that
 disagree on mail-ness, or a row without a class, settle nothing), while an
 absence is only a candidate. Every tracked id (the prior baseline plus this
@@ -1834,7 +1853,12 @@ user expects a public-folder change to refresh the folder that owns it, so
 Owner annotations are not emitted as independent scope changes.
 `live_ids` is hard-capped at `PUBLIC_FOLDER_LIVE_IDS_CAP` (10_000); above
 it the snapshot empties and the folder degrades to additions-only with one
-scoped `Warning`. `DateTimeReceived` is not a modification signal, so an
+scoped `Warning`. A degraded folder admits timestamped rows only through the
+incremental poll, so a row moved in below the watermark waits for recovery:
+the scan that takes the folder back under the cap emits every row it lists
+(it cannot tell which ones the consumer missed), keeps that cycle's poll
+admissions tracked with their poll observations, and leaves the next poll due
+to scan. `DateTimeReceived` is not a modification signal, so an
 in-place edit that does not move an item's received time is invisible to the
 incremental poll: it surfaces only on the next complete scan, up to
 `FULL_SCAN_INTERVAL_SECS` late, and not at all while the folder is in the
@@ -2417,6 +2441,27 @@ covered scopes, condemned}`. The rules:
   planned before any is awaited and the locks dropped first. A recreate's
   undo in the renewal session is not a ledger DELETE: it runs under the row's
   lock, on a row no one else can reach meanwhile.
+- An open account sweeps cleanup debt on its own timer
+  (`webhook::ensure_debt_sweeper`), so a failed rollback, disposal or release
+  DELETE does not wait for the next subscribe of that resource or the next
+  close: an enterprise user who turns push off for a folder expects the
+  server side to stop while the client stays open, and Graph otherwise keeps
+  POSTing that subscription to the receiver until its own expiry. Every push
+  entry point (subscribe, withdrawal pass, release) starts the account's one
+  sweeper before it can leave debt; it scans before it first waits, so debt
+  left earlier or by a sibling account is seen. It wakes on the store's debt
+  signal, which `settle_delete` publishes whenever an owned claim settles as a
+  failure, so no producer can leave debt unannounced. It sweeps only pure
+  debt: a row whose leases are all condemned or that has none, with no DELETE
+  in flight (re-decided under the row's lock, which a provisional row's
+  creator holds until it installs or disposes), and unclaimed bare ids. A
+  non-condemned lease, live or withdrawn, is its holder's pass's to settle,
+  and one of a dropped, unclosed account is left to close's walk. Passes are
+  paced factory-wide, one interval (`RENEWAL_CHECK_INTERVAL`) after the debt
+  is first waited on and one in flight at a time, so sibling accounts do not
+  each retry the same id. The sweeper holds no strong reference to the
+  account: it ends on the shutdown token, which close cancels before its
+  join, or when the account is dropped.
 - A lease is live only while it is not condemned AND its account is still
   alive (the store holds accounts weakly), and while it covers at least one
   scope that the account has not withdrawn. The last live holder's release
@@ -2424,7 +2469,11 @@ covered scopes, condemned}`. The rules:
 - Withdrawal masks the scope immediately for this incarnation. An account-owned
   pass, one resource lock at a time, removes it from the live lease and deletes the current server
   subscription if no other live lease covers the row. A failed DELETE remains
-  condemned cleanup debt and retries outside the renewal pass. Restoration
+  condemned cleanup debt and retries outside the renewal pass. A restoring
+  pass whose install is refused (superseded or retired) disposes of the row
+  it created; a failed DELETE there is debt the account's sweeper retries
+  (above), since the pass's own retry walks intents that no longer name the
+  row. Restoration
   reuses the original handle's accepted intent, attaches to a live row or
   acquires a new one, and queues a gap when it reinstates the lease coverage.
   Unsubscribe
@@ -2470,8 +2519,8 @@ after the arm returned, so a `finalize` failure returned `Err` - no handle -
 over subscriptions the renewer kept renewing and no caller could name to
 unsubscribe. Now that failure path has leased nothing and only rolls back
 the rows it created; a DELETE that fails there leaves the row in the store
-with no lease, as cleanup debt the next subscribe for that resource retries
-before creating. The EWS arm closes its ledger
+with no lease, as cleanup debt the account's debt sweeper retries on its
+timer and the next subscribe for that resource retries before creating. The EWS arm closes its ledger
 the same way before it installs scopes or bumps the topology; it creates
 nothing server-side beforehand, so there is nothing to undo.
 Each arm also BUILDS its `PushSubscription` answer before it commits or

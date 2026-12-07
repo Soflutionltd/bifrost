@@ -71,18 +71,16 @@ impl EwsClient {
         parse_get_folder_response(&xml)
     }
 
-    /// Find items in a folder, paged, optionally restricted to those
-    /// with `DateTimeReceived >= since`, sorted descending by received
-    /// time.
+    /// Find one page of a folder's items over `range` (see `ItemRange`).
     pub(crate) async fn find_items(
         &self,
         folder_id: &str,
-        since: Option<&str>,
+        range: ItemRange<'_>,
         offset: u32,
         max_entries: u32,
         headers: &EwsHeaders,
     ) -> Result<FindItemsResult, EwsError> {
-        let body = find_items_body(folder_id, since, offset, max_entries);
+        let body = find_items_body(folder_id, range, offset, max_entries);
         let xml = self
             .execute(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
             .await?;
@@ -213,22 +211,54 @@ fn get_folder_body(folder_id: &str) -> String {
     )
 }
 
-fn find_items_body(folder_id: &str, since: Option<&str>, offset: u32, max_entries: u32) -> String {
-    let restriction = match since {
-        Some(dt) => {
+/// Which rows of a folder a `FindItem` page reads, and in what order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemRange<'a> {
+    /// Every row, newest received first. The single-response repair read.
+    Whole,
+    /// Rows that carry a `DateTimeReceived`, at or after the bound when one
+    /// is given, OLDEST first: the keyset walk. Ascending order puts new
+    /// arrivals behind the read frontier and each page is a fresh query from
+    /// offset zero, so a deletion between pages cannot shift an unread row
+    /// out of reach the way an offset walk does. The `Exists` guard is
+    /// explicit because a comparison against a missing property is
+    /// provider-dependent in MAPI restrictions.
+    Received(Option<&'a str>),
+    /// Rows with no `DateTimeReceived`, the complement of `Received(None)`.
+    Unreceived,
+}
+
+const RECEIVED_EXISTS: &str =
+    r#"<t:Exists><t:FieldURI FieldURI="item:DateTimeReceived"/></t:Exists>"#;
+
+fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entries: u32) -> String {
+    let restriction = match range {
+        ItemRange::Whole => String::new(),
+        ItemRange::Received(None) => format!("<m:Restriction>{RECEIVED_EXISTS}</m:Restriction>"),
+        ItemRange::Received(Some(dt)) => {
             let escaped_dt = xml_escape(dt);
             format!(
                 r#"<m:Restriction>
-    <t:IsGreaterThanOrEqualTo>
-      <t:FieldURI FieldURI="item:DateTimeReceived"/>
-      <t:FieldURIOrConstant>
-        <t:Constant Value="{escaped_dt}"/>
-      </t:FieldURIOrConstant>
-    </t:IsGreaterThanOrEqualTo>
+    <t:And>
+      {RECEIVED_EXISTS}
+      <t:IsGreaterThanOrEqualTo>
+        <t:FieldURI FieldURI="item:DateTimeReceived"/>
+        <t:FieldURIOrConstant>
+          <t:Constant Value="{escaped_dt}"/>
+        </t:FieldURIOrConstant>
+      </t:IsGreaterThanOrEqualTo>
+    </t:And>
   </m:Restriction>"#
             )
         }
-        None => String::new(),
+        ItemRange::Unreceived => {
+            format!("<m:Restriction><t:Not>{RECEIVED_EXISTS}</t:Not></m:Restriction>")
+        }
+    };
+    let order = if matches!(range, ItemRange::Received(_)) {
+        "Ascending"
+    } else {
+        "Descending"
     };
     let escaped_folder_id = xml_escape(folder_id);
     format!(
@@ -247,7 +277,7 @@ fn find_items_body(folder_id: &str, since: Option<&str>, offset: u32, max_entrie
   <m:IndexedPageItemView MaxEntriesReturned="{max_entries}" Offset="{offset}" BasePoint="Beginning"/>
   {restriction}
   <m:SortOrder>
-    <t:FieldOrder Order="Descending">
+    <t:FieldOrder Order="{order}">
       <t:FieldURI FieldURI="item:DateTimeReceived"/>
     </t:FieldOrder>
   </m:SortOrder>
@@ -380,24 +410,38 @@ mod tests {
 
     #[test]
     fn nc2a_mixed_inventory_requests_no_message_properties() {
-        let body = find_items_body("folder", None, 0, 50);
+        let body = find_items_body("folder", ItemRange::Whole, 0, 50);
         assert!(!body.contains("message:"));
         assert!(body.contains("item:ItemClass"));
         assert!(body.contains("<t:BaseShape>Default</t:BaseShape>"));
     }
 
     #[test]
-    fn find_items_body_includes_datetime_restriction() {
-        let with = find_items_body("AAMk=", Some("2026-03-01T10:00:00Z"), 0, 50);
-        assert!(with.contains("IsGreaterThanOrEqualTo"));
-        assert!(with.contains(r#"FieldURI="item:DateTimeReceived""#));
-        assert!(with.contains(r#"Value="2026-03-01T10:00:00Z""#));
+    fn find_items_body_shapes_each_range() {
+        let from = find_items_body(
+            "AAMk=",
+            ItemRange::Received(Some("2026-03-01T10:00:00Z")),
+            0,
+            50,
+        );
+        assert!(from.contains("<t:And>"));
+        assert!(from.contains("<t:Exists>"));
+        assert!(from.contains("IsGreaterThanOrEqualTo"));
+        assert!(from.contains(r#"Value="2026-03-01T10:00:00Z""#));
+        assert!(from.contains(r#"Order="Ascending""#));
 
-        let without = find_items_body("AAMk=", None, 0, 50);
-        assert!(!without.contains("IsGreaterThanOrEqualTo"));
-        assert!(!without.contains("Restriction"));
-        // The descending DateTimeReceived sort is present regardless.
-        assert!(without.contains(r#"Order="Descending""#));
+        let received = find_items_body("AAMk=", ItemRange::Received(None), 0, 50);
+        assert!(received.contains("<m:Restriction><t:Exists>"));
+        assert!(!received.contains("IsGreaterThanOrEqualTo"));
+        assert!(received.contains(r#"Order="Ascending""#));
+
+        let unreceived = find_items_body("AAMk=", ItemRange::Unreceived, 0, 50);
+        assert!(unreceived.contains("<t:Not><t:Exists>"));
+
+        let whole = find_items_body("AAMk=", ItemRange::Whole, 0, 1000);
+        assert!(!whole.contains("Restriction"));
+        assert!(whole.contains(r#"Order="Descending""#));
+        assert!(whole.contains(r#"MaxEntriesReturned="1000""#));
     }
 
     #[test]
@@ -529,8 +573,15 @@ mod tests {
             find_folder_body("publicfoldersroot"),
             find_folder_body("AAMkAGFk="),
             get_folder_body("AAMkPF="),
-            find_items_body("AAMk=", None, 0, 50),
-            find_items_body("AAMk=", Some("2026-03-01T10:00:00Z"), 100, 50),
+            find_items_body("AAMk=", ItemRange::Whole, 0, 50),
+            find_items_body("AAMk=", ItemRange::Received(None), 0, 50),
+            find_items_body(
+                "AAMk=",
+                ItemRange::Received(Some("2026-03-01T10:00:00Z")),
+                0,
+                50,
+            ),
+            find_items_body("AAMk=", ItemRange::Unreceived, 100, 50),
             get_item_body("AAMkItem=", super::super::EwsItemShape::Message),
             get_item_body("AAMkItem=", super::super::EwsItemShape::NonMessage),
             get_attachment_body("AAMkAtt="),
