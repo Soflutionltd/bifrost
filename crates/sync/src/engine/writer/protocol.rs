@@ -80,17 +80,26 @@ pub(crate) type LineageStarted = (
 /// answers it.
 #[derive(Debug)]
 pub(crate) enum ChangeRead {
-    /// The scope's change lane owes a purge (a provider deletion's or a
-    /// restart's) and the store refused to complete it; the mark still stands,
-    /// so the row is never handed out. A fault of this one scope's rows: the
-    /// ledger loaded, and it says nothing about the account's other scopes.
-    /// A concurrent lane retirement also uses this lane to park a scope
-    /// until a fresh classified read can safely hand out authority.
-    ///
-    /// The second field is the change-lane retirement op the ledger owes, when
-    /// the refusal is that op's settlement: the parked repair must join it
-    /// rather than mint a second retirement of the same lane.
-    PurgeBlocked(Error, Option<crate::RetirementOp>),
+    /// The scope's change lane owes a bare purge mark (no retirement op: a
+    /// legacy deletion's or a reset's) and the store refused the delete; the
+    /// mark still stands, so the row is never handed out. A fault of this one
+    /// scope's rows: the ledger loaded, and it says nothing about the
+    /// account's other scopes. Nothing but a caller's retry settles it, so the
+    /// caller owes the scope a restart.
+    PurgeBlocked(Error),
+    /// A change-lane retirement the writer owns refused the read: one
+    /// registered and not yet resolved (admission, or the revision check
+    /// after the read), or an op the ledger owes whose settlement has not
+    /// landed (its store invalidation unconfirmed, refused or stalled, or the
+    /// ledger write settling it refused). The writer drives every one of these
+    /// to completion on its own (`drain_retirements` and its timed retry), and
+    /// every read and write of the lane stays gated until it does, so the
+    /// caller waits it out and reads again; it never restarts the scope over
+    /// it. A restart requested over a retirement in flight mints a second
+    /// retirement of the same lane and turns a resume into a re-download: an
+    /// enterprise user whose folder is merely being reset expects it to come
+    /// back where the reset leaves it, not twice.
+    Pending(Error),
     /// The change lane is settled and admitted, but a backfill-lane
     /// retirement of the scope is pending or owed and not yet settled, so the
     /// read cannot hand out the backfill generation a lineage begin needs.
@@ -108,9 +117,10 @@ pub(crate) enum ChangeRead {
 impl ChangeRead {
     pub(crate) fn into_error(self) -> Error {
         match self {
-            Self::PurgeBlocked(error, _) | Self::BackfillDeferred(error) | Self::Failed(error) => {
-                error
-            }
+            Self::PurgeBlocked(error)
+            | Self::Pending(error)
+            | Self::BackfillDeferred(error)
+            | Self::Failed(error) => error,
         }
     }
 }

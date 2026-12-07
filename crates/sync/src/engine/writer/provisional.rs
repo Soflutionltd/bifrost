@@ -634,7 +634,7 @@ impl Writer {
         // may then treat the change row as uncondemned.
         let change_admission = retirements
             .admit(&scope, &[PurgeLane::Change])
-            .map_err(|error| super::ChangeRead::PurgeBlocked(error, None))?;
+            .map_err(super::ChangeRead::Pending)?;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -646,9 +646,12 @@ impl Writer {
         // settled first (that lane only: a refused backfill delete must not
         // make this read, and with it attach, fail), and
         // a failure fails the read, as a store error, never as a verdict
-        // about the row. It is answered as `PurgeBlocked`: the ledger loaded
-        // and the refusal concerns this scope's rows, so attach can leave the
-        // folder to a parked retry instead of failing every other folder.
+        // about the row. The ledger loaded and the refusal concerns this
+        // scope's rows, so attach can leave the folder to a parked retry
+        // instead of failing every other folder. An owed retirement op is the
+        // writer's to finish (`Pending`); only a bare mark's refused delete
+        // needs the caller's restart (`PurgeBlocked`).
+        let owed = ledger.owed_retirement(&scope, PurgeLane::Change);
         if let Err(error) = super::reset::settle_purge(
             &account_id,
             &store,
@@ -660,10 +663,12 @@ impl Writer {
         )
         .await
         {
-            return Err(super::ChangeRead::PurgeBlocked(
-                purge_read_error(error),
-                ledger.owed_retirement(&scope, PurgeLane::Change),
-            ));
+            let error = purge_read_error(error);
+            return Err(if owed.is_some() {
+                super::ChangeRead::Pending(error)
+            } else {
+                super::ChangeRead::PurgeBlocked(error)
+            });
         }
         // The classified read also hands out backfill generation authority.
         // Replay an op before exposing that generation, while preserving the
@@ -673,7 +678,7 @@ impl Writer {
         let deferred = &|error: Error| match retirements.validate_by_lane(&scope, &change_admission)
         {
             Ok(_) => super::ChangeRead::BackfillDeferred(error),
-            Err(_) => super::ChangeRead::PurgeBlocked(Error::LaneRetirementPending, None),
+            Err(_) => super::ChangeRead::Pending(Error::LaneRetirementPending),
         };
         let backfill_admission = retirements
             .admit(&scope, &[PurgeLane::Backfill])
@@ -700,9 +705,7 @@ impl Writer {
             retirements
                 .validate_by_lane(&scope, &admission)
                 .map_err(|lane| match lane {
-                    PurgeLane::Change => {
-                        super::ChangeRead::PurgeBlocked(Error::LaneRetirementPending, None)
-                    }
+                    PurgeLane::Change => super::ChangeRead::Pending(Error::LaneRetirementPending),
                     _ => super::ChangeRead::BackfillDeferred(Error::LaneRetirementPending),
                 })?;
         let mut lane = result.map_err(super::ChangeRead::Failed)?;

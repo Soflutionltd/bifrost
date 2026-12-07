@@ -761,7 +761,11 @@ async fn re_establish_scope_inner(
         )
         .await;
         match purge {
-            PurgeEvidence::None => {}
+            // An unreadable stored row: the schema directive the result
+            // carries is dispatched below, under this repair's own rules.
+            // Parked as a deferral instead, it would meet the same row on
+            // every wake.
+            PurgeEvidence::None | PurgeEvidence::Unreadable => {}
             // This walk condemned the row it read and the purge committed:
             // a reader park after it resumes the walk's own row rather than
             // owing (or inheriting) another reset.
@@ -803,8 +807,10 @@ async fn re_establish_scope_inner(
                 }
                 return;
             }
-            // A lane retirement refused the read's authority. The row is not
-            // condemned by it: park the same repair this continuation would
+            // A lane retirement refused the read's authority (a backfill
+            // retirement, a change retirement the writer is finishing, or a
+            // stale lineage begin). The row is not condemned by it anew: an
+            // op the ledger owes keeps it gated until it lands. Park the same repair this continuation would
             // re-offer (an owed restart stays owed, a resume stays a resume;
             // after this call's own committed reset, a resume of the emptied
             // row) on the capacity recheck, spending no retry budget.

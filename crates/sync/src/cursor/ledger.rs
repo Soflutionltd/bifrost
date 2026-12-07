@@ -1348,8 +1348,18 @@ impl DebtLedger {
     /// that names a row the clear deleted. A barrier's `resume_from` is such a
     /// position, under rows that are gone and possibly in the old encoding, so
     /// it is dropped; the replacement walk refreshes it if it meets the wall
-    /// again. Owed purges, a deletion's or a restart's, are discharged by the
-    /// clear itself.
+    /// again. Bare owed purge marks, a deletion's or a reset's, are discharged
+    /// by the clear itself.
+    ///
+    /// Owed retirement ops are NOT, and must not be: an op whose
+    /// `invalidate_scope` is stalled or unconfirmed can still land after the
+    /// clear, and the store's per-lane high-water mark stops only a repeat of
+    /// an op already applied. Kept owed, the op keeps every read and write of
+    /// its lane gated until it confirms, so no replacement row exists for the
+    /// late invalidation to delete. (The attach-time discard of an unreadable
+    /// ledger writes a fresh ledger without them, but it runs under a new
+    /// attachment claim before this attachment submits anything, and an older
+    /// attachment's stalled call carries a fence the store then refuses.)
     pub(crate) fn forget_cleared_rows(&mut self) {
         for barrier in self.barriers.values_mut() {
             barrier.resume_from = None;

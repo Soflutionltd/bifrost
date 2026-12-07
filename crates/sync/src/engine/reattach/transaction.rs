@@ -522,6 +522,16 @@ pub(in crate::engine) async fn reattach_phased(
                     }
                     result = Err(Error::InventoryUndelivered);
                 }
+                // The stored row is unreadable. A replacement must not clear
+                // it (see `run_establish`), and failing the attempt spends
+                // the account's restart budget on a row no retry can read.
+                // Staged as a capacity wait like a deferral: the live resume
+                // that wakes for it after the cutover reads the row again
+                // under its own owner and escalates it to the schema clear on
+                // the incarnation then live, so no verdict outlives the read
+                // that made it. Two such scopes are one clear: the first
+                // wake's clear takes the other's park.
+                PurgeEvidence::Unreadable => result = Err(Error::InventoryUndelivered),
             }
             // A walk that reached no reader, or whose row awaits its purge, is
             // not a failed replacement: stage its obligation with the scope's
@@ -541,8 +551,10 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 if matches!(purge, PurgeEvidence::Failed(_)) {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
-                } else if matches!(purge, PurgeEvidence::Deferred { .. })
-                    && ctx.cursors.snapshot_registered(scope).is_none()
+                } else if matches!(
+                    purge,
+                    PurgeEvidence::Deferred { .. } | PurgeEvidence::Unreadable
+                ) && ctx.cursors.snapshot_registered(scope).is_none()
                 {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));
                 } else if let Some(existing) = ctx.cursors.snapshot_registered(scope) {

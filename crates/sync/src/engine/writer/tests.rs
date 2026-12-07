@@ -4700,7 +4700,7 @@ async fn a_classified_read_cannot_adopt_a_new_generation_after_retirement() {
 
     assert!(matches!(
         attempt.await.unwrap(),
-        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _))
+        Err(ChangeRead::Pending(Error::LaneRetirementPending))
     ));
     let blocked = crate::RetirementOp::new(fence, 2);
     retirements.register(&control, blocked, scopes, &lanes);
@@ -4708,7 +4708,7 @@ async fn a_classified_read_cannot_adopt_a_new_generation_after_retirement() {
         writer
             .get_change_cursor_classified(scope.clone(), None)
             .await,
-        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _))
+        Err(ChangeRead::Pending(Error::LaneRetirementPending))
     ));
     assert_eq!(
         store
@@ -4787,7 +4787,7 @@ async fn a_backfill_only_retirement_defers_the_classified_read_without_condemnin
     );
     assert!(matches!(
         writer.get_change_cursor_classified(scope, None).await,
-        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _))
+        Err(ChangeRead::Pending(Error::LaneRetirementPending))
     ));
     drop(writer);
     task.await.unwrap();

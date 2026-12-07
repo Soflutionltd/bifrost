@@ -685,6 +685,76 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
     }
 }
 
+/// What `run_establish` reports for its resume read's refusals. A change
+/// retirement the writer owns is waited out (a deferral, nothing condemned),
+/// a refused bare purge is owed, and an unreadable row is reported as such so
+/// a reattach can stage it rather than fail. Bites: before, a retirement in
+/// flight was reported as a failed purge, which parked a restart over it.
+#[tokio::test(start_paused = true)]
+async fn the_resume_read_refusals_report_their_own_evidence() {
+    use crate::engine::establish::PurgeEvidence;
+    use crate::engine::writer::ChangeRead;
+    let cases: [(fn() -> ChangeRead, PurgeEvidence); 3] = [
+        (
+            || ChangeRead::Pending(Error::LaneRetirementPending),
+            PurgeEvidence::Deferred { reset: false },
+        ),
+        (
+            || ChangeRead::PurgeBlocked(Error::CheckpointStore("refused".into())),
+            PurgeEvidence::Failed(None),
+        ),
+        (
+            || ChangeRead::Failed(Error::SchemaIncompatible),
+            PurgeEvidence::Unreadable,
+        ),
+    ];
+    for (answer, expected) in cases {
+        let account = Arc::new(account());
+        let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::clone(
+            &account,
+        )])))
+        .await;
+        let (writer_tx, mut writer_rx) = mpsc::channel(8);
+        let writer = WriterHandle::new(writer_tx);
+        let ctx = fixture.ctx(&writer);
+        let answering = tokio::spawn(async move {
+            let Some(WriterRequest::GetChangeCursorClassified { done, .. }) =
+                writer_rx.recv().await
+            else {
+                panic!("establishment starts with the classified read")
+            };
+            done.send(Err(answer())).expect("answer the read");
+            writer_rx
+        });
+        let mut pacing = RepairPacing::default();
+        let mut walk_fence = PendingCoverage::initial_fence();
+        let mut purge = PurgeEvidence::None;
+        let result = run_establish(
+            &fixture.id,
+            account.as_ref(),
+            SCOPE,
+            Arc::clone(&ctx.cursors),
+            &writer,
+            Arc::clone(&ctx.delivery),
+            &ctx.control,
+            Arc::clone(&ctx.coverage),
+            false,
+            &ctx.shutdown,
+            Some(crate::engine::writer::ReattachClaim::for_test(44)),
+            &ctx,
+            &mut pacing,
+            &mut walk_fence,
+            &mut purge,
+            crate::engine::establish::WalkPolicy::Walk,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(purge, expected);
+        let mut writer_rx = answering.await.expect("answering task");
+        assert!(writer_rx.try_recv().is_err(), "nothing was reset");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn unreadable_stored_envelope_returns_error_without_reset_request() {
     let account = Arc::new(account());
@@ -1981,6 +2051,46 @@ async fn a_scoped_establishment_escalates_schema_failure_without_scope_retries()
     );
     assert!(ctx.cursors.snapshot(&SCOPE).is_some());
     drop(lock);
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// A folder the first account never discovered, whose stored row is
+/// unreadable, does not fail a reattach that discovers it: the replacement
+/// cuts over, and the live resume staged for the folder reads the row again
+/// and runs the account schema clear. Bites: answered as a failed
+/// establishment, the reattach fails and the clear never runs.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_row_found_by_a_reattach_reaches_the_schema_clear() {
+    let mut unreadable = common::cursor_for(&SCOPE, b"unreadable");
+    unreadable.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![
+            Arc::new(account()),
+            Arc::new(common::StubAccount::new(vec![SCOPE])),
+        ])),
+        crate::EngineConfig::default(),
+        [unreadable],
+    )
+    .await;
+    let _consumer = fixture
+        .engine
+        .account_changes_stream(&fixture.id)
+        .expect("subscribe");
+    fixture
+        .engine
+        .reattach(&fixture.id)
+        .await
+        .expect("the replacement cuts over");
+    assert_eq!(
+        fixture.slot.deferred_schema_reset.completed(),
+        ResetCount::for_test(0)
+    );
+    step(31).await;
+    assert_eq!(
+        fixture.slot.deferred_schema_reset.completed(),
+        ResetCount::for_test(1)
+    );
+    assert!(fixture.slot.cursors.snapshot(&SCOPE).is_some());
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 

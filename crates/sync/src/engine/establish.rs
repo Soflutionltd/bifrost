@@ -32,9 +32,20 @@ pub(super) async fn finish_classified_restart(
     // The classified read settles the change lane before it looks at the
     // backfill lane, so `BackfillDeferred` proves this restart's change
     // retirement settled: an unsettled backfill retirement must not report
-    // the restart as failed and condemn the row a second time.
+    // the restart as failed and condemn the row a second time. A row that
+    // fails to decode is read only after both settles, so it proves the same:
+    // the restart was served, and the unreadable row is the caller's next
+    // read's to classify (scoped recovery escalates it to the account schema
+    // clear). Read as a failed purge, it parked a restart that met the same
+    // row on every wake and never reached schema recovery. Only that exact
+    // value: a ledger fault is never answered as `SchemaIncompatible`
+    // (`purge_read_error`), and a lost writer answers `ShuttingDown`.
     let settled = |read: Result<crate::ChangeLaneRead, super::writer::ChangeRead>| match read {
-        Ok(_) | Err(super::writer::ChangeRead::BackfillDeferred(_)) => Ok(()),
+        Ok(_)
+        | Err(
+            super::writer::ChangeRead::BackfillDeferred(_)
+            | super::writer::ChangeRead::Failed(Error::SchemaIncompatible),
+        ) => Ok(()),
         Err(read) => Err(read.into_error()),
     };
     let result = settled(
@@ -423,21 +434,32 @@ pub(in crate::engine) async fn run_establish(
             // retries the purge, instead of failing every other folder (a
             // reattach would otherwise fail the replacement and spend the
             // account's restart budget). The standing rule for initial attach.
-            Err(crate::engine::writer::ChangeRead::PurgeBlocked(error, op)) => {
-                *purge = PurgeEvidence::Failed(op);
+            Err(crate::engine::writer::ChangeRead::PurgeBlocked(error)) => {
+                *purge = PurgeEvidence::Failed(None);
                 return Err(error);
             }
-            // Only an unsettled backfill retirement refused the read. No
-            // verdict about the change row: the caller parks a retry without
-            // condemning it.
-            Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
+            // Only an unsettled backfill retirement refused the read, or a
+            // change retirement the writer owns and finishes on its own. No
+            // new verdict about the change row: the caller parks a retry of
+            // the same repair without condemning it. An op the ledger owes
+            // keeps every read of the row gated until it lands, so the retry
+            // reads the emptied lane; a restart parked over it instead minted
+            // a second retirement of the lane and re-walked a folder whose
+            // repair only had to wait.
+            Err(
+                crate::engine::writer::ChangeRead::BackfillDeferred(error)
+                | crate::engine::writer::ChangeRead::Pending(error),
+            ) => {
                 *purge = PurgeEvidence::Deferred { reset: false };
                 return Err(error);
             }
             // A replacement can still abort. Never clear an unreadable stored
             // row here: consumer acknowledgements may have advanced the live
             // account, and provisional-row rollback cannot restore that state.
+            // `Unreadable` lets a reattach stage the scope for a live scoped
+            // resume, which reads the row again and escalates it there.
             Err(crate::engine::writer::ChangeRead::Failed(Error::SchemaIncompatible)) => {
+                *purge = PurgeEvidence::Unreadable;
                 return Err(Error::Account(crate::engine_errors::cursor_decode_failure(
                     bifrost_types::AccountOperation::EstablishCursor,
                 )));
@@ -455,7 +477,10 @@ pub(in crate::engine) async fn run_establish(
                 bifrost_types::AccountOperation::EstablishCursor,
                 &scope,
             )
-            .map_err(Error::Account)?;
+            .map_err(|error| {
+                *purge = PurgeEvidence::Unreadable;
+                Error::Account(error)
+            })?;
             // A row written under another native selection the slot key
             // survived (attach's `establish_one` and a reattach cutover check
             // the same). Attach and reattach leave a scope whose read was
@@ -483,14 +508,19 @@ pub(in crate::engine) async fn run_establish(
                     // Classified as the first read is, keeping the committed
                     // reset: a deferral resumes the emptied row rather than
                     // owing the served restart again.
-                    Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
+                    Err(
+                        crate::engine::writer::ChangeRead::BackfillDeferred(error)
+                        | crate::engine::writer::ChangeRead::Pending(error),
+                    ) => {
                         *purge = PurgeEvidence::Deferred { reset: true };
                         return Err(error);
                     }
-                    Err(crate::engine::writer::ChangeRead::PurgeBlocked(error, op)) => {
-                        *purge = PurgeEvidence::Failed(op);
+                    Err(crate::engine::writer::ChangeRead::PurgeBlocked(error)) => {
+                        *purge = PurgeEvidence::Failed(None);
                         return Err(error);
                     }
+                    // The committed reset stays the evidence (only the live
+                    // path reaches here, and it escalates the error itself).
                     Err(crate::engine::writer::ChangeRead::Failed(Error::SchemaIncompatible)) => {
                         return Err(Error::Account(crate::engine_errors::cursor_decode_failure(
                             bifrost_types::AccountOperation::EstablishCursor,
@@ -792,6 +822,19 @@ pub(in crate::engine) enum PurgeEvidence {
     /// own restart reset committed first: the deferred row is then the
     /// emptied one, the condemnation is served, and the retry resumes.
     Deferred { reset: bool },
+    /// The scope's stored row is unreadable (it failed to decode, or its
+    /// envelope is outside the migration window); the call answers the
+    /// schema directive. Set only for this durable-row evidence, never for a
+    /// provider's own establishment error, so a reattach can tell the two
+    /// apart: it stages such a scope as a capacity wait instead of failing
+    /// the replacement, and the live resume that wakes for it reads the row
+    /// again and escalates it to the account schema clear on the live
+    /// incarnation. Failing the replacement instead spent the account's
+    /// restart budget on a row no retry could read, and paused an enterprise
+    /// user's whole account over one folder an earlier attach never
+    /// discovered. Scoped recovery reads it as no purge evidence: its own
+    /// dispatch of the error escalates.
+    Unreadable,
 }
 
 impl PurgeEvidence {

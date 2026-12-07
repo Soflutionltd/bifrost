@@ -32,6 +32,17 @@ fn log_backfill_deferred(account_id: &AccountId, scope: &CursorScope, error: &Er
     );
 }
 
+fn log_change_pending(account_id: &AccountId, scope: &CursorScope, error: &Error) {
+    tracing::warn!(
+        target: "bifrost.sync.attach",
+        account = ?account_id,
+        scope = ?scope,
+        error = %error,
+        "a change-lane retirement of this scope is still being settled; \
+         the scope is resumed later, the account attaches"
+    );
+}
+
 /// Owns pre-installation cleanup even when the caller drops attach. Keep the
 /// lifecycle reservation through bounded writer drain and account close. A retained
 /// sender must not prevent the user from attaching this account again forever.
@@ -556,6 +567,12 @@ impl SyncEngine {
         // handed to a parked wake once the slot exists, but the wake is a
         // `Resume`: their change row is not condemned.
         let mut deferred: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
+        // The deferred scopes whose CHANGE lane a writer-owned retirement
+        // refused. Their receipts are not adopted: adoption is fenced on that
+        // lane, and an owed op may condemn the row it would adopt into, so the
+        // receipts are sorted with every unestablished scope's instead.
+        let mut change_pending: std::collections::HashSet<CursorScope> =
+            std::collections::HashSet::new();
         for scope in &scopes {
             match writer
                 .get_change_cursor_classified(scope.clone(), None)
@@ -575,7 +592,7 @@ impl SyncEngine {
                     }
                     stored.insert(scope.clone(), lane);
                 }
-                Err(ChangeRead::PurgeBlocked(error, op)) => {
+                Err(ChangeRead::PurgeBlocked(error)) => {
                     tracing::warn!(
                         target: "bifrost.sync.attach",
                         account = ?account_id,
@@ -584,10 +601,18 @@ impl SyncEngine {
                         "the store refuses an owed purge of this scope's change row; \
                          the scope is retried later, the account attaches"
                     );
-                    blocked.insert(scope.clone(), (cursors.lifecycle_epoch(scope), op));
+                    blocked.insert(scope.clone(), (cursors.lifecycle_epoch(scope), None));
                 }
                 // An unsettled backfill retirement says nothing about the
-                // change row: retry the folder later, without condemning it.
+                // change row, and a change retirement the writer owns (a
+                // restored op being replayed, say) is finished by the writer
+                // and keeps the row gated until then: retry the folder later
+                // as a resume, without condemning it or minting a restart.
+                Err(ChangeRead::Pending(error)) => {
+                    log_change_pending(&account_id, scope, &error);
+                    deferred.insert(scope.clone(), cursors.lifecycle_epoch(scope));
+                    change_pending.insert(scope.clone());
+                }
                 Err(ChangeRead::BackfillDeferred(error)) => {
                     log_backfill_deferred(&account_id, scope, &error);
                     deferred.insert(scope.clone(), cursors.lifecycle_epoch(scope));
@@ -612,12 +637,16 @@ impl SyncEngine {
             );
             writer.reset_account_for_schema_recovery().await?;
             stored.clear();
-            // The committed clear deleted every row and forgot every owed
-            // purge, so nothing is blocked any more.
+            // The committed clear deleted every row and forgot every bare
+            // purge mark, so nothing is blocked any more.
             blocked.clear();
-            // A backfill retirement can survive the clear; the reread below
-            // finds out, so a deferral is decided again on the cleared rows.
+            // An owed retirement op survives the clear on purpose
+            // (`DebtLedger::forget_cleared_rows`): it keeps a stalled
+            // invalidation from landing on a replacement row. So a backfill
+            // or change retirement can still refuse; the reread below finds
+            // out, and a deferral is decided again on the cleared rows.
             deferred.clear();
+            change_pending.clear();
         }
         // The consumer's saved change receipts, by scope. Adopted per scope
         // before its establishment reads the row, so the establishment, the
@@ -637,11 +666,13 @@ impl SyncEngine {
         for scope in scopes.clone() {
             // A purge-blocked scope's row is condemned: nothing descends from
             // it, so its receipts are only sorted, below.
-            if blocked.contains_key(&scope) {
+            if blocked.contains_key(&scope) || change_pending.contains(&scope) {
                 continue;
             }
-            // A reread refused only by an unsettled backfill retirement defers
-            // the scope like preflight does, rather than failing the attach.
+            // A reread refused by an unsettled backfill retirement or a
+            // writer-owned change retirement defers the scope like preflight
+            // does, and a refused bare purge blocks it, rather than failing
+            // the attach.
             let lane = if deferred.contains_key(&scope) {
                 None
             } else {
@@ -658,6 +689,15 @@ impl SyncEngine {
                             log_backfill_deferred(&account_id, &scope, &error);
                             deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
                             None
+                        }
+                        Err(ChangeRead::Pending(error)) => {
+                            log_change_pending(&account_id, &scope, &error);
+                            deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                            continue;
+                        }
+                        Err(ChangeRead::PurgeBlocked(_)) => {
+                            blocked.insert(scope.clone(), (cursors.lifecycle_epoch(&scope), None));
+                            continue;
                         }
                         Err(read) => return Err(read.into_error()),
                     },
@@ -709,6 +749,15 @@ impl SyncEngine {
                     Err(ChangeRead::BackfillDeferred(error)) => {
                         log_backfill_deferred(&account_id, &scope, &error);
                         deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                        continue;
+                    }
+                    Err(ChangeRead::Pending(error)) => {
+                        log_change_pending(&account_id, &scope, &error);
+                        deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                        continue;
+                    }
+                    Err(ChangeRead::PurgeBlocked(_)) => {
+                        blocked.insert(scope.clone(), (cursors.lifecycle_epoch(&scope), None));
                         continue;
                     }
                     Err(read) => return Err(read.into_error()),
@@ -1293,10 +1342,16 @@ impl SyncEngine {
                 .await
             {
                 Ok(lane) => lane,
-                // The restart committed; only the backfill lane holds the
-                // walk back, so the parked resume walks the emptied row.
-                Err(ChangeRead::BackfillDeferred(_)) => {
+                // The restart committed; only a backfill retirement or a
+                // writer-owned change retirement holds the walk back, so the
+                // parked resume walks the emptied row. A refused bare purge
+                // blocks this scope alone. Either one failed every folder of
+                // the attach before.
+                Err(ChangeRead::BackfillDeferred(_) | ChangeRead::Pending(_)) => {
                     return Ok(Established::BackfillDeferred(epoch));
+                }
+                Err(ChangeRead::PurgeBlocked(_)) => {
+                    return Ok(Established::PurgeBlocked(epoch, None));
                 }
                 Err(read) => return Err(read.into_error()),
             };
@@ -1365,8 +1420,12 @@ impl SyncEngine {
                             .await
                         {
                             Ok(lane) => lane,
-                            Err(ChangeRead::BackfillDeferred(_)) => {
+                            // Classified as the reread after a selection reset.
+                            Err(ChangeRead::BackfillDeferred(_) | ChangeRead::Pending(_)) => {
                                 return Ok(Established::BackfillDeferred(epoch));
+                            }
+                            Err(ChangeRead::PurgeBlocked(_)) => {
+                                return Ok(Established::PurgeBlocked(epoch, None));
                             }
                             Err(read) => return Err(read.into_error()),
                         };
@@ -1832,13 +1891,13 @@ async fn walk_deferred_item(
                         inventory.kind = kind;
                         reread = false;
                     }
-                    found @ (Reread::Listener | Reread::Invalidated) => {
+                    found @ (Reread::Listener | Reread::Unreadable | Reread::Invalidated) => {
                         drop(owner_guard);
                         let request = SupervisorRequest::EstablishIfAbsent {
                             scope,
                             epoch: inventory.epoch,
                             generation: Some(provenance),
-                            repair: if matches!(found, Reread::Listener) {
+                            repair: if matches!(found, Reread::Listener | Reread::Unreadable) {
                                 super::recovery::ScopeRepair::Resume
                             } else {
                                 super::recovery::ScopeRepair::Restart
@@ -2252,6 +2311,13 @@ enum Reread {
     /// A restart requested over it carried no fence and could condemn the
     /// scope again for a retirement already in flight.
     Pending,
+    /// The stored row is unreadable. Handed to the listener as a `Resume`,
+    /// exactly as `Listener` is: its scoped establishment reads the row again
+    /// under the reopen lock and the scope's owner and escalates it to the
+    /// account schema clear on the incarnation then live, so no verdict
+    /// travels with the request. Retried here instead, the item backed off on
+    /// the same row forever and the clear never ran.
+    Unreadable,
     /// The read failed; try again later.
     Failed,
 }
@@ -2273,15 +2339,29 @@ async fn reread_deferred(
         // A retirement in flight: nothing to condemn again. (An owed restart
         // of this item's own is caught by the walk loop's `owes_purge` check
         // once the read succeeds.)
-        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _)) => return Reread::Pending,
-        // A condemned row whose purge the store refuses: a restart owns the
-        // scope.
-        Err(ChangeRead::PurgeBlocked(..)) => return Reread::Invalidated,
+        Err(ChangeRead::Pending(_)) => return Reread::Pending,
+        // A condemned row whose bare purge the store refuses: a restart owns
+        // the scope.
+        Err(ChangeRead::PurgeBlocked(_)) => return Reread::Invalidated,
         // Only an unsettled backfill retirement refused the read: the row is
         // not condemned, so retry the walk later rather than restart it.
         Err(ChangeRead::BackfillDeferred(_)) => return Reread::Failed,
+        Err(ChangeRead::Failed(Error::SchemaIncompatible)) => return Reread::Unreadable,
         Err(ChangeRead::Failed(_)) => return Reread::Failed,
     };
+    // A row outside the migration window is as unreadable as one that failed
+    // to decode, and must not reach the provider's inventory hooks.
+    if lane.checkpoint.as_ref().is_some_and(|cursor| {
+        crate::engine_errors::classify_envelope(
+            cursor,
+            crate::engine_errors::CursorOrigin::Stored,
+            bifrost_types::AccountOperation::EstablishCursor,
+            scope,
+        )
+        .is_err()
+    }) {
+        return Reread::Unreadable;
+    }
     let generations = lane.generations();
     let (kind, reason) = match lane.checkpoint {
         None => (
@@ -2434,6 +2514,46 @@ mod tests {
         .expect("reservation released after the writer exits");
         assert!(abort.is_finished(), "writer exited before the release");
         drop(sender);
+    }
+
+    /// A deferred-inventory retry that rereads an unreadable row hands the
+    /// scope to the listener's live resume, which escalates it, instead of
+    /// backing off on the same row forever. Bites: the reread answered
+    /// `Failed` and the item requeued on its backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_deferred_reread_of_an_unreadable_row_goes_to_the_listener() {
+        let scope = CursorScope::Folder(bifrost_types::FolderId("hidden".into()));
+        let store = Arc::new(crate::InMemoryCheckpointStore::new());
+        let id = AccountId("reread-unreadable".into());
+        let fence = store.claim_attachment(&id).await.expect("seed ownership");
+        let mut invalid = common::cursor_for(&scope, b"legacy");
+        invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+        store
+            .put_change_cursor(&id, fence, invalid)
+            .await
+            .expect("seed unreadable row");
+        let engine =
+            SyncEngine::builder(Arc::clone(&store) as Arc<crate::cursor::DynCheckpointStore>)
+                .build()
+                .expect("engine");
+        let account = Arc::new(common::StubAccount::new(vec![]));
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(common::StubFactory::queue(vec![Arc::clone(&account)])),
+            )
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        let reread = reread_deferred(
+            account.as_ref(),
+            &slot,
+            &scope,
+            slot.coverage.scope_fence(&scope),
+        )
+        .await;
+        assert!(matches!(reread, Reread::Unreadable));
+        engine.detach(&id).await.expect("detach");
     }
 
     /// Records, when dropped, whether the account id was still reserved.

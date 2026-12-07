@@ -2315,7 +2315,8 @@ the numbered queues, checkpoints and walks intact.
   apart from an unloadable ledger or a failed row read, which still fail the
   attach. A blocked scope stays discovered but is left out of initial
   establishment and the deferred inventory (as is a scope whose retired-lineage
-  reset is refused in `establish_one`), and once the slot exists it gets a
+  reset is refused in `establish_one`, or whose establishment reread meets a
+  refused bare purge), and once the slot exists it gets a
   restart parked on the capacity recheck at the epoch preflight read
   (`DeferredScopeRepairs::owe_purge`). Its wake runs `establish_if_absent`,
   whose read retries the settle and re-parks on another refusal, so the
@@ -2331,6 +2332,32 @@ the numbered queues, checkpoints and walks intact.
   replacement and spending the account's restart budget, and a scoped recovery
   owes the purge as a parked restart. Pinned by
   `a_refused_purge_at_a_reattach_stages_only_its_own_folder`.
+  `PurgeBlocked` is only a bare purge mark (no retirement op) whose delete the
+  store refused: nothing but a caller's retry settles it. A refusal by a
+  change retirement the writer owns is `ChangeRead::Pending`: one registered
+  and not yet resolved, or an op the ledger owes whose invalidation is
+  unconfirmed, refused or stalled, or whose settling ledger write was refused.
+  The writer drives each to completion itself and keeps the lane gated until
+  then, so every reader waits it out as a deferral, never a restart: attach
+  (preflight and every establishment reread) parks a `Resume` and skips
+  adopting the scope's saved receipts, which are sorted with every
+  unestablished scope's; `run_establish` reports `PurgeEvidence::Deferred`;
+  the deferred-inventory reread requeues. A restart over it minted a second
+  retirement of the lane, turned a resume into a re-download, and at an
+  attach establishment reread failed the whole attach. Pinned by
+  `the_resume_read_refusals_report_their_own_evidence`.
+  An unreadable stored row met outside preflight reaches the schema clear
+  through a live scoped establishment, which reads the row under the reopen
+  lock and the scope's owner and dispatches the decode failure: a
+  deferred-inventory reread hands the scope to the listener as a `Resume`
+  (`Reread::Unreadable`), and a reattach, which must not clear inside a
+  replacement, stages it as a capacity wait (`PurgeEvidence::Unreadable`, set
+  only for durable-row evidence) rather than failing the replacement and
+  pausing the account. No verdict travels with either handoff. A classified
+  restart counts a decode failure of its follow-up read as its change
+  retirement settled, as it counts `BackfillDeferred`. Pinned by
+  `an_unreadable_row_found_by_a_reattach_reaches_the_schema_clear` and
+  `a_deferred_reread_of_an_unreadable_row_goes_to_the_listener`.
   The classified read admits and settles the change lane before it looks at
   the backfill lane. A refusal charged to the backfill lane alone (a pending
   backfill retirement at admission or at the final revision check, or a
@@ -2375,9 +2402,9 @@ the numbered queues, checkpoints and walks intact.
   capacity recheck to read its lane again. Read as a lost walk it restarted
   the scope (condemning the row) or left a scoped repair with nothing parked.
   That reread, and every deferred-inventory reread, treats a change
-  retirement still awaiting confirmation (`PurgeBlocked(LaneRetirementPending)`)
-  as a wait, not a restart: the writer finishes the op on its own, and a
-  restart requested over it carried no fence. Pinned by
+  retirement the writer owns (`ChangeRead::Pending`) as a wait, not a
+  restart: the writer finishes the op on its own, and a restart requested
+  over it carried no fence. Pinned by
   `ckpt_fusion_deleting_begin_compares_both_classified_lanes`.
   Preflight takes its schema verdict from the raw rows of every discovered
   scope before any classified read (`WriterHandle::inspect_change_rows`: no
@@ -2389,7 +2416,13 @@ the numbered queues, checkpoints and walks intact.
   row clears the account before the classified reads run; a row that cannot
   be fetched fails the attach like any failed preflight read. Runtime
   classified reads still purge a condemned row unread: account-wide schema
-  detection is preflight's. Pinned by
+  detection is preflight's, over the rows of discovered scopes. Accepted
+  limit: an undiscovered folder holding the account's only unreadable change
+  row behind a restored retirement has it deleted unjudged, and a sibling's
+  surviving backfill completion marker then never yields a decode failure.
+  Closing it needs a verdict made atomically with the deletion at the store
+  or a durable format signal; a read before the asynchronous delete leaves
+  the same race. Pinned by
   `an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_attach`
   and `an_unreadable_condemned_row_still_clears_the_account_at_attach`.
   A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
