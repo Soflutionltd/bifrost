@@ -184,6 +184,15 @@ Push streams also drain: the provider owns session cleanup and its terminal
 not a background task or a guarantee that a stalled provider finishes.
 Provider shutdown guards remain active inside these admitted streams.
 
+This is the gate's policy, not a promise that every consumer drains. The sync
+engine, as consumer, stops polling a bulk campaign's stream when its own detach
+shutdown fires, before `close()` is reached: it keeps the verdicts already
+consumed, reports unanswered handed-off targets `Unconfirmed` and untouched
+ones `Unsent`, and records `Error::ShuttingDown` (`reference/sync.md`). A user
+removing an account expects its mutations to stop, not the engine to keep
+advancing the campaign to collect verdicts. Provider work already underway may
+still finish on the server.
+
 ## Account trait tiers
 
 The trait is intentionally broad. Its methods group by independent lane as

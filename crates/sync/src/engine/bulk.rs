@@ -469,6 +469,14 @@ impl SyncEngine {
                 }
             };
             // Accounting stays in the campaign; the driver owns stream lifetime.
+            // When attachment shutdown wins, stop driving the stream rather
+            // than drain it: polling on would also feed the provider further
+            // targets, and a user removing an account expects its mutations
+            // to stop, not detach to keep advancing the campaign to collect
+            // verdicts. `ClosingAccount` lets a consumer drain a bulk stream
+            // after close; this consumer deliberately does not. Verdicts
+            // already consumed stay; unanswered handoffs report unconfirmed.
+            // Provider work already underway may still finish on the server.
             'submission: loop {
                 let event = tokio::select! {
                     () = slot.shutdown.cancelled() => { campaign.fail(Error::ShuttingDown); break; },
