@@ -724,15 +724,18 @@ pub(super) fn recurrence_from_jmap(
     // on the series clock already, the shared key as written.
     //
     // Whether a midnight key is a date or a date-time follows the series'
-    // all-day mode, and a split-off row carries only its own. Its own is
-    // used: an all-day series instance split off and still all-day is the
-    // common case, and dropping every midnight key (the series mode being
-    // unproven) would leave that row unmatched and the day shown twice.
-    // Accepted limit, recorded in reference/types.md: a split-off whose
-    // all-day mode differs from its series' and whose key is midnight gets
-    // the other key type. `recurrenceIdTimeZone` does not settle it (a zoned
-    // series may be all-day); only the base event's `showWithoutTime` does,
-    // and the projection does not fetch it.
+    // all-day mode, and a split-off row carries only its own. The series
+    // mode cannot be looked up: draft-26 s1.4.1 lets same-`uid` objects share
+    // an account only when each has a distinct non-null `recurrenceId`, so a
+    // stored split-off never has its base in the account (with the base
+    // present, the edit is a patched override, typed by the base's mode in
+    // `occurrence_from_patch`). Sibling split-offs describe only their own
+    // mode, and `recurrenceIdTimeZone` only the clock (a zoned series may be
+    // all-day). The row's mode is the fallback: an all-day instance split off
+    // and still all-day is the common case, and dropping every midnight key
+    // would leave that row unmatched and the day shown twice. Accepted limit,
+    // recorded in reference/types.md: a split-off whose all-day mode differs
+    // from its series' and whose key is midnight gets the other key type.
     let recurrence_id = event
         .recurrence_id()
         .and_then(|key| shared_key(key, is_all_day));

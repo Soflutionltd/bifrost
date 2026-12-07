@@ -1283,13 +1283,17 @@ returns expanded rows and never a master, and nothing on an EXCEPTION row names
 its series' zone. An exception is keyed on its own `StartTimeZone`, which is the
 series zone unless the exception was moved to another zone; for that rare
 exception the key is on the exception's clock, not the series'. A second: a
-JMAP split-off instance carries only its own `showWithoutTime`, and a midnight
-`recurrenceId` is typed by it (a date when the row is all-day), so a split-off
-whose all-day mode differs from its series' gets the other key type than the
-master's slot; `recurrenceIdTimeZone` does not settle the series mode, and the
-projection does not fetch the base event. Dropping every midnight key instead
-would unmatch the common all-day split-off. A consumer expanding `rrule` must match generated slots against keys
-on the same clock. The module also owns the strict RFC 5545 duration split
+stored JMAP split-off's midnight `recurrenceId` is typed by the row's own
+`showWithoutTime` (a date when the row is all-day), so a split-off whose
+all-day mode differs from its series' gets the other key type than the series
+slot. The series mode is not recoverable: JMAP Calendars draft-26 section 1.4.1
+lets same-`uid` objects share an account only when each has a distinct non-null
+`recurrenceId`, so a stored split-off never has its base in the account (with
+the base present, the edit is a patched override, typed by the base's mode).
+Sibling split-offs each describe their own mode, and `recurrenceIdTimeZone`
+supplies only the clock. Dropping every midnight key instead would unmatch the
+common all-day split-off. A consumer expanding `rrule` must match generated
+slots against keys on the same clock. The module also owns the strict RFC 5545 duration split
 (`RfcDuration`: nominal days, exact time, a canonical `Display`) and
 `zoned_end`, which counts days from the RESOLVED start. Zone lookup and
 content-line tokenising stay with the provider. A provider that replaces a
