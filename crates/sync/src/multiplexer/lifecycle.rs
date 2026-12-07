@@ -138,6 +138,7 @@ impl LifecycleWorker {
                             bifrost_types::ScopeLifecycleEvent::Polled => continue,
                             bifrost_types::ScopeLifecycleEvent::Lifecycle(lc) => lc,
                             bifrost_types::ScopeLifecycleEvent::Terminated(err) => {
+                                let observed_reset = reopen.observed_lifecycle_reset();
                                 let delay = backoff.record_failure(crate::backoff::jitter_seed());
                                 failure_delay = Some(delay);
                                 let policy = lifecycle_termination(&err);
@@ -154,15 +155,7 @@ impl LifecycleWorker {
                                         // carries its failure count across
                                         // generations to pace persistent faults.
                                         if reopen
-                                            .send(ReopenRequest::Recovery {
-                                                scope: None,
-                                                error: err,
-                                                // The incarnation whose stream
-                                                // this is: a request queued past
-                                                // a reattach must not restart
-                                                // the replacement.
-                                                stamp: Stamp::Incarnation(acc.generation()),
-                                            })
+                                            .send_lifecycle_recovery(err, acc.generation(), observed_reset)
                                             .await
                                             .is_err()
                                         {
@@ -321,7 +314,7 @@ pub(super) fn lifecycle_termination(error: &AccountError) -> LifecycleTerminatio
 }
 
 /// Apply one `ScopeLifecycle` transition to the live registry, the poll
-/// tokens, and the engine's reopen channel.
+/// tokens, and the engine's lifecycle inbox.
 ///
 /// `Created` asks the engine (`ReopenRequest::ScopeCreated`) to establish the
 /// new scope's cursor unless it is already registered. `Deleted` marks the
@@ -332,9 +325,8 @@ pub(super) fn lifecycle_termination(error: &AccountError) -> LifecycleTerminatio
 /// new one using shapes read before deletion. A stable id only runs the
 /// create half.
 ///
-/// Its reopen sends select no shutdown arm: the lifecycle reader that calls
-/// it is aborted by an abort-on-drop guard in `Multiplexer::run`, which is
-/// what frees a send parked on a full channel.
+/// Attached readers hand transitions to the slot inbox without a capacity
+/// wait. Standalone readers still send to the consumer's reopen channel.
 pub(super) async fn apply_lifecycle_transition(
     cursors: &CursorRegistry,
     control: &SyncControl,
@@ -357,7 +349,7 @@ pub(super) async fn apply_lifecycle_transition(
         // one the membership index does not already name below is routed to
         // the listener too, cursor or not:
         // - with no cursor, its repair may be parked under a pause or still
-        //   queued on the listener's channel ahead of this request; the
+        //   queued in the lifecycle inbox ahead of this request; the
         //   listener's `ScopeDeleted` arm unparks the one and retires the
         //   cursor the other establishes, both before purging;
         // - with a cursor missing from the membership index (a membership
@@ -412,7 +404,7 @@ pub(super) async fn apply_lifecycle_transition(
             // then failed. Nor is it fenced by account generation: it states
             // a fact about the server (the folder exists), and the
             // replacement's discovery may have run before the folder was
-            // created. Deletion is ordered by the channel itself: a later
+            // created. Deletion is ordered by the lifecycle FIFO: a later
             // `Deleted` queues its `ScopeDeleted` behind this request, having
             // marked it pending first, so the listener declines this request
             // while that deletion is unhandled, and reads the lifecycle epoch
@@ -420,7 +412,7 @@ pub(super) async fn apply_lifecycle_transition(
             // epoch read here would predate the listener's own bump for a
             // deletion queued ahead, and revoke a folder deleted and then
             // created again.
-            let _ = reopen_tx.send(ReopenRequest::ScopeCreated { scope }).await;
+            let _ = reopen_tx.send_creation(scope).await;
         }
     }
 

@@ -72,7 +72,7 @@ SyncEngine
     Ack writer task         -> AckRequest -> CheckpointStore
     Control applier task    -> priority / bandwidth-cap watchers
     Bandwidth feed (optional) -> BandwidthMeter -> control atomic
-    Reopen listener         -> SupervisorRequest -> recovery / lifecycle / parked arms
+    Reopen listener         -> worker queue + slot lifecycle inbox -> serial dispatch
     Mutation campaigns      -> bulk_set_flags retry loop
   Shared:
     Scheduler (four-lane: Foreground / Normal / Background / Bulk)
@@ -529,21 +529,20 @@ admission, lease or activity, so it never blocks a pause from draining. The
 per-scope poll task's engine-directive send selects shutdown the same way: poll
 tasks are not detach workers and nothing holds their handles, so a parked send
 would otherwise outlive detach. It does not select the per-scope token, because
-the directive may be account-wide. The lifecycle reader's reopen sends select
-nothing; an abort-on-drop guard in the multiplexer aborts the reader whenever
-the multiplexer task ends, by its shutdown tail or by detach aborting it. A
-deletion retires every scope it names locally (cursor, fence, epoch, poll
-token) before its first `ScopeDeleted` send, so a send waiting on a saturated
-channel does not leave a later scope of the same deletion with its original
-cursor (pinned by `a_deletion_retires_every_scope_before_a_send_can_wait`).
+the directive may be account-wide. The attached lifecycle reader hands work
+to the slot's inbox without waiting for the listener. A deletion retires every scope it names locally (cursor, fence,
+epoch, poll token) before enqueueing supervisor bookkeeping. The user's view
+can therefore drop a deleted folder even while the checkpoint store is
+stalled. The multiplexer aborts the reader when it exits. Standalone
+multiplexers still send to the consumer's channel after retiring every scope
+in the event.
 Work already queued ahead of the deletion cannot tell from the epoch whether
 it is handled, so the reader also marks each deletion pending before it bumps
 any epoch (`PendingDeletions` in `multiplexer/deletions.rs`). The mark travels
 inside the engine-private `SupervisorRequest::Deletion` envelope and is
 released by the listener under the reopen lock after it retires obsolete
-topology, or dropped with the request when the send is refused or cancelled. A reattach
-never cancels a send already under way: the reader notices a new generation
-only when it next pulls its stream. Before the first send, the reader
+topology, or dropped when the inbox closes at shutdown. A reattach leaves
+already queued entries in place. Before enqueueing deletions, the reader
 registers one retirement op for all affected scopes and both lanes, removes
 their durable snapshots, and starts a detached attempt to invalidate those
 lanes in the store; the reader does not wait for it, so a store that never
@@ -1106,9 +1105,7 @@ A `restart_account` dispatch holds the listener through its retry budget and
 then pauses with operator attention, which is the retry-then-error a user
 expects. What remains visible is tracked as separate defects: a committed
 reconnect whose tail stalls does not answer its caller although `Replaced` is
-published; and a listener stuck long enough fills its staging and
-channel, blocking the lifecycle reader before later deletions reach their
-writer-free first retirement.
+published.
 
 The provider steps a reopen waits on under the lock are bounded, each by its own
 `reopen_step_timeout` (default two minutes): the replacement's
@@ -2542,7 +2539,7 @@ the numbered queues, checkpoints and walks intact.
   lifecycle epoch under the reopen lock when it handles the request: a
   reattach whose discovery ran while the request was queued may already have
   established it on the replacement, and a restart would delete that healthy
-  cursor. Deletion is ordered by the channel, and an epoch read by the
+  cursor. Deletion is ordered by the lifecycle inbox, and an epoch read by the
   multiplexer would predate the listener's own bump for a deletion queued
   ahead, revoking a folder deleted and created again; a deletion queued
   behind the create is marked pending before the reader retires the scope,
@@ -2561,9 +2558,10 @@ the numbered queues, checkpoints and walks intact.
   deletion reaches a scope whose establishment is queued or parked though
   no cursor of its shape is registered. It cancels the per-scope token, drops
   the in-memory cursor, and registers an op covering the change and backfill
-  lanes of every affected scope. Invalidation removes the change cursor and
-  all backfill rows, including completion, before the lifecycle reader sends
-  `ScopeDeleted` to the reopen listener. The listener cancels obsolete
+  lanes of every affected scope. The reader enqueues the deletion mark and
+  the registered retirement before waiting for another provider event.
+  Invalidation removes the change cursor and all backfill rows, including
+  completion, independently of the listener. The listener cancels obsolete
   repairs under the reopen lock. The op-bearing request leaves durable
   cleanup to the writer, so its later dispatch cannot purge replacement
   progress. A user who discarded the deleted folder's data expects a
@@ -5080,18 +5078,15 @@ have silently lost the directive. The spill is bounded by the directives the
 campaign computed, gives up at shutdown, and does not hold the directives'
 order against other producers, which a blocked send did not hold either.
 Pinned by `a_paused_saturated_listener_does_not_hold_a_campaign_hand_off`.
-Other producers (the deferred-attach worker's `EstablishIfAbsent`, the
-lifecycle reader) are worker tasks with no caller waiting on them, and wait on
-the channel: that bounded wait is the chosen behaviour, not a gap. The channel
-orders lifecycle and establishment requests. A dropped `EstablishIfAbsent`
-can lose its repair. A deletion's durable retirement is registered before
-enqueue and drained independently. Neither producer holds admission, activity or a lease
-across the send, so the wait cannot keep a pause from completing; the deferred
-worker selects shutdown, and the lifecycle reader is aborted with the
-multiplexer. What the wait costs is delay: the deferred walk's remaining
-inventory and lifecycle observation (the reader cannot see a
-replacement or reconnect while a send waits, and its bounded reopen wait starts
-only after the request is enqueued).
+The deferred-attach worker can wait for capacity to send `EstablishIfAbsent`.
+That wait selects shutdown and holds no admission, activity or lease.
+Lifecycle transitions use the account slot's FIFO, which retains
+deletion marks across pause, reader exit and connection replacement. The
+supervisor takes a lifecycle entry once it can dispatch it, alternating
+with the bounded worker route when both have work. Detach closes the inbox
+with the supervisor. Material folder transitions can accumulate during a
+stall so a delete and subsequent create still reach the supervisor in order.
+Pinned by `lifecycle_ingress_retires_later_deletions_with_a_saturated_listener`.
 Detach cancellation interrupts admission, readiness waits, mutation
 streams, and read-back and records `Error::ShuttingDown` in
 `MutationReport::error` unless an earlier error is already being preserved.
@@ -6767,7 +6762,12 @@ The serial supervisor receives directives while an active dispatch awaits and
 stamps each receipt with the current completed-reset count. A staging queue
 bounded by the reopen channel's capacity preserves FIFO order; the channel
 retains its own bound. A failure received after a clear commits gets the new
-count even while that dispatch is still re-establishing scopes. Schema
+count even while that dispatch is still re-establishing scopes. The lifecycle
+reader captures the count when it observes a termination. Its slot inbox
+coalesces pending notices with the same directive, account generation and
+observed reset count. A clear that commits before dequeue still covers earlier
+notices, and another fault after a clear can request fresh recovery. This lets
+a user keep their newly rebuilt view when a queued fault predates it. Schema
 directives already covered by a committed account clear only establish their
 still-owed, still-absent scopes. They do not clear the account again. Generation and
 lifecycle checks still reject requests for replaced accounts or deleted scopes.

@@ -470,7 +470,7 @@ async fn deleting_a_folder_while_no_folder_cursor_is_registered_still_routes_the
 ///
 /// Ablation: sending a plain `ScopeDeleted` leaves nothing pending.
 #[tokio::test]
-async fn a_deletion_stays_pending_until_its_request_is_handled_or_refused() {
+async fn a_deletion_stays_pending_until_its_request_is_handled() {
     let cursors = CursorRegistry::new();
     let folder = bifrost_types::FolderId("Gone".into());
     let scope = CursorScope::Folder(folder.clone());
@@ -479,8 +479,12 @@ async fn a_deletion_stays_pending_until_its_request_is_handled_or_refused() {
     cursors.link_membership(membership.clone(), scope.clone());
     let tokens = scope_tokens();
     let deletions = Arc::new(PendingDeletions::default());
-    let (tx, mut rx) = mpsc::channel(4);
-    let reopen_tx = ReopenSender::supervisor_with_deletions(tx, Arc::clone(&deletions));
+    let (tx, _rx) = mpsc::channel(4);
+    let inbox = Arc::new(crate::engine::supervisor::LifecycleInbox::new(
+        Arc::default(),
+    ));
+    let reopen_tx =
+        ReopenSender::supervisor(tx).with_lifecycle(Arc::clone(&inbox), Arc::clone(&deletions));
     let control = lag_test_control();
 
     apply_lifecycle_transition(
@@ -492,7 +496,8 @@ async fn a_deletion_stays_pending_until_its_request_is_handled_or_refused() {
     )
     .await;
     assert!(deletions.pending(&scope), "queued and unhandled");
-    let request = rx.try_recv().expect("deletion queued");
+    drop(reopen_tx);
+    let (request, _) = inbox.pop().expect("deletion queued");
     assert!(matches!(
         &request,
         crate::engine::supervisor::SupervisorRequest::Deletion { scope: sent, .. } if *sent == scope
@@ -500,21 +505,6 @@ async fn a_deletion_stays_pending_until_its_request_is_handled_or_refused() {
     assert!(deletions.pending(&scope), "still unhandled while staged");
     drop(request);
     assert!(!deletions.pending(&scope), "handled");
-
-    drop(rx);
-    put_folder_cursor(&cursors, &scope);
-    apply_lifecycle_transition(
-        &cursors,
-        &control,
-        &tokens,
-        &reopen_tx,
-        ScopeLifecycle::Deleted(membership),
-    )
-    .await;
-    assert!(
-        !deletions.pending(&scope),
-        "a refused send releases its mark"
-    );
 }
 
 /// A shape a reattach's replacement topology dropped no longer
@@ -629,7 +619,7 @@ fn lifecycle_non_reopen_directives_reconnect_instead_of_parking() {
 }
 
 #[tokio::test]
-async fn deletion_ingress_retires_both_lanes_before_a_cancelled_send() {
+async fn lifecycle_ingress_retires_later_deletions_with_a_saturated_listener() {
     use crate::CheckpointStore;
 
     let control = lag_test_control();
@@ -657,21 +647,35 @@ async fn deletion_ingress_retires_both_lanes_before_a_cancelled_send() {
     let deletions = Arc::new(PendingDeletions::default());
     let (tx, _rx) = mpsc::channel(1);
     let _occupied = tx.try_reserve().unwrap();
-    let reopen = ReopenSender::supervisor_with_deletions(tx.clone(), Arc::clone(&deletions));
+    let inbox = Arc::new(crate::engine::supervisor::LifecycleInbox::new(
+        Arc::default(),
+    ));
+    let reopen = ReopenSender::supervisor(tx.clone())
+        .with_lifecycle(Arc::clone(&inbox), Arc::clone(&deletions));
     let tokens = scope_tokens();
-    {
-        let transition = apply_lifecycle_transition(
+    let transitions = async {
+        // The listener cannot stage any more work. An earlier create must
+        // leave the reader free to pull and retire the following deletion.
+        apply_lifecycle_transition(
+            &cursors,
+            &control,
+            &tokens,
+            &reopen,
+            ScopeLifecycle::Created(membership.clone()),
+        )
+        .await;
+        apply_lifecycle_transition(
             &cursors,
             &control,
             &tokens,
             &reopen,
             ScopeLifecycle::Deleted(membership),
-        );
-        tokio::pin!(transition);
-        assert!(futures::poll!(transition).is_pending());
-    }
-    // Registration gated both lanes before the send could block; the early
-    // store attempt runs detached and lands on its own turn.
+        )
+        .await;
+    };
+    tokio::pin!(transitions);
+    assert!(futures::poll!(transitions).is_ready());
+
     for scope in &scopes {
         assert!(
             control
@@ -682,7 +686,11 @@ async fn deletion_ingress_retires_both_lanes_before_a_cancelled_send() {
     }
     tokio::task::yield_now().await;
     for scope in &scopes {
-        assert!(!deletions.pending(scope), "send was cancelled");
+        assert!(cursors.snapshot(scope).is_none());
+        assert!(
+            deletions.pending(scope),
+            "listener has not drained the inbox"
+        );
         let after = store.read_change_lane(&account, scope).await.unwrap();
         assert_ne!(after.generation, before.generation);
         assert_ne!(after.backfill_generation, before.backfill_generation);

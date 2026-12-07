@@ -931,10 +931,11 @@ impl SyncEngine {
         // is not that evidence.
         let (reopen_tx, reopen_rx) = mpsc::channel::<SupervisorRequest>(16);
         let pending_deletions = Arc::new(crate::multiplexer::PendingDeletions::default());
-        let worker_reopen = ReopenSender::supervisor_with_deletions(
-            reopen_tx.clone(),
-            Arc::clone(&pending_deletions),
-        );
+        let worker_reopen = ReopenSender::supervisor(reopen_tx.clone());
+        let deferred_schema_reset = Arc::new(DeferredSchemaReset::default());
+        let lifecycle_inbox = Arc::new(supervisor::LifecycleInbox::new(Arc::clone(
+            &deferred_schema_reset,
+        )));
 
         let sink_target = crate::push::SinkTarget {
             ingress: Arc::clone(&ingress),
@@ -1052,7 +1053,8 @@ impl SyncEngine {
             delivery: Arc::clone(&delivery),
             control: control.clone(),
             shutdown: multiplexer_cancel.clone(),
-            reopen_tx: worker_reopen,
+            reopen_tx: worker_reopen
+                .with_lifecycle(Arc::clone(&lifecycle_inbox), Arc::clone(&pending_deletions)),
             scope_tokens: Arc::clone(&scope_tokens),
             throttles: Arc::clone(&throttles),
             scheduler: self.scheduler.clone(),
@@ -1145,7 +1147,8 @@ impl SyncEngine {
             reopen_tx: reopen_tx.clone(),
             deferred_repairs: Arc::new(DeferredScopeRepairs::new()),
             pending_deletions,
-            deferred_schema_reset: Arc::new(DeferredSchemaReset::default()),
+            lifecycle_inbox,
+            deferred_schema_reset,
             scope_tokens: Arc::clone(&scope_tokens),
             push_health_tx,
             multiplexer: MultiplexerHandle {

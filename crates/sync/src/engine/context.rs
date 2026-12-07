@@ -31,6 +31,7 @@ pub(crate) struct AccountSlot {
     /// Provider deletions the lifecycle reader raised that the reopen listener
     /// has not handled yet; every fresh establishment of such a scope declines.
     pub pending_deletions: Arc<crate::multiplexer::PendingDeletions>,
+    pub lifecycle_inbox: Arc<supervisor::LifecycleInbox>,
     pub scope_tokens: crate::multiplexer::ScopeTokens,
     pub backfill_capacity: usize,
     pub push_drain_wait: Duration,

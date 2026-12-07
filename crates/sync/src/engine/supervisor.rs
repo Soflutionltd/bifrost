@@ -2,6 +2,8 @@
 
 use super::*;
 use futures::FutureExt as _;
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
 
 /// What a public worker (the multiplexer, its lifecycle observer, the push
 /// reconciler, the consumer push sink) asks of the account's reopen
@@ -260,9 +262,8 @@ pub(crate) fn current_scope_incarnation(
 }
 
 /// One item on the account's reopen queue: a public worker's request, or one
-/// of the engine's own parked obligations. All of them share one channel so
-/// the listener drives them in a single FIFO - a `ScopeDeleted` must be
-/// ordered against an establishment queued ahead of or behind it.
+/// of the engine's own parked obligations. The supervisor serializes both
+/// ingress routes. Provider creates and deletes share the lifecycle FIFO.
 #[derive(Debug)]
 pub(crate) enum SupervisorRequest {
     Worker(ReopenRequest),
@@ -337,6 +338,85 @@ impl From<ReopenRequest> for SupervisorRequest {
     }
 }
 
+type StampedRequest = (SupervisorRequest, ResetCount);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LifecycleRecoveryKey {
+    generation: crate::types::AccountGeneration,
+    observed_reset: ResetCount,
+    directive: bifrost_types::EngineDirective,
+}
+
+#[derive(Debug, Default)]
+struct LifecycleQueue {
+    entries: VecDeque<(StampedRequest, Option<LifecycleRecoveryKey>)>,
+    recoveries: Vec<LifecycleRecoveryKey>,
+}
+
+/// Attachment-owned ingress. A stalled store must not leave a folder the
+/// provider deleted visible to the user. The reader can keep retiring scopes
+/// even when the supervisor has no capacity to stage another dispatch.
+pub(crate) struct LifecycleInbox {
+    reset: Arc<DeferredSchemaReset>,
+    queue: Mutex<Option<LifecycleQueue>>,
+    ready: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for LifecycleInbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LifecycleInbox").finish_non_exhaustive()
+    }
+}
+
+impl LifecycleInbox {
+    pub(crate) fn new(reset: Arc<DeferredSchemaReset>) -> Self {
+        Self {
+            reset,
+            queue: Mutex::new(Some(LifecycleQueue::default())),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<LifecycleQueue>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, request: StampedRequest, key: Option<LifecycleRecoveryKey>) -> Result<(), ()> {
+        let mut guard = self.lock();
+        let queue = guard.as_mut().ok_or(())?;
+        if let Some(key) = &key {
+            if queue.recoveries.contains(key) {
+                return Ok(());
+            }
+            queue.recoveries.push(key.clone());
+        }
+        queue.entries.push_back((request, key));
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn pop(&self) -> Option<StampedRequest> {
+        let mut guard = self.lock();
+        let queue = guard.as_mut()?;
+        let (request, key) = queue.entries.pop_front()?;
+        if let Some(key) = key {
+            queue.recoveries.retain(|pending| *pending != key);
+        }
+        Some(request)
+    }
+}
+
+struct CloseLifecycleInbox(Arc<LifecycleInbox>);
+
+impl Drop for CloseLifecycleInbox {
+    fn drop(&mut self) {
+        let queue = self.0.lock().take();
+        drop(queue);
+    }
+}
+
 /// Where a public worker sends its [`ReopenRequest`]s.
 ///
 /// Built from a plain `mpsc::Sender<ReopenRequest>` by a consumer assembling
@@ -348,10 +428,10 @@ impl From<ReopenRequest> for SupervisorRequest {
 #[derive(Debug, Clone)]
 pub struct ReopenSender {
     route: Route,
-    /// The attachment's pending-deletion witness, carried only by the sender
-    /// the engine hands its own lifecycle reader. A consumer-built sender has
-    /// no listener consuming deletions in this handshake, so it carries none.
-    deletions: Option<Arc<crate::multiplexer::PendingDeletions>>,
+    lifecycle: Option<(
+        Arc<LifecycleInbox>,
+        Arc<crate::multiplexer::PendingDeletions>,
+    )>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,7 +444,7 @@ impl From<mpsc::Sender<ReopenRequest>> for ReopenSender {
     fn from(sender: mpsc::Sender<ReopenRequest>) -> Self {
         Self {
             route: Route::Worker(sender),
-            deletions: None,
+            lifecycle: None,
         }
     }
 }
@@ -373,57 +453,107 @@ impl ReopenSender {
     pub(crate) fn supervisor(sender: mpsc::Sender<SupervisorRequest>) -> Self {
         Self {
             route: Route::Supervisor(sender),
-            deletions: None,
+            lifecycle: None,
         }
     }
 
-    /// [`Self::supervisor`], also marking every deletion the lifecycle reader
-    /// raises through it in `deletions`, which the listener's deletion arm
-    /// releases. See [`crate::multiplexer::PendingDeletions`].
-    pub(crate) fn supervisor_with_deletions(
-        sender: mpsc::Sender<SupervisorRequest>,
+    pub(crate) fn with_lifecycle(
+        mut self,
+        inbox: Arc<LifecycleInbox>,
         deletions: Arc<crate::multiplexer::PendingDeletions>,
     ) -> Self {
-        Self {
-            route: Route::Supervisor(sender),
-            deletions: Some(deletions),
-        }
+        self.lifecycle = Some((inbox, deletions));
+        self
     }
 
-    /// Mark a deletion of `scope` as pending, before the reader's local
-    /// retirement bumps its epoch; `None` where no listener consumes marks.
+    /// Mark a deletion before moving its scope epoch.
     pub(crate) fn mark_deletion(
         &self,
         scope: &CursorScope,
     ) -> Option<crate::multiplexer::DeletionMark> {
-        self.deletions
+        self.lifecycle
             .as_ref()
-            .map(|deletions| deletions.mark(scope.clone()))
+            .map(|(_, deletions)| deletions.mark(scope.clone()))
     }
 
-    /// Send a deletion of `scope` carrying its `mark`, which then ends with the
-    /// request. The writer resolves registered retirements independently of
-    /// queue delivery. Without a mark it is a plain
-    /// [`ReopenRequest::ScopeDeleted`].
+    pub(crate) fn observed_lifecycle_reset(&self) -> Option<ResetCount> {
+        self.lifecycle
+            .as_ref()
+            .map(|(inbox, _)| inbox.reset.completed())
+    }
+
+    pub(crate) async fn send_lifecycle_recovery(
+        &self,
+        error: AccountError,
+        generation: crate::types::AccountGeneration,
+        observed_reset: Option<ResetCount>,
+    ) -> Result<(), ()> {
+        let key = match (
+            observed_reset,
+            crate::recovery::plan_recovery(error.clone()),
+        ) {
+            (Some(observed_reset), crate::recovery::RecoveryPlan::Engine(directive)) => {
+                Some(LifecycleRecoveryKey {
+                    generation,
+                    observed_reset,
+                    directive,
+                })
+            }
+            _ => None,
+        };
+        self.send_lifecycle(
+            ReopenRequest::Recovery {
+                scope: None,
+                error,
+                stamp: Stamp::Incarnation(generation),
+            },
+            key,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_creation(&self, scope: CursorScope) -> Result<(), ()> {
+        self.send_lifecycle(ReopenRequest::ScopeCreated { scope }, None)
+            .await
+    }
+
+    async fn send_lifecycle(
+        &self,
+        request: ReopenRequest,
+        key: Option<LifecycleRecoveryKey>,
+    ) -> Result<(), ()> {
+        if let Some((inbox, _)) = &self.lifecycle {
+            let observed = key
+                .as_ref()
+                .map_or_else(|| inbox.reset.completed(), |key| key.observed_reset);
+            inbox.push((SupervisorRequest::Worker(request), observed), key)
+        } else {
+            self.send(request).await.map_err(|_| ())
+        }
+    }
+
     pub(crate) async fn send_deletion(
         &self,
         scope: CursorScope,
         mark: Option<crate::multiplexer::DeletionMark>,
         retirement: Option<crate::RetirementOp>,
     ) -> Result<(), ()> {
-        match (&self.route, mark) {
-            (Route::Supervisor(sender), Some(mark)) => sender
-                .send(SupervisorRequest::Deletion {
-                    scope,
-                    mark,
-                    retirement,
-                })
+        if let (Some((inbox, _)), Some(mark)) = (&self.lifecycle, mark) {
+            inbox.push(
+                (
+                    SupervisorRequest::Deletion {
+                        scope,
+                        mark,
+                        retirement,
+                    },
+                    inbox.reset.completed(),
+                ),
+                None,
+            )
+        } else {
+            self.send(ReopenRequest::ScopeDeleted { scope })
                 .await
-                .map_err(|_| ()),
-            (_, _) => self
-                .send(ReopenRequest::ScopeDeleted { scope })
-                .await
-                .map_err(|_| ()),
+                .map_err(|_| ())
         }
     }
 
@@ -469,14 +599,33 @@ impl ReopenSender {
     }
 }
 
-/// Drive requests in channel order, observing the reset epoch at receipt.
-pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<SupervisorRequest>) {
-    let mut queued = std::collections::VecDeque::new();
+/// Alternate ready routes. Only pop lifecycle entries when a dispatch is
+/// available, so no staging capacity or cancellation can lose their marks.
+pub(super) fn run(
+    reopen_ctx: SlotContext,
+    reopen_rx: mpsc::Receiver<SupervisorRequest>,
+) -> impl Future<Output = ()> {
+    // Arm cleanup before the first poll: the reader can enqueue before this
+    // task starts, and detach can abort the task before it is first polled.
+    let close_inbox = CloseLifecycleInbox(Arc::clone(&reopen_ctx.lifecycle_inbox));
+    async move {
+        let _close_inbox = close_inbox;
+        run_listener(reopen_ctx, reopen_rx).await;
+    }
+}
+
+async fn run_listener(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<SupervisorRequest>) {
+    let inbox = &reopen_ctx.lifecycle_inbox;
+    let mut queued = VecDeque::new();
+    let mut lifecycle_last = false;
     // Discovery revalidations whose deletions have cleared take turns with
     // requests: at most one batch between two requests, so neither starves
     // the other, and a request waiting behind a batch waits for one only.
     let mut revalidated_last = false;
     loop {
+        if reopen_ctx.shutdown.is_cancelled() {
+            return;
+        }
         if !revalidated_last {
             let runnable = reopen_ctx.pending_deletions.take_runnable();
             if !runnable.is_empty() {
@@ -491,20 +640,40 @@ pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<S
                 continue;
             }
         }
-        let (req, observed) = match queued.pop_front() {
-            Some(stamped) => stamped,
-            None => tokio::select! {
+        let mut take_worker = || {
+            queued.pop_front().or_else(|| {
+                reopen_rx
+                    .try_recv()
+                    .ok()
+                    .map(|req| (req, reopen_ctx.deferred_schema_reset.completed()))
+            })
+        };
+        let (req, observed) = if !lifecycle_last && let Some(entry) = inbox.pop() {
+            lifecycle_last = true;
+            entry
+        } else if let Some(entry) = take_worker() {
+            lifecycle_last = false;
+            entry
+        } else if let Some(entry) = inbox.pop() {
+            lifecycle_last = true;
+            entry
+        } else {
+            tokio::select! {
                 biased;
                 () = reopen_ctx.shutdown.cancelled() => return,
                 req = reopen_rx.recv() => match req {
-                    Some(req) => (req, reopen_ctx.deferred_schema_reset.completed()),
+                    Some(req) => {
+                        lifecycle_last = false;
+                        (req, reopen_ctx.deferred_schema_reset.completed())
+                    }
                     None => return,
                 },
+                () = inbox.ready.notified() => continue,
                 () = reopen_ctx.pending_deletions.runnable() => {
                     revalidated_last = false;
                     continue;
                 }
-            },
+            }
         };
         revalidated_last = false;
         if reopen_ctx.shutdown.is_cancelled() {
@@ -1270,6 +1439,60 @@ fn report_topology_activation(result: Result<(), Error>, account: &AccountId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lifecycle_recovery_keeps_its_ingress_epoch_and_coalesces_retries() {
+        use bifrost_types::{AccountErrorBuilder, AccountOperation, PrimaryCause, StateCause};
+
+        let reset = Arc::new(DeferredSchemaReset::default());
+        let inbox = Arc::new(LifecycleInbox::new(Arc::clone(&reset)));
+        let (tx, _rx) = mpsc::channel(1);
+        let reader =
+            ReopenSender::supervisor(tx).with_lifecycle(Arc::clone(&inbox), Arc::default());
+        let schema = AccountErrorBuilder::new(PrimaryCause::State(StateCause::SchemaIncompatible))
+            .operation(AccountOperation::SyncChanges)
+            .try_build()
+            .unwrap();
+        let generation = crate::types::Incarnation::initial_generation();
+        let before_clear = reader.observed_lifecycle_reset();
+        reader
+            .send_lifecycle_recovery(schema.clone(), generation, before_clear)
+            .await
+            .unwrap();
+        reset.reset_completed();
+        // An observation can be forwarded after a concurrent clear commits.
+        reader
+            .send_lifecycle_recovery(schema.clone(), generation, before_clear)
+            .await
+            .unwrap();
+        assert_eq!(inbox.lock().as_ref().unwrap().entries.len(), 1);
+        let after_clear = reader.observed_lifecycle_reset();
+        reader
+            .send_lifecycle_recovery(schema.clone(), generation, after_clear)
+            .await
+            .unwrap();
+        reader
+            .send_lifecycle_recovery(schema, generation.successor(), after_clear)
+            .await
+            .unwrap();
+        drop(reader);
+
+        let (old, old_reset) = inbox.pop().unwrap();
+        assert!(matches!(
+            old,
+            SupervisorRequest::Worker(ReopenRequest::Recovery { .. })
+        ));
+        assert_eq!(old_reset, ResetCount::for_test(0));
+        assert_eq!(inbox.pop().unwrap().1, ResetCount::for_test(1));
+        let (replacement, replacement_reset) = inbox.pop().unwrap();
+        assert!(matches!(
+            replacement,
+            SupervisorRequest::Worker(ReopenRequest::Recovery { stamp: Stamp::Incarnation(found), .. })
+                if found == generation.successor()
+        ));
+        assert_eq!(replacement_reset, ResetCount::for_test(1));
+        assert!(inbox.pop().is_none());
+    }
 
     #[tokio::test]
     async fn failures_received_after_clear_get_a_new_epoch_before_dispatch_returns() {

@@ -142,12 +142,16 @@ impl Harness {
                 }
             }
         });
+        let deferred_schema_reset = Arc::new(DeferredSchemaReset::default());
         let ctx = Arc::new_cyclic(|self_ref| crate::engine::context::AccountSlot {
             self_ref: std::sync::Weak::clone(self_ref),
             attachment: 0,
             viewed_scopes: Default::default(),
             cutover_sealed: Default::default(),
-            deferred_schema_reset: Arc::new(crate::engine::DeferredSchemaReset::default()),
+            lifecycle_inbox: Arc::new(supervisor::LifecycleInbox::new(Arc::clone(
+                &deferred_schema_reset,
+            ))),
+            deferred_schema_reset,
             bandwidth_budget: None,
             factory,
             current: Arc::new(ArcSwap::from_pointee(crate::types::Incarnation::new(
