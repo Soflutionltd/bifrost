@@ -315,21 +315,17 @@ by the yardstick, then build.
   still holds the account demand. Rolling the staged write back with the
   other provisional state would close it.
 
-- **A degraded Graph EWS public folder can lose an arrival to a torn
-  incremental poll.** The `>= watermark` poll in
-  `crates/graph/src/account/public_folder.rs` walks offset pages too; a
-  folder shift between pages can skip an arrival while the watermark advances
-  past it. A bounded folder recovers it at the next full scan
-  (`scan_additions` admits sub-watermark mail); a degraded (over-cap) folder
-  only scans untimestamped additions, so a skipped timestamped arrival is
-  never emitted. Same tear also lets the establishment walk omit a live item
-  (heals at the first scan unless degraded).
-- **Graph EWS public-folder repair refuses every folder over 100 items.**
-  `fetch_rebaseline_items` requires one FindItem response of at most
-  `PUBLIC_FOLDER_PAGE_SIZE` rows, so a larger folder's rebaseline demand is
-  never met. The live scan now judges unlisted ids by point read
-  (`scan_candidates`); the repair could take the same evidence instead of a
-  single response.
+- **Graph EWS public-folder repair refuses every folder over 1,000 items.**
+  `fetch_rebaseline_items` needs one exhausted FindItem response, now asked
+  at Exchange's 1,000-row default limit, because a repair must list the
+  membership at one state and no multi-request read proves that (offset reads
+  shift; the live keyset walk misses rows moved in behind its frontier; point
+  reads cannot find unlisted ids). Lifting it needs a folder-wide fence read
+  before and after an ordinary walk. Candidates from MS-OXCFXICS,
+  `PidTagLocalCommitTimeMax` plus `PidTagDeletedCountTotal` via EWS
+  ExtendedFieldURI on GetFolder, are unverified: nothing documents that their
+  equality certifies an unchanged mail projection on a public folder, or that
+  EWS returns them there. Needs a live Exchange probe before it can be built.
 
 - **A backfill after a fresh baseline can materialize a created-and-deleted
   object.** With no repair running, an ordinary inventory walk that lists X
@@ -802,21 +798,17 @@ Narrow edge cases, audits with no known defect, and design work.
   reconnects and creates a fresh subscription". The resulting
   `Server(Unavailable)` is retryable either way; the naming and the
   classification's evidence are what is wrong. Found by the GRAPHEWS scout.
-- **A failed disposal DELETE of a withdrawal pass waits for another
-  subscribe or close** (low). When a restoring withdrawal pass's install is
-  refused (superseded or retired) and the DELETE of the row it created
-  fails, the row stays as unleased debt (`reconcile_scopes`,
-  `crates/graph/src/account/push/webhook.rs`). The pass's own retry walks
-  intents and no longer sees it, so it waits for the next subscribe of the
-  resource or any close of the factory, exactly like a subscribe's failed
-  rollback. Whether an open account should sweep unleased debt on its own
-  timer is a separate decision. Raised by the GRAPHEWS cold review.
-- **`subscribing_on_a_closed_account_creates_nothing` does not pin its
-  guard** (low, test bite). Removing the early `shutdown` refusal in
-  `subscribe_graph` still passes: `create_and_register` refuses on the token
-  after taking the locks, with the same zero wire attempts. The test pins the
-  no-I/O outcome, not refusal before the lock wait. Raised by the GRAPHEWS
-  cold review.
+- **A Graph renewal recreate's undo DELETE bypasses the DELETE ledger**
+  (low). `recreate_locked` (`crates/graph/src/account/push/renewal.rs`),
+  when every holder left while its replacement POST was in flight, DELETEs
+  the new id directly and on failure `recover`s it onto the row with the
+  old lease map. A non-condemned withdrawn or dead lease then keeps the row
+  out of the open account's debt sweep (which takes only rows whose leases
+  are all condemned), and a scope restoration can land while that direct
+  DELETE is on the wire. Proposed shape: when the POST returns, decide
+  under the resource lock in one store step - install for a live holder,
+  else record the id, condemn every lease and claim a ledger DELETE - and
+  start it with the lock dropped. Raised by the GRAPHPUSHLOW spar.
 - **`reference/sync.md` says `close()` deletes no server-side
   subscriptions** (low, docs). Its reopen-teardown paragraph states that
   `close()` does not delete server-side subscriptions, so a forgotten handle
@@ -862,12 +854,6 @@ Narrow edge cases, audits with no known defect, and design work.
   by such a refusal at all. Either the engine re-walks inventory after a
   mid-session schema clear, or providers get a preflight door that judges
   their payload before establishment.
-- **A CalDAV series moved to another time of day keeps EXDATE values on the
-  old time.** CalDAV refuses a clock or all-day change with kept overrides,
-  but an edit on the same zone that moves `09:00` to `10:00` passes with
-  kept EXDATE / RDATE values at `09:00`, which then name no occurrence (the
-  JMAP side now refuses any written-start move over kept keys). Unverified;
-  read from `reference/caldav.md`. (JMAPCAL2.)
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - sync: the operator-override warning moved from `user_safe` to
