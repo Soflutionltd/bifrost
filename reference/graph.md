@@ -901,13 +901,29 @@ all-day zone is refused rather than shifted silently.
 
 On the REST lanes an occurrence's `originalStart` (an instant) becomes
 `recurrence_id` as the shared key (`reference/types.md`, "Recurrence date
-keys") on the clock the row's projected start is on: UTC under the read's
-`Prefer`, the zone Graph sent on the Search path, which sends none. That is
-the clock the series' master projects to on the same lane. An all-day
-occurrence is the date its original start falls on in `originalStartTimeZone`
-(now in the `$select`), since read in UTC a midnight east of UTC names the day
-before; the start's clock stands in when that zone does not resolve. An
-instant with no key leaves `recurrence_id` absent with a warning.
+keys") on the series clock. A timed series master is projected in its series
+zone, not on the UTC clock the read's `Prefer` spells it in: its `start` and
+`end` become wall clocks in the range's `recurrenceTimeZone`, else
+`originalStartTimeZone`, the first that resolves, named by IANA id and carrying
+the instant. On the UTC clock the rule would expand an hour off every slot
+across DST (a Monday 09:00 Oslo weekly at 08:00Z all year) and on the wrong
+weekday near midnight, so an exception would neither replace nor cancel its
+slot. An unresolvable range zone falls through to the creation zone rather
+than UTC, because occurrences key on that zone. A master whose zones all fail
+to resolve stays as read. Occurrence and single rows keep their bounds as
+read; only the key moves. A timed occurrence keys on `originalStartTimeZone`
+(the series zone an instance inherits, now in the `$select`), else on its
+start's clock (UTC under the `Prefer`, the zone Graph sent on the Search path,
+which sends none). An all-day occurrence is the date its original start falls
+on in `originalStartTimeZone`, since read in UTC a midnight east of UTC names
+the day before; the start's clock stands in when that zone does not resolve.
+An instant with no key leaves `recurrence_id` absent with a warning.
+
+Accepted limit: a master whose `recurrenceTimeZone` resolves and differs from
+its `originalStartTimeZone` expands on the range zone while its occurrences,
+which carry no range, key on the creation zone. Reading the master per
+occurrence would make the two agree, but which clock Exchange expands such a
+series on is unverified, so the lookup would buy agreement with a guess.
 
 Create, update, delete and RSVP refuse `Unsupported(operation)` before any
 request for a tagged public id, including a REST event patch targeting a

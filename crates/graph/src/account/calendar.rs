@@ -913,10 +913,35 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             .and_then(Value::as_str),
     );
     let is_all_day = event.is_all_day.unwrap_or(false);
-    let start = event
-        .start
-        .map(|time| event_time(time, is_all_day))
-        .unwrap_or_else(empty_time);
+    // A timed series master is projected on its series clock, so the rule
+    // expands where Exchange expands it: on the UTC clock the read's `Prefer`
+    // spells it in, a Monday 09:00 Oslo weekly would sit an hour off every
+    // summer slot and a Monday 00:30 one would recur on Sundays.
+    let series_zone = event
+        .recurrence
+        .as_ref()
+        .filter(|_| !is_all_day)
+        .and_then(|recurrence| {
+            series_projection_zone(
+                recurrence
+                    .range
+                    .as_ref()
+                    .and_then(|range| range.recurrence_time_zone.as_deref()),
+                event.original_start_time_zone.as_deref(),
+            )
+        });
+    let project = |time: GraphDateTime| {
+        let time = event_time(time, is_all_day);
+        match &series_zone {
+            Some((name, zone)) => on_series_clock(time, name, zone),
+            None => time,
+        }
+    };
+    let start = event.start.map(project).unwrap_or_else(empty_time);
+    let end = event
+        .end
+        .map(project)
+        .filter(|time| !time.value().is_empty());
     let recurrence_id = event.original_start.as_deref().and_then(|original| {
         occurrence_key(
             original,
@@ -951,10 +976,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         location: event.location.and_then(|location| location.display_name),
         start,
         // A missing or valueless `end` is no end, not an empty time.
-        end: event
-            .end
-            .map(|time| event_time(time, is_all_day))
-            .filter(|time| !time.value().is_empty()),
+        end,
         status: if event.is_cancelled.unwrap_or(false) {
             EventStatus::Cancelled
         } else {
@@ -1517,24 +1539,96 @@ fn event_time(time: GraphDateTime, is_all_day: bool) -> EventTime {
     }
 }
 
+/// The zone a timed series master is projected in, as its IANA name and
+/// rules: the range's `recurrenceTimeZone`, else `originalStartTimeZone`
+/// (the order the write side's `SeriesZone` dates the range in), the first
+/// that resolves. An unresolvable range zone falls through to the creation
+/// zone rather than to UTC because the master's occurrences carry only
+/// `originalStartTimeZone` and are keyed on it: a fallback the occurrences
+/// cannot see would put the master and its exceptions' keys on different
+/// clocks. `None` when neither resolves; the master then stays on the clock
+/// it was read on.
+///
+/// The IANA spelling is what a consumer expanding the rule can resolve; the
+/// write side maps it back to the Windows id Graph takes.
+fn series_projection_zone(
+    range_zone: Option<&str>,
+    original_zone: Option<&str>,
+) -> Option<(String, jiff::tz::TimeZone)> {
+    [range_zone, original_zone]
+        .into_iter()
+        .flatten()
+        .find_map(series_zone_named)
+}
+
+fn series_zone_named(name: &str) -> Option<(String, jiff::tz::TimeZone)> {
+    use crate::calendar::time_zone::{iana_zone_name, resolve_time_zone};
+    let zone = resolve_time_zone(name)?;
+    let name = if matches!(name, "UTC" | "Etc/UTC") {
+        name
+    } else {
+        iana_zone_name(name)?
+    };
+    Some((name.to_string(), zone))
+}
+
+/// `time` as the wall clock on `zone` (named `name`) naming the same instant,
+/// with that instant attached. The instant is taken from the bound as read:
+/// an explicit offset's, or its wall clock resolved in the zone Graph reported
+/// it in (UTC under the read's `Prefer`). A bound with no instant to move
+/// (all-day, floating, a zone that does not resolve) is returned as read.
+fn on_series_clock(time: EventTime, name: &str, zone: &jiff::tz::TimeZone) -> EventTime {
+    if time.is_all_day() || time.timezone() == Some(name) {
+        return time;
+    }
+    let at = time.resolved_instant().or_else(|| match time.kind() {
+        bifrost_types::EventTimeKind::Zoned(local) => time
+            .timezone()
+            .and_then(crate::calendar::time_zone::resolve_time_zone)
+            .and_then(|own| own.to_timestamp(local).ok()),
+        _ => None,
+    });
+    match at {
+        Some(at) => EventTime::zoned_at(zone.to_datetime(at), name, at),
+        None => time,
+    }
+}
+
 /// The shared recurrence key of an occurrence whose Graph `originalStart`
-/// (an instant) is `original`: on the clock the row's own projected `start`
-/// is on, which is UTC under the read's `Prefer` (and the zone Graph sent on
-/// the Search path, which sends none). That is the clock the series' master
-/// projects to on the same path, so the key matches what a consumer expanding
-/// the master generates. An all-day occurrence is the date its original start
-/// falls on in `originalStartTimeZone`, the zone the series' midnight is in;
-/// read in UTC instead, a midnight east of UTC would name the day before. When
-/// that zone does not resolve, the start's clock is the best evidence left.
-/// `None` (with a warning) when the instant has no key: an unparseable value,
-/// a clock that does not resolve, the second pass of a fall-back hour.
+/// (an instant) is `original`, on its series' clock. A timed master is
+/// projected in its series zone (`series_projection_zone`); an occurrence row
+/// carries no range, so its key is on `originalStartTimeZone`, the series
+/// zone it inherits, which is the clock the master projects to whenever the
+/// master has no range zone of its own or names the same one. When that zone
+/// does not resolve, the row's own projected start clock is the best evidence
+/// left (UTC under the read's `Prefer`, the zone Graph sent on the Search
+/// path), and a master whose zones all fail to resolve stays on that same UTC
+/// clock.
+///
+/// Accepted limit: a master whose `recurrenceTimeZone` resolves and differs
+/// from `originalStartTimeZone` expands on the range zone while its
+/// occurrences key on the creation zone. Reading the range zone would take a
+/// fetch of the master per occurrence, and which of the two clocks Exchange
+/// expands such a series on is unverified, so the lookup would buy agreement
+/// with a guess.
+///
+/// An all-day occurrence is the date its original start falls on in
+/// `originalStartTimeZone`, the zone the series' midnight is in; read in UTC
+/// instead, a midnight east of UTC would name the day before. `None` (with a
+/// warning) when the instant has no key: an unparseable value, a clock that
+/// does not resolve, the second pass of a fall-back hour.
 fn occurrence_key(
     original: &str,
     start: &EventTime,
     original_zone: Option<&str>,
     is_all_day: bool,
 ) -> Option<OccurrenceKey> {
-    let clock = SeriesClock::of_start(start, crate::calendar::time_zone::resolve_time_zone);
+    let clock = original_zone
+        .and_then(series_zone_named)
+        .map(|(name, zone)| SeriesClock::named(name, Some(zone)))
+        .unwrap_or_else(|| {
+            SeriesClock::of_start(start, crate::calendar::time_zone::resolve_time_zone)
+        });
     let at = original.parse::<jiff::Timestamp>().ok();
     let key = at.and_then(|at| {
         if is_all_day {
@@ -2135,6 +2229,118 @@ mod tests {
                 .recurrence_id,
             None
         );
+    }
+
+    /// A Monday 09:00 Oslo weekly read under the UTC `Prefer` projects on the
+    /// Oslo clock, so its rule keeps 09:00 local across DST, and a summer
+    /// exception's key names exactly the slot the master generates.
+    #[test]
+    fn graph_master_projects_on_its_series_clock_and_exception_keys_match() {
+        let weekly = |range_zone: Option<&str>| GraphRecurrence {
+            pattern: Some(GraphRecurrencePattern {
+                kind: Some("weekly".to_string()),
+                interval: Some(1),
+                month: None,
+                day_of_month: None,
+                days_of_week: Some(vec!["monday".to_string()]),
+                first_day_of_week: None,
+                index: None,
+            }),
+            range: Some(GraphRecurrenceRange {
+                kind: Some("noEnd".to_string()),
+                start_date: Some("2026-03-23".to_string()),
+                end_date: None,
+                recurrence_time_zone: range_zone.map(str::to_string),
+                number_of_occurrences: None,
+            }),
+        };
+        let row = |start: &str, end: &str| GraphEvent {
+            id: "e1".to_string(),
+            subject: None,
+            body: None,
+            location: None,
+            start: Some(graph_time(start)),
+            end: Some(graph_time(end)),
+            is_all_day: Some(false),
+            show_as: None,
+            sensitivity: None,
+            organizer: None,
+            attendees: None,
+            original_start: None,
+            recurrence: None,
+            web_link: None,
+            response_status: None,
+            is_cancelled: None,
+            change_key: None,
+            original_start_time_zone: Some("W. Europe Standard Time".to_string()),
+        };
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+
+        // Winter start: 08:00Z is 09:00 in Oslo.
+        let master = event_from_graph(
+            "calendar".to_string(),
+            GraphEvent {
+                recurrence: Some(weekly(None)),
+                ..row("2026-03-23T08:00:00.0000000", "2026-03-23T09:00:00.0000000")
+            },
+        );
+        let start: jiff::civil::DateTime = "2026-03-23T09:00:00".parse().unwrap();
+        assert_eq!(master.start.local_datetime(), Some(start));
+        assert_eq!(master.start.timezone(), Some("Europe/Berlin"));
+        assert_eq!(
+            master.start.resolved_instant(),
+            Some("2026-03-23T08:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            master.end.as_ref().and_then(EventTime::local_datetime),
+            Some("2026-03-23T10:00:00".parse().unwrap())
+        );
+        // The rule expands on that clock: the slot after DST is 09:00 Oslo,
+        // 07:00Z.
+        let clock = SeriesClock::of_start(&master.start, resolve_time_zone);
+        let summer_slot = clock
+            .instant_of("2026-03-30T09:00:00".parse().unwrap())
+            .unwrap();
+        assert_eq!(summer_slot, "2026-03-30T07:00:00Z".parse().unwrap());
+
+        // The exception moved off that slot keys on the series clock, the
+        // wall clock the master generates for it.
+        let exception = event_from_graph(
+            "calendar".to_string(),
+            GraphEvent {
+                original_start: Some("2026-03-30T07:00:00Z".to_string()),
+                ..row("2026-03-30T12:00:00.0000000", "2026-03-30T13:00:00.0000000")
+            },
+        );
+        assert_eq!(
+            exception.recurrence.recurrence_id,
+            Some(OccurrenceKey::DateTime(
+                "2026-03-30T09:00:00".parse().unwrap()
+            ))
+        );
+        // The exception's own bounds stay as read.
+        assert_eq!(exception.start.timezone(), Some("UTC"));
+        assert_eq!(oslo.to_datetime(summer_slot).hour(), 9);
+
+        // An explicit range zone governs; one that does not resolve falls
+        // through to the creation zone the occurrences key on, not to UTC.
+        let ranged = event_from_graph(
+            "calendar".to_string(),
+            GraphEvent {
+                recurrence: Some(weekly(Some("Pacific Standard Time"))),
+                ..row("2026-03-23T08:00:00.0000000", "2026-03-23T09:00:00.0000000")
+            },
+        );
+        assert_eq!(ranged.start.timezone(), Some("America/Los_Angeles"));
+        let custom = event_from_graph(
+            "calendar".to_string(),
+            GraphEvent {
+                recurrence: Some(weekly(Some("tzone://Microsoft/Custom"))),
+                ..row("2026-03-23T08:00:00.0000000", "2026-03-23T09:00:00.0000000")
+            },
+        );
+        assert_eq!(custom.start.timezone(), Some("Europe/Berlin"));
+        assert_eq!(custom.start.local_datetime(), Some(start));
     }
 
     #[test]
