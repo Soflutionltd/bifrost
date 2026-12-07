@@ -10,6 +10,10 @@ use crate::backfill::scan::{BackfillScan, ParkedWalk};
 #[path = "reset_loss_tests.rs"]
 mod reset_loss_tests;
 
+#[cfg(test)]
+#[path = "backfill_order_tests.rs"]
+mod order_tests;
+
 /// The backfill-specific half of the orchestrator's wiring; everything
 /// slot-wide rides in the [`SlotContext`]. Publication always uses the slot
 /// delivery endpoint, so this wiring needs no broadcast sender or enable flag.
@@ -92,13 +96,14 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
     // attach so lifecycle creation and explicit re-establishment receive
     // their own cold-start pass.
     loop {
-        let scopes = scan.select(
-            cursors.all_scope_incarnations(),
-            &fusion_owned_scopes,
-            tokio::time::Instant::now(),
-            &coverage,
-        );
-        'scopes: for (scope, incarnation) in scopes {
+        // The pass's roster: the incarnations live as it starts, each
+        // handed at most one turn. A scope that parks or is abandoned cannot
+        // take every turn of the pass, and an incarnation registered
+        // mid-pass (a recreated folder) joins the next pass rather than
+        // jumping ahead of a folder that has been waiting all along.
+        let mut roster: HashSet<(CursorScope, crate::cursor::ScopeIncarnation)> =
+            cursors.all_scope_incarnations().into_iter().collect();
+        'scopes: loop {
             if shutdown.is_cancelled() {
                 return;
             }
@@ -116,6 +121,25 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
                 return;
             }
+            // Eligibility and rank are read at every pick, AFTER the
+            // subscriber wait, so a folder the user opens (or a parked walk
+            // whose hold expired) while another scope walks gets the next
+            // turn. A running walk is never preempted. `select` always sees
+            // the whole registry (a subset would prune live keys' parked
+            // drivers and loss evidence); the roster filters its answer.
+            let mut eligible = scan.select(
+                cursors.all_scope_incarnations(),
+                &fusion_owned_scopes,
+                tokio::time::Instant::now(),
+                &coverage,
+            );
+            eligible.retain(|key| roster.contains(key));
+            let Some((scope, incarnation)) =
+                next_backfill_scope(eligible, &ctx.viewed_scopes, &cursors)
+            else {
+                break 'scopes;
+            };
+            roster.remove(&(scope.clone(), incarnation));
             let incarnation_key = (scope.clone(), incarnation);
             // Read before validating the registry snapshot. A reset between
             // validation and this read must not lend an old scan entry its
@@ -124,10 +148,9 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // between two separate reads would be adopted by one and not the
             // other.
             let (fence_at_entry, floor_at_entry) = coverage.backfill_walk_start(&scope);
-            // The subscriber wait above is indefinite, and the scan snapshot this
-            // loop is iterating was taken before it. Re-check that the
-            // incarnation is still the live one rather than walking a scope the
-            // registry has since dropped or re-established.
+            // The pick above is a snapshot, and the fence was read after it.
+            // Re-check that the incarnation is still the live one rather than
+            // walking a scope the registry has since dropped or re-established.
             if !cursors.all_scope_incarnations().contains(&incarnation_key) {
                 continue;
             }
@@ -534,6 +557,47 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             () = tokio::time::sleep_until(scan.next_wake()) => {}
         }
     }
+}
+
+/// The scope incarnation the orchestrator walks next among `eligible`.
+///
+/// The same order the deferred establishment worker uses: a scope the user
+/// is viewing at its current lifecycle epoch first, then the provider's
+/// discovery order (its establishment preference, which puts the primary
+/// Inbox at the head), and a scope the current topology does not list last.
+/// An enterprise user opening a folder whose history is still filling in
+/// expects that folder's mail next, not whichever folder the registry's hash
+/// order surfaced. Ties keep `eligible`'s order. The view and the topology
+/// are read from one snapshot, so a cutover that replaces the topology (and
+/// clears the view) is seen whole at the next pick.
+pub(super) fn next_backfill_scope(
+    eligible: Vec<(CursorScope, crate::cursor::ScopeIncarnation)>,
+    view: &std::sync::Mutex<crate::consumer::ViewState>,
+    cursors: &CursorRegistry,
+) -> Option<(CursorScope, crate::cursor::ScopeIncarnation)> {
+    let keys: Vec<_> = {
+        let state = view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // First occurrence wins: discovery can list a scope twice.
+        let mut position: HashMap<&CursorScope, usize> = HashMap::new();
+        for (index, scope) in state.topology.discovered.iter().enumerate() {
+            position.entry(scope).or_insert(index);
+        }
+        eligible
+            .iter()
+            .map(|(scope, _)| {
+                let viewed = state.scopes.get(scope) == Some(&cursors.lifecycle_epoch(scope));
+                let rank = position.get(scope).copied().unwrap_or(usize::MAX);
+                (!viewed, rank)
+            })
+            .collect()
+    };
+    eligible
+        .into_iter()
+        .zip(keys)
+        .min_by_key(|(_, key)| *key)
+        .map(|(candidate, _)| candidate)
 }
 
 /// Ask the account's single writer to drop a scope's durable backfill rows.

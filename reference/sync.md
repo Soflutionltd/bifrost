@@ -2751,7 +2751,18 @@ so no inventory page is lost. An eager engine-side write would let the
 store record progress the consumer never durably persisted, losing
 that page's objects permanently. The orchestrator continuously rescans
 the cursor registry by scope incarnation and plans partitions from
-`Account::inventory_partitioning(scope)`. Before walking any scope the
+`Account::inventory_partitioning(scope)`. It walks one scope at a time and
+picks each next scope after the subscriber wait, re-reading eligibility and
+rank at every pick (`next_backfill_scope`): a scope the user views at its
+current lifecycle epoch first, then the provider's discovery order from the
+current topology, scopes the topology does not list last within each tier
+(ties among those keep registry order). A running walk is never preempted.
+Each pass's roster is the incarnations live as it starts, each given one
+turn, so a scope that parks cannot take every turn and a recreated folder
+waits for the next pass rather than overtaking one already waiting. An enterprise user
+opening a folder whose history is still filling in expects that folder next.
+JMAP and Gmail need no discovery hint for this: their mail scope is
+account-wide, not a folder. Before walking any scope the
 orchestrator parks on `wait_for_real_subscriber` (the same guard the
 deferred-inventory fusion path uses): cold-start pages broadcast onto
 the per-account channel during `attach`, but the consumer can only
