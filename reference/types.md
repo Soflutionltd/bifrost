@@ -1270,6 +1270,12 @@ created event is standalone, so a copied occurrence row becomes its own event).
 A CalDAV resource holding only overrides is keyed on the one basis they all
 state (one clock, one value type); overrides stating different bases fail the
 resource, as an unkeyable one does.
+Graph's EWS public-folder lane reads the recurring master for each expanded
+instance through `RecurringMasterItemId`. It keys `OriginalStart` on the
+master's `StartTimeZone`, using the date there for an all-day master and the
+wall clock there for a timed master. If the master is missing, access is
+denied, or its zone or all-day mode cannot be read, the lane delivers the
+instance without a `recurrence_id` and sets `recurrence.incomplete`.
 
 A value that cannot be put on the series clock is dropped and
 `EventRecurrence::incomplete` is set, as it is when two explicit keys name one
@@ -1278,15 +1284,10 @@ the date lists are then partial and the source is authoritative, and
 `RangeWindow::admits` keeps such a series rather than prune it on a master that
 may have lost the very RDATE that put it in the window. Nothing is guessed.
 
-Accepted limits. Graph's EWS public-folder lane reads `CalendarView`, which
-returns expanded rows and never a master, and nothing on an EXCEPTION row names
-its series' zone. An exception is keyed on its own `StartTimeZone`, which is the
-series zone unless the exception was moved to another zone; for that rare
-exception the key is on the exception's clock, not the series'. A second: a
-stored JMAP split-off's midnight `recurrenceId` is typed by the row's own
-`showWithoutTime` (a date when the row is all-day), so a split-off whose
-all-day mode differs from its series' gets the other key type than the series
-slot. The series mode is not recoverable: JMAP Calendars draft-26 section 1.4.1
+Accepted limit. A stored JMAP split-off's midnight `recurrenceId` is typed by
+the row's own `showWithoutTime` (a date when the row is all-day), so a split-off
+whose all-day mode differs from its series' gets the other key type than the
+series slot. The series mode is not recoverable: JMAP Calendars draft-26 section 1.4.1
 lets same-`uid` objects share an account only when each has a distinct non-null
 `recurrenceId`, so a stored split-off never has its base in the account (with
 the base present, the edit is a patched override, typed by the base's mode).
