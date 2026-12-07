@@ -726,21 +726,77 @@ impl GraphClient {
         }
         groups
             .into_iter()
-            .map(|(key, count)| (net.shared_concurrency_limit(key, 4), count.min(4)))
+            .map(|(key, count)| {
+                (
+                    net.shared_concurrency_limit(key, MAILBOX_CONCURRENCY),
+                    count.min(MAILBOX_CONCURRENCY),
+                )
+            })
             .collect()
     }
 
+    /// The mailbox whose net hold gates this request: the client's own for an
+    /// Outlook request, the one shared owner of a single-mailbox batch.
+    ///
+    /// A batch mixing mailboxes is not gated. Withholding the whole envelope
+    /// for one mailbox's hold would fail the legs of healthy mailboxes with
+    /// it; the mixed batch still publishes holds from its per-item 429s
+    /// (`account::batch::submit`), so it protects its siblings without
+    /// being paced by them.
+    fn gate_budget(&self, resource: &Resource) -> Option<bifrost_types::ThrottleBudget> {
+        match resource {
+            Resource::Outlook => Some(self.mailbox_budget()),
+            Resource::Batch(clients) => {
+                let mut budgets = clients.iter().map(GraphClient::mailbox_budget);
+                let first = budgets.next()?;
+                budgets.all(|budget| budget == first).then_some(first)
+            }
+            Resource::Unmetered => None,
+        }
+    }
+
+    /// The net hold every Graph request to `budget`'s mailbox honours.
+    pub(crate) fn mailbox_hold(
+        &self,
+        budget: &bifrost_types::ThrottleBudget,
+    ) -> Result<bifrost_net::SharedHold, GraphError> {
+        Ok(self.attached_net()?.shared_hold(budget.as_str()))
+    }
+
     /// Outer batch failures have no single owning mailbox; subresponses
-    /// are stamped by their per-item classifiers instead.
-    fn with_mailbox_context(&self, resource: &Resource, error: GraphError) -> GraphError {
+    /// are stamped by their per-item classifiers instead. The one exception
+    /// is a local hold refusal of a single-mailbox batch: the refusal names
+    /// the mailbox whose hold withheld it, so it carries that budget.
+    ///
+    /// `gate` is the budget the request was gated on, snapshotted before
+    /// dispatch, so the stamp names the hold that was enforced even if the
+    /// primary address was learned meanwhile.
+    fn with_mailbox_context(
+        &self,
+        resource: &Resource,
+        gate: Option<&bifrost_types::ThrottleBudget>,
+        error: GraphError,
+    ) -> GraphError {
         // Carry routing context on every Outlook failure. Only classification
         // decides whether it is a throttle; an unavailable server must retry
         // without holding unrelated work as if a mailbox quota were exhausted.
-        if !matches!(resource, Resource::Outlook) {
-            return error;
-        }
+        let budget = match resource {
+            Resource::Outlook => gate.cloned().unwrap_or_else(|| self.mailbox_budget()),
+            Resource::Batch(_)
+                if matches!(
+                    &error,
+                    GraphError::Net(bifrost_net::Error::LocalHold { .. })
+                ) =>
+            {
+                match gate {
+                    Some(budget) => budget.clone(),
+                    None => return error,
+                }
+            }
+            _ => return error,
+        };
         GraphError::MailboxContext {
-            budget: self.mailbox_budget(),
+            budget,
             source: Box::new(error),
         }
     }
@@ -1224,6 +1280,25 @@ impl GraphClient {
             builder = builder.concurrency_claim(limit, weight);
         }
 
+        // A 429 on one mailbox is that mailbox's wait for every request to
+        // it, so a throttle net absorbs here still holds the siblings: the
+        // observer publishes it and every gated request honours it, sleeping
+        // a short hold and refusing a long one (`absorb_short_holds`). An
+        // Outlook user opening a message during a sibling's brief throttle
+        // sees a short delay, not an error. A batch's outer 429 has no
+        // mailbox attribution and publishes nothing; its per-item 429s are
+        // published by `account::batch::submit`.
+        let gate = self.gate_budget(&resource);
+        if let Some(budget) = gate.as_ref() {
+            builder = builder.hold_gate(budget.as_str()).absorb_short_holds();
+            if matches!(resource, Resource::Outlook) {
+                let hold = account_net.shared_hold(budget.as_str());
+                builder = builder.observe_errors(move |response| {
+                    record_throttle_hold(&hold, response.status.as_u16(), response.retry_after);
+                });
+            }
+        }
+
         if eventual_consistency {
             builder = builder.header("ConsistencyLevel", "eventual");
         }
@@ -1246,8 +1321,9 @@ impl GraphClient {
         let counter = bifrost_net::RequestByteCounter::new();
         let sent = builder.count_bytes_into(counter.clone()).send().await;
         self.record_bytes(&counter);
-        let response =
-            sent.map_err(|error| self.with_mailbox_context(&resource, GraphError::Net(error)))?;
+        let response = sent.map_err(|error| {
+            self.with_mailbox_context(&resource, gate.as_ref(), GraphError::Net(error))
+        })?;
         Ok(RestResponse::from(response))
     }
 
@@ -1312,7 +1388,7 @@ impl GraphClient {
         // The aux paths are never mailbox-metered, so no mailbox context
         // applies to their failures.
         let response = sent.map_err(|error| {
-            self.with_mailbox_context(&Resource::Unmetered, GraphError::Net(error))
+            self.with_mailbox_context(&Resource::Unmetered, None, GraphError::Net(error))
         })?;
         Ok(RestResponse::from(response))
     }
@@ -1388,7 +1464,7 @@ impl GraphClient {
         account_net
             .download_stream(url, range)
             .await
-            .map_err(|error| self.with_mailbox_context(&resource, GraphError::Net(error)))
+            .map_err(|error| self.with_mailbox_context(&resource, None, GraphError::Net(error)))
     }
 
     /// The transport a wire call should use: the scripted one under test
@@ -1416,6 +1492,39 @@ impl GraphClient {
             }),
         }
     }
+}
+
+/// Microsoft allows four concurrent Outlook REST requests per app per
+/// mailbox; every subrequest of a `$batch` counts against the same four.
+pub(crate) const MAILBOX_CONCURRENCY: usize = 4;
+
+/// Publish a mailbox 429's server wait as a net hold. Only a 429 with a
+/// `Retry-After` names a provider deadline; a hintless 429 publishes nothing
+/// (net's own backoff paces the request that got it), and other statuses are
+/// not mailbox throttles. The hint is the receipt-anchored one, never
+/// reparsed, so the hold ends when the server's wait does.
+pub(crate) fn record_throttle_hold(
+    hold: &bifrost_net::SharedHold,
+    status: u16,
+    hint: Option<bifrost_types::RetryHint>,
+) {
+    if status != 429 {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    let wall_now = std::time::SystemTime::now();
+    let deadline = match hint {
+        Some(bifrost_types::RetryHint::Until(instant)) => {
+            bifrost_net::HoldDeadline::from_instant(instant, wall_now, now)
+        }
+        Some(bifrost_types::RetryHint::At(at)) => bifrost_net::HoldDeadline::new(at, wall_now, now),
+        Some(bifrost_types::RetryHint::After(delay)) => match now.checked_add(delay) {
+            Some(instant) => bifrost_net::HoldDeadline::from_instant(instant, wall_now, now),
+            None => return,
+        },
+        _ => return,
+    };
+    hold.record(deadline, bifrost_net::HoldKind::RateLimited);
 }
 
 /// Where a request that could not name its own target goes: an unusable

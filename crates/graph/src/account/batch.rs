@@ -5,6 +5,7 @@
 //! a write here and returning a later transport error would lose earlier commits.
 
 use bifrost_net::ReplayPolicy;
+use bifrost_types::WorkClass;
 use bytes::Bytes;
 use reqwest::{Method, header::HeaderMap};
 
@@ -81,6 +82,12 @@ pub(crate) fn subrequest_replayable(item: &BatchRequestItem) -> bool {
 /// An envelope can be replayed only when every leg can be replayed. In
 /// particular a conditional PATCH must reconcile after uncertain submission.
 /// Outlook users expect a retry never to overwrite their intervening edit.
+///
+/// Every per-item 429 with a `Retry-After` in the answer is published as a
+/// net hold on the mailbox that owned the leg, so sibling requests to that
+/// mailbox wait out the server's stated wait instead of dispatching into it.
+/// Owners come from the `Resource::Batch` client list, which every caller
+/// builds from the same id list as the requests, in the same order.
 pub(crate) async fn submit(
     client: &GraphClient,
     resource: Resource,
@@ -91,7 +98,91 @@ pub(crate) async fn submit(
     } else {
         ReplayPolicy::Never
     };
-    client.post_batch(resource, request, replay).await
+    // Snapshotted before dispatch, so a primary address learned meanwhile
+    // cannot move the hold onto a different key than the leg's.
+    let owners: std::collections::HashMap<usize, bifrost_types::ThrottleBudget> = match &resource {
+        Resource::Batch(clients) => {
+            debug_assert_eq!(clients.len(), request.requests.len(), "one owner per leg");
+            if WorkClass::current() != WorkClass::Interactive {
+                debug_assert!(
+                    owner_counts(clients)
+                        .into_values()
+                        .all(|count| count <= BACKGROUND_WIDTH),
+                    "a background batch leg count above the mailbox reserve",
+                );
+            }
+            request
+                .requests
+                .iter()
+                .zip(clients)
+                .filter_map(|(leg, owner)| Some((leg.id.parse().ok()?, owner.mailbox_budget())))
+                .collect()
+        }
+        Resource::Outlook | Resource::Unmetered => Default::default(),
+    };
+    let response = client.post_batch(resource, request, replay).await?;
+    publish_item_holds(client, &owners, &response);
+    Ok(response)
+}
+
+/// The widest background envelope: one under the mailbox's concurrency, the
+/// claim net's Interactive reserve leaves to non-Interactive work.
+pub(crate) const BACKGROUND_WIDTH: usize = crate::client::MAILBOX_CONCURRENCY - 1;
+
+/// How many ids one `$batch` envelope carries, given the caller's ceiling.
+///
+/// Every leg of an envelope runs against its mailbox's four concurrent
+/// requests, and the envelope claims that many units (capped at four).
+/// Non-Interactive work (`WorkClass::current`, read under the caller's
+/// poll scope) is held to `BACKGROUND_WIDTH` ids, so its claim fits under
+/// net's Interactive reserve whatever the owner mix: an Outlook user opening
+/// a message while backfill runs gets the mailbox's fourth slot at once
+/// rather than waiting for a full-width background exchange. Claiming fewer
+/// units than the legs the server runs would overcommit the mailbox, so the
+/// envelope is narrowed rather than the claim.
+pub(crate) fn width(ceiling: usize) -> usize {
+    let ceiling = ceiling.clamp(1, LIMIT);
+    if WorkClass::current() == WorkClass::Interactive {
+        ceiling
+    } else {
+        ceiling.min(BACKGROUND_WIDTH)
+    }
+}
+
+fn owner_counts(clients: &[GraphClient]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for owner in clients {
+        *counts
+            .entry(owner.mailbox_budget().as_str().to_owned())
+            .or_default() += 1;
+    }
+    counts
+}
+
+/// Publish each accepted per-item 429 on its leg's mailbox hold, correlated
+/// by the same first-answer rule the outcome lanes apply.
+fn publish_item_holds(
+    client: &GraphClient,
+    owners: &std::collections::HashMap<usize, bifrost_types::ThrottleBudget>,
+    response: &BatchResponse,
+) {
+    if owners.is_empty() {
+        return;
+    }
+    for (index, item) in
+        super::batch_routing::accepted_answers(owners.keys().copied(), &response.responses)
+    {
+        if item.status != 429 {
+            continue;
+        }
+        let Some(budget) = owners.get(&index) else {
+            continue;
+        };
+        let (_, _, retry_after) = response_parts(item);
+        if let Ok(hold) = client.mailbox_hold(budget) {
+            crate::client::record_throttle_hold(&hold, item.status, retry_after);
+        }
+    }
 }
 
 /// Convert the correlated wire answer at one boundary. Status remains numeric

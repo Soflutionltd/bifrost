@@ -129,7 +129,8 @@ pub(crate) async fn delete_thread(
         // Bind permanentDelete to the same parentFolderId/etag snapshot used
         // to choose these members. A second ETag read could otherwise authorize
         // deletion after a member moved out of Trash.
-        let batch_size = account.capabilities.batching_policy.max_items.max(1);
+        let batch_size =
+            crate::account::batch::width(account.capabilities.batching_policy.max_items);
         let mut progress = BatchProgress::default();
         let all_targets: Vec<_> = destroy.iter().map(|(id, _)| id.clone()).collect();
         for (chunk_index, chunk) in destroy.chunks(batch_size).enumerate() {

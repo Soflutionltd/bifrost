@@ -140,6 +140,51 @@ mod tests {
         assert_eq!(gate.current().unwrap().kind, HoldKind::QuotaExhausted);
     }
 
+    /// An absorbing gate sleeps a short hold and dispatches after it, refuses
+    /// a hold longer than `max_absorbed_wait` without dispatching, and counts
+    /// every hold it has slept against that one allowance, so successive
+    /// extensions cannot keep it asleep past it.
+    #[tokio::test(start_paused = true)]
+    async fn an_absorbing_gate_sleeps_short_holds_and_refuses_long_ones() {
+        let script = ScriptedDispatch::new([canned(StatusCode::OK, b"")]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let gate = net.shared_hold("absorb");
+        let send = || {
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .hold_gate("absorb")
+                .absorb_short_holds()
+                .send()
+        };
+
+        gate.record(deadline(3), HoldKind::RateLimited);
+        let start = Instant::now();
+        send().await.expect("dispatched after the short hold");
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        assert_eq!(script.requests().len(), 1);
+
+        gate.record(deadline(60), HoldKind::RateLimited);
+        assert!(matches!(send().await, Err(Error::LocalHold { .. })));
+        assert_eq!(script.requests().len(), 1);
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        // Each hold alone is short, but a second one past what is left of
+        // the allowance refuses.
+        let renewing = gate.clone();
+        let extender = tokio::spawn(async move {
+            // Mid-sleep: the hold now ends at 6 s, 3 s past the wake-up,
+            // and only 2 s of the allowance remain.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            renewing.record(deadline(4), HoldKind::RateLimited);
+        });
+        gate.record(deadline(3), HoldKind::RateLimited);
+        assert!(matches!(send().await, Err(Error::LocalHold { .. })));
+        extender.await.unwrap();
+        assert_eq!(script.requests().len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn hold_expiry_reuses_old_and_new_handles_without_forking() {
         let script = ScriptedDispatch::new([]);

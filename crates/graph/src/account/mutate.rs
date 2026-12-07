@@ -66,7 +66,7 @@ pub(crate) fn bulk_set_flags_if_version_stream(
         // envelope can preserve distinct caller ETags. This is not an atomic
         // transaction: a stale target's 412 does not reject its siblings.
         // https://learn.microsoft.com/en-us/graph/json-batching
-        let mut chunks = targets.ready_chunks(account.capabilities.batching_policy.max_items.clamp(1, 20));
+        let mut chunks = targets.ready_chunks(super::batch::width(account.capabilities.batching_policy.max_items));
         while let Some(chunk) = chunks.next().await {
             let mut groups: Vec<(Vec<ObjectId>, HashMap<String, GraphETag>)> =
                 vec![(Vec::new(), HashMap::new())];
@@ -157,8 +157,7 @@ fn bulk_mutation_stream(
     kind: MutationKind,
 ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
     Box::pin(async_stream::stream! {
-        let max_items = account.capabilities.batching_policy.max_items
-            .clamp(1, super::batch::LIMIT);
+        let max_items = super::batch::width(account.capabilities.batching_policy.max_items);
         let mut chunk = Vec::with_capacity(max_items);
         loop {
             let next = targets.next().await;

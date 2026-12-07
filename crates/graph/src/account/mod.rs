@@ -1,5 +1,5 @@
 pub(crate) mod autodiscover;
-mod batch;
+pub(crate) mod batch;
 mod batch_routing;
 mod blob;
 mod calendar;

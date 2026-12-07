@@ -824,8 +824,9 @@ async fn submit_message_write_chunks_with_absence(
     absent: crate::account::batch::AbsentMeans,
 ) -> Result<BatchProgress, AccountError> {
     let mut progress = BatchProgress::default();
-    for (chunk_index, chunk) in requests.chunks(crate::account::batch::LIMIT).enumerate() {
-        let offset = chunk_index * crate::account::batch::LIMIT;
+    let width = crate::account::batch::width(crate::account::batch::LIMIT);
+    for (chunk_index, chunk) in requests.chunks(width).enumerate() {
+        let offset = chunk_index * width;
         let chunk_targets = &targets[offset..offset + chunk.len()];
         let mut chunk = chunk.to_vec();
         crate::account::mutate::assign_batch_ids(&mut chunk);

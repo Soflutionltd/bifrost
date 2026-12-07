@@ -388,7 +388,7 @@ fn routed_error_context_leaves_throttle_decisions_to_classification() {
             None,
         ));
         let error = crate::account::graph_error::into_account_error(
-            client.with_mailbox_context(&Resource::Outlook, source),
+            client.with_mailbox_context(&Resource::Outlook, None, source),
             crate::account::graph_error::GraphErrorContext::graph(
                 bifrost_types::AccountOperation::SyncChanges,
             ),
@@ -1324,4 +1324,125 @@ async fn an_exhausted_script_fails_loudly_instead_of_reaching_the_network() {
     )]);
     let _ = client.get_profile().await;
     let _ = client.get_profile().await;
+}
+
+/// A mailbox 429 holds the next request to that mailbox for the server's
+/// stated wait: a short one is slept (the caller sees a delay, not an
+/// error), and nothing reaches the wire before it ends.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_mailbox_429_holds_a_sibling_request_through_a_short_wait() {
+    use reqwest::StatusCode;
+    let client = GraphClient::new("token");
+    client.script_rest([
+        ScriptedRestResponse::empty(StatusCode::TOO_MANY_REQUESTS).with_header("Retry-After", "3"),
+        ScriptedRestResponse::json(StatusCode::OK, serde_json::json!({"ok": true})),
+    ]);
+    let url = client.api_url("/me/messages").expect("url");
+    let throttled = client
+        .get::<serde_json::Value>(Resource::Outlook, &url)
+        .await;
+    assert!(
+        throttled.is_err(),
+        "a disabled retry policy returns the 429"
+    );
+    let start = tokio::time::Instant::now();
+    let mut sibling = Box::pin(client.get::<serde_json::Value>(Resource::Outlook, &url));
+    drive_pending(sibling.as_mut()).await;
+    assert_eq!(client.wire_attempts(), 1, "held inside the server's wait");
+    sibling.await.expect("dispatched once the hold ended");
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    assert_eq!(client.wire_attempts(), 2);
+}
+
+/// A long hold refuses the sibling locally, with no wire attempt, stamped
+/// with the mailbox that holds it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_long_mailbox_hold_refuses_a_sibling_without_dispatch() {
+    use reqwest::StatusCode;
+    let client = GraphClient::new("token");
+    client
+        .script_rest([ScriptedRestResponse::empty(StatusCode::TOO_MANY_REQUESTS)
+            .with_header("Retry-After", "60")]);
+    let url = client.api_url("/me/messages").expect("url");
+    let _ = client
+        .get::<serde_json::Value>(Resource::Outlook, &url)
+        .await;
+    match client
+        .get::<serde_json::Value>(Resource::Outlook, &url)
+        .await
+    {
+        Err(GraphError::MailboxContext { budget, source }) => {
+            assert_eq!(budget, client.mailbox_budget());
+            assert!(matches!(
+                *source,
+                GraphError::Net(bifrost_net::Error::LocalHold { .. })
+            ));
+        }
+        other => panic!("a held sibling is refused locally: {:?}", other.err()),
+    }
+    assert_eq!(client.wire_attempts(), 1);
+}
+
+/// A 429 answering one leg of a `$batch` holds that leg's mailbox, and only
+/// that mailbox: the batch transport publishes it, not the lane that later
+/// classifies the item.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_batch_item_429_holds_only_its_own_mailbox() {
+    use reqwest::StatusCode;
+    let primary = GraphClient::new("token");
+    let shared = primary.for_shared_mailbox("shared@contoso.com");
+    primary.script_rest([ScriptedRestResponse::json(
+        StatusCode::OK,
+        serde_json::json!({"responses": [
+            {"id": "0", "status": 200, "body": {}},
+            {"id": "1", "status": 429, "headers": {"Retry-After": "60"}},
+        ]}),
+    )]);
+    let request = crate::types::BatchRequest {
+        requests: ["/me/messages/a", "/users/shared%40contoso.com/messages/b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, url)| crate::types::BatchRequestItem {
+                id: index.to_string(),
+                method: "GET".into(),
+                url: url.into(),
+                body: None,
+                headers: None,
+            })
+            .collect(),
+    };
+    crate::account::batch::submit(
+        &primary,
+        Resource::Batch(vec![primary.clone(), shared.clone()]),
+        &request,
+    )
+    .await
+    .expect("envelope answered");
+    let held = |client: &GraphClient| {
+        primary
+            .mailbox_hold(&client.mailbox_budget())
+            .expect("attached")
+            .current()
+    };
+    assert!(
+        held(&shared).is_some(),
+        "the throttled leg's mailbox is held"
+    );
+    assert!(held(&primary).is_none(), "the healthy leg's mailbox is not");
+}
+
+/// Background work narrows a `$batch` envelope to one under the mailbox's
+/// concurrency, so its claim fits under net's Interactive reserve; a
+/// request a user is waiting for keeps the full envelope.
+#[tokio::test]
+async fn background_batches_leave_the_interactive_slot_free() {
+    use crate::account::batch::{BACKGROUND_WIDTH, LIMIT, width};
+    use bifrost_types::WorkClass;
+    assert_eq!(width(LIMIT), LIMIT);
+    assert_eq!(width(2), 2);
+    for class in [WorkClass::Live, WorkClass::Backfill] {
+        let narrowed = class.scope(async { width(LIMIT) }).await;
+        assert_eq!(narrowed, BACKGROUND_WIDTH);
+        assert!(narrowed < MAILBOX_CONCURRENCY);
+    }
 }

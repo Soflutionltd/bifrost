@@ -359,6 +359,7 @@ struct RequestBuilderInner {
     /// Additional concurrency claims, composed with the account claim.
     concurrency: Vec<(ConcurrencyLimit, usize)>,
     hold_gate: Option<crate::HoldKey>,
+    absorb_short_holds: bool,
     error_observer: Option<ErrorObserver>,
     redirect_guard: Option<RedirectGuard>,
     hop_policy: Option<Arc<dyn crate::HopPolicy>>,
@@ -446,6 +447,24 @@ impl RequestBuilder {
         self
     }
 
+    /// Sleep through a short hold on the `hold_gate` key instead of refusing.
+    ///
+    /// Checked before each pass of the attempt loop (before rate admission,
+    /// token lookup and attempt counting): a held key whose remaining time,
+    /// added to the hold time this request has already slept, is at most
+    /// `RetryPolicy::max_absorbed_wait` and fits the deadline is slept, then
+    /// re-read. Any other hold refuses there with `Error::LocalHold`. The
+    /// gate sleep budget is separate from the status-retry allowance. The
+    /// dispatch-time gate still refuses a hold recorded while admission or
+    /// token lookup waited. This is the "Who owns a retry" split applied to
+    /// holds: a user waiting on a request a sibling's short throttle blocks
+    /// sees a brief delay, not an error.
+    #[must_use]
+    pub fn absorb_short_holds(mut self) -> Self {
+        self.inner.absorb_short_holds = true;
+        self
+    }
+
     /// Observe every status >= 400 before authentication or retry decisions.
     /// The body is the existing capped diagnostic prefix, including any
     /// truncation/read-failure marker. Redirects and successes are not observed.
@@ -524,6 +543,7 @@ impl RequestBuilder {
                 bytes_in: None,
                 concurrency: Vec::new(),
                 hold_gate: None,
+                absorb_short_holds: false,
                 error_observer: None,
                 redirect_guard: None,
                 hop_policy: None,
@@ -1275,6 +1295,7 @@ async fn exchange(
         bytes_in: caller_bytes_in,
         concurrency,
         hold_gate,
+        absorb_short_holds,
         error_observer,
         redirect_guard,
         hop_policy,
@@ -1404,9 +1425,45 @@ async fn exchange(
     // Wire attempts actually dispatched, across retries, 401 refresh and
     // redirect hops.
     let mut dispatched_attempts = 0_u32;
+    // Hold time this request has slept at its gate (`absorb_short_holds`).
+    let mut hold_slept = Duration::ZERO;
     let outcome = async {
         'outer: loop {
             deadline.remaining()?;
+            // A hold already known is decided before any admission, token or
+            // attempt state is touched, so sleeping it spends none of them.
+            if absorb_short_holds
+                && let Some(key) = hold_gate.as_ref()
+                && let Some(held) = account.shared_hold(key).current()
+            {
+                let wait = held.deadline.remaining();
+                let budget = policy.max_absorbed_wait.saturating_sub(hold_slept);
+                if wait > budget || !deadline.fits(wait) {
+                    return Err(Error::LocalHold {
+                        key: key.as_str().to_owned(),
+                        held,
+                        evidence: crate::RequestEvidence::from_ledger(
+                            std::mem::take(&mut prior_attempts),
+                            ledger.clone(),
+                        ),
+                    });
+                }
+                let slept = deadline.sleep(wait).await;
+                hold_slept += wait;
+                // A timer waking past the deadline keeps the hold as the
+                // caller's pacing evidence rather than a bare timeout.
+                if slept.is_err() || deadline.remaining().is_err() {
+                    return Err(Error::LocalHold {
+                        key: key.as_str().to_owned(),
+                        held,
+                        evidence: crate::RequestEvidence::from_ledger(
+                            std::mem::take(&mut prior_attempts),
+                            ledger.clone(),
+                        ),
+                    });
+                }
+                continue 'outer;
+            }
             let hop_credential = hop.credential(hop_policy.as_deref())?;
             // Per-leg HopPolicy admission above is authoritative for its own
             // source, including Outlook and DAV on composed account handles.

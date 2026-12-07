@@ -99,7 +99,7 @@ pub(crate) async fn message_reactions(
     let filter = format!("$filter=id eq '{owner_id}' or id eq '{count_id}'");
 
     let suffix = format!("/singleValueExtendedProperties?{filter}");
-    for chunk in supported.chunks(super::batch::LIMIT) {
+    for chunk in supported.chunks(super::batch::width(super::batch::LIMIT)) {
         // An id whose shared mailbox is no longer configured has no URL to
         // build. It fails in the FAILED LANE, like the public-folder ids
         // above, and for a second reason on top of the per-item one: past

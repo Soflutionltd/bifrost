@@ -241,6 +241,16 @@ returns `Error::LocalHold { key, held, evidence }` without dispatching or
 recording anything back into the hold. Already dispatched attempts finish.
 Rate admission is refunded by the existing debit guard on a local refusal.
 
+`RequestBuilder::absorb_short_holds()` applies the "Who owns a retry" split
+to the gate. Before each pass of the attempt loop (ahead of rate admission,
+token lookup and attempt counting), a held key whose remaining time, added
+to the hold time the request has already slept, is at most
+`RetryPolicy::max_absorbed_wait` and fits the deadline is slept and re-read;
+any other hold refuses there with `LocalHold`. The gate sleep allowance is
+separate from the status-retry one. The dispatch-time check is unchanged, so
+a hold recorded during admission or token lookup still refuses. Graph opts
+in; Gmail's project hold does not.
+
 `evidence.attempts()` retains the earlier diagnostics in order, including transport state and
 response status, headers and capped diagnostic body. An initial refusal has no
 earlier attempts and translates with `Attempt(Unsent)`. A refusal between
@@ -654,8 +664,8 @@ server gave no wait for.
 A 429 absorbed by this retry loop is not returned as an `AccountError` to
 `bifrost-sync`, so it does not populate the engine's shared throttle bucket.
 `observe_errors` still sees the response before retry and can record a provider
-hold in net's shared registry. Only requests using the matching `hold_gate`
-encounter that hold before dispatch. Declaring the same engine throttle budget
+hold in net's shared registry (Gmail per project, Graph per mailbox). Only
+requests using the matching `hold_gate` encounter that hold before dispatch. Declaring the same engine throttle budget
 alone does not propagate an absorbed response to work using another transport
 or net gate. A terminal server throttle can reach the engine through ordinary
 error translation; a net `LocalHold` instead supplies operation-only pacing,

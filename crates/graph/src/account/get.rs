@@ -30,8 +30,9 @@ pub(crate) fn get_stream(
     projection: Projection,
 ) -> AccountStream<SyncEvent<ItemOutcome<HydratedObject>>> {
     Box::pin(async_stream::stream! {
-        let max_items = account.capabilities.batching_policy.max_items
-            .clamp(1, super::batch::LIMIT);
+        // Also narrows chunks that turn out to hold EWS (public-folder) ids,
+        // since the REST/EWS split happens per chunk.
+        let max_items = super::batch::width(account.capabilities.batching_policy.max_items);
         let mut chunk = Vec::with_capacity(max_items);
         // The input is a stream, so "is this the last chunk" is only
         // known after the input ends. Hold a filled chunk back by one
