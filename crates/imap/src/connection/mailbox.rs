@@ -404,6 +404,59 @@ impl ImapConnection {
         Ok(())
     }
 
+    /// Leave the current mailbox before a SELECT or EXAMINE of `target` would
+    /// switch to it undelimited.
+    ///
+    /// A switch on a server that does not promise `[CLOSED]` reads responses
+    /// that may belong to either mailbox, so the driver publishes them as
+    /// nobody's: a flag change another client made in the previous mailbox
+    /// and announced in that window would reach no pass of it. An enterprise
+    /// Outlook user expects that change to show, so the session leaves the
+    /// previous mailbox first, while everything it reads is still that
+    /// mailbox's: UNSELECT where it is available, else CLOSE when the
+    /// selection was opened by EXAMINE (which removes nothing there). A
+    /// read-write selection on a server without UNSELECT, or a refused
+    /// deselection, keeps the ambiguous switch. A reopen of the same mailbox
+    /// is attributed by folder already and is left alone.
+    ///
+    /// For a holder with the session to itself: the decisions read the
+    /// driver's published state, which only this holder's commands move.
+    /// An error is returned only when the session is no longer usable.
+    pub(crate) async fn deselect_before_switch(
+        &self,
+        target: &crate::types::MailboxName,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let snapshot = self.state_rx.borrow().clone();
+        if snapshot.session_state != SessionState::Selected
+            || snapshot.selected.as_ref() == Some(target)
+            || snapshot.session.promises_closed()
+        {
+            return Ok(());
+        }
+        match self.unselect(timeout).await {
+            Ok(()) => return Ok(()),
+            Err(error) if !self.is_reusable() => return Err(error),
+            Err(_) => {}
+        }
+        // Re-read: the refused attempt may itself have moved the session.
+        let snapshot = self.state_rx.borrow().clone();
+        if snapshot.session_state != SessionState::Selected
+            || snapshot.selected_by_examine.is_none()
+            || snapshot.selected_by_examine != snapshot.selected
+        {
+            return Ok(());
+        }
+        match self
+            .execute_request(super::request::Close {}, timeout)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if !self.is_reusable() => Err(error),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// STATUS of a mailbox without selecting it (RFC 3501 Section 6.3.10).
     ///
     /// `items` may be either a raw status item list such as

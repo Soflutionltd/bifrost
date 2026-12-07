@@ -337,6 +337,7 @@ pub(crate) fn admit_for_encoding(
         mailbox_selected: false,
         selected: None,
         selected_uidvalidity: None,
+        selected_by_examine: None,
     };
     admission::admit(
         command,

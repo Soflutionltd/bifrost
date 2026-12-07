@@ -68,7 +68,6 @@ request! {
     dispatch::TaggedOkConsumer::default()
 }
 
-#[cfg(test)]
 request! {
     Close {  } =>
     Command::Close,

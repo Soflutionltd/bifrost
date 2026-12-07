@@ -212,10 +212,6 @@ struct PoolInner {
     // the write guard before draining, so no admitted dial outlives completion.
     dials: tokio::sync::RwLock<()>,
     cancel_dials: tokio_util::sync::CancellationToken,
-    /// Signalled whenever an Interactive waiter queues, so a walk holding a
-    /// session can hand it over at its next safe point
-    /// (`Pool::interactive_demand`).
-    demand: tokio::sync::Notify,
     close_completion:
         std::sync::OnceLock<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>,
     /// The account's `scope_wakes` and pending flag checks, installed as the
@@ -298,7 +294,6 @@ impl Pool {
                 }]),
                 dials: tokio::sync::RwLock::new(()),
                 cancel_dials: tokio_util::sync::CancellationToken::new(),
-                demand: tokio::sync::Notify::new(),
                 close_completion: std::sync::OnceLock::new(),
                 wakes,
             }),
@@ -393,21 +388,6 @@ impl Pool {
             .lock()
             .expect("pool lock poisoned")
             .interactive_waiting()
-    }
-
-    /// Resolves once an Interactive acquisition is queued for a returned
-    /// member: at once if one already is. The wake is registered before the
-    /// queue is read, so a waiter that queues in between is not missed.
-    pub(crate) async fn interactive_demand(&self) {
-        loop {
-            let notified = self.inner.demand.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.interactive_waiting() {
-                return;
-            }
-            notified.await;
-        }
     }
 
     pub(super) fn long_lived_slots(&self) -> &Arc<Semaphore> {
@@ -767,9 +747,6 @@ impl PoolInner {
             precedence,
             |waiter| (waiter.precedence, &mut waiter.overtaken),
         );
-        if precedence.interactive() {
-            self.demand.notify_waiters();
-        }
         WaiterGuard {
             pool: Arc::clone(self),
             id,
@@ -2450,24 +2427,19 @@ mod tests {
         ));
     }
 
-    /// The demand signal a walk waits on fires for an Interactive waiter
-    /// only, and at once when one is already queued.
+    /// The signal a walk's command-boundary yield reads counts a queued
+    /// Interactive waiter only.
     #[tokio::test]
-    async fn interactive_demand_fires_for_a_queued_open_only() {
+    async fn interactive_waiting_counts_a_queued_open_only() {
         let (pool, _peer, _) = budget_pool(1, 0).await;
         let _held = pool.checkout_any().await.unwrap();
-        let mut demand = Box::pin(pool.interactive_demand());
-        assert!(futures::poll!(&mut demand).is_pending());
+        assert!(!pool.interactive_waiting());
         let mut live = Box::pin(WorkClass::Live.scope(pool.checkout_any()));
         assert!(futures::poll!(&mut live).is_pending());
-        assert!(futures::poll!(&mut demand).is_pending());
-        // A fresh wait reads the queue itself, so a Live waiter must not
-        // satisfy it either.
-        assert!(futures::poll!(Box::pin(pool.interactive_demand())).is_pending());
+        assert!(!pool.interactive_waiting());
         let mut open = Box::pin(pool.checkout_any());
         assert!(futures::poll!(&mut open).is_pending());
-        assert!(futures::poll!(&mut demand).is_ready());
-        assert!(futures::poll!(Box::pin(pool.interactive_demand())).is_ready());
+        assert!(pool.interactive_waiting());
     }
 
     #[tokio::test]

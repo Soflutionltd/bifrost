@@ -89,6 +89,9 @@ struct Selection {
     exists: Option<u32>,
     /// The last RECENT count reported. A removal says nothing about RECENT.
     recent: Option<u32>,
+    /// Opened by EXAMINE: read-only by protocol, so CLOSE on it expunges
+    /// nothing (RFC 3501 section 6.4.2).
+    by_examine: bool,
 }
 
 impl Selection {
@@ -514,6 +517,13 @@ impl ProtocolState {
             mailbox_selected: self.mailbox_selected,
             selected: self.selected.clone(),
             selected_uidvalidity: self.selection_uidvalidity(),
+            selected_by_examine: self
+                .selection
+                .as_ref()
+                .filter(|selection| {
+                    selection.by_examine && matches!(self.state, SessionState::Selected)
+                })
+                .map(|selection| selection.mailbox.clone()),
         }
     }
 
@@ -596,8 +606,6 @@ impl ProtocolState {
             Command::Logout => PendingEffect::Logout,
             Command::Login { .. } | Command::Authenticate { .. } => PendingEffect::Authenticate,
             Command::Select { mailbox, .. } | Command::Examine { mailbox, .. } => {
-                use crate::types::Capability;
-                let caps = &self.session.capabilities;
                 self.opening = Some(Opening {
                     tag: tag.to_owned(),
                     target: Selection {
@@ -606,13 +614,11 @@ impl ProtocolState {
                         uids_attributable: true,
                         exists: None,
                         recent: None,
+                        by_examine: matches!(command, Command::Examine { .. }),
                     },
                     prior: self.selection.clone(),
                     closed_seen: false,
-                    closed_guaranteed: self.session.qresync_enabled()
-                        || self.session.imap4rev2_active()
-                        || caps.contains(&Capability::Condstore)
-                        || caps.contains(&Capability::QResync),
+                    closed_guaranteed: self.session.promises_closed(),
                     ambiguous: false,
                     grants_pending: 0,
                     held: HeldEvidence::default(),

@@ -658,7 +658,8 @@ server text would bypass the diagnostics consent tiers). Provenance:
   change whose flag checks are all recorded before its wake. With a previous
   selection and no `[CLOSED]` at all a response may be either mailbox's and
   publishes nothing, except on a reopen of the same mailbox, where it wakes
-  that folder. A response read while the SELECT still waits for a
+  that folder; the account avoids that case by leaving the previous mailbox
+  first where it safely can (Basic cursor below). A response read while the SELECT still waits for a
   synchronizing literal's `+` is the previous selection's for certain (the
   server does not have the command yet): it is attributed and counted as
   outside any opening, against the saved prior selection a BAD restores.
@@ -1291,10 +1292,10 @@ session of its own and serves every lane of that folder from it.
   session sends nothing and fails its targets unsent.
 - Capacity. Slots are `pool_cap` minus the push carve-out minus one, so
   ordinary work keeps a session; zero slots disables retention. Each retained
-  folder is one session fewer for ordinary work: at the smallest cap that
-  retains anything, a consumer that awaits a hydration before draining a walk
-  of another folder waits on the walk's own session, as it does at
-  `pool_cap = 1` without retention. Push and retained selections also
+  folder is one session fewer for ordinary work; an ordinary walk gives its
+  session back whenever its consumer stalls (Session pool and priority), so a
+  consumer that awaits a hydration before draining it is not stuck behind
+  it. Push and retained selections also
   reserve against a shared ceiling of one less than the physical session
   cap, across overlapping account instances. A busy ordinary session still
   serves ordinary work. When a retention claim has capacity under both
@@ -1591,7 +1592,7 @@ the engine does not yet turn them into a retirement.
 
 - `QResync { uidvalidity, modseq, known_uids, known_uids_complete }`: the QRESYNC SELECT supplies VANISHED and changed-FETCH data since the cached MODSEQ. No second `UID FETCH ... CHANGEDSINCE ... VANISHED` is issued. Because the known-UID parameter can restrict SELECT responses to the old baseline (RFC 7162 Section 3.2.5.1), a live UID count that disagrees with EXISTS triggers `UID SEARCH ALL` and a membership diff before checkpointing. A failed SEARCH cannot advance the cursor; a successful reconciliation retains SELECT's HIGHESTMODSEQ so concurrent changes remain eligible for the next poll. VANISHED ranges are subtracted from the live known set before removals are emitted, so unknown UIDs and coalesced holes produce no membership changes.
 - `Condstore { uidvalidity, modseq, known_uids }`: bounded streaming flag diff via `CHANGEDSINCE`; expunge detection via UID-list diff against `known_uids`. `CHANGEDSINCE` returns arrivals as well as updates, so a UID absent from `known_uids` is not emitted as `Updated` - the baseline diff reports it as `Added`, once. The QRESYNC path guards the same hazard through `record_fetch_change` / `fetch_change_seen`. A UID is announced `Updated` once per pass, across flushed pages: an unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives as a second row in the same stream, and every row still records its MODSEQ.
-- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped, unless a SELECT row the selection provably reported names a UID outside the baseline, which disproves the inference and runs the SEARCH. The live set decides membership: a server-authored `changed_messages` UID in both the baseline and the live set is `Updated` (once per pass, however many rows name it); any other is no change here (an arrival is the diff's `Added`, a baseline UID gone from the live set its `Removed`, and a UID in neither arrived and was expunged before the SEARCH), and none invalidates the cursor. A MODSEQ is recorded only for a live UID. Rows the selection could not delimit from a previous mailbox (`SelectedMailbox::changes_ambiguous`: a prior selection of another mailbox, or of this one under another or unknown UIDVALIDITY, and no `[CLOSED]`) are hints like a pending flag check: they count only with FLAGS, record no MODSEQ and never disprove the skip; a QRESYNC pass given such a replay does not consume it and continues as CONDSTORE on the same selection. A legacy switch therefore loses the previous mailbox's rows (published nowhere, since they may be either mailbox's). Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
+- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped, unless a SELECT row the selection provably reported names a UID outside the baseline, which disproves the inference and runs the SEARCH. The live set decides membership: a server-authored `changed_messages` UID in both the baseline and the live set is `Updated` (once per pass, however many rows name it); any other is no change here (an arrival is the diff's `Added`, a baseline UID gone from the live set its `Removed`, and a UID in neither arrived and was expunged before the SEARCH), and none invalidates the cursor. A MODSEQ is recorded only for a live UID. Rows the selection could not delimit from a previous mailbox (`SelectedMailbox::changes_ambiguous`: a prior selection of another mailbox, or of this one under another or unknown UIDVALIDITY, and no `[CLOSED]`) are hints like a pending flag check: they count only with FLAGS, record no MODSEQ and never disprove the skip; a QRESYNC pass given such a replay does not consume it and continues as CONDSTORE on the same selection. To keep such a switch from happening, every account SELECT on a session selected on another mailbox, on a server that does not promise `[CLOSED]`, first leaves that mailbox (`ImapConnection::deselect_before_switch`): UNSELECT where advertised, else CLOSE when EXAMINE opened the selection (RFC 3501 section 6.4.2: it removes nothing there), so what the server announces meanwhile is still the old mailbox's evidence and the SELECT starts from no selection. An enterprise Outlook user expects another client's flag change to show, at the price of one round trip per switch on such servers. What remains a legacy switch, and loses the previous mailbox's rows (published nowhere, since they may be either mailbox's): leaving a read-write selection on a server without UNSELECT (CLOSE would expunge), or a refused deselection. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
 
 All three strategies emit at most `BATCH_ITEMS` changes per page. CONDSTORE
 drives its bounded FETCH receiver and command future together, and treats the
@@ -2922,11 +2923,17 @@ nothing else to rank against):
   the operation's class into the task; the class does not cross a spawn on its
   own, and an unscoped worker would read as Interactive.
 - An ordinary inventory walk hands its session to a queued Interactive checkout
-  at safe points (`inventory.rs` `WalkSession`): before each FETCH (a band is
-  fetched in commands of `INVENTORY_UIDS_PER_FETCH` UIDs), while a page waits on
-  a full channel, and before terminal output. A walk without MODSEQ yields only
-  between bands, since within a band the fold merges unsolicited FLAGS updates
-  for rows not yet emitted. It takes a session back under its own class and
+  before each FETCH (a band is fetched in commands of
+  `INVENTORY_UIDS_PER_FETCH` UIDs; `inventory.rs` `WalkSession`), and gives it
+  back to anyone, whatever class queues or none, whenever a page meets a full
+  channel, and before terminal output: a walk never holds a session while it
+  waits on its consumer. A consumer that reads a page and then awaits a
+  Backfill or Live hydration before polling the walk again would otherwise
+  wait on the walk's own session at `pool_cap = 1`. Pages go out only after a
+  band's FETCH commands finished, so this costs at most one reselection per
+  band. A walk without MODSEQ yields to an open only between bands, since
+  within a band the fold merges unsolicited FLAGS updates for rows not yet
+  emitted. It takes a session back under its own class and
   continues on its original cursor only if the reselection shows the same
   UIDVALIDITY, still sticky and not retained, and (when it began with MODSEQ) a
   MODSEQ no lower than any selection the walk saw; otherwise a full walk asks for
@@ -2934,7 +2941,16 @@ nothing else to rank against):
 - Limits: an open waits behind at most one FETCH command of a yielding walk. A
   walk on a retained selection, or on the ordinary one-shot UIDNOTSTICKY
   fallback, does not yield (giving up the selection would invalidate the ids it
-  minted), nor does the `UID SEARCH` that stands in for a missing UIDNEXT.
+  minted), nor does the `UID SEARCH` that stands in for a missing UIDNEXT. The
+  one-shot walk does not wait on its consumer either: a page the channel cannot
+  take at once is kept in order while the walk keeps fetching, and the session
+  is dropped before what was kept is sent. An open queued behind it waits for
+  its remaining FETCH commands, never for the consumer, and the buffer is
+  folder-sized at worst, like the UID list and flag baseline the walk already
+  holds. Ending the walk to relist after the open was rejected: its UIDs do not
+  survive a reselection, so each relist would meet the same queued checkout
+  and never finish. A retained walk still sends while holding its lease; it is
+  a long-lived session, not one ordinary work needs.
 
 No published knob is removed.
 

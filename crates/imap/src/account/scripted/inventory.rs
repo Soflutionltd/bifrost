@@ -343,6 +343,215 @@ async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
     );
 }
 
+/// A consumer that reads one page and then awaits a background checkout
+/// (a hydration) before polling the walk again gets the only session: the
+/// walk gives it back as soon as a page meets a full channel, whatever
+/// class is queued.
+#[tokio::test]
+async fn a_walk_blocked_on_its_consumer_gives_its_only_session_to_background_work() {
+    // More pages than the 64-page channel holds besides the one consumed.
+    const LAST: u32 = 12_000;
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let script = tokio::spawn(async move {
+        loop {
+            let line = read_line(&mut server).await;
+            if line.contains("EXAMINE") || line.contains("SELECT") {
+                respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* {LAST} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT {}] next\r\n* OK [HIGHESTMODSEQ 10] modseq\r\n{} OK selected\r\n", LAST + 1, tag_of(&line))).await;
+                continue;
+            }
+            assert!(line.contains("UID FETCH "), "{line}");
+            let range = line
+                .split_whitespace()
+                .skip_while(|word| *word != "FETCH")
+                .nth(1)
+                .expect("a UID range");
+            let (lo, hi) = range.split_once(':').expect("a UID range");
+            let (lo, hi): (u32, u32) = (lo.parse().unwrap(), hi.parse().unwrap());
+            let mut rows = String::new();
+            for uid in lo..=hi {
+                rows.push_str(&format!(
+                    "* {uid} FETCH (UID {uid} FLAGS (\\Seen) MODSEQ (3))\r\n"
+                ));
+            }
+            respond(
+                &mut server,
+                &format!("{rows}{} OK fetched\r\n", tag_of(&line)),
+            )
+            .await;
+            if lo == 1 {
+                return server;
+            }
+        }
+    });
+    let mut stream = {
+        let _walk = bifrost_types::WorkClass::Backfill.enter();
+        account.inventory_stream(crate::account::folder_scope(&folder))
+    };
+    assert!(matches!(
+        stream.next().await,
+        Some(InventoryEvent::Batch(_))
+    ));
+    // The consumer now awaits a hydration's checkout without draining.
+    let pool = std::sync::Arc::clone(&account.pool);
+    let mut hydration = Box::pin(
+        bifrost_types::WorkClass::Backfill.scope(async move { pool.checkout_any().await }),
+    );
+    let mut granted = None;
+    for _ in 0..100_000 {
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut hydration) {
+            granted = Some(result);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let held = granted
+        .expect("the hydration was handed the walk's session")
+        .expect("checkout succeeds");
+    drop(held);
+    let events = stream.collect::<Vec<_>>().await;
+    let _server = script.await.unwrap();
+    let rows: usize = events
+        .iter()
+        .map(|event| match event {
+            InventoryEvent::Batch(page) => page.items.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(rows + 128, LAST as usize);
+    assert!(matches!(events.last(), Some(InventoryEvent::Done(_))));
+}
+
+/// The one-shot UIDNOTSTICKY walk cannot give its selection up, so it never
+/// waits on its consumer holding it: what the channel cannot take is kept,
+/// the session goes back after the last FETCH, and a stalled consumer's
+/// hydration gets it then, with every row still delivered in order.
+#[tokio::test]
+async fn a_one_shot_walk_spills_rather_than_hold_its_session_for_its_consumer() {
+    const LAST: u32 = 12_000;
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* {LAST} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT {}] next\r\n* NO [UIDNOTSTICKY] temporary\r\n{} OK selected\r\n", LAST + 1, tag_of(&select))).await;
+        let search = read_line(&mut server).await;
+        assert!(search.contains("UID SEARCH ALL"), "{search}");
+        let listed: Vec<String> = (1..=LAST).map(|uid| uid.to_string()).collect();
+        respond(
+            &mut server,
+            &format!(
+                "* SEARCH {}\r\n{} OK found\r\n",
+                listed.join(" "),
+                tag_of(&search)
+            ),
+        )
+        .await;
+        loop {
+            let line = read_line(&mut server).await;
+            assert!(line.contains("UID FETCH "), "{line}");
+            let range = line
+                .split_whitespace()
+                .skip_while(|word| *word != "FETCH")
+                .nth(1)
+                .expect("a UID range");
+            let (lo, hi) = range.split_once(':').expect("a UID range");
+            let (lo, hi): (u32, u32) = (lo.parse().unwrap(), hi.parse().unwrap());
+            let mut rows = String::new();
+            for uid in lo..=hi {
+                rows.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n"));
+            }
+            respond(
+                &mut server,
+                &format!("{rows}{} OK fetched\r\n", tag_of(&line)),
+            )
+            .await;
+            if lo == 1 {
+                return server;
+            }
+        }
+    });
+    let mut stream = {
+        let _walk = bifrost_types::WorkClass::Backfill.enter();
+        account.inventory_stream(crate::account::folder_scope(&folder))
+    };
+    let first = stream.next().await;
+    let Some(InventoryEvent::Batch(first)) = first else {
+        panic!("a first page: {first:?}");
+    };
+    let pool = std::sync::Arc::clone(&account.pool);
+    let mut hydration = Box::pin(
+        bifrost_types::WorkClass::Backfill.scope(async move { pool.checkout_any().await }),
+    );
+    let mut granted = None;
+    for _ in 0..100_000 {
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut hydration) {
+            granted = Some(result);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    drop(
+        granted
+            .expect("the hydration was handed the walk's session")
+            .expect("checkout succeeds"),
+    );
+    let mut uids: Vec<u32> = first.items.iter().map(|item| uid_of(&item.id)).collect();
+    let events = stream.collect::<Vec<_>>().await;
+    let _server = script.await.unwrap();
+    for event in &events {
+        if let InventoryEvent::Batch(page) = event {
+            uids.extend(page.items.iter().map(|item| uid_of(&item.id)));
+        }
+    }
+    assert!(matches!(events.last(), Some(InventoryEvent::Done(_))));
+    assert_eq!(uids, (1..=LAST).rev().collect::<Vec<_>>());
+}
+
+/// An account SELECT on a session still selected on another mailbox, on a
+/// server that does not promise `[CLOSED]`, leaves that mailbox first.
+#[tokio::test]
+async fn an_account_select_unselects_the_previous_mailbox_on_a_legacy_server() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UNSELECT")).await;
+    let selecting = conn.select("Archive", std::time::Duration::from_secs(5));
+    let answer = async {
+        let line = read_line(&mut server).await;
+        respond(&mut server, &format!("* FLAGS ()\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] v\r\n{} OK selected\r\n", tag_of(&line))).await;
+    };
+    let (selected, ()) = tokio::join!(selecting, answer);
+    selected.unwrap();
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let script = tokio::spawn(async move {
+        let unselect = read_line(&mut server).await;
+        assert!(unselect.contains("UNSELECT"), "{unselect}");
+        respond(&mut server, &format!("{} OK done\r\n", tag_of(&unselect))).await;
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 1] next\r\n{} OK selected\r\n", tag_of(&select))).await;
+        server
+    });
+    let events = account
+        .inventory_stream(crate::account::folder_scope(&folder))
+        .collect::<Vec<_>>()
+        .await;
+    let _server = script.await.unwrap();
+    assert!(
+        matches!(events.last(), Some(InventoryEvent::Done(_))),
+        "{events:?}"
+    );
+}
+
+fn uid_of(id: &bifrost_types::ObjectId) -> u32 {
+    crate::account::decode_object_id(id, bifrost_types::AccountOperation::Hydrate)
+        .unwrap()
+        .message
+        .uid
+        .get()
+}
+
 #[tokio::test]
 async fn inventory_descending_bands_delay_cursor_until_complete() {
     bounded_inventory(Some(65538), false, false).await;

@@ -802,6 +802,15 @@ impl ImapAccount {
         // not the last command that can discover a withdrawn share. Preserve
         // the raw error here for strategy downgrade and preflight restamping.
         let options = self.select_options(purpose)?;
+        // Here, on the path committed to this SELECT and after every retained
+        // recheck, so a lane that ends up elsewhere never deselects for
+        // nothing. The record follows the session whatever the outcome.
+        let deselected = conn
+            .connection()
+            .deselect_before_switch(folder, self.command_timeout())
+            .await;
+        conn.set_selected_affinity(conn.connection().selected_mailbox());
+        deselected?;
         // Retain the numbered entry: a late SELECT for a deleted folder must
         // not teach a recreated same-name folder its predecessor's state.
         // Numbered here, immediately before the command, not when the entry

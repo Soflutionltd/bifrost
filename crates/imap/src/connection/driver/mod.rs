@@ -377,6 +377,9 @@ pub(super) struct ConnectionStateSnapshot {
     /// The selected mailbox's UIDVALIDITY when its UIDs may be attributed:
     /// a validated, sticky selection (`connection/evidence.rs`).
     pub selected_uidvalidity: Option<u32>,
+    /// The current selection's mailbox when a successful EXAMINE established
+    /// it: CLOSE on it removes nothing (RFC 3501 section 6.4.2).
+    pub selected_by_examine: Option<crate::types::MailboxName>,
 }
 
 impl std::ops::Deref for ConnectionStateSnapshot {
@@ -394,6 +397,7 @@ impl Default for ConnectionStateSnapshot {
             mailbox_selected: false,
             selected: None,
             selected_uidvalidity: None,
+            selected_by_examine: None,
         }
     }
 }

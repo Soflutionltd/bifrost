@@ -118,6 +118,7 @@ pub(crate) fn detached(
         mailbox_selected: session_state == SessionState::Selected,
         selected: None,
         selected_uidvalidity: None,
+        selected_by_examine: None,
     };
 
     // Dropping the command receiver makes any accidental wire call fail

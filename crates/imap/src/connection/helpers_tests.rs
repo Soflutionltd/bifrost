@@ -258,6 +258,7 @@ fn snapshot_supports_matches_the_authority() {
             mailbox_selected: false,
             selected: None,
             selected_uidvalidity: None,
+            selected_by_examine: None,
         };
         for capability in every_capability() {
             assert_eq!(

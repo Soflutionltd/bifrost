@@ -978,6 +978,7 @@ mod tests {
             mailbox_selected: true,
             selected: None,
             selected_uidvalidity: None,
+            selected_by_examine: None,
         }
     }
 

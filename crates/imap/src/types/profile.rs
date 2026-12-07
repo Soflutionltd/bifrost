@@ -112,6 +112,19 @@ impl SessionCapabilities {
     pub(crate) fn qresync_enabled(&self) -> bool {
         self.enabled.contains(&Capability::QResync)
     }
+
+    /// Whether a SELECT or EXAMINE that switches mailboxes is treated as
+    /// delimited by `[CLOSED]` (RFC 7162 section 3.2.11, RFC 9051): QRESYNC
+    /// enabled, IMAP4rev2 active, or CONDSTORE or QRESYNC advertised. One
+    /// rule for both the driver's attribution of a switch and the account's
+    /// decision to deselect before one.
+    pub(crate) fn promises_closed(&self) -> bool {
+        self.qresync_enabled()
+            || self.imap4rev2_active()
+            || self.capabilities.contains(&Capability::Condstore)
+            || self.capabilities.contains(&Capability::QResync)
+    }
+
     pub(crate) fn binary_fetch_usable(&self) -> bool {
         self.supports(&Capability::Binary) || self.imap4rev2_active()
     }

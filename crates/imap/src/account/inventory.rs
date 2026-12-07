@@ -464,9 +464,10 @@ const INVENTORY_UIDS_PER_FETCH: u32 = 8_192;
 /// `acquire_member`), so releasing is enough to hand it over; the walk's own
 /// re-checkout runs under the walk's class and queues behind the open.
 ///
-/// Safe points: before each FETCH command, and while a page waits on a full
-/// channel (the rows are in memory; a stalled consumer must not hold the
-/// session). The session is also dropped before terminal output. A walk
+/// Safe points: before each FETCH command (when an Interactive open is
+/// queued), and whenever a page meets a full channel, for any reason (the
+/// rows are in memory; a stalled consumer must not hold the session, see
+/// `send`). The session is also dropped before terminal output. A walk
 /// with no MODSEQ (Basic) yields only between bands: within a band the
 /// fold merges unsolicited FLAGS updates for rows not yet emitted, which a
 /// selection gap would lose with no MODSEQ to recover them.
@@ -567,27 +568,34 @@ impl WalkSession {
         Ok(())
     }
 
-    /// Send `event`, handing the session over if an open queues while the
-    /// channel is full.
+    /// Send `event`, giving the session back first whenever the channel is
+    /// full: a walk never holds a session while it waits on its consumer.
+    ///
+    /// Releasing only for a queued Interactive open was not enough. A
+    /// consumer may read a page and then await a hydration (a Backfill or
+    /// Live checkout) before it polls the walk again; on a one-session
+    /// account that checkout waits for the walk's session while the walk
+    /// waits for the consumer. Releasing on any full channel also serves
+    /// reclaimers that only take parked members (push, an overlapping
+    /// account instance). It costs at most one reselection per band: every
+    /// page is sent after the band's FETCH commands finished, and the
+    /// session is taken back only before the next one.
     async fn send(
         &mut self,
-        account: &ImapAccount,
         tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
         event: SyncEvent<InventoryEntry>,
     ) -> Result<(), InventoryError> {
-        let permit = if self.conn.is_some() {
-            tokio::select! {
-                biased;
-                permit = tx.reserve() => permit,
-                () = account.pool.interactive_demand() => {
-                    self.release();
-                    tx.reserve().await
-                }
+        let permit = match tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                return Err(ChannelDropped.into());
             }
-        } else {
-            tx.reserve().await
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                self.release();
+                tx.reserve().await.map_err(|_| ChannelDropped)?
+            }
         };
-        permit.map_err(|_| ChannelDropped)?.send(event);
+        permit.send(event);
         Ok(())
     }
 }
@@ -749,6 +757,7 @@ async fn run_inventory(
             obligations,
             &tx,
             &mut previous_bytes_in,
+            retained.is_none(),
         )
         .await?;
         let cursor = super::FolderCursor::Held {
@@ -759,6 +768,13 @@ async fn run_inventory(
             undelivered: UidSet::from_numbers(walked.undelivered),
         };
         let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+        // The last wire command is done. A one-shot walk's ordinary session
+        // goes back before anything waits on the consumer; a retained walk
+        // keeps its lease until its turn is recorded below.
+        let _lease = retained.map(|_| conn);
+        for event in walked.spilled {
+            tx.send(event).await.map_err(|_| ChannelDropped)?;
+        }
         finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
         // The folder's readable turn starts once its baseline is out; slot
         // rotation counts its residency from here.
@@ -948,11 +964,7 @@ async fn run_inventory(
                 let out = std::mem::take(&mut batch_items);
                 let bytes_in = session.bytes_in();
                 session
-                    .send(
-                        &account,
-                        &tx,
-                        batch(out, PageBoundary::Page, None, bytes_in),
-                    )
+                    .send(&tx, batch(out, PageBoundary::Page, None, bytes_in))
                     .await?;
             }
         }
@@ -976,11 +988,7 @@ async fn run_inventory(
                 ))
             });
             session
-                .send(
-                    &account,
-                    &tx,
-                    batch(out, PageBoundary::Page, checkpoint, bytes_in),
-                )
+                .send(&tx, batch(out, PageBoundary::Page, checkpoint, bytes_in))
                 .await?;
         }
         ceiling = lower - 1;
@@ -1055,6 +1063,9 @@ struct HeldWalk {
     /// Known UIDs the walk could not represent (owed by obligation).
     undelivered: Vec<u32>,
     last_page: Vec<InventoryEntry>,
+    /// Pages a one-shot walk could not hand over without waiting, in order,
+    /// to be sent once its session is gone.
+    spilled: std::collections::VecDeque<SyncEvent<InventoryEntry>>,
 }
 
 /// Walk a retained selection. Its UIDs are stable for as long as it lives,
@@ -1073,6 +1084,19 @@ struct HeldWalk {
 /// `Added` (and one that no longer lists it, a `Removed`). The MODSEQ
 /// cache is never touched: it is keyed by a UIDVALIDITY such a folder can
 /// repeat.
+///
+/// `spill` is set for the one-shot walk on an ordinary session (no retained
+/// slot was free). That walk cannot give its session up mid-walk: its UIDs
+/// are not preserved across selections, so it could not continue, and
+/// ending it to relist after an open livelocks under a consumer that
+/// hydrates before it drains (each relist meets the same queued checkout).
+/// So it never waits on its consumer either: a page the channel cannot take
+/// at once is kept in order, the walk keeps fetching at wire speed, and the
+/// caller drops the session before sending what was kept. The buffer is
+/// folder-sized at worst, like the UID list and flag baseline the walk
+/// already holds; an open queued behind such a walk waits for its remaining
+/// FETCH commands, never for the consumer. A retained walk sends as before:
+/// it holds a long-lived lease, not a session ordinary work needs.
 #[allow(clippy::too_many_arguments)]
 async fn walk_held(
     account: &ImapAccount,
@@ -1085,6 +1109,7 @@ async fn walk_held(
     obligations: &ObligationLedger,
     tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
     previous_bytes_in: &mut u64,
+    spill: bool,
 ) -> Result<HeldWalk, InventoryError> {
     let held = Some(generation);
     let mut uids = search_inventory_uids(conn.connection(), account.command_timeout()).await?;
@@ -1096,9 +1121,15 @@ async fn walk_held(
         flags: std::collections::BTreeMap::new(),
         undelivered: Vec::new(),
         last_page: Vec::new(),
+        spilled: std::collections::VecDeque::new(),
     };
     let groups: Vec<&[u32]> = uids.chunks(HELD_UIDS_PER_FETCH).collect();
     for (index, group) in groups.iter().enumerate() {
+        // A consumer that left ends the wire work here, and one that caught
+        // up takes what was spilled before the next command.
+        if spill {
+            flush_spilled(tx, &mut walked.spilled)?;
+        }
         let Some(operand) =
             UidSetExpr::from_uids(group.iter().filter_map(|uid| crate::types::Uid::new(*uid)))
         else {
@@ -1163,12 +1194,47 @@ async fn walk_held(
         }
         for page in items.chunks(BATCH_ITEMS) {
             let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
-            tx.send(batch(page.to_vec(), PageBoundary::Page, None, bytes_in))
-                .await
-                .map_err(|_| ChannelDropped)?;
+            let event = batch(page.to_vec(), PageBoundary::Page, None, bytes_in);
+            if spill {
+                offer_or_spill(tx, &mut walked.spilled, event)?;
+            } else {
+                tx.send(event).await.map_err(|_| ChannelDropped)?;
+            }
         }
     }
     Ok(walked)
+}
+
+/// Send what the channel takes now, oldest first, and keep the rest in
+/// order: a one-shot walk never waits on its consumer while it holds its
+/// ordinary session (see `walk_held`).
+fn offer_or_spill(
+    tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
+    spilled: &mut std::collections::VecDeque<SyncEvent<InventoryEntry>>,
+    event: SyncEvent<InventoryEntry>,
+) -> Result<(), ChannelDropped> {
+    spilled.push_back(event);
+    flush_spilled(tx, spilled)
+}
+
+fn flush_spilled(
+    tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
+    spilled: &mut std::collections::VecDeque<SyncEvent<InventoryEntry>>,
+) -> Result<(), ChannelDropped> {
+    while let Some(event) = spilled.pop_front() {
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
+                spilled.push_front(event);
+                return Ok(());
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(ChannelDropped),
+        }
+    }
+    if tx.is_closed() {
+        return Err(ChannelDropped);
+    }
+    Ok(())
 }
 
 async fn finish_inventory(
