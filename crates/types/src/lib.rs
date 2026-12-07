@@ -171,9 +171,9 @@ pub use events::{
     BackfillCheckpoint, BackfillProgress, Batch, BatchBoundaryError, Change, Checkpoint,
     HintPayload, IdentityGeneration, InvalidationHint, InventoryBatch, InventoryCompletion,
     InventoryEntry, InventoryEvent, InventoryPartition, InventoryPartitioning,
-    MembershipGeneration, ObjectChange, ObjectChangeKind, PageBoundary, PageCheckpoint, Partition,
-    PartitionEnd, Priority, Progress, PushSource, ScopeChange, ScopeChangeKind, SyncEvent,
-    lift_complete_walk,
+    MembershipGeneration, ObjectChange, ObjectChangeKind, Observation, PageBoundary,
+    PageCheckpoint, Partition, PartitionEnd, Priority, Progress, PushSource, ScopeChange,
+    ScopeChangeKind, SyncEvent, lift_complete_walk,
 };
 
 pub use rebaseline::{

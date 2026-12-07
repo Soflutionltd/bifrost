@@ -238,18 +238,25 @@ old field is not read, so its tracked items are refreshed once.
 
 What the certificate covers is the scan-based reconciliation: every
 difference between the cursor's baseline and the observations the cycle made
-after its frontier is announced. It does not cover a state the consumer
-fetched itself in between. A hydration that returns an intermediate read
-state which reverts before the next scan, under an unchanged ChangeKey,
-leaves the baseline and the listing equal, and nothing is announced while the
-consumer shows the intermediate state. Graph sees what it fetched, not what
-the consumer applied or in what order, so it cannot close this alone. It
-closes for this case if live Exchange is shown to move the ChangeKey on
-per-user read state (the round trip then differs from the baseline key), and
-in general only with a consumer apply fence. Re-announcing every observed
-item at each certifying scan would close the silent comparison at the cost
-of a full-folder refresh every scan interval; it was not taken against an
-unverified premise.
+after its frontier is announced, and every complete observation the scan made
+is delivered to the consumer as a `Change::Observed`. The baseline alone
+cannot see a state the consumer fetched itself in between: a hydration that
+returns an intermediate read state which reverts before the next scan, under
+an unchanged ChangeKey, leaves the baseline and the listing equal. Graph sees
+what it fetched, not what the consumer applied or in what order, so the
+comparison that closes this is the consumer's. A complete scan hands it, for
+every listed mail row with a ChangeKey and complete flags that the cycle did
+not already announce (tracked or not: a degraded folder tracks nothing), and
+for every kept probe's read-back, the fingerprint a `Metadata` hydration of
+that item carries (`ews_fingerprint`, the one builder for both). The consumer
+compares it against the hydration it applied and re-reads only what differs,
+so an Outlook user sees the server's read state within one scan interval
+without a full-folder rehydration. A row without a ChangeKey or with
+incomplete flags gives no observation; it already withholds the certificate.
+Rejected: an account-side hydration ledger (it records fetches, not
+application, and a dropped stream or reordered result defeats it) and
+re-announcing every row as `Updated` (a full-folder rehydration every scan
+interval).
 
 ## Module layout
 

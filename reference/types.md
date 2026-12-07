@@ -495,6 +495,23 @@ the object. The constructor and `lift_complete_walk` initialize this lane empty;
 providers with inventory tombstones fill it explicitly. `ObjectChangeKind::Updated`
 is an upsert for both known and unknown ids; `Created` is an optional precision hint.
 
+`Change::Observed(Observation)` is a provider's read of one object (`id` and
+`fingerprint`) yielded by `changes_stream` beside the cycle's changes. It is a
+hint, not a change: no row creation, no edge write, no destroy cancellation, no
+rebaseline sweep entry, and an id the consumer does not hold is ignored. The
+consumer compares the fingerprint against the one on the hydration result it
+last applied for the id, treats a held state without one (or whose displayed
+flags a `FlagsOnly` result or its own write changed since) as unknown, and
+re-reads on any difference. It compares at the apply boundary, so a read of the
+id still in flight is compared when it lands, and a consumer persisting the
+cycle's checkpoint finishes or persists the outstanding re-reads with it. It
+exists for value-compare change detection, where a state that moved and moved
+back compares equal to the provider's baseline while the consumer still shows
+the intermediate state; the EWS public-folder scan emits it (an Outlook user
+expects the read state they see to match the server's). The engine forwards it
+on the live path like an `ObjectChange`; the caller-built delivery doors do not
+refuse it, since it carries no authority.
+
 An inventory page or completion carries a `PageCheckpoint` rather than an
 `Option<Checkpoint>`: `None`, `Advance(checkpoint)`, or `Withheld(Option<..>)`.
 The variant is a function of the coverage beside it - `Withheld` exactly when

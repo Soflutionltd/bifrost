@@ -878,6 +878,41 @@ pub enum Change {
     /// Engine-issued consumer sweep markers. Providers yield neither these
     /// markers nor inventory entries from `changes_stream`.
     Rebaseline(crate::Rebaseline),
+    /// A provider's observation of an object at read time, for the consumer
+    /// to compare against what it applied. See [`Observation`].
+    Observed(Observation),
+}
+
+/// What a provider read for one object, yielded by `changes_stream` beside
+/// the cycle's changes. It is not a change and carries no authority: it
+/// creates no row, writes no edge, does not cancel a destroy and counts
+/// toward no rebaseline sweep. An id the consumer does not hold is ignored.
+///
+/// It exists for providers whose change detection compares values rather
+/// than versions, where a state that moved and moved back between two reads
+/// compares equal to the provider's baseline while the consumer, which
+/// hydrated in between, still shows the intermediate state. The EWS public
+/// folder scan is one: EWS is not proven to move an item's ChangeKey on a
+/// per-user read change, and an Outlook user expects the read state they see
+/// to match the server's.
+///
+/// The consumer compares `fingerprint` against the fingerprint of the
+/// hydration result it last APPLIED for `id` (for an EWS public-folder item,
+/// the `HydratedObjectKind::Metadata` entry, whose projection is the same as
+/// the observation's) and re-reads the object when they differ. A held state
+/// with no such fingerprint - never hydrated with one, or whose displayed
+/// flags a `FlagsOnly` result or the consumer's own write changed since - is
+/// unknown and is re-read. The comparison belongs at the apply boundary: an
+/// observation arriving while a read of the id is in flight is compared
+/// against that read's result when it lands, or triggers a fresh read, so an
+/// older result landing late cannot outlive it. A consumer that persists the
+/// cycle's checkpoint finishes these re-reads first or persists them as
+/// outstanding with it: the checkpoint's certificate covers the observations
+/// delivered, not reconciliation the consumer dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub id: ObjectId,
+    pub fingerprint: Fingerprint,
 }
 
 /// Inventory entry yielded by `inventory_stream`.

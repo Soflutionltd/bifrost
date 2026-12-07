@@ -1060,17 +1060,36 @@ requests the writer's abort at its own budget (a pending writer call observes
 channel loss once the writer future is dropped), and its reopen-lock wait has a
 fresh budget of its own. The push controls do not depend on them either: their
 wait for the reopen lock is bounded by `EngineConfig::reopen_step_timeout` and
-answers `Error::AccountBusy`, with nothing read or taken, when it runs out. Past
+answers `Error::AccountBusy`, with nothing read or taken, when it runs out.
+Public `reattach` waits for the lock under the same bound and answers
+`Error::AccountBusy` with nothing admitted or opened (`ReplacementOpen::Busy`
+in `open_replacement`); the deadline wraps the lock wait alone, shutdown and
+the pause boundary win a tie, and each uninterrupted wait gets a fresh budget
+(a pause or a provider hold that releases the lock restarts it). It means
+contention, not a store verdict: a healthy reconnect whose steps together
+outlast one budget produces it too, and a retry queues again. An enterprise
+user who clicks reconnect on an account whose repair is parked on a stalled
+store expects an answer, not a spinner. Pinned by
+`a_reattach_behind_a_held_reopen_lock_answers_busy_and_opens_nothing`. The
+internal `restart_account` keeps an unbounded lock wait: it runs on the
+listener, whose work is serial anyway, and its budget is spent on attempts. Past
 a cutover the old account's retirement (refused-install unwind, push drain,
 close) runs right after the bounded commit handoff, ahead of activation and the
 vanished-scope requests, so a stalled store does not keep the old connection
-alive. What a stalled inline wait still holds up, and what a redesign of
-settlement would have to free, is a scoped or schema repair, a committed
-reattach's post-cutover tail, and writer-free lifecycle work queued behind the
-listener's current dispatch (a registered retirement's local
-`handle_deletion` work); a stalled pre-cutover reattach now ends, but a
-`restart_account` dispatch still holds the listener through its whole retry
-budget before it pauses.
+alive. A scoped or schema repair and a committed reattach's post-cutover tail
+still hold the lock through a stalled store; that alone freezes nothing a
+consumer waits on through the lock, since every consumer-facing lock wait is
+bounded. A registered retirement's later `handle_deletion` work is a second
+retirement (ingress retired the scope in memory first) and what it guards
+needs the stalled writer, so queueing it behind the listener is not visible.
+A `restart_account` dispatch holds the listener through its retry budget and
+then pauses with operator attention, which is the retry-then-error a user
+expects. What remains visible is tracked as separate defects: a committed
+reconnect whose tail stalls does not answer its caller although `Replaced` is
+published; pause and `checkpoint_now` wait for a quiescence a stalled repair
+or tail never gives; and a listener stuck long enough fills its staging and
+channel, blocking the lifecycle reader before later deletions reach their
+writer-free first retirement.
 
 The provider steps a reopen waits on under the lock are bounded, each by its own
 `reopen_step_timeout` (default two minutes): the replacement's
@@ -5114,7 +5133,10 @@ refuse a caller-built retirement. Repair alone keeps the id-only
 `changes_stream` batch carrying `Change::Inventory` is refused at ingress
 as a contract violation, like a provider-authored `MembershipGeneration`:
 an entry outside a walk would be a baseline observation no walk vouches
-for.
+for. A live `Change::Observed` is not refused: it is a comparison hint for
+ids the consumer already holds and confers no row, edge or sweep authority
+(`reference/types.md`, "Stream vocabulary"), so the live driver forwards it
+under the cycle's own fences like an `ObjectChange`.
 
 The entry is an observation at walk time, and the engine makes no
 freshness claim about it. This was argued and rejected: a publication
@@ -8196,8 +8218,10 @@ that kept failing. A failed or timed-out `AccountFactory::open` exhausts as
 investigate the account connection. After open, reattach returns its failed
 step with its error. Failed topology discovery or membership reads exhaust as
 `Discover` with `AccountDiscoveryRetryBudgetExhausted`, directing the operator
-to the provider's folder and membership listings. An attempt aborted by the
-old account's push teardown (a refused or unanswered delete of a live
+to the provider's folder and membership listings. A restart exhausted on a
+checkpoint-store error reports `CheckpointStoreRetryBudgetExhausted` on the
+account, with no provider operation. This directs the operator to local sync
+storage. An attempt aborted by the old account's push teardown (a refused or unanswered delete of a live
 handle) exhausts as `PushUnsubscribe` with
 `OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
 RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSubscribe` with
@@ -8205,7 +8229,8 @@ RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSu
 `EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
 `account_restart_exhaustion_names_failed_open`,
 `account_restart_exhaustion_names_failed_topology_discovery`,
-`account_restart_exhaustion_names_failed_membership_read` and
+`account_restart_exhaustion_names_failed_membership_read`,
+`account_restart_exhaustion_names_the_stalled_checkpoint_store` and
 `a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
 tail then pauses with
 `PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the
@@ -9344,7 +9369,10 @@ Attach and reattach recovery ownership:
 - Re-establishment reads and classifies a stored row before provider pacing.
   Admission owns the wait before provider work and consumes the preceding local
   hold only after honoring it. Inventory fusion has its own subsequent admission,
-  so a hold learned during establishment still applies before opening inventory.
+  so a hold learned during establishment still applies before opening inventory. Fusion
+  releases that admission before reading or beginning lineage with the local
+  writer, and reacquires it before its next provider poll. A stalled local
+  checkpoint store must leave provider capacity available to other sync work.
 
 Cursor and backfill inspection contracts:
 
