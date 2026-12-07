@@ -1129,6 +1129,9 @@ fn select_range_resource(
     lane: RangeLane,
 ) -> Vec<CalendarEvent> {
     let mut judged = events.clone();
+    if lane == RangeLane::Report {
+        crate::ical::restore_resource_local_labels(&mut judged);
+    }
     crate::ical::fill_implied_ends(&mut judged);
     let admitted = judged.into_iter().any(|mut event| {
         if lane == RangeLane::Report {
@@ -3515,6 +3518,20 @@ mod tests {
             select_range_resource(&window, unknown, RangeLane::Listing).len(),
             1
         );
+        // A custom fixed zone reads back as an offset time, but the REPORT
+        // guard judges its TZID form and defers to the server's match; the
+        // listing still drops it by the definition's instant.
+        let custom = project(&format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Office\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n{}",
+            body("DTSTART;TZID=Office:20260720T120000", "")
+                .trim_start_matches("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n")
+        ));
+        assert_eq!(custom[0].start.timezone(), None);
+        assert_eq!(
+            select_range_resource(&window, custom.clone(), RangeLane::Report).len(),
+            1
+        );
+        assert!(select_range_resource(&window, custom, RangeLane::Listing).is_empty());
     }
 
     #[test]

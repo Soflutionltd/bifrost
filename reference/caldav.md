@@ -679,7 +679,20 @@ its scope and action.
   offset. Fractional offsets and conflicting definitions use a resource-local
   `Bifrost-Fixed-N` name allocated around existing definitions and TZID
   references. The fixed zone has a single STANDARD observance with equal
-  offsets. Recurrence keys use that zone and read-back carries its name.
+  offsets. Recurrence keys use that zone. Read-back carries an `Etc/GMT`
+  name; a bound under a zone the tz database does not know that the
+  resource defines with one constant offset (`Bifrost-Fixed-N`, or another
+  client's custom fixed zone) reads back as the zoneless offset time it means
+  (`resource_local_offset`). The label means nothing outside its resource,
+  so a copy created from the read-back fields would otherwise carry a bare
+  definition no reader can place; an Outlook user copying the meeting
+  expects it at the same times on the same days. A tz-database name the
+  resource redefines, and a custom zone that changes offset, keep their
+  label. The REPORT lane's range
+  guard judges the labelled form (`restore_resource_local_labels`), so it
+  still defers to the server's match. A patch judges echoes and kept-start recurrence against the stored
+  `DTSTART` line, not this projection, so a same-instant UTC restatement is
+  written rather than taken for an echo.
   A supplied local DATE-TIME `UNTIL` beside a timed start with a fixed TZID
   is converted to UTC on that clock, including when a save keeps the stored
   start. A DATE or a local leap-second cutoff is refused for that timed start.

@@ -217,11 +217,65 @@ pub(crate) fn fill_implied_ends(events: &mut [CalendarEvent]) {
     }
 }
 
+/// Put back the TZID label of every bound the projection handed out as a
+/// resource-local offset (`resource_local_offset`), for the REPORT lane's
+/// range guard only. That guard defers to the server's match for a TZID wall
+/// clock, and a server may read an unknown TZID by something other than the
+/// VTIMEZONE beside it (as floating, say); the offset spelling would turn the
+/// meeting into an explicit instant the guard drops on. Run before
+/// `fill_implied_ends`, so an implied end is the labelled start. The events
+/// must come from one body, as for `fill_implied_ends`.
+pub(crate) fn restore_resource_local_labels(events: &mut [CalendarEvent]) {
+    let Some(raw) = events.iter().find_map(|event| event.raw_ical.clone()) else {
+        return;
+    };
+    let Ok(blocks) = parse_vevents(&raw) else {
+        return;
+    };
+    let zones = vtimezone::Zones::of(&raw);
+    let Ok(keys) = block_keys(&blocks, &zones) else {
+        return;
+    };
+    for event in events.iter_mut() {
+        if event.raw_ical.as_deref() != Some(raw.as_str()) {
+            continue;
+        }
+        let Ok(index) = select_block_index(&blocks, &keys, event.recurrence.recurrence_id) else {
+            continue;
+        };
+        let block = &blocks[index];
+        let start = block_start(block, &zones);
+        let named = |name: &str| {
+            block
+                .props
+                .iter()
+                .filter(|prop| prop.name == name)
+                .collect::<Vec<_>>()
+        };
+        let end = pick_datetime(&named("DTEND"))
+            .map(|prop| event_time_from_property(prop, &zones))
+            .or_else(|| {
+                block
+                    .props
+                    .iter()
+                    .find(|prop| prop.name == "DURATION")
+                    .and_then(|prop| event_end_from_duration(&start, &prop.value, &zones))
+            });
+        if resource_local_offset(&start, &zones).is_some() {
+            event.start = canonical_label(start);
+        }
+        if let Some(end) = end.filter(|end| resource_local_offset(end, &zones).is_some()) {
+            event.end = Some(canonical_label(end));
+        }
+    }
+}
+
 /// Every bound is resolved through the resource's own zone context
 /// (`vtimezone::Zones`) under the TZID exactly as the line spells it, which is
 /// also the name its series clock carries; the bound handed to the consumer is
 /// then relabelled with the canonical IANA name (`canonical_label`), keeping
-/// the instant the resource's definition gave it.
+/// the instant the resource's definition gave it, or, under a resource-local
+/// fixed zone, handed out as the offset time it means (`consumer_bound`).
 fn project_event(
     id: EventId,
     uri: String,
@@ -320,8 +374,8 @@ fn project_event(
         title,
         description,
         location,
-        start: canonical_label(start),
-        end: end.map(canonical_label),
+        start: consumer_bound(start, zones),
+        end: end.map(|end| consumer_bound(end, zones)),
         status: event_status(props.first("STATUS")),
         availability: event_availability(props.first("TRANSP")),
         visibility: event_visibility(props.first("CLASS")),
@@ -549,7 +603,13 @@ pub(crate) fn patch_to_ical(
         |time: EventTime| resolve_in(bind_to_stored(time, stored_start_tzid.as_deref()), &zones);
     let bind_end =
         |time: EventTime| resolve_in(bind_to_stored(time, stored_end_tzid.as_deref()), &zones);
-    let current_start = bind_start(current.start.clone());
+    // The stored start is the line itself, not its projection: a
+    // resource-local fixed zone is handed out as an offset time
+    // (`resource_local_offset`), and an echo or a kept-start recurrence write
+    // is judged against the clock the line spells. The projection compared
+    // as an explicit instant would take a same-instant UTC restatement for
+    // an echo and keep the old line.
+    let current_start = master_start.clone();
     let current_end = current.end.clone().map(bind_end);
     merged.start = bind_start(merged.start);
     merged.end = bind_end(merged.end);
@@ -1137,6 +1197,66 @@ fn relabel(time: EventTime, timezone: Option<String>) -> EventTime {
         }
         _ => time.with_timezone(timezone),
     }
+}
+
+/// A projected bound as the consumer gets it: a resource-local fixed zone
+/// (`resource_local_offset`) as the zoneless offset time it means, any other
+/// TZID label canonicalised (`canonical_label`).
+fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
+    match resource_local_offset(&time, zones) {
+        Some(offset) => offset,
+        None => canonical_label(time),
+    }
+}
+
+/// A zoned bound whose TZID the tz database does not know, read through a
+/// definition of the resource's own that keeps one constant offset, as the
+/// zoneless offset time of the same wall clock (`00:30` under a `+0530`
+/// `Bifrost-Fixed-1` is `00:30+05:30`).
+///
+/// Such a label means something only inside the resource that defines it: the
+/// `Bifrost-Fixed-N` name this crate allocates for a fractional or colliding
+/// offset, or another client's custom fixed zone. Handed out by name, it could
+/// not be copied: a create from the read-back fields has no definition for it,
+/// writes the bare component an unknown name gets, and no reader can place the
+/// start (beside a UTC end it is refused as unordered). An Outlook user
+/// copying a meeting expects the copy at the same times on the same days, so
+/// the bound is projected as the offset the definition states, which every
+/// writer here takes as it is: a create puts it on UTC when its rule keeps its
+/// days there and on a generated fixed zone otherwise, and a patch of this
+/// same resource echoes it against the stored line (`start_is_echo`). The
+/// recurrence keys stay on the same wall clock, since the offset is constant.
+///
+/// A tz-database name keeps its label even when the resource redefines it
+/// (`Etc/GMT-1`, or a single-offset `Europe/Oslo` block): the name has a
+/// meaning beyond the resource, and which of the two a copy follows is not
+/// settled here. A custom zone that changes offset keeps its label too: one
+/// offset would move half its occurrences.
+///
+/// The time-range REPORT lane's guard judges the labelled form
+/// (`restore_resource_local_labels`), deferring to the server's match as for
+/// any TZID wall clock.
+fn resource_local_offset(time: &EventTime, zones: &vtimezone::Zones) -> Option<EventTime> {
+    let bifrost_types::EventTimeKind::Zoned(_) = time.kind() else {
+        return None;
+    };
+    let name = time.timezone().filter(|name| !name.is_empty())?;
+    if known_zone(Some(name)).is_some() {
+        return None;
+    }
+    let offset = constant_offset(&zones.zone(name)?)?;
+    let at = time.resolved_instant()?;
+    // A timestamp's display spells the offset `+HH:MM` but rounds a seconds
+    // part to the minute, which would move the bound; `Offset`'s own display
+    // keeps it (`+05:30:15`).
+    let value = if offset.seconds() % 60 == 0 {
+        at.display_with_offset(offset).to_string()
+    } else {
+        format!("{}{offset}", offset.to_datetime(at))
+    };
+    EventTime::parse(value, None)
+        .ok()
+        .filter(|parsed| parsed.instant() == Some(at))
 }
 
 /// A projected bound with its TZID label canonicalised for the consumer
@@ -3955,17 +4075,48 @@ mod tests {
             None,
             "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Office\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Office:20260601T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEXDATE:20260603T060000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        assert_eq!(custom.start.timezone(), Some("Office"));
+        // A custom fixed zone the tz database does not know reads back as the
+        // offset time it means (see `resource_local_offset`).
+        assert_eq!(
+            custom.start,
+            EventTime::parse("2026-06-01T09:00:00+03:00", None).unwrap()
+        );
         assert_eq!(
             custom.start.resolved_instant(),
             Some("2026-06-01T06:00:00Z".parse().unwrap())
         );
         assert_eq!(
-            custom.end.as_ref().and_then(EventTime::resolved_instant),
-            Some("2026-06-01T07:00:00Z".parse().unwrap())
+            custom.end,
+            Some(EventTime::parse("2026-06-01T10:00:00+03:00", None).unwrap())
+        );
+        // The range REPORT guard sees the label again.
+        let mut judged = vec![custom.clone()];
+        restore_resource_local_labels(&mut judged);
+        assert_eq!(judged[0].start.timezone(), Some("Office"));
+        assert_eq!(judged[0].start.resolved_instant(), custom.start.instant());
+        assert_eq!(
+            judged[0].end.as_ref().and_then(EventTime::timezone),
+            Some("Office")
         );
         assert!(!custom.recurrence.incomplete);
         assert_eq!(custom.recurrence.exdate, keys(&["2026-06-03T09:00:00"]));
+
+        // An offset with seconds keeps them, so the bound does not move.
+        let seconds = parse_event(
+            "/cal/three.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Office\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+053015\r\nTZOFFSETTO:+053015\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART;TZID=Office:20260601T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(seconds.start.timezone(), None);
+        assert_eq!(
+            seconds.start.instant(),
+            Some("2026-06-01T03:29:45Z".parse().unwrap())
+        );
+        assert_eq!(
+            seconds.start.local_datetime(),
+            Some("2026-06-01T09:00:00".parse().unwrap())
+        );
 
         let unevaluable = parse_event(
             "/cal/two.ics".to_string(),
@@ -5244,8 +5395,27 @@ mod tests {
                 )
             };
             let stored = read(&body);
-            assert_eq!(stored.start.timezone(), Some(zone));
+            // A tz-database name reads back by name; the resource-local one
+            // as the offset time it stands for.
+            if zone.starts_with("Etc/") {
+                assert_eq!(stored.start.timezone(), Some(zone));
+            } else {
+                assert_eq!(stored.start, event.start);
+            }
             assert_eq!(stored.start.resolved_instant(), event.start.instant());
+
+            // A copy built from the read-back fields keeps every time.
+            let copy = EventCreate {
+                start: stored.start.clone(),
+                end: stored.end.clone().unwrap(),
+                recurrence: stored.recurrence.clone(),
+                ..writable_create()
+            };
+            let copied_body = create_to_ical(&copy, "u2");
+            let copied = read(&copied_body);
+            assert_eq!(copied.start, stored.start);
+            assert_eq!(copied.end, stored.end);
+            assert_eq!(copied.recurrence, stored.recurrence);
             assert_eq!(
                 stored.end.as_ref().unwrap().resolved_instant(),
                 event.end.instant()
@@ -5280,6 +5450,41 @@ mod tests {
             assert_eq!(saved.start, stored.start);
             assert_eq!(saved.recurrence, EventRecurrence::default());
         }
+    }
+
+    /// The offset projection of a resource-local fixed start is not what an
+    /// echo is judged against: a UTC restatement of the same instant with a
+    /// new rule moves the series onto UTC, not onto the kept fixed line.
+    #[test]
+    fn a_same_instant_utc_restatement_of_a_resource_local_start_is_written() {
+        let mut event = writable_create();
+        event.start = EventTime::parse("2026-06-01T00:30:00+05:30", None).unwrap();
+        event.end = EventTime::parse("2026-06-01T03:30:00+05:30", None).unwrap();
+        event.recurrence = EventRecurrence {
+            rrule: Some("FREQ=WEEKLY;BYDAY=MO;COUNT=3".into()),
+            ..EventRecurrence::default()
+        };
+        let body = create_to_ical(&event, "u1");
+        assert!(body.contains("DTSTART;TZID=Bifrost-Fixed-1:20260601T003000\r\n"));
+        let stored = parse_event(
+            "/cal/one.ics".into(),
+            CalendarId("/cal/".into()),
+            None,
+            &body,
+        );
+        let patch = EventPatch {
+            start: Some(EventTime::parse("2026-05-31T19:00:00Z", None).unwrap()),
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY;BYDAY=SU;COUNT=3".into()),
+                ..EventRecurrence::default()
+            })),
+            ..EventPatch::default()
+        };
+        let patched = patch_to_ical(&stored, &patch).expect("a restated start");
+        assert!(
+            patched.contains("DTSTART:20260531T190000Z\r\n"),
+            "{patched}"
+        );
     }
 
     #[test]
