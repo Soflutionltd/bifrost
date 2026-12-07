@@ -188,7 +188,14 @@ pub(crate) struct PublicFolderCursor {
     #[serde(default)]
     pub(crate) live_versions: Vec<(String, String)>,
     /// Per-user flag observations, which can change without a new ChangeKey.
-    #[serde(default)]
+    /// An entry is a COMPLETE observation only (`ews_complete_flags`: a read
+    /// bit, a known flag status, readable categories); an id with no entry
+    /// is unknown, and its first complete observation reports an update.
+    /// Serialized under a new name so a cursor written before this rule,
+    /// whose hashes could stand for a missing read bit, reads as all
+    /// unknown rather than as evidence: its tracked items are refreshed
+    /// once instead of being compared against a hash that hid a change.
+    #[serde(default, rename = "known_flags")]
     pub(crate) live_flags: Vec<(String, u64)>,
     /// Ids whose `received_at` equals the current `watermark`, captured
     /// on the last incremental poll. The incremental `FindItem`
@@ -782,6 +789,27 @@ mod tests {
             warned_classes: vec!["Task".to_string()],
             continuous: false,
         }
+    }
+
+    /// A cursor written before flag observations had to be complete carries
+    /// them under `live_flags`; those hashes could stand for a missing read
+    /// bit, so they are not read back as evidence. The current field
+    /// round-trips.
+    #[test]
+    fn legacy_public_folder_flag_hashes_read_as_unknown() {
+        let mut pf = public_folder_cursor();
+        pf.live_flags = vec![("a".to_string(), 7)];
+        let mut json = serde_json::to_value(&pf).expect("serialize");
+        assert_eq!(json["known_flags"], serde_json::json!([["a", 7]]));
+        let round: PublicFolderCursor = serde_json::from_value(json.clone()).expect("decode");
+        assert_eq!(round.live_flags, pf.live_flags);
+
+        let object = json.as_object_mut().expect("object");
+        let flags = object.remove("known_flags").expect("field");
+        object.insert("live_flags".to_string(), flags);
+        let legacy: PublicFolderCursor = serde_json::from_value(json).expect("decode legacy");
+        assert!(legacy.live_flags.is_empty());
+        assert_eq!(legacy.live_ids, pf.live_ids);
     }
 
     #[test]

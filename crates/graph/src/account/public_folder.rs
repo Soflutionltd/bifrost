@@ -355,12 +355,22 @@ impl ProbeObservation {
     /// enough to compare (`ews_complete_flags`): a missing read bit hashes
     /// the same as the last missing one and would hide a change.
     fn of(item: &EwsItem) -> Option<Self> {
-        super::get::ews_complete_flags(item).ok()?;
         Some(Self {
             change_key: item.change_key.clone()?,
-            flags: item_flags_hash(item),
+            flags: observed_flags(item)?,
         })
     }
+}
+
+/// The flag observation an item's answer gives, or `None` when it is not
+/// complete enough to compare (`ews_complete_flags`). The one rule for a
+/// listed scan row, a poll row and a probe's read-back alike: an absent or
+/// unreadable read bit hashes the same as the last one and would hide a
+/// per-user read change that kept the ChangeKey, so it is never stored or
+/// compared as evidence.
+fn observed_flags(item: &EwsItem) -> Option<u64> {
+    super::get::ews_complete_flags(item).ok()?;
+    Some(item_flags_hash(item))
 }
 
 /// Judge one tracked id a complete scan did not settle. First a class-only
@@ -726,10 +736,12 @@ fn item_flags_hash(item: &EwsItem) -> u64 {
     )
 }
 
+/// The complete flag observations an item walk gave (`observed_flags`). An
+/// item with incomplete flags contributes nothing: it stays unknown.
 fn item_flags(items: &[EwsItem]) -> Vec<(String, u64)> {
     items
         .iter()
-        .map(|item| (item.item_id.clone(), item_flags_hash(item)))
+        .filter_map(|item| observed_flags(item).map(|flags| (item.item_id.clone(), flags)))
         .collect()
 }
 
@@ -1793,7 +1805,10 @@ fn public_folder_inventory(
             // A repair's single response lists the folder at one state, every
             // mail row keyed (`fetch_rebaseline_items`): the baseline stands
             // for exactly what the consumer is about to hold, so the
-            // continuation may certify.
+            // continuation may certify. A row with incomplete flags is not
+            // refused: it enters the baseline unknown, so the continuation
+            // reports an update at its first complete observation and cannot
+            // certify while a listing still lacks it.
             continuous: rebaseline && !degraded,
         };
         let cursor = match encode_cursor(scope.clone(), GraphCursorPayload::public_folder(first)) {
@@ -1856,14 +1871,29 @@ enum PollOutcome {
 /// (`fetch_rebaseline_items`), a membership listing at one state. Only such a
 /// cycle can certify its frontier, and only when the cursor's baseline has
 /// stood for the consumer since its repair (`PublicFolderCursor::continuous`),
-/// every listed mail row carries a ChangeKey (an update comparison against a
-/// missing key is inconclusive), and every probe decided - a kept item with
-/// its ChangeKey and complete flags observed, the evidence a listed row
-/// gives, so its update comparison ran too. Then the poll
+/// every listed mail row carries a ChangeKey and complete flags (an update
+/// comparison against missing evidence is inconclusive), and every probe
+/// decided - a kept item with the same evidence observed, so its update
+/// comparison ran too. Then the poll
 /// covered arrivals, the scan arrivals below the watermark, updates and
 /// deletions, all through an instant before the poll's first request. A
 /// scanless cycle sees no deletion and no update, and a paged scan can tear,
 /// so neither certifies.
+///
+/// What the certificate covers is the scan-based reconciliation: every
+/// difference between the cursor's baseline and observations made after the
+/// frontier is announced. It cannot see a state the consumer fetched itself
+/// in between. A hydration that returns an intermediate read state, reverted
+/// before the next scan under an unchanged ChangeKey, leaves the baseline and
+/// the listing equal, so nothing is announced while the consumer shows the
+/// intermediate state. Graph alone cannot close this: it sees what it
+/// fetched, not what the consumer applied or in what order, so an
+/// account-side hydration ledger was rejected as unsound, and re-announcing
+/// every observed item at each certifying scan (a full-folder refresh every
+/// scan interval) was rejected as a standing cost paid against an unproven
+/// premise. It closes for this case if live Exchange is shown to move the
+/// ChangeKey on per-user read state (the round trip then differs from the
+/// baseline key), and in general only with a consumer apply fence.
 fn reduce_public_folder_poll(
     mut pf: PublicFolderCursor,
     poll: &ItemWalk,
@@ -1895,9 +1925,14 @@ fn reduce_public_folder_poll(
 
     let poll = admit_mail(poll.clone());
     let scan = scan.cloned().map(admit_mail);
-    let keyed_scan = scan
-        .as_ref()
-        .is_some_and(|scan| scan.items.iter().all(|item| item.change_key.is_some()));
+    // Every listed mail row must carry the evidence its update comparison
+    // needs: a ChangeKey, and complete flags, since EWS is not proven to move
+    // the key on a per-user read change in a public folder.
+    let keyed_scan = scan.as_ref().is_some_and(|scan| {
+        scan.items
+            .iter()
+            .all(|item| item.change_key.is_some() && observed_flags(item).is_some())
+    });
 
     let folder = FolderId(pf.folder_id.clone());
     let mut changes: Vec<Change> = Vec::new();
@@ -1961,6 +1996,7 @@ fn reduce_public_folder_poll(
             .iter()
             .map(|(id, hash)| (id.as_str(), *hash))
             .collect();
+        let tracked_before: HashSet<&str> = pf.live_ids.iter().map(String::as_str).collect();
         for item in &scan.items {
             if emitted.contains(&item.item_id) {
                 continue;
@@ -1970,11 +2006,23 @@ fn reduce_public_folder_poll(
                 .as_deref()
                 .zip(prior_versions.get(item.item_id.as_str()))
                 .is_some_and(|(key, prior)| *prior != key);
-            // Before this baseline existed, the first scan had no previous
-            // flag observation. Seed it silently so old cursors converge.
-            let flags_changed = prior_flags
-                .get(item.item_id.as_str())
-                .is_some_and(|prior| *prior != item_flags_hash(item));
+            // Only a complete observation is compared. Against an unknown
+            // baseline (an earlier row or poll row without complete flags,
+            // or a cursor from before this rule) it reports an update: what
+            // the consumer holds was never compared, so it is refreshed. An
+            // incomplete row against a known baseline also reports one: a
+            // field it did read may have moved, and any refresh leaves the
+            // consumer holding flags this cursor never observed, so the
+            // entry drops to unknown below and the next complete row
+            // reports again. Keeping the old entry instead would let a read
+            // toggle under the same key, landing after that refresh, compare
+            // equal later. The cycle cannot certify (`keyed_scan`).
+            // An untracked row is an arrival, emitted below with its scope.
+            let flags_changed = tracked_before.contains(item.item_id.as_str())
+                && match observed_flags(item) {
+                    Some(now) => prior_flags.get(item.item_id.as_str()) != Some(&now),
+                    None => prior_flags.contains_key(item.item_id.as_str()),
+                };
             if key_changed || flags_changed {
                 changes.push(Change::ObjectChange(ObjectChange {
                     id: super::foreign::encode_public_item_id(&folder, &item.item_id),
@@ -2061,6 +2109,8 @@ fn reduce_public_folder_poll(
                 .filter(|(id, _)| keyless.contains(id.as_str()))
                 .cloned(),
         );
+        // A listed row with incomplete flags leaves its id unknown (see the
+        // comparison above), unlike a keyless row's retained key.
         let mut flags = item_flags(&scan.items);
         if !retained.is_empty() {
             let keep: HashSet<&str> = retained.iter().map(String::as_str).collect();
@@ -2083,7 +2133,9 @@ fn reduce_public_folder_poll(
                 if let Some(key) = &item.change_key {
                     versions.push((item.item_id.clone(), key.clone()));
                 }
-                flags.push((item.item_id.clone(), item_flags_hash(item)));
+                if let Some(seen) = observed_flags(item) {
+                    flags.push((item.item_id.clone(), seen));
+                }
             }
             // A kept id's probe observation is compared exactly as a listed
             // row would be, and replaces what it is compared against. With no
@@ -2175,7 +2227,9 @@ fn reduce_public_folder_poll(
             if let Some(key) = &item.change_key {
                 versions.push((item.item_id.clone(), key.clone()));
             }
-            flags.push((item.item_id.clone(), item_flags_hash(item)));
+            if let Some(seen) = observed_flags(item) {
+                flags.push((item.item_id.clone(), seen));
+            }
         }
         let baseline = capped_baseline(candidate, versions, flags, pf.degraded);
         pf.live_ids = baseline.live_ids;
@@ -3144,6 +3198,61 @@ mod tests {
         );
     }
 
+    /// A listed row without complete flags under a known baseline: the cycle
+    /// does not certify, the item is refreshed and drops to unknown, and the
+    /// next complete row is reported again even under an unchanged ChangeKey,
+    /// since the consumer's refreshed flags were never observed here.
+    #[test]
+    fn a_listed_row_with_incomplete_flags_withholds_the_certificate() {
+        let reduce = |pf: PublicFolderCursor, row: EwsItem| {
+            let poll = walk(Vec::new(), &[], true);
+            let scan = walk(vec![row], &[], true);
+            let probes = std::collections::HashMap::new();
+            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), true, &probes, 5) {
+                PollOutcome::Apply {
+                    certified,
+                    cursor,
+                    changes,
+                    ..
+                } => (certified, changes, *cursor),
+                PollOutcome::Retry => panic!("a complete poll applies"),
+            }
+        };
+        let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["a"]);
+        pf.live_versions = vec![("a".to_string(), "ck-a".to_string())];
+        let unread = item_flags_hash(&item("a", None, false));
+        pf.live_flags = vec![("a".to_string(), unread)];
+        pf.continuous = true;
+
+        let (yes, changes, _) = reduce(pf.clone(), item("a", None, false));
+        assert!(yes, "a complete unchanged row certifies");
+        assert!(changes.is_empty(), "{changes:?}");
+
+        let mut blind_read = item("a", None, true);
+        blind_read.is_read = crate::ews::Observed::Absent;
+        let mut bad_read = item("a", None, true);
+        bad_read.is_read = crate::ews::Observed::Malformed;
+        // The read bit was observed, an unrelated field was not.
+        let mut bad_categories = item("a", None, true);
+        bad_categories.categories = crate::ews::Observed::Malformed;
+        for row in [blind_read, bad_read, bad_categories] {
+            let (yes, changes, next) = reduce(pf.clone(), row.clone());
+            assert!(!yes, "incomplete flags, no certificate: {row:?}");
+            assert_eq!(count_object_change(&changes, "a", false), 1);
+            assert!(next.live_flags.is_empty(), "the refreshed item is unknown");
+            assert!(next.continuous);
+
+            // Silent while still unobservable, reported at the next
+            // complete row whatever it shows.
+            let (yes, changes, next) = reduce(next, row);
+            assert!(!yes);
+            assert!(changes.is_empty(), "{changes:?}");
+            let (yes, changes, _) = reduce(next, item("a", None, false));
+            assert!(yes);
+            assert_eq!(count_object_change(&changes, "a", false), 1);
+        }
+    }
+
     /// A kept candidate certifies only with an observation, compared like a
     /// listed row: a moved key or moved flags emit `Updated` and replace the
     /// evidence; an equal one emits nothing; none at all keeps the prior
@@ -3156,7 +3265,12 @@ mod tests {
                 ("a".to_string(), "ck-a".to_string()),
                 ("b".to_string(), "ck-b".to_string()),
             ];
-            pf.live_flags = vec![("b".to_string(), item_flags_hash(&item("b", None, false)))];
+            // Both items' flags were completely observed; an unknown entry
+            // for "a" would make its listed row report a refresh.
+            pf.live_flags = vec![
+                ("a".to_string(), item_flags_hash(&item("a", None, false))),
+                ("b".to_string(), item_flags_hash(&item("b", None, false))),
+            ];
             pf.continuous = true;
             let scan = walk(vec![item("a", None, false)], &[], true);
             let poll = walk(Vec::new(), &[], true);
@@ -3889,14 +4003,20 @@ mod tests {
         );
     }
 
+    /// A tracked item with no complete flag observation (a cursor from before
+    /// the rule, or a row that lacked its read bit) is refreshed once at its
+    /// first complete observation, then compared like any other.
     #[test]
-    fn full_scan_converges_on_same_key_read_changes_after_legacy_seed() {
+    fn an_unknown_flag_baseline_refreshes_once_then_compares_read_changes() {
         let mut prior = cursor(None, Some(0), &["same"]);
         prior.live_versions = vec![("same".into(), "ck-same".into())];
         let empty = walk(Vec::new(), &[], true);
         let unread = walk(vec![item("same", None, false)], &[], true);
         let (changes, _, seeded) =
             unbox_apply(reduce_public_folder_poll(prior, &empty, Some(&unread), 1));
+        assert_eq!(count_object_change(&changes, "same", false), 1);
+        let (changes, _, seeded) =
+            unbox_apply(reduce_public_folder_poll(seeded, &empty, Some(&unread), 2));
         assert!(changes.is_empty(), "{changes:?}");
 
         let read = walk(vec![item("same", None, true)], &[], true);
@@ -3912,6 +4032,11 @@ mod tests {
     fn full_scan_emits_an_in_place_change_key_update() {
         let mut pf = cursor(Some("2026-03-05T12:00:00Z"), Some(0), &["same"]);
         pf.live_versions = vec![("same".to_string(), "old-key".to_string())];
+        // Flags already observed as the scan shows them, so only the key moved.
+        pf.live_flags = vec![(
+            "same".to_string(),
+            item_flags_hash(&item("same", None, true)),
+        )];
         let poll = ItemWalk {
             items: Vec::new(),
             unhandled_classes: Vec::new(),
