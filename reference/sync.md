@@ -3075,7 +3075,10 @@ observer that lost an announcement lead to overflow resolve a retired,
 unreached publication through the writer's receipt fallback and persist the
 checkpoint (ruling 2026-12-07; only numbered delivery hands out receipts).
 Pinned by `only_the_numbered_copy_of_a_fenced_send_carries_a_token` and
-`an_unreachable_page_is_retired_and_records_the_walk_loss`. The two are separate methods
+`an_unreachable_page_is_retired_and_records_the_walk_loss`. Nor can it answer
+a Topology marker: the ring gets each marker as the demand-free provenance
+snapshot of the same issuance, which yields no `TopologyToken` (see "Topology
+markers"). The two are separate methods
 rather than a flag on one, because the roles differ and a flag would let a call
 site flip one into the other. Pinned by
 `an_observer_counts_for_neither_the_gate_nor_the_delivery` and
@@ -6836,6 +6839,19 @@ stage open (the engine does not abandon the attempt either). The attempt's own
 lifecycle rules (an incomplete End, a restart) are unchanged. Discovery ids
 are compared along one receiver's stream, in stream order: a projection fed
 by several receivers cannot order markers across streams by id.
+
+A marker sent to every receiver also goes to the observer ring, always as
+the provenance snapshot: same `discovery`, `issuance` and evidence, `demand`
+`None`, so no ring event yields a `TopologyToken` (`Marker::observed`;
+`SubscriberState::broadcast` debug-asserts it). An acknowledged destructive
+marker is the consumer's proof that it committed the removals the demand
+authorized, and an observer is a lossy tap that certifies nothing; a ring copy
+carrying the demand let an observer settle a marker that, sent while no
+numbered receiver was attached, no consumer had ever held (ruling 2026-12-07).
+The ring copy records no holder, so the destructive marker stays owed and the
+next numbered receiver gets it under a fresh issuance. A subscriber's own
+bootstrap marker never goes to the ring. Pinned by
+`an_observer_gets_no_topology_token`.
 
 - **Attach** installs the discovery on the gate before the slot is published,
   binding the gate to the ledger first so the writer can reach it, and

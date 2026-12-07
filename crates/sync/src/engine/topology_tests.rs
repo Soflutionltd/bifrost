@@ -308,6 +308,37 @@ async fn an_unresolved_verdict_after_a_reconciled_one_reissues_on_departure() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// Gate-level: a destructive marker issued while only an observer is attached
+/// reaches the ring as the provenance snapshot of that issuance, with no
+/// demand and so no topology token: an observer certifies nothing. The
+/// destructive marker is still owed, and the first numbered receiver gets it
+/// under a fresh issuance of the same discovery.
+#[test]
+fn an_observer_gets_no_topology_token() {
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let mut ring = delivery.observe();
+    let control = crate::delivery::tests::lag_test_control();
+    delivery.install_topology(bifrost_types::TopologyEvidence::default());
+    let (_, installed_discovery, _) = marker(&ring.try_recv().expect("install snapshot"));
+    let demand = uuid::Uuid::new_v4();
+    delivery.set_topology_demand(Some(demand));
+    let observed = ring.try_recv().expect("the ring sees the marker");
+    let (observed_demand, discovery, issuance) = marker(&observed);
+    assert_eq!(observed_demand, None, "the ring copy carries no demand");
+    assert_eq!(discovery, installed_discovery, "provenance is kept");
+    assert!(observed.topology_token().is_none());
+
+    let mut numbered = delivery.subscribe(control);
+    let token = numbered
+        .try_recv()
+        .expect("bootstrap")
+        .topology_token()
+        .expect("nobody numbered held it: still owed, destructive");
+    assert_eq!(token.demand(), *demand.as_bytes());
+    assert_ne!(token.issuance(), issuance, "a fresh issuance");
+    assert!(delivery.accept_topology_ack(token).is_some());
+}
+
 /// Gate-level: a verdict pending its ledger write defers every reissue. A
 /// holder departing meanwhile reissues nothing and a subscriber gets the
 /// snapshot; the landed verdict then decides.

@@ -2042,8 +2042,10 @@ impl SyncEngine {
     /// account. An observer that lags still receives the `ChangeStreamLagged`
     /// warning, describing its own gap.
     ///
-    /// Acknowledging from an observer is a contract violation: the engine
-    /// judged the page delivered to nobody and may already have retired it. A
+    /// Observer copies carry no acknowledgement token and no topology token,
+    /// so an observer certifies nothing: there is nothing on its events to
+    /// hand to `ack` or `ack_topology`. A Topology marker reaches it as the
+    /// provenance snapshot of the same issuance, without the demand. A
     /// separate method rather than a flag on `account_changes_stream`, because
     /// the two are different roles and a flag would let a call site flip one
     /// into the other.

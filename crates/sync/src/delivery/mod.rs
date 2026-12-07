@@ -853,7 +853,8 @@ impl Default for SubscriberState {
 
 impl SubscriberState {
     /// Enqueue a Topology marker to `only` (one receiver) or to every live
-    /// numbered receiver and the observer ring. Never waits: each copy takes
+    /// numbered receiver and the observer ring (the demand-free copy,
+    /// `Marker::observed`, which yields no `TopologyToken`). Never waits: each copy takes
     /// a forced advisory permit, so marker backlog grows by one per issuance
     /// for a reader that has stopped reading (bounded by cutovers, departures
     /// and demand changes). A destructive marker records who holds it.
@@ -887,7 +888,7 @@ impl SubscriberState {
             }
         }
         if only.is_none() {
-            self.broadcast(marker.event.clone());
+            self.broadcast(marker.observed.clone());
         }
         if !reached.is_empty() {
             crate::telemetry::publication("topology", marker.destructive);
@@ -946,9 +947,14 @@ impl SubscriberState {
     /// the "observer acks are a contract violation" rule structural instead
     /// of a convention. The checkpoint stays: it is inert without a token
     /// (`SyncEngine::ack` takes only an `AckToken`) and an observer may read
-    /// progress from it.
+    /// progress from it. A Topology marker reaches here only as its
+    /// demand-free copy, so no ring event yields a `TopologyToken` either.
     fn broadcast(&self, mut event: MultiplexerEvent) -> usize {
         event.publication = None;
+        debug_assert!(
+            event.topology_token().is_none(),
+            "a ring copy must not carry a topology acknowledgement token"
+        );
         self.tx
             .as_ref()
             .map_or(0, |tx| tx.send(event).unwrap_or_default())

@@ -144,32 +144,47 @@ pub(crate) enum VerdictWrite {
 
 /// What one marker send is.
 pub(super) struct Marker {
+    /// The copy numbered receivers get.
     pub(super) event: MultiplexerEvent,
+    /// The copy the observer ring gets: the same discovery, issuance and
+    /// evidence with no demand, so it yields no `TopologyToken`. Observers
+    /// certify nothing, and an acknowledged destructive marker is the
+    /// consumer's proof that it committed the removals the demand
+    /// authorized; a ring copy that could be acknowledged would let a lossy
+    /// tap answer for a consumer, and a marker sent while no numbered
+    /// receiver is attached would reach only the ring, record no holder, and
+    /// still be settled. The provenance stays so an observer can tell which
+    /// discovery the stream describes.
+    pub(super) observed: MultiplexerEvent,
     pub(super) destructive: bool,
+}
+
+fn marker_event(item: Change) -> MultiplexerEvent {
+    MultiplexerEvent::unacked(
+        EventScope::Account,
+        Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+            items: vec![item],
+            page_boundary: bifrost_types::PageBoundary::Page,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        })),
+    )
 }
 
 impl Issuance {
     fn marker(&self, destructive: bool) -> Marker {
-        let item = Change::Rebaseline(Rebaseline::Topology {
-            demand: destructive
-                .then_some(self.demand)
-                .flatten()
-                .map(|demand| *demand.as_bytes()),
-            discovery: *self.discovery.as_bytes(),
-            issuance: *self.issued.as_bytes(),
-            topology: (*self.evidence).clone(),
-        });
+        let item = |demand: Option<uuid::Uuid>| {
+            Change::Rebaseline(Rebaseline::Topology {
+                demand: demand.map(|demand| *demand.as_bytes()),
+                discovery: *self.discovery.as_bytes(),
+                issuance: *self.issued.as_bytes(),
+                topology: (*self.evidence).clone(),
+            })
+        };
         Marker {
-            event: MultiplexerEvent::unacked(
-                EventScope::Account,
-                Arc::new(SyncEvent::Batch(bifrost_types::Batch {
-                    items: vec![item],
-                    page_boundary: bifrost_types::PageBoundary::Page,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: None,
-                })),
-            ),
+            event: marker_event(item(destructive.then_some(self.demand).flatten())),
+            observed: marker_event(item(None)),
             destructive,
         }
     }
