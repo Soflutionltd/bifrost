@@ -151,6 +151,23 @@ a row moved in behind its frontier. A paged or otherwise unproven response,
 including every folder over 1,000 rows, produces a warning and degraded
 completion without a cursor, leaving the repair demand owed. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
 
+An EWS public-folder live poll ends in `CaughtUp` only when it observed every
+change kind through an instant sampled before its first request: the
+incremental poll completed, the deletion scan ran as that same one-response
+read (a folder that does not fit falls back to the paged walk and certifies
+nothing), every listed mail row carried a ChangeKey, and every deletion probe
+decided. It also needs a continuous cursor (`PublicFolderCursor::continuous`).
+A repair sets that flag; its single response must also carry a ChangeKey on
+every mail row, or the repair is refused like a paged one and the demand stays
+owed. Degrading over the cap clears it until the next repair, and so
+does a tracked id with no recorded ChangeKey, because either baseline can
+absorb a change the consumer never got. Every other cycle ends in `Done`. A
+repaired folder's first poll scans at once, so it certifies the continuation
+the account demand's children proof waits for. A folder that cannot be
+certified, such as a degraded or over-1,000-row folder, keeps the account demand
+owed. A scan row whose ChangeKey went unobserved keeps the prior key in the
+baseline, so the next keyed scan still reports an update made meanwhile.
+
 ## Module layout
 
 `crates/graph/src/account/`:
@@ -868,9 +885,18 @@ unscoped non-empty default-mailbox searches, else local; composite `EventId`s
 embed the calendar (`{calendar}::{event}`), Search hits use the `$mailbox`
 sentinel routed through `/me/events/{id}`. `EventSearchRequest::include_cancelled`
 (default `false`) is honoured client-side on both lanes off the selected
-`isCancelled`; the Search API cursor advances by the RAW hit count so dropped
-hits are not re-read, and `estimated_total` is `None` on both lanes so the
-filter cannot over-count. Contact search uses exact email
+`isCancelled`; the Search API cursor advances by the RAW hit count (wire
+hits, including any without a resource) so dropped hits are not re-read, and
+`estimated_total` is `None` on both lanes so the filter cannot over-count.
+Both lanes' cursors are bound to the search that minted them: the calendar id
+(or its absence), the query text verbatim and `include_cancelled`. A
+continuation under other criteria, a malformed cursor or another account's is
+refused with `invalid_page_cursor` before I/O, never reread as the other
+lane's position, and a Search API position is served only where a first page
+would take the Search API (unscoped, non-blank, default mailbox). An Outlook
+user who edits the search box or switches calendar expects the list to reload
+from the top, not to skip the new query's first hits or show another
+calendar's events. The page size is not bound. Contact search uses exact email
 `$filter` for email-shaped queries, else local. `ContactEmail.kind` maps
 to and from Graph `emailAddress.name`, which is a DISPLAY NAME, not a type
 label - Graph's contact schema has no per-address type. The round trip is
@@ -4672,7 +4698,8 @@ Every paginated Account surface accepts and returns the shared `PageCursor`.
 variants for contacts list/search, directory search/groups/expansion, event
 range/search, and mail thread/message search. Provider positions retain their
 walk-specific data inside that envelope: admitted links, skip counts, directory
-mode, Search API offsets, public-folder positions and mailbox-aware mail state.
+mode, event-search criteria with their Search API offset or local link,
+public-folder positions and mailbox-aware mail state.
 Directory mode belongs to the contact/directory walker. There is no bare-link
 fallback or acceptance of untagged legacy payloads. Every decode checks the
 version and surface before interpreting its position, and URL positions still

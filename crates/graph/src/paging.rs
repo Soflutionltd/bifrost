@@ -36,7 +36,7 @@ use bifrost_types::{AccountOperation, PageCursor};
 /// Graph walk. A saved cursor from another surface must reload that walk,
 /// never fetch an unrelated collection with the account bearer. Inner
 /// positions remain owned by their walkers (including public-folder and
-/// Search API positions).
+/// event-search positions).
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "surface", content = "position", rename_all = "snake_case")]
 enum GraphPageCursor {
@@ -212,7 +212,7 @@ struct DirectoryCursor {
 }
 
 /// Admit the decoded position onto this client's API origin before using its bearer.
-fn admit_cursor_url(client: &GraphClient, url: &str) -> Result<AdmittedUrl, String> {
+pub(crate) fn admit_cursor_url(client: &GraphClient, url: &str) -> Result<AdmittedUrl, String> {
     if !url.starts_with('/') && reqwest::Url::parse(url).is_err() {
         return Err("page cursor url is neither absolute nor a path".to_string());
     }

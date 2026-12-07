@@ -672,10 +672,89 @@ pub(crate) async fn rsvp(
         .map_err(|error| into_error(error, AccountOperation::EventRsvp))
 }
 
+/// What an event-search page cursor is bound to: the criteria the caller
+/// asked for, exactly as given. Both lanes need it. A Search API offset
+/// counts hits of ONE query under ONE cancelled filter, so resuming an edited
+/// query at the old `from` skips its first hits; a local nextLink carries the
+/// first request's calendar while the text and cancelled filter apply
+/// client-side from the current request, so an edited query resumes at the
+/// old skip and an edited calendar walks the old calendar under the new
+/// label. An Outlook user who edits the search box or switches calendar
+/// expects the result list to reload from the top, so a continuation under
+/// other criteria is refused with the restart-paging signal, as the range
+/// cursor refuses another window. The text is bound verbatim, so even a
+/// case-only edit restarts (the public-folder search does the same). The
+/// page size is not bound: offsets and skips count consumed rows.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SearchWalk {
+    /// Required on decode (explicit `null` for unscoped): a cursor that lost
+    /// the field must not resume as an unscoped search.
+    #[serde(deserialize_with = "Option::deserialize")]
+    calendar: Option<String>,
+    query: String,
+    include_cancelled: bool,
+}
+
+impl SearchWalk {
+    fn of(request: &EventSearchRequest) -> Self {
+        Self {
+            calendar: request.calendar_id.as_ref().map(|id| id.0.clone()),
+            query: request.query.clone(),
+            include_cancelled: request.include_cancelled,
+        }
+    }
+}
+
+/// Where a bound event search resumes: the Search API's raw-hit offset, or
+/// a local nextLink walk's page and in-page skip.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum SearchPosition {
+    SearchApi { from: u32 },
+    Local { url: String, skip: usize },
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SearchApiPosition {
-    from: u32,
+struct EventSearchCursor {
+    walk: SearchWalk,
+    position: SearchPosition,
+}
+
+fn encode_search_cursor(
+    owner: &str,
+    walk: &SearchWalk,
+    position: SearchPosition,
+) -> bifrost_types::PageCursor {
+    #[derive(serde::Serialize)]
+    struct Borrowed<'a> {
+        walk: &'a SearchWalk,
+        position: SearchPosition,
+    }
+    crate::paging::encode_cursor(
+        owner,
+        AccountOperation::EventSearch,
+        &Borrowed { walk, position },
+    )
+}
+
+/// Decode an event-search cursor minted for `walk`. Every failure is the
+/// restart-paging refusal: a malformed, other-account or other-walk cursor is
+/// never reinterpreted as the other lane's position.
+fn decode_search_cursor(
+    owner: &str,
+    cursor: &[u8],
+    walk: &SearchWalk,
+) -> Result<SearchPosition, String> {
+    let EventSearchCursor {
+        walk: minted,
+        position,
+    } = crate::paging::decode_cursor(cursor, owner, AccountOperation::EventSearch)?;
+    if &minted != walk {
+        return Err("page cursor was minted by a search with other criteria".to_string());
+    }
+    Ok(position)
 }
 
 pub(crate) async fn search(
@@ -689,55 +768,52 @@ pub(crate) async fn search(
     {
         return public::search(&account, folder, &request).await;
     }
-    // A Search-API cursor must resume through the Search API: a local
-    // nextLink walk cannot consume a `from`-offset cursor.
-    if let Some(from) =
-        search_api_cursor_offset(&account.page_owner, request.page_cursor.as_deref())
-    {
-        return search_with_graph_api(account, request, from).await;
+    let operation = AccountOperation::EventSearch;
+    let refuse = |detail: String| {
+        AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
+    };
+    let walk = SearchWalk::of(&request);
+    let position = request
+        .page_cursor
+        .as_deref()
+        .map(|cursor| decode_search_cursor(&account.page_owner, cursor, &walk))
+        .transpose()
+        .map_err(refuse)?;
+    match position {
+        // The walk binding already pins the calendar and text; eligibility is
+        // rechecked so a Search API offset is only ever served mailbox-wide on
+        // the default mailbox, whatever cursor arrives.
+        Some(SearchPosition::SearchApi { from }) => {
+            if !graph_search_api_supported(&account, &request) {
+                return Err(refuse(
+                    "Search API page cursor continues a search this route cannot serve".to_string(),
+                ));
+            }
+            search_with_graph_api(account, request, walk, from).await
+        }
+        Some(SearchPosition::Local { url, skip }) => {
+            let url = crate::paging::admit_cursor_url(account.mailboxes.primary(), &url)
+                .map_err(refuse)?;
+            search_locally(account, request, walk, Some((url, skip))).await
+        }
+        None if graph_search_api_supported(&account, &request) => {
+            search_with_graph_api(account, request, walk, 0).await
+        }
+        None => search_locally(account, request, walk, None).await,
     }
-    if graph_search_api_supported(&account, &request) {
-        return search_with_graph_api(account, request, 0).await;
-    }
-    search_locally(account, request).await
-}
-
-/// Decode a Search-API `page_cursor` into its `from` offset, or `None` if
-/// the cursor is absent or is a local nextLink cursor. A cursor from another
-/// account is `None` here too, and the local walk's decode then refuses it
-/// with the restart-paging signal.
-fn search_api_cursor_offset(owner: &str, cursor: Option<&[u8]>) -> Option<u32> {
-    let position: SearchApiPosition =
-        crate::paging::decode_cursor(cursor?, owner, AccountOperation::EventSearch).ok()?;
-    Some(position.from)
-}
-
-fn search_api_cursor(owner: &str, from: u32) -> bifrost_types::PageCursor {
-    crate::paging::encode_cursor(
-        owner,
-        AccountOperation::EventSearch,
-        &SearchApiPosition { from },
-    )
 }
 
 async fn search_locally(
     account: GraphAccount,
     request: EventSearchRequest,
+    walk_binding: SearchWalk,
+    cursor: Option<(crate::origin::AdmittedUrl, usize)>,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     let explicit_calendar_id = request.calendar_id.clone();
     let calendar_id = explicit_calendar_id
         .clone()
         .unwrap_or_else(|| CalendarId(DEFAULT_CALENDAR_ID.to_string()));
     let operation = AccountOperation::EventSearch;
-    let cursor = crate::paging::decode_paged_cursor(
-        account.mailboxes.primary(),
-        &account.page_owner,
-        request.page_cursor,
-        operation,
-    )
-    .map_err(|detail| {
-        AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
-    })?;
     let (mut url, mut skip) = match cursor {
         Some(position) => position,
         None => {
@@ -792,22 +868,20 @@ async fn search_locally(
                 items.push(event);
                 if items.len() == limit {
                     let consumed = index + 1;
-                    next_cursor = if consumed < page_len {
-                        Some(crate::paging::encode_paged_cursor(
+                    let local = |url: &crate::origin::AdmittedUrl, skip| {
+                        encode_search_cursor(
                             &account.page_owner,
-                            &url,
-                            consumed,
-                            operation,
-                        ))
+                            &walk_binding,
+                            SearchPosition::Local {
+                                url: url.as_str().to_string(),
+                                skip,
+                            },
+                        )
+                    };
+                    next_cursor = if consumed < page_len {
+                        Some(local(&url, consumed))
                     } else {
-                        next_link.as_ref().map(|next| {
-                            crate::paging::encode_paged_cursor(
-                                &account.page_owner,
-                                next,
-                                0,
-                                operation,
-                            )
-                        })
+                        next_link.as_ref().map(|next| local(next, 0))
                     };
                     return Ok(Page {
                         truncated: false,
@@ -840,6 +914,7 @@ async fn search_locally(
 async fn search_with_graph_api(
     account: GraphAccount,
     request: EventSearchRequest,
+    walk: SearchWalk,
     from: u32,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     let size = request.limit.unwrap_or(250).clamp(1, 250);
@@ -874,19 +949,23 @@ async fn search_with_graph_api(
         .iter()
         .flat_map(|set| set.hits_containers.iter())
         .any(|container| container.more_results_available.unwrap_or(false));
-    let all_items: Vec<CalendarEvent> = response
+    let hits: Vec<_> = response
         .value
         .into_iter()
         .flat_map(|set| set.hits_containers)
         .flat_map(|container| container.hits)
+        .collect();
+    // The next `from` offset counts the RAW hits the server returned - before
+    // a hit without a resource is dropped and before the client-side
+    // cancelled filter - or the next page would re-read the dropped hits
+    // (and a page of only resource-less hits would end the walk early).
+    // `estimated_total` stays `None`, so the filter cannot over-count.
+    let raw_len = hits.len();
+    let all_items: Vec<CalendarEvent> = hits
+        .into_iter()
         .filter_map(|hit| hit.resource)
         .map(|event| event_from_graph(MAILBOX_SCOPE.to_string(), event))
         .collect();
-    // The next `from` offset counts the RAW hits the server returned, not
-    // the ones surviving the client-side cancelled filter, or the next page
-    // would re-read the dropped hits. `estimated_total` stays `None`, so the
-    // filter cannot over-count.
-    let raw_len = all_items.len();
     let items: Vec<CalendarEvent> = if request.include_cancelled {
         all_items
     } else {
@@ -895,12 +974,28 @@ async fn search_with_graph_api(
             .filter(|event| event.status != EventStatus::Cancelled)
             .collect()
     };
-    let next_cursor = (more_results && raw_len > 0).then(|| {
-        search_api_cursor(
+    let next_cursor = if more_results && raw_len > 0 {
+        // An offset past u32 cannot be sent; a saturated one would replay
+        // this page forever, so the walk ends as this crate's limit.
+        let next = u32::try_from(raw_len)
+            .ok()
+            .and_then(|raw| from.checked_add(raw))
+            .ok_or_else(|| {
+                into_error(
+                    crate::error::GraphError::LimitExceeded {
+                        message: "Graph event search offset exceeded u32".to_string(),
+                    },
+                    AccountOperation::EventSearch,
+                )
+            })?;
+        Some(encode_search_cursor(
             &account.page_owner,
-            from + u32::try_from(raw_len).unwrap_or(size),
-        )
-    });
+            &walk,
+            SearchPosition::SearchApi { from: next },
+        ))
+    } else {
+        None
+    };
     Ok(Page {
         truncated: false,
         items,
@@ -911,9 +1006,11 @@ async fn search_with_graph_api(
     })
 }
 
+/// Whether this search runs on the Graph Search API lane: unscoped, non-blank
+/// text, default mailbox. Asked of a first page and again of a Search API
+/// continuation, so the lane never depends on the cursor alone.
 fn graph_search_api_supported(account: &GraphAccount, request: &EventSearchRequest) -> bool {
-    request.page_cursor.is_none()
-        && request.calendar_id.is_none()
+    request.calendar_id.is_none()
         && !request.query.trim().is_empty()
         && account.mailboxes.primary().uses_default_mailbox()
 }
@@ -2976,20 +3073,31 @@ mod tests {
     }
 
     #[test]
-    fn search_api_cursor_round_trips_offset() {
+    fn search_cursor_round_trips_only_under_its_owner_and_walk() {
         let owner = super::super::TEST_PAGE_OWNER;
-        let cursor = search_api_cursor(owner, 50);
-        assert_eq!(search_api_cursor_offset(owner, Some(&cursor)), Some(50));
-        // Another account's Search-API cursor is not resumed through the
-        // Search API.
-        assert_eq!(search_api_cursor_offset("other", Some(&cursor)), None);
-        // A local nextLink cursor (an https URL) is not a Search-API
-        // cursor.
-        assert_eq!(
-            search_api_cursor_offset(owner, Some(b"https://graph.microsoft.com/next")),
-            None
+        let walk = SearchWalk::of(&EventSearchRequest::new("planning"));
+        let cursor = encode_search_cursor(owner, &walk, SearchPosition::SearchApi { from: 50 });
+        assert!(matches!(
+            decode_search_cursor(owner, &cursor, &walk),
+            Ok(SearchPosition::SearchApi { from: 50 })
+        ));
+        // Another account's cursor, another walk's cursor and a raw URL are
+        // refusals, never reread as the other lane's position.
+        assert!(decode_search_cursor("other", &cursor, &walk).is_err());
+        let mut edited = EventSearchRequest::new("planning");
+        edited.include_cancelled = true;
+        assert!(decode_search_cursor(owner, &cursor, &SearchWalk::of(&edited)).is_err());
+        assert!(decode_search_cursor(owner, b"https://graph.microsoft.com/next", &walk).is_err());
+        // A cursor that lost its calendar field is malformed, not unscoped.
+        let lost = crate::paging::encode_cursor(
+            owner,
+            AccountOperation::EventSearch,
+            &json!({
+                "walk": {"query": "planning", "include_cancelled": false},
+                "position": {"search_api": {"from": 50}}
+            }),
         );
-        assert_eq!(search_api_cursor_offset(owner, None), None);
+        assert!(decode_search_cursor(owner, &lost, &walk).is_err());
     }
 
     #[test]
@@ -4807,8 +4915,135 @@ mod tests {
         assert_eq!(page.estimated_total, None);
         assert_eq!(
             page.next_cursor,
-            Some(search_api_cursor(super::super::TEST_PAGE_OWNER, 2))
+            Some(search_api_cursor(&EventSearchRequest::new("planning"), 2))
         );
+    }
+
+    fn search_api_cursor(request: &EventSearchRequest, from: u32) -> bifrost_types::PageCursor {
+        encode_search_cursor(
+            super::super::TEST_PAGE_OWNER,
+            &SearchWalk::of(request),
+            SearchPosition::SearchApi { from },
+        )
+    }
+
+    fn assert_restart_paging(error: &AccountError) {
+        assert!(
+            error.chain().iter().any(|cause| matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )),
+            "{error:?}"
+        );
+    }
+
+    /// A hit the server returned without a resource still occupies an offset
+    /// slot: the next `from` counts wire hits, not projected events.
+    #[tokio::test]
+    async fn search_api_offset_counts_hits_without_a_resource() {
+        let (account, _script) = scripted_search_account(json!({
+            "value": [{
+                "hitsContainers": [{
+                    "hits": [{}, {"resource": {"id": "live", "subject": "Planning"}}],
+                    "moreResultsAvailable": true
+                }]
+            }]
+        }));
+
+        let page = search(account, EventSearchRequest::new("planning"))
+            .await
+            .expect("search loads");
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.next_cursor,
+            Some(search_api_cursor(&EventSearchRequest::new("planning"), 2))
+        );
+    }
+
+    /// A Search API continuation resumes at its offset under the same
+    /// criteria, and is refused before any request under edited text, an
+    /// edited cancelled filter or a named calendar.
+    #[tokio::test]
+    async fn search_api_cursor_resumes_only_its_own_search() {
+        let first = EventSearchRequest::new("planning");
+        let cursor = search_api_cursor(&first, 2);
+
+        let (account, script) = scripted_search_account(search_api_page());
+        let mut same = first.clone();
+        same.page_cursor = Some(cursor.clone());
+        search(account, same).await.expect("same search resumes");
+        let sent: serde_json::Value =
+            serde_json::from_slice(script.requests()[0].body.as_deref().expect("body"))
+                .expect("json body");
+        assert_eq!(sent["requests"][0]["from"], 2);
+
+        let mut edited_text = EventSearchRequest::new("budget");
+        edited_text.page_cursor = Some(cursor.clone());
+        let mut edited_filter = first.clone();
+        edited_filter.include_cancelled = true;
+        edited_filter.page_cursor = Some(cursor.clone());
+        let mut calendar = first.clone();
+        calendar.calendar_id = Some(CalendarId("calendar".to_string()));
+        calendar.page_cursor = Some(cursor);
+        for request in [edited_text, edited_filter, calendar] {
+            let (account, script) = scripted_search_account_pages(Vec::new());
+            let error = search(account, request).await.expect_err("other criteria");
+            assert_restart_paging(&error);
+            assert!(script.requests().is_empty());
+        }
+    }
+
+    /// A Search API position is served only on a route that runs the Search
+    /// API, even when its walk matches: a shared mailbox searches locally.
+    #[tokio::test]
+    async fn search_api_cursor_is_refused_on_a_shared_mailbox() {
+        let shared = GraphAccount::new_for_tests(
+            crate::client::GraphClient::new("token").for_shared_mailbox("shared"),
+            crate::account::PushMode::GraphSubscriptions,
+        );
+        let mut request = EventSearchRequest::new("planning");
+        request.page_cursor = Some(encode_search_cursor(
+            &shared.page_owner,
+            &SearchWalk::of(&request),
+            SearchPosition::SearchApi { from: 2 },
+        ));
+
+        let error = search(shared, request).await.expect_err("not served");
+        assert_restart_paging(&error);
+    }
+
+    /// A local continuation keeps its calendar and text: the minted cursor
+    /// resumes the same search, and an edited one restarts paging instead of
+    /// walking the old calendar's link under the new criteria.
+    #[tokio::test]
+    async fn local_search_cursor_resumes_only_its_own_search() {
+        let (account, _script) = scripted_search_account(cancelled_and_live_page());
+        let mut first = local_search_request(true);
+        first.limit = Some(1);
+        let page = search(account, first.clone()).await.expect("first page");
+        let cursor = page.next_cursor.expect("a second row remains");
+
+        let (account, _script) = scripted_search_account(cancelled_and_live_page());
+        let mut same = first.clone();
+        same.page_cursor = Some(cursor.clone());
+        let page = search(account, same).await.expect("same search resumes");
+        assert_eq!(page.items[0].native_id, "calendar::live");
+
+        let mut edited_text = first.clone();
+        edited_text.query = "budget".to_string();
+        let mut other_calendar = first.clone();
+        other_calendar.calendar_id = Some(CalendarId("other".to_string()));
+        for mut request in [edited_text, other_calendar] {
+            request.page_cursor = Some(cursor.clone());
+            let (account, script) = scripted_search_account_pages(Vec::new());
+            let error = search(account, request).await.expect_err("other criteria");
+            assert_restart_paging(&error);
+            assert!(script.requests().is_empty());
+        }
     }
 
     #[tokio::test]
