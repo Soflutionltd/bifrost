@@ -6968,8 +6968,10 @@ bootstrap marker never goes to the ring. Pinned by
   a consumer ignores every edge into a scope a marker made absent. A creation
   of a barred scope owes a return, and a listing install lifts the bar. A
   return whose read does not list the scope in a namespace (`Unknown`, or
-  only unclassified) stays owed and is read again on the capacity recheck. The
-  verdict landing on a marker stamping an absence PROVES it
+  only unclassified) stays owed. Discovery retries start at 60 seconds and
+  double up to five minutes so a recreated folder can still return without
+  repeated discovery reads on every capacity recheck. The verdict landing
+  on a marker stamping an absence PROVES it
   (`Issuance::absences`): see "Live delivery gaps". A rebaseline page is
   refused once its attempt's terminal is no longer open
   (`admit_rebaseline_page`). Pinned by
@@ -7253,6 +7255,9 @@ the enumeration lacks).
   teardown raises none, for the same ruling that makes the departure sweep
   inert. Exposure and gaps survive scope and account fences: a fence revokes a
   producer's authority, it does not relieve the obligation to the consumer.
+  A readiness retry for a missing or moving continuation backs off from two
+  seconds to five minutes. A new demand id or installed continuation clears
+  that delay when observed, so a restored folder can catch up promptly.
 - **Durability.** A change row written by an acknowledgement while its scope
   has a pending gap carries the demand in the same store operation, so no row
   past a gap is durable without its repair. The repair worker also wakes on

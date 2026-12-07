@@ -913,13 +913,14 @@ async fn revalidate_discovery(
         // edges until a marker lists it, and the read did not answer whether
         // it came back. An Outlook user who recreated a folder expects it to
         // fill in once the provider can say where it lives, so the return
-        // stays owed and is asked again on the capacity recheck; a listing
+        // stays owed with a discovery backoff; a listing
         // install lifts the bar and ends it. A provider that never binds the
         // folder keeps it unavailable, as the bar's listing rule requires.
         if owed.returning && !listed(&owed.scope) && delivery.publication_barred(&owed.scope) {
             owed.generation = None;
-            deletions.defer(owed, recheck_at);
-            wake_at(reopen_ctx, recheck_at);
+            let retry_at =
+                deletions.defer_unclassified_return(owed, super::recovery::CAPACITY_RECHECK);
+            wake_at(reopen_ctx, retry_at);
             continue;
         }
         if !discovered.contains(&owed.scope) {

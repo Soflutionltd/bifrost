@@ -164,7 +164,7 @@ async fn a_cutover_establishes_a_barred_folder_only_once_it_is_listed() {
 
 /// A creation of a barred folder whose rediscovery sees it only
 /// unclassified does not end its return: the read could not say where the
-/// folder lives, so it is asked again on the capacity recheck.
+/// folder lives, so it is asked again after a discovery backoff.
 ///
 /// Ablation: without the barred-unlisted defer in `revalidate_discovery`
 /// the bar declines the establishment and the return is forgotten after
@@ -195,12 +195,19 @@ async fn a_barred_return_read_unclassified_stays_owed() {
     turns().await;
     assert_eq!(reads(), before + 1, "the return reads the provider once");
     assert!(slot.cursors.snapshot(&gone).is_none());
-    tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+    let recheck = std::time::Duration::from_secs(30);
+    tokio::time::advance(recheck).await;
     turns().await;
-    assert!(
-        reads() > before + 1,
-        "still owed: the recheck asks the provider again"
-    );
+    assert_eq!(reads(), before + 1, "a capacity recheck is too soon");
+    tokio::time::advance(recheck).await;
+    turns().await;
+    assert_eq!(reads(), before + 2, "the return is still owed");
+    tokio::time::advance(recheck * 2).await;
+    turns().await;
+    assert_eq!(reads(), before + 2, "the next discovery delay doubles");
+    tokio::time::advance(recheck * 2).await;
+    turns().await;
+    assert_eq!(reads(), before + 3, "the paced retry still runs");
     assert!(slot.cursors.snapshot(&gone).is_none());
     engine.detach(&id).await.expect("detach");
 }

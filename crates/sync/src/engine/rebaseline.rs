@@ -70,10 +70,18 @@ struct Held {
     cohort: Vec<ReceiverSequence>,
 }
 
+struct ReadinessRetry {
+    demand: uuid::Uuid,
+    continuation: Option<ContinuationKey>,
+    delay: Duration,
+    not_before: tokio::time::Instant,
+}
+
 #[derive(Default)]
 struct ScopeState {
     not_before: Option<tokio::time::Instant>,
     backoff: Option<Duration>,
+    readiness: Option<ReadinessRetry>,
     /// The cohort of a delivered complete End for `demand`. While one of them
     /// is live, that End can still be acknowledged: no new attempt.
     held: Option<Held>,
@@ -82,6 +90,39 @@ struct ScopeState {
 }
 
 impl ScopeState {
+    fn waiting_for_readiness(
+        &mut self,
+        demand: uuid::Uuid,
+        continuation: Option<ContinuationKey>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        self.readiness = self
+            .readiness
+            .take()
+            .filter(|retry| retry.demand == demand && retry.continuation == continuation);
+        self.readiness
+            .as_ref()
+            .is_some_and(|retry| retry.not_before > now)
+    }
+
+    fn defer_readiness(
+        &mut self,
+        demand: uuid::Uuid,
+        continuation: Option<ContinuationKey>,
+        now: tokio::time::Instant,
+    ) {
+        let delay = self
+            .readiness
+            .as_ref()
+            .map_or(FIRST_BACKOFF, |retry| (retry.delay * 2).min(MAX_BACKOFF));
+        self.readiness = Some(ReadinessRetry {
+            demand,
+            continuation,
+            delay,
+            not_before: now + delay,
+        });
+    }
+
     fn fail(&mut self, floor: Duration) {
         let next = self
             .backoff
@@ -95,8 +136,7 @@ impl ScopeState {
 pub(super) async fn run(slot: Arc<AccountSlot>) {
     let writer = slot.writer();
     let mut scopes: HashMap<CursorScope, ScopeState> = HashMap::new();
-    let mut running: tokio::task::JoinSet<(CursorScope, uuid::Uuid, Attempt)> =
-        tokio::task::JoinSet::new();
+    let mut running = tokio::task::JoinSet::new();
     let mut in_flight: HashMap<tokio::task::Id, CursorScope> = HashMap::new();
     loop {
         if slot.shutdown.is_cancelled() {
@@ -167,7 +207,16 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                 continue;
             }
             let state = scopes.entry(scope.clone()).or_default();
-            if state.not_before.is_some_and(|at| at > now) {
+            let continuation = slot
+                .cursors
+                .continuation_key(scope, &slot.coverage)
+                .map(|(key, _)| key);
+            // A missing or moving view should cost progressively less work.
+            // An Outlook user expects a restored folder to catch up as soon
+            // as the engine sees its new cursor or a new repair demand.
+            if state.waiting_for_readiness(*demand, continuation, now)
+                || state.not_before.is_some_and(|at| at > now)
+            {
                 continue;
             }
             state.not_before = None;
@@ -194,13 +243,20 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
             let demand = *demand;
             let handle = running.spawn(async move {
                 let outcome = attempt(&attempt_slot, &task_scope, demand, warn).await;
-                (task_scope, demand, outcome)
+                (task_scope, demand, continuation, outcome)
             });
             in_flight.insert(handle.id(), scope.clone());
         }
         let wake = scopes
             .values()
-            .filter_map(|state| state.not_before)
+            .flat_map(|state| {
+                [
+                    state.not_before,
+                    state.readiness.as_ref().map(|retry| retry.not_before),
+                ]
+                .into_iter()
+                .flatten()
+            })
             .filter(|at| *at > now)
             .min()
             .map_or(now + TICK, |at| at.min(now + TICK));
@@ -213,7 +269,7 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
             () = tokio::time::sleep_until(wake), if !idle => {}
             () = idle_wait(&slot), if idle => {}
             Some(joined) = running.join_next_with_id(), if !running.is_empty() => {
-                let (scope, demand, outcome) = match joined {
+                let (scope, demand, continuation, outcome) = match joined {
                     Ok((id, result)) => {
                         in_flight.remove(&id);
                         result
@@ -229,6 +285,9 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                     }
                 };
                 let state = scopes.entry(scope.clone()).or_default();
+                if !matches!(outcome, Attempt::NotReady) {
+                    state.readiness = None;
+                }
                 match outcome {
                     Attempt::Delivered(mut held) => {
                         state.backoff = None;
@@ -243,7 +302,10 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                         state.warned = Some(demand);
                         state.fail(UNSUPPORTED_BACKOFF);
                     }
-                    Attempt::NotReady | Attempt::NoReceivers => {
+                    Attempt::NotReady => state.defer_readiness(
+                        demand, continuation, tokio::time::Instant::now(),
+                    ),
+                    Attempt::NoReceivers => {
                         state.not_before = Some(tokio::time::Instant::now() + FIRST_BACKOFF);
                     }
                     Attempt::Stopped => return,
@@ -760,5 +822,28 @@ async fn enumerate(
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_retry_backs_off_until_the_demand_changes() {
+        let now = tokio::time::Instant::now();
+        let demand = uuid::Uuid::new_v4();
+        let mut state = ScopeState::default();
+
+        state.defer_readiness(demand, None, now);
+        let next = now + FIRST_BACKOFF;
+        assert!(!state.waiting_for_readiness(demand, None, next));
+        state.defer_readiness(demand, None, next);
+        assert!(state.waiting_for_readiness(demand, None, next + FIRST_BACKOFF));
+
+        let replacement = uuid::Uuid::new_v4();
+        assert!(!state.waiting_for_readiness(replacement, None, next));
+        state.defer_readiness(replacement, None, next);
+        assert!(!state.waiting_for_readiness(replacement, None, next + FIRST_BACKOFF));
     }
 }

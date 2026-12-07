@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bifrost_types::CursorScope;
 
@@ -95,6 +96,7 @@ struct Owed {
     /// A creation of a scope a cut barred: it may be established only after
     /// a marker lists it again.
     returning: bool,
+    return_backoff: Option<Duration>,
     /// A failed or timed-out rediscovery's retry time; `None` runs as soon as
     /// the scope has no pending deletion.
     not_before: Option<tokio::time::Instant>,
@@ -148,6 +150,7 @@ pub(crate) struct Revalidation {
     pub(crate) cut: bool,
     /// A return is owed (see [`Owed::returning`]).
     pub(crate) returning: bool,
+    return_backoff: Option<Duration>,
     pub(crate) revision: DeletionRevision,
     /// The lifecycle epoch a failed earlier attempt sampled, when no deletion
     /// was raised since: the scope's epoch must still be this one.
@@ -212,6 +215,7 @@ impl PendingDeletions {
                 generation: None,
                 cut: true,
                 returning: false,
+                return_backoff: None,
                 not_before: None,
                 since: None,
             },
@@ -237,6 +241,7 @@ impl PendingDeletions {
                 generation: Some(generation),
                 cut: false,
                 returning: false,
+                return_backoff: None,
                 not_before: None,
                 since: None,
             },
@@ -253,6 +258,7 @@ impl PendingDeletions {
                 generation: None,
                 cut: false,
                 returning: true,
+                return_backoff: None,
                 not_before: None,
                 since: None,
             },
@@ -262,7 +268,8 @@ impl PendingDeletions {
     /// Owe `revalidation` again because a deletion was raised during it:
     /// runnable once no deletion of its scope is pending, judged afresh.
     pub(crate) fn reowe(&self, revalidation: Revalidation) {
-        let owed = Self::reasons(&revalidation, None, None);
+        let mut owed = Self::reasons(&revalidation, None, None);
+        owed.return_backoff = None;
         self.owe(revalidation.scope, owed);
     }
 
@@ -288,6 +295,22 @@ impl PendingDeletions {
         self.owe(revalidation.scope, owed);
     }
 
+    /// Pace repeated discovery reads that cannot place a returning folder.
+    pub(crate) fn defer_unclassified_return(
+        &self,
+        mut revalidation: Revalidation,
+        base: Duration,
+    ) -> tokio::time::Instant {
+        // Users expect recreated folders to appear when discovery can place
+        // them. Keep looking, with a bounded wait to spare the provider and
+        // other folders repeated reads for a permanently unclassified one.
+        let delay = (revalidation.return_backoff.unwrap_or(base) * 2).min(Duration::from_secs(300));
+        revalidation.return_backoff = Some(delay);
+        let at = tokio::time::Instant::now() + delay;
+        self.defer(revalidation, at);
+        at
+    }
+
     fn reasons(
         revalidation: &Revalidation,
         not_before: Option<tokio::time::Instant>,
@@ -297,6 +320,9 @@ impl PendingDeletions {
             generation: revalidation.generation,
             cut: revalidation.cut,
             returning: revalidation.returning,
+            return_backoff: revalidation
+                .return_backoff
+                .filter(|_| revalidation.returning),
             not_before,
             since,
         }
@@ -329,6 +355,9 @@ impl PendingDeletions {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     _ => None,
                 };
+                if owed.not_before.is_none() {
+                    existing.return_backoff = None;
+                }
                 existing.since = owed.since;
             }
         }
@@ -364,6 +393,7 @@ impl PendingDeletions {
                     generation: owed.generation,
                     cut: owed.cut,
                     returning: owed.returning,
+                    return_backoff: owed.return_backoff,
                     revision,
                     epoch,
                 })
@@ -478,6 +508,7 @@ mod tests {
                 // Each mark owed a removal proof too, merged, not replaced.
                 cut: true,
                 returning: false,
+                return_backoff: None,
                 revision: DeletionRevision(2),
                 epoch: None,
             }]
