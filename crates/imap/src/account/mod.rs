@@ -1408,10 +1408,10 @@ impl Account for ImapAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         // SMTP FUTURERELEASE is fire-and-submit: RFC 4865 has no verb to
         // recall an accepted HOLDUNTIL submission. Honest provider limit.
-        settings::unsupported_unit(AccountOperation::CancelScheduledSend)
+        settings::unsupported_value(AccountOperation::CancelScheduledSend)
     }
 
     fn reschedule_send(

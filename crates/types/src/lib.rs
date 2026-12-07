@@ -102,11 +102,11 @@ pub use filter::{
 
 // Mail composition types.
 pub use compose::{
-    Address, AttachmentHandle, AttachmentInline, CorrelationToken, DraftDiscardFailure,
-    DraftHandle, DraftPatch, DraftUpdated, IdentityId, OriginalDraft, RecipientNotAccepted,
-    RecipientOutcome, ScheduledSend, ScheduledSendHandle, SendAs, SendReceipt, SendRequest,
-    SentCopy, SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome, SubmissionRef,
-    validate_scheduled,
+    Address, AttachmentHandle, AttachmentInline, CancelSendReceipt, CorrelationToken,
+    DraftDiscardFailure, DraftHandle, DraftPatch, DraftRestoration, DraftUpdated, IdentityId,
+    OriginalDraft, RecipientNotAccepted, RecipientOutcome, ScheduledSend, ScheduledSendHandle,
+    SendAs, SendReceipt, SendRequest, SentCopy, SentCopyNotFiled, StagingAction, StagingEmail,
+    StagingOutcome, SubmissionRef, validate_scheduled,
 };
 
 // Container / label / mutation-target types.

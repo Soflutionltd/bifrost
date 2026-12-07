@@ -1183,7 +1183,7 @@ impl Account for GraphAccount {
     fn cancel_scheduled_send(
         &self,
         handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         let account = self.clone();
         Box::pin(async move { pim::cancel_scheduled_send(account, handle).await })
     }

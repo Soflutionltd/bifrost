@@ -198,7 +198,7 @@ macro_rules! dav_unsupported_account_methods {
     fn cancel_scheduled_send(
         &self,
         _handle: ::bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<::bifrost_types::CancelSendReceipt, AccountError>> {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_future(AccountOperation::CancelScheduledSend)
     }
 

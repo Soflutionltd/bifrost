@@ -3624,7 +3624,9 @@ Graph's PATCH response acknowledges a message property update. The original
 send returns an empty 202, and the handle contains the pre-submit draft id.
 Graph documents neither a queue-state precondition nor a queue update receipt
 for this PATCH. An Outlook user needs queue-level confirmation before the new
-time can be treated as confirmed. Successful cancellation evicts after DELETE.
+time can be treated as confirmed. A successful cancellation DELETE evicts the
+cached validator and returns `WithdrawalUnconfirmed`. The user sees the
+acknowledged message operation without a claim that Exchange aborted delivery.
 
 [Graph message update]: https://learn.microsoft.com/en-us/graph/api/message-update
 [Graph message send]: https://learn.microsoft.com/en-us/graph/api/message-send

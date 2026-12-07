@@ -768,6 +768,12 @@ out before broadcast or durable ack, instead of rolling either cursor copy
 backward. This fencing avoids waiting for an unbounded old stream during
 a reattach.
 
+Scheduled-send cancellation forwards the provider's `CancelSendReceipt`
+unchanged. A confirmed withdrawal can reach the caller with restoration
+unconfirmed, so the caller can report that the send stopped while the draft
+is still being reconciled. `abandon_scheduled_send_claim` forwards a
+user-authorized release of an unresolved provider claim.
+
 ## Page loss lanes
 
 `Page<T>` carries two lanes beside `items`: `failed_ids` (resources the

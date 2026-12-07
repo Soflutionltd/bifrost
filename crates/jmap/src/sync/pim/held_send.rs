@@ -187,10 +187,9 @@ fn expired_withdrawal(marker: &Keyword, now: u64) -> bool {
             .is_some_and(|seconds| now.saturating_sub(seconds) > WITHDRAWAL_LEASE_SECONDS)
 }
 
-/// Every reschedule marker on the Email, of either kind of schedule: the
-/// held kind's withdrawn and dispatching markers and the filed kind's
-/// (`filed_send`) fixed keyword and withdrawing marker. Any of them makes
-/// the Email a scheduled send under a live or unresolved operation.
+/// The Email's scheduled-send operation markers. Held and filed reschedules
+/// and filed cancels use them to protect the Email while a queue operation
+/// is active or its outcome still needs reconciliation.
 pub(in crate::sync) fn operation_markers(email: &Email) -> Vec<Keyword> {
     email
         .keywords()
@@ -199,6 +198,7 @@ pub(in crate::sync) fn operation_markers(email: &Email) -> Vec<Keyword> {
             keyword.starts_with(WITHDRAWN_PREFIX)
                 || keyword.starts_with(DISPATCHING_PREFIX)
                 || keyword.starts_with(super::filed_send::WITHDRAWING_PREFIX)
+                || keyword.starts_with(super::filed_send::CANCELLING_PREFIX)
                 || keyword.eq_ignore_ascii_case(super::filed_send::RESCHEDULING_KEYWORD)
         })
         .map(|keyword| Keyword::parse(keyword).expect("decoded Email keyword"))
@@ -258,8 +258,12 @@ pub(super) enum Hold {
         markers: Vec<Keyword>,
         draft: bool,
     },
-    /// The Email exists and is not verified held.
-    NotHeld,
+    /// The Email exists and is not verified held. A missing marker view
+    /// means there was no readable placement evidence for a new intent.
+    NotHeld {
+        state: ObjectState<Email>,
+        markers: Option<Vec<Keyword>>,
+    },
     /// The Email is gone.
     Gone,
 }
@@ -288,7 +292,17 @@ pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, 
                     markers: operation_markers(email),
                     draft: email.keywords().contains(&DRAFT_KEYWORD),
                 },
-                None => Hold::NotHeld,
+                None => {
+                    let markers = operation_markers(email);
+                    let may_be_filed = email.has_mailbox_ids()
+                        && !email.keywords().contains(&DRAFT_KEYWORD)
+                        && !carries_hold(email);
+                    Hold::NotHeld {
+                        state,
+                        markers: (email.has_keywords() && (may_be_filed || !markers.is_empty()))
+                            .then_some(markers),
+                    }
+                }
             })
         }
     }
@@ -299,19 +313,6 @@ pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, 
 /// arriving) refuses it with `stateMismatch`; each retry re-reads and
 /// re-verifies the hold at a fresh state before patching again.
 const RESTORE_ATTEMPTS: u32 = 3;
-
-/// What a restore established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Restore {
-    /// The implicit Email/set acknowledged the restore.
-    Restored,
-    /// The Email is gone; nothing was written.
-    Gone,
-    /// The implicit Email/set proved the patch was refused.
-    Refused,
-    /// A patch went out and its outcome could not be established.
-    Unconfirmed,
-}
 
 /// Claim the Email before any replacement can be dispatched. A proven
 /// refusal of the implicit patch permits a direct claim on a marker-free

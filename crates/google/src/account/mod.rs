@@ -970,7 +970,7 @@ impl Account for GoogleAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         // Gmail's REST API exposes no scheduled-send model.
         self.shutdown_future(
             AccountOperation::CancelScheduledSend,

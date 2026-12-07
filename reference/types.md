@@ -1165,6 +1165,14 @@ The send proceeds and the receipt reports `SentCopy::ProviderManaged`.
 This preserves the user's ability to send and avoids a post-send delete
 that could race server-side filing.
 
+A cancel receipt separates confirmed queue withdrawal from draft placement.
+`CancelSendReceipt::Withdrawn` carries `DraftRestoration`, so an Outlook user
+can see that a send stopped while the return to Drafts is still unconfirmed.
+`WithdrawalUnconfirmed` records an acknowledged provider operation that
+did not prove withdrawal. The optional `abandon_scheduled_send_claim` method
+lets the user release a provider's unresolved message claim after accepting
+that a pending or in-flight send could still take effect.
+
 ## Read-minted mutation versions
 
 `ContactCard.version` and `CalendarEvent.version` are optional `ServerVersion`

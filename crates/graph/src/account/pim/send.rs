@@ -322,7 +322,7 @@ pub(super) fn deferred_send_time_body(
 pub(crate) async fn cancel_scheduled_send(
     account: GraphAccount,
     handle: ScheduledSendHandle,
-) -> Result<(), AccountError> {
+) -> Result<bifrost_types::CancelSendReceipt, AccountError> {
     // The handle routes DELETE through the owning mailbox. The response
     // acknowledges message deletion. Graph documents no queue-abort
     // precondition or result for this DELETE, and a preceding GET could
@@ -344,7 +344,7 @@ pub(crate) async fn cancel_scheduled_send(
             )
         })?;
     evict_draft_etag(&account, mailbox, &DraftHandle(draft_id.to_string())).await;
-    Ok(())
+    Ok(bifrost_types::CancelSendReceipt::WithdrawalUnconfirmed)
 }
 
 pub(crate) async fn reschedule_send(

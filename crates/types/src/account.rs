@@ -1304,8 +1304,11 @@ pub trait Account: Send + Sync {
 
     /// Cancel a previously scheduled (not yet delivered) send. `handle`
     /// is the [`crate::SubmissionRef::Scheduled`] handle `send_message`
-    /// returned. Returns `Unsupported(CancelScheduledSend)` where the
-    /// provider has no scheduled-send model, and `NotFound` /
+    /// returned. The receipt reports withdrawal evidence independently of
+    /// draft restoration, so a stopped send can be reported even when the
+    /// editable draft has yet to reappear. Returns
+    /// `Unsupported(CancelScheduledSend)` where the provider has no
+    /// scheduled-send model, and `NotFound` /
     /// `ConcurrencyConflict` where the send already left the queue. A
     /// provider that tells a vanished schedule apart from one it still holds
     /// but can no longer withdraw (JMAP `cannotUnsend`) reports the latter as
@@ -1322,7 +1325,21 @@ pub trait Account: Send + Sync {
     fn cancel_scheduled_send(
         &self,
         handle: crate::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>>;
+    ) -> AccountFuture<Result<crate::CancelSendReceipt, AccountError>>;
+
+    /// Release an unresolved scheduled-send claim for this message after
+    /// the user accepts the unknown send outcome. A pending or in-flight
+    /// send can still take effect. Abandoning a cancellation claim also
+    /// gives up automatic draft restoration. Returns whether the provider
+    /// removed a claim. The call shares the reschedule admission policy.
+    #[admission(RescheduleSend)]
+    fn abandon_scheduled_send_claim(
+        &self,
+        _message: ObjectId,
+    ) -> AccountFuture<Result<bool, AccountError>> {
+        let error = AccountError::unsupported(AccountOperation::RescheduleSend, self.protocol());
+        Box::pin(async move { Err(error) })
+    }
 
     /// Reschedule a previously scheduled send to a new instant. Same
     /// `handle` semantics as `cancel_scheduled_send`; `scheduled` is

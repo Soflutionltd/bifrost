@@ -88,6 +88,32 @@ pub struct ScheduledSendHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CorrelationToken(pub String);
 
+/// Evidence returned by a scheduled-send cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CancelSendReceipt {
+    /// The provider confirmed withdrawal. Draft placement has its own evidence.
+    Withdrawn(DraftRestoration),
+    /// The provider acknowledged a message operation without confirming queue withdrawal.
+    WithdrawalUnconfirmed,
+}
+
+/// What cancellation established about the editable draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DraftRestoration {
+    /// The provider confirmed the return to Drafts.
+    Restored,
+    /// The provider confirmed the Email is gone.
+    Gone,
+    /// The provider refused the restoration.
+    Refused,
+    /// Restoration could not be confirmed.
+    Unconfirmed,
+    /// No restoration was attempted.
+    NotAttempted,
+}
+
 /// What a send's [`SendReceipt::id`] identifies. Each identity has its own
 /// type and nothing converts between them, so a scheduled-send handle cannot
 /// be handed to a message door, nor a correlation token decoded as a message.

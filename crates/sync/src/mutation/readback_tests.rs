@@ -254,7 +254,7 @@ impl Account for ScriptAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         unreachable!("unexpected account door")
     }
     fn reschedule_send(

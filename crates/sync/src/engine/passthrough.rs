@@ -931,9 +931,22 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
         handle: bifrost_types::ScheduledSendHandle,
-    ) -> Result<(), Error> {
+    ) -> Result<bifrost_types::CancelSendReceipt, Error> {
         self.direct_call(account_id, "cancel_scheduled_send", |account| {
             account.cancel_scheduled_send(handle)
+        })
+        .await
+    }
+
+    /// Release a scheduled-send claim after the user accepts the unknown send
+    /// outcome. Forwards to [`Account::abandon_scheduled_send_claim`].
+    pub async fn abandon_scheduled_send_claim(
+        &self,
+        account_id: &AccountId,
+        message: bifrost_types::ObjectId,
+    ) -> Result<bool, Error> {
+        self.direct_call(account_id, "abandon_scheduled_send_claim", |account| {
+            account.abandon_scheduled_send_claim(message)
         })
         .await
     }

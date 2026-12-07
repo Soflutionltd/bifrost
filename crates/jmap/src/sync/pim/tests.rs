@@ -3389,6 +3389,7 @@ impl SendTransport {
             if keyword.starts_with("$bifrost-withdrawn-")
                 || keyword.starts_with("$bifrost-dispatching-")
                 || keyword.starts_with("$bifrost-withdrawing-")
+                || keyword.starts_with("$bifrost-cancelling-")
                 || keyword == "$bifrost-rescheduling"
             {
                 if value == true {
@@ -7172,6 +7173,7 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
             "Email/get",
             "Email/set",
             "EmailSubmission/query",
+            "Email/get",
             "EmailSubmission/set"
         ]
     );
@@ -7457,8 +7459,8 @@ fn held_restore_patch(transport: &SendTransport) -> serde_json::Value {
 
 async fn cancel_held_against(
     transport: &SendTransport,
-) -> Option<Result<Option<super::held_send::Restore>, bifrost_types::AccountError>> {
-    cancel_held(
+) -> Option<Result<bifrost_types::DraftRestoration, bifrost_types::AccountError>> {
+    cancel_pending(
         &send_account(transport.clone())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
@@ -7583,7 +7585,7 @@ fn assert_returned_to_drafts(update: &serde_json::Value) {
 #[tokio::test]
 async fn cancelling_a_filed_schedule_returns_its_email_to_drafts() {
     let transport = filed_transport();
-    cancel_scheduled_send(
+    let receipt = cancel_scheduled_send(
         send_account(transport.clone())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
@@ -7591,13 +7593,26 @@ async fn cancelling_a_filed_schedule_returns_its_email_to_drafts() {
     )
     .await
     .expect("the schedule was cancelled");
+    assert_eq!(
+        receipt,
+        bifrost_types::CancelSendReceipt::Withdrawn(bifrost_types::DraftRestoration::Restored)
+    );
+    assert_eq!(
+        &transport.method_sequence()[..4],
+        &[
+            "EmailSubmission/get",
+            "Email/get",
+            "Email/set",
+            "EmailSubmission/set"
+        ]
+    );
     let cancel = &transport.calls("EmailSubmission/set")[0];
     assert_eq!(cancel["ifInState"], "submission-state");
     assert!(cancel.get("onSuccessUpdateEmail").is_none());
     let writes = transport.calls("Email/set");
-    assert_eq!(writes.len(), 1);
+    assert_eq!(writes.len(), 2);
     assert_eq!(writes[0]["ifInState"], "email-state");
-    assert_returned_to_drafts(&writes[0]["update"]["email-old"]);
+    assert_returned_to_drafts(&writes[1]["update"]["email-old"]);
 
     let mut rival = filed_transport();
     rival.submission_query_ids = vec!["rival-submission"];
@@ -7609,7 +7624,13 @@ async fn cancelling_a_filed_schedule_returns_its_email_to_drafts() {
     )
     .await
     .expect("the schedule was cancelled");
-    assert!(rival.calls("Email/set").is_empty());
+    let writes = rival.calls("Email/set");
+    assert_eq!(writes.len(), 2);
+    assert!(
+        writes[1]["update"]["email-old"]
+            .get("keywords/$draft")
+            .is_none()
+    );
 }
 
 /// The cancel door that withdrew the very submission a reschedule's
@@ -7635,11 +7656,14 @@ async fn a_filed_cancel_takes_over_only_its_own_submissions_claim() {
         .await
         .expect("the schedule was cancelled");
         let writes = transport.calls("Email/set");
-        assert_eq!(writes.len(), usize::from(taken), "{original}");
+        assert_eq!(writes.len(), 2 * usize::from(taken), "{original}");
         if taken {
-            let update = &writes[0]["update"]["email-old"];
+            let update = &writes[1]["update"]["email-old"];
             assert_returned_to_drafts(update);
-            assert!(update[format!("keywords/{withdrawing}")].is_null());
+            assert_eq!(
+                writes[0]["update"]["email-old"].get(format!("keywords/{withdrawing}")),
+                Some(&serde_json::Value::Null)
+            );
             assert!(update.get("keywords/$bifrost-rescheduling").is_some());
             assert!(markers_of(&transport).is_empty());
         }
@@ -7667,6 +7691,7 @@ async fn a_filed_reschedule_claims_its_email_before_cancelling() {
             "Email/get",
             "Email/set",
             "EmailSubmission/query",
+            "Email/get",
             "EmailSubmission/set",
         ]
     );
@@ -7784,6 +7809,75 @@ async fn filed_recovery_releases_only_a_settled_expired_claim() {
             let update = &transport.calls("Email/set")[0]["update"]["email-old"];
             assert!(update.get("keywords/$draft").is_none());
         }
+    }
+}
+
+#[tokio::test]
+async fn filed_cancel_intent_recovers_after_withdrawal_and_restart() {
+    let mut transport = filed_transport();
+    transport.omit_cancel = true;
+    cancel_scheduled_send(
+        send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect_err("the withdrawal answer was lost");
+    assert_eq!(
+        transport.calls("Email/set").len(),
+        1,
+        "only the intent landed"
+    );
+    assert!(
+        markers_of(&transport)
+            .iter()
+            .any(|marker| marker.starts_with("$bifrost-cancelling-"))
+    );
+
+    transport.stagings = vec!["email-old".into()];
+    transport.submission_query_ids = vec!["old-submission"];
+    transport.submission_query_total = true;
+    transport.submission_get = Some((
+        serde_json::json!([{
+            "id": "old-submission", "emailId": "email-old", "undoStatus": "canceled"
+        }]),
+        serde_json::json!([]),
+    ));
+    let owner = send_account(transport.clone())
+        .view::<crate::core::capability::Submission>()
+        .unwrap();
+    // Only the original lookup should see the canceled row. The
+    // pending-or-final restore query is filtered by the server.
+    super::filed_send::sweep(&owner, &mut 0).await;
+    let writes = transport.calls("Email/set");
+    assert_eq!(writes.len(), 2);
+    assert_returned_to_drafts(&writes[1]["update"]["email-old"]);
+    assert!(markers_of(&transport).is_empty());
+}
+
+#[tokio::test]
+async fn explicit_filed_abandonment_releases_unresolved_reschedule_claims() {
+    for marker in [
+        "$bifrost-dispatching-0000000000000001".to_owned(),
+        filed_withdrawing("purged-submission", 1),
+    ] {
+        let transport = filed_transport();
+        transport.held_markers.lock().unwrap().insert(
+            "email-old".into(),
+            ["$bifrost-rescheduling".to_owned(), marker].into(),
+        );
+        let mail = send_account(transport.clone());
+        let id = crate::email::EmailId::new("email-old");
+        assert!(super::filed_send::abandon(&mail, &id).await.unwrap());
+        assert!(markers_of(&transport).is_empty());
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+        let writes = transport.calls("Email/set");
+        assert_eq!(writes[0]["ifInState"], "email-state");
+        assert_eq!(
+            writes[0]["update"]["email-old"].as_object().unwrap().len(),
+            2
+        );
     }
 }
 
@@ -7934,7 +8028,7 @@ async fn a_held_reschedule_refused_after_its_cancel_returns_the_email_to_drafts(
 /// never turns the landed withdrawal into an error.
 #[tokio::test]
 async fn a_held_cancel_classifies_its_restore_from_the_implicit_answer() {
-    use super::held_send::Restore;
+    use bifrost_types::DraftRestoration as Restore;
     for (answer, expected) in [
         ("applied", Restore::Restored),
         ("notfound", Restore::Gone),
@@ -7947,13 +8041,23 @@ async fn a_held_cancel_classifies_its_restore_from_the_implicit_answer() {
             .await
             .expect("held")
             .expect("the withdrawal landed");
-        assert_eq!(outcome, Some(expected), "{answer}");
+        assert_eq!(outcome, expected, "{answer}");
     }
     // No implicit answer at all: the withdrawal stands, restoration unknown.
     let mut silent = held_cancel_transport();
     silent.implicit_email_state = None;
-    let outcome = cancel_held_against(&silent).await.expect("held");
-    assert_eq!(outcome.expect("withdrawn"), Some(Restore::Unconfirmed));
+    let receipt = cancel_scheduled_send(
+        send_account(silent)
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        bifrost_types::CancelSendReceipt::Withdrawn(Restore::Unconfirmed)
+    );
 }
 
 /// The restore patch rides on the cancel only when the same submission
@@ -7970,7 +8074,11 @@ async fn a_held_cancel_beside_another_submission_restores_nothing() {
         transport.submission_query_ids = ids;
         transport.submission_query_limit = limit;
         let outcome = cancel_held_against(&transport).await.expect("held");
-        assert_eq!(outcome.expect("withdrawn"), None, "{name}");
+        assert_eq!(
+            outcome.expect("withdrawn"),
+            bifrost_types::DraftRestoration::NotAttempted,
+            "{name}"
+        );
         let cancel = &transport.calls("EmailSubmission/set")[0];
         assert_eq!(cancel["ifInState"], "submission-state", "{name}");
         assert!(cancel.get("onSuccessUpdateEmail").is_none(), "{name}");
@@ -8036,7 +8144,7 @@ async fn held_intent_cancel_leaves_an_unresolved_dispatch_held() {
         ["$bifrost-dispatching-0000000000000001".into()].into(),
     );
     let restore = cancel_held_against(&transport).await.unwrap().unwrap();
-    assert!(restore.is_none());
+    assert_eq!(restore, bifrost_types::DraftRestoration::NotAttempted);
     assert!(
         transport.calls("EmailSubmission/set")[0]
             .get("onSuccessUpdateEmail")

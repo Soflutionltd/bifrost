@@ -34,9 +34,8 @@
 //!   cancel was proven not applied releases its withdrawing marker when a
 //!   fresh read shows the original still pending or final. Canceled by
 //!   someone else, gone, or unreadable: the marker is left, handed to the
-//!   cancel door or to recovery. The cancel door that withdrew the very
-//!   submission a withdrawing marker names takes it over (restore and strip
-//!   in one exact-state write, which fences the worker's swap). Recovery
+//!   cancel door or to recovery. The cancel door may take over a withdrawing
+//!   marker before it requests cancellation, fencing the worker's swap. Recovery
 //!   (the scheduled-queue listing's sweep) acts on a withdrawing marker older
 //!   than one hour only when the original submission is found by its hint on
 //!   a complete page: canceled restores, final releases, anything else stays.
@@ -45,8 +44,8 @@
 //!   confirm, and releases (or restores, see below) it when it knows no
 //!   attempt of its generation can have been applied. A dispatching marker
 //!   whose outcome is unknown stays, and the generic doors keep refusing the
-//!   Email as a scheduled send: a dispatch may have gone out, and a provider
-//!   may have purged its row.
+//!   Email as a scheduled send until explicit abandonment: a dispatch may
+//!   have gone out, and a provider may have purged its row.
 //!
 //! The restore ([`settle`] with `restore`) is a fresh read and a separate
 //! exact-state `Email/set`, never an `onSuccessUpdateEmail` on the cancel:
@@ -65,14 +64,18 @@
 //! message, a copy the user already archived) keeps its placement; the
 //! caller's settled markers are still released.
 //!
-//! Accepted limits. The cancel door's restore is best effort and not crash
-//! durable: a crash between the withdrawal and the restore leaves the
-//! cancelled message in Sent. A crash between the claim and the cancel
-//! leaves a withdrawing marker beside a still-pending submission; the send
-//! still goes out on time and can still be cancelled, but cannot be
-//! rescheduled until the original resolves. A client submitting the Email
-//! without changing it, between a rival query and a write, is outside every
-//! fence: JMAP has no guard spanning both object types.
+//! Cancellation installs a distinct, exact-state marker before withdrawal,
+//! or takes over a withdrawing reschedule of the same submission. This
+//! fences the reschedule worker's transition to dispatching. A confirmed
+//! cancellation returns the draft and clears the marker in one write. The
+//! queue sweep can finish that work on a fresh client once it sees the
+//! original canceled. A final original only releases the claim.
+//!
+//! The explicit abandonment door gives the user control of a filed Email
+//! after losing queue evidence. It removes only the exact claim it read.
+//! In particular it cannot recall a replacement already in flight. A
+//! client submitting the Email between a rival query and a write is outside
+//! the fence: JMAP has no guard spanning both object types.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,13 +86,15 @@ use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
 use crate::email_submission::{EmailSubmissionId, UndoStatus};
 use crate::mailbox::MailboxId;
 use crate::sync::mail_set::{Guard, execute};
-use bifrost_types::{AccountOperation, FolderRole};
+use bifrost_types::{AccountOperation, DraftRestoration, FolderRole};
 
 /// The fixed keyword every filed Email under a reschedule claim carries.
 pub(super) const RESCHEDULING_KEYWORD: &str = "$bifrost-rescheduling";
 
 /// The prefix of the pre-cancel claim.
 pub(super) const WITHDRAWING_PREFIX: &str = "$bifrost-withdrawing-";
+
+pub(super) const CANCELLING_PREFIX: &str = "$bifrost-cancelling-";
 
 const DISPATCHING_PREFIX: &str = "$bifrost-dispatching-";
 
@@ -137,26 +142,35 @@ pub(super) struct Claim {
 
 impl Claim {
     pub(super) fn mint(original: &EmailSubmissionId) -> Result<Self, bifrost_types::AccountError> {
-        use bifrost_types::AccountOperation::RescheduleSend;
+        Self::mint_with(
+            original,
+            AccountOperation::RescheduleSend,
+            WITHDRAWING_PREFIX,
+        )
+    }
+
+    fn mint_with(
+        original: &EmailSubmissionId,
+        operation: AccountOperation,
+        prefix: &str,
+    ) -> Result<Self, bifrost_types::AccountError> {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).map_err(|_| {
             crate::sync::error::internal_runtime_failure(
-                RescheduleSend,
-                "reschedule entropy unavailable",
+                operation,
+                "scheduled-send entropy unavailable",
             )
         })?;
         let now = unix_seconds().ok_or_else(|| {
             crate::sync::error::internal_runtime_failure(
-                RescheduleSend,
-                "reschedule clock predates Unix epoch",
+                operation,
+                "scheduled-send clock predates Unix epoch",
             )
         })?;
         let generation = u64::from_be_bytes(bytes);
         let hint = submission_hint(original);
         Ok(Self {
-            withdrawing: keyword(&format!(
-                "{WITHDRAWING_PREFIX}{generation:016x}-{hint}-{now}"
-            )),
+            withdrawing: keyword(&format!("{prefix}{generation:016x}-{hint}-{now}")),
             dispatching: keyword(&format!("{DISPATCHING_PREFIX}{generation:016x}")),
         })
     }
@@ -174,7 +188,11 @@ impl Claim {
 
 /// The hint and mint time a withdrawing marker carries.
 fn parse_withdrawing(marker: &Keyword) -> Option<(&str, u64)> {
-    let mut parts = marker.as_str().strip_prefix(WITHDRAWING_PREFIX)?.split('-');
+    parse_intent(marker, WITHDRAWING_PREFIX)
+}
+
+fn parse_intent<'a>(marker: &'a Keyword, prefix: &str) -> Option<(&'a str, u64)> {
+    let mut parts = marker.as_str().strip_prefix(prefix)?.split('-');
     let generation = parts.next()?;
     let hint = parts.next()?;
     let seconds = parts.next()?;
@@ -271,6 +289,167 @@ pub(super) async fn install(
     }
 }
 
+/// Fence a filed withdrawal before sending it. A cancel may take over a
+/// reschedule of the same submission while that worker is still withdrawing.
+pub(super) async fn prepare_cancel(
+    mail: &MailAccount,
+    id: &EmailId,
+    mut state: ObjectState<Email>,
+    mut markers: Vec<Keyword>,
+    original: &EmailSubmissionId,
+) -> Result<Option<Vec<Keyword>>, bifrost_types::AccountError> {
+    const OP: AccountOperation = AccountOperation::CancelScheduledSend;
+    let hint = submission_hint(original);
+    for _ in 0..ATTEMPTS {
+        if let Some(marker) = filed_intent(&markers)
+            && parse_intent(marker, CANCELLING_PREFIX).is_some_and(|(found, _)| found == hint)
+        {
+            return Ok(Some(markers));
+        }
+        if !markers.is_empty() && !withdrawing_for(&markers, original) {
+            return Ok(None);
+        }
+        let claim = Claim::mint_with(original, OP, CANCELLING_PREFIX)?;
+        let expected = claim.withdrawing_set();
+        let written = execute(mail, Guard::Exact(&state), || {
+            let mut set = EmailSet::new();
+            let patch = set.update(id.clone());
+            for marker in &markers {
+                if !expected.contains(marker) {
+                    patch.keyword(marker, false);
+                }
+            }
+            patch
+                .keyword(&rescheduling_keyword(), true)
+                .keyword(&claim.withdrawing, true);
+            Ok(set)
+        })
+        .await
+        .and_then(|mut response| response.updated(id).map(drop));
+        match written {
+            Ok(()) => return Ok(Some(expected)),
+            Err(error) if crate::sync::error::is_state_mismatch(&error) => {
+                let Ok(super::held_send::Hold::NotHeld {
+                    state: fresh_state,
+                    markers: Some(fresh_markers),
+                }) = super::held_send::read_hold(mail, id).await
+                else {
+                    return Ok(None);
+                };
+                state = fresh_state;
+                markers = fresh_markers;
+            }
+            Err(_) => {
+                return Ok(read(mail, id, None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|current| same_set(&current.markers, &expected))
+                    .map(|_| expected));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn filed_intent(markers: &[Keyword]) -> Option<&Keyword> {
+    let [first, second] = markers else {
+        return None;
+    };
+    if *first == rescheduling_keyword() {
+        Some(second)
+    } else if *second == rescheduling_keyword() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+pub(super) async fn still_dispatching(
+    mail: &MailAccount,
+    id: &EmailId,
+    claim: &Claim,
+) -> Result<bool, crate::Error> {
+    Ok(read(mail, id, None)
+        .await?
+        .is_some_and(|current| same_set(&current.markers, &claim.dispatching_set())))
+}
+
+/// Explicitly release a filed claim without changing the queue or placement.
+/// An Outlook user may need to manage the message even after the provider
+/// purges the outcome. Releasing a cancel claim also gives up draft recovery.
+pub(in crate::sync) async fn abandon(
+    mail: &MailAccount,
+    id: &EmailId,
+) -> Result<bool, crate::Error> {
+    let Some(current) = read(mail, id, None).await? else {
+        return Ok(false);
+    };
+    let Some(marker) = filed_intent(&current.markers) else {
+        return Ok(false);
+    };
+    if parse_withdrawing(marker).is_none()
+        && parse_intent(marker, CANCELLING_PREFIX).is_none()
+        && !marker.as_str().starts_with(DISPATCHING_PREFIX)
+    {
+        return Ok(false);
+    }
+    clear_markers(mail, id, &current).await?;
+    Ok(true)
+}
+
+async fn clear_markers(
+    mail: &MailAccount,
+    id: &EmailId,
+    current: &Read,
+) -> Result<(), crate::Error> {
+    execute(mail, Guard::Exact(&current.state), || {
+        let mut set = EmailSet::new();
+        remove_markers(set.update(id.clone()), current);
+        Ok(set)
+    })
+    .await?
+    .updated(id)
+    .map(drop)
+}
+
+fn remove_markers(patch: &mut crate::email::EmailPatch, current: &Read) {
+    for marker in &current.markers {
+        patch.keyword(marker, false);
+    }
+}
+
+/// Return the draft and retire its intent in a single exact-state write.
+/// Keep the intent if the evidence or the write is inconclusive so another
+/// queue listing can finish the user's request after a restart.
+pub(super) async fn restore_cancel(
+    owner: &SubmissionAccount,
+    mail: &MailAccount,
+    id: &EmailId,
+    markers: &[Keyword],
+) -> DraftRestoration {
+    use DraftRestoration::*;
+    match settle_inner(
+        owner,
+        mail,
+        id,
+        |found| same_set(found, markers),
+        true,
+        AccountOperation::CancelScheduledSend,
+    )
+    .await
+    {
+        Ok((_, outcome)) => outcome,
+        Err(crate::Error::Set(error))
+            if *error.error_type() == crate::core::set::SetErrorType::NotFound =>
+        {
+            Gone
+        }
+        Err(crate::Error::Set(_)) => Refused,
+        Err(_) => Unconfirmed,
+    }
+}
+
 /// Swap the worker's withdrawing marker for its dispatching one, under the
 /// exact state of a read that shows the withdrawing set and nothing else.
 /// `Ok(false)`: the claim is no longer the worker's (recovery or the cancel
@@ -359,6 +538,19 @@ pub(super) async fn settle(
     restore: bool,
     operation: AccountOperation,
 ) -> Result<bool, crate::Error> {
+    settle_inner(owner, mail, id, owns, restore, operation)
+        .await
+        .map(|(released, _)| released)
+}
+
+async fn settle_inner(
+    owner: &SubmissionAccount,
+    mail: &MailAccount,
+    id: &EmailId,
+    owns: impl Fn(&[Keyword]) -> bool,
+    restore: bool,
+    operation: AccountOperation,
+) -> Result<(bool, DraftRestoration), crate::Error> {
     let roles = if restore {
         super::containers::role_mailboxes(mail, &[FolderRole::Sent, FolderRole::Drafts], operation)
             .await
@@ -370,31 +562,27 @@ pub(super) async fn settle(
     let drafts = roles.get(&FolderRole::Drafts);
     for _ in 0..ATTEMPTS {
         let Some(current) = read(mail, id, sent).await? else {
-            return Ok(false);
+            return Ok((false, DraftRestoration::Gone));
         };
         if !owns(&current.markers) {
-            return Ok(false);
+            return Ok((false, DraftRestoration::Unconfirmed));
         }
-        let to_drafts = match (drafts, current.filed_in_sent) {
-            (Some(drafts), Some(true))
-                if !super::draft_update::email_submitted(owner, id)
-                    .await
-                    .unwrap_or(true) =>
-            {
-                Some(drafts)
+        let to_drafts = match (restore, drafts, current.filed_in_sent) {
+            (true, Some(drafts), Some(true)) => {
+                if super::draft_update::email_submitted(owner, id).await? {
+                    None
+                } else {
+                    Some(drafts)
+                }
             }
+            (true, _, None | Some(true)) => return Ok((false, DraftRestoration::Unconfirmed)),
             _ => None,
         };
-        if to_drafts.is_none() && current.markers.is_empty() {
-            return Ok(false);
-        }
-        let written = execute(mail, Guard::Exact(&current.state), || {
-            let mut set = EmailSet::new();
-            let patch = set.update(id.clone());
-            for marker in &current.markers {
-                patch.keyword(marker, false);
-            }
-            if let (Some(drafts), Some(sent)) = (to_drafts, sent) {
+        let written = if let (Some(drafts), Some(sent)) = (to_drafts, sent) {
+            execute(mail, Guard::Exact(&current.state), || {
+                let mut set = EmailSet::new();
+                let patch = set.update(id.clone());
+                remove_markers(patch, &current);
                 if drafts != sent {
                     patch.mailbox_id(sent, false);
                 }
@@ -402,24 +590,39 @@ pub(super) async fn settle(
                     &Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword"),
                     true,
                 );
+                Ok(set)
+            })
+            .await
+            .and_then(|mut response| response.updated(id).map(drop))
+        } else {
+            if current.markers.is_empty() {
+                return Ok((false, DraftRestoration::NotAttempted));
             }
-            Ok(set)
-        })
-        .await;
-        match written.and_then(|mut response| response.updated(id).map(drop)) {
-            Ok(()) => return Ok(true),
+            clear_markers(mail, id, &current).await
+        };
+        match written {
+            Ok(()) => {
+                return Ok((
+                    true,
+                    if to_drafts.is_some() {
+                        DraftRestoration::Restored
+                    } else {
+                        DraftRestoration::NotAttempted
+                    },
+                ));
+            }
             Err(error) if crate::sync::error::is_state_mismatch(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(false)
+    Ok((false, DraftRestoration::Unconfirmed))
 }
 
 /// Recover one filed Email found under the fixed keyword: a withdrawing
-/// claim past its lease whose original submission is found, by its hint, on
-/// a complete page of the submissions naming the Email. Canceled restores,
-/// final releases, anything else (pending, missing, ambiguous, unreadable,
-/// dispatching, mixed markers, a held Email) stays. `Ok(true)` when the
+/// claim past its lease or a cancel intent, whose original submission is
+/// found by its hint on a complete page of the submissions naming the
+/// Email. Canceled restores, final releases, and all other evidence leaves
+/// the marker for the worker or explicit abandonment. `Ok(true)` when the
 /// fixed keyword was removed, which shrinks the walk's window.
 async fn recover(
     owner: &SubmissionAccount,
@@ -429,20 +632,16 @@ async fn recover(
     let Some(current) = read(mail, id, None).await? else {
         return Ok(false);
     };
-    let [first, second] = current.markers.as_slice() else {
+    let Some(marker) = filed_intent(&current.markers) else {
         return Ok(false);
     };
-    let withdrawing = if *first == rescheduling_keyword() {
-        second
-    } else if *second == rescheduling_keyword() {
-        first
-    } else {
+    let cancel = parse_intent(marker, CANCELLING_PREFIX);
+    let Some((hint, minted)) = cancel.or_else(|| parse_withdrawing(marker)) else {
         return Ok(false);
     };
-    let Some((hint, minted)) = parse_withdrawing(withdrawing) else {
-        return Ok(false);
-    };
-    if unix_seconds().is_none_or(|now| now.saturating_sub(minted) <= WITHDRAWING_LEASE_SECONDS) {
+    if cancel.is_none()
+        && unix_seconds().is_none_or(|now| now.saturating_sub(minted) <= WITHDRAWING_LEASE_SECONDS)
+    {
         return Ok(false);
     }
     let Some(status) = original_status(owner, id, hint).await? else {
@@ -497,7 +696,9 @@ async fn original_status(
         .call(crate::email_submission::EmailSubmissionGet::new().ids([original.clone()]))
         .await?;
     match rows.answer(&original, |row| row.id() == Some(&original)) {
-        crate::core::answer::IdAnswer::Ok(row) => Ok(row.undo_status().copied()),
+        crate::core::answer::IdAnswer::Ok(row) if row.email_id() == Some(id) => {
+            Ok(row.undo_status().copied())
+        }
         _ => Ok(None),
     }
 }

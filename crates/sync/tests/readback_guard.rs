@@ -796,7 +796,7 @@ impl Account for FlagsAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         Box::pin(async {
             Err(unsupported(
                 bifrost_types::AccountOperation::CancelScheduledSend,
@@ -2852,7 +2852,7 @@ impl Account for ReassertAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         self.inner.cancel_scheduled_send(_handle)
     }
     fn reschedule_send(

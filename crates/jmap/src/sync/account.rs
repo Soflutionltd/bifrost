@@ -1442,7 +1442,7 @@ impl Account for JmapAccount {
     fn cancel_scheduled_send(
         &self,
         handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         // Not gated by `scheduled_send`: that flag describes scheduling a new
         // send through this session's Submission primary, while a handle
         // names a send already queued in its owner. An Outlook user whose
@@ -1453,6 +1453,30 @@ impl Account for JmapAccount {
             Ok(submission) => pim::cancel_scheduled_send(submission, handle),
             Err(error) => refused(error),
         }
+    }
+
+    fn abandon_scheduled_send_claim(
+        &self,
+        message: ObjectId,
+    ) -> AccountFuture<Result<bool, AccountError>> {
+        let operation = AccountOperation::RescheduleSend;
+        let mail = match self
+            .mail_for_mutation_target(&MutationTarget::Message(message.clone()), operation)
+        {
+            Ok(mail) => mail,
+            Err(error) => return refused(error),
+        };
+        Box::pin(async move {
+            let native = mail.family_wire(&message.0, operation)?;
+            pim::filed_send::abandon(&mail, &crate::email::EmailId::new(native))
+                .await
+                .map_err(|error| {
+                    super::error::into_account_error(
+                        error,
+                        super::error::JmapErrorContext::new(operation),
+                    )
+                })
+        })
     }
 
     fn reschedule_send(

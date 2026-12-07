@@ -473,6 +473,12 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
             )
             .await;
             assert_eq!(result.is_ok(), succeeds);
+            if succeeds {
+                assert_eq!(
+                    result.unwrap(),
+                    bifrost_types::CancelSendReceipt::WithdrawalUnconfirmed
+                );
+            }
             let mut cache = account.etag_index.lock();
             assert_eq!(
                 cache.get(&key).as_deref(),

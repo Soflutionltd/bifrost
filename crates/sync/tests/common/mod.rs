@@ -1745,7 +1745,7 @@ impl Account for StubAccount {
     fn cancel_scheduled_send(
         &self,
         _handle: bifrost_types::ScheduledSendHandle,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::CancelSendReceipt, AccountError>> {
         Box::pin(async {
             Err(unsupported(
                 bifrost_types::AccountOperation::CancelScheduledSend,
