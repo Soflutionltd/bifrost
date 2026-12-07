@@ -79,21 +79,26 @@ happen, plus one surface gap that matters if the consumer relies on it.
   the drive's own installs (codex spar, 2026-12-07). Engine paths are safe
   because deletion, classified restart and reattach cutover advance the drive
   or topology generation before store work; keep that ordering when wiring
-  any new classified-restart ingress.
-- **A retried acknowledgement from before a rootless chain restart can still
-  rewind.** The lost-reply retry guard (`stored_row_covers`,
-  `crates/sync/src/engine/writer/acknowledge.rs`) orders a retry only against
-  a stored row of its own chain. A drive that steps past changes no receiver
-  took starts a rootless chain, so a retry of a position from the old chain
-  after a row of the new one committed carries no order and is written.
-- **Process exit between an ingress retirement's registration and any durable
-  effect** loses the retirement; no design closes it yet.
+  any new classified-restart ingress. Design settled and chained:
+  `notes/syncwriter-design.md` link 1.
+- **A lost ingress retirement is not rediscovered.** Process exit before an
+  ingress retirement is durable is an accepted limit of the current lifecycle
+  feed (documented at `SyncControl::retire_at_ingress` and in
+  `reference/sync.md`). The recoverable residue: a recreated scope with a
+  reused id resumes from the deleted scope's orphaned rows (closable by
+  validating scope identity on resume where the provider exposes a reliable
+  one), and a lost classified restart is decided again only if the provider
+  rejects the old row again (closable only by a replayable lifecycle feed
+  whose durable position advances after the effect is durable).
 - **Retirement drains serialize every op on the writer.** `drain_retirements`
   (`crates/sync/src/engine/writer/retirements.rs`) resolves all registered
   ops in one writer turn, on the posted wake, the timed retry and at close, so
   one op whose store call hangs holds every other op and every queued request
   (cold review lateral, 2026-12-07). Per-op scheduling, or a bound on the
   invalidation await, would isolate a folder whose store call never answers.
+  Design settled and chained: `notes/syncwriter-design.md` link 2 (the
+  writer never awaits `invalidate_scope`; a bound is unsafe for any other
+  store call).
 
 ## 2. Blocked on a live probe
 
@@ -207,17 +212,6 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **A CalDAV patch moving a bound to a zone the body has no VTIMEZONE for
-  writes a TZID nothing in the body defines.** `patch_to_ical`
-  (`crates/caldav/src/ical.rs`) splices only VEVENT lines, so a start
-  patched from Oslo to `America/New_York` is written
-  `DTSTART;TZID=America/New_York` with no VTIMEZONE of that name (RFC 5545
-  section 3.2.19 requires one); a server that does not know the name reads it
-  by a guess. The writer's own check resolves it by the tz database. Fix:
-  splice a `vtimezone_component` for a newly named zone the tz database
-  knows (and decide what an unknown one gets). A bound keeping its own clock
-  is not affected: it is written under the stored spelling. (CALDAVZONE
-  spar.)
 - **A zoneless offset start's rule is refused wherever UTC changes its
   meaning; writing the offset as a zone would keep it.** JMAP and CalDAV
   write a zoneless offset start in UTC and now refuse a rule not proven to
@@ -321,17 +315,21 @@ by the yardstick, then build.
   still holds the account demand. Rolling the staged write back with the
   other provisional state would close it.
 
-- **Graph EWS public-folder live scans diff a torn offset-paged listing.**
-  The public-folder deletion diff (`crates/graph/src/account/public_folder.rs`)
-  compares a multi-page FindItem walk against its baseline. With mutable
-  offset paging, a deletion ahead of the cursor shifts later items so one is
-  never listed, and the diff emits `Destroyed` for a live item (pages of two
-  over A,B,C,D; A deleted and Z appended after the first page; the second
-  page at offset two returns D,Z). Destructive diffs and baseline replacement
-  need affirmative membership (one authoritative response, or an independent
-  proof). Pre-existing; surfaced by the CONSUMERSIG ruling-13 spar
-  (01a24f36-500a-7ed3-a10f-f394de100e75), which limited public-folder repair
-  to single-response listings.
+- **A degraded Graph EWS public folder can lose an arrival to a torn
+  incremental poll.** The `>= watermark` poll in
+  `crates/graph/src/account/public_folder.rs` walks offset pages too; a
+  folder shift between pages can skip an arrival while the watermark advances
+  past it. A bounded folder recovers it at the next full scan
+  (`scan_additions` admits sub-watermark mail); a degraded (over-cap) folder
+  only scans untimestamped additions, so a skipped timestamped arrival is
+  never emitted. Same tear also lets the establishment walk omit a live item
+  (heals at the first scan unless degraded).
+- **Graph EWS public-folder repair refuses every folder over 100 items.**
+  `fetch_rebaseline_items` requires one FindItem response of at most
+  `PUBLIC_FOLDER_PAGE_SIZE` rows, so a larger folder's rebaseline demand is
+  never met. The live scan now judges unlisted ids by point read
+  (`scan_candidates`); the repair could take the same evidence instead of a
+  single response.
 
 - **A backfill after a fresh baseline can materialize a created-and-deleted
   object.** With no repair running, an ordinary inventory walk that lists X
@@ -378,23 +376,6 @@ by the yardstick, then build.
   like the decoder's `GENERATION_CEILING`, so a receipt carrying a generation
   near `u64::MAX` can panic the next walk; it should be refused before it
   merges. (LEDGERWEDGE spar.)
-
-- **The IMAP missing-UIDNEXT ceiling's ESEARCH MAX path has no test.**
-  `WalkSession::search_ceiling` (`imap/src/account/inventory.rs`) asks
-  `UID SEARCH RETURN (MAX) ALL` on an ESEARCH server and validates the answer
-  (UID-addressed, no MIN/ALL, no skipped option, COUNT consistent); only the
-  plain SEARCH fallback is pinned (`inventory_descending_bands_search_for_missing_uidnext`).
-  A scripted test should pin MAX taken, an empty answer read as zero, and a
-  contradictory answer falling back. (IMAPWALK3.)
-
-- **A request parked in rate admission holds its claim through a newly
-  published hold.** Net now claims per wire attempt and checks the hold gate
-  before the claim, after the grant and at dispatch, but a request already
-  waiting in `RateLimitGovernor::acquire_as` when a sibling publishes a hold
-  on its key learns of it only when admitted or when its deadline ends,
-  holding mailbox capacity meanwhile and possibly surfacing a timeout instead
-  of the hold. Closing it needs hold publication to wake pending rate
-  admission for that key. (NETCLAIM spar.)
 
 - **A reattach during cold start walks every remaining folder serially under
   the reopen lock.** `reattach/transaction.rs` runs `run_establish` inline,
@@ -611,16 +592,27 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **JMAP's flags-only hydration keeps an unreachable arm that returns an empty
-  flag set.** `crates/jmap/src/sync/hydrate.rs` builds its per-item kind with a
-  `_ =>` arm that returns `FlagsOnly` with an empty `FlagSet` and
-  `Unavailable` for any projection but FlagsOnly and Metadata. The
-  projection guard near the top of the function refuses every other
-  projection, so it cannot run today, but `Account::get_stream`'s contract
-  says a `FlagsOnly` success carries the whole flag state, never an empty
-  set, and a later projection that slips past the guard would be reported as
-  an object with no flags. Make the arm an explicit refusal or remove it
-  (FLAGSONLY accounting, scout L2).
+- **Two durable docs still describe the ghost the rebaseline demand now
+  covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
+  still lists a fusion baseline whose `Done` acknowledgement never landed as
+  "its own ghost on every provider", and `notes/bugs.md` BUG-549 still says a
+  fix needs a reconciliation walk and a way to force inventory. Since the
+  CONSUMERSIG chain an establishment without a trusted continuation writes a
+  durable scope rebaseline demand before it installs a cursor or publishes
+  inventory, and the repair drive sweeps it, so a crash before `Done` is
+  durable no longer leaves the consumer holding objects the server deleted.
+  Reword the sentence to say adoption recovers nothing there and the demand
+  carries the repair, and narrow BUG-549 to the departure doors the todo entry
+  "Live data lost with a departing receiver is never recovered" now owns
+  (CONSUMERSIG accounting, item C).
+
+- **`AccountControl::CapabilitiesChanged` publication has no test.** The only
+  references are the variant (`crates/sync/src/consumer.rs`) and the publish
+  site in `engine/reattach/transaction.rs`, which publishes only for a
+  nonempty `CapabilityDelta`; `AccountControl::Replaced` is pinned in
+  `engine/reattach_tests.rs`. A replacement that changes capabilities should
+  be seen to publish exactly one `CapabilitiesChanged`, and one that does not
+  to publish none (CONSUMERSIG accounting, scout L2).
 
 - **The zoneless-offset-rule entry names a CalDAV reader gap that is closed.**
   "A zoneless offset start's rule is refused wherever UTC changes its
@@ -870,12 +862,6 @@ Narrow edge cases, audits with no known defect, and design work.
   by such a refusal at all. Either the engine re-walks inventory after a
   mid-session schema clear, or providers get a preflight door that judges
   their payload before establishment.
-- **A JMAP refused send's Email cleanup destroys unconditionally.**
-  `discard_created_send_email` (`crates/jmap/src/sync/pim/submission.rs`)
-  destroys the Email the create answer named after a proven submission
-  refusal with no `ifInState` or recheck, so a second client that edited,
-  filed or submitted the now-visible draft in between loses that work. Guard
-  the destroy (or leave the working copy and report it). (JMAPCAL2 spar.)
 - **A CalDAV series moved to another time of day keeps EXDATE values on the
   old time.** CalDAV refuses a clock or all-day change with kept overrides,
   but an edit on the same zone that moves `09:00` to `10:00` passes with
