@@ -47,7 +47,7 @@ pub mod push;
 pub use push::{
     BackoffPolicy, LaneLease, LaneLeaseGuard, PushGate, PushLane, PushLaneKind, PushLaneSpec,
     PushSessionEnd, PushSessionEvent, SessionStop, SessionStopper, effective_push_lanes,
-    push_lane_contract_error,
+    leased_push_session, push_lane_contract_error,
 };
 pub mod rebaseline;
 pub mod repair;

@@ -434,12 +434,17 @@ fn ews_session<E: EwsExecute + Send + Sync + 'static>(
     stop: bifrost_types::SessionStop,
 ) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
     let lease = account.push_lease.clone();
-    super::push::leased_session(lease, bifrost_types::Protocol::Ews, move || {
-        ews_session_body(account, ews, stop)
-    })
+    // Graph declares the single lane 0; push_stream refuses any other first.
+    bifrost_types::leased_push_session(
+        lease,
+        bifrost_types::Protocol::Ews,
+        bifrost_types::PushLane(0),
+        move || ews_session_body(account, ews, stop),
+    )
 }
 
-/// The session itself, run under the lane lease `leased_session` holds.
+/// The session itself, run under the lane lease `bifrost_types::leased_push_session`
+/// holds.
 ///
 /// Orphans left by an earlier session are not released here: a session
 /// stream is nobody's counted child, so a poll after `close()` must not start

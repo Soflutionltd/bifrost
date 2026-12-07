@@ -549,46 +549,57 @@ pub(crate) fn push_stream(
     gate: bifrost_types::PushGate,
 ) -> AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
-    Box::pin(async_stream::stream! {
-        if lane != bifrost_types::PushLane(0) || !pubsub.available { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Gmail, lane, "not a lane of this account")); return; }
-        let Some(_lease) = pubsub.lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Gmail, lane, "already driven")); return; };
-        let mut schedule = pubsub.schedule.clone();
-        let mut established = false;
-        loop {
-            if pubsub.gap.swap(false, Ordering::AcqRel) { yield E::Invalidated(gap_hint()); }
-            let due = *schedule.borrow_and_update();
-            let Some(due) = due else {
-                tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = schedule.changed() => if r.is_err() { break; } }
-                continue;
-            };
-            if !established { established = true; yield E::Established; }
-            if pubsub.fresh.swap(false, Ordering::AcqRel) { yield E::Healthy; }
-            if due > tokio::time::Instant::now() {
-                tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, _ = schedule.changed() => continue, () = tokio::time::sleep_until(due) => {} }
+    if lane != bifrost_types::PushLane(0) || !pubsub.available {
+        let error = bifrost_types::push_lane_contract_error(
+            bifrost_types::Protocol::Gmail,
+            lane,
+            "not a lane of this account",
+        );
+        return Box::pin(futures::stream::iter([E::Failed(error)]));
+    }
+    // The lease frees the lane before the terminal item, so a consumer that
+    // keeps this stream while opening the replacement is not refused.
+    let lease = pubsub.lease.clone();
+    bifrost_types::leased_push_session(lease, bifrost_types::Protocol::Gmail, lane, move || {
+        Box::pin(async_stream::stream! {
+            let mut schedule = pubsub.schedule.clone();
+            let mut established = false;
+            loop {
+                if pubsub.gap.swap(false, Ordering::AcqRel) { yield E::Invalidated(gap_hint()); }
+                let due = *schedule.borrow_and_update();
+                let Some(due) = due else {
+                    tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = schedule.changed() => if r.is_err() { break; } }
+                    continue;
+                };
+                if !established { established = true; yield E::Established; }
+                if pubsub.fresh.swap(false, Ordering::AcqRel) { yield E::Healthy; }
+                if due > tokio::time::Instant::now() {
+                    tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, _ = schedule.changed() => continue, () = tokio::time::sleep_until(due) => {} }
+                }
+                tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, () = gate.clear() => {} }
+                let (reply, response) = oneshot::channel();
+                tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = pubsub.commands.send(WatchCommand::Renew { reply }) => if r.is_err() { break; } }
+                let result = tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = response => r };
+                match result {
+                    Ok(Ok(RenewOutcome::Renewed)) => {
+                        if pubsub.gap.swap(false, Ordering::AcqRel) { yield E::Invalidated(gap_hint()); }
+                        yield E::Healthy;
+                    },
+                    // `NotDue` and `NotWatched` mean the actor's state moved past
+                    // the schedule this session read. Loop on the newer schedule,
+                    // but never re-send against the one it already refused: that
+                    // would spin if the actor declines without republishing.
+                    Ok(Ok(_)) => {
+                        if !schedule.has_changed().unwrap_or(false) {
+                            tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = schedule.changed() => if r.is_err() { break; } }
+                        }
+                    },
+                    Ok(Err(e)) => { yield E::Failed(e); return; },
+                    Err(_) => break,
+                }
             }
-            tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, () = gate.clear() => {} }
-            let (reply, response) = oneshot::channel();
-            tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = pubsub.commands.send(WatchCommand::Renew { reply }) => if r.is_err() { break; } }
-            let result = tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = response => r };
-            match result {
-                Ok(Ok(RenewOutcome::Renewed)) => {
-                    if pubsub.gap.swap(false, Ordering::AcqRel) { yield E::Invalidated(gap_hint()); }
-                    yield E::Healthy;
-                },
-                // `NotDue` and `NotWatched` mean the actor's state moved past
-                // the schedule this session read. Loop on the newer schedule,
-                // but never re-send against the one it already refused: that
-                // would spin if the actor declines without republishing.
-                Ok(Ok(_)) => {
-                    if !schedule.has_changed().unwrap_or(false) {
-                        tokio::select! { () = stop.stopped() => break, () = pubsub.shutdown.cancelled() => break, r = schedule.changed() => if r.is_err() { break; } }
-                    }
-                },
-                Ok(Err(e)) => { yield E::Failed(e); return; },
-                Err(_) => break,
-            }
-        }
-        yield E::Ended(End::Stopped);
+            yield E::Ended(End::Stopped);
+        })
     })
 }
 fn gap_hint() -> bifrost_types::InvalidationHint {

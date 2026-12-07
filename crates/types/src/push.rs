@@ -215,6 +215,110 @@ impl Drop for LaneLeaseGuard {
     }
 }
 
+/// Run a push session under its lane lease, releasing the lease BEFORE the
+/// session's terminal item is yielded. Every provider's `push_stream` runs
+/// its session body through this.
+///
+/// A consumer may keep an ended stream (never polling it again) while it
+/// opens the replacement session; a lease held across the terminal yield
+/// made that replacement fail "already driven" until the old stream was
+/// dropped. The lease is claimed on the first poll (the stream that polls
+/// first drives the lane); a claim that fails yields one
+/// `push_lane_contract_error(protocol, lane, "already driven")` and ends.
+/// `inner` is built only after a successful claim. On a terminal item
+/// (`Failed` or `Ended`; `UnitFailed` is not terminal) the inner stream is
+/// dropped first, so whatever it guards (a connection, a live subscription)
+/// is disposed of before a replacement can claim the lane, then the lease,
+/// and only then is the item returned. A body that ends without a terminal
+/// item releases the same way and the stream returns `None`. A stream dropped
+/// mid-flight drops them in the same order. Async cleanup a provider needs
+/// (an IMAP LOGOUT) must finish before the body yields its terminal item.
+pub fn leased_push_session<F>(
+    lease: LaneLease,
+    protocol: Protocol,
+    lane: PushLane,
+    inner: F,
+) -> crate::AccountStream<PushSessionEvent>
+where
+    F: FnOnce() -> crate::AccountStream<PushSessionEvent> + Send + 'static,
+{
+    Box::pin(LeasedSession {
+        state: LeasedState::Pending(lease, inner),
+        protocol,
+        lane,
+    })
+}
+
+struct LeasedSession<F> {
+    state: LeasedState<F>,
+    protocol: Protocol,
+    lane: PushLane,
+}
+
+enum LeasedState<F> {
+    Pending(LaneLease, F),
+    // Field order is drop order: the session body before the lease. The
+    // guard is held only for its drop.
+    Running {
+        body: crate::AccountStream<PushSessionEvent>,
+        _lease: LaneLeaseGuard,
+    },
+    Done,
+}
+
+// The factory is moved out by value and never pinned; the running body is
+// already behind its own `Pin<Box<_>>`.
+impl<F> Unpin for LeasedSession<F> {}
+
+impl<F> futures::Stream for LeasedSession<F>
+where
+    F: FnOnce() -> crate::AccountStream<PushSessionEvent>,
+{
+    type Item = PushSessionEvent;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<PushSessionEvent>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if matches!(this.state, LeasedState::Pending(..)) {
+            let LeasedState::Pending(lease, make) =
+                std::mem::replace(&mut this.state, LeasedState::Done)
+            else {
+                unreachable!("checked pending above")
+            };
+            let Some(guard) = lease.try_claim() else {
+                return Poll::Ready(Some(PushSessionEvent::Failed(push_lane_contract_error(
+                    this.protocol,
+                    this.lane,
+                    "already driven",
+                ))));
+            };
+            this.state = LeasedState::Running {
+                body: make(),
+                _lease: guard,
+            };
+        }
+        let LeasedState::Running { body, .. } = &mut this.state else {
+            return Poll::Ready(None);
+        };
+        match body.as_mut().poll_next(cx) {
+            Poll::Ready(Some(
+                event @ (PushSessionEvent::Failed(_) | PushSessionEvent::Ended(_)),
+            )) => {
+                this.state = LeasedState::Done;
+                Poll::Ready(Some(event))
+            }
+            Poll::Ready(None) => {
+                this.state = LeasedState::Done;
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+}
+
 /// The S11 failure: `Internal(AccountContract)` for
 /// `AccountOperation::PushStream`, with a support-only detail naming the lane
 /// and `detail` ("already driven" or "not a lane of this account"). Derives a
@@ -395,6 +499,95 @@ mod session_tests {
         let guard = lease.try_claim().unwrap();
         assert!(lease.clone().try_claim().is_none());
         drop(guard);
+        assert!(lease.try_claim().is_some());
+    }
+
+    fn scripted(
+        events: Vec<PushSessionEvent>,
+    ) -> impl FnOnce() -> crate::AccountStream<PushSessionEvent> + Send + 'static {
+        move || Box::pin(futures::stream::iter(events))
+    }
+
+    /// The scripted streams never pend, so `None` here means the stream ended.
+    fn next(stream: &mut crate::AccountStream<PushSessionEvent>) -> Option<PushSessionEvent> {
+        futures::StreamExt::next(stream).now_or_never().flatten()
+    }
+
+    #[test]
+    fn leased_session_frees_the_lane_before_the_terminal_item() {
+        let lease = LaneLease::new();
+        let mut first = leased_push_session(
+            lease.clone(),
+            Protocol::Imap,
+            PushLane(0),
+            scripted(vec![
+                PushSessionEvent::Established,
+                PushSessionEvent::Ended(PushSessionEnd::Lost),
+                PushSessionEvent::Healthy,
+            ]),
+        );
+        assert!(matches!(
+            next(&mut first),
+            Some(PushSessionEvent::Established)
+        ));
+        assert!(
+            lease.clone().try_claim().is_none(),
+            "a live session holds the lane"
+        );
+        assert!(matches!(next(&mut first), Some(PushSessionEvent::Ended(_))));
+        // The ended stream is still held, unpolled: the lane is already free,
+        // and nothing after the terminal item escapes.
+        let mut second = leased_push_session(
+            lease.clone(),
+            Protocol::Imap,
+            PushLane(0),
+            scripted(vec![PushSessionEvent::Established]),
+        );
+        assert!(matches!(
+            next(&mut second),
+            Some(PushSessionEvent::Established)
+        ));
+        assert!(next(&mut first).is_none());
+    }
+
+    #[test]
+    fn leased_session_refuses_a_driven_lane_without_building_the_body() {
+        let lease = LaneLease::new();
+        let _guard = lease.try_claim().unwrap();
+        let built = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&built);
+        let mut refused = leased_push_session(lease, Protocol::Jmap, PushLane(3), move || {
+            flag.store(true, Ordering::SeqCst);
+            Box::pin(futures::stream::empty())
+        });
+        let Some(PushSessionEvent::Failed(error)) = next(&mut refused) else {
+            panic!("expected the contract failure");
+        };
+        assert_eq!(error.operation(), Some(AccountOperation::PushStream));
+        assert!(next(&mut refused).is_none());
+        assert!(!built.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn leased_session_releases_when_the_body_ends_without_a_terminal_item() {
+        let lease = LaneLease::new();
+        let mut stream = leased_push_session(
+            lease.clone(),
+            Protocol::Gmail,
+            PushLane(0),
+            scripted(vec![PushSessionEvent::UnitFailed(
+                push_lane_contract_error(Protocol::Gmail, PushLane(0), "x"),
+            )]),
+        );
+        assert!(matches!(
+            next(&mut stream),
+            Some(PushSessionEvent::UnitFailed(_))
+        ));
+        assert!(
+            lease.clone().try_claim().is_none(),
+            "UnitFailed is not terminal"
+        );
+        assert!(next(&mut stream).is_none());
         assert!(lease.try_claim().is_some());
     }
 }

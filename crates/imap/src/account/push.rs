@@ -490,209 +490,216 @@ pub(crate) fn push_stream(
     stop: bifrost_types::SessionStop,
 ) -> AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
-    Box::pin(async_stream::stream! {
-        let Some(lease) = account.push.leases.get(usize::from(lane.0)) else {
-            yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Imap, lane, "not a lane of this account")); return;
-        };
-        let Some(_lease) = lease.try_claim() else {
-            yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Imap, lane, "already driven")); return;
-        };
-        let slot = usize::from(lane.0);
-        let mut assignment = account.push.assignment.subscribe();
-        'assignment: loop {
-            assignment.borrow_and_update();
-            let Some((mut folder, _)) = choose_assignment(&account, slot) else {
-                tokio::select! { () = stop.stopped() => break, () = account.shutdown.cancelled() => break, _ = assignment.changed() => {} }
-                continue;
-            };
-            // A pending dial may be reassigned. Snapshot before reservation so
-            // even that target uses the incarnation from admission, and a
-            // folder absent here cannot gain observations from this session.
-            let entries: std::collections::HashMap<_, _> = account.folders.entries().into_iter()
-                .map(|entry| (entry.name.clone(), entry)).collect();
-            let retained = |name: &crate::types::MailboxName| super::FolderWalk {
-                name: name.clone(), entry: entries.get(name).cloned(), modseq_cache: true,
-            };
-            let mut walk = retained(&folder);
-            let reservation = reserve_push_session(&account);
-            tokio::pin!(reservation);
-            let reserved = loop {
-                tokio::select! {
-                    biased;
-                    () = stop.stopped() => break 'assignment,
-                    () = account.shutdown.cancelled() => break 'assignment,
-                    _ = assignment.changed() => {
-                        match choose_assignment(&account, slot) { Some((current, _)) => { folder = current; walk = retained(&folder); }, None => continue 'assignment }
-                    }
-                    result = &mut reservation => break result,
-                }
-            };
-            let waited = reserved.as_ref().is_ok_and(super::pool::FreshReservation::waited);
-            let dialed = match reserved {
-                Ok(reserved) => tokio::select! { () = stop.stopped() => break, () = account.shutdown.cancelled() => break, result = reserved.dial() => result },
-                Err(e) => Err(e),
-            };
-            let conn = match dialed { Ok(conn) => conn, Err(e) => { yield E::Failed(classify(e, &folder)); return; } };
-            assignment.borrow_and_update();
-            let Some((current, stamp)) = choose_assignment(&account, slot) else { drop(conn); continue; };
-            if current != folder { walk = retained(&current); }
-            let folder = current;
-            let observation = walk.entry.as_ref().map(|entry| (entry, entry.begin_selection()));
-            let selected = tokio::select! {
-                () = stop.stopped() => break,
-                () = account.shutdown.cancelled() => break,
-                result = conn.select(&folder, account.command_timeout()) => result,
-            };
-            let selected = match selected {
-                Ok(selected) => selected,
-                Err(e) => {
-                    drop(conn);
-                    let e = walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream));
-                    // A stale refusal only re-chooses: the next attempt
-                    // reports the folder's current state instead.
-                    if select_excludes(&e, &folder) { if exclude(&account, &folder, stamp) { yield E::UnitFailed(e); } yield E::Ended(End::Reconfigure); }
-                    else { yield E::Failed(e); }
-                    return;
-                }
-            };
-            if let Some((entry, sequence)) = observation {
-                entry.observe_selection(sequence, &selected);
-                entry.mark_seen();
-            }
-            let uidvalidity = selected.uid_validity;
-            let mut first = true;
-            let mut covered = Vec::new();
-            let mut registered_others = false;
-            loop {
-                // Stamped per round: one SELECTed connection re-IDLEs across
-                // topology changes, and a refusal of THIS list is judged
-                // against what the list was built from.
-                let (mut watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
-                let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
-                let (registered, denied) = match notify {
-                    Ok(Some(registration)) => registration,
-                    Ok(None) => {
-                        // Outlook users need a refresh and a new registration
-                        // when the server dropped changes during setup.
-                        yield invalidated(HintPayload::Unknown);
-                        drop(conn);
-                        yield E::Ended(End::Lost);
-                        return;
-                    }
-                    Err((error, named)) => {
-                        // Evidence belongs to this NOTIFY list and the folder
-                        // incarnations retained at admission. A bare refusal
-                        // must never quarantine the unrelated SELECTed folder.
-                        let mut failures = Vec::new();
-                        if named.is_empty() {
-                            failures.push((None, notify_failure(error, None)));
-                        } else {
-                            for target in &named {
-                                let owner = entries.get(target).and_then(|entry| entry.shared_owner.as_ref());
-                                failures.push((Some(target), notify_failure(error.clone(), Some((target, owner)))));
-                            }
+    let Some(lease) = account.push.leases.get(usize::from(lane.0)).cloned() else {
+        let error = bifrost_types::push_lane_contract_error(
+            bifrost_types::Protocol::Imap,
+            lane,
+            "not a lane of this account",
+        );
+        return Box::pin(futures::stream::iter([E::Failed(error)]));
+    };
+    // The lease frees the lane before the terminal item, so a consumer that
+    // keeps this stream while opening the replacement is not refused. Every
+    // terminal path below has already logged out or dropped its connection.
+    bifrost_types::leased_push_session(lease, bifrost_types::Protocol::Imap, lane, move || {
+        Box::pin(async_stream::stream! {
+            let slot = usize::from(lane.0);
+            let mut assignment = account.push.assignment.subscribe();
+            'assignment: loop {
+                assignment.borrow_and_update();
+                let Some((mut folder, _)) = choose_assignment(&account, slot) else {
+                    tokio::select! { () = stop.stopped() => break, () = account.shutdown.cancelled() => break, _ = assignment.changed() => {} }
+                    continue;
+                };
+                // A pending dial may be reassigned. Snapshot before reservation so
+                // even that target uses the incarnation from admission, and a
+                // folder absent here cannot gain observations from this session.
+                let entries: std::collections::HashMap<_, _> = account.folders.entries().into_iter()
+                    .map(|entry| (entry.name.clone(), entry)).collect();
+                let retained = |name: &crate::types::MailboxName| super::FolderWalk {
+                    name: name.clone(), entry: entries.get(name).cloned(), modseq_cache: true,
+                };
+                let mut walk = retained(&folder);
+                let reservation = reserve_push_session(&account);
+                tokio::pin!(reservation);
+                let reserved = loop {
+                    tokio::select! {
+                        biased;
+                        () = stop.stopped() => break 'assignment,
+                        () = account.shutdown.cancelled() => break 'assignment,
+                        _ = assignment.changed() => {
+                            match choose_assignment(&account, slot) { Some((current, _)) => { folder = current; walk = retained(&folder); }, None => continue 'assignment }
                         }
-                        let mut excluded = Vec::new();
-                        let mut reconfigure = false;
-                        for (target, (error, degrade)) in failures {
-                            if let Some(target) = target
-                                && matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(scope)) if *scope == folder_scope(target))
-                            {
-                                reconfigure = true;
-                                if exclude(&account, target, notify_stamp) {
-                                    excluded.push(error);
-                                }
-                            } else if error.recovery().is_retryable() || error.recovery().requires_reconciliation() {
-                                yield E::UnitFailed(error);
-                            } else if degrade {
-                                yield E::Warning(bifrost_types::Warning::support_only(bifrost_types::WarningKind::NotifyRefused, format!("NOTIFY SET refused: {}", error.message_key())).with_error(error));
-                            } else {
-                                drop(conn);
-                                yield E::Failed(error);
-                                return;
-                            }
-                        }
-                        if reconfigure {
-                            drop(conn);
-                            for error in excluded { yield E::UnitFailed(error); }
-                            yield E::Ended(End::Reconfigure);
-                            return;
-                        }
-                        (false, Vec::new())
+                        result = &mut reservation => break result,
                     }
                 };
-                if let Some(event) = signal_notify_coverage_loss(&account.push, registered) { yield event; }
-                // Tagged OK leaves the healthy portion active. Outlook users
-                // still need a scoped signal for each mailbox omitted from it.
-                for target in &denied {
-                    let scope = folder_scope(target);
-                    yield E::Warning(bifrost_types::Warning::support_only(
-                        bifrost_types::WarningKind::NotifyRefused,
-                        "NOTIFY SET reported a mailbox without access",
-                    ).with_scope(bifrost_types::ErrorScope::Cursor(scope.clone())));
-                    yield invalidated(HintPayload::SpecificCursorScope(scope));
-                }
-                registered_others = registered && watched.iter().any(|target| target != &folder);
-                watched.retain(|target| !denied.contains(target));
-                if !first && registered {
-                    // Outlook users expect changes made before a new folder's
-                    // NOTIFY acknowledgement to appear too. Invalidate only
-                    // after registration closes that gap, never before it.
-                    for added in watched.iter().filter(|f| *f != &folder && !covered.contains(*f)) {
-                        yield invalidated(HintPayload::SpecificCursorScope(folder_scope(added)));
-                    }
-                }
-                if first {
-                    if waited {
-                        for event in signal_coverage_established(&folder, &watched, registered) { yield event; }
-                    }
-                    yield E::Established;
-                    first = false;
-                }
-                covered = if registered { watched } else { Vec::new() };
-                loop {
-                    let (result, changed, stopped) = {
-                    let round_cancel = CancellationToken::new();
-                    let round = conn.idle(account.config.idle_timeout, account.command_timeout(), round_cancel.clone());
-                    tokio::pin!(round);
-                    tokio::select! {
-                        result = &mut round => (result, false, false),
-                        () = stop.stopped() => { round_cancel.cancel(); (round.await, false, true) },
-                        () = account.shutdown.cancelled() => { round_cancel.cancel(); (round.await, false, true) },
-                        _ = assignment.changed() => { round_cancel.cancel(); (round.await, true, false) },
-                    }
-                    };
-                    if stopped {
-                        let _ = tokio::time::timeout(account.command_timeout(), conn.logout()).await;
+                let waited = reserved.as_ref().is_ok_and(super::pool::FreshReservation::waited);
+                let dialed = match reserved {
+                    Ok(reserved) => tokio::select! { () = stop.stopped() => break, () = account.shutdown.cancelled() => break, result = reserved.dial() => result },
+                    Err(e) => Err(e),
+                };
+                let conn = match dialed { Ok(conn) => conn, Err(e) => { yield E::Failed(classify(e, &folder)); return; } };
+                assignment.borrow_and_update();
+                let Some((current, stamp)) = choose_assignment(&account, slot) else { drop(conn); continue; };
+                if current != folder { walk = retained(&current); }
+                let folder = current;
+                let observation = walk.entry.as_ref().map(|entry| (entry, entry.begin_selection()));
+                let selected = tokio::select! {
+                    () = stop.stopped() => break,
+                    () = account.shutdown.cancelled() => break,
+                    result = conn.select(&folder, account.command_timeout()) => result,
+                };
+                let selected = match selected {
+                    Ok(selected) => selected,
+                    Err(e) => {
                         drop(conn);
-                        yield E::Ended(End::Stopped); return;
+                        let e = walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream));
+                        // A stale refusal only re-chooses: the next attempt
+                        // reports the folder's current state instead.
+                        if select_excludes(&e, &folder) { if exclude(&account, &folder, stamp) { yield E::UnitFailed(e); } yield E::Ended(End::Reconfigure); }
+                        else { yield E::Failed(e); }
+                        return;
                     }
-                    let event = match result { Ok(event) => event, Err(e) => { drop(conn); yield E::Failed(walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream))); return; } };
-                    if absorb_idle_event(&account, &walk, uidvalidity, &event).is_err() { yield invalidated(HintPayload::Unknown); }
-                    // RFC 5465: overflow clears NOTIFY. Invalidate all coverage
-                    // and redial so the next session re-establishes registration.
-                    // Outlook users expect updates outside the selected mailbox
-                    // to resume rather than silently degrading to selected-only.
-                    if matches!(&event, IdleEvent::Event(TypedEvent::NotificationOverflow { .. })) {
-                        yield invalidated(HintPayload::Unknown);
-                        drop(conn); yield E::Ended(End::Lost); return;
-                    }
-                    if let Some(end) = idle_event_ending(&event, &folder) { drop(conn); yield end; return; }
-                    if changed {
-                        assignment.borrow_and_update();
-                        let chosen = choose_assignment(&account, slot);
-                        if !matches!(resubscribe_action(&folder, chosen.as_ref().map(|(f, _)| f)), ResubscribeAction::Reidle) {
-                            drop(conn); yield signal_idle_interrupt_loss(); yield E::Ended(End::Reconfigure); return;
+                };
+                if let Some((entry, sequence)) = observation {
+                    entry.observe_selection(sequence, &selected);
+                    entry.mark_seen();
+                }
+                let uidvalidity = selected.uid_validity;
+                let mut first = true;
+                let mut covered = Vec::new();
+                let mut registered_others = false;
+                loop {
+                    // Stamped per round: one SELECTed connection re-IDLEs across
+                    // topology changes, and a refusal of THIS list is judged
+                    // against what the list was built from.
+                    let (mut watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
+                    let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
+                    let (registered, denied) = match notify {
+                        Ok(Some(registration)) => registration,
+                        Ok(None) => {
+                            // Outlook users need a refresh and a new registration
+                            // when the server dropped changes during setup.
+                            yield invalidated(HintPayload::Unknown);
+                            drop(conn);
+                            yield E::Ended(End::Lost);
+                            return;
                         }
-                        if let Some(event) = map_idle_event(event, &folder) { yield event; }
-                        break;
+                        Err((error, named)) => {
+                            // Evidence belongs to this NOTIFY list and the folder
+                            // incarnations retained at admission. A bare refusal
+                            // must never quarantine the unrelated SELECTed folder.
+                            let mut failures = Vec::new();
+                            if named.is_empty() {
+                                failures.push((None, notify_failure(error, None)));
+                            } else {
+                                for target in &named {
+                                    let owner = entries.get(target).and_then(|entry| entry.shared_owner.as_ref());
+                                    failures.push((Some(target), notify_failure(error.clone(), Some((target, owner)))));
+                                }
+                            }
+                            let mut excluded = Vec::new();
+                            let mut reconfigure = false;
+                            for (target, (error, degrade)) in failures {
+                                if let Some(target) = target
+                                    && matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::DisableScope(scope)) if *scope == folder_scope(target))
+                                {
+                                    reconfigure = true;
+                                    if exclude(&account, target, notify_stamp) {
+                                        excluded.push(error);
+                                    }
+                                } else if error.recovery().is_retryable() || error.recovery().requires_reconciliation() {
+                                    yield E::UnitFailed(error);
+                                } else if degrade {
+                                    yield E::Warning(bifrost_types::Warning::support_only(bifrost_types::WarningKind::NotifyRefused, format!("NOTIFY SET refused: {}", error.message_key())).with_error(error));
+                                } else {
+                                    drop(conn);
+                                    yield E::Failed(error);
+                                    return;
+                                }
+                            }
+                            if reconfigure {
+                                drop(conn);
+                                for error in excluded { yield E::UnitFailed(error); }
+                                yield E::Ended(End::Reconfigure);
+                                return;
+                            }
+                            (false, Vec::new())
+                        }
+                    };
+                    if let Some(event) = signal_notify_coverage_loss(&account.push, registered) { yield event; }
+                    // Tagged OK leaves the healthy portion active. Outlook users
+                    // still need a scoped signal for each mailbox omitted from it.
+                    for target in &denied {
+                        let scope = folder_scope(target);
+                        yield E::Warning(bifrost_types::Warning::support_only(
+                            bifrost_types::WarningKind::NotifyRefused,
+                            "NOTIFY SET reported a mailbox without access",
+                        ).with_scope(bifrost_types::ErrorScope::Cursor(scope.clone())));
+                        yield invalidated(HintPayload::SpecificCursorScope(scope));
                     }
-                    yield E::Healthy;
-                    if let Some(event) = map_idle_event(event, &folder) { yield event; }
+                    registered_others = registered && watched.iter().any(|target| target != &folder);
+                    watched.retain(|target| !denied.contains(target));
+                    if !first && registered {
+                        // Outlook users expect changes made before a new folder's
+                        // NOTIFY acknowledgement to appear too. Invalidate only
+                        // after registration closes that gap, never before it.
+                        for added in watched.iter().filter(|f| *f != &folder && !covered.contains(*f)) {
+                            yield invalidated(HintPayload::SpecificCursorScope(folder_scope(added)));
+                        }
+                    }
+                    if first {
+                        if waited {
+                            for event in signal_coverage_established(&folder, &watched, registered) { yield event; }
+                        }
+                        yield E::Established;
+                        first = false;
+                    }
+                    covered = if registered { watched } else { Vec::new() };
+                    loop {
+                        let (result, changed, stopped) = {
+                        let round_cancel = CancellationToken::new();
+                        let round = conn.idle(account.config.idle_timeout, account.command_timeout(), round_cancel.clone());
+                        tokio::pin!(round);
+                        tokio::select! {
+                            result = &mut round => (result, false, false),
+                            () = stop.stopped() => { round_cancel.cancel(); (round.await, false, true) },
+                            () = account.shutdown.cancelled() => { round_cancel.cancel(); (round.await, false, true) },
+                            _ = assignment.changed() => { round_cancel.cancel(); (round.await, true, false) },
+                        }
+                        };
+                        if stopped {
+                            let _ = tokio::time::timeout(account.command_timeout(), conn.logout()).await;
+                            drop(conn);
+                            yield E::Ended(End::Stopped); return;
+                        }
+                        let event = match result { Ok(event) => event, Err(e) => { drop(conn); yield E::Failed(walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream))); return; } };
+                        if absorb_idle_event(&account, &walk, uidvalidity, &event).is_err() { yield invalidated(HintPayload::Unknown); }
+                        // RFC 5465: overflow clears NOTIFY. Invalidate all coverage
+                        // and redial so the next session re-establishes registration.
+                        // Outlook users expect updates outside the selected mailbox
+                        // to resume rather than silently degrading to selected-only.
+                        if matches!(&event, IdleEvent::Event(TypedEvent::NotificationOverflow { .. })) {
+                            yield invalidated(HintPayload::Unknown);
+                            drop(conn); yield E::Ended(End::Lost); return;
+                        }
+                        if let Some(end) = idle_event_ending(&event, &folder) { drop(conn); yield end; return; }
+                        if changed {
+                            assignment.borrow_and_update();
+                            let chosen = choose_assignment(&account, slot);
+                            if !matches!(resubscribe_action(&folder, chosen.as_ref().map(|(f, _)| f)), ResubscribeAction::Reidle) {
+                                drop(conn); yield signal_idle_interrupt_loss(); yield E::Ended(End::Reconfigure); return;
+                            }
+                            if let Some(event) = map_idle_event(event, &folder) { yield event; }
+                            break;
+                        }
+                        yield E::Healthy;
+                        if let Some(event) = map_idle_event(event, &folder) { yield event; }
+                    }
                 }
             }
-        }
-        yield E::Ended(End::Stopped);
+            yield E::Ended(End::Stopped);
+        })
     })
 }
 

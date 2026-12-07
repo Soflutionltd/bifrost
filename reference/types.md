@@ -908,7 +908,13 @@ lanes; polling continues to cover its scopes.
 `push_stream(lane, stop, gate)` drives one re-runnable session: establishment
 is separate from demonstrated `Healthy` progress, all failures reach the
 engine, and each terminal event follows cleanup. `LaneLease` enforces one
-live driver per lane. Invalid and concurrently driven lanes fail with an
+live driver per lane. Every provider runs its session body through
+`leased_push_session`, which claims the lease on first poll and, on the
+terminal item (`Failed` or `Ended`; `UnitFailed` is not terminal), drops the
+body and then the lease BEFORE returning the item: a consumer may keep an
+ended stream while it opens the replacement session, and that replacement must
+not fail "already driven". A body's async cleanup (an IMAP LOGOUT) therefore
+finishes before it yields its terminal item. Invalid and concurrently driven lanes fail with an
 Internal(AccountContract) error. Direct consumers must drive and pace every
 lane; subscribe only registers coverage. Registration maintenance checks
 `PushGate` before each request and retains committed gap obligations in

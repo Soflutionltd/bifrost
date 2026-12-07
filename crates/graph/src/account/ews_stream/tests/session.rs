@@ -524,7 +524,7 @@ async fn an_ended_session_frees_its_lane_before_the_terminal_item() {
 ///
 /// This pins the public behaviour, not the session body's explicit drop of
 /// its handoff ends before the terminal item: through the public stream that
-/// drop cannot be isolated, because `leased_session` already drops the whole
+/// drop cannot be isolated, because `leased_push_session` already drops the whole
 /// inner stream before forwarding a terminal item, and the task's ack wait
 /// also yields to the stop. The drain's own disposition is pinned by
 /// `a_failure_queued_when_stop_wins_is_delivered_and_acked`.

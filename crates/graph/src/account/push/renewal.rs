@@ -32,13 +32,17 @@ pub(crate) fn renewal_session(
     gate: bifrost_types::PushGate,
 ) -> bifrost_types::AccountStream<bifrost_types::PushSessionEvent> {
     let lease = account.push_lease.clone();
-    super::leased_session(lease, bifrost_types::Protocol::Graph, move || {
-        renewal_session_body(account, stop, gate)
-    })
+    // Graph declares the single lane 0; push_stream refuses any other first.
+    bifrost_types::leased_push_session(
+        lease,
+        bifrost_types::Protocol::Graph,
+        bifrost_types::PushLane(0),
+        move || renewal_session_body(account, stop, gate),
+    )
 }
 
-/// The renewal session itself, run under the lane lease `leased_session`
-/// holds.
+/// The renewal session itself, run under the lane lease
+/// `bifrost_types::leased_push_session` holds.
 fn renewal_session_body(
     account: GraphAccount,
     stop: bifrost_types::SessionStop,

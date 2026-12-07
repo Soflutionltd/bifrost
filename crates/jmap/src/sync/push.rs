@@ -591,83 +591,91 @@ pub(crate) fn session<T: PushTransport>(
     stop: bifrost_types::SessionStop,
 ) -> AccountStream<bifrost_types::PushSessionEvent> {
     use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
-    Box::pin(async_stream::stream! {
-        let Some(_lease) = lease.try_claim() else { yield E::Failed(bifrost_types::push_lane_contract_error(bifrost_types::Protocol::Jmap, bifrost_types::PushLane(0), "already driven")); return; };
-        let cancel = shutdown.child_token();
-        let mut withdrawn = subscriptions.withdrawn.subscribe();
-        let setup = async {
-            let ws = bounded(&cancel, policy.connect_timeout, transport.connect_push()).await;
-            match ws {
-                Some(Ok(ws)) => match bounded(&cancel, policy.connect_timeout, reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, true)).await {
-                    Some(Ok(())) => Ok(Some(ws)), Some(Err(e)) => Err(e), None => Ok(None),
-                },
-                Some(Err(e)) => Err(e), None => Ok(None),
-            }
-        };
-        let result = tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, result = setup => result };
-        let mut ws = match result {
-            Ok(Some(ws)) => ws,
-            Ok(None) => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; },
-            Err(e) => { yield E::Failed(classify_session_error(e)); return; }
-        };
-        yield E::Established;
-        let mut awaiting_pong = false;
-        loop {
-            let silence = if awaiting_pong { policy.connect_timeout } else { policy.keepalive };
-            let message = tokio::select! {
-                () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
-                () = shutdown.cancelled() => { yield E::Ended(End::Stopped); return; },
-                _ = withdrawn.changed() => {
-                    let apply = reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, false);
-                    let result = tokio::select! {
+    // The lease frees the lane before the terminal item, so a consumer that
+    // keeps this stream while opening the replacement is not refused.
+    bifrost_types::leased_push_session(
+        lease,
+        bifrost_types::Protocol::Jmap,
+        bifrost_types::PushLane(0),
+        move || {
+            Box::pin(async_stream::stream! {
+                let cancel = shutdown.child_token();
+                let mut withdrawn = subscriptions.withdrawn.subscribe();
+                let setup = async {
+                    let ws = bounded(&cancel, policy.connect_timeout, transport.connect_push()).await;
+                    match ws {
+                        Some(Ok(ws)) => match bounded(&cancel, policy.connect_timeout, reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, true)).await {
+                            Some(Ok(())) => Ok(Some(ws)), Some(Err(e)) => Err(e), None => Ok(None),
+                        },
+                        Some(Err(e)) => Err(e), None => Ok(None),
+                    }
+                };
+                let result = tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, result = setup => result };
+                let mut ws = match result {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; },
+                    Err(e) => { yield E::Failed(classify_session_error(e)); return; }
+                };
+                yield E::Established;
+                let mut awaiting_pong = false;
+                loop {
+                    let silence = if awaiting_pong { policy.connect_timeout } else { policy.keepalive };
+                    let message = tokio::select! {
                         () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
-                        result = bounded(&shutdown, policy.connect_timeout, apply) => result,
+                        () = shutdown.cancelled() => { yield E::Ended(End::Stopped); return; },
+                        _ = withdrawn.changed() => {
+                            let apply = reconcile_push_set(&transport, &subscriptions, &enabled, &push_state, false);
+                            let result = tokio::select! {
+                                () = stop.stopped() => { yield E::Ended(End::Stopped); return; },
+                                result = bounded(&shutdown, policy.connect_timeout, apply) => result,
+                            };
+                            match result {
+                                Some(Ok(())) => continue,
+                                Some(Err(error)) => { yield E::Failed(classify_session_error(error)); return; },
+                                None => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; },
+                            }
+                        },
+                        () = tokio::time::sleep(silence) => {
+                            if awaiting_pong { yield E::Ended(End::Lost); return; }
+                            let ping = tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, ping = bounded(&shutdown, policy.connect_timeout, transport.ping_push()) => ping };
+                            match ping {
+                                Some(Ok(())) => { awaiting_pong = true; continue; },
+                                Some(Err(e)) => { yield E::Failed(classify_session_error(e)); return; },
+                                None => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; }
+                            }
+                        },
+                        message = futures::StreamExt::next(&mut ws) => message,
                     };
-                    match result {
-                        Some(Ok(())) => continue,
-                        Some(Err(error)) => { yield E::Failed(classify_session_error(error)); return; },
-                        None => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; },
+                    let Some(message) = message else { yield E::Ended(End::Lost); return; };
+                    awaiting_pong = false;
+                    match message {
+                        Ok(crate::client_ws::WebSocketMessage::PushNotification(push)) => {
+                            let block = push.decompose();
+                            let hints = collect_push(&block, &routing);
+                            {
+                                let enabled = enabled.lock().await;
+                                if !enabled.is_empty() {
+                                    remember_push_state(&block, &push_state).await;
+                                }
+                            }
+                            for hint in hints {
+                                if let HintPayload::SpecificCursorScope(scope) = &hint.payload
+                                    && subscriptions.withdrawn.borrow().contains(scope)
+                                {
+                                    continue;
+                                }
+                                yield E::Invalidated(hint);
+                            }
+                        },
+                        Ok(crate::client_ws::WebSocketMessage::UnknownFrame) => yield E::Invalidated(InvalidationHint { source: PushSource::JmapStateChange, payload: HintPayload::Unknown }),
+                        Ok(_) => {},
+                        Err(e) => { yield E::Failed(classify_session_error(e)); return; }
                     }
-                },
-                () = tokio::time::sleep(silence) => {
-                    if awaiting_pong { yield E::Ended(End::Lost); return; }
-                    let ping = tokio::select! { () = stop.stopped() => { yield E::Ended(End::Stopped); return; }, ping = bounded(&shutdown, policy.connect_timeout, transport.ping_push()) => ping };
-                    match ping {
-                        Some(Ok(())) => { awaiting_pong = true; continue; },
-                        Some(Err(e)) => { yield E::Failed(classify_session_error(e)); return; },
-                        None => { yield E::Ended(if shutdown.is_cancelled() { End::Stopped } else { End::Lost }); return; }
-                    }
-                },
-                message = futures::StreamExt::next(&mut ws) => message,
-            };
-            let Some(message) = message else { yield E::Ended(End::Lost); return; };
-            awaiting_pong = false;
-            match message {
-                Ok(crate::client_ws::WebSocketMessage::PushNotification(push)) => {
-                    let block = push.decompose();
-                    let hints = collect_push(&block, &routing);
-                    {
-                        let enabled = enabled.lock().await;
-                        if !enabled.is_empty() {
-                            remember_push_state(&block, &push_state).await;
-                        }
-                    }
-                    for hint in hints {
-                        if let HintPayload::SpecificCursorScope(scope) = &hint.payload
-                            && subscriptions.withdrawn.borrow().contains(scope)
-                        {
-                            continue;
-                        }
-                        yield E::Invalidated(hint);
-                    }
-                },
-                Ok(crate::client_ws::WebSocketMessage::UnknownFrame) => yield E::Invalidated(InvalidationHint { source: PushSource::JmapStateChange, payload: HintPayload::Unknown }),
-                Ok(_) => {},
-                Err(e) => { yield E::Failed(classify_session_error(e)); return; }
-            }
-            yield E::Healthy;
-        }
-    })
+                    yield E::Healthy;
+                }
+            })
+        },
+    )
 }
 fn classify_session_error(e: crate::Error) -> AccountError {
     super::error::into_account_error(
