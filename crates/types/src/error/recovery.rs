@@ -586,6 +586,8 @@ pub enum OperatorOverrideReason {
     /// An account restart spent its retry budget reading the replacement account's
     /// topology or memberships.
     AccountDiscoveryRetryBudgetExhausted,
+    /// An account restart spent its retry budget on the local checkpoint store.
+    CheckpointStoreRetryBudgetExhausted,
     /// An account restart spent its retry budget because the previous
     /// account's push subscriptions could not be torn down (the provider
     /// refused the delete, or did not answer it), which blocks the swap to a
@@ -617,6 +619,9 @@ impl OperatorOverrideReason {
             }
             Self::AccountDiscoveryRetryBudgetExhausted => {
                 "automatic restart retry budget exhausted reading account topology or memberships"
+            }
+            Self::CheckpointStoreRetryBudgetExhausted => {
+                "automatic restart retry budget exhausted on the local checkpoint store"
             }
             Self::PushTeardownRetryBudgetExhausted => {
                 "automatic restart retry budget exhausted on push subscription teardown"

@@ -2445,10 +2445,14 @@ async fn restart_account_attempts(
                             error = %error,
                             "RestartAccount: replacement attach failed"
                         );
-                        last_error = Some((
-                            RestartExhaustion::ESTABLISH.error(),
-                            RestartExhaustion::ESTABLISH,
-                        ));
+                        // An operator needs to investigate local sync storage
+                        // when it blocks a reconnect.
+                        let exhaustion = if matches!(error, Error::CheckpointStore(_)) {
+                            RestartExhaustion::CHECKPOINT_STORE
+                        } else {
+                            RestartExhaustion::ESTABLISH
+                        };
+                        last_error = Some((exhaustion.error(), exhaustion));
                         attempt = attempt.saturating_add(1);
                     }
                 }
@@ -2595,7 +2599,7 @@ enum GiveUp {
 /// place. A terminal or operator-attention error is reported as authored.
 #[derive(Debug, Clone)]
 struct RestartExhaustion {
-    operation: bifrost_types::AccountOperation,
+    operation: Option<bifrost_types::AccountOperation>,
     reason: bifrost_types::OperatorOverrideReason,
 }
 
@@ -2603,27 +2607,32 @@ impl RestartExhaustion {
     // A failed factory open leaves the account disconnected. Use the same
     // operation as its timeout so the operator can investigate the connection.
     const OPEN: Self = Self {
-        operation: bifrost_types::AccountOperation::Discover,
+        operation: Some(bifrost_types::AccountOperation::Discover),
         reason: bifrost_types::OperatorOverrideReason::AccountOpenRetryBudgetExhausted,
     };
 
     const ESTABLISH: Self = Self {
-        operation: bifrost_types::AccountOperation::EstablishCursor,
+        operation: Some(bifrost_types::AccountOperation::EstablishCursor),
         reason: bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
+    };
+
+    const CHECKPOINT_STORE: Self = Self {
+        operation: None,
+        reason: bifrost_types::OperatorOverrideReason::CheckpointStoreRetryBudgetExhausted,
     };
 
     const fn of(phase: AbortPhase) -> Self {
         match phase {
             AbortPhase::Discovery => Self {
-                operation: bifrost_types::AccountOperation::Discover,
+                operation: Some(bifrost_types::AccountOperation::Discover),
                 reason: bifrost_types::OperatorOverrideReason::AccountDiscoveryRetryBudgetExhausted,
             },
             AbortPhase::OldPushTeardown => Self {
-                operation: bifrost_types::AccountOperation::PushUnsubscribe,
+                operation: Some(bifrost_types::AccountOperation::PushUnsubscribe),
                 reason: bifrost_types::OperatorOverrideReason::PushTeardownRetryBudgetExhausted,
             },
             AbortPhase::PushRecreate => Self {
-                operation: bifrost_types::AccountOperation::PushSubscribe,
+                operation: Some(bifrost_types::AccountOperation::PushSubscribe),
                 reason: bifrost_types::OperatorOverrideReason::PushRecreateRetryBudgetExhausted,
             },
         }
@@ -2693,6 +2702,63 @@ mod tests {
 
     pub(super) fn panic_after_swap_if_armed() {
         assert!(!PANIC_AFTER_SWAP.replace(false), "injected cutover panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn account_restart_exhaustion_names_the_stalled_checkpoint_store() {
+        use crate::engine::writer::{WriterHandle, WriterRequest};
+        use bifrost_types::{EngineDirective, OperatorOverrideReason, SyncEvent};
+
+        let initial = Arc::new(StubAccount::new(vec![]));
+        let replacements: Vec<_> = (0..REOPEN_RETRY_BUDGET.0)
+            .map(|_| Arc::new(StubAccount::new(vec![])))
+            .collect();
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
+        let id = AccountId("stalled-checkpoint-store".into());
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(
+                    std::iter::once(initial)
+                        .chain(replacements.iter().cloned())
+                        .collect(),
+                )),
+            )
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        let generation = slot.current.load().generation();
+        let (tx, mut requests) = tokio::sync::mpsc::channel(16);
+        let writer = WriterHandle::new(tx);
+        let ctx = slot.recovery(&writer);
+        let mut changes = ctx.delivery.observe();
+
+        // Keep the request channel open and its replies unanswered through
+        // every attempt. Paused time drives the writer and retry deadlines.
+        assert!(restart_account_attempts(&ctx, None).await.is_none());
+        assert_eq!(slot.current.load().generation(), generation);
+        for replacement in replacements {
+            assert_eq!(replacement.discover_calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                requests.try_recv().expect("bounded writer exchange"),
+                WriterRequest::PrepareTopology { .. }
+            ));
+        }
+
+        let event = changes.try_recv().expect("account exhaustion event");
+        assert_eq!(event.scope, EventScope::Account);
+        let SyncEvent::Terminated(error) = event.event.as_ref() else {
+            panic!("exhaustion publishes a termination");
+        };
+        assert_eq!(error.operation(), None);
+        assert_eq!(
+            error.recovery(),
+            &bifrost_types::RecoveryClass::Engine(EngineDirective::OperatorOverrideRequired {
+                reason: OperatorOverrideReason::CheckpointStoreRetryBudgetExhausted,
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]

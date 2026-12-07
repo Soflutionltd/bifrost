@@ -469,6 +469,13 @@ impl InventoryFusion {
                         return Ok(outcome);
                     }
                     if decided.is_none() {
+                        // The local writer can stall. Keep provider capacity available
+                        // for other sync work while it reads or begins the lineage.
+                        if let Some(admission) = &mut admission
+                            && crate::cursor::lineage::announced_membership(&scope).is_some()
+                        {
+                            drop(admission.permit.take());
+                        }
                         match self
                             .decide_lineage(
                                 account,
@@ -740,6 +747,13 @@ impl InventoryFusion {
                         return Ok(outcome);
                     }
                     if decided.is_none() {
+                        // The local writer can stall. Keep provider capacity available
+                        // for other sync work while it reads or begins the lineage.
+                        if let Some(admission) = &mut admission
+                            && crate::cursor::lineage::announced_membership(&scope).is_some()
+                        {
+                            drop(admission.permit.take());
+                        }
                         match self
                             .decide_lineage(
                                 account,
@@ -1155,6 +1169,69 @@ mod tests {
             (view, p, b),
         )
     }
+    #[tokio::test]
+    async fn lineage_wait_releases_the_shared_sync_permit() {
+        use crate::engine::drive_start::StreamAdmission;
+        use crate::engine::writer::WriterRequest;
+        use crate::scheduler::{BudgetGate, ConcurrencyBudget, Scheduler, WorkKind};
+        use futures::{FutureExt, poll};
+
+        let scope = CursorScope::Folder(bifrost_types::FolderId("folder".into()));
+        for terminal in [false, true] {
+            let (writer_tx, mut requests) = tokio::sync::mpsc::channel(4);
+            let fusion = fusion_with_writer(writer_tx);
+            let account_id = bifrost_types::AccountId("guarded".into());
+            let budget = BudgetGate::new(ConcurrencyBudget {
+                global: 1,
+                ..ConcurrencyBudget::default()
+            });
+            let scheduler = Scheduler::new(crate::SchedulerConfig::default(), budget.clone());
+            let permit = budget
+                .acquire(&account_id, WorkKind::Sync)
+                .await
+                .expect("permit");
+            let admission = StreamAdmission {
+                scheduler: &scheduler,
+                account_id: &account_id,
+                control: &fusion.publisher.control,
+                permit: Some(permit),
+                kind: WorkKind::Sync,
+            };
+            let domain = bifrost_types::CoverageDomain::full(scope.clone());
+            let event = if terminal {
+                bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::complete(
+                    domain,
+                    None,
+                    bifrost_types::PartitionEnd::Exhausted,
+                ))
+            } else {
+                let bifrost_types::InventoryEvent::Batch(mut batch) = page(false, false) else {
+                    panic!("expected batch");
+                };
+                batch.coverage = bifrost_types::InventoryCoverageReport::complete(domain);
+                bifrost_types::InventoryEvent::Batch(batch)
+            };
+            let walk = fusion.run_stream_admitted(
+                None,
+                scope.clone(),
+                Box::pin(futures::stream::iter([event])),
+                None,
+                Some(admission),
+            );
+            tokio::pin!(walk);
+            assert!(poll!(&mut walk).is_pending());
+            let request = requests.try_recv().expect("the walk reached the writer");
+            assert!(matches!(&request, WriterRequest::LoadLineage { .. }));
+            assert!(
+                budget
+                    .acquire(&account_id, WorkKind::Backfill)
+                    .now_or_never()
+                    .is_some(),
+                "the writer has yet to answer and backfill needs the shared permit"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn undelivered_done_does_not_install_a_cursor() {
         let (fusion, _delivery, _observer, _views) = guarded_fusion();

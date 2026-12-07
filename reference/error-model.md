@@ -998,11 +998,11 @@ push health and reconciliation. Scope lives on the enclosing warning.
 name exhausted establishment, an account restart exhausted opening the
 replacement connection (`AccountOpenRetryBudgetExhausted`), reading the
 replacement's topology or memberships (`AccountDiscoveryRetryBudgetExhausted`),
-tearing down push subscriptions (`PushTeardownRetryBudgetExhausted`), or restoring
+waiting on local sync storage (`CheckpointStoreRetryBudgetExhausted`), tearing down push subscriptions (`PushTeardownRetryBudgetExhausted`), or restoring
 push subscriptions (`PushRecreateRetryBudgetExhausted`), unsupported recovery
 classification and Outlook configuration. A restart names the failed step so
 the operator can investigate the connection, folder and membership listing,
-push service or mailbox sync. Custom reasons retain support-only text in `Other`.
+checkpoint store, push service or mailbox sync. Custom reasons retain support-only text in `Other`.
 
 `ChangeStreamLagged` is structural on purpose - the multiplexer's
 `ChangesReceiver` mints it (and only it) when broadcast ring overflow

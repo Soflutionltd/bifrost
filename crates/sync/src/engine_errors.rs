@@ -38,7 +38,7 @@ pub(crate) fn establish_failure_error(
 ) -> AccountError {
     exhaustion_error(
         scope,
-        operation,
+        Some(operation),
         bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
     )
 }
@@ -50,16 +50,21 @@ pub(crate) fn establish_failure_error(
 #[must_use]
 pub(crate) fn exhaustion_error(
     scope: CursorScope,
-    operation: AccountOperation,
+    operation: Option<AccountOperation>,
     reason: bifrost_types::OperatorOverrideReason,
 ) -> AccountError {
-    AccountErrorBuilder::new(PrimaryCause::State(StateCause::OperatorOverrideNeeded {
-        reason,
-    }))
-    .scope(ErrorScope::Cursor(scope))
-    .operation(operation)
-    .try_build()
-    .expect("valid account error classification")
+    let builder =
+        AccountErrorBuilder::new(PrimaryCause::State(StateCause::OperatorOverrideNeeded {
+            reason,
+        }))
+        .scope(ErrorScope::Cursor(scope));
+    let builder = match operation {
+        Some(operation) => builder.operation(operation),
+        None => builder,
+    };
+    builder
+        .try_build()
+        .expect("valid account error classification")
 }
 
 /// A stored inventory cursor is scoped state owned by the current account
@@ -131,7 +136,7 @@ pub(crate) fn recovery_exhaustion_error(
     recovery_exhaustion_error_as(
         last_error,
         scope,
-        operation,
+        Some(operation),
         bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,
     )
 }
@@ -141,7 +146,7 @@ pub(crate) fn recovery_exhaustion_error(
 pub(crate) fn recovery_exhaustion_error_as(
     last_error: AccountError,
     scope: CursorScope,
-    operation: AccountOperation,
+    operation: Option<AccountOperation>,
     reason: bifrost_types::OperatorOverrideReason,
 ) -> AccountError {
     match plan_recovery(last_error.clone()) {
