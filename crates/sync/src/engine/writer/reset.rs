@@ -665,12 +665,24 @@ pub(super) fn carry_backfill_loss(
     permits: &mut super::BackfillPermits,
     scope: &CursorScope,
 ) -> bool {
+    if !take_reset_backfill_loss(coverage, control, permits, scope) {
+        return false;
+    }
+    store.accrue(ledger).owe_purge(scope, PurgeLane::Backfill);
+    true
+}
+
+pub(super) fn take_reset_backfill_loss(
+    coverage: &PendingCoverage,
+    control: &crate::control::SyncControl,
+    permits: &mut super::BackfillPermits,
+    scope: &CursorScope,
+) -> bool {
     if !coverage.take_backfill_discard(scope) {
         return false;
     }
     control.forget_lanes_durable(scope, false, true);
     permits.revoke_scope(scope);
-    store.accrue(ledger).owe_purge(scope, PurgeLane::Backfill);
     true
 }
 

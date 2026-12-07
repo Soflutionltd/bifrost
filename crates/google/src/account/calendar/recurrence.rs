@@ -203,6 +203,18 @@ impl<'a> StoredLines<'a> {
         self.lines.len() > usize::from(self.rule.is_some())
     }
 
+    /// Whether the array holds a value keyed on the series clock: an RDATE
+    /// or EXDATE line, or a rule with an `UNTIL` (or one that does not parse,
+    /// so its cutoff cannot be ruled out). A start move strands such a value.
+    pub(super) fn holds_clock_keys(&self) -> bool {
+        self.has_dates()
+            || self.rule.is_some_and(|(_, value)| {
+                value
+                    .parse::<RecurrenceRule>()
+                    .map_or(true, |rule| rule.until().is_some())
+            })
+    }
+
     pub(super) fn replace_rule(
         &self,
         rule: &RecurrenceRule,

@@ -1418,7 +1418,10 @@ Read-back carries a generated `Etc/GMT` zone by name. CalDAV reads a start or
 end under a zone the tz database does not know, which the resource defines
 with one constant offset (its own `Bifrost-Fixed-N`, or another client's
 custom fixed zone), back as the zoneless offset time it means, so a copy built
-from the read-back fields keeps its times and weekdays. An offset echo of the
+from the read-back fields keeps its times and weekdays. A tz-database name
+the resource redefines with one constant offset the tz database does not keep
+from the bound onward (a single-offset `Europe/Oslo` block) reads back the
+same way. An offset echo of the
 same wall time and instant keeps a stored fixed zone. The provider references describe
 the rules for moving a start while retaining stored recurrence.
 

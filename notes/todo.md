@@ -75,15 +75,41 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **One-shot establishments do not yield to a pending schema clear.** The
-  `ParkedRepair` arm (`crates/sync/src/engine/supervisor.rs`) now re-arms
-  instead of establishing while a clear is pending, but `EstablishIfAbsent`,
-  `ScopeCreated` and `revalidate_discovery` still establish a cursorless
-  scope ahead of a queued `SchemaReset` wake. Cost is the same spare walk and
-  brief old-row visibility, never a lost scope. Yielding needs the one-shot
-  recorded in the scope table first (a `Restart` record needs the
-  establishment owner, as `condemn_absent` takes it). Filed by the SYNCRES8
-  pass.
+- **`park_inner` merges obligations without merging their bindings.**
+  `DeferredScopeRepairs::park_inner` (`crates/sync/src/engine/recovery/parked.rs`)
+  keeps a pending same-epoch, current-generation `Restart` when an incoming
+  `Run` park arrives, so an unbound incoming obligation (a pause-declined or
+  clear-yielded `ScopeCreated`) is absorbed into a generation-bound entry and a
+  reattach whose discovery omits the scope unproven drops it. The reverse
+  order loses the binding too: an incoming bound park replaces an unbound
+  `Restart` because `keeps_restart` only protects entries stamped with the
+  installed generation. Keeping the restart kind and keeping the longer-lived
+  binding are independent decisions the merge conflates. Filed by the ONESHOT
+  pass (spar finding, not reproduced).
+- **A cursorless establishment's first deferral binds it to the current
+  incarnation.** Capacity, reader, hold and store-retry parks
+  (`defer_or_park`, `park_for_reader`, `park_for_retry`, `owe_purge`) all
+  stamp the current generation, so an obligation that began unbound (a
+  provider `ScopeCreated`, a lifecycle return) is dropped by a reattach whose
+  discovery omits the folder without proving it deleted. Pre-existing for
+  every cursorless establishment and accepted as the engine's ownership rule
+  today (the replacement's discovery owns the scope); carrying unbound
+  provenance through every re-park would change it. Filed by the ONESHOT
+  pass as a proposal.
+- **A schema replay's `establish_owed` does not yield to a same-epoch park.**
+  `establish_owed` (`crates/sync/src/engine/recovery/schema.rs`) attempts
+  every cursorless scope in its map even when a current park already owns
+  the scope at that epoch, repeating the attempt or replacing an unbound park
+  with a generation-bound one. Filed by the ONESHOT pass (spar finding, not
+  reproduced).
+- **An `EstablishIfAbsent` `Restart` queued before a schema clear resets
+  after it.** The clear revokes the `ParkedRepair` wakes it takes, but a
+  plain `EstablishIfAbsent` from the deferred inventory worker carries no
+  revision or clear era, so one queued behind the `SchemaReset` wake runs
+  `establish_if_absent` after the commit and resets a scope the clear left
+  cursorless (a spare reset and walk, or progress discarded if the clear's
+  own park walked first). Filed by the ONESHOT pass (spar finding, not
+  reproduced).
 
 ## 2. Blocked on a live probe
 
@@ -204,18 +230,22 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **A CalDAV copy of a series under a redefined tz-database name moves the
-  occurrences where the definitions disagree.** Ruled: a create reads a
-  tz-database name by the tz database, and a copied bound whose
-  resource-given instant the tz database would move is refused
-  `ZONE_DEFINITION` (pinned by
-  `a_copied_bound_under_a_redefined_tz_database_name_is_refused_on_create`).
-  Residue: a series anchored where both agree (January start under a
-  single-offset `Europe/Oslo` block) passes every create check and its
-  summer occurrences land an hour from the source's. `EventCreate` carries
-  only the name, so the create cannot tell that copy from a genuine Oslo
-  series; a fix needs the source definition on the copy path (a field on
-  `EventCreate`, or a copy operation reading the source's `raw_ical`).
+- **A CalDAV series under a tz-database name redefined with an
+  offset-changing definition is read and copied on the tz database's
+  rules.** A constant redefinition now reads back as its offset
+  (`resource_local_offset`). An offset-changing one (a stale pre-2007
+  `America/New_York` block) keeps the label, so the consumer's expansion and
+  a copy place occurrences where the definitions disagree on the tz
+  database's clock, not the server's. Candidate: mark the recurrence
+  `incomplete` when the definitions disagree over the series' envelope (rule
+  `UNTIL`, RDATEs and period ends included; anchor compared in wall-clock
+  terms so a fold at the start is not missed). Blocker found in the
+  CALDAVTZ spar: this crate's own `vtimezone_component` writes a finite
+  transition table (about a century), so an honest full-range comparison
+  marks every open-ended series bifrost created, and the new bit can trip
+  `define_written_zones`' before/after projection comparison; a short cap
+  hides the defect instead. A fix decides what the writer guarantees over
+  a named-zone series' life first.
 
 ### Error model and published surface
 
@@ -430,20 +460,6 @@ by the yardstick, then build.
   `link_discovered_memberships_at`, so the pairing does not rest on a lock
   the signature cannot express. Hardening, no live defect. (ENGINEMISC spar.)
 
-- **The observer lag warning tells a consumer to reconcile from a durable
-  checkpoint an observer does not hold.** `ChangesReceiver` observer lag
-  (`crates/sync/src/delivery/mod.rs`, the lag warning text) says "reconcile
-  from its last durable checkpoint" and names no door that does it. Numbered
-  receivers can no longer lag, so only observers read it; reword it for a
-  lossy tap (re-read from the store) or drop the recovery advice. (TLAG scout
-  lateral L3.) Correction found by the accountant at b5772ac4: the observer
-  lag text is now plain ("observer stream lagged and lost N batches", no
-  advice). The advice without a door lives in the departure warning instead
-  (`ChangesReceiver` drop: the tracing line "the consumer should reconcile
-  from its last durable checkpoint" and the `next_action` "re-read from the
-  last durable checkpoint", `crates/sync/src/delivery/mod.rs`); reword that
-  one, and the observer half of this entry is moot.
-
 - **A stored backfill completion marker can hide debt a prior attachment's
   change receipt reopens.** After any completion marker exists, a change
   receipt minted by an earlier attachment can import coverage debt onto the
@@ -470,23 +486,6 @@ by the yardstick, then build.
   Withdrawing cursorless scopes from the asks becomes safe once every
   establishment path that installs a live cursor wakes re-admission; that
   hook (and a definitive-refusal eligibility rule) is the remaining work.
-- **A late operation-local hold on a reopen's push ask does not pace the
-  re-admission that inherits the request.** A reopen that stopped waiting for
-  its RECREATE or RETRY ask (`TimedOut`) commits and arms re-admission on a
-  30 s backoff; the late answer is cleaned up by the guard, and a refusal's
-  operation-local hold lives only on that `Answer`, so the re-admission can
-  ask again before it. Bucket and account-wide holds still apply. A per-id
-  deadline was tried and reverted: it widened holds across budgets and
-  attachments and raced reservation. The timing has to travel with the
-  inherited request across the guard's late cleanup and the generation
-  handoff. (PUSHRETRY spar.)
-- **An old-side push teardown DELETE refusal still spends the account repair
-  allowance.** A reopen's teardown of the old handles feeds a DELETE
-  refusal's hold into `RepairPacing` (`reattach/transaction.rs`, old-side
-  teardown), so a long push-only hold there can still exhaust the allowance
-  and pause the restart, although a RECREATE refusal with a hold no longer
-  can. A held old handle needs a disposition (carry it as an owned orphan
-  where the provider permits overlap). (PUSHRETRY spar.)
 - **A queued push, deferred-walk or campaign `DisableScope` can still
   quarantine a cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
@@ -559,13 +558,6 @@ by the yardstick, then build.
   id, and the shared `DavCollectionAccount::relocate` already returns the URL
   the resource landed at (CalDAV discards it in `relocate_event`). Build: the
   event twin of `ContactUpdated`, with the same unidentified-success rule.
-- **Google `updateContact` answer with a non-string `resourceName` fails the
-  decode.** `contact_update` treats an absent or empty answered name as an
-  unidentified success, but `Person.resource_name` is `Option<String>`, so a
-  wrong-typed value fails the whole decode and reports an error for an edit
-  that was stored. Decode the identity loosely (as Graph's `usable_string`
-  does) so it reaches the unidentified path.
-
 - **Detach can discard completed bulk verdicts a provider already holds.**
   The engine stops polling a bulk stream on detach shutdown (ruled: no drain,
   so no further targets are fed). But Gmail can hold a completed item batch
@@ -596,22 +588,25 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **A Google start move keeps stored date lines on the old clock.** A plain
-  start move (no recurrence edit) on a series holding `EXDATE`/`RDATE` lines
-  keeps them verbatim (`prepare_snapshot_patch` refuses that only for a
-  `Rule` edit), so a daily 09:00 series moved to 10:00 keeps a 09:00
-  exclusion that names no meeting and the cancelled meeting comes back. JMAP
-  and CalDAV refuse a move over kept keys (`refuse_rekeyed_overrides`,
-  `keeps_recurrence_values`). The snapshot is now read on every start move,
-  so the check has its data. Found by the RECURLATS spar.
-
-- **A startless Graph all-day replacement may anchor on the UTC-projected
-  date.** `CurrentSeries::start_anchor` reads an all-day series' stored start
-  from the UTC `Prefer` read, which need not be the civil date Graph holds
-  (a UTC+14 Tuesday series reads as Monday), so a genuine rule replacement
-  with no start can be judged against, and anchored on, the wrong day. The
-  own-clock read `civil_all_day_bounds` makes could supply the date. Found
-  by the RECURLATS spar.
+- **A Graph all-day one-off gaining a rule from its read copy anchors on the
+  UTC-projected date.** On a non-master all-day event, a full read copy
+  sent back with a new rule keeps its copied start (only a series master
+  drops copied all-day bounds beside a recurrence write), and
+  `patch_recurrence` anchors the new rule on it via `from_event_time`: the
+  UTC projection's date, a day early on a UTC+12 calendar, and the same
+  projected bounds go on the wire. `read_all_day_clock` could supply the
+  civil date (and the civil bounds). Found by the GRAPHALLDAY pass.
+- **A Graph mixed all-day pair with a timed edited bound writes all-day
+  midnights.** On a stored all-day event, a timed edited start beside a
+  copied date-only end with `is_all_day` unset is classified a mixed pair;
+  planning infers timed mode from the start and emits `isAllDay: false`,
+  then `update` overwrites both bounds with all-day midnights, truncating the
+  authored start. Predates GRAPHALLDAY; found by its spar.
+- **A Graph mixed all-day pair beside a recurrence change is refused even on
+  a series master.** `update` refuses it before reading because a one-off
+  would anchor the new rule on the projected copy; a master now dates the
+  rule from the civil read the pair already makes, so the refusal could be
+  lifted there (and for one-offs once the item above lands).
 
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
@@ -745,13 +740,6 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **`reference/sync.md` says `close()` deletes no server-side
-  subscriptions** (low, docs). Its reopen-teardown paragraph states that
-  `close()` does not delete server-side subscriptions, so a forgotten handle
-  is an orphan until the provider expires it, while Graph's `close()`
-  retires its webhook rows and EWS ids (`reference/graph.md`, "`close()`
-  certifies push cleanup"). Whether the sentence is meant generically needs
-  rewording at the sync side. Found by the GRAPHEWS scout.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
@@ -787,56 +775,15 @@ Narrow edge cases, audits with no known defect, and design work.
   documents how a direct `Account` consumer persists and migrates a cursor.
   Design work, no consumer asking today.
 
-- **A restart refused by an unloaded ledger does not fence its condemned
-  walk.** `Writer::dispatch` (`crates/sync/src/engine/writer/mod.rs`) latches
-  a refused `Restart`'s change mark but does not `invalidate_scope` the
-  scope's publications, as the loaded `reset_scope` does before its first
-  await. If the ledger loads later in the same attachment, an acknowledgement
-  of a publication from the condemned walk can settle the mark (deleting the
-  row) and then write the condemned position. Found while sparring the
-  parked-restart mark below; not reproduced by a test.
-- **A barrier over a region that emptied or was re-minted is never cleared by
-  proof.** `SyncEngine::release_barrier` lets the walk look again, but the
-  incident only leaves the ledger through a covering proof or a waiver. A
-  backfill partition with no data page publishes no terminal proof
-  (`crates/sync/src/backfill/runner.rs`, the held-page terminal claim), so a
-  region whose mail was all deleted stays `Undecided` and withholds completion
-  for ever; after a schema reset the incident's old domain (a UID range under
-  the old UIDVALIDITY, say) cannot be covered by any new proof at all. An empty
-  covered extent needs to be able to prove, and a re-minted domain needs a
-  rule for when a fresh complete walk supersedes it.
-- **Crossing reads a waiver from the entry map over a current incident's
-  policy, and a block overwrites a waiver.** `cross_waived_barriers`
-  (`crates/sync/src/cursor/ledger.rs`) accepts a same-key entry's waiver even
-  when the live incident is `Undecided` or `OperatorBlocked`, so a released or
-  blocked incident can still be crossed; the reverse mix (waived incident,
-  blocked entry) crosses and stores the entry's block. `DebtLedger::block`
-  overwrites `Waived` on both maps although a waiver is documented as the
-  terminal policy. The current incident should be authoritative for crossing,
-  and the conversion should carry the waiver that authorized it.
-- **A re-hit barrier marks the backfill state `OperatorBlocked` whatever its
-  policy.** `engine/backfill.rs` calls `scan.mark_operator_blocked` on every
-  `StopScopeWalk`, so an `Undecided` (never blocked, or released) incident is
-  reported to the UI as an operator block while retries stay enabled.
-- **A released barrier does not reschedule a finished deferred fusion.**
-  Deferred fusion treats a barrier's `NoCursor` as finished
-  (`engine/attach.rs`), and a resumed fusion publishes debt-only coverage even
-  on a clean finish, so a release reaches only the orchestrated backfill; a
-  fusion-owned scope gets no retry from it.
-- **Two `SyncControl`s over one ledger can split a departure's wake target.**
-  `SyncControl::new_with_publications` (`crates/sync/src/control.rs`) can wrap
-  one `PendingCoverage` in two controls with separate checkpoint watches; a
-  receiver subscribed under one wakes only that one, so a `pause` waiter on the
-  other sleeps. Crate-internal only (the engine shares clones of one control).
-  Candidate fix: bind the delivery gate to one canonical control when wiring
-  producer, writer and gate, and let `subscribe` inherit it.
-- **A numbered receiver that outlives the last `ChangeDelivery` Arc sweeps
-  nothing when it drops.** `ChangesReceiver::drop`
-  (`crates/sync/src/delivery/mod.rs`) upgrades a weak gate first, so a
-  standalone caller that drops the gate while keeping the receiver and the
-  control leaves a publication stamped for that receiver outstanding on the
-  surviving ledger. The engine closes delivery at detach; standalone teardown
-  has no defined path.
+- **Barrier proof still needs an empty-partition carrier and a successor
+  identity rule.** A clean empty backfill partition has no final data page to
+  carry its terminal proof (`backfill/runner.rs`). Carry its exact verified
+  extent through an acknowledgement even when it emitted zero items, so a
+  released incident can clear before the completion gate permits a sentinel.
+  Also define when a complete walk under a successor provider identity can
+  clear a retained incident over an incomparable old domain, such as a UID
+  range from the prior UIDVALIDITY. Preserve proof ordering and require
+  evidence that the old extent was superseded.
 
 ## Coverage gaps from the October 2026 hunt
 

@@ -1351,18 +1351,28 @@ fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
 /// same resource echoes it against the stored line (`start_is_echo`). The
 /// recurrence keys stay on the same wall clock, since the offset is constant.
 ///
-/// A tz-database name keeps its label even when the resource redefines it
-/// (`Etc/GMT-1`, or a single-offset `Europe/Oslo` block): the name has a
-/// meaning beyond the resource, the one an Outlook user reads in it. A create
-/// reads such a name by the tz database (`create_to_ical`), and a copied bound
-/// still carries the instant the resource gave it, so a copy whose bound the
-/// tz database would move is refused `ZONE_DEFINITION` rather than written.
-/// Agreement at the bounds proves nothing about later occurrences: a series
-/// anchored where both definitions agree is written under the tz database's
-/// rules, and an occurrence where the resource's definition differs moves.
-/// The create has only the name, not the source's definition, so it cannot
-/// tell that copy from a genuine one. A custom zone that changes offset keeps its label too: one
-/// offset would move half its occurrences.
+/// A tz-database name the resource redefines with one constant offset is
+/// handed out the same way unless the tz database keeps that offset from the
+/// bound onward (`tzdb_keeps_offset_from`). The label is an input to every
+/// reading of the event, not just a display name: a consumer expanding the
+/// rule under `Europe/Oslo`, and a create copying the series (which reads the
+/// name by the tz database, `create_to_ical`), would put the summer
+/// occurrences of a series the resource defines at a fixed `+0100` an hour
+/// from where the server puts them. An Outlook user expects the meetings at
+/// their scheduled times, so the exact offset wins over the name; the stored
+/// line keeps the TZID, and a patch echo of the offset keeps it
+/// (`start_is_echo`). The test is from the bound onward, not over all time,
+/// so a definition this crate wrote itself (a finite transition table, which
+/// reads as constant for `Asia/Kolkata`, whose tz-database history is not)
+/// keeps its label and a zone insertion does not see the bound change.
+///
+/// A tz-database name redefined with a definition that changes offset, and a
+/// custom zone that changes offset, keep their label: one offset would move
+/// half the occurrences. A create still refuses a copied
+/// bound the tz database would move (`ZONE_DEFINITION`), but agreement at the
+/// bounds proves nothing about later occurrences, so a copy of a series whose
+/// redefinition disagrees only later is written under the tz database's
+/// rules and those occurrences move.
 ///
 /// The time-range REPORT lane's guard judges the labelled form
 /// (`restore_resource_local_labels`), deferring to the server's match as for
@@ -1372,11 +1382,13 @@ fn resource_local_offset(time: &EventTime, zones: &vtimezone::Zones) -> Option<E
         return None;
     };
     let name = time.timezone().filter(|name| !name.is_empty())?;
-    if known_zone(Some(name)).is_some() {
-        return None;
-    }
     let offset = constant_offset(&zones.zone(name)?)?;
     let at = time.resolved_instant()?;
+    if let Some(tzdb) = known_zone(Some(name))
+        && tzdb_keeps_offset_from(&tzdb, offset, at)
+    {
+        return None;
+    }
     // A timestamp's display spells the offset `+HH:MM` but rounds a seconds
     // part to the minute, which would move the bound; `Offset`'s own display
     // keeps it (`+05:30:15`).
@@ -1388,6 +1400,18 @@ fn resource_local_offset(time: &EventTime, zones: &vtimezone::Zones) -> Option<E
     EventTime::parse(value, None)
         .ok()
         .filter(|parsed| parsed.instant() == Some(at))
+}
+
+/// Whether the tz database's `zone` is at `offset` at `at` and at every
+/// transition after it: a resource's constant redefinition of the name then
+/// means what the name means for this bound and everything a series anchored
+/// on it reaches. A transition that changes nothing (an abbreviation) does not
+/// count.
+fn tzdb_keeps_offset_from(zone: &TimeZone, offset: Offset, at: Timestamp) -> bool {
+    zone.to_offset(at) == offset
+        && zone
+            .following(at)
+            .all(|transition| transition.offset() == offset)
 }
 
 /// A projected bound with its TZID label canonicalised for the consumer
@@ -4438,13 +4462,14 @@ mod tests {
             "/cal/one.ics".to_string(),
             CalendarId("/cal/".to_string()),
             None,
-            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=W. Europe Standard Time:20260701T090000\r\nDTEND;TZID=W. Europe Standard Time:20260701T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=W. Europe Standard Time:20260701T090000\r\nDTEND;TZID=W. Europe Standard Time:20260701T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
+        // A fixed definition would read back as its offset
+        // (`resource_local_offset`); the Exchange rule form keeps the label.
         assert_eq!(stored.start.timezone(), Some("Europe/Berlin"));
-        // The fixed definition reads 09:00 as 08:00Z, not Berlin's 07:00Z.
         assert_eq!(
             stored.start.resolved_instant(),
-            Some("2026-07-01T08:00:00Z".parse().unwrap())
+            Some("2026-07-01T07:00:00Z".parse().unwrap())
         );
         let berlin = |value: &str| {
             EventTime::from_observed(value.to_string(), Some("Europe/Berlin".to_string()))
@@ -5340,39 +5365,89 @@ mod tests {
         }
     }
 
-    /// A create reads a tz-database name by the tz database. A bound copied
-    /// from a resource that redefines the name keeps the resource's instant,
-    /// so a create that would move it is refused rather than written.
+    /// A tz-database name the resource redefines with a constant offset the
+    /// tz database does not keep reads back as that offset, so the consumer's
+    /// own expansion and a copy put every occurrence where the server does:
+    /// a January series under a single-offset `Europe/Oslo` block keeps its
+    /// summer occurrences at 08:00Z, and an `Etc/GMT-1` redefined `+0200`
+    /// copies instead of being refused. A label-only bound still means the tz
+    /// database's zone.
     #[test]
-    fn a_copied_bound_under_a_redefined_tz_database_name_is_refused_on_create() {
-        let stored = parse_event(
+    fn a_constant_redefinition_of_a_tz_database_name_reads_as_its_offset() {
+        let oslo = parse_event(
             "/cal/one.ics".to_string(),
             CalendarId("/cal/".to_string()),
             None,
-            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Etc/GMT-1\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Etc/GMT-1:20260601T090000\r\nDTEND;TZID=Etc/GMT-1:20260601T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Oslo\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Oslo:20260105T090000\r\nDTEND;TZID=Europe/Oslo:20260105T100000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        assert_eq!(stored.start.timezone(), Some("Etc/GMT-1"));
         assert_eq!(
-            stored.start.resolved_instant(),
-            Some("2026-06-01T07:00:00Z".parse().unwrap())
+            oslo.start,
+            EventTime::parse("2026-01-05T09:00:00+01:00", None).unwrap()
+        );
+        assert!(!oslo.recurrence.incomplete);
+        let copy = EventCreate {
+            start: oslo.start.clone(),
+            end: oslo.end.clone().unwrap(),
+            recurrence: oslo.recurrence.clone(),
+            ..writable_create()
+        };
+        let body = super::create_to_ical(&copy, "u2").expect("copied");
+        assert!(!body.contains("Europe/Oslo"), "{body}");
+        let copied = parse_event(
+            "/cal/two.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &body,
+        );
+        assert_eq!(
+            copied.start.instant(),
+            Some("2026-01-05T08:00:00Z".parse().unwrap())
+        );
+
+        // The REPORT guard sees the stored label again.
+        let mut judged = vec![oslo.clone()];
+        restore_resource_local_labels(&mut judged);
+        assert_eq!(judged[0].start.timezone(), Some("Europe/Oslo"));
+
+        let gmt = parse_event(
+            "/cal/three.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Etc/GMT-1\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART;TZID=Etc/GMT-1:20260601T090000\r\nDTEND;TZID=Etc/GMT-1:20260601T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            gmt.start,
+            EventTime::parse("2026-06-01T09:00:00+02:00", None).unwrap()
         );
         let copy = EventCreate {
-            start: stored.start.clone(),
-            end: stored.end.clone().unwrap(),
+            start: gmt.start.clone(),
+            end: gmt.end.clone().unwrap(),
             ..writable_create()
         };
-        let refused = super::create_to_ical(&copy, "u2").expect_err("instant moves");
-        assert_eq!(refused.field, "start");
-        assert_eq!(refused.reason, ZONE_DEFINITION);
-
-        // The label alone means the tz database's zone.
+        super::create_to_ical(&copy, "u4").expect("copied");
         let relabelled = EventCreate {
-            start: stored.start.clone().without_resolution(),
-            end: stored.end.clone().unwrap().without_resolution(),
+            start: EventTime::from_observed(
+                "2026-06-01T09:00:00".to_string(),
+                Some("Etc/GMT-1".to_string()),
+            ),
+            end: EventTime::from_observed(
+                "2026-06-01T10:00:00".to_string(),
+                Some("Etc/GMT-1".to_string()),
+            ),
             ..writable_create()
         };
-        let body = super::create_to_ical(&relabelled, "u3").expect("label only");
+        let body = super::create_to_ical(&relabelled, "u5").expect("label only");
         assert!(body.contains("TZOFFSETTO:+0100"), "{body}");
+
+        // A constant definition the tz database keeps from the bound onward
+        // (Kolkata's history is not constant, its present is) keeps the label.
+        let kolkata = parse_event(
+            "/cal/four.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Asia/Kolkata\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u6\r\nDTSTART;TZID=Asia/Kolkata:20260601T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(kolkata.start.timezone(), Some("Asia/Kolkata"));
     }
 
     /// A parameter the projection does not keep - an `X-` one, a second

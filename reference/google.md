@@ -2476,6 +2476,20 @@ PATCH then goes under the snapshot's etag); only where the stored start was
 itself on the pattern, so a series already held off it is not refused for it.
 An Outlook user moving a series onto another weekday restates the pattern.
 
+Before that pattern check, a start moved with no recurrence edit is refused
+`Unsupported` while the event's own stored array keeps a value keyed on the
+old clock: an RDATE or EXDATE line, a rule with an `UNTIL` (or one that does
+not parse), or a line the crate cannot model
+(`refuse_start_move_over_clock_keys`). A daily 09:00 series moved to 10:00
+would keep a 09:00 exclusion naming no meeting, so a cancelled meeting comes
+back, and a 09:00 cutoff would drop the last meeting. Shifting the keys by the
+move's delta is a guess (DST, week shifts), as JMAP and CalDAV rule, so the
+caller restates the recurrence with the move. A start naming the stored one is
+no move (`same_start`): an exact echo, the same DATE, or the same instant
+under the same named zone; a zone change is a move even at one instant, and a
+date-time with no named zone matches only its exact echo. `COUNT` keeps no
+key. An instance's array is empty, so its series' dates never veto it.
+
 A create or `Set` rule's `UNTIL` goes through the same conversion a `Rule`
 edit's does (below): a form the start's clock cannot hold exactly is
 `Unsupported`, a zoned local cutoff is written in UTC. A startless `Set`

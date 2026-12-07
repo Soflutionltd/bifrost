@@ -824,21 +824,20 @@ had just quarantined three scopes. A warning stream makes no completeness
 claim; a queryable lane named after the data would.
 If every requested scope of a registered push subscription vanished,
 the record is dropped rather than widened to all discovered scopes; its
-old handle is explicitly unsubscribed before the swap. All old-handle
-push teardowns must succeed before the replacement is installed, so an
-account that retains failed server-side DELETE state (Graph) remains
-live and retryable instead of being closed with an orphaned subscription.
-The abort is kept on purpose: it buys one retry against the still-installed
-old account, which is the only place a provider's retained delete state
-lives. It is made cheap instead. The teardown pass never stops at a
-refusal; it tries every old handle and flags every refusing one
-(`teardown_unconfirmed`), so the retry meets no first-time failure and a
-reopen costs at most one aborted attempt however many subscriptions the
-consumer holds (the account-wide budget is three attempts).
+old handle is explicitly unsubscribed before the swap. The pass buys one
+retry on the issuing account for a first live-handle refusal without a
+pending wait. It tries the other handles before it aborts and records each
+failure, so the retry can carry the remaining handles. A refusal with a
+pending wait keeps its deadline on the handle. If the replacement commits,
+the old handle crosses as an owned orphan, while any recreated coverage
+carries the consumer's intent. On abort for another reason the old row
+keeps its desire. Later reopens and the orphan timer skip that handle
+until the deadline. An enterprise user expects mail to reconnect while
+old push delivery is being cleaned up.
 The pass is bounded by ONE close-budget deadline (`detach_timeout`), as the
 replacement unwind is, since it runs under the reopen lock. Only a `Live`
-row blocks the swap: one whose delete is refused, times out or panics becomes
-`LiveTeardownFailed`, one the deadline leaves untried becomes
+row can block the swap: one whose delete is refused without a pending hold,
+times out or panics becomes `LiveTeardownFailed`, one the deadline leaves untried becomes
 `LiveTeardownDeferred`, both stay `desired`, and the attempt aborts with the
 provider's refusal, or `PushTeardownUnconfirmed` when no refusal explains
 it. Every other row that fails or goes untried is carried as an orphan, so a
@@ -1539,6 +1538,13 @@ Pinned by
 `a_refused_restart_delete_keeps_the_condemned_cursor_unresumable_across_a_detach`,
 `a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation` and
 `a_restart_whose_mark_release_is_refused_reports_failure`.
+
+A restart refused while the debt ledger is unavailable still fences the
+scope's publications before answering. A late acknowledgement from the
+condemned walk cannot restore its cursor once the store recovers. Retired
+publication debt and any backfill purge owed for a recorded loss are held
+by the writer until it can merge them into the ledger. Pinned by
+`a_restart_refused_by_an_unloaded_ledger_fences_its_walk`.
 
 `reset_scope_for_restart` and `reset_scope_for_disable` preserve backfill;
 `reset_scope_for_deletion` deletes it. `reset_account_for_schema_recovery`
@@ -3029,13 +3035,12 @@ multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
 and `with_capacities` build the channel inside the gate, so no raw sender
 exists outside it; a caller that needs the ring kept open holds an `observe`
 receiver. Attach passes `changes_capacity` to both capacities and keeps its
-sentinel from `observe`. A numbered receiver comes from `subscribe(control)`, which takes
-its coverage ledger from the control's own publication ledger, so a departure
-always wakes the control whose ledger it sweeps; there is no control-less
-numbered subscription, whose departure could leave a `pause` or
-`checkpoint_now` waiter asleep. The receiver holds the control weak, so an
-idle receiver kept after every other owner is gone does not hold the
-control's watches open. Status
+sentinel from `observe`. A numbered receiver comes from `subscribe(control)`,
+which takes the control's publication ledger and retains it. When a departure
+retires publications, the ledger wakes every `pause` or `checkpoint_now` waiter
+over it. Each control rechecks its own generation and activity and reports
+its own durable checkpoint snapshot. The receiver has no control handle, so
+it lets control watches close when their last owner goes away. Status
 publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses data events, including checkpoint-free pages. Observers subscribe through `observe`.
 
 `PagePublisher` supplies each inventory walk with required delivery, control,
@@ -3274,11 +3279,14 @@ stamped or swept, but one that expects an acknowledgement still goes through
 the gate (the fenced send), which takes the same lock only to answer
 whether a numbered receiver was live at the send; only events nobody
 acknowledges - warnings, terminations, barrier pages - use `publish_unacked`.
-The receiver holds a weak handle to the gate,
-so a receiver retained across `detach` sees `Closed` rather than keeping the
-sender alive itself. The acknowledgeability question cannot be answered by the
-ledger alone, because `claim_checkpoint` falls back to the publication receipt
-by design so acknowledgements can replay after a writer restart.
+The receiver holds a weak handle to the gate, so it can drain buffered events
+and reach `Closed` after the last gate owner drops. With the gate gone, sends
+and subscriptions have ended, and the receiver unregisters and sweeps under
+the retained ledger's lock alone. A standalone consumer that drops its reader
+still leaves unreachable pages recorded for retry. The acknowledgeability
+question cannot be answered by the ledger alone, because `claim_checkpoint`
+falls back to the publication receipt by design so acknowledgements can replay
+after a writer restart.
 
 **A producer registers under the fence its walk began with.** A parked page
 has no publication id yet, so acknowledgement fences alone cannot revoke it.
@@ -3349,10 +3357,8 @@ begins (`ChangeDelivery::begin_teardown`, which sets the ledger's flag under
 the delivery lock so a sweep already admitted finishes recording its loss and
 its discard request first), so a receiver dropped anywhere in
 the teardown window - during the discard drain, after it, or after `detach`
-returns - records no loss and requests no discard; before the flag, the two
-halves of that window already had one outcome (a request the departed writer
-could not act on, or no sweep at all because the receiver's weak handle no
-longer upgrades), and the flag makes the whole window behave like its end.
+returns - records no loss and requests no discard. This also holds when the
+receiver outlives the gate and unregisters directly through the ledger.
 Only the sweep goes inert: the same departure still disturbs every open
 establishment window, because a replacement acknowledging past a fusion
 prefix only the departed receiver held must stay refused. What the departing
@@ -3970,8 +3976,9 @@ anything: a handle whose delete timed out or panicked, and on the unwind every
 handle the deadline left untried, is retained as an orphan for the timer (or,
 once detach has sealed the registry, counted as stranded for the departure to
 report unconfirmed). The old-handle delete pass before the cutover shares one
-close-budget deadline the same way, but it keeps every live row's desire
-rather than orphaning it; see the reopen teardown contract above.
+close-budget deadline the same way. It preserves desire until cutover and
+carries pending DELETE holds with the orphaned handles; see the reopen
+teardown contract above.
 
 The consumer can later call
 `SyncEngine::unsubscribe_push(account)` to walk the handles back
@@ -4048,9 +4055,11 @@ the account repair allowance. No push refusal is re-recorded into repair
 pacing: an aborting RECREATE fault paces the next attempt by the deadline the
 ask task anchored, never by its hint resolved again, and the ask task already
 wrote its holds into the throttle bucket, where
-account-wide and shared-budget keys still pace the work that spends them. An
-old-side teardown DELETE refusal still feeds pacing. Pinned by
-`a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_after_it`.
+account-wide and shared-budget keys still pace the work that spends them.
+Old-side DELETE refusals likewise record shared holds at the call and keep
+pending retry deadlines with the affected handles, outside repair pacing.
+Pinned by `a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_after_it`
+and `a_held_old_delete_is_carried_without_spending_repair_allowance`.
 
 The reopen then asks, best effort, for the rest of the intent: an `Err` there
 is logged, never fails the reopen, and the scopes stay polled and are asked
@@ -4064,7 +4073,13 @@ holding the slot may be an earlier generation's re-admission, whose task this
 cutover retires. It asks again no earlier than the hold (a 30 s backoff when
 none was named), through the same admission as every engine ask. An ask it
 stopped waiting for is waited out, off the lock, before the next round, so a
-late refusal's operation-local hold is honoured too. Every engine ask checks
+late refusal's operation-local hold is honoured too. A timed-out reopen
+ask sends its own operation-local deadline to the batch that inherits it
+at cutover. The batch waits off the reopen lock for the answer timing and
+uses the later of that deadline and its initial backoff. The guard still
+owns the answer and deletes any late handle. Shared holds are read through
+normal admission; the timing signal belongs to this request and expires
+with its generation or attachment. Every engine ask checks
 the registry seal at the last moment before the provider call, since detach
 seals without the reopen lock its caller holds. Each round runs under the reopen lock with a sync activity
 held, rechecks detach and the installed generation there, and re-reads its
@@ -4074,8 +4089,7 @@ coverage goes first and alone. An answer registers its handle and settles the
 owed scopes asked, accepted or refused, as a reopen's answered RECREATE does;
 it writes no intent. `Held` waits the remainder; a busy slot, an unanswered ask
 or a retryable fault backs off (30 s doubling to 30 min, never earlier than a
-hold the answer named; an operation-local hold on a reopen ask's late answer,
-which nobody waited on, does not reach it); a
+hold the answer named); a
 terminal fault leaves that batch's scopes to the next reopen and moves to the
 next batch; a directive, a newer generation or detach ends the task. An enterprise
 user whose live updates paused behind a server's "not now" expects them back
@@ -4426,30 +4440,55 @@ restart budget and could pause the account) nor spends a walk. A restaged
 reader wait remains for a walk whose purge failed or a scope another path
 left cursorless. Pinned by `a_reattach_stages_a_walk_that_reached_no_reader`.
 
-**A schema clear takes the parked obligations it serves.** On the path that
-actually clears, `handle_schema_incompatible` takes every `DeferredScopeRepairs`
-entry of the current incarnation (or of none) into its owed set as
-establishment only, revoking their queued wakes. Left parked, a pre-clear
-`Restart` would replay its reset after the clear re-established the scope. An
-exhausted clear hands them to the parked schema reset with the rest of its
-owed set; purge records stay until a clear commits. Every recovery follow-up is
-parked while the dispatch still holds the reopen lock, so nothing parks behind
-the take. A taken reader wait is walked once after the clear and parks for a
-reader again if it still reaches nobody. Pinned by
-`a_schema_clear_absorbs_a_parked_restart`.
+**A schema clear takes the parked obligations it serves.** Once its clear
+commits, and before it establishes anything, `handle_schema_incompatible`
+takes every `DeferredScopeRepairs` entry of the current incarnation (or of
+none) into its owed set as establishment only, revoking their queued wakes.
+Left parked, a pre-clear `Restart` would replay its reset after the clear
+re-established the scope. The take happens at commit, not before the clear
+runs: an exhausted clear leaves every entry in the scope table with its own
+binding and wake, and its parked reset's owed map holds only the registry's
+scopes and the dispatch's own, so a reattach that discards that map (an
+observation of one incarnation) loses no obligation bound to none. The reopen
+lock is held from before the clear through the take, so no wake claims an
+entry in between. A taken reader wait is walked once after the clear and parks
+for a reader again if it still reaches nobody. Pinned by
+`a_schema_clear_absorbs_a_parked_restart` and
+`an_exhausted_schema_clear_leaves_parked_obligations_in_the_scope_table`.
 
 A parked scope wake that reaches the listener while a clear is still pending
 for the installed incarnation (its `SchemaReset` wake not yet dispatched, as
 after a pause both waited out) yields to it: the `ParkedRepair` arm does not
-claim the entry but re-arms it behind a fresh `Run` wake, which queues behind
-the reset's, and the clear then takes it as above. Establishing first would
-show the old row until the clear re-walked the folder. The entry is not joined
-to the clear's owed map (`DeferredSchemaReset::adopt`), because that map is an
-observation of one incarnation and a reattach discards it; left in the scope
-table, the obligation keeps its own incarnation binding. A wake of a replaced
-incarnation is not yielded; its claim declines it. Pinned by
-`a_parked_scope_wake_yields_to_a_pending_schema_clear`. The one-shot
-`EstablishIfAbsent` and `ScopeCreated` arms do not yield.
+claim the entry but re-arms it behind a fresh `Run` wake, and the clear then
+takes it as above. The reset's task is armed whenever a clear is pending, and
+once its wake is queued no re-armed wake overtakes it, so the clear runs first
+eventually; a re-arm may reach the queue first more than once before that.
+Establishing first would show the old row until the clear re-walked the
+folder. The entry is not joined to the clear's owed map
+(`DeferredSchemaReset::adopt`), because that map is an observation of one
+incarnation and a reattach discards it; left in the scope table, the
+obligation keeps its own incarnation binding. A wake of a replaced incarnation
+is not yielded; its claim declines it. Pinned by
+`a_parked_scope_wake_yields_to_a_pending_schema_clear`.
+
+The one-shot establishments yield the same way, in the bodies they all funnel
+through: `establish_if_absent` (a provider `ScopeCreated`, both discovery
+revalidation establishments, a recorded `EstablishIfAbsent` `Restart`) and
+`establish_without_reset` (a recorded `Resume` or `AfterSchemaReset`) check
+for a pending clear after their absence, epoch and deletion checks and decline
+exactly as they decline a pause: a `Restart` records its condemnation under
+the scope's establishment owner and parks, a non-`Restart` hands back
+`ParkScope`, and the parking keeps the binding a pause decline gets (the
+request's incarnation for a recorded obligation, none for `ScopeCreated` and
+revalidation). The clear's own post-commit establishment never meets the
+check, since the commit has already ended the pending clear. A superseded
+walk's handoff still joins the clear's owed map through `adopt` before it
+reaches these bodies. Guarantee limits: a yielded obligation that the clear
+takes and then re-parks on a deferral is bound to the current incarnation, as
+any cursorless establishment's first deferral is; and an `EstablishIfAbsent`
+`Restart` queued before a clear and dispatched after its commit still resets
+(it carries no clear era). Pinned by
+`one_shot_establishments_yield_to_a_pending_schema_clear`.
 
 Two entry points sit one layer apart and their names read as near
 anagrams of each other, so it is worth naming the difference:
@@ -5564,12 +5603,15 @@ persist to and nothing to retry against.
 
 At a barrier hit, both inventory front ends ask the account writer whether
 EVERY barrier in that report is waived. The writer decides against its current
-ledger, not a walk-start snapshot, so a waiver or block racing the walk is
-ordered by the single writer. An all-waived report is atomically converted from
-barrier incidents into unresolved waived ledger entries and persisted before
-the writer authorizes the crossing. One unknown or unwaived key stops the whole
-report. A crossed barrier is accepted loss, never proof, and the scope may then
-reach its completion sentinel.
+ledger, so a waiver or block racing the walk is ordered by the single writer.
+The live incident owns crossing permission and supplies the waiver's operator
+and timestamp. A retained entry supplies permission only after the incident is
+gone, which allows cumulative reports to repeat an already accepted crossing.
+An all-waived report is atomically converted into unresolved waived ledger
+entries and persisted before the writer authorizes the crossing. One unknown or
+unwaived key stops the whole report. A crossed barrier is accepted loss, never
+proof, and the scope may then reach its completion sentinel. Blocking preserves
+waivers on both records because an operator's accepted loss is terminal.
 
 **A replaced walk records and crosses nothing.** `RecordBarrier` and
 `CrossWaivedBarriers` ride no publication, so they carry the walk's own
@@ -5619,13 +5661,24 @@ it is a budget decision, not a re-observation.
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once
 per scan candidate and, when blocked, records the park through
-`BackfillScan::record_attempt` exactly as a failed walk would. That is
-deliberate. The check is cheap but it runs on the single account writer that
+`BackfillScan::record_barrier_wait`, which sets the operator-blocked state
+and advances the same retry schedule as a failed walk. A re-hit also requires
+the writer to confirm the block before the orchestrator projects
+`OperatorBlocked`. Users should see a retry for an undecided barrier and
+an operator block only when one is in effect. The check runs on the single
+account writer that
 also owns every durable mutation, and the rescan tick is one second: without
 recording the park, a blocked scope's retry deadline stays in the past and it
 re-asks the writer every second for as long as the block stands. Recording it
 puts the query on the same 5s-doubling-to-5min ramp, and a later waiver or
 release lets the scope walk on the next elapsed tick.
+
+Deferred fusion keeps a cursorless scope with a recorded barrier queued on its
+own retry backoff. An operator-blocked incident parks provider work. Release
+or waiver makes the scope eligible on its next attempt, with no detach
+required. After rereading the durable lane, a walk that owes re-observation
+starts from the beginning so its acknowledged terminal coverage can prove the
+region. A resumed suffix alone cannot prove the missing prefix.
 
 `bifrost-graph` reports its id-less-value case as `CheckpointBarrier`. The only
 token at page granularity is a continuation of that delta session, dead as soon
@@ -8767,16 +8820,15 @@ writer departure during that diagnostic wait is ordinary teardown.
 
 `PendingCoverage` owns the single live numbered-receiver set. `ChangeDelivery`
 queries it for subscriber admission and departure sweeps. The delivery lock
-keeps the numbered queue handles in step with that membership. `subscribe` requires an `Arc<PendingCoverage>`; the first
-numbered subscription binds the ledger and later subscriptions must use that
-same Arc. A `control` passed alongside must publish to that same ledger; one
-over another ledger is refused before binding. Departure wakes must reach the
-same control that waits on the receiver's ledger. Unnumbered observers remain available through `observe`. The delivery
-lock still orders subscribe, send/stamp and departure, with delivery-to-coverage
-lock order. Receivers retain a weak delivery handle so they cannot keep the
-broadcast sender alive after detach; the ledger retains only the bound gate's
-weak identity, kept after the gate departs so no second gate can reuse its
-receiver numbers.
+keeps the numbered queue handles in step with that membership. `subscribe`
+takes a control and derives its ledger. The first numbered subscription binds
+the ledger if no producer has bound it yet, and later subscriptions must
+use the same Arc. The ledger supplies the departure wake for every control
+waiting on it. Unnumbered observers remain available through `observe`. The
+delivery lock orders subscribe, send/stamp and departure while the gate
+lives, with delivery-to-coverage lock order. The ledger retains the gate's
+weak identity after the gate departs, so no second gate can reuse its receiver
+numbers.
 
 
 ## Resume ownership and explicit internal phases
@@ -9082,10 +9134,9 @@ Cursor and backfill inspection contracts:
   at a time. Open-page chunks are at least one page; `MoreBeyond` at
   `u32::MAX` ends the pass with the scope pending because no representable
   next window proves exhaustion.
-- Re-recording a barrier inherits a retained entry's operator decision.
-  Crossing also preserves the retained decision when restoring an older
-  snapshot that contains both forms of the key. The operator's accepted loss
-  must not silently revert to automatic debt on the next walk.
+- A newly recorded barrier inherits a retained entry's operator decision.
+  If a snapshot contains both forms of the key, crossing uses the
+  incident's decision and preserves its waiver in the resulting entry.
 - `BackfillBound::clone` shares account capacity and warning state. It stores
   no admission. Each `admit` returns an independent `BackfillAdmission` owner,
   consumed by `BackfillRunner::run_partition`; its permit follows the future

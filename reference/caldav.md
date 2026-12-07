@@ -727,18 +727,27 @@ its scope and action.
   so a copy created from the read-back fields would otherwise carry a bare
   definition no reader can place; an Outlook user copying the meeting
   expects it at the same times on the same days. A tz-database name the
-  resource redefines, and a custom zone that changes offset, keep their
-  label: the tz-database name means what an Outlook user reads in it. A
-  create reads such a name by the tz database, and a copied bound still
-  carries the instant the resource gave it, so a copy whose bound the tz
-  database would move (`Etc/GMT-1` redefined as `+0200`) is refused
-  `ZONE_DEFINITION`. A copied series anchored where both definitions agree
-  (a January start under a single-offset `Europe/Oslo` block) is written
-  under the tz database's rules, and its summer occurrences move: the create
-  has the name, not the source's definition, so it cannot tell that copy from
-  a genuine Oslo series. The REPORT lane's range
-  guard judges the labelled form (`restore_resource_local_labels`), so it
-  still defers to the server's match. A patch judges echoes and kept-start recurrence against the stored
+  resource redefines with one constant offset reads back the same way unless
+  the tz database keeps that offset from the bound onward: `Etc/GMT-1`
+  redefined as `+0200`, or a single-offset `Europe/Oslo` block, reads as
+  `+02:00` / `+01:00`. The label is an input to every reading of the event,
+  so under `Europe/Oslo` a consumer expanding the rule, and a create copying
+  it (which reads the name by the tz database), would put a January series'
+  summer occurrences an hour from where the server puts them; an Outlook user
+  expects the meetings at their scheduled times, so the exact offset wins
+  over the name. "From the bound onward" keeps the label on a constant
+  definition the tz database agrees with for everything the bound reaches,
+  such as the finite table this crate writes for `Asia/Kolkata`. A
+  tz-database name redefined with an offset-changing definition, and a
+  custom zone that changes offset, keep their label, since no one offset
+  means them. A create reads such a name by the tz database, and a copied
+  bound still carries the instant the resource gave it, so a copy whose
+  bound the tz database would move is refused `ZONE_DEFINITION`; a copied
+  series whose bounds agree but whose later occurrences the definitions
+  place differently is written under the tz database's rules and those
+  occurrences move. The REPORT lane's range guard judges the labelled form
+  (`restore_resource_local_labels`), so it still defers to the server's
+  match. A patch judges echoes and kept-start recurrence against the stored
   `DTSTART` line, not this projection, so a same-instant UTC restatement is
   written rather than taken for an echo.
   A supplied local DATE-TIME `UNTIL` beside a timed start with a fixed TZID

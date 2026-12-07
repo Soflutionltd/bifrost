@@ -3148,6 +3148,27 @@ async fn a_restart_refused_by_an_unloaded_ledger_latches_its_condemnation() {
     task.await.expect("writer drained");
 }
 
+#[tokio::test]
+async fn a_restart_refused_by_an_unloaded_ledger_fences_its_walk() {
+    use std::sync::atomic::Ordering;
+
+    let store = seeded_store().await;
+    let scope = email_scope();
+    let coverage = Arc::new(PendingCoverage::new());
+    let old_fence = coverage.scope_fence(&scope);
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    assert!(writer.reset_scope_for_restart(scope.clone()).await.is_err());
+    assert_ne!(
+        coverage.scope_fence(&scope),
+        old_fence,
+        "the condemned walk loses publication authority even while the ledger is unavailable"
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
 /// A restart whose delete lands but whose release write is refused answers
 /// `Err`: the row is gone, but the lane is not usable until the mark is
 /// released, and the restart's retry owner must stay armed until it is.

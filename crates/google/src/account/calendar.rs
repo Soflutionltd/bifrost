@@ -543,6 +543,7 @@ fn prepare_snapshot_patch(
     } else if let Some(start) = &patch.start
         && !patch.changes_recurrence()
     {
+        refuse_start_move_over_clock_keys(current, wire)?;
         refuse_start_off_kept_rule(current, start, &stored_start())?;
     }
     // A cutoff before the series start is the caller's contradiction on
@@ -2330,6 +2331,61 @@ fn rule_misses_start(rule: &bifrost_types::calendar::RecurrenceRule, start: &Eve
         _ => start.local_datetime(),
     };
     wall.and_then(|wall| rule.admits_start(wall, start.is_all_day())) == Some(false)
+}
+
+/// Refuse a series start move that keeps values written on the old clock:
+/// RDATE / EXDATE lines, a rule `UNTIL`, or a line the crate cannot model.
+/// A daily 09:00 series moved to 10:00 would keep a 09:00 exclusion naming no
+/// meeting, so a meeting the Outlook user cancelled comes back, and a 09:00
+/// cutoff would drop the last 10:00 meeting. Shifting every key by the move's
+/// delta is a guess (DST, week shifts), as JMAP and CalDAV rule too, so the
+/// move is refused `Unsupported` and the caller restates the recurrence with
+/// it. Judged on the array of the event being patched: an instance has none,
+/// so a one-meeting edit is never vetoed by its series' dates. A start that
+/// names the stored one (`same_start`) is no move.
+fn refuse_start_move_over_clock_keys(
+    current: &GoogleEvent,
+    wire: &GoogleEventPatch,
+) -> Result<(), AccountError> {
+    let (Some(written), Some(stored)) = (wire.start.as_ref(), current.start.as_ref()) else {
+        return Ok(());
+    };
+    if same_start(written, stored) {
+        return Ok(());
+    }
+    let keyed = recurrence::StoredLines::parse(current.recurrence.as_deref())
+        .map_or(true, |lines| lines.holds_clock_keys());
+    if keyed {
+        return Err(unsupported_event_update(
+            "Google series start moves cannot keep recurrence dates or an UNTIL written on the old start's clock; send the recurrence with the move",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a written start names the stored one on the same series clock:
+/// an exact echo; two valid DATE values on one day (Google gives an all-day
+/// zone no meaning); or two date-times under one named zone resolving to the
+/// same instant. A date-time with no named zone keys recurrence on its own
+/// offset, so only an exact echo matches it; a zone change is a move even at
+/// the same instant, since later occurrences shift across DST.
+fn same_start(written: &GoogleEventTime, stored: &GoogleEventTime) -> bool {
+    let zone = |time: &GoogleEventTime| time.time_zone.clone().filter(|zone| !zone.is_empty());
+    if written.date == stored.date
+        && written.date_time == stored.date_time
+        && zone(written) == zone(stored)
+    {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (wire_date(written), wire_date(stored)) {
+        return a == b;
+    }
+    if written.date.is_some() || stored.date.is_some() {
+        return false;
+    }
+    zone(written).is_some()
+        && zone(written) == zone(stored)
+        && wire_instant(written).is_some_and(|at| wire_instant(stored) == Some(at))
 }
 
 /// Refuse a start moved under the kept rule onto a date the rule does not
@@ -5872,6 +5928,97 @@ mod tests {
         )
         .await
         .expect("the next Monday");
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A start move over values keyed on the old clock is refused before
+    /// any write; the same start echoed in another spelling, or a move over
+    /// a bare rule, is written.
+    #[tokio::test]
+    async fn a_start_move_over_old_clock_keys_is_refused() {
+        let snapshot = |line: &str| {
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "start": {"dateTime": "2026-06-01T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "end": {"dateTime": "2026-06-01T10:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "recurrence": ["RRULE:FREQ=DAILY", line],
+                }),
+            )
+        };
+        let at = |start: &str, end: &str| EventPatch {
+            start: Some(EventTime::from_observed(
+                start,
+                Some("Europe/Oslo".to_string()),
+            )),
+            end: Some(EventTime::from_observed(
+                end,
+                Some("Europe/Oslo".to_string()),
+            )),
+            ..EventPatch::default()
+        };
+        let moved = || at("2026-06-01T10:00:00+02:00", "2026-06-01T11:00:00+02:00");
+        for line in [
+            "EXDATE;TZID=Europe/Oslo:20260603T090000",
+            "RDATE;TZID=Europe/Oslo:20260610T090000",
+        ] {
+            let (client, script) = scripted_client(vec![snapshot(line)]);
+            let error = update(client, EventId(join_event_id("primary", "series")), moved())
+                .await
+                .expect_err("a 10:00 move keeps a 09:00 key");
+            assert!(
+                matches!(error.kind(), AccountErrorKind::Unsupported(_)),
+                "{error:?}"
+            );
+            assert_eq!(script.requests().len(), 1, "only the snapshot read");
+        }
+
+        let until = canned_json(
+            StatusCode::OK,
+            json!({
+                "etag": "\"v1\"",
+                "start": {"dateTime": "2026-06-01T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                "end": {"dateTime": "2026-06-01T10:00:00+02:00", "timeZone": "Europe/Oslo"},
+                "recurrence": ["RRULE:FREQ=DAILY;UNTIL=20260605T070000Z"],
+            }),
+        );
+        let (client, _) = scripted_client(vec![until]);
+        let error = update(client, EventId(join_event_id("primary", "series")), moved())
+            .await
+            .expect_err("a 09:00 cutoff would drop the last 10:00 meeting");
+        assert!(
+            matches!(error.kind(), AccountErrorKind::Unsupported(_)),
+            "{error:?}"
+        );
+
+        // The stored start in UTC spelling under the same zone is no move.
+        let (client, script) = scripted_client(vec![
+            snapshot("EXDATE;TZID=Europe/Oslo:20260603T090000"),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        update(
+            client,
+            EventId(join_event_id("primary", "series")),
+            at("2026-06-01T07:00:00Z", "2026-06-01T08:00:00Z"),
+        )
+        .await
+        .expect("an echoed start");
+        assert_eq!(script.requests().len(), 2);
+
+        let bare = canned_json(
+            StatusCode::OK,
+            json!({
+                "etag": "\"v1\"",
+                "start": {"dateTime": "2026-06-01T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                "end": {"dateTime": "2026-06-01T10:00:00+02:00", "timeZone": "Europe/Oslo"},
+                "recurrence": ["RRULE:FREQ=DAILY;COUNT=5"],
+            }),
+        );
+        let (client, script) = scripted_client(vec![bare, canned_json(StatusCode::OK, json!({}))]);
+        update(client, EventId(join_event_id("primary", "series")), moved())
+            .await
+            .expect("nothing keyed on the old clock");
         assert_eq!(script.requests().len(), 2);
     }
 

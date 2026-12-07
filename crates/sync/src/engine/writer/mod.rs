@@ -584,6 +584,24 @@ impl Writer {
         } = &request
         {
             self.latched_restarts.insert(scope.clone());
+            // Condemn the walk before answering the refusal. A late ack must
+            // not put its position back when the store recovers.
+            self.control.forget_lanes_durable(scope, true, false);
+            let debt = self.coverage.invalidate_scope(scope);
+            self.pending_debt.extend(
+                debt.reports
+                    .into_iter()
+                    .map(|stamped| (stamped.report, stamped.generation)),
+            );
+            if reset::take_reset_backfill_loss(
+                &self.coverage,
+                &self.control,
+                &mut self.backfill_permits,
+                scope,
+            ) {
+                self.latched_purges
+                    .insert((scope.clone(), PurgeLane::Backfill));
+            }
         }
         if let WriterRequest::ReattachAbort { attempt, .. } = &request {
             self.provisional.pending_aborts.insert(*attempt);
