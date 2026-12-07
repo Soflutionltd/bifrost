@@ -2360,6 +2360,8 @@ pub use bifrost_net_core::retry_after::{parse_retry_after_hint, retry_after_hint
 
 #[cfg(test)]
 mod tests {
+    mod telemetry;
+
     use super::*;
     use crate::auth::StaticTokenSource;
     use crate::config::NetConfig;

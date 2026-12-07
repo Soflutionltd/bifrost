@@ -44,6 +44,8 @@ sha2 = { workspace = true }
 # `SyncEngine::attach`. The test only mints factories and the
 # never-polled future; no network round-trip runs.
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 # Exercise the HTTP hold projection and net bandwidth re-exports in tests.
 bifrost-net = { path = "../net" }
 async-stream = { workspace = true }

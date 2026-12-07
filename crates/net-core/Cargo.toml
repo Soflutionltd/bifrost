@@ -36,4 +36,6 @@ zeroize = { workspace = true }
 metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "io-util"] }

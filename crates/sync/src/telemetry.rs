@@ -102,3 +102,66 @@ pub(crate) fn mutation_outcome(outcome: &'static str) {
     #[cfg(not(feature = "metrics"))]
     let _ = outcome;
 }
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use super::*;
+    use crate::{InvalidationSink as _, SinkPush, WatchEvent};
+    use bifrost_types::{CursorScope, FolderId, HintPayload, MembershipScope};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::{CompositeKey, MetricKind};
+
+    #[test]
+    fn engine_telemetry_counters_record_only_bounded_labels() {
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            push_intake(&crate::SinkPush::Accepted);
+            push_intake(&crate::SinkPush::Accepted);
+            push_intake(&crate::SinkPush::Refused(crate::WatchEvent::Disconnected));
+            let sink = crate::push::InvalidationSinkInner::new();
+            assert!(matches!(
+                sink.push(AccountId("metric-test".into()), WatchEvent::Disconnected),
+                SinkPush::NotAttached
+            ));
+            let ingress = sink.new_ingress(1);
+            ingress.invalidate(&HintPayload::SpecificCursorScope(CursorScope::Account));
+            ingress.invalidate(&HintPayload::SpecificMembership(MembershipScope::Folder(
+                FolderId("second-hint".into()),
+            )));
+            stream_failure("retry");
+            reopened("installed");
+            reopened("not_installed");
+            mutation_outcome("applied");
+        });
+
+        let actual: std::collections::HashMap<_, _> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, _, _, value)| (key, value))
+            .collect();
+        type Counter = (&'static str, &'static [(&'static str, &'static str)], u64);
+        let series: &[Counter] = &[
+            ("push_intake", &[("outcome", "accepted")], 2),
+            ("push_intake", &[("outcome", "refused")], 1),
+            ("push_intake", &[("outcome", "not_attached")], 1),
+            ("push_dropped", &[], 1),
+            ("stream_failures", &[("recovery", "retry")], 1),
+            ("reopens", &[("outcome", "installed")], 1),
+            ("reopens", &[("outcome", "not_installed")], 1),
+            ("mutation_outcomes", &[("outcome", "applied")], 1),
+        ];
+        let expected = series
+            .iter()
+            .map(|(name, labels, count)| {
+                let key = metrics::Key::from_parts(format!("bifrost_sync_{name}_total"), *labels);
+                (
+                    CompositeKey::new(MetricKind::Counter, key),
+                    DebugValue::Counter(*count),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}

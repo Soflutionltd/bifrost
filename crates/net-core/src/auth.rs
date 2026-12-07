@@ -1103,6 +1103,8 @@ impl Waiter {
 
 #[cfg(test)]
 mod tests {
+    mod telemetry;
+
     use super::*;
     use bytes::Bytes;
     use http::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
