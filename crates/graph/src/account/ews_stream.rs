@@ -8,6 +8,7 @@ use bifrost_types::{
 };
 use futures::StreamExt;
 
+use crate::ews::single_result::{SingleResultOp, interpret_single_result};
 #[cfg(test)]
 use crate::ews::streaming::{
     EwsStreamingEventType, find_frame_end, find_frame_start, local_name,
@@ -16,7 +17,6 @@ use crate::ews::streaming::{
 use crate::ews::streaming::{
     EwsStreamingNotification, StreamingFrameDecoder, build_get_streaming_events_request,
     build_subscribe_request, build_unsubscribe_request, notifications_from_streaming_frame,
-    parse_subscribe_response,
 };
 use crate::ews::{EwsClient, EwsError, EwsExecute, EwsHeaders};
 
@@ -83,12 +83,31 @@ impl ReleaseClaim {
         let Some(done) = self.done.take() else {
             return;
         };
-        // A subscription ownership denial is terminal for this account: a
-        // later session or close must not keep retrying the same release.
-        let denied = matches!(
+        // Two answers end the debt without a success: an ownership denial
+        // (terminal for this account), and Exchange saying the subscription
+        // is gone (`ErrorSubscriptionNotFound` / `ErrorSubscriptionUnsubscribed`),
+        // which every later Subscribe and close would otherwise retry, one
+        // request against the mailbox's EWS budget each time, forever. The
+        // releaser only lets either code through when it came from one sound
+        // Unsubscribe outcome (see `unsubscribe`).
+        //
+        // Retiring on not-found is a client policy, not proof: Microsoft
+        // documents a wrong-backend `ErrorSubscriptionNotFound` for requests
+        // sent without streaming affinity (the backend cookie Exchange
+        // returns, which `X-AnchorMailbox` alone does not give), and this
+        // client keeps no affinity. Misjudged, the subscription lives to its
+        // own idle timeout (about half an hour without a GetStreamingEvents),
+        // which an Outlook user never sees; retried forever, a gone id costs
+        // the mailbox's throttle budget for as long as the account is open.
+        // `ErrorInvalidSubscription` is NOT retired: Exchange also answers it
+        // across a server restart. Nothing bounds the retries of an id that
+        // keeps failing any other way (a salvaged id Exchange answers with an
+        // unclassified fault stays debt like any other).
+        let retire = matches!(
             result,
             Err(EwsError::SoapFault {
-                code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied,
+                code: crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied
+                    | crate::ews::SoapFaultCode::ErrorSubscriptionNotFound,
                 ..
             })
         );
@@ -103,7 +122,7 @@ impl ReleaseClaim {
                 // removing or reopening the account expects the next close
                 // (which re-runs retirement) to try again, not the id to be
                 // forgotten while Exchange keeps it until it times out.
-                if result.is_ok() || denied {
+                if result.is_ok() || retire {
                     ledger.entries.remove(&self.id);
                 } else if let Some(entry) = ledger.entries.get_mut(&self.id) {
                     entry.state = EwsEntryState::Orphaned;
@@ -120,6 +139,16 @@ impl Drop for ReleaseClaim {
             let _ = done.send(());
         }
     }
+}
+
+/// What `EwsRegistry::record` did with an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// Newly entered `Live`; `retired` says close had already retired the
+    /// ledger, so the recorder must release it itself.
+    Fresh { retired: bool },
+    /// The ledger already held it; nothing changed.
+    Incumbent,
 }
 
 type EwsRegistrations =
@@ -211,16 +240,28 @@ impl EwsRegistry {
             folder,
         )
     }
-    /// Record a subscription id a Subscribe returned. An id already in the
-    /// ledger keeps its entry (and any release in flight on it) rather than
-    /// being reset to `Live`.
-    fn record(&self, id: String, releaser: EwsReleaser) -> bool {
+    /// Record a subscription id a Subscribe returned, unless the ledger
+    /// already knows it, in one ledger-lock step.
+    ///
+    /// Exchange mints a fresh id per subscription, so an answer naming an id
+    /// this account already holds (an orphan whose release failed, a live
+    /// session's) did not acquire it: that entry is the incumbent's, and is
+    /// left exactly as it is - neither reset to `Live`, which would hide its
+    /// debt, nor released on this answer's behalf, which could tear down a
+    /// subscription a session is using.
+    fn record(&self, id: String, releaser: EwsReleaser) -> Recorded {
         let mut ledger = self.ledger.lock().expect("EWS ledger lock");
-        ledger.entries.entry(id).or_insert(EwsEntry {
-            state: EwsEntryState::Live,
-            releaser,
-        });
-        ledger.retired
+        let retired = ledger.retired;
+        match ledger.entries.entry(id) {
+            std::collections::hash_map::Entry::Occupied(_) => Recorded::Incumbent,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(EwsEntry {
+                    state: EwsEntryState::Live,
+                    releaser,
+                });
+                Recorded::Fresh { retired }
+            }
+        }
     }
     #[cfg(test)]
     fn orphans(&self) -> Vec<String> {
@@ -316,7 +357,8 @@ impl EwsRegistry {
                         message_key = telemetry.message_key,
                         recovery = telemetry.recovery_discriminant,
                         "an EWS Unsubscribe failed; the subscription stays orphaned for a \
-                         later Subscribe or close to retry, unless Exchange denied ownership"
+                         later Subscribe or close to retry, unless Exchange denied ownership \
+                         or said it is gone"
                     );
                 }
             }))
@@ -600,31 +642,27 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
     let transport = std::sync::Arc::clone(&ews);
     let releaser: EwsReleaser = std::sync::Arc::new(move |id| {
         let transport = std::sync::Arc::clone(&transport);
-        async move {
-            transport
-                .execute(
-                    &build_unsubscribe_request(&id),
-                    &EwsHeaders::default(),
-                    bifrost_net::ReplayPolicy::Idempotent,
-                )
-                .await
-                .map(|_| ())
-        }
-        .boxed()
+        async move { unsubscribe(transport.as_ref(), &id).await }.boxed()
     });
     let id = match subscribe(ews.as_ref(), &scopes).await {
         Ok(id) => id,
         Err(SubscribeFailure { error, ids }) => {
             // Ids a refused response still named are live subscriptions:
-            // record every one and claim all their releases before awaiting
-            // any, holding the turn until they settle, so the next Subscribe
-            // never stacks beside them.
+            // record every one the ledger did not already hold and claim all
+            // their releases before awaiting any, holding the turn until they
+            // settle, so the next Subscribe never stacks beside them. An
+            // incumbent id is not this answer's to release (see `record`).
             let releases: Vec<Completion> = ids
                 .into_iter()
+                .filter(|id| {
+                    matches!(
+                        account
+                            .ews
+                            .record(id.clone(), std::sync::Arc::clone(&releaser)),
+                        Recorded::Fresh { .. }
+                    )
+                })
                 .map(|id| {
-                    account
-                        .ews
-                        .record(id.clone(), std::sync::Arc::clone(&releaser));
                     account
                         .ews
                         .release(&account.push_tasks, &id, ReleaseAuthority::Counted)
@@ -635,7 +673,22 @@ async fn subscribe_task<E: EwsExecute + Send + Sync + 'static>(
             return;
         }
     };
-    let retired = account.ews.record(id.clone(), releaser);
+    let retired = match account
+        .ews
+        .record(id.clone(), std::sync::Arc::clone(&releaser))
+    {
+        Recorded::Fresh { retired } => retired,
+        Recorded::Incumbent => {
+            // A success naming an id this account already holds did not
+            // establish this request's coverage; the incumbent entry keeps
+            // its own disposition.
+            let error = EwsError::MalformedXml(DiagnosticText::support_only(
+                "EWS Subscribe named a subscription id this account already holds".to_string(),
+            ));
+            fail_subscribe(&account, &stop, answer_tx, ack_rx, turn, error).await;
+            return;
+        }
+    };
     if retired || stop.is_stopped() || account.shutdown.is_cancelled() {
         account
             .ews
@@ -751,38 +804,82 @@ impl From<EwsError> for SubscribeFailure {
 /// of the folders), and an Outlook user is better served by a failed session
 /// the engine retries, with polling meanwhile, than by folders that silently
 /// never notify. Every id it named is returned for release.
+///
+/// The answer is read by `single_result`, not by the executor's general
+/// scans: those refuse a mixed answer (an error result beside a success
+/// naming an id) or a malformed suffix outright, which used to lose the id
+/// of a subscription Exchange had created. Now every id closed at the result
+/// position is returned with the refusal, whatever else the answer says. A
+/// response the transport itself turns into an error (an HTTP error status,
+/// a lost connection) still names nothing we can read.
+///
+/// Streaming subscriptions carry no resume state: the `Watermark` a
+/// Subscribe response may include belongs to the pull/push families and
+/// cannot be fed back into a `StreamingSubscriptionRequest`, so nothing
+/// reads it. Gap coverage is the full reconcile the engine owes at the next
+/// session's `Established`.
 async fn subscribe<E: EwsExecute>(
     ews: &E,
     scopes: &[EwsSubscriptionScope],
 ) -> Result<String, SubscribeFailure> {
     let body = build_subscribe_request(scopes.iter().map(|scope| scope.ews_folder_id.as_str()));
-    let xml = ews
-        .execute(
+    let raw = ews
+        .execute_raw(
             &body,
             &EwsHeaders::default(),
             bifrost_net::ReplayPolicy::Never,
         )
         .await?;
-    let named = parse_subscribe_response(&xml)
-        .map_err(|error| EwsError::MalformedXml(DiagnosticText::support_only(error)))?;
+    let answer = interpret_single_result(&raw, SingleResultOp::Subscribe);
     let mut distinct: Vec<String> = Vec::new();
-    for id in &named {
+    for id in &answer.ids {
         if !distinct.contains(id) {
             distinct.push(id.clone());
         }
     }
-    match named.len() {
-        1 => Ok(named.into_iter().next().expect("one id")),
-        0 => Err(EwsError::MalformedXml(DiagnosticText::support_only(
-            "EWS Subscribe returned no StreamingSubscription".to_string(),
-        ))
-        .into()),
-        n => Err(SubscribeFailure {
-            error: EwsError::MalformedXml(DiagnosticText::support_only(format!(
-                "EWS Subscribe returned {n} subscription ids for one request"
-            ))),
+    match answer.verdict {
+        // A success carries exactly one id occurrence.
+        Ok(()) => Ok(distinct.into_iter().next().expect("a success names one id")),
+        Err(error) => Err(SubscribeFailure {
+            error,
             ids: distinct,
         }),
+    }
+}
+
+/// One Unsubscribe; its verdict decides whether the id stays debt.
+///
+/// A code that retires debt (`ReleaseClaim::settle`) counts only when it
+/// is the answer's one sound outcome: read from a mixed or truncated answer
+/// it may explain the failure, but the only id we could retry must not be
+/// forgotten on it, so it is reported as a malformed answer instead.
+async fn unsubscribe<E: EwsExecute>(ews: &E, id: &str) -> Result<(), EwsError> {
+    let raw = ews
+        .execute_raw(
+            &build_unsubscribe_request(id),
+            &EwsHeaders::default(),
+            bifrost_net::ReplayPolicy::Idempotent,
+        )
+        .await?;
+    let answer = interpret_single_result(&raw, SingleResultOp::Unsubscribe);
+    match answer.verdict {
+        Err(EwsError::SoapFault { code, detail })
+            if !answer.sound
+                && matches!(
+                    code,
+                    crate::ews::SoapFaultCode::ErrorSubscriptionAccessDenied
+                        | crate::ews::SoapFaultCode::ErrorSubscriptionNotFound
+                ) =>
+        {
+            Err(EwsError::MalformedXml(DiagnosticText::support_only(
+                format!(
+                    "EWS Unsubscribe answered {code:?} in an answer that is not one sound \
+                 outcome: {}",
+                    detail.as_str()
+                ),
+            )))
+        }
+        verdict => verdict,
     }
 }
 

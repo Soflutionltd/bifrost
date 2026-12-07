@@ -527,7 +527,8 @@ fn soap_fault_to_account_error(
         // server codes mean the current stream must be discarded and the
         // outer worker must Subscribe again, not that the account contract
         // is terminally broken.
-        SoapFaultCode::ErrorStreamingSubscriptionInvalid => {
+        SoapFaultCode::ErrorStreamingSubscriptionInvalid
+        | SoapFaultCode::ErrorSubscriptionNotFound => {
             PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
         }
         SoapFaultCode::Unknown => PrimaryCause::Protocol {

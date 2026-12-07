@@ -114,6 +114,12 @@ struct ScopeControl {
     // A handle keeps its accepted intent even if withdrawal deletes its row.
     intents: HashMap<SubscriptionHandle, BTreeMap<String, Vec<CursorScope>>>,
     revision: u64,
+    /// Set by `close()`'s walk (`WebhookStore::retire_instance`) in the same
+    /// store-state step that enumerates what it walks. Every lease install
+    /// of this instance (`commit_leases`, `set_live_scopes`) checks it under
+    /// that same lock and refuses once set, so an install either precedes the
+    /// walk's enumeration and is released by it, or never happens.
+    retired: bool,
 }
 
 /// Per-instance delivery state, shared by every clone of one opened account.
@@ -301,6 +307,10 @@ pub(crate) struct WebhookStore {
     /// "the store recorded it".
     #[cfg(test)]
     pub(crate) commit_gate: tokio::sync::RwLock<()>,
+    /// Test probe: how many DELETE tickets joined an attempt in flight, so a
+    /// test can tell a joiner that reached the ledger from one never run.
+    #[cfg(test)]
+    pub(crate) joins: AtomicU64,
 }
 
 impl Default for WebhookStore {
@@ -311,6 +321,8 @@ impl Default for WebhookStore {
             next_instance: AtomicU64::new(1),
             #[cfg(test)]
             commit_gate: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            joins: AtomicU64::new(0),
         }
     }
 }
@@ -356,6 +368,27 @@ pub(crate) enum RowStatus {
     Unowned {
         server_id: String,
     },
+}
+
+/// What close's walk visits; see `WebhookStore::retire_instance`.
+pub(crate) struct WalkPlan {
+    pub(crate) handles: Vec<SubscriptionHandle>,
+    pub(crate) own: BTreeSet<String>,
+    pub(crate) unowned: Vec<String>,
+}
+
+/// One resource's step in a subscribe transaction; see
+/// `WebhookStore::plan_rows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RowPlan {
+    /// No row: create one.
+    Create,
+    /// A healthy row held live: attach, no request.
+    Attach,
+    /// A terminated row held live: PATCH it back (or recreate on 404/410).
+    Recover { server_id: String },
+    /// Nobody holds it live, or its DELETE is in flight: delete it first.
+    Debt,
 }
 
 /// One row due for renewal, as snapshotted by a session.
@@ -410,6 +443,8 @@ impl WebhookStore {
         use futures::FutureExt;
         if let Some(entry) = state.deletes.get_mut(server_id) {
             if let Some((_, done)) = &entry.claim {
+                #[cfg(test)]
+                self.joins.fetch_add(1, Ordering::SeqCst);
                 return DeleteTicket::Join {
                     server_id: server_id.to_string(),
                     done: done.clone(),
@@ -534,13 +569,6 @@ impl WebhookStore {
         );
     }
 
-    /// Forget a row whose server subscription is gone, with every lease on
-    /// it: a condemned lease's debt is paid by the same DELETE.
-    pub(crate) fn remove_row(&self, exchange: &Exchange, resource: &str) {
-        exchange.check(resource);
-        self.state().rows.remove(resource);
-    }
-
     /// The row came back (a PATCH succeeded on a terminated row, or a fresh
     /// create replaced a vanished one). Every live holder is owed a gap: Graph
     /// does not replay what happened while the row was missing or unrenewed.
@@ -598,21 +626,26 @@ impl WebhookStore {
         true
     }
 
-    /// Commit one subscribe's leases in one step. The caller checked its
-    /// instance's shutdown token immediately before, with no await between.
-    /// A row recovered for this subscribe owes the new lease a gap too.
+    /// Commit one subscribe's leases in one step, or refuse them all (false)
+    /// once `close()`'s walk has retired the instance: decided under the
+    /// store-state lock the walk enumerates under, so a committed lease is
+    /// always one the walk sees. A row recovered for this subscribe owes the
+    /// new lease a gap too.
     pub(crate) fn commit_leases(
         &self,
         exchange: &Exchange,
         sink: &InstanceSink,
         handle: &SubscriptionHandle,
         leases: Vec<(String, Vec<CursorScope>, bool)>,
-    ) {
+    ) -> bool {
         for (resource, _, _) in &leases {
             exchange.check(resource);
         }
         let mut state = self.state();
         let mut control = sink.scopes();
+        if control.retired {
+            return false;
+        }
         for (resource, scopes, recovered) in leases {
             control
                 .intents
@@ -639,6 +672,7 @@ impl WebhookStore {
         drop(control);
         drop(state);
         sink.poke();
+        true
     }
 
     pub(super) fn lease(
@@ -651,6 +685,14 @@ impl WebhookStore {
         self.state().rows.get(resource)?.leases.get(handle).cloned()
     }
 
+    /// A withdrawal pass's install of `handle`'s lease on `resource` with
+    /// `scopes`, decided under the store-state lock: refused (false) once
+    /// the instance is retired (see `ScopeControl::retired`), when a scope
+    /// change superseded the pass's `revision`, or when the handle's wanted
+    /// scopes on the resource are no longer exactly `scopes` (a release
+    /// revoked the intent, or a mask change landed while the pass worked).
+    /// The sink's scope lock is taken after the state lock, like every other
+    /// reader, and held through the insert.
     pub(super) fn set_live_scopes(
         &self,
         exchange: &Exchange,
@@ -658,9 +700,27 @@ impl WebhookStore {
         handle: &SubscriptionHandle,
         resource: &str,
         scopes: Vec<CursorScope>,
-    ) {
+        revision: u64,
+    ) -> bool {
         exchange.check(resource);
-        if let Some(row) = self.state().rows.get_mut(resource) {
+        let mut state = self.state();
+        // The scope guard is held through the insert: the revision can move
+        // without the store lock (`refresh_withdrawn_revision`), so only the
+        // sink's own lock makes check and install one step.
+        let control = sink.scopes();
+        let wanted: Option<Vec<CursorScope>> = control.intents.get(handle).and_then(|intent| {
+            intent.get(resource).map(|scopes| {
+                scopes
+                    .iter()
+                    .filter(|scope| !control.withdrawn.contains(*scope))
+                    .cloned()
+                    .collect()
+            })
+        });
+        if control.retired || control.revision != revision || wanted.as_ref() != Some(&scopes) {
+            return false;
+        }
+        if let Some(row) = state.rows.get_mut(resource) {
             let previous = row.leases.insert(
                 handle.clone(),
                 Lease {
@@ -678,7 +738,10 @@ impl WebhookStore {
                 }
             }
         }
+        drop(control);
+        drop(state);
         sink.poke();
+        true
     }
 
     pub(crate) fn server_id(&self, exchange: &Exchange, resource: &str) -> Option<String> {
@@ -700,21 +763,6 @@ impl WebhookStore {
             .collect()
     }
 
-    /// Every handle this instance holds a lease through, condemned or not.
-    pub(crate) fn handles_of(&self, instance: InstanceId) -> Vec<SubscriptionHandle> {
-        let state = self.state();
-        let handles: HashSet<SubscriptionHandle> = state
-            .rows
-            .values()
-            .flat_map(|row| row.leases.iter())
-            .filter(|(_, lease)| lease.instance == instance)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        let mut handles: Vec<_> = handles.into_iter().collect();
-        handles.sort_by(|a, b| a.0.cmp(&b.0));
-        handles
-    }
-
     /// Phase one of a release, under the row's lifecycle lock and ONE state
     /// lock: if another live lease holds the row, only `handle`'s lease goes
     /// and `None` is returned. Otherwise every lease on the row is condemned
@@ -727,7 +775,7 @@ impl WebhookStore {
     /// subscribe deletes and replaces it rather than attaching; renewal and
     /// the reconcile fast path both require a live, uncondemned lease. A
     /// sibling lease that is merely not live now (a withdrawn scope) is
-    /// condemned too, as the final `remove_row` would have dropped it anyway;
+    /// condemned too, as the row's removal on a successful DELETE would drop it anyway;
     /// its restoration reacquires a row with a gap. Scope-mask changes take
     /// this same state lock (`WebhookRegistry::set_scope_withdrawn`), so a
     /// restoration is ordered wholly before or after this decision; `abandon`
@@ -832,7 +880,13 @@ impl WebhookStore {
         exchange.check(resource);
         let mut state = self.state();
         let row = state.rows.get(resource)?;
-        if state.row_has_live_lease(row) {
+        // A DELETE already in flight on the row's id is joined whatever the
+        // row's liveness reads now: its answer may remove the row.
+        let in_flight = state
+            .deletes
+            .get(&row.server_id)
+            .is_some_and(|entry| entry.claim.is_some());
+        if !in_flight && state.row_has_live_lease(row) {
             return None;
         }
         // Condemn every lease first, as a release does: a lease that is merely
@@ -933,24 +987,129 @@ impl WebhookStore {
         )
     }
 
-    /// For close's walk: revoke every intent `handles` hold on any account,
-    /// and return, sorted, every resource one of them holds a lease on. The
-    /// walk runs after the account's withdrawal passes have finished (and
-    /// admits no new one), so nothing can re-acquire a row for these handles
-    /// once their intents are gone; it can then lock one resource at a time.
-    pub(crate) fn revoke_for_walk(&self, handles: &[SubscriptionHandle]) -> BTreeSet<String> {
+    /// For close's walk, in ONE store-state step: retire `sink`'s instance
+    /// (every later lease install of it is refused, see
+    /// `ScopeControl::retired`), take its handles (those it leases through
+    /// and those it keeps an intent for), revoke those handles' intents on
+    /// every account, and enumerate what the walk visits: every resource one
+    /// of the handles leases, and every row no live lease holds that this
+    /// instance has no lease on (debt nobody else will release).
+    ///
+    /// One step is what makes the walk exact without waiting for the
+    /// account's subscribe transactions and withdrawal passes: an install
+    /// that took the state lock first is in this enumeration; one after it is
+    /// refused. Handles are read here, not before, so a subscribe committing
+    /// a new handle between a separate read and the retirement cannot slip
+    /// past both. Scope locks are taken in short sections, each after the
+    /// state lock, never two at once.
+    pub(crate) fn retire_instance(&self, sink: &InstanceSink) -> WalkPlan {
         let state = self.state();
-        for sink in state.instances.values().filter_map(Weak::upgrade) {
+        let mut handles: HashSet<SubscriptionHandle> = {
             let mut control = sink.scopes();
-            for handle in handles {
+            control.retired = true;
+            control.intents.keys().cloned().collect()
+        };
+        handles.extend(
+            state
+                .rows
+                .values()
+                .flat_map(|row| row.leases.iter())
+                .filter(|(_, lease)| lease.instance == sink.id)
+                .map(|(handle, _)| handle.clone()),
+        );
+        for other in state.instances.values().filter_map(Weak::upgrade) {
+            let mut control = other.scopes();
+            for handle in &handles {
                 control.intents.remove(handle);
             }
         }
-        state
+        let own = state
             .rows
             .iter()
-            .filter(|(_, row)| handles.iter().any(|handle| row.leases.contains_key(handle)))
+            .filter(|(_, row)| row.leases.keys().any(|handle| handles.contains(handle)))
             .map(|(resource, _)| resource.clone())
+            .collect();
+        let unowned = state
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                !state.row_has_live_lease(row)
+                    && !row.leases.values().any(|lease| lease.instance == sink.id)
+            })
+            .map(|(resource, _)| resource.clone())
+            .collect();
+        let mut handles: Vec<SubscriptionHandle> = handles.into_iter().collect();
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
+        WalkPlan {
+            handles,
+            own,
+            unowned,
+        }
+    }
+
+    /// A transaction that introduced `server_id` on `resource` (a create, or
+    /// a recovery's replacement create) and is leaving without committing a
+    /// lease on it: keep the row if some live lease holds it (a recovered
+    /// row's other holders still want it), otherwise condemn it and claim
+    /// (or join) its DELETE in the ledger. Re-decided under the state lock
+    /// while the caller still holds the row's lifecycle lock; the caller
+    /// starts the ticket only after dropping that lock.
+    pub(crate) fn dispose_introduced(
+        self: &Arc<Self>,
+        exchange: &Exchange,
+        resource: &str,
+        server_id: &str,
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
+        let mut state = self.state();
+        let row = state.rows.get(resource)?;
+        if row.server_id != server_id || state.row_has_live_lease(row) {
+            return None;
+        }
+        let row = state.rows.get_mut(resource)?;
+        Self::condemn_all(row);
+        Some(self.ticket(
+            &mut state,
+            server_id,
+            DeleteTarget::Row(resource.to_string()),
+        ))
+    }
+
+    /// How a subscribe transaction will treat each of its resources, read in
+    /// ONE state-lock step under the transaction's whole lock set. A row with
+    /// a DELETE claim in flight on its id, or with no live lease, is `Debt`
+    /// (it must be deleted first). Any other row is pinned with its server
+    /// id: while the set is held nothing can condemn it or start its DELETE
+    /// (both need its lifecycle lock), so it stays attachable for this
+    /// transaction even if its last holder withdraws meanwhile.
+    pub(crate) fn plan_rows(
+        &self,
+        exchange: &Exchange,
+        resources: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, RowPlan)> {
+        let state = self.state();
+        resources
+            .into_iter()
+            .map(|resource| {
+                exchange.check(&resource);
+                let plan = match state.rows.get(&resource) {
+                    None => RowPlan::Create,
+                    Some(row)
+                        if !state.row_has_live_lease(row)
+                            || state
+                                .deletes
+                                .get(&row.server_id)
+                                .is_some_and(|entry| entry.claim.is_some()) =>
+                    {
+                        RowPlan::Debt
+                    }
+                    Some(row) if row.terminated => RowPlan::Recover {
+                        server_id: row.server_id.clone(),
+                    },
+                    Some(_) => RowPlan::Attach,
+                };
+                (resource, plan)
+            })
             .collect()
     }
 
@@ -1162,23 +1321,6 @@ impl WebhookStore {
         scopes
     }
 
-    /// Rows no live lease holds: rollback debt, condemned-only rows, rows
-    /// whose holders were dropped unclosed. Nobody will release them, so
-    /// `close()` retries their DELETE. Rows `closing` has a lease on are left
-    /// out: its own release attempts those.
-    pub(crate) fn unowned(&self, closing: InstanceId) -> Vec<String> {
-        let state = self.state();
-        state
-            .rows
-            .iter()
-            .filter(|(_, row)| {
-                !state.row_has_live_lease(row)
-                    && !row.leases.values().any(|lease| lease.instance == closing)
-            })
-            .map(|(resource, _)| resource.clone())
-            .collect()
-    }
-
     fn any_row(&self, instance: InstanceId, terminated: bool) -> bool {
         let state = self.state();
         state.rows.values().any(|row| {
@@ -1257,14 +1399,6 @@ impl WebhookRegistry {
     /// Whether this instance holds a row that failed terminally.
     pub(super) fn has_terminated(&self) -> bool {
         self.store.any_row(self.instance(), true)
-    }
-
-    pub(super) fn handles(&self) -> Vec<SubscriptionHandle> {
-        let mut handles: HashSet<_> = self.store.handles_of(self.instance()).into_iter().collect();
-        handles.extend(self.sink.scopes().intents.keys().cloned());
-        let mut handles: Vec<_> = handles.into_iter().collect();
-        handles.sort_by(|a, b| a.0.cmp(&b.0));
-        handles
     }
 
     pub(super) fn remember_runtime(&self) {
@@ -1366,6 +1500,19 @@ impl WebhookRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Set only the retirement flag, leaving intents and revision as they
+    /// are, so a test can isolate the install fence's retirement predicate.
+    #[cfg(test)]
+    pub(crate) fn mark_retired_for_tests(&self) {
+        self.sink.scopes().retired = true;
+    }
+
+    /// The instance's current scope revision.
+    #[cfg(test)]
+    pub(crate) fn revision_for_tests(&self) -> u64 {
+        self.sink.scopes().revision
     }
 
     /// Give a test row a live lease of this instance.

@@ -3,6 +3,7 @@ mod client;
 pub(crate) mod contacts;
 mod ops;
 mod parse;
+pub(crate) mod single_result;
 pub(crate) mod streaming;
 mod xml_helpers;
 
@@ -239,6 +240,15 @@ pub(crate) enum SoapFaultCode {
     /// was deleted, or is otherwise no longer usable. The worker reconnects
     /// and creates a fresh subscription.
     ErrorStreamingSubscriptionInvalid,
+    /// Microsoft EWS: `ErrorSubscriptionNotFound` or
+    /// `ErrorSubscriptionUnsubscribed`, the server saying the subscription
+    /// is gone. Kept apart from `ErrorStreamingSubscriptionInvalid` (whose
+    /// bucket also holds the transient `ErrorInternalServerTransientError`
+    /// and the restart-time `ErrorInvalidSubscription`) because an
+    /// Unsubscribe answered with it retires its release debt; see
+    /// `ReleaseClaim::settle`. At the account boundary it reconnects exactly
+    /// like `ErrorStreamingSubscriptionInvalid`.
+    ErrorSubscriptionNotFound,
     /// Unrecognized fault code. Microsoft EWS uses many other
     /// `ErrorXxx` codes; the ones we don't classify explicitly land
     /// here and route to `Protocol(ContractViolation)`.
@@ -261,9 +271,10 @@ impl SoapFaultCode {
             "ErrorMailboxMoveInProgress" => Self::ErrorMailboxMoveInProgress,
             "ErrorNonExistentMailbox" => Self::ErrorNonExistentMailbox,
             "ErrorItemNotFound" => Self::ErrorItemNotFound,
-            "ErrorSubscriptionNotFound"
-            | "ErrorInvalidSubscription"
-            | "ErrorSubscriptionUnsubscribed"
+            "ErrorSubscriptionNotFound" | "ErrorSubscriptionUnsubscribed" => {
+                Self::ErrorSubscriptionNotFound
+            }
+            "ErrorInvalidSubscription"
             | "ErrorInvalidWatermark"
             | "ErrorInternalServerTransientError" => Self::ErrorStreamingSubscriptionInvalid,
             _ => Self::Unknown,
@@ -313,6 +324,18 @@ pub(crate) trait EwsExecute: Send + Sync {
         headers: &EwsHeaders,
         replay: bifrost_net::ReplayPolicy,
     ) -> impl Future<Output = Result<String, EwsError>> + Send;
+
+    /// Send a request and return its body bytes after the HTTP status check
+    /// only: no SOAP fault scan, no response-class scan, no UTF-8 decoding.
+    /// For an operation whose caller interprets the whole answer itself
+    /// (`single_result`): the general scans refuse a mixed or truncated
+    /// answer outright and so lose what it names.
+    fn execute_raw(
+        &self,
+        body_xml: &str,
+        headers: &EwsHeaders,
+        replay: bifrost_net::ReplayPolicy,
+    ) -> impl Future<Output = Result<Bytes, EwsError>> + Send;
 
     /// Open an EWS streaming response. The default keeps existing scripted
     /// doubles source-compatible by treating their buffered answer as one

@@ -2,6 +2,7 @@ use super::{
     EwsBodyStream, EwsClient, EwsError, EwsExecute, EwsHeaders, build_soap_envelope,
     check_response_error, check_soap_fault,
 };
+use bytes::Bytes;
 use futures::TryStreamExt;
 
 impl EwsExecute for EwsClient {
@@ -14,6 +15,16 @@ impl EwsExecute for EwsClient {
         // Inherent methods outrank trait methods in resolution, so this
         // delegates rather than recursing.
         EwsClient::execute(self, body_xml, headers, replay).await
+    }
+
+    async fn execute_raw(
+        &self,
+        body_xml: &str,
+        headers: &EwsHeaders,
+        replay: bifrost_net::ReplayPolicy,
+    ) -> Result<Bytes, EwsError> {
+        self.execute_envelope(build_soap_envelope(body_xml), headers, replay)
+            .await
     }
 
     async fn execute_streaming(

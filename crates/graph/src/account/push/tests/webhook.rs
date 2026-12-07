@@ -370,11 +370,13 @@ async fn a_settling_delete_leaves_a_replacement_row_alone() {
 }
 
 /// Two releases meeting one row share ONE DELETE and its verdict: the second
-/// joins the first's attempt instead of sending its own.
+/// joins the first's attempt instead of sending its own. The attempt FAILS
+/// here, so a joiner that reported success without the verdict (a plain
+/// skip) would be caught.
 #[tokio::test]
 async fn concurrent_releases_of_one_row_share_one_delete() {
     let client = GraphClient::new("token");
-    client.script_rest([deleted()]);
+    client.script_rest([server_error()]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     lease(&account, "h", "/me/messages", "only");
     let store = std::sync::Arc::clone(account.webhooks.store());
@@ -388,18 +390,90 @@ async fn concurrent_releases_of_one_row_share_one_delete() {
         account.clone(),
         SubscriptionHandle("h".to_string()),
     ));
+    assert!(
+        settle(|| store.joins.load(std::sync::atomic::Ordering::SeqCst) == 1).await,
+        "the second release reached the ledger and joined"
+    );
+    assert!(!second.is_finished());
+    drop(gate);
+    first.await.unwrap().expect_err("first");
+    second
+        .await
+        .unwrap()
+        .expect_err("second shares the failed verdict");
+    assert_eq!(client.wire_attempts(), 1);
+}
+
+/// Close's walk joins a release's DELETE already in flight rather than
+/// skipping it or sending its own: the walk itself does not finish until
+/// that attempt settles, and one DELETE goes out in all.
+#[tokio::test]
+async fn the_close_walk_joins_a_release_delete_in_flight() {
+    let client = GraphClient::new("token");
+    client.script_rest([server_error()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    lease(&account, "h", "/me/messages", "only");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    let release = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("h".to_string()),
+    ));
+    assert!(settle(|| client.wire_attempts() == 1).await);
+    let mut walk = Box::pin(retire_all_graph_subscriptions(&account));
     for _ in 0..50 {
+        assert!(
+            futures::poll!(&mut walk).is_pending(),
+            "the walk waits on the joined attempt"
+        );
         tokio::task::yield_now().await;
     }
-    assert!(
-        !second.is_finished(),
-        "the second release waits on the first's verdict"
-    );
+    assert_eq!(store.joins.load(std::sync::atomic::Ordering::SeqCst), 1);
     drop(gate);
-    first.await.unwrap().expect("first");
-    second.await.unwrap().expect("second shares the verdict");
+    walk.await;
+    let _ = release.await;
     assert_eq!(client.wire_attempts(), 1);
-    assert!(rows_empty(&account));
+}
+
+/// A subscribe for two resources whose inbox row is still being DELETEd by
+/// a release does not hold the contacts row's lock while it waits for that
+/// DELETE: phase A drops the whole set around the wait.
+#[tokio::test]
+async fn a_subscribe_waiting_on_a_joined_delete_holds_no_lock() {
+    let client = GraphClient::new("token");
+    client.script_rest([deleted(), created("one"), created("two")]);
+    let account = webhook_account(&client);
+    let inbox = resource_for_scope(&account, &email_scope("inbox"))
+        .unwrap()
+        .expect("a resource");
+    let contacts = resource_for_scope(&account, &two_resources()[1])
+        .unwrap()
+        .expect("a resource");
+    lease(&account, "old", &inbox, "stale");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    let release = tokio::spawn(unsubscribe_graph(
+        account.clone(),
+        SubscriptionHandle("old".to_string()),
+    ));
+    assert!(settle(|| client.wire_attempts() == 1).await);
+    let subscribe = tokio::spawn(push_subscribe(account.clone(), two_resources()));
+    assert!(
+        settle(|| store.joins.load(std::sync::atomic::Ordering::SeqCst) == 1).await,
+        "the subscribe joined the release's DELETE"
+    );
+    for resource in [contacts, inbox] {
+        let mut lock = Box::pin(store.lock([resource.clone()]));
+        assert!(
+            futures::poll!(&mut lock).is_ready(),
+            "{resource} is not held across the joined DELETE"
+        );
+    }
+    drop(gate);
+    release.await.unwrap().expect("the DELETE succeeded");
+    let subscription = subscribe.await.unwrap().expect("subscribe");
+    assert!(subscription.handle().is_some());
+    assert_eq!(client.wire_attempts(), 3);
 }
 
 /// A transaction stalled on one resource (here, its lifecycle lock held as a
@@ -877,40 +951,160 @@ async fn close_cancels_the_shutdown_token_before_its_walk() {
     assert!(rows_empty(&account));
 }
 
-/// A webhook producer admitted before `close()` that installs a lease AFTER
-/// close began (a withdrawal pass's re-acquisition has no later token check)
-/// is waited for before the walk enumerates, so the walk releases that lease
-/// rather than certifying a close over a live subscription.
+/// A withdrawal pass stalled on its DELETE does not hold the close walk off
+/// the account's other rows: the walk no longer waits for the account's
+/// subscribe transactions and withdrawal passes, because a lease install
+/// after its enumeration is refused instead.
 #[tokio::test]
-async fn the_close_walk_waits_for_webhook_producers_admitted_before_it() {
+async fn a_stalled_withdrawal_pass_does_not_hold_the_close_walk() {
+    use super::fixtures::resource_scope;
     use bifrost_types::Account;
     let client = GraphClient::new("token");
-    client.script_rest([deleted()]);
-    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
-    let (release, gate) = tokio::sync::oneshot::channel::<()>();
-    let producer = account.clone();
-    assert!(account.push_tasks.admit_webhook(move || {
-        tokio::spawn(async move {
-            let _ = gate.await;
-            lease(&producer, "late", "/me/messages", "late-id");
-        })
-    }));
+    client.script_rest([deleted(), deleted()]);
+    let account = webhook_account(&client);
+    let withdrawn = "/me/mailFolders/inbox/messages";
+    let other = "/me/mailFolders/other/messages";
+    lease(&account, "h", withdrawn, "withdrawn-id");
+    lease(&account, "h", other, "other-id");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    // Parks every DELETE between its answer and its settlement.
+    let gate = store.commit_gate.write().await;
+    account.push_withdraw_scope(&resource_scope(withdrawn));
+    assert!(
+        settle(|| client.wire_attempts() == 1).await,
+        "the pass's DELETE"
+    );
     let closer = account.clone();
-    let mut close = Box::pin(async move { closer.close().await });
-    for _ in 0..20 {
-        assert!(futures::poll!(&mut close).is_pending());
-        tokio::task::yield_now().await;
-    }
-    release.send(()).unwrap();
-    close.await.expect("close");
+    let close = tokio::spawn(async move { closer.close().await });
+    assert!(
+        settle(|| client.wire_attempts() == 2).await,
+        "the walk DELETEs the other row while the pass is still parked"
+    );
+    drop(gate);
+    close.await.unwrap().expect("close");
     let requests = urls(&client);
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(requests[0].1.ends_with("/subscriptions/late-id"));
+    assert!(requests[0].1.ends_with("/subscriptions/withdrawn-id"));
+    assert!(requests[1].1.ends_with("/subscriptions/other-id"));
+    assert!(rows_empty(&account));
+}
+
+/// A restoring withdrawal pass that must first DELETE a debt row on its
+/// resource does so with the resource's lock dropped, so a multi-resource
+/// subscriber waiting for that lock never waits out the DELETE.
+#[tokio::test]
+async fn a_restoring_pass_deletes_debt_without_holding_the_lock() {
+    use super::fixtures::resource_scope;
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([deleted(), deleted(), created("fresh")]);
+    let account = webhook_account(&client);
+    let resource = "/me/mailFolders/inbox/messages";
+    let scope = resource_scope(resource);
+    lease(&account, "h", resource, "first");
+    account.push_withdraw_scope(&scope);
+    assert!(
+        settle(|| rows_empty(&account)).await,
+        "the withdrawal deleted it"
+    );
+    // Debt on the resource: a row nobody holds live.
+    let other = reopened(&account, &client);
+    lease(&other, "old", resource, "stale");
+    account.webhooks.store().edit_for_tests(|rows| {
+        for lease in rows.get_mut(resource).expect("row").leases.values_mut() {
+            lease.condemned = true;
+        }
+    });
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    account.push_restore_scope(&scope);
+    assert!(
+        settle(|| client.wire_attempts() == 2).await,
+        "the debt DELETE"
+    );
+    let mut lock = Box::pin(store.lock([resource.to_string()]));
+    assert!(
+        futures::poll!(&mut lock).is_ready(),
+        "the resource is not held across the debt DELETE"
+    );
+    drop(lock);
+    drop(gate);
+    assert!(
+        settle(|| {
+            let rows = store.rows_for_tests();
+            rows.get(resource).is_some_and(|row| {
+                row.server_id == "fresh"
+                    && row
+                        .leases
+                        .get(&SubscriptionHandle("h".into()))
+                        .is_some_and(|lease| {
+                            !lease.condemned && lease.scopes == vec![scope.clone()]
+                        })
+            })
+        })
+        .await,
+        "the restored handle holds a live lease on the replacement row"
+    );
+}
+
+/// A withdrawal pass's install (`set_live_scopes`) is refused once the
+/// instance is retired, with its intent and revision still valid: the
+/// retirement alone is the fence.
+#[tokio::test]
+async fn a_withdrawal_install_after_retirement_is_refused() {
+    use super::fixtures::resource_scope;
+    let client = GraphClient::new("token");
+    let account = webhook_account(&client);
+    let resource = "/me/mailFolders/inbox/messages";
+    let handle = SubscriptionHandle("h".into());
+    lease(&account, "h", resource, "id");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let revision = account.webhooks.revision_for_tests();
+    let exchange = store.lock([resource.to_string()]).await;
+    let install = || {
+        store.set_live_scopes(
+            &exchange,
+            account.webhooks.sink(),
+            &handle,
+            resource,
+            vec![resource_scope(resource)],
+            revision,
+        )
+    };
+    assert!(install(), "a current install lands");
+    account.webhooks.mark_retired_for_tests();
+    assert!(!install(), "the same install after retirement is refused");
+}
+
+/// A subscribe whose commit comes after the walk retired the instance is
+/// refused, even with the shutdown token never cancelled, and disposes of
+/// the row it created: the retirement, not the token, is the fence.
+#[tokio::test]
+async fn a_commit_after_the_walk_enumerated_is_refused_and_its_row_deleted() {
+    let client = GraphClient::new("token");
+    client.script_rest([created("late"), deleted()]);
+    let account = webhook_account(&client);
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.commit_gate.write().await;
+    let caller = tokio::spawn(push_subscribe(account.clone(), vec![email_scope("inbox")]));
+    assert!(settle(|| client.wire_attempts() == 1).await, "create done");
+    let plan = store.retire_instance(account.webhooks.sink());
+    assert!(plan.own.is_empty(), "the provisional row has no lease yet");
+    drop(gate);
+    assert!(caller.await.unwrap().is_err(), "no handle after retirement");
+    assert_eq!(client.wire_attempts(), 2, "the created row was deleted");
     assert!(rows_empty(&account));
 }
 
 /// Two of this account's handles on one row condemn it once: the walk makes
 /// one DELETE attempt per server id, even when that attempt fails.
+///
+/// This pins the outcome, not the walk's `skip` set in particular: the walk
+/// plans both handles' tickets in one synchronous step, so without `skip`
+/// the second ticket would join the first's claim in the DELETE ledger and
+/// still send nothing. No interleaving inside one walk lets a claim settle
+/// between the two plannings, so `skip` is the cheaper of two guards that
+/// cannot be told apart here; the ledger's joining is pinned by
+/// `the_close_walk_joins_a_release_delete_in_flight`.
 #[tokio::test]
 async fn close_attempts_one_delete_per_server_id() {
     use bifrost_types::Account;

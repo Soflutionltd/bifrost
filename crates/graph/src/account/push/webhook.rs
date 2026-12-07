@@ -23,8 +23,12 @@ use super::common::{
 };
 use super::dispatch::{ArmOutcome, finalize_push_outcomes, handle_less, push_subscription};
 use super::registry::{
-    DeleteCompletion, DeleteTicket, Exchange, RowStatus, WebhookRegistry, WebhookStore,
+    DeleteCompletion, DeleteTicket, Exchange, RowPlan, RowStatus, WebhookRegistry, WebhookStore,
 };
+
+/// How many times a subscribe transaction drops its lock set to delete debt
+/// before it settles for deleting what remains under the set.
+const PREREQUISITE_PASSES: usize = 4;
 
 type Grouped = BTreeMap<String, Vec<(bifrost_types::SubmissionIndex, CursorScope)>>;
 
@@ -131,7 +135,7 @@ pub(super) async fn subscribe_graph(
         outcomes,
         expected: expected.to_vec(),
     };
-    if !tasks.admit_webhook(move || {
+    if !tasks.admit(move || {
         // Push maintenance runs as live work, not as unclassified
         // (Interactive) work: the caller's class does not cross a spawn.
         tokio::spawn(
@@ -269,6 +273,9 @@ enum StepError {
     /// rationale is about a standing refusal to SUBSCRIBE, which a failed
     /// prerequisite does not show.
     Prerequisite(AccountError),
+    /// The row must be DELETEd first and the caller asked not to wait for
+    /// that under the lock (see `lease_row`).
+    Debt,
 }
 
 /// What one resource step leaves for the commit.
@@ -293,33 +300,118 @@ async fn create_and_register(
     } = request;
     let expected = expected.as_slice();
     let store = std::sync::Arc::clone(account.webhooks.store());
+    let client = account.mailboxes.primary();
+    let tasks = &account.push_tasks;
+    let resources: Vec<String> = grouped.keys().cloned().collect();
     // The whole multi-resource transaction holds the lifecycle locks of every
-    // resource it names until its leases are committed or rolled back, so no
-    // other subscriber can attach to a row this request created and rollback
-    // may treat such a row as its own. Only those resources: a slow create
-    // here never stalls row work on any other resource of the factory.
-    let exchange = store.lock(grouped.keys().cloned()).await;
-    // Acquisition fence: a `close()` that cancelled while this waited for the
-    // locks walks its leases after this task ends; this must not add one.
-    if account.shutdown.is_cancelled() {
-        return Err(account_closed_error());
-    }
-    let mut created: Vec<String> = Vec::new();
+    // resource it names from its plan until its leases are committed or its
+    // introduced rows disposed of, so no other subscriber can attach to (or
+    // delete) a row this request created. Only those resources: a slow
+    // create here never stalls row work on any other resource of the factory.
+    //
+    // Phase A clears the rows that must be DELETEd before anything is
+    // created (`RowPlan::Debt`) WITHOUT holding the set across those
+    // DELETEs: a joined release DELETE of an old inbox row could otherwise
+    // stall this request's calendar row, and every other request's work on
+    // it, for as long as Graph took to answer. Debt is claimed (or joined)
+    // under the set, the set is dropped, the DELETEs awaited, and the set
+    // retaken and re-planned. Nothing provisional exists yet, so dropping the
+    // set exposes nothing. Attempt ownership is carried by server id: an own
+    // attempt that fails ends the request (a prerequisite failure); a joined
+    // attempt that fails is someone else's verdict and earns one pass that
+    // claims its own, and a second joined failure on the same id ends the
+    // request with it.
+    let mut joined_failures: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut passes = 0_usize;
+    let (exchange, plans) = loop {
+        let exchange = store.lock(resources.iter().cloned()).await;
+        // Acquisition fence: a `close()` that cancelled while this waited for
+        // the locks has a walk to run; this request adds nothing.
+        if account.shutdown.is_cancelled() {
+            return Err(account_closed_error());
+        }
+        let plans = store.plan_rows(&exchange, resources.iter().cloned());
+        let debts: Vec<&String> = plans
+            .iter()
+            .filter(|(_, plan)| *plan == RowPlan::Debt)
+            .map(|(resource, _)| resource)
+            .collect();
+        // After the last pass, phase B deletes whatever debt remains under the
+        // set (`lease_row`): it only happens when peers keep creating and
+        // abandoning rows on these resources, and finishing the request is
+        // worth more to the user than one more round of contention.
+        if debts.is_empty() || passes == PREREQUISITE_PASSES {
+            break (exchange, plans);
+        }
+        passes += 1;
+        let tickets: Vec<DeleteTicket> = debts
+            .into_iter()
+            .filter_map(|resource| store.begin_prerequisite_delete(&exchange, resource))
+            .collect();
+        drop(exchange);
+        let started: Vec<_> = tickets
+            .into_iter()
+            .map(|ticket| {
+                let own = matches!(ticket, DeleteTicket::Own(_));
+                let server_id = ticket.server_id().to_string();
+                let done = start_delete(tasks, client, ticket);
+                async move { (own, server_id, done.await) }
+            })
+            .collect();
+        for (own, server_id, result) in futures::future::join_all(started).await {
+            if let Err(error) = result
+                && (own || !joined_failures.insert(server_id))
+            {
+                return Err(error);
+            }
+        }
+    };
+    // Phase B: run the pinned plan. Server ids this request introduces are
+    // recorded at install, and every exit before the commit disposes of them
+    // (`dispose_introduced`): a row some live lease still holds stays, any
+    // other is condemned and DELETEd through the ledger.
+    let mut introduced: Vec<(String, String)> = Vec::new();
     let mut leased: Vec<Leased> = Vec::new();
-    for (resource, covered) in grouped {
-        match lease_row(
-            &store,
-            account.mailboxes.primary(),
-            &account.push_tasks,
-            &exchange,
-            &endpoint,
-            &resource,
-        )
-        .await
-        {
-            Ok(step) => {
-                if step == RowStep::Created {
-                    created.push(resource.clone());
+    for ((resource, covered), (planned, plan)) in grouped.into_iter().zip(plans) {
+        debug_assert_eq!(resource, planned);
+        // No fresh server write once close has begun: the commit would be
+        // refused anyway, and each further POST or PATCH holds this set's
+        // locks (which close's walk waits on) for one more round trip.
+        if account.shutdown.is_cancelled() {
+            dispose_introduced(account, exchange, &introduced).await;
+            return Err(account_closed_error());
+        }
+        let step = match plan {
+            RowPlan::Debt => {
+                lease_row(
+                    &store,
+                    client,
+                    tasks,
+                    &exchange,
+                    &endpoint,
+                    &resource,
+                    &account.shutdown,
+                    Some(&mut joined_failures),
+                )
+                .await
+            }
+            plan => {
+                execute_plan(
+                    &store,
+                    client,
+                    &exchange,
+                    &endpoint,
+                    &resource,
+                    &account.shutdown,
+                    plan,
+                )
+                .await
+            }
+        };
+        match step {
+            Ok(done) => {
+                if let Some(server_id) = done.introduced {
+                    introduced.push((resource.clone(), server_id));
                 }
                 for (item, scope) in &covered {
                     outcomes.push_succeeded(*item, scope.clone());
@@ -327,7 +419,7 @@ async fn create_and_register(
                 leased.push(Leased {
                     resource,
                     covered,
-                    recovered: step == RowStep::Recovered,
+                    recovered: done.step == RowStep::Recovered,
                 });
             }
             Err(StepError::Create(error)) if is_standing_resource_refusal(&error) => {
@@ -352,6 +444,13 @@ async fn create_and_register(
                     outcomes.push_failed(item, scoped);
                 }
             }
+            Err(StepError::Debt) => {
+                // Unreachable: this caller deletes debt under the set.
+                dispose_introduced(account, exchange, &introduced).await;
+                return Err(push_error(crate::error::GraphError::Internal {
+                    message: "a subscribe step met debt it was told to delete".to_string(),
+                }));
+            }
             Err(StepError::Create(error) | StepError::Prerequisite(error)) => {
                 // No lease of this request is committed and no handle is
                 // returned, so nothing downstream could reach a row this
@@ -359,39 +458,39 @@ async fn create_and_register(
                 // the caller needs to act on even if a DELETE fails (the row
                 // then stays in the store as debt).
                 //
-                // This rolls back only what we hold ids for. THIS create may
+                // This disposes only of what we hold ids for. THIS create may
                 // itself have succeeded on Graph (a timeout after the server
                 // acted): its id is unknowable, see `run_subscribe`.
-                roll_back_created(account, &exchange, &created).await;
+                dispose_introduced(account, exchange, &introduced).await;
                 return Err(error);
             }
         }
     }
 
     // Every lane must be filed before anything becomes live. See the
-    // function doc: on this path nothing is leased, so rolling back the
-    // creates is the whole cleanup.
+    // function doc: on this path nothing is leased, so disposing of the
+    // introduced rows is the whole cleanup.
     let outcomes = match finalize_push_outcomes(outcomes, expected) {
         Ok(outcomes) => outcomes,
         Err(error) => {
-            roll_back_created(account, &exchange, &created).await;
+            dispose_introduced(account, exchange, &introduced).await;
             return Err(error);
         }
     };
     // Every group refused on permission: the handle-less outcome, which the
     // dispatcher turns into the whole-request refusal carrying each cause.
     if leased.is_empty() {
+        dispose_introduced(account, exchange, &introduced).await;
         return handle_less(outcomes);
     }
 
     store.pass_commit_gate().await;
-    // Second acquisition fence, with no await between it and the commit: a
-    // `close()` that cancelled while the requests were in flight either sees
-    // these leases on its walk (the walk starts only once every webhook
-    // producer admitted before the seal, this one included, has finished)
-    // or this refuses.
+    // A `close()` that cancelled while the requests were in flight hands out
+    // no handle. The authoritative fence is `commit_leases` itself, which
+    // refuses once close's walk has retired the instance; this cheaper check
+    // only spares building a handle the walk would release.
     if account.shutdown.is_cancelled() {
-        roll_back_created(account, &exchange, &created).await;
+        dispose_introduced(account, exchange, &introduced).await;
         return Err(account_closed_error());
     }
     let ids: Vec<String> = leased
@@ -409,7 +508,7 @@ async fn create_and_register(
     let subscription = match push_subscription(Some(handle.clone()), outcomes) {
         Ok(subscription) => subscription,
         Err(error) => {
-            roll_back_created(account, &exchange, &created).await;
+            dispose_introduced(account, exchange, &introduced).await;
             return Err(error);
         }
     };
@@ -427,7 +526,13 @@ async fn create_and_register(
         ));
     }
     account.webhooks.remember_runtime();
-    store.commit_leases(&exchange, account.webhooks.sink(), &handle, leases);
+    if !store.commit_leases(&exchange, account.webhooks.sink(), &handle, leases) {
+        // Close's walk retired this instance first, so it did not enumerate
+        // these leases: none is installed, and what this request introduced
+        // is disposed of here instead.
+        dispose_introduced(account, exchange, &introduced).await;
+        return Err(account_closed_error());
+    }
     if let Some(revision) = account.webhooks.refresh_withdrawn_revision() {
         reconcile_scopes_in_background(account, revision);
     }
@@ -473,6 +578,14 @@ fn release_error(error: crate::error::GraphError) -> AccountError {
 /// release already deleting the row is joined rather than duplicated, and
 /// only if that joined attempt failed does this make one of its own. A
 /// failure of its own attempt is the prerequisite failure.
+///
+/// With `delete_under_lock` `None` (a withdrawal pass), a row that must be
+/// DELETEd first is not deleted here: `StepError::Debt` sends the caller to
+/// delete it with the lock dropped and re-decide. With `Some` (a subscribe
+/// transaction's fallback for debt that outlived phase A's passes, carrying
+/// phase A's joined-failure record), it is deleted under the lock: the one
+/// path where a DELETE is awaited under a lifecycle lock.
+#[allow(clippy::too_many_arguments)]
 async fn lease_row(
     store: &std::sync::Arc<WebhookStore>,
     client: &GraphClient,
@@ -480,88 +593,137 @@ async fn lease_row(
     exchange: &Exchange,
     endpoint: &super::common::PushEndpoint,
     resource: &str,
-) -> Result<RowStep, StepError> {
+    shutdown: &tokio_util::sync::CancellationToken,
+    mut delete_under_lock: Option<&mut std::collections::HashSet<String>>,
+) -> Result<StepDone, StepError> {
+    let step = |plan| execute_plan(store, client, exchange, endpoint, resource, shutdown, plan);
     // Re-dispatched after an unowned row's DELETE: by then the row is gone,
     // or a scope restoration (which takes only the state lock) made it live
     // again before the DELETE condemned it, and it is attached to.
     loop {
         break match store.status(exchange, resource) {
-            RowStatus::Live => Ok(RowStep::Attached),
-            RowStatus::Terminated { server_id } => {
-                match renew_subscription(client, &server_id, None).await {
-                    Ok(expires_at) => {
-                        store.recover(exchange, resource, None, expires_at);
-                        Ok(RowStep::Recovered)
-                    }
-                    Err(error) if subscription_is_gone(&error) => {
-                        let response = create_subscription(
-                            client,
-                            resource,
-                            &endpoint.webhook_url,
-                            &endpoint.client_state,
-                            None,
-                        )
-                        .await
-                        .map_err(|error| StepError::Create(push_error(error)))?;
-                        store.recover(
-                            exchange,
-                            resource,
-                            Some(response.id),
-                            response.expiration_date_time,
-                        );
-                        Ok(RowStep::Recovered)
-                    }
-                    Err(error) => Err(StepError::Prerequisite(push_error(error))),
-                }
-            }
+            RowStatus::Live => step(RowPlan::Attach).await,
+            RowStatus::Terminated { server_id } => step(RowPlan::Recover { server_id }).await,
             RowStatus::Unowned { .. } => {
+                let Some(joined_failures) = delete_under_lock.as_deref_mut() else {
+                    return Err(StepError::Debt);
+                };
                 // A success forgets the row, so the next pass finds nothing to
                 // delete. A failed JOINED attempt is someone else's verdict: this
-                // makes one attempt of its own before giving up.
-                let mut joined_failure = false;
+                // makes one attempt of its own before giving up. Joined
+                // failures are counted per server id across the caller's
+                // passes (a subscribe's phase A hands its record on).
                 while let Some(ticket) = store.begin_prerequisite_delete(exchange, resource) {
                     let own = matches!(ticket, DeleteTicket::Own(_));
+                    let server_id = ticket.server_id().to_string();
                     // Awaited under this resource's lock: the DELETE task never
                     // takes a lifecycle lock, so this cannot deadlock.
-                    if let Err(error) = launch_delete(tasks, client, ticket).await {
-                        if own || joined_failure {
-                            return Err(StepError::Prerequisite(error));
-                        }
-                        joined_failure = true;
+                    if let Err(error) = launch_delete(tasks, client, ticket).await
+                        && (own || !joined_failures.insert(server_id))
+                    {
+                        return Err(StepError::Prerequisite(error));
                     }
                 }
                 // The prerequisite loop ends only once the row is gone or held
                 // live, so the next dispatch is never `Unowned` again.
                 continue;
             }
-            RowStatus::Absent => create_row(store, client, exchange, endpoint, resource).await,
+            RowStatus::Absent => step(RowPlan::Create).await,
         };
     }
 }
 
-async fn create_row(
+/// What one resource step did, and the server id it introduced (a fresh
+/// create, or a recovery's replacement create), which the transaction must
+/// dispose of if it leaves without committing a lease on it.
+struct StepDone {
+    step: RowStep,
+    introduced: Option<String>,
+}
+
+/// Run one planned resource step under the row's lifecycle lock. `Debt` is
+/// not a step: the caller deletes it first (`lease_row` or phase A).
+async fn execute_plan(
     store: &WebhookStore,
     client: &GraphClient,
     exchange: &Exchange,
     endpoint: &super::common::PushEndpoint,
     resource: &str,
-) -> Result<RowStep, StepError> {
-    let response = create_subscription(
-        client,
-        resource,
-        &endpoint.webhook_url,
-        &endpoint.client_state,
-        None,
-    )
-    .await
-    .map_err(|error| StepError::Create(push_error(error)))?;
-    store.insert_row(
-        exchange,
-        resource.to_string(),
-        response.id,
-        response.expiration_date_time,
-    );
-    Ok(RowStep::Created)
+    shutdown: &tokio_util::sync::CancellationToken,
+    plan: RowPlan,
+) -> Result<StepDone, StepError> {
+    // No fresh server write once close has begun: the install would be
+    // refused anyway, and the write and its cleanup spend the close budget.
+    if plan != RowPlan::Attach && shutdown.is_cancelled() {
+        return Err(StepError::Prerequisite(account_closed_error()));
+    }
+    let create = || async {
+        create_subscription(
+            client,
+            resource,
+            &endpoint.webhook_url,
+            &endpoint.client_state,
+            None,
+        )
+        .await
+        .map_err(|error| StepError::Create(push_error(error)))
+    };
+    match plan {
+        RowPlan::Attach => Ok(StepDone {
+            step: RowStep::Attached,
+            introduced: None,
+        }),
+        RowPlan::Recover { server_id } => {
+            match renew_subscription(client, &server_id, None).await {
+                Ok(expires_at) => {
+                    store.recover(exchange, resource, None, expires_at);
+                    Ok(StepDone {
+                        step: RowStep::Recovered,
+                        introduced: None,
+                    })
+                }
+                Err(error) if subscription_is_gone(&error) => {
+                    // The replacement is a fresh server write: none once
+                    // close has begun (the commit would be refused anyway).
+                    if shutdown.is_cancelled() {
+                        return Err(StepError::Prerequisite(account_closed_error()));
+                    }
+                    let response = create().await?;
+                    let id = response.id.clone();
+                    store.recover(
+                        exchange,
+                        resource,
+                        Some(response.id),
+                        response.expiration_date_time,
+                    );
+                    Ok(StepDone {
+                        step: RowStep::Recovered,
+                        introduced: Some(id),
+                    })
+                }
+                Err(error) => Err(StepError::Prerequisite(push_error(error))),
+            }
+        }
+        RowPlan::Create => {
+            let response = create().await?;
+            let id = response.id.clone();
+            store.insert_row(
+                exchange,
+                resource.to_string(),
+                response.id,
+                response.expiration_date_time,
+            );
+            Ok(StepDone {
+                step: RowStep::Created,
+                introduced: Some(id),
+            })
+        }
+        RowPlan::Debt => Err(StepError::Prerequisite(push_error(
+            crate::error::GraphError::Internal {
+                message: "a subscribe step was planned over undeleted debt".to_string(),
+            },
+        ))),
+    }
 }
 
 /// Whether a subscription create was refused for lack of permission on its
@@ -589,30 +751,29 @@ fn is_standing_resource_refusal(error: &AccountError) -> bool {
     )
 }
 
-/// Best-effort DELETE of the rows this request created and will never lease.
-///
-/// A DELETE that fails leaves the row in the store with no lease: cleanup
-/// debt, which the next subscribe for that resource retries before anything
-/// is created beside it. Failures are logged, not returned: the caller needs
-/// the error that failed the request.
-async fn roll_back_created(account: &GraphAccount, exchange: &Exchange, created: &[String]) {
+/// A transaction leaving without committing: dispose of every server id it
+/// introduced. Each is re-decided under its row's lock (`WebhookStore::
+/// dispose_introduced`: kept if a live lease holds the row, else condemned
+/// and its DELETE claimed), every ticket is planned before any is awaited,
+/// and the locks are dropped before the DELETEs run, each in its own tracked
+/// task. A failed DELETE leaves the row as cleanup debt, which the next
+/// subscribe for that resource deletes before creating beside it and any
+/// close retries. Failures are logged by their attempt, not returned: the
+/// caller needs the error that failed the request.
+async fn dispose_introduced(
+    account: &GraphAccount,
+    exchange: Exchange,
+    introduced: &[(String, String)],
+) {
     let store = account.webhooks.store();
-    for resource in created {
-        let Some(server_id) = store.server_id(exchange, resource) else {
-            continue;
-        };
-        match delete_subscription(account.mailboxes.primary(), &server_id).await {
-            Ok(()) => store.remove_row(exchange, resource),
-            Err(cleanup_error) => {
-                tracing::warn!(
-                    target: "bifrost_graph::webhooks",
-                    server_id = %server_id,
-                    error = ?cleanup_error,
-                    "failed to roll back Graph webhook subscription; kept as cleanup debt"
-                );
-            }
-        }
-    }
+    let tickets: Vec<DeleteTicket> = introduced
+        .iter()
+        .filter_map(|(resource, server_id)| {
+            store.dispose_introduced(&exchange, resource, server_id)
+        })
+        .collect();
+    drop(exchange);
+    let _ = run_tickets(&account.push_tasks, account.mailboxes.primary(), tickets).await;
 }
 
 /// The account binding this instance mints into and checks against handles:
@@ -648,9 +809,10 @@ fn reconcile_scopes_in_background(account: &GraphAccount, revision: u64) {
     let store = std::sync::Arc::clone(account.webhooks.store());
     let mut revisions = account.webhooks.scope_revision();
     let tasks = account.push_tasks.clone();
-    // A webhook producer: refused once `close()` has sealed the account, and
-    // one admitted before the seal finishes before the close walk starts.
-    let _ = account.push_tasks.admit_webhook(move || {
+    // A webhook producer: refused once `close()` has sealed the account; one
+    // admitted before the seal is waited for by close's join, and its lease
+    // install is refused once close's walk has retired the instance.
+    let _ = account.push_tasks.admit(move || {
         runtime.spawn(bifrost_types::WorkClass::Live.scope(async move {
             loop {
                 if *revisions.borrow_and_update() != revision {
@@ -690,54 +852,121 @@ async fn reconcile_scopes(
     let store = registry.store();
     let mut retry = false;
     for (handle, resource) in registry.scope_intents() {
-        // One resource's lock at a time. Cleanup has its own retry pass and
-        // never produces a renewal-lane failure or waits on its gate.
-        let exchange = store.lock([resource.clone()]).await;
-        if shutdown.is_cancelled() || !registry.is_current_revision(revision) {
-            return false;
-        }
-        let Some(scopes) = registry.wanted_scopes(&handle, &resource) else {
-            continue;
-        };
-        let lease = store.lease(&exchange, &resource, &handle);
-        if scopes.is_empty() {
-            // Re-decided under the store lock that scope restoration also
-            // takes: a restore that landed since the read above wins.
-            let restored = || {
-                !registry.is_current_revision(revision)
-                    || registry
-                        .wanted_scopes(&handle, &resource)
-                        .is_none_or(|scopes| !scopes.is_empty())
+        let mut joined_failures = std::collections::HashSet::new();
+        'resource: loop {
+            // One resource's lock at a time. Cleanup has its own retry pass and
+            // never produces a renewal-lane failure or waits on its gate.
+            let exchange = store.lock([resource.clone()]).await;
+            if shutdown.is_cancelled() || !registry.is_current_revision(revision) {
+                return false;
+            }
+            let Some(scopes) = registry.wanted_scopes(&handle, &resource) else {
+                break 'resource;
             };
-            if lease.is_some()
-                && let Some(ticket) = store.begin_release(
-                    &exchange,
-                    &resource,
-                    &handle,
-                    &std::collections::HashSet::new(),
-                    restored,
-                )
-            {
-                // The DELETE runs without the lock; see `begin_release`.
-                drop(exchange);
-                retry |= launch_delete(tasks, client, ticket).await.is_err();
-            }
-        } else if let Some(lease) = &lease
-            && !lease.condemned
-            && scopes.iter().all(|scope| lease.scopes.contains(scope))
-        {
-            if lease.scopes != scopes {
-                store.set_live_scopes(&exchange, registry.sink(), &handle, &resource, scopes);
-            }
-        } else {
-            // Existing healthy siblings let us restore without a request.
-            // A deleted row must be reacquired before the handle covers it.
-            match lease_row(store, client, tasks, &exchange, endpoint, &resource).await {
-                Ok(_) => {
-                    store.set_live_scopes(&exchange, registry.sink(), &handle, &resource, scopes);
+            let lease = store.lease(&exchange, &resource, &handle);
+            if scopes.is_empty() {
+                // Re-decided under the store lock that scope restoration also
+                // takes: a restore that landed since the read above wins.
+                let restored = || {
+                    !registry.is_current_revision(revision)
+                        || registry
+                            .wanted_scopes(&handle, &resource)
+                            .is_none_or(|scopes| !scopes.is_empty())
+                };
+                if lease.is_some()
+                    && let Some(ticket) = store.begin_release(
+                        &exchange,
+                        &resource,
+                        &handle,
+                        &std::collections::HashSet::new(),
+                        restored,
+                    )
+                {
+                    // The DELETE runs without the lock; see `begin_release`.
+                    drop(exchange);
+                    retry |= launch_delete(tasks, client, ticket).await.is_err();
                 }
-                Err(_) => retry = true,
+            } else if let Some(lease) = &lease
+                && !lease.condemned
+                && scopes.iter().all(|scope| lease.scopes.contains(scope))
+            {
+                if lease.scopes != scopes {
+                    // A refusal means a newer pass or close owns what follows.
+                    let _ = store.set_live_scopes(
+                        &exchange,
+                        registry.sink(),
+                        &handle,
+                        &resource,
+                        scopes,
+                        revision,
+                    );
+                }
+            } else {
+                // Existing healthy siblings let us restore without a request.
+                // A deleted row must be reacquired before the handle covers it.
+                //
+                // A row that must be DELETEd first is deleted WITHOUT this
+                // resource's lock held, then the resource re-decided from the
+                // top: a multi-resource subscribe that already holds an
+                // earlier-sorting resource and waits for this one would
+                // otherwise wait out the DELETE with that resource held too.
+                if matches!(
+                    store.status(&exchange, &resource),
+                    RowStatus::Unowned { .. }
+                ) && let Some(ticket) = store.begin_prerequisite_delete(&exchange, &resource)
+                {
+                    let own = matches!(ticket, DeleteTicket::Own(_));
+                    let server_id = ticket.server_id().to_string();
+                    drop(exchange);
+                    if launch_delete(tasks, client, ticket).await.is_err()
+                        && (own || !joined_failures.insert(server_id))
+                    {
+                        retry = true;
+                        break 'resource;
+                    }
+                    continue 'resource;
+                }
+                match lease_row(
+                    store, client, tasks, &exchange, endpoint, &resource, shutdown, None,
+                )
+                .await
+                {
+                    // Became debt between the check above and the dispatch
+                    // (a mask change needs no lifecycle lock): delete it with
+                    // the lock dropped, from the top.
+                    Err(StepError::Debt) => continue 'resource,
+                    Ok(done) => {
+                        // The install re-decides retirement, revision and the
+                        // wanted scopes under the store lock: `close()`'s walk no
+                        // longer waits for this pass, so an install after the
+                        // walk enumerated must be refused, not landed unseen. A
+                        // refused install leaves what `lease_row` introduced to
+                        // be disposed of here.
+                        if !store.set_live_scopes(
+                            &exchange,
+                            registry.sink(),
+                            &handle,
+                            &resource,
+                            scopes,
+                            revision,
+                        ) && let Some(server_id) = done.introduced
+                            && let Some(ticket) =
+                                store.dispose_introduced(&exchange, &resource, &server_id)
+                        {
+                            drop(exchange);
+                            // Logged by the attempt. A failure leaves an
+                            // unleased row: rollback debt like a subscribe's,
+                            // which the next subscribe of the resource deletes
+                            // before creating and any close's walk sweeps. This
+                            // pass does not retry it: its own retry walks
+                            // intents, and the row is no intent's any more.
+                            let _ = launch_delete(tasks, client, ticket).await;
+                        }
+                    }
+                    Err(_) => retry = true,
+                }
             }
+            break 'resource;
         }
     }
     retry
@@ -756,9 +985,8 @@ pub(super) async fn unsubscribe_graph(
 ) -> Result<(), AccountError> {
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     let tasks = account.push_tasks.clone();
-    // A plain producer, not one the close walk waits for: a release installs
-    // no lease, so the walk cannot miss anything it does, and a release
-    // stalled on a slow DELETE must not keep the walk from other rows.
+    // A producer: a release installs no lease, so the walk cannot miss
+    // anything it does, and its DELETE runs under no lock.
     let admitted = tasks.admit(move || {
         tokio::spawn(bifrost_types::WorkClass::Live.scope(async move {
             let _ = answer_tx.send(release_handle(&account, &handle).await);
@@ -926,12 +1154,16 @@ async fn plan_release(
 /// delivering; only this account's leases go.
 ///
 /// Runs inside the retirement root `push_tasks::close_account` publishes,
-/// after every webhook producer this account admitted before the seal has
-/// finished, so no subscribe or withdrawal pass of this account can still
-/// commit a lease the walk does not see, nor re-acquire a row for a handle
-/// once the walk revoked its intent. Each row is then re-decided under its
+/// without waiting for this account's subscribe transactions or withdrawal
+/// passes: the walk's enumeration retires the instance in the same store
+/// step, and every lease install re-checks that under the same lock, so a
+/// subscribe or withdrawal pass of this account cannot commit a lease the
+/// walk does not see, nor re-acquire a row for a handle once the walk
+/// revoked its intent. A producer stalled on a slow request therefore holds
+/// up only its own resources' locks, not the walk. Each row is then re-decided under its
 /// own lifecycle lock, every resource concurrently (a resource busy with a
-/// slow PATCH or create of another account holds up only its own row), and
+/// slow PATCH or create of another account holds up only its own row, plus
+/// any row a multi-resource subscriber holds while it waits for that one), and
 /// its DELETE started as soon as it is planned: one attempt per server id
 /// (two of this account's handles on one row condemn it once), an attempt
 /// already in flight elsewhere joined. Debt of other accounts of the factory
@@ -945,14 +1177,19 @@ pub(crate) async fn retire_walk(account: &GraphAccount) {
     let instance = account.webhooks.instance();
     let tasks = &account.push_tasks;
     let client = account.mailboxes.primary();
-    let handles = account.webhooks.handles();
-    let own = store.revoke_for_walk(&handles);
+    // Retire the instance, take its handles, revoke their intents and
+    // enumerate, in one store step: every lease this account installs either
+    // is in this enumeration or is refused (`WebhookStore::retire_instance`).
     // Rows nobody holds live any more (a failed rollback's debt, or leases
     // whose account was dropped unclosed) have no handle anyone will release;
     // Graph keeps delivering them until expiry. The list is only candidates:
     // eligibility is re-decided under the row's lock, which also waits out
     // another account's subscribe still deciding a provisional row.
-    let unowned = store.unowned(instance);
+    let super::registry::WalkPlan {
+        handles,
+        own,
+        unowned,
+    } = store.retire_instance(account.webhooks.sink());
     let mut resources: Vec<(String, bool)> = own.into_iter().map(|r| (r, true)).collect();
     resources.extend(unowned.into_iter().map(|r| (r, false)));
     let rows = resources.into_iter().map(|(resource, held)| {

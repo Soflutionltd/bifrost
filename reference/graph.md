@@ -1477,33 +1477,39 @@ still refused new work):
 1. Cancel the shutdown token (`close()`'s only cancel; webhook subscribes
    check it under their resource locks and again right before their commit).
 2. Seal the account's push registry (`PushTasks`) and, in the same critical
-   section, spawn and track a retirement root, handing it the lease-installing
-   webhook producers (subscribe transactions and withdrawal passes) admitted
-   before the seal (the set is final once sealed). Every
+   section, spawn and track a retirement root. Every
    close publishes one, so a repeated close retries webhook rows and EWS ids
    an earlier attempt failed to delete; the walk and the EWS retirement are
    idempotent, and each close waits on every root still running.
 3. The root marks the EWS release ledger retired and claims a release for
    every `Live` and `Orphaned` streaming subscription (Exchange caps streaming
    subscriptions per mailbox, so a reopen that skipped this burned one until
-   it timed out). It then waits for those producers to finish: each either
-   commits its lease or refuses on the token, and a withdrawal pass may
-   install a lease with no later check, so a walk that enumerated before they
-   finished could miss a lease on a resource it never locked. Releases,
-   renewal steps and EWS work are not waited for there: they install no
-   lease, and a release stalled on a slow DELETE must not hold the walk off
-   every other row. Then it revokes the intents of this account's handles
-   (no withdrawal pass of the account can run any more to re-acquire a row
-   for them) and walks the webhook leases, each resource under its own
+   it timed out). It then starts the webhook walk at once, without waiting
+   for the account's subscribe transactions or withdrawal passes: in ONE
+   store-state step (`WebhookStore::retire_instance`) it retires the account's
+   instance, takes its handles (leases and intents), revokes their intents on
+   every account and enumerates the rows to visit. Every lease install of the
+   account (a subscribe's `commit_leases`, a withdrawal pass's
+   `set_live_scopes`) checks the retirement under that same lock and refuses
+   once it is set, so a lease either precedes the enumeration and is released
+   by the walk, or is never installed; the refused producer disposes of any
+   row it introduced itself (below). The token alone could not fence this: a
+   check-then-commit on another worker thread can straddle the enumeration.
+   A producer stalled on a slow create, PATCH or DELETE therefore holds only
+   its own resources' locks, which the walk meets row by row, and the walk
+   reaches every other row at once. The walk visits the webhook leases, each resource under its own
    lifecycle lock and all resources concurrently, so a row busy with another
-   account's slow request holds up only itself: it plans the release of
+   account's slow request holds up only itself (and, through any holder of a
+   lock set - a multi-resource subscriber or a handle release - that waits
+   on it for its next lock, the rows that holder already holds): it plans the release of
    every lease this account holds, live or condemned, condemns
    every row nobody holds live (a failed rollback's debt, or leases of an
    account dropped unclosed, which no handle will ever release; another
    account's subscribe still deciding a provisional row is waited out by the
    lock and the row re-decided), and claims (or joins) the DELETE of every
    handle-only id the DELETE ledger keeps as debt. One attempt per server id
-   per walk; every DELETE is started before any is awaited, none under a
+   per walk; each row's DELETE starts as soon as that row is planned (a row
+   ready early does not wait for a row still waiting for its lock), none under a
    lock. A row another account of the factory still holds live - the
    replacement of a reopen - is not deleted; only this account's lease goes.
    Without the walk, each reopen stranded one live webhook subscription per
@@ -1515,8 +1521,7 @@ still refused new work):
 
 The registry has two doors. PRODUCERS - work that may touch the server on its
 own initiative: a webhook subscribe transaction, `push_unsubscribe`'s release,
-a renewal step, a withdrawal pass (the subscribe and the withdrawal pass
-through `admit_webhook`, which records them for the root's wait), an EWS
+a renewal step, a withdrawal pass, an EWS
 Subscribe, and an EWS session's own
 fresh release - go through admission, which refuses once sealed, atomically
 with the seal; a refused `push_unsubscribe` answers `AccountClosed` (the walk
@@ -1583,10 +1588,24 @@ others may cover some of the folders), and an Outlook user is better served by
 a failed session the engine retries, with polling meanwhile, than by folders
 that silently never notify. Every id it named is recorded and released, all
 claimed before any is awaited, with the turn held until they settle; the
-session then fails `Protocol(ParseFailed)`. This covers a response the EWS
-executor accepts; a response it rejects before the Subscribe parser sees it
-(a mixed success and error envelope, a malformed suffix) loses its ids like
-any unreadable answer. A failure is handed over with the same two-phase ack:
+session then fails `Protocol(ParseFailed)`, or with the provider's own
+classified error when the answer also carried an error result. Subscribe and Unsubscribe
+answers bypass the executor's general fault and response-class scans and are
+read by `ews::single_result`, which walks the full local-name path
+`Envelope/Body/<Op>Response/ResponseMessages/<Op>ResponseMessage`: an id
+counts only as a text-only `SubscriptionId` directly under a result message,
+and every such id closed before the document stops being readable is
+returned with the verdict, so a mixed answer (an error result beside the
+success naming the subscription), a malformed suffix or a body that is not
+valid UTF-8 after the id still hands the id over for release. Success is
+exactly one result message, classed `Success` with no code or `NoError`, one
+id occurrence, in a complete document with one Envelope, Body, payload and
+`ResponseMessages`. An answer naming an id the ledger already holds did not
+acquire it (Exchange mints one per subscription): a success naming one is
+refused, and a refused answer's known ids are neither recorded nor released,
+so a session's live subscription is never torn down on a stranger's behalf.
+An answer the transport turns into an error (an HTTP error status, a lost
+connection) still names nothing. A failure is handed over with the same two-phase ack:
 the session acks it in the step that takes it, and the task logs any failure
 no ack confirms (the session was dropped with it queued, or stop or close won),
 after freeing the turn. The session itself returns `Stopped`
@@ -2233,8 +2252,8 @@ believing it had a registration; the engine already skips empty lists at its own
 boundary). It then groups by Graph
 subscription resource, files any scope with no subscribable resource into the
 failed lane, leases one server subscription (a ROW) per resource, and
-best-effort deletes any rows it created if a later step fails or the outcome
-ledger cannot be closed (`roll_back_created`).
+best-effort deletes any rows it introduced if a later step fails, the outcome
+ledger cannot be closed or the commit is refused (`dispose_introduced`).
 
 Rows are owned by the factory, not by handles. Graph refuses a second
 subscription with the same `resource` and `changeType` with 409 ("Subscription
@@ -2264,7 +2283,26 @@ covered scopes, condemned}`. The rules:
   DELETE goes through the DELETE ledger (below): one already in flight is joined, and
   only if that joined attempt failed does the subscribe make one of its own;
   a failure of its own attempt fails the request as a prerequisite. No row:
-  create.
+  create. A multi-resource subscribe plans first: under its whole lock set it
+  classifies every row in one store step, and if any must be DELETEd first
+  (no live lease, or a DELETE already in flight on its id) it claims or joins
+  those DELETEs, DROPS the set, awaits them, retakes the set and plans again,
+  so an old inbox row's slow DELETE never holds its calendar row's lock.
+  Nothing provisional exists yet, so dropping the set exposes nothing.
+  Attempt ownership is carried by server id: an own failure ends the request,
+  a joined failure earns one pass that claims its own, a second joined
+  failure on the same id ends the request. After four passes whatever debt
+  remains is deleted under the set (only under sustained churn by peers).
+  The plan is then executed as pinned: a row planned attachable is attached
+  even if its last holder withdraws meanwhile, since nothing can condemn it
+  or start its DELETE while the set is held. A withdrawal pass re-acquiring a
+  row likewise deletes debt with its one resource's lock dropped and then
+  re-decides the resource, so a multi-resource subscribe waiting for that
+  lock never waits out the DELETE with its earlier resources held. Every
+  fresh server write of a subscribe or withdrawal pass (each create or
+  PATCH, and a recovery's replacement create) is skipped when the token is
+  already cancelled as the step starts; a write already started runs to its
+  answer, and what it introduced is disposed of when the install is refused.
 - Release (`push_unsubscribe`, `close()`, a withdrawal pass): a row another
   live lease holds only loses this lease. A row left with no other live holder
   has EVERY lease on it condemned under the row's lifecycle lock (one
@@ -2277,7 +2315,9 @@ covered scopes, condemned}`. The rules:
   intent and plans, and retries if it grew, so a withdrawal pass re-acquiring
   a row for that handle cannot install a lease after the release. A withdrawal pass re-checks its handle's wanted scopes and
   revision under the same store lock, so a restoration that landed since its
-  read keeps the row. Every row is attempted and the first failure returned. The release is the
+  read keeps the row; its re-acquiring install (`set_live_scopes`) likewise
+  re-checks the account's retirement, its revision and the handle's wanted
+  scopes under the store lock and is refused if any moved. Every row is attempted and the first failure returned. The release is the
   effect the engine most often stops waiting for (a reattach's bounded
   teardown of the old handle); held across its DELETE, a lock would stall the
   replacement's RECREATE ask until Graph answered.
@@ -2294,9 +2334,14 @@ covered scopes, condemned}`. The rules:
   failure clears the claim and leaves the debt where it lives: a row's
   condemned leases, or, for a handle-only id no row holds, a bare entry that
   any later release of that id or any close of the factory's accounts
-  retries. The rollback of a subscribe's own creates and a recreate's undo
-  are not ledger DELETEs: they run under the row's lock, on rows no one else
-  can reach meanwhile.
+  retries. A subscribe or withdrawal pass that leaves without committing
+  disposes of every server id it introduced (a create, or a recovery's
+  replacement create) through the ledger too: re-decided under the row's
+  lock, the row stays if a live lease holds it (a recovered row's other
+  holders), otherwise it is condemned and its DELETE claimed, all tickets
+  planned before any is awaited and the locks dropped first. A recreate's
+  undo in the renewal session is not a ledger DELETE: it runs under the row's
+  lock, on a row no one else can reach meanwhile.
 - A lease is live only while it is not condemned AND its account is still
   alive (the store holds accounts weakly), and while it covers at least one
   scope that the account has not withdrawn. The last live holder's release
@@ -2314,13 +2359,16 @@ covered scopes, condemned}`. The rules:
   transaction, a release, a renewal step, a recreate - runs in a task the
   account owns. All but the release hold the lifecycle locks of the resources
   they touch through their local commit; the release condemns under them and
-  DELETEs outside them (above). Locks are per resource, taken as a whole set
+  DELETEs outside them, and a subscribe's or withdrawal pass's prerequisite
+  DELETE and a disposal's DELETEs likewise run with the locks dropped, the
+  step re-planned after (above). Locks are per resource, taken as a whole set
   in sorted order, and nothing holding a set acquires another, so a slow
   create, PATCH or recreate for one resource no longer stalls row work on a
   resource outside its own transaction's set (a multi-resource subscribe
-  still holds all of its resources while any one of its steps, a joined
-  prerequisite DELETE included, is slow; the one factory-wide exchange this
-  replaced stalled every resource). A dropped caller cannot leave a server effect unrecorded, and two
+  still holds all of its resources while one of its creates or PATCHes is
+  slow, but never across a prerequisite DELETE short of the four-pass
+  fallback; the one factory-wide exchange this replaced stalled every
+  resource). A dropped caller cannot leave a server effect unrecorded, and two
   effects on one live row never interleave.
 - Generations come from one store-wide counter that never resets, so an event
   queued against `(resource, generation)` can never match a later incarnation.
@@ -2505,8 +2553,10 @@ Renewal and deletion encode opaque subscription ids as single URL path component
 grouping, handle mint, the closed-account refusal) and then hands the row
 steps, the rollback, the ledger close and the lease commit to a task spawned on
 the runtime (`run_subscribe` / `create_and_register`); the caller's future only
-awaits it. The task holds the lifecycle locks of every resource it names for
-the whole transaction and releases them BEFORE waiting for the caller's ack,
+awaits it. The task holds the lifecycle locks of every resource it names from
+its plan through its commit (dropping them only around phase A's
+prerequisite DELETEs and before awaiting a disposal's DELETEs) and releases
+them BEFORE waiting for the caller's ack,
 so an abandoned caller cannot hold up other row work on those resources. Dropping the caller therefore cannot skip
 a rollback DELETE, unwind the loop over live creates, or die between the lease
 commit and the return. Nothing is spawned or written before the first poll, so
@@ -2519,7 +2569,8 @@ the same synchronous step that takes the result, and the task treats a failed
 send or a missing ack as "no caller holds this handle" and releases it through
 `unsubscribe_graph`. If a DELETE fails there the lease is condemned, so
 `close()` retries it. On the normal path the ack disarms the cleanup. The ack
-wait yields to the shutdown token: a committed lease preceded the cancel, so
+wait yields to the shutdown token: a committed lease preceded the walk's
+enumeration (a later commit is refused), so
 the close walk owns it, and a waiter alive but never polled again must not
 hold `close()`. The waiter in turn reads the token in the step that takes a
 successful result with a handle: taken after the cancel, it is refused as
@@ -2530,13 +2581,15 @@ that close then retires, like any handle outstanding at close. Errors and
 handle-less results pass through.
 
 `close()` interaction: `close_account` cancels the account shutdown token
-before the retirement walk, which runs only after every subscribe and
-withdrawal pass admitted before the seal has finished. The token gates only lease
-ACQUISITION: a subscribe checks it after taking its locks and again
-immediately before its commit, with no await between that check and the
-commit. A subscribe that commits first is released by the retire; one that
-reaches its commit after sees the cancel, rolls back the rows it created and
-returns an error. Release, rollback and recreate never consult the token. A
+before the retirement walk. A subscribe checks the token after taking its
+locks and again before its commit, and refuses early; the authoritative fence
+is the commit itself, which `commit_leases` refuses once the walk has retired
+the instance, under the store lock the walk enumerates under. A subscribe
+that commits first is released by the walk; one that commits after is
+refused, disposes of the rows it introduced and returns an error. Release,
+disposal and the renewal session's recreate never consult the token (a
+subscribe's or withdrawal pass's own replacement create does, like every
+fresh write of theirs). A
 subscribe on an already closed account is refused before its first request,
 and its task is admitted through the push registry, which refuses it once
 close has sealed it.
@@ -2589,10 +2642,24 @@ without touching the ledger (the spawn that drops it runs under the ledger
 lock), and the next release treats that stale `Releasing` entry as
 `Orphaned`. Concurrent
 close/session release waits on that same completion;
-Success or an explicit subscription ownership denial retires the ID. Any
-other failure keeps it `Orphaned`, retired ledger or not: the mailbox slot is
-still held, and an Outlook user expects the next close to try again rather
-than the id to be forgotten while Exchange keeps it. Failures log at warn.
+Success, an explicit subscription ownership denial
+(`ErrorSubscriptionAccessDenied`), or Exchange saying the subscription is gone
+(`ErrorSubscriptionNotFound`, `ErrorSubscriptionUnsubscribed`, parsed to their
+own `SoapFaultCode::ErrorSubscriptionNotFound`) retires the ID; either code
+counts only as the Unsubscribe answer's one sound outcome (a single result
+or a single Body fault in a complete document), never read out of a mixed or
+truncated answer. Retiring on not-found is a client policy: Microsoft
+documents a wrong-backend not-found for streaming requests sent without
+affinity, which this client keeps none of (affinity would mean replaying the
+backend cookie Exchange returns; `X-AnchorMailbox` alone is not it).
+Misjudged, a subscription lives to its own idle timeout; retried forever, a
+gone id costs the mailbox's EWS budget on every later Subscribe and close.
+`ErrorInvalidSubscription` is not retired (Exchange also answers it across a
+server restart). Any other failure keeps the ID `Orphaned`, retired ledger or
+not: the mailbox slot is still held, and an Outlook user expects the next
+close to try again rather than the id to be forgotten while Exchange keeps it.
+Nothing bounds the retries of an id that keeps failing some other way.
+Failures log at warn.
 Dropping a live session leaves its ID orphaned for the next Subscribe or close.
 Subscribe is not raced against stop, so a response received after stop/close is
 recorded and released. A response that never arrives can leave an unknowable

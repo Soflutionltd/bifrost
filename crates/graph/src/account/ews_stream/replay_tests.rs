@@ -46,6 +46,48 @@ async fn ews_subscribe_is_not_replayed_and_reads_are() {
     let _ = client.find_folder("inbox", &EwsHeaders::default()).await;
     assert_eq!(script.requests().len(), 2);
 }
+fn answering(bodies: Vec<Vec<u8>>) -> (EwsClient, std::sync::Arc<ScriptedDispatch>) {
+    let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
+        status: reqwest::StatusCode::OK,
+        headers: reqwest::header::HeaderMap::new(),
+        body: bytes::Bytes::from(body),
+    }));
+    let net = bifrost_net::test_support::scripted_account(
+        &script,
+        bifrost_net::NetConfig::default(),
+        vec![],
+        std::sync::Arc::new(bifrost_net::StaticTokenSource::new("token", None)),
+        bifrost_net::RetryPolicy::disabled(),
+    );
+    let client = crate::client::GraphClient::new("graph-token").with_outlook_source(
+        std::sync::Arc::new(bifrost_net::StaticTokenSource::new("token", None)),
+    );
+    (
+        EwsClient::new(net, client.ews_url(), client.outlook_auth()),
+        script,
+    )
+}
+
+/// Through the production client: an answer the executor's general scans
+/// would have refused whole (an error result beside the success that names
+/// the subscription; a valid answer followed by a byte that is not UTF-8)
+/// still hands back the id for release.
+#[tokio::test]
+async fn a_rejected_subscribe_answer_still_names_its_subscription() {
+    let mixed = br#"<s:Envelope xmlns:s="s" xmlns:m="m"><s:Body><m:SubscribeResponse><m:ResponseMessages><m:SubscribeResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SubscriptionId>live</m:SubscriptionId></m:SubscribeResponseMessage><m:SubscribeResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorServerBusy</m:ResponseCode></m:SubscribeResponseMessage></m:ResponseMessages></m:SubscribeResponse></s:Body></s:Envelope>"#.to_vec();
+    let mut corrupt = br#"<s:Envelope xmlns:s="s" xmlns:m="m"><s:Body><m:SubscribeResponse><m:ResponseMessages><m:SubscribeResponseMessage ResponseClass="Success"><m:SubscriptionId>kept</m:SubscriptionId></m:SubscribeResponseMessage></m:ResponseMessages></m:SubscribeResponse></s:Body>"#.to_vec();
+    corrupt.push(0xFF);
+    corrupt.extend_from_slice(b"</s:Envelope>");
+    for (body, id) in [(mixed, "live"), (corrupt, "kept")] {
+        let (client, script) = answering(vec![body]);
+        let Err(failure) = subscribe(&client, &[]).await else {
+            panic!("the answer is refused");
+        };
+        assert_eq!(failure.ids, [id]);
+        assert_eq!(script.requests().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn ews_streaming_request_is_not_replayed_by_net() {
     let (client, script) = fixture();

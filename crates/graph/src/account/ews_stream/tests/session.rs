@@ -320,7 +320,10 @@ async fn denied_ews_release_is_retired() {
         }
         .boxed()
     });
-    assert!(!registry.record("id".into(), denied));
+    assert_eq!(
+        registry.record("id".into(), denied),
+        Recorded::Fresh { retired: false }
+    );
     registry
         .release(&tasks, "id", ReleaseAuthority::Counted)
         .await;
@@ -360,11 +363,15 @@ async fn the_next_subscribe_releases_orphaned_subscriptions_first() {
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
     register(&account, "h", vec![ews_scope("rest", "ews")]).await;
     let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = Arc::new(tokio::sync::Notify::new());
     let seen = Arc::clone(&released);
+    let gate = Arc::clone(&answer);
     let releaser: EwsReleaser = Arc::new(move |_| {
         let seen = Arc::clone(&seen);
+        let gate = Arc::clone(&gate);
         async move {
             seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            gate.notified().await;
             Ok(())
         }
         .boxed()
@@ -380,14 +387,31 @@ async fn the_next_subscribe_releases_orphaned_subscriptions_first() {
         ScriptStep::Respond(subscribe_response_xml("new")),
         ScriptStep::Hang,
     ]);
+    // Another Subscribe holds the turn: the orphan must wait for it. A
+    // release at the session's start (the old place) would not.
+    let turn = Arc::clone(&account.ews.subscribe_turn).lock_owned().await;
     let mut session = ews_session(account.clone(), Arc::new(transport), SessionStop::never());
     let mut next = Box::pin(session.next());
-    assert!(futures::poll!(&mut next).is_pending());
-    assert!(requests.recv().await.unwrap().contains("<m:Subscribe>"));
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::task::yield_now().await;
+    }
     assert!(
-        released.load(std::sync::atomic::Ordering::SeqCst),
-        "the orphan is released before the Subscribe is sent",
+        !released.load(std::sync::atomic::Ordering::SeqCst),
+        "the orphan is released under the subscribe turn, not before it",
     );
+    drop(turn);
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        requests.try_recv().is_err(),
+        "the Subscribe waits until the orphan's release settles"
+    );
+    answer.notify_one();
+    assert!(requests.recv().await.unwrap().contains("<m:Subscribe>"));
     assert!(matches!(next.await, Some(E::Established)));
     assert!(
         !account
@@ -450,13 +474,14 @@ async fn a_failed_release_at_close_stays_debt_a_later_close_retries() {
 }
 
 /// A Subscribe response naming more than one subscription is refused, and
-/// every id it named is released before the session fails.
+/// every id it named is released before the session fails. Both ids sit in
+/// ONE result message: an earlier parser kept only the last id of a message,
+/// so the first would have gone unreleased.
 #[tokio::test]
 async fn a_subscribe_answer_with_two_ids_is_refused_and_both_are_released() {
     let two = subscribe_response_xml("first").replace(
         "</m:SubscribeResponseMessage>",
-        "</m:SubscribeResponseMessage><m:SubscribeResponseMessage ResponseClass=\"Success\">\
-         <m:SubscriptionId>second</m:SubscriptionId></m:SubscribeResponseMessage>",
+        "<m:SubscriptionId>second</m:SubscriptionId></m:SubscribeResponseMessage>",
     );
     let (account, mut session, mut requests) = setup(vec![
         ScriptStep::Respond(two),
@@ -493,10 +518,16 @@ async fn an_ended_session_frees_its_lane_before_the_terminal_item() {
     drop(session);
 }
 
-/// A session stopped while its Subscribe is in flight drops its handoff ends
-/// before the terminal item: the caller may keep the ended stream without
-/// polling it again, and the Subscribe task must still be able to release
-/// the late answer rather than wait on that caller.
+/// A session stopped while its Subscribe is in flight: the caller may keep
+/// the ended stream without polling it again, and the Subscribe task must
+/// still release the late answer rather than wait on that caller.
+///
+/// This pins the public behaviour, not the session body's explicit drop of
+/// its handoff ends before the terminal item: through the public stream that
+/// drop cannot be isolated, because `leased_session` already drops the whole
+/// inner stream before forwarding a terminal item, and the task's ack wait
+/// also yields to the stop. The drain's own disposition is pinned by
+/// `a_failure_queued_when_stop_wins_is_delivered_and_acked`.
 #[tokio::test]
 async fn a_stopped_session_held_unpolled_does_not_hold_the_late_answer() {
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);

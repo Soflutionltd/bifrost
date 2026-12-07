@@ -127,9 +127,13 @@ fn the_framing_matches_whole_element_names_only() {
 
 #[test]
 fn parses_subscribe_response_xml() {
-    let subscriptions =
-        parse_subscribe_response(&subscribe_response_xml("sub-1")).expect("parse succeeds");
-    assert_eq!(subscriptions, vec!["sub-1".to_string()]);
+    let answer = subscribe_answer(&subscribe_response_xml("sub-1"));
+    assert!(answer.verdict.is_ok(), "{:?}", answer.verdict);
+    assert_eq!(answer.ids, vec!["sub-1".to_string()]);
+}
+
+fn subscribe_answer(xml: &str) -> crate::ews::single_result::SingleResultAnswer {
+    interpret_single_result(xml.as_bytes(), SingleResultOp::Subscribe)
 }
 
 fn email_scope(folder: &str) -> CursorScope {
@@ -444,11 +448,9 @@ fn subscribe_response_without_a_subscription_id_yields_no_subscription() {
     </m:SubscribeResponse>
   </s:Body>
 </s:Envelope>"#;
-    assert!(
-        parse_subscribe_response(xml)
-            .expect("parse should succeed")
-            .is_empty()
-    );
+    let answer = subscribe_answer(xml);
+    assert!(answer.ids.is_empty());
+    assert!(answer.verdict.is_err());
 }
 
 #[test]
@@ -486,20 +488,18 @@ fn stream_parsers_resolve_references_and_refuse_unresolvable_ones() {
         .expect("well-formed references parse");
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].subscription_id.as_deref(), Some("a&bC"));
-    assert_eq!(
-        parse_subscribe_response(&subscribe("a&amp;b&#x43;")).expect("parses"),
-        vec!["a&bC".to_string()]
-    );
+    let answer = subscribe_answer(&subscribe("a&amp;b&#x43;"));
+    assert!(answer.verdict.is_ok(), "{:?}", answer.verdict);
+    assert_eq!(answer.ids, vec!["a&bC".to_string()]);
 
     for bad in ["a&bogus;b", "a&#xD800;b"] {
         assert!(
             parse_streaming_notifications(&notification(bad)).is_err(),
             "notification {bad:?}"
         );
-        assert!(
-            parse_subscribe_response(&subscribe(bad)).is_err(),
-            "subscribe {bad:?}"
-        );
+        let answer = subscribe_answer(&subscribe(bad));
+        assert!(answer.verdict.is_err(), "subscribe {bad:?}");
+        assert!(answer.ids.is_empty(), "subscribe {bad:?}");
     }
 }
 
@@ -626,20 +626,20 @@ fn scripted(steps: Vec<ScriptStep>) -> (ScriptedEws, tokio::sync::mpsc::Unbounde
     )
 }
 
-impl EwsExecute for ScriptedEws {
-    async fn execute(
-        &self,
-        body_xml: &str,
-        _headers: &EwsHeaders,
-        _replay: bifrost_net::ReplayPolicy,
-    ) -> Result<String, EwsError> {
+/// Marks a request the scripted transport received through `execute_raw`,
+/// so a test can tell which executor door a request took.
+const RAW: &str = "RAW:";
+
+impl ScriptedEws {
+    async fn play(&self, body_xml: &str, raw: bool) -> Result<String, EwsError> {
         let step = self
             .steps
             .lock()
             .await
             .pop_front()
             .unwrap_or_else(|| panic!("EWS script exhausted by request: {body_xml}"));
-        let _ = self.request_tx.send(body_xml.to_string());
+        let marker = if raw { RAW } else { "" };
+        let _ = self.request_tx.send(format!("{marker}{body_xml}"));
         match step {
             ScriptStep::Respond(xml) => Ok(xml),
             ScriptStep::Delayed(ready, xml) => {
@@ -649,6 +649,28 @@ impl EwsExecute for ScriptedEws {
             ScriptStep::Fail(error) => Err(error),
             ScriptStep::Hang => std::future::pending().await,
         }
+    }
+}
+
+impl EwsExecute for ScriptedEws {
+    async fn execute(
+        &self,
+        body_xml: &str,
+        _headers: &EwsHeaders,
+        _replay: bifrost_net::ReplayPolicy,
+    ) -> Result<String, EwsError> {
+        self.play(body_xml, false).await
+    }
+
+    /// The same script: a scripted answer is the raw body Exchange sent. The
+    /// request is reported with the `RAW` marker.
+    async fn execute_raw(
+        &self,
+        body_xml: &str,
+        _headers: &EwsHeaders,
+        _replay: bifrost_net::ReplayPolicy,
+    ) -> Result<bytes::Bytes, EwsError> {
+        self.play(body_xml, true).await.map(bytes::Bytes::from)
     }
 }
 
@@ -687,3 +709,4 @@ fn unreplayed_unavailable() -> EwsError {
 }
 
 mod session;
+mod teardown;
