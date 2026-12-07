@@ -114,17 +114,16 @@ impl TraceContext {
         if bytes.len() < 2 {
             return Err(TraceContextError::Malformed);
         }
-        let version = decode_hex::<1>(&traceparent[..2]).ok_or(TraceContextError::Malformed)?;
+        let version = decode_hex::<1>(&bytes[..2]).ok_or(TraceContextError::Malformed)?;
         if version != [0] {
             return Err(TraceContextError::UnsupportedVersion);
         }
         if bytes.len() != 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
             return Err(TraceContextError::Malformed);
         }
-        let trace_id = decode_hex::<16>(&traceparent[3..35]).ok_or(TraceContextError::Malformed)?;
-        let parent_id =
-            decode_hex::<8>(&traceparent[36..52]).ok_or(TraceContextError::Malformed)?;
-        let [flags] = decode_hex::<1>(&traceparent[53..55]).ok_or(TraceContextError::Malformed)?;
+        let trace_id = decode_hex::<16>(&bytes[3..35]).ok_or(TraceContextError::Malformed)?;
+        let parent_id = decode_hex::<8>(&bytes[36..52]).ok_or(TraceContextError::Malformed)?;
+        let [flags] = decode_hex::<1>(&bytes[53..55]).ok_or(TraceContextError::Malformed)?;
         Self::new(trace_id, parent_id, flags, tracestate.map(str::to_owned))
     }
 
@@ -227,8 +226,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let bytes = text.as_bytes();
+fn decode_hex<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
     if bytes.len() != N * 2 {
         return None;
     }
@@ -336,6 +334,23 @@ mod tests {
             TraceContext::parse(SAMPLE, Some("bad\nstate")),
             Err(TraceContextError::InvalidTracestate)
         );
+    }
+
+    #[test]
+    fn non_ascii_traceparent_is_malformed() {
+        assert_eq!(
+            TraceContext::parse("\u{20ac}", None),
+            Err(TraceContextError::Malformed)
+        );
+        for range in [3..5, 36..38, 53..55] {
+            let mut value = SAMPLE.to_owned();
+            value.replace_range(range, "\u{e9}");
+            assert_eq!(
+                TraceContext::parse(&value, None),
+                Err(TraceContextError::Malformed),
+                "{value}"
+            );
+        }
     }
 
     #[test]

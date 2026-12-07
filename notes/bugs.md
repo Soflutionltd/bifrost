@@ -710,14 +710,15 @@ names a different instant and is NOT marked dropped. A fix builds a jiff
 STANDARD/DAYLIGHT pair with yearly BYMONTH/BYDAY rules) and prefers it over
 the tzdb, with DTSTART resolution on the same path. Since T-calzone the
 projection also attaches these tzdb instants to every TZID wall clock
-(`EventTime::resolved_instant`), and two more paths now rest on them: the
-DURATION the writer emits for an end in the second pass of a fall-back hour is
-measured from the tzdb instant of the written DTSTART, so under a retained
-VTIMEZONE whose offset at the start differs the server's end moves by that
-difference; and a cross-provider copy carries the tzdb instant. The range guard
-and same-TZID ordering were deliberately kept off them (`select_range_resource`
-in `crates/caldav/src/account.rs`, `validate_pair` in `ical.rs`); once the
-VTIMEZONE is evaluated, both can read real instants. Separately, bifrost-jmap
+(`EventTime::resolved_instant`), so a cross-provider copy carries the tzdb
+instant. The writer computes a second-pass DURATION from the tzdb instant of
+the written DTSTART. `check_written_bounds` in `ical.rs` already uses the
+written body's VTIMEZONE for bound ordering when it can evaluate the definition,
+and refuses a newly written second-pass DURATION if it lands at a different
+instant under that definition. The range guard (`select_range_resource` in
+`crates/caldav/src/account.rs`) still ignores the attached tzdb instants. It
+could use resource-defined instants once read projection resolves them.
+Separately, bifrost-jmap
 adds a duration's days to the written start wall clock while the shared
 `zoned_end` counts from the resolved start, so the two differ for a start
 written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.

@@ -832,28 +832,6 @@ Narrow edge cases, audits with no known defect, and design work.
   `drive_changes_stream` was removed, so every constructor passes `None` /
   `false`. Delete the knobs and their stream arms. (NARROW lateral.)
 
-- **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
-  A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
-  `Email/get` state its flags came from, because the shared
-  `bifrost-types::HydratedObjectKind::FlagsOnly` holds only a `FlagSet`. A
-  consumer refreshing flags before a caller-versioned flag write must use
-  `Metadata` to get a token from the same response. Closing it needs a shared
-  version carrier on the flags-only kind in bifrost-types, which every
-  provider's hydration then fills.
-  Design sparred (2026-12-06): reshape to `FlagsOnly { flags, version:
-  ServerVersion }`, `version` being a precondition for exactly the flags
-  returned. JMAP: the same `StateAt` its Metadata arm builds from that
-  `Email/get`. IMAP: a `ModSeq` only when it provably came with the returned
-  FLAGS under usable CONDSTORE, else `Unavailable`. Graph REST: the validator
-  `inventory.rs` already extracts from the same body (`@odata.etag`, else the
-  changeKey fallback). Gmail and Graph EWS public folders: `Unavailable` (no
-  caller-versioned door enforces them). Graph's lenient degrade arms must
-  carry `Unavailable` or validate complete flags first. Blocked only on
-  ownership: the sync read-back match (`crates/sync/src/mutation/readback.rs`)
-  and three sync test constructions must change to the struct variant.
-  (`FetchResponse::merge` now folds FLAGS and MODSEQ as a pair, so the
-  folded IMAP MODSEQ is never newer than the folded FLAGS.)
-
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
   retention), but a target can still scan its whole bucket (same scope, same

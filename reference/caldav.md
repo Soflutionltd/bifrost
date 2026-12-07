@@ -671,8 +671,7 @@ its scope and action.
   before tokenization. The CN read path is a pure RFC 6868 decode, which is
   what keeps a literal backslash from being eaten. The cost is that a
   display name that genuinely contains `\,` is read as Exchange's escaping;
-  the two are indistinguishable on the wire. VTIMEZONE generation carries
-  the zone's tzdb transitions (see `event_create` below).
+  the two are indistinguishable on the wire.
 - `capabilities.rs` - calendar-only `AccountCapabilities`. Mutation
   reassertion is `MutationReassertion::NONE`: the account has no mail bulk
   doors.
