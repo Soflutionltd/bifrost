@@ -511,6 +511,10 @@ pub(in crate::engine) async fn reattach_phased(
                     }
                     result = Err(Error::InventoryUndelivered);
                 }
+                // An unsettled backfill retirement refused the resume read:
+                // staged below as a capacity wait, a `Resume` that condemns
+                // nothing, like a walk that reached no reader.
+                PurgeEvidence::BackfillDeferred => result = Err(Error::InventoryUndelivered),
             }
             // A walk that reached no reader, or whose row awaits its purge, is
             // not a failed replacement: stage its obligation with the scope's
@@ -530,6 +534,10 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 if matches!(purge, PurgeEvidence::Failed(_)) {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
+                } else if purge == PurgeEvidence::BackfillDeferred
+                    && ctx.cursors.snapshot_registered(scope).is_none()
+                {
+                    staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));
                 } else if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
                     // The old deferred-attach worker installed the scope while
                     // the owner was free: carry its cursor through the swap.

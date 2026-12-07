@@ -2317,6 +2317,23 @@ the numbered queues, checkpoints and walks intact.
   replacement and spending the account's restart budget, and a scoped recovery
   owes the purge as a parked restart. Pinned by
   `a_refused_purge_at_a_reattach_stages_only_its_own_folder`.
+  The classified read admits and settles the change lane before it looks at
+  the backfill lane. A refusal charged to the backfill lane alone (a pending
+  backfill retirement at admission or at the final revision check, or a
+  refused backfill settle, with the change lane's admission still holding) is
+  answered as `ChangeRead::BackfillDeferred`, never as `PurgeBlocked`: it is
+  no verdict about the change row. Attach (preflight and every establishment
+  reread) parks such a scope as a `Resume` on the capacity recheck; `run_establish`
+  reports `PurgeEvidence::BackfillDeferred`, which scoped recovery parks as the
+  repair its continuation would re-offer and a reattach stages as
+  `StagedWait::Capacity`; a deferred-inventory reread requeues the walk; and a
+  classified restart counts it as its change retirement settled. Treating it
+  as a purge block condemned the row and parked a restart that retired a valid
+  change cursor; an enterprise user expects the folder to resume where it
+  was, not re-download. Because a parked resume can now reach a row attach
+  never inspected, the live `run_establish` path restarts a stored cursor
+  whose native selection changed, as attach's `establish_one` does. Pinned by
+  `a_backfill_only_retirement_defers_the_classified_read_without_condemning`.
   A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
   deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
@@ -6743,6 +6760,12 @@ Ingress reserves an invalidation attempt for each affected scope and lane
 under the retirement lock before notifying the writer. One attempt can cover
 the entire op. Timed retries and authority reads reuse the same op and join
 any tracked attempt for their lane. The writer never awaits invalidation.
+An attempt whose store call has not answered within two minutes is
+abandoned by its own task, which frees its lanes for the next retry or
+authority read to replay the same op: a store that committed and lost its
+reply must not block the lane until detach. The abandoned attempt confirms
+nothing, and replay is idempotent per the store contract above. Each attempt
+clears only the entries that carry its own id.
 Its drain retires publication boundaries, carries debt and revokes locally
 earned authority. For a lane whose invalidation is unconfirmed, it durably
 records the op before removing the pending registration. Reads and
@@ -6801,8 +6824,9 @@ reads and permits need only the backfill revision. The writer checks those
 revisions again before adopting the result of a store call. Even a store
 read that observes the replacement generation must be retried if the
 operation began before retirement. The writer answers
-`Error::LaneRetirementPending`, and classified change reads route that
-answer through the scope's purge retry path.
+`Error::LaneRetirementPending`. Classified change reads route a change-lane
+refusal through the scope's purge retry path and a backfill-only refusal
+through a non-condemning `BackfillDeferred` retry.
 
 Deferred inventory keeps both lane generations from attach's classified read,
 including when the row is absent. Scoped establishment passes the generations

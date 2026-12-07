@@ -91,6 +91,16 @@ pub(crate) enum ChangeRead {
     /// the refusal is that op's settlement: the parked repair must join it
     /// rather than mint a second retirement of the same lane.
     PurgeBlocked(Error, Option<crate::RetirementOp>),
+    /// The change lane is settled and admitted, but a backfill-lane
+    /// retirement of the scope is pending or owed and not yet settled, so the
+    /// read cannot hand out the backfill generation a lineage begin needs.
+    /// This is no verdict about the change row: the caller retries the read
+    /// later and never condemns the row over it. Condemning it (as a
+    /// `PurgeBlocked` once did for this case) parked a restart that later
+    /// retired a valid change cursor and forced the folder through a fresh
+    /// sync; an enterprise user whose history rows are being rebuilt expects
+    /// the folder's mail to resume where it was, not to re-download.
+    BackfillDeferred(Error),
     /// Anything else: an unloadable ledger, or the row read itself failing.
     Failed(Error),
 }
@@ -98,7 +108,9 @@ pub(crate) enum ChangeRead {
 impl ChangeRead {
     pub(crate) fn into_error(self) -> Error {
         match self {
-            Self::PurgeBlocked(error, _) | Self::Failed(error) => error,
+            Self::PurgeBlocked(error, _) | Self::BackfillDeferred(error) | Self::Failed(error) => {
+                error
+            }
         }
     }
 }

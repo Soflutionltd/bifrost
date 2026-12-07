@@ -29,17 +29,30 @@ pub(super) async fn finish_classified_restart(
         return writer.reset_scope_for_restart(scope.clone()).await;
     };
     control.start_retirement(op, std::slice::from_ref(scope), &[crate::PurgeLane::Change]);
-    let result = writer.get_change_cursor(scope.clone(), None).await;
+    // The classified read settles the change lane before it looks at the
+    // backfill lane, so `BackfillDeferred` proves this restart's change
+    // retirement settled: an unsettled backfill retirement must not report
+    // the restart as failed and condemn the row a second time.
+    let settled = |read: Result<crate::ChangeLaneRead, super::writer::ChangeRead>| match read {
+        Ok(_) | Err(super::writer::ChangeRead::BackfillDeferred(_)) => Ok(()),
+        Err(read) => Err(read.into_error()),
+    };
+    let result = settled(
+        writer
+            .get_change_cursor_classified(scope.clone(), None)
+            .await,
+    );
     if matches!(result, Err(Error::LaneRetirementPending)) {
         // A ready attempt may have been scheduled behind the writer's
         // first drain. Give its completion one turn before parking repair.
         tokio::task::yield_now().await;
-        return writer
-            .get_change_cursor(scope.clone(), None)
-            .await
-            .map(|_| ());
+        return settled(
+            writer
+                .get_change_cursor_classified(scope.clone(), None)
+                .await,
+        );
     }
-    result.map(|_| ())
+    result
 }
 
 /// How `run_establish` obtained a scope's cursor. Reattach uses this to
@@ -403,6 +416,13 @@ pub(in crate::engine) async fn run_establish(
                 *purge = PurgeEvidence::Failed(op);
                 return Err(error);
             }
+            // Only an unsettled backfill retirement refused the read. No
+            // verdict about the change row: the caller parks a retry without
+            // condemning it.
+            Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
+                *purge = PurgeEvidence::BackfillDeferred;
+                return Err(error);
+            }
             // A replacement can still abort. Never clear an unreadable stored
             // row here: consumer acknowledgements may have advanced the live
             // account, and provisional-row rollback cannot restore that state.
@@ -413,10 +433,11 @@ pub(in crate::engine) async fn run_establish(
             }
             Err(crate::engine::writer::ChangeRead::Failed(other)) => return Err(other),
         };
-        let stored = lane.checkpoint.clone();
+        let mut stored = lane.checkpoint.clone();
         // Durable row classification is local work, not a provider attempt.
         // Diagnose an unreadable row before spending the provider wait budget.
-        if let Some(cursor) = &stored {
+        if let Some(cursor) = stored.clone() {
+            let cursor = &cursor;
             crate::engine_errors::classify_envelope(
                 cursor,
                 crate::engine_errors::CursorOrigin::Stored,
@@ -424,6 +445,43 @@ pub(in crate::engine) async fn run_establish(
                 &scope,
             )
             .map_err(Error::Account)?;
+            // A row written under another native selection the slot key
+            // survived (attach's `establish_one` and a reattach cutover check
+            // the same). Attach and reattach leave a scope whose read was
+            // deferred to a parked resume that arrives here, so the live path
+            // must refuse such a row itself rather than install it. A
+            // reattach's own read leaves it to the cutover's selection check,
+            // since a speculative replacement must not retire live state.
+            //
+            // Once the reset commits, this same call establishes the emptied
+            // scope fresh: handing it back as a failed attempt could spend the
+            // caller's last retry with nothing left to own the scope.
+            if reattach_attempt.is_none() && account.cursor_selection_changed(cursor) {
+                if ctx.cursors.lifecycle_epoch(&scope) != lifecycle {
+                    return Err(Error::Superseded);
+                }
+                let (op, reset) = retire_for_classified_restart(control, writer, &scope).await;
+                *walk_fence = coverage.scope_fence(&scope);
+                *purge = PurgeEvidence::of(op, &reset);
+                reset?;
+                lane = match writer
+                    .get_change_cursor_classified(scope.clone(), None)
+                    .await
+                {
+                    Ok(lane) => lane,
+                    Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
+                        *purge = PurgeEvidence::BackfillDeferred;
+                        return Err(error);
+                    }
+                    Err(read) => return Err(read.into_error()),
+                };
+                if lane.checkpoint.is_some() {
+                    // A row written since the reset belongs to another
+                    // establishment; leave the scope to it.
+                    return Err(Error::Superseded);
+                }
+                stored = None;
+            }
         }
         let origin = if stored.is_some() {
             EstablishOrigin::ResumedStored
@@ -681,6 +739,11 @@ pub(in crate::engine) enum PurgeEvidence {
     /// nothing may read it before a purge commits. If this establishment
     /// registered a retirement, its retry resumes the original op.
     Failed(Option<crate::RetirementOp>),
+    /// Not purge evidence at all: an unsettled backfill-lane retirement
+    /// refused the resume read before anything was learned about the change
+    /// row, which stays uncondemned. The caller parks a retry of the same
+    /// repair on the capacity recheck instead of spending its retry budget.
+    BackfillDeferred,
 }
 
 impl PurgeEvidence {

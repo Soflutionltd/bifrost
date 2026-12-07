@@ -20,6 +20,9 @@ struct FlakyLedgerStore {
     stall_invalidations: std::sync::atomic::AtomicBool,
     /// The next invalidation panics inside its future, once.
     panic_next_invalidation: std::sync::atomic::AtomicBool,
+    /// The next invalidation commits and then never answers, once.
+    lose_next_invalidation_reply: std::sync::atomic::AtomicBool,
+    invalidation_calls: std::sync::atomic::AtomicUsize,
     held_retirement: Option<HeldRetirement>,
     fail_cursor_deletes: std::sync::atomic::AtomicBool,
     fail_lineage_reads: std::sync::atomic::AtomicBool,
@@ -88,6 +91,20 @@ impl CheckpointStore for FlakyLedgerStore {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Box::pin(async { panic!("invalidation panicked") });
+        }
+        self.invalidation_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .lose_next_invalidation_reply
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async move {
+                self.inner
+                    .invalidate_scope(account, fence, op, scopes, lanes)
+                    .await
+                    .unwrap();
+                std::future::pending().await
+            });
         }
         if let Some(held) = &self.held_retirement
             && scopes.contains(&email_scope())
@@ -539,6 +556,8 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_invalidations: std::sync::atomic::AtomicBool::new(false),
         stall_invalidations: std::sync::atomic::AtomicBool::new(false),
         panic_next_invalidation: std::sync::atomic::AtomicBool::new(false),
+        lose_next_invalidation_reply: std::sync::atomic::AtomicBool::new(false),
+        invalidation_calls: std::sync::atomic::AtomicUsize::new(0),
         held_retirement: None,
         fail_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
@@ -4653,6 +4672,71 @@ async fn a_classified_read_cannot_adopt_a_new_generation_after_retirement() {
     task.await.unwrap();
 }
 
+/// A backfill-only retirement refuses the classified read as a deferral, not
+/// as a purge block: its consumers would condemn the intact change row and
+/// park a restart that retires it. A change retirement keeps its own answer.
+#[tokio::test]
+async fn a_backfill_only_retirement_defers_the_classified_read_without_condemning() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let fence = store.claim_attachment(&account).await.unwrap();
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = control.publication_ledger();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let writer = WriterHandle::new(tx);
+    let backend: Arc<crate::cursor::DynCheckpointStore> = Arc::clone(&store) as _;
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        FencedStore::new(backend, fence),
+        control.clone(),
+        coverage,
+        rx,
+    ));
+    let scopes = std::slice::from_ref(&scope);
+    let retirements = control.lane_retirements();
+
+    let before = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .unwrap();
+    let backfill = crate::RetirementOp::new(fence, 1);
+    retirements.register(&control, backfill, scopes, &[PurgeLane::Backfill]);
+    assert!(matches!(
+        writer
+            .get_change_cursor_classified(scope.clone(), None)
+            .await,
+        Err(ChangeRead::BackfillDeferred(Error::LaneRetirementPending))
+    ));
+    retirements.resolve(backfill);
+    let after = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.checkpoint, before.checkpoint,
+        "the change row was never condemned"
+    );
+
+    let change = crate::RetirementOp::new(fence, 2);
+    retirements.register(&control, change, scopes, &[PurgeLane::Change]);
+    retirements.register(
+        &control,
+        crate::RetirementOp::new(fence, 3),
+        scopes,
+        &[PurgeLane::Backfill],
+    );
+    assert!(matches!(
+        writer.get_change_cursor_classified(scope, None).await,
+        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _))
+    ));
+    drop(writer);
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_committed_ack_cannot_publish_a_retired_lane_to_the_snapshot() {
     use crate::Control;
@@ -4895,6 +4979,76 @@ async fn retirement_retries_after_an_invalidation_task_panics() {
     .expect("the retry resubmits after the panicked attempt");
     drop(writer);
     task.await.unwrap();
+}
+
+/// A store that commits an invalidation and never answers must not leave
+/// the lane blocked until detach: the attempt is abandoned at its deadline,
+/// the same op is replayed, and the replay retires nothing a second time.
+#[tokio::test(start_paused = true)]
+async fn retirement_replays_an_invalidation_whose_reply_was_lost() {
+    use std::sync::atomic::Ordering;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    store
+        .lose_next_invalidation_reply
+        .store(true, Ordering::SeqCst);
+    let (_, control, writer, task) = retirement_writer(&store, &account).await;
+    let op = control
+        .retire_at_ingress(std::slice::from_ref(&scope), &[PurgeLane::Change])
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(store.invalidation_calls.load(Ordering::SeqCst), 1);
+    let committed = store
+        .inner
+        .read_change_lane(&account, &scope)
+        .await
+        .unwrap()
+        .generations();
+    assert!(matches!(
+        writer.read_change_lane(scope.clone()).await,
+        Err(Error::LaneRetirementPending)
+    ));
+    let lane = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        wait_for_retirement_unbounded(&writer, &scope),
+    )
+    .await
+    .expect("the lost reply is replayed and the lane reopens");
+    assert!(lane.checkpoint.is_none());
+    assert!(store.invalidation_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        lane.generations(),
+        committed,
+        "the replay of the same op must not retire the lane again"
+    );
+    assert_ne!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .owed_retirement(&scope, PurgeLane::Change),
+        Some(op)
+    );
+    drop(writer);
+    task.await.unwrap();
+}
+
+async fn wait_for_retirement_unbounded(
+    writer: &WriterHandle,
+    scope: &CursorScope,
+) -> crate::ChangeLaneRead {
+    loop {
+        match writer.read_change_lane(scope.clone()).await {
+            Ok(lane) => return lane,
+            Err(Error::LaneRetirementPending) => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

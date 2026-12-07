@@ -729,6 +729,24 @@ async fn re_establish_scope_inner(
                 }
                 return;
             }
+            // An unsettled backfill retirement refused the read. The row is
+            // not condemned by it: park the same repair this continuation
+            // would re-offer (an owed restart stays owed, a resume stays a
+            // resume) on the capacity recheck, spending no retry budget.
+            PurgeEvidence::BackfillDeferred => {
+                if ctx.cursors.lifecycle_epoch(&scope) == continuation.epoch
+                    && ctx.cursors.snapshot(&scope).is_none()
+                {
+                    ctx.deferred_repairs.park_capacity(
+                        scope,
+                        continuation.epoch,
+                        ctx.current.load().generation(),
+                        continuation.reader_repair(),
+                        ctx.slot,
+                    );
+                }
+                return;
+            }
         }
         // A failure from a walk that crossed a provider deletion or a
         // quarantine is about the retired lifecycle: it must not disable the

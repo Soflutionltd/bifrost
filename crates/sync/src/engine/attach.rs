@@ -11,6 +11,23 @@ enum Established {
     /// retired lineage's cursor was refused). Carries the lifecycle epoch the
     /// decision was made at, for the parked restart that retries it.
     PurgeBlocked(crate::cursor::LifecycleEpoch, Option<crate::RetirementOp>),
+    /// The scope's change row is not condemned (any restart it needed
+    /// committed), but an unsettled backfill-lane retirement refused the read
+    /// establishment needs; it is retried later by a parked `Resume`.
+    BackfillDeferred(crate::cursor::LifecycleEpoch),
+}
+
+/// The warning for a scope whose classified read an unsettled backfill-lane
+/// retirement refused.
+fn log_backfill_deferred(account_id: &AccountId, scope: &CursorScope, error: &Error) {
+    tracing::warn!(
+        target: "bifrost.sync.attach",
+        account = ?account_id,
+        scope = ?scope,
+        error = %error,
+        "a backfill-lane retirement of this scope is unsettled; \
+         the scope is resumed later, the account attaches"
+    );
 }
 
 /// Owns pre-installation cleanup even when the caller drops attach. Keep the
@@ -509,6 +526,11 @@ impl SyncEngine {
         let mut stored = HashMap::new();
         let mut unreadable = false;
         let mut blocked = HashMap::new();
+        // Scopes whose classified read an unsettled backfill-lane retirement
+        // refused. Like `blocked` they are left out of establishment and
+        // handed to a parked wake once the slot exists, but the wake is a
+        // `Resume`: their change row is not condemned.
+        let mut deferred: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
         for scope in &scopes {
             match writer
                 .get_change_cursor_classified(scope.clone(), None)
@@ -539,6 +561,12 @@ impl SyncEngine {
                     );
                     blocked.insert(scope.clone(), (cursors.lifecycle_epoch(scope), op));
                 }
+                // An unsettled backfill retirement says nothing about the
+                // change row: retry the folder later, without condemning it.
+                Err(ChangeRead::BackfillDeferred(error)) => {
+                    log_backfill_deferred(&account_id, scope, &error);
+                    deferred.insert(scope.clone(), cursors.lifecycle_epoch(scope));
+                }
                 // The classified read never answers a ledger fault as
                 // `SchemaIncompatible` (see `purge_read_error`), so this is a
                 // verdict about the row.
@@ -558,6 +586,9 @@ impl SyncEngine {
             // The committed clear deleted every row and forgot every owed
             // purge, so nothing is blocked any more.
             blocked.clear();
+            // A backfill retirement can survive the clear; the reread below
+            // finds out, so a deferral is decided again on the cleared rows.
+            deferred.clear();
         }
         // The consumer's saved change receipts, by scope. Adopted per scope
         // before its establishment reads the row, so the establishment, the
@@ -575,17 +606,27 @@ impl SyncEngine {
         let mut adopted: Vec<crate::cursor::AckToken> = Vec::new();
         let mut deferred_inventory_scopes = Vec::new();
         for scope in scopes.clone() {
-            if blocked.contains_key(&scope) {
+            if blocked.contains_key(&scope) || deferred.contains_key(&scope) {
                 continue;
             }
+            // A reread refused only by an unsettled backfill retirement defers
+            // the scope like preflight does, rather than failing the attach.
             let mut lane = match stored.remove(&scope) {
                 Some(lane) => lane,
                 // The schema clear advanced the generation, even for lanes
                 // that were empty during preflight.
-                None => writer
+                None => match writer
                     .get_change_cursor_classified(scope.clone(), None)
                     .await
-                    .map_err(ChangeRead::into_error)?,
+                {
+                    Ok(lane) => lane,
+                    Err(ChangeRead::BackfillDeferred(error)) => {
+                        log_backfill_deferred(&account_id, &scope, &error);
+                        deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                        continue;
+                    }
+                    Err(read) => return Err(read.into_error()),
+                },
             };
             if let Some(receipts) = saved_by_scope.remove(&scope) {
                 // A store failure fails the attach, as a failed row read does:
@@ -595,10 +636,20 @@ impl SyncEngine {
                 // never get rid of. The consumer retries the attach with the
                 // same tokens, as it retries any failed attach.
                 adopted.extend(writer.adopt_saved(scope.clone(), receipts).await?);
-                lane = writer
+                lane = match writer
                     .get_change_cursor_classified(scope.clone(), None)
                     .await
-                    .map_err(ChangeRead::into_error)?;
+                {
+                    Ok(lane) => lane,
+                    // The receipts are adopted into the row already, so the
+                    // parked resume continues from the adopted position.
+                    Err(ChangeRead::BackfillDeferred(error)) => {
+                        log_backfill_deferred(&account_id, &scope, &error);
+                        deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                        continue;
+                    }
+                    Err(read) => return Err(read.into_error()),
+                };
             }
             let established = Self::establish_one(
                 &control,
@@ -614,6 +665,9 @@ impl SyncEngine {
                 Ok(Established::Scope(InitialScope::Ready)) => {}
                 Ok(Established::PurgeBlocked(epoch, op)) => {
                     blocked.insert(scope, (epoch, op));
+                }
+                Ok(Established::BackfillDeferred(epoch)) => {
+                    deferred.insert(scope, epoch);
                 }
                 Ok(Established::Scope(InitialScope::DeferredInventory(mut inventory))) => {
                     // The writer's account schema reset advances the coverage
@@ -1014,6 +1068,18 @@ impl SyncEngine {
             ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
             ctx.deferred_repairs.owe_purge(scope, epoch, &ctx);
         }
+        // A backfill-deferred scope's retry owner: a `Resume` on the capacity
+        // recheck, which records no condemnation. Its wake re-reads the row
+        // and resumes it once the backfill retirement settles, or parks again.
+        for (scope, epoch) in deferred {
+            ctx.deferred_repairs.park_capacity(
+                scope,
+                epoch,
+                ctx.current.load().generation(),
+                super::recovery::ScopeRepair::Resume,
+                &ctx,
+            );
+        }
 
         let backfill_wiring = BackfillWiring {
             live: Arc::clone(&live_supersedes),
@@ -1158,12 +1224,18 @@ impl SyncEngine {
                 Err(_) => return Ok(Established::PurgeBlocked(epoch, op)),
             }
             fence = control.publication_ledger().scope_fence(&scope);
-            lane = writer
+            lane = match writer
                 .get_change_cursor_classified(scope.clone(), None)
                 .await
-                .map_err(|read| match read {
-                    ChangeRead::PurgeBlocked(error, _) | ChangeRead::Failed(error) => error,
-                })?;
+            {
+                Ok(lane) => lane,
+                // The restart committed; only the backfill lane holds the
+                // walk back, so the parked resume walks the emptied row.
+                Err(ChangeRead::BackfillDeferred(_)) => {
+                    return Ok(Established::BackfillDeferred(epoch));
+                }
+                Err(read) => return Err(read.into_error()),
+            };
         }
         let fresh = lane.checkpoint.is_none();
         let decision =
@@ -1219,13 +1291,16 @@ impl SyncEngine {
                                 return Ok(Established::PurgeBlocked(epoch, op));
                             }
                         }
-                        let lane = writer
+                        let lane = match writer
                             .get_change_cursor_classified(scope.clone(), None)
                             .await
-                            .map_err(|read| match read {
-                                super::writer::ChangeRead::PurgeBlocked(error, _)
-                                | super::writer::ChangeRead::Failed(error) => error,
-                            })?;
+                        {
+                            Ok(lane) => lane,
+                            Err(ChangeRead::BackfillDeferred(_)) => {
+                                return Ok(Established::BackfillDeferred(epoch));
+                            }
+                            Err(read) => return Err(read.into_error()),
+                        };
                         return Ok(Established::Scope(InitialScope::DeferredInventory(
                             DeferredInventory {
                                 lane_generations: lane.generations(),
@@ -2099,6 +2174,9 @@ async fn reread_deferred(
         Ok(lane) => lane,
         // A condemned row whose purge is refused: a restart owns the scope.
         Err(ChangeRead::PurgeBlocked(..)) => return Reread::Invalidated,
+        // Only an unsettled backfill retirement refused the read: the row is
+        // not condemned, so retry the walk later rather than restart it.
+        Err(ChangeRead::BackfillDeferred(_)) => return Reread::Failed,
         Err(ChangeRead::Failed(_)) => return Reread::Failed,
     };
     let generations = lane.generations();

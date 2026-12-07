@@ -742,7 +742,8 @@ async fn classified_restart_ingress_retires_change_before_the_writer_answers() {
         assert!(futures::poll!(restart).is_pending());
         assert!(matches!(
             rx.try_recv().unwrap(),
-            crate::engine::writer::WriterRequest::GetChangeCursor { .. }
+            // Classified, so a backfill-only refusal can count as settled.
+            crate::engine::writer::WriterRequest::GetChangeCursorClassified { .. }
         ));
     }
 

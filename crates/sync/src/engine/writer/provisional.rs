@@ -516,8 +516,12 @@ impl Writer {
         claim_for: Option<super::ReattachClaim>,
     ) -> Result<crate::ChangeLaneRead, super::ChangeRead> {
         let retirements = self.control.lane_retirements();
-        let admission = retirements
-            .admit(&scope, &PurgeLane::ALL)
+        // The change lane is admitted and settled before the backfill lane is
+        // even looked at, so a refusal charged to the backfill lane
+        // (`BackfillDeferred`) always means the change lane stood: a caller
+        // may then treat the change row as uncondemned.
+        let change_admission = retirements
+            .admit(&scope, &[PurgeLane::Change])
             .map_err(|error| super::ChangeRead::PurgeBlocked(error, None))?;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
@@ -551,7 +555,17 @@ impl Writer {
         }
         // The classified read also hands out backfill generation authority.
         // Replay an op before exposing that generation, while preserving the
-        // existing independent treatment of legacy bare backfill marks.
+        // existing independent treatment of legacy bare backfill marks. A
+        // refusal here is the backfill lane's, unless a change retirement
+        // arrived meanwhile (checked first, so it keeps its own answer).
+        let deferred = &|error: Error| match retirements.validate_by_lane(&scope, &change_admission)
+        {
+            Ok(_) => super::ChangeRead::BackfillDeferred(error),
+            Err(_) => super::ChangeRead::PurgeBlocked(Error::LaneRetirementPending, None),
+        };
+        let backfill_admission = retirements
+            .admit(&scope, &[PurgeLane::Backfill])
+            .map_err(deferred)?;
         if ledger
             .owed_retirement(&scope, PurgeLane::Backfill)
             .is_some()
@@ -566,12 +580,19 @@ impl Writer {
                 PurgeLane::Backfill,
             )
             .await
-            .map_err(|error| super::ChangeRead::PurgeBlocked(purge_read_error(error), None))?;
+            .map_err(|error| deferred(purge_read_error(error)))?;
         }
+        let admission = change_admission.join(backfill_admission);
         let result = store.read_change_lane(&account_id, &scope).await;
-        let _admitted = retirements
-            .validate(&scope, &admission)
-            .map_err(|error| super::ChangeRead::PurgeBlocked(error, None))?;
+        let _admitted =
+            retirements
+                .validate_by_lane(&scope, &admission)
+                .map_err(|lane| match lane {
+                    PurgeLane::Change => {
+                        super::ChangeRead::PurgeBlocked(Error::LaneRetirementPending, None)
+                    }
+                    _ => super::ChangeRead::BackfillDeferred(Error::LaneRetirementPending),
+                })?;
         let mut lane = result.map_err(super::ChangeRead::Failed)?;
         // A reattach's own resume read (`claim_for`) takes over a row an
         // earlier attempt inserted and has not settled, so that

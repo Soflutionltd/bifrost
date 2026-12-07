@@ -18,11 +18,34 @@ pub(crate) struct LaneRetirements {
 
 type AttemptKey = (RetirementOp, CursorScope, PurgeLane);
 
+/// How long one invalidation attempt may wait for the store's answer before
+/// its task gives up and frees its pairs for resubmission.
+///
+/// A tracked attempt suppresses every other submission of its pairs, so a
+/// store that commits an invalidation and then never answers (a lost reply,
+/// a wedged connection) would otherwise keep the lane refusing reads until
+/// the writer detaches, long after the store recovered. Abandoning the local
+/// future is safe: the store records its op watermark atomically with the
+/// retirement, so replaying the same op is a no-op if the first one landed,
+/// and a write still in flight remotely lands at most once. The abandoned
+/// attempt proves nothing, so the op stays owed and the writer's timed retry
+/// (or the next authority read) replays it. An enterprise user expects a
+/// folder to resume within minutes of the store recovering, not at the next
+/// restart; two minutes is far past any healthy local or remote store write,
+/// so a slow-but-live store is not raced by duplicates in normal operation.
+const ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A started attempt: its id, so only its own task clears its entries, and
+/// the handle that lets writer exit abort it.
+type Attempt = (u64, Arc<tokio::task::AbortHandle>);
+
 #[derive(Default)]
 struct State {
     sequence: u64,
+    next_attempt: u64,
     sealed: bool,
-    attempts: HashMap<AttemptKey, Option<Arc<tokio::task::AbortHandle>>>,
+    /// `None` is an ingress reservation taken before its attempt starts.
+    attempts: HashMap<AttemptKey, Option<Attempt>>,
     lanes: HashMap<(CursorScope, PurgeLane), LaneState>,
     work: BTreeMap<RetirementOp, Retirement>,
 }
@@ -43,6 +66,17 @@ impl State {
             }
         }
         reserved
+    }
+
+    /// Remove the entries of attempt `id` for `submitted`, leaving any later
+    /// attempt or reservation of the same pairs alone.
+    fn clear_attempt(&mut self, id: u64, op: RetirementOp, submitted: &Retirement) {
+        for (scope, lane) in submitted.pairs() {
+            let key = (op, scope.clone(), lane);
+            if matches!(self.attempts.get(&key), Some(Some((current, _))) if *current == id) {
+                self.attempts.remove(&key);
+            }
+        }
     }
 }
 
@@ -81,10 +115,19 @@ impl Retirement {
 /// Revisions of the lanes an operation needs to read or adopt.
 pub(crate) struct LaneAdmission([Option<u64>; 2]);
 
+impl LaneAdmission {
+    /// One admission covering the lanes of both, taken at different times;
+    /// a single [`LaneRetirements::validate`] then checks them all at once.
+    pub(crate) fn join(self, other: Self) -> Self {
+        Self([self.0[0].or(other.0[0]), self.0[1].or(other.0[1])])
+    }
+}
+
 /// Clears an invalidation task's attempt entries when the task unwinds
 /// before its normal bookkeeping ran.
 struct AttemptGuard {
     registry: std::sync::Weak<LaneRetirements>,
+    id: u64,
     op: RetirementOp,
     submitted: Retirement,
     armed: bool,
@@ -96,10 +139,9 @@ impl Drop for AttemptGuard {
             return;
         }
         if let Some(registry) = self.registry.upgrade() {
-            let mut state = registry.lock();
-            for (scope, lane) in self.submitted.pairs() {
-                state.attempts.remove(&(self.op, scope.clone(), lane));
-            }
+            registry
+                .lock()
+                .clear_attempt(self.id, self.op, &self.submitted);
         }
     }
 }
@@ -146,6 +188,31 @@ impl LaneRetirements {
                     });
                 if pending || revision != expected {
                     return Err(Error::LaneRetirementPending);
+                }
+            }
+        }
+        Ok(AdmittedLane { _state: state })
+    }
+
+    /// [`Self::validate`], naming the lane that refused. The change lane is
+    /// checked first, so a refusal is charged to the backfill lane only when
+    /// the change lane's admission still holds.
+    pub(crate) fn validate_by_lane(
+        &self,
+        scope: &CursorScope,
+        admission: &LaneAdmission,
+    ) -> Result<AdmittedLane<'_>, PurgeLane> {
+        let state = self.lock();
+        for lane in [PurgeLane::Change, PurgeLane::Backfill] {
+            if let Some(expected) = admission.0[lane_index(lane)] {
+                let (revision, pending) = state
+                    .lanes
+                    .get(&(scope.clone(), lane))
+                    .map_or((0, false), |state| {
+                        (state.revision, !state.pending.is_empty())
+                    });
+                if pending || revision != expected {
+                    return Err(lane);
                 }
             }
         }
@@ -291,30 +358,53 @@ impl LaneRetirements {
         if state.sealed || retirement.scopes.is_empty() || retirement.lanes.is_empty() {
             return;
         }
+        state.next_attempt = state.next_attempt.checked_add(1).expect("attempt id");
+        let id = state.next_attempt;
         let registry = Arc::downgrade(self);
         let store = Arc::downgrade(store);
         let account = account.clone();
         let submitted = retirement.clone();
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
-                let Some(store) = store.upgrade() else { return };
-                // A panicking store future ends the task without reaching the
-                // bookkeeping below; the guard clears its attempt entries so
-                // the retry owner does not mistake the dead task for a live one.
+                // Every way the task ends without reaching the bookkeeping
+                // below (a panicking store future, a store already dropped)
+                // clears this attempt's entries, so the retry owner never
+                // mistakes a dead task for a live one. It clears only entries
+                // carrying this id. Built on the first poll, not before the
+                // spawn: this runs under the registry lock, and a runtime
+                // shutting down drops a rejected future inside `spawn`,
+                // where a guard's destructor would deadlock on that lock. An
+                // abort before the first poll comes only from `seal`, which
+                // drains the entries itself.
                 let mut guard = AttemptGuard {
                     registry: std::sync::Weak::clone(&registry),
+                    id,
                     op,
                     submitted: submitted.clone(),
                     armed: true,
                 };
-                let result = store
-                    .invalidate_scope(&account, op, &submitted.scopes, &submitted.lanes)
-                    .await;
+                let Some(store) = store.upgrade() else { return };
+                let result = match tokio::time::timeout(
+                    ATTEMPT_DEADLINE,
+                    store.invalidate_scope(&account, op, &submitted.scopes, &submitted.lanes),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(target: "bifrost.sync.changes", account = ?account,
+                            "a lane invalidation went unanswered; abandoning the attempt \
+                             so the retry can replay its op");
+                        Err(Error::CheckpointStore(
+                            "lane invalidation went unanswered".into(),
+                        ))
+                    }
+                };
                 guard.armed = false;
                 if let Some(registry) = registry.upgrade() {
                     let mut state = registry.lock();
+                    state.clear_attempt(id, op, &submitted);
                     for (scope, lane) in submitted.pairs() {
-                        state.attempts.remove(&(op, scope.clone(), lane));
                         if result.is_ok() {
                             let entry = state.lanes.entry((scope.clone(), lane)).or_default();
                             entry.confirmed = entry.confirmed.max(Some(op));
@@ -333,7 +423,7 @@ impl LaneRetirements {
         for (scope, lane) in retirement.pairs() {
             state
                 .attempts
-                .insert((op, scope.clone(), lane), Some(Arc::clone(&handle)));
+                .insert((op, scope.clone(), lane), Some((id, Arc::clone(&handle))));
         }
     }
 
@@ -345,7 +435,7 @@ impl LaneRetirements {
         let mut state = self.lock();
         state.sealed = true;
         for (_, handle) in state.attempts.drain() {
-            if let Some(handle) = handle {
+            if let Some((_, handle)) = handle {
                 handle.abort();
             }
         }
