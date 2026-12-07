@@ -660,9 +660,26 @@ without clearing durable account state.
 - IMAP mail search cursors carry the folder, UIDVALIDITY and UID, with no
   account identity. For folders with non-sticky UIDs, they also carry the
   generation of the retained selection and can resume only in that selection.
-- Google cursor envelopes carry no account or session identity. They tag the
-  operation and wrap Google's opaque page token, adding walk criteria for
-  Gmail search and Calendar range queries.
+- Google cursor envelopes (`google-page-3`) bind the operation and page token
+  to the minting account owner and the walk criteria. The owner combines the
+  case-folded mailbox address from Gmail `getProfile` at account open with
+  the Gmail, People and Calendar API bases. The criteria are the emitted
+  `q` for Gmail thread and message search, the calendar and range window for
+  Calendar range reads, and the calendar ID or cross-calendar mode, query
+  and `include_cancelled` for event search. Contact listing binds the corpus
+  and any group filter, contact search binds the query and group filter, and
+  directory search binds the query and wire page size. A cursor mismatch
+  returns `invalid_page_cursor` before any I/O.
+
+On Google search surfaces (Gmail threads and messages, contacts, directory
+and events), a zero limit ends the walk with an empty terminal page after
+cursor validation and before any request. With a zero limit, directory
+search accepts a cursor for the same query and any valid wire page size for
+that query. CalDAV event search and CardDAV contact search also return an
+empty terminal page at zero, after fetching candidate hrefs. Google Calendar
+range reads and IMAP mail searches refuse a zero limit as
+`Request(Malformed)`. Graph floors the search page limit to 1, though the
+calendar event listing path can still send an initial `$top=0`.
 
 `Page<T>` (`page.rs`) is the envelope `search`, `search_messages`, and the
 other paged list surfaces return: `items`, an opaque protocol-owned
