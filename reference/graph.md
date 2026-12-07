@@ -174,15 +174,21 @@ mail projection and are recorded in the rebased cursor. Repair keeps those
 observations out of the inventory warning lane, where the engine treats a
 warning as incomplete coverage. An Outlook user can repair the mail view of
 a folder that also holds contacts or tasks. A walk that cannot reach its last page
-ends as the crate's limit, including a folder holding 1,000 or more rows of
-one segment stamped within one second of each other (see "Public-folder
-cursor"). A page that does not account for its rows fails as a malformed
-reply. Unverified
+ends as the crate's limit; a window of 1,000 or more rows of one segment
+stamped within one second of each other is read on the article number
+instead and ends as the limit only where that number cannot page it (see
+"Public-folder cursor"). A page that does not account for its rows fails as
+a malformed reply. Unverified
 server assumptions this rests on, untested against live Exchange: every item
 carries a `DateTimeCreated`; neither sort time of a row changes, and a row
 does not gain or lose its `DateTimeReceived`, while it stays in the folder;
-and an ascending sort with a `>=` restriction on either field is consistent
-across queries within the one-second step-back. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+an ascending sort with a `>=` restriction on either field is consistent
+across queries within the one-second step-back; and public-folder items
+carry `PR_INTERNET_ARTICLE_NUMBER`, unique within the folder and unchanged
+while the item stays, which `FindItem` projects, sorts and restricts on as
+an integer, and which a row does not gain or lose in place. A server that
+does not number its rows leaves a dense window at the crate's limit, as
+before. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
 
 An EWS public-folder live poll ends in `CaughtUp` only when it observed every
 change kind through an instant sampled before its first request: the
@@ -2239,12 +2245,31 @@ against the persisted watermark (after it, or at it off the boundary), so the
 re-read overlap is not re-emitted, and a standing watermark keeps its boundary
 ids. Every page asks for 1,000 rows, Exchange's per-response limit. A full
 page packed inside one step-back window (a response's worth of rows within
-a second) cannot move the bound. Paging on by offset inside that window
-would reopen the tear the keyset closes (a balanced insert and delete
-between two requests shifts a row past the reader, and a degraded folder's
-watermark then passes it for good), so such a walk is the crate's limit, as
-is the page cap (1,000 pages across both segments). Lifting it needs a
-tiebreak EWS can sort and restrict on within one sort time. Every page must
+a second, as a bulk import or migration stamps them) cannot move the bound.
+Paging on by offset inside that window would reopen the tear the keyset
+closes (a balanced insert and delete between two requests shifts a row past
+the reader, and a degraded folder's watermark then passes it for good), so
+the window is read on a second keyset instead (`window_walk`): the rows of
+the segment from the page's bound up to one second past both its last row
+and the bound, each page a fresh offset-zero query sorted on the item's
+internet article number (`PR_INTERNET_ARTICLE_NUMBER`, `0x0E23`, unique
+within a folder and fixed while the item stays) and restricted to numbers
+at or after the last one read, so a tie at the cut is re-read rather than
+stepped over. Every row of such a page must carry one number, in ascending
+order, at or after the bound, and each non-last page must end on a number
+past the previous one; the window's rows with no number are then read as
+their own partition, which must come back whole in one response. The
+window's two ends are the exact `>=` restriction the outer walk then resumes
+on (the upper one negated), so the window and the rest of the segment
+partition the rows at whatever precision the server compares. Chosen by the
+Outlook yardstick: an enterprise user expects a bulk-imported public folder
+of tens of thousands of posts to sync and repair completely, not to stop at
+the crate's limit on every poll. What stays the crate's limit: a window the
+article number cannot page (a server that does not number rows, with more
+unnumbered rows in the window than one response; a response's worth of rows
+sharing one number; a row without a number on a numbered page), a row
+without a readable sort time, and the page cap (1,000 pages across both
+segments, window pages included). Every page must
 account for the rows it carries (one response, one root, every supported
 row parsed with an id, no id twice), and a last page must hold every row its
 `TotalItemsInView` counts; otherwise the reply fails as malformed. Untimestamped rows (`Not Exists`) are

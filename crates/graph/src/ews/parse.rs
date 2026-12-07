@@ -273,6 +273,20 @@ pub(crate) struct FindItemsResult {
     /// the same terms as `last_row_received`: the keyset bound of the
     /// untimestamped complement walk.
     pub(crate) last_row_created: Option<String>,
+    /// Each direct row's article number (`ops::ARTICLE_NUMBER_TAG`), in wire
+    /// order, one entry per wire row of any class: the evidence a dense
+    /// window's numbered walk checks every row against.
+    pub(crate) row_articles: Vec<RowArticle>,
+}
+
+/// A wire row's internet article number, as the row projected it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowArticle {
+    /// The row carried no value for it.
+    Absent,
+    Number(i64),
+    /// A value that is not one integer: unparseable, or given twice.
+    Malformed,
 }
 
 fn malformed(detail: impl Into<String>) -> EwsError {
@@ -598,6 +612,11 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut unhandled_classes: Vec<String> = Vec::new();
     let mut last_row_received: Option<String> = None;
     let mut last_row_created: Option<String> = None;
+    let mut row_articles: Vec<RowArticle> = Vec::new();
+    let mut row_article = RowArticle::Absent;
+    // Inside a direct row's own `ExtendedProperty`, and that property's tag.
+    let mut in_row_property = false;
+    let mut row_property_tag = String::new();
 
     let mut in_item = false;
     let mut in_from = false;
@@ -648,6 +667,17 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     supported_rows += usize::from(is_item_tag(local));
                     last_row_received = None;
                     last_row_created = None;
+                    row_article = RowArticle::Absent;
+                }
+                if local == "ExtendedProperty"
+                    && items_depth == Some(depth - 2)
+                    && root_depth == Some(depth - 3)
+                {
+                    in_row_property = true;
+                    row_property_tag.clear();
+                }
+                if in_row_property && local == "ExtendedFieldURI" {
+                    row_property_tag = attribute(e, "PropertyTag")?;
                 }
                 // A direct child of `<Items>` that is not a class we
                 // collect is an unhandled item class (Task, PostItem,
@@ -713,6 +743,10 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     supported_rows += usize::from(is_item_tag(local));
                     last_row_received = None;
                     last_row_created = None;
+                    row_articles.push(RowArticle::Absent);
+                }
+                if in_row_property && local == "ExtendedFieldURI" {
+                    row_property_tag = attribute(e, "PropertyTag")?;
                 }
                 // An Empty `ItemId` is a direct child of the currently-open
                 // element (at `depth`); accept it only when that element is
@@ -777,6 +811,18 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     && root_depth == Some(depth - 3)
                 {
                     last_row_created = Some(trimmed.to_string());
+                }
+                if in_row_property && local == "Value" && is_article_number_tag(&row_property_tag) {
+                    row_article = match (row_article, trimmed.parse::<i64>()) {
+                        (RowArticle::Absent, Ok(number)) => RowArticle::Number(number),
+                        _ => RowArticle::Malformed,
+                    };
+                }
+                if local == "ExtendedProperty" && items_depth == Some(depth - 2) {
+                    in_row_property = false;
+                }
+                if items_depth == Some(depth - 1) && root_depth == Some(depth - 2) {
+                    row_articles.push(row_article);
                 }
 
                 if local == "FindItemResponseMessage" && response_depth == Some(depth) {
@@ -849,6 +895,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
         unhandled_classes,
         last_row_received,
         last_row_created,
+        row_articles,
     })
 }
 
@@ -1250,6 +1297,18 @@ fn is_replica_list_tag(tag: &str) -> bool {
     normalized.eq_ignore_ascii_case("6698") || tag.trim() == "26264"
 }
 
+/// Whether an `ExtendedFieldURI` PropertyTag names
+/// `PR_INTERNET_ARTICLE_NUMBER` (`0x0E23`), in any hex spelling EWS
+/// renders or the decimal form.
+fn is_article_number_tag(tag: &str) -> bool {
+    let tag = tag.trim();
+    let hex = tag.strip_prefix("0x").or_else(|| tag.strip_prefix("0X"));
+    match hex {
+        Some(hex) => u32::from_str_radix(hex, 16) == Ok(0x0E23),
+        None => tag.parse::<u32>() == Ok(0x0E23),
+    }
+}
+
 fn is_folder_tag(local: &str) -> bool {
     matches!(
         local,
@@ -1607,6 +1666,49 @@ mod tests {
             None
         );
         assert_eq!(page(""), None);
+    }
+
+    /// Every wire row of any class reports its own article number: absent,
+    /// one integer, or malformed (unparseable or given twice). A property
+    /// of another tag, or one nested below the row, is not the row's.
+    #[test]
+    fn row_articles_reads_each_wire_rows_own_number() {
+        let article = |tag: &str, value: &str| {
+            format!(
+                r#"<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="{tag}" PropertyType="Integer"/><t:Value>{value}</t:Value></t:ExtendedProperty>"#
+            )
+        };
+        let rows = format!(
+            r#"<t:Message><t:ItemId Id="A"/>{}</t:Message><t:Task><t:ItemId Id="T"/>{}</t:Task><t:Message><t:ItemId Id="B"/></t:Message><t:Message><t:ItemId Id="C"/>{}</t:Message><t:Message><t:ItemId Id="D"/>{}{}</t:Message><t:Message><t:ItemId Id="E"/>{}</t:Message><t:Message/>"#,
+            article("0xe23", "7"),
+            article("3619", "8"),
+            article("0x0E23", "x"),
+            article("0x0E23", "9"),
+            article("0x0E23", "10"),
+            article("0x1234", "11"),
+        );
+        let result = parse_find_items_response(&format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+ xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:RootFolder TotalItemsInView="9" IncludesLastItemInRange="false"><t:Items>{rows}</t:Items>
+</m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>
+</s:Body></s:Envelope>"#
+        ))
+        .unwrap();
+        assert_eq!(
+            result.row_articles,
+            vec![
+                RowArticle::Number(7),
+                RowArticle::Number(8),
+                RowArticle::Absent,
+                RowArticle::Malformed,
+                RowArticle::Malformed,
+                RowArticle::Absent,
+                RowArticle::Absent,
+            ]
+        );
     }
 
     /// The complement walk's bound follows the same last-wire-row rule on

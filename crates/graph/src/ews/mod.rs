@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures::Stream;
 use std::pin::Pin;
 
-pub(crate) use self::ops::ItemRange;
+pub(crate) use self::ops::{ItemRange, Segment, WindowPart};
 pub(crate) use self::parse::*;
 pub(crate) use self::xml_helpers::*;
 
@@ -63,6 +63,8 @@ impl EwsHeaders {
 pub(crate) enum EwsItemShape {
     /// Known mail: explicitly include recipients.
     Message,
+    /// Known post: include the read bit without recipient fields.
+    Post,
     /// Mail flag read-back, including posts and class-cache misses.
     FlagsOnly,
     /// Unknown or non-mail: common properties only.
@@ -119,11 +121,9 @@ impl EwsItemKind {
 
 impl EwsItemShape {
     pub(crate) fn from_item_class(item_class: &str) -> Self {
-        // PostItem has no message recipient fields; its default shape carries
-        // the post body, sender and read state without message-only properties.
-        if EwsItemKind::from_item_class(item_class) == EwsItemKind::Mail
-            && !is_subclass(item_class, "IPM.Post")
-        {
+        if is_subclass(item_class, "IPM.Post") {
+            Self::Post
+        } else if EwsItemKind::from_item_class(item_class) == EwsItemKind::Mail {
             Self::Message
         } else {
             Self::NonMessage

@@ -332,7 +332,7 @@ pub(crate) enum Probe {
     /// The item answered as mail. Keep it tracked. The observation is the
     /// same update evidence a listed scan row gives - ChangeKey and complete
     /// flags - and is `None` when the flag read-back lacked either. Kept
-    /// without an observation drives nothing and the cycle certifies no
+    /// without an observation forces a refresh and the cycle certifies no
     /// frontier: an Outlook user must never be told "up to date" while
     /// holding a version of the item older than the frontier, and EWS is not
     /// proven to move the ChangeKey on per-user read state in a public
@@ -1302,7 +1302,7 @@ async fn keyset_walk(
             // resumes at the window's end. A page whose last row carries no
             // readable sort time places no window: the crate's limit.
             KeysetStep::Stalled => {
-                let Some(last) = last.filter(|_| false) else {
+                let Some(last) = last else {
                     return Ok(false);
                 };
                 let floor = bound.map_or(last, |bound| bound.max(last));
@@ -2155,23 +2155,13 @@ fn reduce_public_folder_poll(
                 .as_deref()
                 .zip(prior_versions.get(item.item_id.as_str()))
                 .is_some_and(|(key, prior)| *prior != key);
-            // Only a complete observation is compared. Against an unknown
-            // baseline (an earlier row or poll row without complete flags,
-            // or a cursor from before this rule) it reports an update: what
-            // the consumer holds was never compared, so it is refreshed. An
-            // incomplete row against a known baseline also reports one: a
-            // field it did read may have moved, and any refresh leaves the
-            // consumer holding flags this cursor never observed, so the
-            // entry drops to unknown below and the next complete row
-            // reports again. Keeping the old entry instead would let a read
-            // toggle under the same key, landing after that refresh, compare
-            // equal later. The cycle cannot certify (`keyed_scan`).
-            // An untracked row is an arrival, emitted below with its scope.
+            // Refresh on every incomplete scan: an Outlook user expects a
+            // read toggle to show up even if FindItem keeps omitting IsRead
+            // under an unchanged ChangeKey. Leave the baseline unknown so
+            // the next complete observation can correct the refreshed view.
             let flags_changed = tracked_before.contains(item.item_id.as_str())
-                && match observed_flags(item) {
-                    Some(now) => prior_flags.get(item.item_id.as_str()) != Some(&now),
-                    None => prior_flags.contains_key(item.item_id.as_str()),
-                };
+                && observed_flags(item)
+                    .is_none_or(|now| prior_flags.get(item.item_id.as_str()) != Some(&now));
             if key_changed || flags_changed {
                 changes.push(Change::ObjectChange(ObjectChange {
                     id: super::foreign::encode_public_item_id(&folder, &item.item_id),
@@ -2287,32 +2277,30 @@ fn reduce_public_folder_poll(
                 }
             }
             // A kept id's probe observation is compared exactly as a listed
-            // row would be, and replaces what it is compared against. With no
-            // observation nothing moves: the evidence stays as the consumer
-            // last saw it, so the next scan or probe still reports a change
-            // made meanwhile, and this cycle does not certify. A same-cycle
-            // admission already sent the consumer to hydrate it, so it only
-            // takes the newer observation.
+            // row would be. A kept item without complete evidence also
+            // refreshes, for the same reason as an incomplete listed row.
+            // Keep its prior key but clear the flag observation. A same-cycle
+            // admission already sent the consumer to hydrate it.
             for id in &retained {
-                let Some(Probe::Kept(Some(seen))) = probes.get(id) else {
+                let Some(Probe::Kept(seen)) = probes.get(id) else {
                     continue;
                 };
-                if !emitted.contains(id) {
-                    let changed = prior_versions.get(id.as_str())
-                        != Some(&seen.change_key.as_str())
-                        || prior_flags.get(id.as_str()) != Some(&seen.flags);
-                    if changed {
-                        changes.push(Change::ObjectChange(ObjectChange {
-                            id: super::foreign::encode_public_item_id(&folder, id),
-                            kind: ObjectChangeKind::Updated,
-                        }));
-                        emitted.insert(id.clone());
-                    }
+                let changed = seen.as_ref().is_none_or(|seen| {
+                    prior_versions.get(id.as_str()) != Some(&seen.change_key.as_str())
+                        || prior_flags.get(id.as_str()) != Some(&seen.flags)
+                });
+                if changed && emitted.insert(id.clone()) {
+                    changes.push(Change::ObjectChange(ObjectChange {
+                        id: super::foreign::encode_public_item_id(&folder, id),
+                        kind: ObjectChangeKind::Updated,
+                    }));
                 }
-                versions.retain(|(other, _)| other != id);
-                versions.push((id.clone(), seen.change_key.clone()));
                 flags.retain(|(other, _)| other != id);
-                flags.push((id.clone(), seen.flags));
+                if let Some(seen) = seen {
+                    versions.retain(|(other, _)| other != id);
+                    versions.push((id.clone(), seen.change_key.clone()));
+                    flags.push((id.clone(), seen.flags));
+                }
             }
         }
         let baseline = capped_baseline(
@@ -3749,11 +3737,10 @@ mod tests {
             assert!(next.live_flags.is_empty(), "the refreshed item is unknown");
             assert!(next.continuous);
 
-            // Silent while still unobservable, reported at the next
-            // complete row whatever it shows.
+            // A persistently incomplete listing still refreshes the row.
             let (yes, changes, next) = reduce(next, row);
             assert!(!yes);
-            assert!(changes.is_empty(), "{changes:?}");
+            assert_eq!(count_object_change(&changes, "a", false), 1);
             let (yes, changes, _) = reduce(next, item("a", None, false));
             assert!(yes);
             assert_eq!(count_object_change(&changes, "a", false), 1);
@@ -3849,7 +3836,7 @@ mod tests {
     /// A kept candidate certifies only with an observation, compared like a
     /// listed row: a moved key or moved flags emit `Updated` and replace the
     /// evidence; an equal one emits nothing; none at all keeps the prior
-    /// evidence and withholds the certificate.
+    /// key, refreshes the item, and withholds the certificate.
     #[test]
     fn a_kept_candidate_certifies_only_on_a_compared_observation() {
         let run = |probe: Probe| {
@@ -3921,7 +3908,8 @@ mod tests {
 
         let (yes, changes, next) = run(Probe::Kept(None));
         assert!(!yes, "presence alone vouches for no version");
-        assert!(only_observations(&changes), "{changes:?}");
+        assert_eq!(updated(&changes), 1);
+        assert!(!next.live_flags.iter().any(|(id, _)| id == "b"));
         assert!(
             next.live_versions
                 .contains(&("b".to_string(), "ck-b".to_string()))
@@ -3930,7 +3918,7 @@ mod tests {
     }
 
     /// The probe's verdicts drive the pure reducer: a kept id stays tracked
-    /// with its prior observations and emits nothing; a gone incremental
+    /// with its prior key and is refreshed; a gone incremental
     /// admission withdraws its same-cycle Added rather than sending the
     /// consumer to hydrate a deleted item first.
     #[test]
@@ -3960,11 +3948,9 @@ mod tests {
             &probes,
             5,
         ));
-        let [Change::ObjectChange(only)] = changes.as_slice() else {
-            panic!("exactly the withdrawal's Destroyed: {changes:?}");
-        };
-        assert_eq!(only.id, emitted_id("fresh"));
-        assert_eq!(only.kind, ObjectChangeKind::Destroyed);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(count_object_change(&changes, "kept", false), 1);
+        assert_eq!(count_object_change(&changes, "fresh", true), 1);
         assert_eq!(next.live_ids, ["kept"]);
         assert_eq!(
             next.live_versions,
@@ -5376,7 +5362,7 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(
             crate::ews::EwsItemShape::from_item_class("IPM.Post.Custom"),
-            crate::ews::EwsItemShape::NonMessage
+            crate::ews::EwsItemShape::Post
         );
     }
 

@@ -228,6 +228,52 @@ pub(crate) enum ItemRange<'a> {
     /// every item, so the complement carries the same no-skipped-row
     /// guarantee as the received walk instead of tearing under offset paging.
     Unreceived(Option<&'a str>),
+    /// The rows of one segment whose sort time lies in the half-open window
+    /// `[from, before)`, read by `part`: the dense-window fallback of the
+    /// keyset walk, for a window too dense for its time keyset to page. Both
+    /// ends are the exact `IsGreaterThanOrEqualTo` encoding the time keyset
+    /// uses (the upper end negated), so the outer walk resuming at `before`
+    /// partitions the segment with this window at whatever precision the
+    /// server compares, never on a rendering of it.
+    Window {
+        segment: Segment,
+        from: Option<&'a str>,
+        before: &'a str,
+        part: WindowPart,
+    },
+}
+
+/// The two disjoint row segments a public-folder read covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Segment {
+    /// Rows carrying a `DateTimeReceived`, on that time.
+    Received,
+    /// Rows with none, on `DateTimeCreated`.
+    Unreceived,
+}
+
+/// Which partition of a dense window a page reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowPart {
+    /// Rows carrying an internet article number (`ARTICLE_NUMBER_TAG`),
+    /// at or after the given number when one is given, sorted on it: a
+    /// unique per-folder key, so the window pages by keyset where its sort
+    /// time cannot.
+    Numbered(Option<i64>),
+    /// Rows carrying no article number, which the numbered walk cannot see.
+    Unnumbered,
+}
+
+/// `PidTagInternetArticleNumber` (`PR_INTERNET_ARTICLE_NUMBER`): the
+/// number the store assigns each item on arrival in a folder, unique within
+/// it and never changed while the item stays (the value Exchange's IMAP
+/// UIDs come from). Unverified on a live public folder: a server that does
+/// not project, sort or restrict on it leaves a dense window unpaged, the
+/// walk's limit before this fallback existed.
+pub(crate) const ARTICLE_NUMBER_TAG: &str = "0x0E23";
+
+fn article_uri() -> String {
+    format!(r#"<t:ExtendedFieldURI PropertyTag="{ARTICLE_NUMBER_TAG}" PropertyType="Integer"/>"#)
 }
 
 const RECEIVED_EXISTS: &str =
@@ -247,8 +293,59 @@ fn at_or_after(field: &str, bound: &str) -> String {
     )
 }
 
+/// The restriction and sort path of a dense-window page.
+fn window_shape(
+    segment: Segment,
+    from: Option<&str>,
+    before: &str,
+    part: WindowPart,
+) -> (String, String) {
+    let (guard, field) = match segment {
+        Segment::Received => (RECEIVED_EXISTS.to_string(), "item:DateTimeReceived"),
+        Segment::Unreceived => (
+            format!("<t:Not>{RECEIVED_EXISTS}</t:Not>{CREATED_EXISTS}"),
+            "item:DateTimeCreated",
+        ),
+    };
+    let lower = from
+        .map(|from| at_or_after(field, from))
+        .unwrap_or_default();
+    let upper = format!("<t:Not>{}</t:Not>", at_or_after(field, before));
+    let article_exists = format!("<t:Exists>{}</t:Exists>", article_uri());
+    let (article, sort) = match part {
+        WindowPart::Numbered(after) => {
+            let at_least = after
+                .map(|after| {
+                    format!(
+                        r#"<t:IsGreaterThanOrEqualTo>{}<t:FieldURIOrConstant><t:Constant Value="{after}"/></t:FieldURIOrConstant></t:IsGreaterThanOrEqualTo>"#,
+                        article_uri()
+                    )
+                })
+                .unwrap_or_default();
+            (format!("{article_exists}{at_least}"), article_uri())
+        }
+        WindowPart::Unnumbered => (
+            format!("<t:Not>{article_exists}</t:Not>"),
+            format!(r#"<t:FieldURI FieldURI="{field}"/>"#),
+        ),
+    };
+    (
+        format!("<m:Restriction><t:And>{guard}{lower}{upper}{article}</t:And></m:Restriction>"),
+        sort,
+    )
+}
+
 fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entries: u32) -> String {
     let (restriction, sort_field) = match range {
+        ItemRange::Window {
+            segment,
+            from,
+            before,
+            part,
+        } => {
+            let (restriction, sort) = window_shape(segment, from, before, part);
+            return find_items_envelope(folder_id, offset, max_entries, &restriction, &sort, true);
+        }
         ItemRange::Received(None) => (
             format!("<m:Restriction>{RECEIVED_EXISTS}</m:Restriction>"),
             "item:DateTimeReceived",
@@ -285,8 +382,27 @@ fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entri
             "item:DateTimeCreated",
         ),
     };
+    let sort = format!(r#"<t:FieldURI FieldURI="{sort_field}"/>"#);
+    find_items_envelope(folder_id, offset, max_entries, &restriction, &sort, false)
+}
+
+/// One ascending `FindItem` page over `restriction`, sorted on `sort` (a
+/// field path). `article` also asks for each row's article number.
+fn find_items_envelope(
+    folder_id: &str,
+    offset: u32,
+    max_entries: u32,
+    restriction: &str,
+    sort: &str,
+    article: bool,
+) -> String {
     let order = "Ascending";
     let escaped_folder_id = xml_escape(folder_id);
+    let article_property = if article {
+        format!("\n      {}", article_uri())
+    } else {
+        String::new()
+    };
     format!(
         r#"<m:FindItem Traversal="Shallow">
   <m:ItemShape>
@@ -298,14 +414,14 @@ fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entri
       <t:FieldURI FieldURI="item:Preview"/>
       <t:FieldURI FieldURI="item:Flag"/>
       <t:FieldURI FieldURI="item:Categories"/>
-      <t:FieldURI FieldURI="item:ItemClass"/>
+      <t:FieldURI FieldURI="item:ItemClass"/>{article_property}
     </t:AdditionalProperties>
   </m:ItemShape>
   <m:IndexedPageItemView MaxEntriesReturned="{max_entries}" Offset="{offset}" BasePoint="Beginning"/>
   {restriction}
   <m:SortOrder>
     <t:FieldOrder Order="{order}">
-      <t:FieldURI FieldURI="{sort_field}"/>
+      {sort}
     </t:FieldOrder>
   </m:SortOrder>
   <m:ParentFolderIds>
@@ -330,6 +446,7 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
              \n      <t:FieldURI FieldURI=\"message:ToRecipients\"/>\
              \n      <t:FieldURI FieldURI=\"message:CcRecipients\"/>"
         }
+        super::EwsItemShape::Post => "\n      <t:FieldURI FieldURI=\"message:IsRead\"/>",
         super::EwsItemShape::NonMessage | super::EwsItemShape::FlagsOnly => "",
     };
     format!(
@@ -493,6 +610,70 @@ mod tests {
         <t:FieldURIOrConstant>"#
         ));
         assert!(after.contains(r#"Value="2026-03-01T10:00:00Z""#));
+    }
+
+    /// A dense window is bounded below and above by the one `>=` encoding
+    /// the time keyset uses (the upper end negated), so the outer walk
+    /// resuming at the upper end partitions with it exactly; the numbered
+    /// part sorts and restricts on the article number, the unnumbered part
+    /// reads its complement.
+    #[test]
+    fn find_items_body_shapes_a_dense_window() {
+        let numbered = find_items_body(
+            "AAMk=",
+            ItemRange::Window {
+                segment: Segment::Received,
+                from: Some("2026-03-01T10:00:00Z"),
+                before: "2026-03-01T10:00:02Z",
+                part: WindowPart::Numbered(Some(41)),
+            },
+            0,
+            1000,
+        );
+        assert!(numbered.contains(&format!(
+            "<t:Not>{}</t:Not>",
+            at_or_after("item:DateTimeReceived", "2026-03-01T10:00:02Z")
+        )));
+        assert!(numbered.contains(&at_or_after(
+            "item:DateTimeReceived",
+            "2026-03-01T10:00:00Z"
+        )));
+        assert!(numbered.contains(RECEIVED_EXISTS));
+        assert!(numbered.contains(&format!("<t:Exists>{}</t:Exists>", article_uri())));
+        assert!(numbered.contains(r#"<t:Constant Value="41"/>"#));
+        assert!(numbered.contains(&format!(
+            r#"<t:FieldOrder Order="Ascending">
+      {}
+    </t:FieldOrder>"#,
+            article_uri()
+        )));
+        assert!(numbered.contains(&format!(
+            "<t:FieldURI FieldURI=\"item:ItemClass\"/>\n      {}",
+            article_uri()
+        )));
+
+        let unnumbered = find_items_body(
+            "AAMk=",
+            ItemRange::Window {
+                segment: Segment::Unreceived,
+                from: None,
+                before: "2026-03-01T10:00:02Z",
+                part: WindowPart::Unnumbered,
+            },
+            0,
+            1000,
+        );
+        assert!(unnumbered.contains(&format!("<t:Not>{RECEIVED_EXISTS}</t:Not>{CREATED_EXISTS}")));
+        assert!(unnumbered.contains(&format!(
+            "<t:Not><t:Exists>{}</t:Exists></t:Not>",
+            article_uri()
+        )));
+        assert!(unnumbered.contains(&format!(
+            "<t:Not>{}</t:Not>",
+            at_or_after("item:DateTimeCreated", "2026-03-01T10:00:02Z")
+        )));
+        assert_eq!(unnumbered.matches("IsGreaterThanOrEqualTo>").count(), 2);
+        assert!(!unnumbered.contains("Constant Value=\"41\""));
     }
 
     #[test]
