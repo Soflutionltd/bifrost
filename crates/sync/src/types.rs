@@ -23,6 +23,20 @@ pub struct EngineConfig {
     ///
     /// Engine shutdown detaches accounts sequentially.
     pub detach_timeout: Duration,
+    /// Budget for each provider step a reopen waits on while it holds the
+    /// account's reopen lock: the replacement's `AccountFactory::open`, its
+    /// topology discovery, its membership read, and each provider
+    /// establishment decision (`Account::establish_initial_cursor`). The
+    /// same budget bounds `subscribe_push` / `unsubscribe_push`'s wait for
+    /// that lock, which answer `Error::AccountBusy` when it runs out.
+    ///
+    /// Per step, not end to end, so a slow step cannot zero the next one. A
+    /// step that overruns fails its attempt with a retryable transport
+    /// timeout: an enterprise user whose server hangs mid-reconnect expects a
+    /// retry and then an error, not an account that stays frozen. It is how
+    /// long the engine lets one step block the account's other reopen work,
+    /// not how long a healthy step takes, so it is set well above that.
+    pub reopen_step_timeout: Duration,
     /// Per-lane cap on the scheduler's work-item and admission queues. A zero
     /// value is floored to one. Work-item queues shed the oldest item and
     /// increment a queue-local counter on overflow; admission queues refuse
@@ -45,6 +59,7 @@ impl Default for EngineConfig {
             push: PushConfig::default(),
             mutation: MutationConfig::default(),
             detach_timeout: Duration::from_secs(5),
+            reopen_step_timeout: Duration::from_secs(120),
             lane_capacity: 1024,
             mutation_max_retries: 5,
         }

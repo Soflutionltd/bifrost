@@ -190,6 +190,15 @@ pub enum Error {
         account: AccountId,
         stall: PushAskStall,
     },
+    /// `SyncEngine::subscribe_push` or `SyncEngine::unsubscribe_push` waited
+    /// `EngineConfig::reopen_step_timeout` for the account's reopen lock and
+    /// did not get it: a reconnect, or one held up by a stalled checkpoint
+    /// store, owns the account. The call touched nothing: no subscription
+    /// was created or deleted and push intent is unchanged. Retry later. An
+    /// enterprise user toggling push on a stuck account expects an answer,
+    /// not a spinner that never ends.
+    #[error("account {account:?} is busy reconnecting; the push request was not started")]
+    AccountBusy { account: AccountId },
     /// The owned teardown task of a detach panicked. The engine salvaged
     /// what it could reach and the account is detached. The id is released
     /// before this is returned, except for a `remove_account` whose forget is

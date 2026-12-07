@@ -396,6 +396,25 @@ struct Departed {
     push: Result<(), Error>,
 }
 
+/// The push controls' wait for the reopen lock, bounded by the reopen step
+/// budget. A detach ends it as `AccountNotAttached`; the budget running out
+/// is `Error::AccountBusy`, returned before the call reads or takes any push
+/// state, so it is distinguishable from every outcome after the lock (where
+/// deletes or a create may already have begun). The post-lock shutdown checks
+/// at both callers stay: a detach can win between the grant and the check.
+async fn push_control_lock(slot: &AccountSlot) -> Result<tokio::sync::OwnedMutexGuard<()>, Error> {
+    tokio::select! {
+        biased;
+        () = slot.shutdown.cancelled() => Err(Error::AccountNotAttached(slot.account_id.clone())),
+        guard = tokio::time::timeout(
+            slot.reopen_step_wait,
+            Arc::clone(&slot.reopen_lock).lock_owned(),
+        ) => guard.map_err(|_| Error::AccountBusy {
+            account: slot.account_id.clone(),
+        }),
+    }
+}
+
 /// Run a factory's forget hook. A panicking hook is reported as an error
 /// rather than taking the teardown task down, which would strand the id's
 /// lifecycle reservation.
@@ -2119,9 +2138,10 @@ impl SyncEngine {
     /// Cancellation-safe: the deletes run on a task that owns the taken
     /// records and the reopen lock, so dropping this future leaves them
     /// running and every record is either deleted or retained for retry.
-    /// The deletes are bounded by one `detach_timeout`; the wait for the
-    /// reopen lock before them is not, as it queues behind an in-flight
-    /// reattach or subscribe. The first provider refusal is `Error::Account`;
+    /// The deletes are bounded by one `detach_timeout`. The wait for the
+    /// reopen lock before them, which queues behind an in-flight reattach or
+    /// subscribe, is bounded by `reopen_step_timeout` and answers
+    /// `Error::AccountBusy` with nothing taken. The first provider refusal is `Error::Account`;
     /// otherwise a delete that timed out, panicked or was not reached in the
     /// budget is `Error::PushTeardownUnconfirmed`. Either way the unconfirmed
     /// handles are retained and a later call (or the orphan retrier) tries
@@ -2137,7 +2157,7 @@ impl SyncEngine {
         // registry, tears old handles down, and installs a replacement set;
         // a take/restore interleaved with that window would either resurrect
         // records the consumer just tore down or race the handle swap.
-        let reopen_guard = Arc::clone(&slot.reopen_lock).lock_owned().await;
+        let reopen_guard = push_control_lock(&slot).await?;
         // A detach that won while this call queued on the lock owns the
         // registry now; taking it here would hand a `detach_with_teardown`
         // an empty registry and a false `Ok`.
@@ -2203,7 +2223,9 @@ impl SyncEngine {
     /// a provider that reports an all-refused request as `Err`, and
     /// `Error::PushSubscribeStalled` for a request that was not answered in
     /// time or was never sent (an earlier request on the account id still
-    /// unsettled, or a pending provider hold).
+    /// unsettled, or a pending provider hold). `Error::AccountBusy` means the
+    /// call never got the account's reopen lock within `reopen_step_timeout`
+    /// and sent nothing.
     pub async fn subscribe_push(
         &self,
         account_id: &AccountId,
@@ -2228,7 +2250,7 @@ impl SyncEngine {
         // between that snapshot and the swap would be silently erased while
         // its server-side subscription - created on a handle about to be
         // closed - kept delivering with nothing left able to tear it down.
-        let reopen_guard = Arc::clone(&slot.reopen_lock).lock_owned().await;
+        let reopen_guard = push_control_lock(slot).await?;
         // A detach that won while this call queued on the lock: creating a
         // subscription now would only have to be torn down again below.
         if slot.shutdown.is_cancelled() {

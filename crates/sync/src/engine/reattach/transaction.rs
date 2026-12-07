@@ -109,17 +109,34 @@ pub(in crate::engine) async fn open_replacement_admitted(
     if let Some(budget) = ctx.bandwidth_budget.as_ref() {
         ctx.control.apply_bandwidth_budget(budget);
     }
-    // Awaited under the reopen lock with no bound and no shutdown arm, on
-    // purpose for now. Abandoning the call would leave the open running
-    // outside the lock that orders it against `remove_account`'s
-    // `forget_account`, and a factory may record per-account state while it
-    // opens (JMAP keeps refusal history keyed by account id), so a late open
-    // could repopulate what a removal just forgot, or a late cleanup forget a
-    // successor's. Cancelling it safely needs a factory contract it does not
-    // have yet: an open that can be abandoned, or a publication fenced against
-    // a forget. Until then a factory that never answers holds this reopen,
-    // and with it the account's serial reopen listener.
-    match ctx.factory.open(ctx.account_id.clone()).await {
+    // Raced against detach and the reopen step budget. Abandoning the open
+    // drops its future right here, while the reopen guard is still held, so
+    // whatever per-account state it recorded before the drop (JMAP's refusal
+    // history) is ordered ahead of a later `forget_account`, which
+    // `remove_account` runs under the same lock, exactly as a failed open's
+    // is. `AccountFactory::open` makes the rest a contract: work a dropped
+    // open leaves behind retires itself and publishes or removes no factory
+    // state for the id. The call itself is inside the raced block, since a
+    // factory may do synchronous work before it returns the future. A server
+    // that hangs the open costs one budget and a retryable timeout: an
+    // enterprise user expects a retry and then an error, not a frozen account
+    // whose reopen listener never frees.
+    let opened = tokio::select! {
+        biased;
+        () = ctx.shutdown.cancelled() => return Err(ReplacementOpen::Detached),
+        opened = tokio::time::timeout(
+            ctx.reopen_step_wait,
+            async { ctx.factory.open(ctx.account_id.clone()).await },
+        ) => opened,
+    };
+    let opened = opened.unwrap_or_else(|_| {
+        Err(crate::engine_errors::reopen_step_timeout(
+            bifrost_types::AccountOperation::Discover,
+            bifrost_types::ErrorScope::Account,
+            "the replacement account did not open within the reopen step budget",
+        ))
+    });
+    match opened {
         Ok(next) => {
             // Owned by the guard from this synchronous step on, so nothing
             // below, and nothing between here and `reattach_account`'s first
@@ -303,13 +320,26 @@ pub(in crate::engine) async fn reattach_phased(
         let deletion_seen = ctx.pending_deletions.snapshot();
         // A detach ends the wait: discovery only reads the replacement, which
         // the abort path closes, and nothing it produced has been staged yet.
-        // No time bound: how long a healthy discovery takes is the provider's,
-        // and a provider that never answers still holds the reopen listener
-        // while the slot stays attached.
+        // Bounded by the reopen step budget: a provider that never answers
+        // fails the attempt with a retryable timeout rather than holding the
+        // reopen listener while the slot stays attached. Nothing is staged
+        // yet, so the ordinary abort (closing the replacement) is all it owes.
         let (discovered, evidence) = tokio::select! {
             biased;
             () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-            discovered = discover_topology_from(next.as_ref()) => discovered?,
+            discovered = tokio::time::timeout(
+                ctx.reopen_step_wait,
+                discover_topology_from(next.as_ref()),
+            ) => match discovered {
+                Ok(discovered) => discovered?,
+                Err(_) => {
+                    return Err(Error::Account(crate::engine_errors::reopen_step_timeout(
+                        bifrost_types::AccountOperation::Discover,
+                        bifrost_types::ErrorScope::Account,
+                        "the replacement's topology discovery did not answer within the reopen step budget",
+                    )));
+                }
+            },
         };
         // From here every topology acknowledgement is stale until this
         // attempt commits (the cutover installs the new discovery) or ends
@@ -681,13 +711,29 @@ pub(in crate::engine) async fn reattach_phased(
         // the read finished. Stop either way before asking the replacement
         // for push or touching the old account's subscriptions; the cutover's
         // sealed check below is what makes the refusal exact.
+        //
+        // Bounded by the reopen step budget like discovery. Unlike discovery
+        // it fails after durable staging (selection demands, claimed
+        // provisional rows), so a timeout or a failed read takes the same
+        // explicit bounded rollback the shutdown branch does, posted while the
+        // lock is held, rather than leaving it to the guard's drop.
         let linked = tokio::select! {
             biased;
             () = ctx.shutdown.cancelled() => None,
-            linked = link_discovered_memberships(next.as_ref(), &staged) => Some(linked),
+            linked = tokio::time::timeout(
+                ctx.reopen_step_wait,
+                link_discovered_memberships(next.as_ref(), &staged),
+            ) => Some(linked.unwrap_or_else(|_| {
+                Err(Error::Account(crate::engine_errors::reopen_step_timeout(
+                    bifrost_types::AccountOperation::Discover,
+                    bifrost_types::ErrorScope::Account,
+                    "the replacement's membership read did not answer within the reopen step budget",
+                )))
+            })),
         };
-        if let Some(linked) = linked {
-            linked?;
+        if let Some(Err(error)) = linked {
+            rollback_reattach_inserts(ctx, &mut guard).await;
+            return Err(error);
         }
         if ctx.shutdown.is_cancelled() {
             rollback_reattach_inserts(ctx, &mut guard).await;
@@ -1803,86 +1849,16 @@ pub(in crate::engine) async fn reattach_phased(
             }));
         }
         commit_reattach_inserts(ctx, &mut guard).await;
-        // The committed discovery's children, durable. Best effort: a
-        // topology acknowledgement activates the same evidence first in its
-        // own write, so a lost activation delays nothing it settles.
-        if let Err(error) = ctx.writer.activate_topology().await {
-            tracing::warn!(
-                target: "bifrost.sync.reopen",
-                account = ?&ctx.account_id,
-                error = %error,
-                "could not record the replacement discovery's rebaseline children"
-            );
-        }
 
-        // The walks deferred behind the marker, now that the commit has
-        // ordered every provisional verdict this attempt owed: each item
-        // rereads its lane under its owner before walking. A scope retired
-        // since its staging, or installed by another path, is skipped.
-        guard.deferred_start = None;
-        let walks: Vec<_> = deferred_walks
-            .into_iter()
-            .filter(|(scope, epoch, _)| {
-                ctx.cursors.lifecycle_epoch(scope) == *epoch
-                    && ctx.cursors.snapshot(scope).is_none()
-            })
-            .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
-                lane_generations: crate::ScopeGenerations::default(),
-                kind: crate::engine::DeferredKind::Start(scope),
-                fence,
-                epoch,
-            })
-            .collect();
-        if !walks.is_empty()
-            && let Some(slot) = ctx.slot.self_ref.upgrade()
-        {
-            crate::engine::attach::spawn_deferred_walks(&slot, walks, installed_generation);
-        }
-
-        // Delete vanished-scope rows only now that the cutover is committed.
-        // Nothing after this point can abort the swap, so no compensation is
-        // needed; a failed (or raced) delete merely leaks a stale row for a
-        // scope no longer in the topology, and a later rediscovery of that
-        // scope resumes from it, which is valid. A retired stream's late ack
-        // can likewise re-persist such a row after this delete - the same
-        // benign leak, never data loss.
+        // Retire the old account before the unbounded writer tail below
+        // (activation, the vanished-scope resets): it needs no writer, so a
+        // stalled checkpoint store must not keep the previous connection and
+        // its push lanes alive behind those requests. After the commit
+        // handoff, whose wait is bounded, so the deferred walks still start
+        // behind the commit verdict; nothing here depends on activation or
+        // the resets, and the generation publication that tells the old push
+        // lanes to drain has already happened. Still under the reopen lock.
         //
-        // Awaited with no bound, under the reopen lock: a `Disable` abandoned
-        // on a timeout would still run in the writer, forgetting lanes and
-        // invalidating publication for whatever incarnation of the scope is
-        // current when it lands, and nothing fences it to the retired one. A
-        // stalled store therefore delays the old account's push drain and
-        // close below; see `reference/sync.md` on writer waits under the lock.
-        //
-        // A scope the cutover proved absent is not one of these: its both
-        // lanes are retired by the registration made in the cut, and a
-        // disable here could race that purge. Only a standalone control,
-        // which registers nothing, purges them here, as a deletion would.
-        if cutover_purge_in_tail {
-            for scope in &cutover_absent {
-                if let Err(error) = ctx.writer.reset_scope_for_deletion(scope.clone()).await {
-                    tracing::warn!(
-                        target: "bifrost.sync.reopen",
-                        account = ?&ctx.account_id,
-                        scope = ?scope,
-                        error = %error,
-                        "failed to purge an absent scope after reopen cutover"
-                    );
-                }
-            }
-        }
-        for scope in vanished.iter().filter(|scope| !cutover_absent.contains(scope)) {
-            if let Err(error) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
-                tracing::warn!(
-                    target: "bifrost.sync.reopen",
-                    account = ?&ctx.account_id,
-                    scope = ?scope,
-                    error = %error,
-                    "failed to delete vanished-scope cursor after reopen cutover"
-                );
-            }
-        }
-
         // A refused install (detach won the race for the registry) left the
         // replacement's handles in the guard. Tear them down now that nothing
         // publishing the cutover is left to delay. The reattach still reports
@@ -1930,6 +1906,87 @@ pub(in crate::engine) async fn reattach_phased(
             .close_owed(ctx.close_wait, "old account close failed during reopen")
             .await;
         pacing.local_deadline = pacing.local_deadline.max(deadline);
+
+        // The committed discovery's children, durable. Best effort: a
+        // topology acknowledgement activates the same evidence first in its
+        // own write, so a lost activation delays nothing it settles.
+        if let Err(error) = ctx.writer.activate_topology().await {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?&ctx.account_id,
+                error = %error,
+                "could not record the replacement discovery's rebaseline children"
+            );
+        }
+
+        // The walks deferred behind the marker, now that the commit has
+        // ordered every provisional verdict this attempt owed: each item
+        // rereads its lane under its owner before walking. A scope retired
+        // since its staging, or installed by another path, is skipped.
+        guard.deferred_start = None;
+        let walks: Vec<_> = deferred_walks
+            .into_iter()
+            .filter(|(scope, epoch, _)| {
+                ctx.cursors.lifecycle_epoch(scope) == *epoch
+                    && ctx.cursors.snapshot(scope).is_none()
+            })
+            .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
+                lane_generations: crate::ScopeGenerations::default(),
+                kind: crate::engine::DeferredKind::Start(scope),
+                fence,
+                epoch,
+            })
+            .collect();
+        if !walks.is_empty()
+            && let Some(slot) = ctx.slot.self_ref.upgrade()
+        {
+            crate::engine::attach::spawn_deferred_walks(&slot, walks, installed_generation);
+        }
+
+        // Delete vanished-scope rows only now that the cutover is committed.
+        // Nothing after this point can abort the swap, so no compensation is
+        // needed; a failed (or raced) delete merely leaks a stale row for a
+        // scope no longer in the topology, and a later rediscovery of that
+        // scope resumes from it, which is valid. A retired stream's late ack
+        // can likewise re-persist such a row after this delete - the same
+        // benign leak, never data loss.
+        //
+        // Awaited with no bound, under the reopen lock: a `Disable` abandoned
+        // on a timeout would still run in the writer, forgetting lanes and
+        // invalidating publication for whatever incarnation of the scope is
+        // current when it lands, and nothing fences it to the retired one. The
+        // old account was already retired above, so a stalled store holds only
+        // the reopen lock here; see `reference/sync.md` on writer waits under
+        // the lock.
+        //
+        // A scope the cutover proved absent is not one of these: its both
+        // lanes are retired by the registration made in the cut, and a
+        // disable here could race that purge. Only a standalone control,
+        // which registers nothing, purges them here, as a deletion would.
+        if cutover_purge_in_tail {
+            for scope in &cutover_absent {
+                if let Err(error) = ctx.writer.reset_scope_for_deletion(scope.clone()).await {
+                    tracing::warn!(
+                        target: "bifrost.sync.reopen",
+                        account = ?&ctx.account_id,
+                        scope = ?scope,
+                        error = %error,
+                        "failed to purge an absent scope after reopen cutover"
+                    );
+                }
+            }
+        }
+        for scope in vanished.iter().filter(|scope| !cutover_absent.contains(scope)) {
+            if let Err(error) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
+                tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?&ctx.account_id,
+                    scope = ?scope,
+                    error = %error,
+                    "failed to delete vanished-scope cursor after reopen cutover"
+                );
+            }
+        }
         Ok(watched)
     }
     .await;

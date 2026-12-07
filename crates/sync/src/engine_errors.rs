@@ -318,6 +318,27 @@ fn checkpoint_protocol(checkpoint: Option<&bifrost_types::Checkpoint>) -> bifros
     cursor.server_state.protocol.into()
 }
 
+/// A provider step of a reopen (open, discovery, membership read, an
+/// establishment decision) that did not answer within
+/// `EngineConfig::reopen_step_timeout`. A transport timeout, so it derives a
+/// retry: an enterprise user whose server hangs mid-reconnect expects the
+/// engine to try again and, once its budget is spent, report an error.
+#[must_use]
+pub(crate) fn reopen_step_timeout(
+    operation: AccountOperation,
+    scope: ErrorScope,
+    detail: &'static str,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Transport(bifrost_types::TransportCause::new(
+        bifrost_types::TransportErrorKind::Timeout,
+        Some(bifrost_types::DiagnosticText::support_only(detail)),
+    )))
+    .operation(operation)
+    .scope(scope)
+    .try_build()
+    .expect("valid account error classification")
+}
+
 /// The error a `pause` / `checkpoint_now` waiter returns when the account
 /// can no longer reach the boundary it asked for.
 pub(crate) fn control_wait_ended(detail: &'static str) -> AccountError {

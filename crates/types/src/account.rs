@@ -1894,6 +1894,16 @@ pub trait AccountFactory: Send + Sync + 'static {
     /// take that arm: the primary opens, the degraded part is left
     /// out of the handle's surface, and the omission is recorded on
     /// [`OpenedAccount::skipped_scopes`] with its classified error.
+    ///
+    /// The returned future may be dropped before it completes: the engine
+    /// abandons an open that outlasts its reopen step budget or races a
+    /// detach. Dropping it abandons the open. Resources it started and never
+    /// returned in an `OpenedAccount` must retire on their own (a connection
+    /// driver releasing its own session permit is fine), and nothing that
+    /// survives the drop may publish or remove per-account factory state for
+    /// `account_id` afterwards; such state is only written from within the
+    /// future itself, so a later [`forget_account`](Self::forget_account)
+    /// sees everything an abandoned open recorded.
     fn open(&self, account_id: AccountId) -> AccountFuture<Result<OpenedAccount, AccountError>>;
 
     /// Release state this factory retains for `account_id` across opens,

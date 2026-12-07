@@ -37,6 +37,9 @@ pub(crate) struct AccountSlot {
     /// How long a reattach waits for an owed account close before carrying on
     /// while the close finishes in its own task.
     pub close_wait: Duration,
+    /// `EngineConfig::reopen_step_timeout`: how long one provider step of a
+    /// reopen, or a push control's wait for the reopen lock, may run.
+    pub reopen_step_wait: Duration,
     pub registrations: std::sync::Mutex<Option<SlotRegistrations>>,
     pub deferred_schema_reset: Arc<crate::engine::DeferredSchemaReset>,
     /// Strong owner across replacement opens, released with the slot.

@@ -163,6 +163,7 @@ impl Harness {
             push_topology_tx: watch::channel(crate::engine::PushTopologyGeneration::for_test(0)).0,
             push_drain_wait: Duration::from_secs(5),
             close_wait: Duration::from_secs(5),
+            reopen_step_wait: Duration::from_secs(120),
             reopen_lock: Arc::new(AsyncMutex::new(())),
             open_skips: Arc::new(Mutex::new(vec![])),
             shutdown: CancellationToken::new(),
@@ -236,6 +237,30 @@ impl Harness {
         self.ctx.shutdown.cancel();
         self.task.await.unwrap();
     }
+}
+
+/// The push controls' lock wait ends: busy once the reopen step budget runs
+/// out (a reopen, or one stuck behind a stalled store, holds the lock), and
+/// not-attached as soon as a detach cancels the slot.
+#[tokio::test(start_paused = true)]
+async fn a_push_control_lock_wait_is_bounded_and_ends_on_detach() {
+    let h = Harness::new().await;
+    let held = Arc::clone(&h.ctx.reopen_lock).lock_owned().await;
+    let started = tokio::time::Instant::now();
+    let busy = super::push_control_lock(&h.ctx).await;
+    assert!(matches!(busy, Err(Error::AccountBusy { .. })), "{busy:?}");
+    assert_eq!(started.elapsed(), h.ctx.reopen_step_wait);
+    let ctx = Arc::clone(&h.ctx);
+    let waiting = tokio::spawn(async move { super::push_control_lock(&ctx).await.map(drop) });
+    drain().await;
+    h.ctx.shutdown.cancel();
+    let ended = waiting.await.unwrap();
+    assert!(
+        matches!(ended, Err(Error::AccountNotAttached(_))),
+        "{ended:?}"
+    );
+    drop(held);
+    h.task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

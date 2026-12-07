@@ -15,14 +15,13 @@ use bifrost_types::{
 
 use common::StubAccount;
 
-/// Serves the first account immediately and parks the second open until the
-/// test releases it, so a detach can land squarely inside the replacement open.
+/// Serves the first account immediately and parks every later open for good,
+/// so a detach or the reopen step budget lands inside the replacement open.
 struct GatedFactory {
     first: Arc<StubAccount>,
     replacement: Arc<StubAccount>,
     opens: std::sync::atomic::AtomicUsize,
     started: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
 }
 
 impl AccountFactory for GatedFactory {
@@ -34,32 +33,27 @@ impl AccountFactory for GatedFactory {
         }
         let account: Arc<dyn Account> = Arc::<StubAccount>::clone(&self.replacement);
         let started = Arc::clone(&self.started);
-        let release = Arc::clone(&self.release);
         Box::pin(async move {
             started.notify_one();
-            release.notified().await;
+            std::future::pending::<()>().await;
             Ok(OpenedAccount::complete(account))
         })
     }
 }
 
-/// A replacement opened while the slot is being torn down must be CLOSED, not
+/// A replacement open in flight when the slot is torn down is ABANDONED, not
 /// swapped into a slot nothing owns any more.
 ///
 /// The window: `reopen` registers its activity just before `detach` flips the
-/// boundary to `Stop`, so the open proceeds while detach removes the slot,
-/// awaits the workers, and closes the old handle. With the same scope topology
-/// on both sides, the reattach establishes no cursor and recreates no
-/// subscription - the two paths that would touch the now-dead writer channel
-/// and abort - so it used to run to completion, swap the replacement into the
-/// orphaned slot, and close the ALREADY-closed previous handle. The
-/// replacement then had no owner and was never closed.
-///
-/// Detach now waits for the reopen lock the parked open holds, so it runs as
-/// a task: the test lets it cancel the slot and block on the lock, and only
-/// then releases the open, which must see the cancellation.
+/// boundary to `Stop`, so the open proceeds while detach removes the slot.
+/// The open used to be awaited with no shutdown arm, so detach waited on the
+/// reopen lock behind it and the reattach then had to close what it opened.
+/// The open now races the slot's shutdown token and is dropped under the lock
+/// (the `AccountFactory::open` contract makes that safe), so detach does not
+/// wait for a factory that may never answer, no replacement ever exists, and
+/// the old handle is closed exactly once.
 #[tokio::test(start_paused = true)]
-async fn a_reattach_racing_detach_closes_its_replacement_instead_of_leaking_it() {
+async fn a_detach_abandons_an_in_flight_replacement_open() {
     let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
     let first = Arc::new(StubAccount::new(scopes.clone()));
     let replacement = Arc::new(StubAccount::new(scopes));
@@ -68,7 +62,6 @@ async fn a_reattach_racing_detach_closes_its_replacement_instead_of_leaking_it()
         replacement: Arc::clone(&replacement),
         opens: std::sync::atomic::AtomicUsize::new(0),
         started: Arc::new(tokio::sync::Notify::new()),
-        release: Arc::new(tokio::sync::Notify::new()),
     });
 
     let engine = Arc::new(
@@ -94,38 +87,82 @@ async fn a_reattach_racing_detach_closes_its_replacement_instead_of_leaking_it()
     // The replacement open is in flight and holds the reopen guard.
     factory.started.notified().await;
 
-    let mut detaching = {
-        let engine = Arc::clone(&engine);
-        let account_id = account_id.clone();
-        tokio::spawn(async move { engine.detach(&account_id).await })
-    };
-    // Detach cancels the slot first thing, then parks on the reopen lock the
-    // open holds. Under paused time this bound elapses only once every task
-    // is idle, so expiring it means detach really is waiting.
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), &mut detaching)
-            .await
-            .is_err(),
-        "detach waits for the in-flight reattach rather than racing it"
-    );
-    factory.release.notify_one();
-
+    // The factory is never released: detach must finish regardless. Under
+    // paused time this bound elapses only once every task is idle.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        engine.detach(&account_id),
+    )
+    .await
+    .expect("detach does not wait for the parked open")
+    .expect("detach");
     let outcome = reopening.await.expect("reopen task");
-    detaching.await.expect("detach task").expect("detach");
     assert!(
         outcome.is_err(),
         "a reopen whose slot was detached under it must not report success"
     );
     assert_eq!(
         replacement.closed.load(Ordering::SeqCst),
-        1,
-        "the replacement connection must be closed rather than left owner-less"
+        0,
+        "the abandoned open never produced a replacement to close"
     );
     assert_eq!(
         first.closed.load(Ordering::SeqCst),
         1,
         "detach still closes the handle it knew about, exactly once"
     );
+}
+
+/// A server that hangs the replacement open costs one reopen step budget and
+/// a retryable transport timeout, not a reopen that never returns.
+#[tokio::test(start_paused = true)]
+async fn a_hung_replacement_open_times_out_with_a_retryable_error() {
+    let scopes = vec![CursorScope::Folder(FolderId("inbox".into()))];
+    let first = Arc::new(StubAccount::new(scopes.clone()));
+    let replacement = Arc::new(StubAccount::new(scopes));
+    let factory = Arc::new(GatedFactory {
+        first: Arc::clone(&first),
+        replacement: Arc::clone(&replacement),
+        opens: std::sync::atomic::AtomicUsize::new(0),
+        started: Arc::new(tokio::sync::Notify::new()),
+    });
+    let engine =
+        bifrost_sync::SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("engine");
+    let account_id = AccountId("hung-open".into());
+    engine
+        .attach(
+            account_id.clone(),
+            Arc::clone(&factory) as Arc<dyn AccountFactory>,
+        )
+        .await
+        .expect("attach");
+    let budget = bifrost_sync::EngineConfig::default().reopen_step_timeout;
+    let started = tokio::time::Instant::now();
+    let outcome = engine.reattach(&account_id).await;
+    assert_eq!(started.elapsed(), budget);
+    match outcome {
+        Err(bifrost_sync::Error::Account(error)) => {
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Transport(
+                    bifrost_types::TransportErrorKind::Timeout
+                )
+            );
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Retry(_)
+            ));
+        }
+        other => panic!("expected a timeout: {other:?}"),
+    }
+    assert_eq!(
+        first.closed.load(Ordering::SeqCst),
+        0,
+        "the old account stays"
+    );
+    engine.detach(&account_id).await.expect("detach");
 }
 
 /// Serves the first account, then the replacement, both immediately.

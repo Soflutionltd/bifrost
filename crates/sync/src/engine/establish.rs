@@ -376,9 +376,10 @@ pub(in crate::engine) async fn ready_lineage(
 /// writer still runs, and none of these requests has a contract for landing
 /// after its caller gave up; a stalled store already stops the account's
 /// durable sync, and detach is bounded without these waits. What the stall does
-/// hold is listed in `reference/sync.md` (the push controls, writer-free
-/// lifecycle work behind the listener, an old account's close past a cutover);
-/// freeing that needs settlement moved off the reopen lock, not a timeout.
+/// hold is listed in `reference/sync.md` (the attempt itself and writer-free
+/// lifecycle work behind the listener); freeing that needs settlement moved
+/// off the reopen lock, not a timeout. The provider decision below is the one
+/// wait here that is bounded, by `reopen_step_timeout`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn run_establish(
     account_id: &AccountId,
@@ -565,7 +566,30 @@ pub(in crate::engine) async fn run_establish(
             bifrost_types::ThrottleWork::Scope(&scope),
         );
         pacing.local_deadline = None;
-        let decision = establishment(account, &scope, stored).await?;
+        // The provider's decision, raced against shutdown and bounded by the
+        // reopen step budget: callers hold the reopen lock, and a server that
+        // never answers `establish_initial_cursor` would otherwise hold it,
+        // the scope owner and this admission for good. Only the provider call
+        // is bounded; the writer requests around it keep their settlement
+        // contracts (see the doc above). A timeout is a retryable transport
+        // error, which an enterprise user sees as a retry and then an error.
+        let decision = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(Error::ShuttingDown),
+            decision = tokio::time::timeout(
+                ctx.reopen_step_wait,
+                establishment(account, &scope, stored),
+            ) => match decision {
+                Ok(decision) => decision?,
+                Err(_) => {
+                    return Err(Error::Account(crate::engine_errors::reopen_step_timeout(
+                        bifrost_types::AccountOperation::EstablishCursor,
+                        bifrost_types::ErrorScope::Cursor(scope.clone()),
+                        "the provider's cursor establishment did not answer within the reopen step budget",
+                    )));
+                }
+            },
+        };
         drop(admitted);
         if let Some(reason) = rebaseline_reason(origin == EstablishOrigin::CreatedFresh, &decision)
         {
