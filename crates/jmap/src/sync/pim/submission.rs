@@ -310,26 +310,27 @@ fn uncertain_submission(error: AccountError, subject: Option<&EmailId>) -> Accou
     ));
     finish_partial(error, record)
 }
-/// The submission was acknowledged but a result the call needs had no usable
-/// id. Both effects certainly happened; an Email without a known id is
-/// `Blocking` because a replay would send again while it is unidentified, and
-/// an unidentified committed `Blocking` step gates, so the result stays
-/// check-before-resend rather than the extraction leaf's terminal barrier.
+/// The submission was acknowledged but the server contradicted itself about
+/// which Email it submitted ([`SubmittedEmail::Contradicted`]). The
+/// submission certainly happened and is a committed `Blocking` step, so the
+/// result stays check-before-resend rather than the extraction leaf's
+/// terminal barrier. `created` records the Email create as committed with
+/// unknown targets (neither disputed id is safe to publish) only when the
+/// create's own answer proved it; beside a refused create no Email step is
+/// recorded, since that would assert what the response refused.
 fn acknowledged_send_error(
     error: AccountError,
-    email: Option<&EmailId>,
+    created: bool,
     submission: Option<&str>,
 ) -> AccountError {
     let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
-    record.committed(
-        StepEffect::Created,
-        email_targets(email),
-        if email.is_some() {
-            StepReplay::Repeatable
-        } else {
-            StepReplay::Blocking
-        },
-    );
+    if created {
+        record.committed(
+            StepEffect::Created,
+            StepTargets::unknown(),
+            StepReplay::Blocking,
+        );
+    }
     record.committed(
         StepEffect::Submitted,
         submission_targets(submission),
@@ -510,24 +511,92 @@ fn take_unattributed_implicit(
 /// refused create beside a submission naming an Email, or two ids that
 /// disagree, is a contradiction and identifies nothing: a consumer must not
 /// be handed an Email target nobody can vouch for.
+///
+/// A create the server did not refuse, answered with no usable id (or not
+/// readably), beside a submission that echoes none, is `Unidentified`: the
+/// acknowledged submission referenced the create by its creation id, which
+/// resolves only once the Email exists, so the Email was created and the
+/// message went out; only its id is unknown.
 fn submitted_email_id(
     created: Result<EmailId, AccountError>,
     create_refused: bool,
     submission: &crate::email_submission::EmailSubmission,
     op: AccountOperation,
-) -> Result<EmailId, AccountError> {
+) -> SubmittedEmail {
     let echo = submission.email_id().filter(|id| !id.as_str().is_empty());
     match (created, echo) {
-        (Ok(id), Some(echo)) if id.as_str() != echo.as_str() => {
-            Err(crate::sync::error::submitted_email_contradicted(op))
-        }
-        (Ok(id), _) => Ok(id),
-        (Err(_), Some(_)) if create_refused => {
-            Err(crate::sync::error::submitted_email_contradicted(op))
-        }
-        (Err(_), Some(echo)) => Ok(EmailId::new(echo.as_str())),
-        (Err(error), None) => Err(error),
+        (Ok(id), Some(echo)) if id.as_str() != echo.as_str() => SubmittedEmail::Contradicted {
+            error: crate::sync::error::submitted_email_contradicted(op),
+            created: true,
+        },
+        (Ok(id), _) => SubmittedEmail::Identified(id),
+        (Err(_), Some(_)) if create_refused => SubmittedEmail::Contradicted {
+            error: crate::sync::error::submitted_email_contradicted(op),
+            created: false,
+        },
+        (Err(_), Some(echo)) => SubmittedEmail::Identified(EmailId::new(echo.as_str())),
+        (Err(error), None) if create_refused => SubmittedEmail::Contradicted {
+            error,
+            created: false,
+        },
+        (Err(_), None) => SubmittedEmail::Unidentified,
     }
+}
+
+/// Which Email an acknowledged submission submitted.
+enum SubmittedEmail {
+    /// The create's answer or the submission's echo names it.
+    Identified(EmailId),
+    /// Created and submitted, but the server named it nowhere.
+    Unidentified,
+    /// The answers disagree, or a refused create sits beside an acknowledged
+    /// submission that referenced it. `created` is whether the create's own
+    /// answer proved an Email exists.
+    Contradicted { error: AccountError, created: bool },
+}
+
+/// The correlation token of an acknowledged send whose Email the server never
+/// named: the owner-qualified EmailSubmission id when the create answered
+/// one, else a token minted here. The prefixes keep both apart from the bare
+/// Email-id tokens [`submitted_email_ref`] issues, which always hold the
+/// owner codec's separator.
+fn unidentified_token(
+    submission: &crate::email_submission::EmailSubmission,
+    public: impl Fn(&str) -> String,
+) -> bifrost_types::CorrelationToken {
+    match submission.id().filter(|id| !id.as_str().is_empty()) {
+        Some(id) => {
+            bifrost_types::CorrelationToken(format!("jmap-submission:{}", public(id.as_str())))
+        }
+        None => local_token(),
+    }
+}
+
+/// A token minted for a send nothing on the server names: 128 random bits.
+/// The send was accepted, so a failing entropy source must not turn it into
+/// an error inviting a duplicate; the fallback (clock and a process counter)
+/// is unique within this process only, in its own format so it never claims
+/// more.
+fn local_token() -> bifrost_types::CorrelationToken {
+    let mut bytes = [0_u8; 16];
+    let token = match getrandom::fill(&mut bytes) {
+        Ok(()) => format!(
+            "jmap-local:{}",
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+        Err(_) => {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("jmap-local-process:{nanos:x}-{count:x}")
+        }
+    };
+    bifrost_types::CorrelationToken(token)
 }
 
 /// The receipt id of an immediate JMAP send: the submitted Email, unless the
@@ -557,7 +626,8 @@ fn submitted_email_ref(
 
 /// The receipt id of a scheduled JMAP send whose submission create the
 /// server correlated and acknowledged: its handle, or, when the answer names
-/// no usable id, `ScheduledUnidentified` over the submitted Email's id.
+/// no usable id, `ScheduledUnidentified` over the submitted Email's id, or
+/// over a token minted here when the Email is unnamed too.
 ///
 /// An acknowledged create is a queued send. Reporting it as an error would
 /// read as a failed send and invite a duplicate, and would drop the Sent
@@ -566,7 +636,7 @@ fn submitted_email_ref(
 /// through this receipt.
 fn scheduled_ref(
     submission: &crate::email_submission::EmailSubmission,
-    email: &ObjectId,
+    email: Option<&ObjectId>,
     public: impl Fn(&str) -> String,
     op: AccountOperation,
 ) -> bifrost_types::SubmissionRef {
@@ -575,7 +645,9 @@ fn scheduled_ref(
             public(id.as_str()),
         )),
         Err(_) => bifrost_types::SubmissionRef::ScheduledUnidentified(
-            bifrost_types::CorrelationToken(email.0.clone()),
+            email.map_or_else(local_token, |email| {
+                bifrost_types::CorrelationToken(email.0.clone())
+            }),
         ),
     }
 }
@@ -587,10 +659,17 @@ fn scheduled_ref(
 /// leaves `NotRequested` standing - no call ever targeted Sent - and names
 /// the surviving Email in the staging record instead. An explicit `notFound`
 /// is absence evidence and names nothing.
+///
+/// `public_id` is `None` when the server named the Email nowhere. The
+/// staging record then still carries its warning with no target, so the
+/// user learns a working copy may remain in Drafts. `Filed` is built only
+/// from an `Applied` answer attributed to a known id; an `Applied` with no
+/// id (which [`take_unattributed_implicit`] never yields) is read as
+/// unconfirmed rather than claimed as a filing.
 fn implicit_sent_copy(
     outcome: ImplicitOutcome,
     on_success: OnSuccess,
-    public_id: ObjectId,
+    public_id: Option<ObjectId>,
     scheduled: bool,
 ) -> (bifrost_types::SentCopy, Option<bifrost_types::StagingEmail>) {
     use bifrost_types::{SentCopy, SentCopyNotFiled, StagingAction, StagingEmail, StagingOutcome};
@@ -606,6 +685,17 @@ fn implicit_sent_copy(
             error.to_string(),
         ))
     };
+    let outcome = match (outcome, &public_id) {
+        (ImplicitOutcome::Applied, None) => ImplicitOutcome::Unknown(crate::Error::IdUnanswered {
+            id: "the submitted Email, whose id is unknown".to_owned(),
+            context: crate::core::answer::AnswerContext {
+                method: "Email/set",
+                guarded: false,
+                write: true,
+            },
+        }),
+        (outcome, _) => outcome,
+    };
     // An enterprise user expects a sent message never to sit unseen in
     // Drafts looking unsent, so every survivor is named on the receipt.
     let staging = |action, outcome, detail| {
@@ -619,7 +709,7 @@ fn implicit_sent_copy(
     match (on_success, outcome) {
         (OnSuccess::File, ImplicitOutcome::Applied) => (
             SentCopy::Filed {
-                id: Some(public_id.clone()),
+                id: public_id.clone(),
             },
             None,
         ),
@@ -866,10 +956,9 @@ pub(crate) fn send_message(
         let email_handle = batch
             .call(email_set)
             .map_err(to_acct_err(AccountOperation::Send))?;
-        let email_ref = email_handle.result_reference(format!("/created/{email_create_id}/id"));
         submission_set
             .create_with_id(SUBMISSION_CREATE_ID)
-            .email_id_ref(email_ref);
+            .email_id_creation_ref(email_create_id.clone());
         let submission_handle = batch
             .call_as(submission_set)
             .map_err(to_acct_err(AccountOperation::Send))?;
@@ -944,47 +1033,30 @@ pub(crate) fn send_message(
         // and is observed as a separate oldState -> newState transition.
         // A concurrent change between the calls must remain unobserved.
         // Its per-item answer for the created Email decides the Sent copy.
-        let (implicit_email_state, implicit) = match email_result.as_ref() {
-            Ok(email_id) => {
+        let (implicit_email_state, implicit) = match &email_result {
+            SubmittedEmail::Identified(email_id) => {
                 take_implicit_email_set(&mut response, &submission_handle, email_id, on_success)
             }
-            Err(_) => take_unattributed_implicit(&mut response, &submission_handle),
+            _ => take_unattributed_implicit(&mut response, &submission_handle),
         };
         email_states.observe_set(implicit_email_state).await;
 
         let email_id = match email_result {
-            Ok(email_id) => email_id,
-            // A scheduled send whose submission id is known is a queued
-            // send with a handle, whatever became of the Email id: an
-            // enterprise user expects to see it scheduled and to be able to
-            // cancel it, not a failure inviting a duplicate. Its Sent copy
-            // is what the implicit `Email/set` proves without an id to
-            // attribute its answer to, and no staging Email can be named.
-            Err(_)
-                if scheduled.is_some()
-                    && require_created_submission_id(&submission, AccountOperation::Send)
-                        .is_ok() =>
-            {
-                // With a usable submission id `scheduled_ref` is the handle
-                // and never reads the Email argument.
-                let id = scheduled_ref(
+            SubmittedEmail::Identified(email_id) => email_id,
+            SubmittedEmail::Unidentified => {
+                return Ok(unidentified_receipt(
                     &submission,
-                    &ObjectId(String::new()),
+                    implicit,
+                    on_success,
+                    scheduled.is_some(),
                     public,
-                    AccountOperation::Send,
-                );
-                // The placeholder id is never reported: an unattributed
-                // outcome is never `Applied`, so no `Filed` names it, and
-                // the staging record that would is dropped.
-                let (sent_copy, _) =
-                    implicit_sent_copy(implicit, on_success, ObjectId(String::new()), true);
-                return Ok(receipt(id, sent_copy, None));
+                ));
             }
-            Err(error) => {
+            SubmittedEmail::Contradicted { error, created } => {
                 let public_submission = submission.id().map(|id| public(id.as_str()));
                 return Err(acknowledged_send_error(
                     error,
-                    None,
+                    created,
                     public_submission.as_deref(),
                 ));
             }
@@ -996,12 +1068,21 @@ pub(crate) fn send_message(
         // cancel/reschedule (scheduled send-as is refused upstream, so this
         // arm is primary-only). An immediate send returns the Email.
         let id = if scheduled.is_some() {
-            scheduled_ref(&submission, &public_object, public, AccountOperation::Send)
+            scheduled_ref(
+                &submission,
+                Some(&public_object),
+                public,
+                AccountOperation::Send,
+            )
         } else {
             submitted_email_ref(Some(&implicit), on_success, &public_object)
         };
-        let (sent_copy, staging) =
-            implicit_sent_copy(implicit, on_success, public_object, scheduled.is_some());
+        let (sent_copy, staging) = implicit_sent_copy(
+            implicit,
+            on_success,
+            Some(public_object),
+            scheduled.is_some(),
+        );
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1010,6 +1091,31 @@ pub(crate) fn send_message(
         // submission refusal. This applies to scheduled submissions too.
         Ok(receipt(id, sent_copy, staging))
     })
+}
+
+/// The receipt of an acknowledged send whose Email the server named nowhere
+/// ([`SubmittedEmail::Unidentified`]). The submission was accepted, so the
+/// message went out (or is queued): an enterprise user expects to see it
+/// sent or scheduled, not a failure inviting a duplicate. An immediate send
+/// is `Correlation` over [`unidentified_token`]; a scheduled one keeps its
+/// handle when the submission was named, else `ScheduledUnidentified` over a
+/// minted token. The Sent copy is what the implicit `Email/set` proves with
+/// no id to attribute its answer to, and the staging record keeps its
+/// warning with no target.
+fn unidentified_receipt(
+    submission: &crate::email_submission::EmailSubmission,
+    implicit: ImplicitOutcome,
+    on_success: OnSuccess,
+    scheduled: bool,
+    public: impl Fn(&str) -> String,
+) -> bifrost_types::SendReceipt {
+    let id = if scheduled {
+        scheduled_ref(submission, None, public, AccountOperation::Send)
+    } else {
+        bifrost_types::SubmissionRef::Correlation(unidentified_token(submission, public))
+    };
+    let (sent_copy, staging) = implicit_sent_copy(implicit, on_success, None, scheduled);
+    receipt(id, sent_copy, staging)
 }
 
 fn receipt(
@@ -1143,10 +1249,9 @@ pub(crate) fn send_raw_message(
         let import_handle = batch
             .call(import_req)
             .map_err(to_acct_err(AccountOperation::Send))?;
-        let email_ref = import_handle.result_reference(format!("/created/{import_create_id}/id"));
         submission_set
             .create_with_id(SUBMISSION_CREATE_ID)
-            .email_id_ref(email_ref);
+            .email_id_creation_ref(import_create_id.clone());
         let submission_handle = batch
             .call_as(submission_set)
             .map_err(to_acct_err(AccountOperation::Send))?;
@@ -1214,20 +1319,36 @@ pub(crate) fn send_raw_message(
         );
         // The implicit Email/set's state follows the import; its per-item
         // answer for the imported Email decides the Sent copy.
-        let (implicit_email_state, implicit) = match email_result.as_ref() {
-            Ok(email_id) => {
+        let (implicit_email_state, implicit) = match &email_result {
+            SubmittedEmail::Identified(email_id) => {
                 take_implicit_email_set(&mut response, &submission_handle, email_id, on_success)
             }
-            Err(_) => take_unattributed_implicit(&mut response, &submission_handle),
+            _ => take_unattributed_implicit(&mut response, &submission_handle),
         };
         email_states.observe_set(implicit_email_state).await;
-        let email_id = email_result.map_err(|error| {
-            let public_submission = submission.id().map(|id| mail.public_id(id.as_str()));
-            acknowledged_send_error(error, None, public_submission.as_deref())
-        })?;
+        let email_id = match email_result {
+            SubmittedEmail::Identified(email_id) => email_id,
+            SubmittedEmail::Unidentified => {
+                return Ok(unidentified_receipt(
+                    &submission,
+                    implicit,
+                    on_success,
+                    false,
+                    |id| mail.public_id(id),
+                ));
+            }
+            SubmittedEmail::Contradicted { error, created } => {
+                let public_submission = submission.id().map(|id| mail.public_id(id.as_str()));
+                return Err(acknowledged_send_error(
+                    error,
+                    created,
+                    public_submission.as_deref(),
+                ));
+            }
+        };
         let email = ObjectId(mail.public_id(email_id.as_str()));
         let id = submitted_email_ref(Some(&implicit), on_success, &email);
-        let (sent_copy, staging) = implicit_sent_copy(implicit, on_success, email, false);
+        let (sent_copy, staging) = implicit_sent_copy(implicit, on_success, Some(email), false);
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1276,6 +1397,19 @@ pub(crate) fn draft_send(
             .map_err(to_acct_err(AccountOperation::DraftSend))?;
 
         let op = AccountOperation::DraftSend;
+        let window = std::time::Duration::from_secs(max_delayed_send as u64);
+        // The requested instant is serialized at full precision, so checking
+        // it is checking the wire `holduntil`.
+        let validate = |at: SystemTime| {
+            bifrost_types::validate_scheduled(at, Some(window)).map_err(|error| {
+                error
+                    .into_builder()
+                    .operation(op)
+                    .protocol(bifrost_types::Protocol::Jmap)
+                    .try_build()
+                    .expect("valid scheduled draft refusal")
+            })
+        };
         let hold_until = if let Some(at) = scheduled {
             if max_delayed_send == 0 {
                 return Err(crate::sync::error::unsupported_error(
@@ -1285,15 +1419,7 @@ pub(crate) fn draft_send(
                     "JMAP relay advertises no scheduled-send window",
                 ));
             }
-            let window = std::time::Duration::from_secs(max_delayed_send as u64);
-            bifrost_types::validate_scheduled(at, Some(window)).map_err(|error| {
-                error
-                    .into_builder()
-                    .operation(op)
-                    .protocol(bifrost_types::Protocol::Jmap)
-                    .try_build()
-                    .expect("valid scheduled draft refusal")
-            })?;
+            validate(at)?;
             Some(checked_timestamp(at, op)?.to_string())
         } else {
             None
@@ -1314,140 +1440,183 @@ pub(crate) fn draft_send(
                 .try_build()
                 .expect("valid draft preflight error")
         };
-        let mut properties = vec![
-            EmailProperty::Id,
-            EmailProperty::Keywords,
-            EmailProperty::From,
-        ];
-        if hold_until.is_some() {
-            properties.extend([EmailProperty::To, EmailProperty::Cc, EmailProperty::Bcc]);
-        }
-        let response = mail
-            .call(
-                EmailGet::new()
-                    .ids([draft_id.clone()])
-                    .properties(properties),
-            )
-            .await
-            .map_err(to_acct_err(op))
-            .map_err(read_error)?;
-        let not_found = response.not_found().contains(&draft_id);
-        let answer_context = response.answer_context;
-        let draft = crate::sync::single_get::require_one(
-            response.into_list(),
-            |email| email.id() == Some(&draft_id),
-            not_found,
-            answer_context,
-            draft_id.as_str(),
-            op,
-            scope.clone(),
-        )
-        .map_err(read_error)?;
-        // Sending preserves the Email id. An Outlook user expects a stale
-        // draft handle to refuse after filing clears $draft, and a handle to
-        // a message already scheduled or sent never to send it again: a
-        // failed Sent move leaves $draft set on a submitted Email, so the
-        // same eligibility check `draft_update` and `draft_discard` run also
-        // looks for a pending or final submission naming it. Limits: a send
-        // racing this one between the query and the submission is not seen,
-        // and a server that purged a `final` submission hides the earlier
-        // send.
-        super::draft_update::check_editable(&mail, &draft, &draft_id, Some(&submission), op)
-            .await?;
-        let from = draft
-            .from()
-            .and_then(|addresses| match addresses {
-                [address] => Some(address_from_jmap(address)),
-                _ => None,
-            })
-            .filter(|address| !address.address.trim().is_empty())
-            .ok_or_else(|| {
-                invalid_draft_send_input(scope.clone(), "The draft requires a single From address.")
-            })?;
-        let mut submission_set = EmailSubmissionSet::new();
-        let submit = submission_set
-            .create_with_id(SUBMISSION_CREATE_ID)
-            .email_id(draft_id.clone());
-        if let Some(hold_until) = hold_until {
-            let recipients = [draft.to(), draft.cc(), draft.bcc()]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(address_from_jmap)
-                .collect::<Vec<_>>();
-            if recipients.is_empty()
-                || recipients
-                    .iter()
-                    .any(|address| address.address.trim().is_empty())
-            {
-                return Err(scheduled_requires_envelope(op));
+        // Two sends of one draft must not both submit it, or the message
+        // goes out twice. Each attempt first reads the EmailSubmission state
+        // (before the draft and the eligibility query, so a send another
+        // caller completes after any of these reads still moves it), then
+        // submits under `ifInState` with that state: of two concurrent
+        // `draft_send` calls only the first create lands, and the other's
+        // `stateMismatch` (a method-level refusal, provably not applied)
+        // re-runs the whole preflight, which then finds the winner's pending
+        // or final submission and refuses. Unrelated submission traffic also
+        // moves the state; a bounded number of attempts absorbs it, then the
+        // mismatch surfaces as the refusal it is. Limits: a server that
+        // discards a submission once accepted (RFC 8621 lets a plain relay
+        // do so) leaves nothing for a later read to find, and a reschedule
+        // between its cancel and its unguarded replacement is not seen.
+        let mut attempts_left = DRAFT_SEND_ATTEMPTS;
+        let (submission, mut response, submission_handle, prior_state) = loop {
+            attempts_left -= 1;
+            let submission_state = submission
+                .call(
+                    crate::email_submission::EmailSubmissionGet::new()
+                        .ids(Vec::<crate::email_submission::EmailSubmissionId>::new()),
+                )
+                .await
+                .map_err(to_acct_err(op))
+                .map_err(read_error)?
+                .state()
+                .clone();
+            let mut properties = vec![
+                EmailProperty::Id,
+                EmailProperty::Keywords,
+                EmailProperty::From,
+            ];
+            if hold_until.is_some() {
+                properties.extend([EmailProperty::To, EmailProperty::Cc, EmailProperty::Bcc]);
             }
-            let mut seen = std::collections::HashSet::new();
-            submit.envelope(
-                SubmissionAddress::new(from.address.clone())
-                    .with_parameter("holduntil", Some(hold_until)),
-                recipients
-                    .iter()
-                    .filter(|&address| seen.insert(address.address.as_str()))
-                    .map(submission_address_from_compose),
-            );
-        }
-        // The same reconciled read a send makes: a repeated or contradicted
-        // id fails it rather than letting row order choose.
-        let identities = sending_identities(&mail, op, None)
-            .await
+            let response = mail
+                .call(
+                    EmailGet::new()
+                        .ids([draft_id.clone()])
+                        .properties(properties),
+                )
+                .await
+                .map_err(to_acct_err(op))
+                .map_err(read_error)?;
+            let not_found = response.not_found().contains(&draft_id);
+            let answer_context = response.answer_context;
+            let draft = crate::sync::single_get::require_one(
+                response.into_list(),
+                |email| email.id() == Some(&draft_id),
+                not_found,
+                answer_context,
+                draft_id.as_str(),
+                op,
+                scope.clone(),
+            )
             .map_err(read_error)?;
-        // RFC 8621 requires identityId for both immediate and delayed sends.
-        submit.identity_id(draft_sending_identity(&identities, &from.address)?);
-        // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
-        // this door, as it is for Gmail and Graph on every send: the draft is
-        // still filed to Sent and the receipt reports what happened to it.
-        // Honouring the decline would mean destroying the caller's own Email,
-        // which can be filed in other mailboxes, be a stale handle to a
-        // message already sent, or change between read and submit; JMAP has
-        // no conditional `onSuccessDestroyEmail` to make that safe. An
-        // Outlook user who declines a copy still keeps their sent mail rather
-        // than lose a message they filed elsewhere.
-        let _ = save_to_sent;
-        // Sent and Drafts in one `Mailbox/get`: the submission patch
-        // needs the Drafts id to un-file the draft by path rather than
-        // by replacing `mailboxIds` wholesale.
-        let mut roles = role_mailboxes(
-            &mail,
-            &[FolderRole::Sent, FolderRole::Drafts],
-            AccountOperation::DraftSend,
-        )
-        .await?;
-        let sent_mailbox = roles
-            .remove(&FolderRole::Sent)
-            .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
-        let draft_mailbox = roles.remove(&FolderRole::Drafts);
-        submission_set
-            .on_success_update_email(SUBMISSION_CREATE_ID)
-            .submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
-        let prior_state = email_states.guard().await;
-        let mut request = mail.build();
-        let submission_handle = request
-            .call_as(submission_set)
-            .map_err(to_acct_err(AccountOperation::DraftSend))?;
-        let mut response = request.send().await.map_err(send_boundary_error(
-            AccountOperation::DraftSend,
-            Some(EmailId::new(public_email.clone())),
-        ))?;
-        // A proven refusal is the plain leaf (a lone `NotApplied` primary);
-        // anything else is an uncertain submission of the caller's draft,
-        // which `draft_send` never compensates.
-        let submission = response
-            .get(&submission_handle)
-            .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
-            .map_err(|error| {
-                let (error, rejected) = submission_create_error(error, AccountOperation::DraftSend);
-                if rejected {
-                    error
-                } else {
-                    uncertain_submission(error, Some(&EmailId::new(&public_email)))
+            // Sending preserves the Email id. An Outlook user expects a stale
+            // draft handle to refuse after filing clears $draft, and a handle to
+            // a message already scheduled or sent never to send it again: a
+            // failed Sent move leaves $draft set on a submitted Email, so the
+            // same eligibility check `draft_update` and `draft_discard` run also
+            // looks for a pending or final submission naming it. A send racing
+            // this one is caught by the guarded submission below; a server that
+            // purged a `final` submission hides the earlier send.
+            super::draft_update::check_editable(&mail, &draft, &draft_id, Some(&submission), op)
+                .await?;
+            let from = draft
+                .from()
+                .and_then(|addresses| match addresses {
+                    [address] => Some(address_from_jmap(address)),
+                    _ => None,
+                })
+                .filter(|address| !address.address.trim().is_empty())
+                .ok_or_else(|| {
+                    invalid_draft_send_input(
+                        scope.clone(),
+                        "The draft requires a single From address.",
+                    )
+                })?;
+            let mut submission_set = EmailSubmissionSet::new().if_in_state(submission_state);
+            let submit = submission_set
+                .create_with_id(SUBMISSION_CREATE_ID)
+                .email_id(draft_id.clone());
+            if let Some(hold_until) = hold_until.clone() {
+                let recipients = [draft.to(), draft.cc(), draft.bcc()]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(address_from_jmap)
+                    .collect::<Vec<_>>();
+                if recipients.is_empty()
+                    || recipients
+                        .iter()
+                        .any(|address| address.address.trim().is_empty())
+                {
+                    return Err(scheduled_requires_envelope(op));
                 }
-            })?;
+                let mut seen = std::collections::HashSet::new();
+                submit.envelope(
+                    SubmissionAddress::new(from.address.clone())
+                        .with_parameter("holduntil", Some(hold_until)),
+                    recipients
+                        .iter()
+                        .filter(|&address| seen.insert(address.address.as_str()))
+                        .map(submission_address_from_compose),
+                );
+            }
+            // The same reconciled read a send makes: a repeated or contradicted
+            // id fails it rather than letting row order choose.
+            let identities = sending_identities(&mail, op, None)
+                .await
+                .map_err(read_error)?;
+            // RFC 8621 requires identityId for both immediate and delayed sends.
+            submit.identity_id(draft_sending_identity(&identities, &from.address)?);
+            // A per-call `save_to_sent = Some(false)` is a JMAP provider limit on
+            // this door, as it is for Gmail and Graph on every send: the draft is
+            // still filed to Sent and the receipt reports what happened to it.
+            // Honouring the decline would mean destroying the caller's own Email,
+            // which can be filed in other mailboxes, be a stale handle to a
+            // message already sent, or change between read and submit; JMAP has
+            // no conditional `onSuccessDestroyEmail` to make that safe. An
+            // Outlook user who declines a copy still keeps their sent mail rather
+            // than lose a message they filed elsewhere.
+            let _ = save_to_sent;
+            // Sent and Drafts in one `Mailbox/get`: the submission patch
+            // needs the Drafts id to un-file the draft by path rather than
+            // by replacing `mailboxIds` wholesale.
+            let mut roles = role_mailboxes(
+                &mail,
+                &[FolderRole::Sent, FolderRole::Drafts],
+                AccountOperation::DraftSend,
+            )
+            .await?;
+            let sent_mailbox = roles
+                .remove(&FolderRole::Sent)
+                .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
+            let draft_mailbox = roles.remove(&FolderRole::Drafts);
+            submission_set
+                .on_success_update_email(SUBMISSION_CREATE_ID)
+                .submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
+            // A slow preflight must not submit for a release time that has
+            // already passed: the check runs again just before each dispatch.
+            if let Some(at) = scheduled {
+                validate(at)?;
+            }
+            let prior_state = email_states.guard().await;
+            let mut request = mail.build();
+            let submission_handle = request
+                .call_as(submission_set)
+                .map_err(to_acct_err(AccountOperation::DraftSend))?;
+            let mut response = request.send().await.map_err(send_boundary_error(
+                AccountOperation::DraftSend,
+                Some(EmailId::new(public_email.clone())),
+            ))?;
+            // A proven refusal is the plain leaf (a lone `NotApplied` primary);
+            // anything else is an uncertain submission of the caller's draft,
+            // which `draft_send` never compensates.
+            let created = response
+                .get(&submission_handle)
+                .and_then(|mut result| result.created(SUBMISSION_CREATE_ID));
+            match created {
+                Ok(created) => {
+                    break (created, response, submission_handle, prior_state);
+                }
+                Err(error)
+                    if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) => {}
+                Err(error) => {
+                    let (error, rejected) =
+                        submission_create_error(error, AccountOperation::DraftSend);
+                    return Err(if rejected {
+                        error
+                    } else {
+                        uncertain_submission(error, Some(&EmailId::new(&public_email)))
+                    });
+                }
+            }
+        };
         // The submission is already committed. A failed cache refresh must
         // not turn that success into an error that invites a duplicate send;
         // the stale state will be reconciled by the next conditional mutation.
@@ -1468,7 +1637,7 @@ pub(crate) fn draft_send(
         let id = if scheduled.is_some() {
             scheduled_ref(
                 &submission,
-                &email,
+                Some(&email),
                 |native| mail.public_id(native),
                 AccountOperation::DraftSend,
             )
@@ -1476,7 +1645,7 @@ pub(crate) fn draft_send(
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
         };
         let (sent_copy, staging) =
-            implicit_sent_copy(implicit, OnSuccess::File, email, scheduled.is_some());
+            implicit_sent_copy(implicit, OnSuccess::File, Some(email), scheduled.is_some());
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1767,6 +1936,10 @@ pub(crate) fn reschedule_send(
         ))
     })
 }
+
+/// Guarded submission attempts a `draft_send` makes before surfacing a
+/// `stateMismatch`.
+const DRAFT_SEND_ATTEMPTS: u32 = 3;
 
 /// Guarded cancel attempts a reschedule makes before surfacing a
 /// `stateMismatch` as a concurrency conflict.

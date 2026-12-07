@@ -107,8 +107,6 @@ struct Seen {
     /// Which HTTP request carried the call, so a batch can be told apart
     /// from the same calls sent one per request.
     request: usize,
-    /// The method call id, for back-reference assertions.
-    call_id: String,
 }
 
 #[derive(Default)]
@@ -164,14 +162,13 @@ impl Wire {
     /// Consume the next planned step for a call at `door` on `account`.
     /// A mismatch is recorded and answered `forbidden`, so the driver
     /// reports it instead of the server panicking inside the transport.
-    fn next(&self, door: &str, account: &str, args: Value, request: usize, call_id: &str) -> Reply {
+    fn next(&self, door: &str, account: &str, args: Value, request: usize) -> Reply {
         let mut state = self.0.lock().unwrap();
         state.seen.push(Seen {
             door: door.to_owned(),
             account: account.to_owned(),
             args: args.clone(),
             request,
-            call_id: call_id.to_owned(),
         });
         let Some(plan) = state.plan.as_mut() else {
             return open_answer(door);
@@ -334,7 +331,7 @@ async fn open(families: Families) -> Opened {
         {
             let account = rest.trim_end_matches('/');
             let body = String::from_utf8_lossy(&crate::test_wire::body_bytes(request)).into_owned();
-            return match server_wire.next("upload", account, json!(body), number, "") {
+            return match server_wire.next("upload", account, json!(body), number) {
                 Reply::Ok(args) => crate::test_wire::ok_json(&args),
                 Reply::Forbidden => crate::test_wire::status(403),
             };
@@ -343,7 +340,7 @@ async fn open(families: Families) -> Opened {
             && let Some(rest) = path.strip_prefix("/download/")
         {
             let account = rest.split('/').next().unwrap_or_default().to_owned();
-            return match server_wire.next("download", &account, json!(path), number, "") {
+            return match server_wire.next("download", &account, json!(path), number) {
                 Reply::Ok(args) => crate::test_wire::ok(args.to_string()),
                 Reply::Forbidden => crate::test_wire::status(403),
             };
@@ -359,8 +356,7 @@ async fn open(families: Families) -> Opened {
             .map(|call| {
                 let name = call[0].as_str().expect("method name");
                 let account = call[1]["accountId"].as_str().unwrap_or_default();
-                let call_id = call[2].as_str().unwrap_or_default();
-                let reply = server_wire.next(name, account, call[1].clone(), number, call_id);
+                let reply = server_wire.next(name, account, call[1].clone(), number);
                 method_response(name, account, &call[2], reply)
             })
             .collect::<Vec<_>>();
@@ -521,8 +517,9 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// The send batch: `Email/set` creating one Email and `EmailSubmission/set`
-/// submitting it, in ONE request, the submission back-referencing that
-/// creation in that call's result. Returns the submission create.
+/// submitting it, in ONE request, the submission naming that creation by its
+/// creation id (`"emailId": "#<id>"`, RFC 8620 s5.3), never a nested
+/// `#emailId` result reference. Returns the submission create.
 fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
     let email = last(seen, "Email/set");
     let submission = last(seen, "EmailSubmission/set");
@@ -536,14 +533,10 @@ fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
             let created = email.args["create"]
                 .as_object()
                 .and_then(|create| create.keys().next().cloned());
-            let reference = &create["#emailId"];
             email.request == submission.request
                 && email.account == submission.account
-                && created.is_some_and(|created| {
-                    reference["resultOf"] == json!(email.call_id)
-                        && reference["name"] == json!("Email/set")
-                        && reference["path"] == json!(format!("/created/{created}/id"))
-                })
+                && create.get("#emailId").is_none()
+                && created.is_some_and(|created| create["emailId"] == json!(format!("#{created}")))
         }
         _ => false,
     };
@@ -1106,8 +1099,14 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             "bcc": [{"email": "bcc@example.test"}]
         }]}),
     );
-    // A send proves the handle names no pending or final submission first,
-    // as a discard does.
+    // A send reads the submission state it will guard its create with,
+    // then proves the handle names no pending or final submission, as a
+    // discard does.
+    let submission_state = ok(
+        "EmailSubmission/get",
+        PRIMARY,
+        json!({"state": "sub-state", "list": [], "notFound": []}),
+    );
     let unsubmitted = ok(
         "EmailSubmission/query",
         PRIMARY,
@@ -1115,6 +1114,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             "ids": []}),
     );
     wire.arm(vec![
+        submission_state.clone(),
         draft.clone(),
         unsubmitted.clone(),
         ok(
@@ -1139,6 +1139,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     );
 
     wire.arm(vec![
+        submission_state,
         draft,
         unsubmitted,
         ok(

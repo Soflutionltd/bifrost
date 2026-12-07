@@ -11,7 +11,6 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::core::request::ResultReference;
 use crate::email::{EmailId, EmailPatch};
 use crate::identity::IdentityId;
 use crate::thread::ThreadId;
@@ -88,13 +87,14 @@ pub(crate) struct EmailSubmissionCreate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) identity_id: Option<IdentityId>,
 
+    /// A literal id, or `#<creation-id>` naming an Email created earlier in
+    /// the same request (RFC 8620 s5.3 foreign-key references; an
+    /// `Email/import` creation id counts, RFC 8620 s3.3). Never a nested
+    /// `#emailId` result reference: RFC 8620 s3.7 resolves those only on
+    /// method arguments, so a strict server refuses one inside a create.
     #[serde(rename = "emailId")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) email_id: Option<crate::core::creation::IdOrRef<EmailId>>,
-
-    #[serde(rename = "#emailId")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) email_id_ref: Option<ResultReference>,
 
     #[serde(rename = "envelope")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,7 +235,6 @@ impl crate::core::SetCreate for EmailSubmissionCreate {
             _create_id: create_id,
             identity_id: None,
             email_id: None,
-            email_id_ref: None,
             envelope: None,
             undo_status: None,
         }

@@ -81,7 +81,10 @@ pub struct ScheduledSendHandle(pub String);
 /// and matches nothing; Graph's is
 /// the pre-send draft id, which is not guaranteed to match anything sync
 /// later reports for the Sent copy; JMAP's is the id of an Email the response
-/// proved gone; Gmail generates a local token when the response id is empty.
+/// proved gone, or, for an acknowledged submission whose Email the server
+/// never named, `jmap-submission:` and the owner-qualified EmailSubmission id
+/// (`jmap-local:` and a locally generated value when the submission was not
+/// named either); Gmail generates a local token when the response id is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CorrelationToken(pub String);
 
@@ -109,7 +112,8 @@ pub enum SubmissionRef {
     ScheduledUnidentified(CorrelationToken),
     /// No addressable object: IMAP without an APPENDUID-identified Sent copy,
     /// Graph's immediate sends, JMAP's Email once its `save_to_sent = false`
-    /// destroy applied or the server answered it `notFound`, and Gmail's
+    /// destroy applied or the server answered it `notFound`, JMAP's
+    /// acknowledged immediate sends whose Email the server never named, and Gmail's
     /// acknowledged sends with an empty message id.
     Correlation(CorrelationToken),
 }
@@ -813,8 +817,12 @@ pub enum SentCopyNotFiled {
 #[non_exhaustive]
 pub struct StagingEmail {
     /// The Email, owner-qualified like every other message id the account
-    /// hands out.
-    pub email: ObjectId,
+    /// hands out. `None` when the server acknowledged the send without
+    /// naming the Email (JMAP: the create answered no usable id and the
+    /// submission echoed none): the warning still stands, since an
+    /// enterprise user must be told a working copy may remain in Drafts,
+    /// but there is no target to open or clean up by id.
+    pub email: Option<ObjectId>,
     /// What the follow-up step was meant to do.
     pub action: StagingAction,
     /// How it ended. A refusal proves the step changed nothing; it does not
@@ -828,7 +836,7 @@ pub struct StagingEmail {
 impl StagingEmail {
     #[must_use]
     pub fn new(
-        email: ObjectId,
+        email: Option<ObjectId>,
         action: StagingAction,
         outcome: StagingOutcome,
         detail: crate::Warning,

@@ -3,7 +3,6 @@ use super::{
     SetArguments, UndoStatus,
 };
 use crate::core::creation::{CreationId, IdOrRef};
-use crate::core::request::ResultReference;
 use crate::email::{EmailId, EmailPatch};
 use crate::identity::IdentityId;
 use std::collections::HashMap;
@@ -16,20 +15,13 @@ impl EmailSubmissionCreate {
 
     pub(crate) fn email_id(&mut self, email_id: impl Into<EmailId>) -> &mut Self {
         self.email_id = Some(IdOrRef::Id(email_id.into()));
-        self.email_id_ref = None;
         self
     }
 
-    /// Reference an Email created by another method in the same request.
+    /// Reference an Email created by an earlier method in the same request
+    /// (`Email/set` create or `Email/import`), as `"emailId": "#<id>"`.
     pub(crate) fn email_id_creation_ref(&mut self, create_id: impl Into<String>) -> &mut Self {
         self.email_id = Some(IdOrRef::Reference(CreationId::named(create_id).reference()));
-        self.email_id_ref = None;
-        self
-    }
-
-    pub(crate) fn email_id_ref(&mut self, reference: ResultReference) -> &mut Self {
-        self.email_id = None;
-        self.email_id_ref = Some(reference);
         self
     }
 
@@ -211,6 +203,18 @@ impl EmailSubmissionSet {
 mod repeated_patch_tests {
     use super::SetArguments;
     use serde_json::json;
+
+    /// RFC 8620 s5.3: a property naming an object created earlier in the
+    /// request is `"#<creation-id>"`, not a nested `#emailId` result reference.
+    #[test]
+    fn a_created_email_is_referenced_by_its_creation_id() {
+        let mut set = super::EmailSubmissionSet::new();
+        set.create_with_id("submit0").email_id_creation_ref("c0");
+        let wire = serde_json::to_value(&set).unwrap();
+        let create = &wire["create"]["submit0"];
+        assert_eq!(create["emailId"], json!("#c0"));
+        assert!(create.get("#emailId").is_none());
+    }
 
     #[test]
     fn repeated_submission_references_accumulate_email_patches() {

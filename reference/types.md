@@ -1033,7 +1033,15 @@ never a `DraftHandle`) when a post-submission step meant to file it in Sent
 or remove it was refused or not confirmed, with the step
 (`StagingAction`) and how it ended (`StagingOutcome`). Only JMAP sets it,
 from the implicit `Email/set` that follows its submission; it is set for a
-scheduled send too, whose receipt id is the schedule handle.
+scheduled send too, whose receipt id is the schedule handle. `email` is
+`None` when the server acknowledged the send without naming its Email: the
+warning still tells the user a working copy may remain in Drafts, with no
+target to clean up by id.
+
+Acknowledged acceptance is a receipt, even when the provider named nothing
+the receipt could address: Gmail mints a local `CorrelationToken`, and JMAP
+correlates an acknowledged submission whose Email went unnamed by the
+`jmap-submission:` EmailSubmission id, or a minted `jmap-local:` token.
 
 `SendRequest::validate_recipients` and `compose::validate_send_recipients`
 own the requirement for at least one To, Cc or Bcc recipient. Draft patches
