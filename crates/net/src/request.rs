@@ -2201,8 +2201,12 @@ async fn read_capped_response_body(
                 // A 429 proves the server refused this attempt. Keep its
                 // diagnostic prefix and retry hint so users can retry a
                 // throttled save with a definite outcome for this attempt.
+                // A hinted 5xx also keeps its status so users can honor the
+                // server's timing. The ledger still governs replay safety.
+                let preserve_status = evidence.status == StatusCode::TOO_MANY_REQUESTS
+                    || (evidence.status.is_server_error() && evidence.retry_after.is_some());
                 if let Some(error) = total_error
-                    && evidence.status != StatusCode::TOO_MANY_REQUESTS
+                    && !preserve_status
                 {
                     if let Some(observer) = observer {
                         evidence.body = crate::error::cap_status_body(Bytes::from(buf));
@@ -3816,6 +3820,53 @@ mod tests {
         assert!(final_response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn interrupted_503_drain_preserves_retry_hint() {
+        for (timeout, read_timeout) in [
+            (Some(Duration::from_secs(5)), None),
+            (None, Some(Duration::from_secs(5))),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
+            let script = ScriptedDispatch::new([Canned::StreamThenStall {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                headers,
+                chunks: vec![Bytes::from_static(b"partial")],
+            }]);
+            let mut spec = crate::AccountSpec::new(None);
+            spec.read_timeout = read_timeout;
+            spec.default_retry = two_attempts();
+            let account = crate::test_support::scripted_net(&script, NetConfig::default())
+                .attach_account(crate::AccountId("stalled-503".into()), spec);
+            let started = tokio::time::Instant::now();
+            let error = account
+                .get("https://deadline.test/resource")
+                .without_bearer_auth()
+                .deadline(RequestDeadline::from_timeout(timeout))
+                .send()
+                .await
+                .err()
+                .expect("a stalled 503 still carries the retry hint");
+
+            let Error::RetryBudgetExhausted {
+                final_response: Some(response),
+                retry_after_history,
+                stop_reason: crate::RetryStopReason::ServerWait,
+            } = error.terminal()
+            else {
+                panic!("expected the received 503, got {error:?}");
+            };
+            let hint = bifrost_types::RetryHint::Until(started + Duration::from_secs(30));
+            assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.retry_after, Some(hint));
+            assert_eq!(retry_after_history, &[hint]);
+            assert!(response.body.starts_with(b"partial"));
+            assert!(response.body.ends_with(STATUS_BODY_TIMEOUT_MARKER));
+            assert_eq!(started.elapsed(), Duration::from_secs(5));
+            assert_eq!(script.requests().len(), 1);
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

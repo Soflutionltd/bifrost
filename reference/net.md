@@ -329,9 +329,14 @@ A total deadline expiring during the diagnostic drain still invokes the
 observer with the buffered prefix and timeout marker. A 429 remains a terminal
 rate-limit error with its captured prefix and `Retry-After` hint, and the
 expired request dispatches no retry. Enterprise users can treat the throttled
-attempt as refused, subject to any earlier possible commit. Other diagnostic
-drains retain the acknowledged timeout as the terminal error alongside attempt
-evidence. Successes and 3xx responses are never observed,
+attempt as refused, subject to any earlier possible commit. A 5xx with a valid
+`Retry-After` also keeps its received status, hint and marked body prefix when
+the total deadline interrupts the drain. This lets the caller honor the
+server's timing, with replay safety still determined by the attempt ledger.
+An inactivity timeout also marks the prefix and leaves the status and hint
+available to the normal retry decision. Other drains interrupted by the
+total deadline retain the acknowledged timeout as the terminal error alongside
+attempt evidence. Successes and 3xx responses are never observed,
 preserving redirect and pass-through streaming behavior. Headers are available
 before those bodies finish; the observer does not pre-drain their prefix.
 Protocol observers can record a provider hold before net attempts a retry. A response that cannot be classified from the
