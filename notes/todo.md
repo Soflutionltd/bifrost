@@ -602,13 +602,21 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **No rule-only or range-only recurrence edit exists.** Every provider
-  refuses a `RecurrenceEdit::Set` marked `incomplete` (Graph excepted for an
-  echo or end-only edit), so a consumer cannot change the rule or end of a
-  series read incomplete while keeping the stored dates, even on Google and
-  JMAP where the series is incomplete only through aliased keys. Needs an
-  edit shape that names what changes rather than restating the whole
-  schedule.
+- **JMAP `refuse_occurrence_write` passes a split-off event for `Set` and
+  `Clear`.** A fetched row with a native id and a stored `recurrenceId` is
+  refused for the `Rule` and `End` edits but not for the whole-schedule ones.
+
+- **JMAP `jmap_until_from_ical` maps a UTC `UNTIL` in a fall-back fold to the
+  first pass.** The cutoff then cuts a meeting it includes. Affects `Set`
+  today.
+
+- **A replacement rule that does not match an unchanged DTSTART is accepted
+  on every provider.** A Tuesday rule over a Monday start is taken for `Set`
+  as for `Rule`; RFC 5545 leaves that set undefined.
+
+- **JMAP `refuse_rekeyed_overrides` ignores a `showWithoutTime`-only change at
+  midnight.** The change re-reads kept override keys timed versus date-only;
+  it matters for moves that carry no `Set`.
 
 - **CalDAV keeps a stored EXRULE across recurrence writes.** The stored-body
   guard in `crates/caldav/src/ical.rs` `patch_to_ical` refuses a second RRULE
@@ -858,21 +866,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`engine/attach.rs`), and a resumed fusion publishes debt-only coverage even
   on a clean finish, so a release reaches only the orchestrated backfill; a
   fusion-owned scope gets no retry from it.
-- **An observer can acknowledge a destructive topology marker.** Source
-  audit, not reproduced. `SubscriberState::send_marker`
-  (`crates/sync/src/delivery/mod.rs`) puts every broadcast marker on the
-  observer ring; the ring copy has no `AckToken`, but
-  `MultiplexerEvent::topology_token()` derives a `TopologyToken` from the
-  marker's demand and issuance, and `Issuance::accept`
-  (`delivery/topology.rs`) and the writer's durable topology verdict
-  (`engine/writer/ledger_ops.rs`) never check that a numbered receiver held
-  it. A ring-only destructive marker can so reach `ack_topology` and record a
-  verdict. Candidate fix: send the ring a demand-free provenance snapshot and
-  keep the destructive marker on numbered queues only. Same rule as the
-  stripped `AckToken` on ring copies: observers certify nothing.
-- **`SyncEngine::account_changes_observer`'s doc still calls an observer ack a
-  contract violation** (`crates/sync/src/engine/mod.rs`); ring copies now
-  carry no `AckToken`, so there is nothing to acknowledge. Reword to say so.
 - **The push unit tests still build `ChangeDelivery` over a raw sender.**
   `crates/sync/src/delivery/mod.rs` keeps `ChangeDelivery::new(tx)` as a
   `#[cfg(test)] pub(crate)` door only for `push/mod.rs`, `push/reconciler.rs`

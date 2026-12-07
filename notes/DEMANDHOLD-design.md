@@ -84,12 +84,88 @@ quarantined folder's gap stays a wait.
   evidence with an unrecorded delivery gap answers `account_settled: false`
   and leaves the stored parent owed.
 
+## Link 2 first attempt: stopped before editing (spar 01a251de-edc1-75c0-b3ad-d44dd2a01485)
+
+Shape chosen and not contested: a TARGETED cut (S3), no registry
+generation bump (that would stale every continuation certificate and every
+End delivered before the marker, which the cut must not touch), no account
+swap, no ViewState.topology change. Rejected: a full reattach, and a
+cutover-shaped `replace_topology_committing` over a copy of the live
+registry (both bump the generation). Under the registry write lock: retire
+(`delete_locked`) each authoritatively Absent scope that still holds a
+cursor, after bumping its lifecycle epoch; raise its fence; void every OPEN
+non-completing rebaseline terminal (both Ends then refused; a completing
+terminal is an End that reached a receiver before the marker, left alone);
+install the new evidence. Verified: voiding the terminal stops the splice
+(`deliver_rebaseline_end` sends inside `splice_rebaseline`, which installs R
+only if the send succeeds).
+
+Why it stopped: the cut needs `crates/sync/src/delivery/` (owned by OBSTOPO
+at the time). Findings the spar established, each checked against code:
+
+1. Terminal voiding, the marker enqueue and the cut's absence set (with the
+   delivery-gap stamps) must be ONE delivery critical section: a new
+   `ChangeDelivery` door beside `install_topology`. Binding stamps by reading
+   `topology_evidence()` back after the install leaves a window where an ack
+   is accepted without them, and the tokenless incomplete End goes through
+   delivery outside any registry cut.
+2. `ChangeDelivery::admit_rebaseline_page` checks fence and lineage but not
+   that the attempt's terminal is still open: a straddling attempt on a
+   SURVIVING scope can send tagged pages after the marker. Page admission
+   must check the attempt's open terminal under the delivery lock.
+3. Discharge is not the marker send. Keep the per-scope intent until an
+   absence ack has LANDED for it, or a positive return was handed to a fresh
+   establishment. A later install (another cut, a cutover) stales the first
+   marker's ack and would otherwise strand B's child for good.
+4. Publication bar for the return rule: from the marker that makes B Absent
+   until a marker POSITIVELY binds B again (an intervening `Unknown` read
+   does not lift it, the consumer still ignores B's edges). Enforce it at
+   establishment admission on every path that publishes establishment
+   inventory, not only `ScopeCreated`: `revalidate_discovery`, parked repairs
+   (`establish_obligation`), deferred inventory (`engine/attach.rs` deferred
+   walks). A check at cursor insertion is too late. Unclassified scopes in
+   `discover_topology_from`'s positive list carry no binding and do not lift
+   it.
+5. A scope D the cut proves Absent without a lifecycle deletion must have
+   BOTH durable lanes revoked (deletion purge, not `reset_scope_for_disable`,
+   which keeps backfill state and its completion marker) before a return is
+   admitted, or a returning D skips its fresh walk after the consumer removed
+   its projection.
+6. In-memory gap cleanup at the accepted ack is driven by the marker's own
+   stamped absence set, not by `apply_topology_ack`'s `outcome.absent`
+   (which lists only ledger children and repaired entries: a D with exposure
+   or a pending unrecorded gap and no ledger entry is missed and keeps
+   holding the parent).
+7. Trigger: record the deletion revision as dirty AT INGRESS (the mark) and
+   judge eligibility (account demand, evidence binding, scope demand) when
+   the listener runs, so the intent survives a dropped request. The final
+   revision / pending check must be ordered against ingress `mark` for every
+   scope whose admission changes (newly listed and incidental absences too),
+   since the reopen lock does not serialize the lifecycle reader.
+8. Provider prerequisite: JMAP `discover_topology` (`crates/jmap/src/sync/
+   discover.rs::topology`) reads the frozen session registry, so a repeat on
+   the same incarnation cannot show an absence and its Present is no
+   evidence. The cut there needs a provider read that refreshes (or JMAP keeps
+   the documented wait until cutover). Check whether JMAP folder deletions
+   are scope deletions at all before building anything for it.
+
+Gaps design kept: exposure entries get a monotonic sequence, a pending gap
+remembers the newest sequence it covers, the cut stamps each Absent scope
+with the next sequence; at the landed ack, exposure and gaps covering only
+pre-stamp data are dropped and `parent_settles` ignores them in the staged
+evaluation. Newer gaps survive.
+
 ## Link plan
 
 1. DONE (this implementer): ruling 3, ledger and writer, with a ledger test.
-2. Topology cut on a live incarnation (large; needs `engine/reattach/`, the
-   delivery topology state, supervisor, writer, coverage gaps): an Opus
-   implementer under spar once `engine/reattach/` is free.
+2. Topology cut on a live incarnation (large; needs `engine/reattach/`,
+   `delivery/mod.rs` and `delivery/topology.rs` (findings 1-2 above), the
+   supervisor and `multiplexer/deletions.rs`, the establishment doors in
+   `engine/attach.rs` and `engine/recovery/`, the writer, `cursor/coverage.rs`
+   and `cursor/delivery_gap.rs`, `cursor/mod.rs` for the registry cut door):
+   an Opus implementer under spar once `delivery/` is free, continuing spar
+   01a251de-edc1-75c0-b3ad-d44dd2a01485 if still warm. First attempt stopped
+   uncommitted with no code edits.
 3. Green agent: full gate, `reference/sync.md` ("Topology markers", "Live
    delivery gaps" limit text), close the todo entries, delete this document,
    commit.
