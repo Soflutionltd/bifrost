@@ -221,20 +221,6 @@ by the yardstick, then build.
   offsets have no IANA zone and JSCalendarbis drops custom `timeZones`). It
   reverses the "written in UTC" choice the keys and `UNTIL` conversion rely
   on, so it is a design change, not a fix.
-- **Graph outbound could accept `BYMONTHDAY=-1` as absolute day 31.**
-  `graph_recurrence_rule` (`crates/graph/src/calendar/recurrence.rs`) refuses
-  a BYMONTHDAY counted from the month end. `FREQ=MONTHLY;BYMONTHDAY=-1`, and
-  yearly with one explicit BYMONTH, are exactly Graph's day 31 (Exchange
-  clamps to the last day), and a consumer's "last day of the month" UI is
-  likely to write `-1`. Inbound now writes the `28,..,N;BYSETPOS=-1` clamp
-  form, which outbound accepts; `-1` is a new outbound spelling, not a defect.
-- **`reference/graph.md`'s general recurrence paragraph does not state the
-  month-end clamp form.** The inbound mapping ("daily/weekly/monthly/yearly
-  patterns map to an RRULE") and the outbound refusal list should say that an
-  absolute day 29 to 31 a month may lack reads as
-  `BYMONTHDAY=28,..,N;BYSETPOS=-1` and is accepted back as day N. It is
-  stated only in the public-calendar search paragraph, because the change
-  that landed it was fenced to that section.
 
 ### Error model and published surface
 
@@ -302,22 +288,29 @@ by the yardstick, then build.
   evidence, no binding; with an account demand it holds that demand, and
   with none there is no destructive marker to resolve it, so it can outlive
   even a complete rediscovery. A replaced prior demand (a retargeted slot) is
-  lost outright. Closing it needs the staged state durable with its prior
-  (a provisional-demand form in the ledger codec) and recovery at the next
-  attach.
+  lost outright. Designed and sparred: chain link 3 of
+  `notes/REBASERES2-design.md` (durable attempt-owned undo records in a v26
+  ledger table, confirmation keyed to the replacement cutover, orphan
+  recovery at a writer's first ledger load).
 
 - **A public folder whose continuity was lost holds the account rebaseline
   demand until something re-sweeps it.** The EWS live poll certifies only on
   a continuous cursor (`PublicFolderCursor::continuous`); degrading over the
   cap or a tracked id with no recorded ChangeKey clears the flag until the
   next repair, but nothing schedules that repair: the engine reopens a
-  repaired child only when its pin is missing or its anchor moved. Needs a
-  provider signal (or a certificate-starvation rule) that reopens the child.
+  repaired child only when its pin is missing or its anchor moved. Designed
+  and sparred: chain link 2 of `notes/REBASERES2-design.md` (an
+  `Account::cursor_continuity_lost` classifier applied by the drive in its
+  install cut, carried with the registry entry, reopening the child).
 
-- **A rebaseline worker panic after Begin sends no incomplete End.** The
-  observation gate reopens through `GateGuard` on unwind, but the cohort that
-  took the Begin is never told the attempt ended, so its stage stays open
-  until a cutover or restart (engine/rebaseline.rs attempt cleanup).
+- **Rebaseline attempts are not drained before detach closes the
+  provider.** The repair worker's `JoinSet` aborts its attempt tasks when the
+  worker returns, but nothing waits for those children to drop their provider
+  streams, drive leases and establishment owners, so the worker's exit is not
+  a witness that they are gone. If teardown relies on that witness before
+  closing the account, it needs a child-drain path or direct ownership of the
+  attempts. Found by the REBASERES2 spar (01a2503e-2748-7b91-abfc-40389799dff3),
+  not reproduced.
 
 - **Graph EWS public-folder repair refuses every folder over 1,000 items.**
   `fetch_rebaseline_items` needs one exhausted FindItem response, now asked
@@ -518,25 +511,6 @@ by the yardstick, then build.
   doors run in the consumer's task, so provider work they spawn nests under
   the consumer's span, not the account's.
 
-- **JMAP `draft_send` does not apply an origination instant.** It no longer
-  refuses one (an outbox's queued draft must not become unsendable over
-  metadata); the stored Email goes out with whatever Date it holds, as
-  Graph's does. Honouring the instant needs a replacement Email, and the
-  JSUBMIT spar (2026-12-06) set what a correct one requires: an
-  attempt-specific claim on the source (claim marker plus `$draft` cleared in
-  one guarded update) taken on every `draft_send` path, signed and unsigned,
-  so a direct send cannot race a replacement; the replacement staged outside
-  the draft lifecycle with a fresh Message-ID (RFC 8621 s4.8 lets import
-  reject a duplicate) and its returned `blobId` verified before submitting,
-  so import and submission are separate requests; retirement and restoration
-  of the source each guarded by a read proving the claim is still this
-  attempt's; a dedicated original-retirement receipt outcome
-  (`DraftDiscardFailure` steers to `draft_discard`, which a claimed source
-  must refuse); and restart recovery. A shared keyword gives durable linkage
-  between source and staging, but not submission evidence: after a dropped
-  call it cannot tell a crash before dispatch from an accepted submission
-  whose answer was lost, so the recovery contract has to carry that
-  ambiguity to the consumer.
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
   (`crates/google/src/account/pim/hydrate.rs`), while IMAP reads the `Date`
@@ -591,6 +565,13 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
+
+- **A replayed timed `UNTIL` never echoes a stored Graph series.** Graph
+  stores a series end as a date, so a rule read back carries a date-only
+  `UNTIL` (written `UNTIL=20260430T090000Z`, read back `UNTIL=20260429`), and
+  `rrule_echoes` (`crates/graph/src/calendar/recurrence.rs`) compares the
+  written timed form against it, so a client re-sending the rule it wrote
+  recompiles the series. Affects every rule. (GRAPHRRULE spar lateral.)
 
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
