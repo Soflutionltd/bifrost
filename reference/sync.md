@@ -6883,6 +6883,31 @@ bootstrap marker never goes to the ring. Pinned by
   discovery still lists may follow the marker: a scope key is server identity
   and the binding is per scope, so the observation is true of the scope under
   its new binding.
+- **Cut** (`ChangeDelivery::cut_topology`). A provider deletion is not by
+  itself proof the consumer dropped the deleted scope: a lifecycle `Deleted`
+  retires cursors and purges lanes but delivers no removal, so only a
+  destructive marker on evidence that makes the scope `Absent`, acknowledged
+  with any verdict, certifies the consumer committed the removal. When a
+  deletion is owed while an account demand is outstanding, the supervisor's
+  topology recheck rereads discovery and, if the read proves a once-bound
+  scope absent, installs the new evidence in place on the SAME incarnation: no
+  registry generation bump, no account swap. One critical section (registry
+  write lock, delivery lock, held deletions) retires every absent scope,
+  voids every open rebaseline attempt (their pages and both Ends are refused
+  from the marker on, since the consumer discards its stage at the new
+  discovery), stamps the current live-data position, and sends the marker.
+  Each absent scope is then BARRED: nothing may establish it
+  (`AccountSlot::establishment_blocked`) until a later install lists it, since
+  a consumer ignores every edge into a scope a marker made absent. A creation
+  of a barred scope owes a return, and a listing install lifts the bar. The
+  verdict landing on a marker stamping an absence PROVES it
+  (`Issuance::absences`): see "Live delivery gaps". A rebaseline page is
+  refused once its attempt's terminal is no longer open
+  (`admit_rebaseline_page`). Pinned by
+  `a_cut_proves_its_absences_and_bars_them_until_listed` and
+  `a_cut_voids_open_rebaseline_attempts`. A standalone `DeliveryGap` demand
+  for a deleted scope with no account demand has no marker to commit its
+  removal and stays owed.
 - **Reattach defers walking establishments** (`WalkPolicy::DeferToCutover`):
   a staged inventory walk would publish numbered pages ahead of the marker,
   and an abort could not take them back. The decision and its rebaseline
@@ -7171,13 +7196,25 @@ the enumeration lacks).
   durable (its abort would take it back), so a change row of that scope is
   withheld, `CompletionRefusal::DeliveryGapPending`, until the cutover or
   abort. The account demand does not clear while any gap is pending
-  (`Writer::parent_settles`, read after its registry cut).
+  (`Writer::parent_settles`, read after its registry cut), except a gap an
+  absence proof retires.
+- **Absence proofs.** Exposure entries carry a monotonic sequence and a gap
+  the newest sequence it covers. When a verdict lands on a marker whose
+  cut stamped a scope absent, the exposure and any gap of that scope covering
+  only data before the stamp are retired
+  (`PendingCoverage::absence_proved`): the consumer committed the removal,
+  so nothing there is owed. Data at or past the stamp still holds. The
+  account demand's clear ignores gaps its own verdict's landing retires.
+  Pinned by `an_absence_proof_retires_only_what_preceded_its_stamp` and
+  `an_empty_discovery_does_not_settle_over_an_unrecorded_gap`.
 
 Not guaranteed: a gap is lost if the process ends before the writer records
 it, even with no later acknowledgement and no row advance (a durable pre-send
 marker would cost an awaited store write per live batch). A demand for a scope
-with no installed cursor waits until the scope returns or topology absence
-resolves it.
+with no installed cursor waits until the scope returns or a topology absence
+proof retires it, which needs an account demand to supply the destructive
+marker; a standalone gap for a deleted scope, or a quarantined folder's gap,
+keeps waiting.
 
 ## Checkpoint store
 

@@ -143,8 +143,11 @@ pub(crate) async fn establish_if_absent(
 /// by the listener, which runs one request at a time under the reopen lock
 /// every caller holds; one refused or cancelled before enqueue is released by
 /// the reader, and that deletion never reaches the listener at all.
+///
+/// A scope a topology cut barred declines the same way
+/// ([`AccountSlot::establishment_blocked`]).
 pub(super) fn deletion_pending(ctx: &RecoveryContext<'_>, scope: &CursorScope) -> bool {
-    ctx.pending_deletions.pending(scope)
+    ctx.slot.establishment_blocked(scope)
 }
 
 /// Take `scope`'s establishment owner, preempting a deferred-attach walk as

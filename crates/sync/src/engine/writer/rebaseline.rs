@@ -385,7 +385,7 @@ impl Writer {
         staged
             .staged_rebaselines
             .retain(|entry| entry.staged != demand);
-        let parent = self.parent_settles(&staged, &pins);
+        let parent = self.parent_settles(&staged, &pins, &[]);
         if let Some(parent) = parent {
             staged.clear_account_rebaseline(parent);
         }
@@ -436,6 +436,7 @@ impl Writer {
         &self,
         ledger: &crate::cursor::DebtLedger,
         pins: &HashMap<CursorScope, ContinuationAnchor>,
+        proofs: &[(CursorScope, u64)],
     ) -> Option<uuid::Uuid> {
         let delivery = self.coverage.bound_delivery()?;
         if delivery.topology_in_transition() {
@@ -455,8 +456,9 @@ impl Writer {
         // Read after the cut: a live delivery gap raised before it (and not
         // yet a demand in `ledger`) holds the parent, so it cannot clear over
         // a child projection that just lost data. One raised after the cut
-        // is a loss after the proof, an independent scope demand.
-        if self.coverage.has_delivery_gaps() {
+        // is a loss after the proof, an independent scope demand. A gap
+        // `proofs` retires when the caller's write lands is not one.
+        if self.coverage.has_delivery_gaps_beyond(proofs) {
             return None;
         }
         ledger
@@ -552,7 +554,7 @@ impl Writer {
                 ));
             }
         }
-        let parent = self.parent_settles(&staged, &pins);
+        let parent = self.parent_settles(&staged, &pins, &[]);
         if let Some(parent) = parent {
             staged.clear_account_rebaseline(parent);
         }

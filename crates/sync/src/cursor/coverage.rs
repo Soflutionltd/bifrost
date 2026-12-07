@@ -2705,6 +2705,29 @@ impl PendingCoverage {
         self.guard().delivery_gaps.any_pending()
     }
 
+    /// [`Self::has_delivery_gaps`], ignoring every gap `proofs` (scope,
+    /// absence stamp) would retire once their acknowledgement lands
+    /// (`cursor::delivery_gap`, "Absence proofs").
+    pub(crate) fn has_delivery_gaps_beyond(&self, proofs: &[(CursorScope, u64)]) -> bool {
+        self.guard().delivery_gaps.any_pending_beyond(proofs)
+    }
+
+    /// A stamp for a topology cut's absence proof. The caller holds the
+    /// delivery lock that orders it against every live send.
+    pub(crate) fn absence_stamp(&self) -> u64 {
+        self.guard().delivery_gaps.stamp()
+    }
+
+    /// An acknowledgement of a marker carrying `proofs` landed: the consumer
+    /// committed each scope's removal, so its live data below the stamp is
+    /// retired with any gap covering only that data.
+    pub(crate) fn absence_proved(&self, proofs: &[(CursorScope, u64)]) {
+        let mut ledger = self.guard();
+        for (scope, stamp) in proofs {
+            ledger.delivery_gaps.absence_proved(scope, *stamp);
+        }
+    }
+
     /// The writer made `revision` of `scope`'s gap durable as a demand (or
     /// found one that covers it); a newer revision stays.
     pub(crate) fn delivery_gap_recorded(&self, scope: &CursorScope, revision: u64) {
@@ -3282,6 +3305,33 @@ impl PendingCoverage {
         unit: RebaselineUnit,
     ) -> bool {
         self.guard().fences.admits_rebaseline_unit(scope, unit)
+    }
+
+    /// Whether `attempt` still holds `scope`'s open, non-completing terminal:
+    /// its tagged pages may still go out. The caller holds the delivery lock.
+    pub(crate) fn rebaseline_attempt_open(&self, scope: &CursorScope, attempt: [u8; 16]) -> bool {
+        self.guard().fences.admits_rebaseline_unit(
+            scope,
+            RebaselineUnit::End {
+                attempt,
+                complete: false,
+            },
+        )
+    }
+
+    /// A topology cut installs a new discovery, and a consumer discards
+    /// every staged rebaseline attempt at a marker of a new discovery: close
+    /// every open terminal that is not completing, so neither End of those
+    /// attempts (nor another tagged page) is sent after the marker. Each
+    /// attempt's gate stays closed until the attempt releases it, as for any
+    /// abandonment. A completing terminal is an End that reached a receiver
+    /// before the marker and is left to the writer. The caller holds the
+    /// delivery lock, under which every terminal transition is made.
+    pub(crate) fn void_open_rebaseline_terminals(&self) {
+        self.guard()
+            .fences
+            .terminals
+            .retain(|_, open| open.completing);
     }
 
     /// The writer installed the rebased cursor of `attempt`'s complete End:

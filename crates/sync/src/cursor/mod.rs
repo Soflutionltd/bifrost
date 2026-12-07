@@ -156,7 +156,7 @@ impl ScopeIncarnation {
 /// Scope lifecycle epoch. The cursor registry advances it on provider deletion
 /// or quarantine to revoke owed establishment. Resets and account replacements
 /// preserve that obligation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LifecycleEpoch(u64);
 
 impl LifecycleEpoch {
@@ -243,6 +243,24 @@ impl DriveGeneration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PollOwnership(TopologyGeneration, ScopeIncarnation);
 
+/// The registry held for one targeted topology cut
+/// ([`CursorRegistry::cut_topology`]).
+pub(crate) struct RegistryCut<'a> {
+    registry: &'a CursorRegistry,
+    state: &'a mut RegistryState,
+}
+
+impl RegistryCut<'_> {
+    /// Retire `scope` as a provider deletion retires it, minus the fence
+    /// (the caller raises it in the same cut): its lifecycle epoch moves,
+    /// which revokes an establishment in flight, then its cursor, drive
+    /// tokens and membership links go.
+    pub(crate) fn retire(&mut self, scope: &CursorScope) {
+        self.registry.bump_lifecycle_epoch(scope);
+        CursorRegistry::delete_locked(self.state, scope);
+    }
+}
+
 pub(crate) enum DriveOutcome<T> {
     Completed(T),
     Retired,
@@ -295,6 +313,13 @@ impl CursorRegistry {
             .get(scope)
             .copied()
             .unwrap_or(LifecycleEpoch(0))
+    }
+
+    /// Every scope's lifecycle epoch at once, for a caller that learns which
+    /// scopes it needs only after a provider read. A scope absent from the
+    /// map is at the initial epoch.
+    pub(crate) fn lifecycle_epochs(&self) -> HashMap<CursorScope, LifecycleEpoch> {
+        self.lifecycle_epochs.lock().expect("poisoned").clone()
     }
 
     pub(crate) fn bump_lifecycle_epoch(&self, scope: &CursorScope) {
@@ -498,6 +523,23 @@ impl CursorRegistry {
         drop(state);
         self.prune_drive_leases();
         Some(reserved)
+    }
+
+    /// Run a targeted topology cut under the registry write lock (registry,
+    /// then delivery, the cutover's order). The cut retires the scopes it
+    /// proves absent through [`RegistryCut::retire`] without releasing the
+    /// lock, so no drive or establishment pairs a retired scope with the new
+    /// discovery. The topology generation does not move: every surviving
+    /// scope's continuation and every End already delivered stays valid.
+    pub(crate) fn cut_topology<R>(&self, cut: impl FnOnce(&mut RegistryCut<'_>) -> R) -> R {
+        let mut state = self.state.write().expect("poisoned");
+        let result = cut(&mut RegistryCut {
+            registry: self,
+            state: &mut state,
+        });
+        drop(state);
+        self.prune_drive_leases();
+        result
     }
 
     fn delete_locked(state: &mut RegistryState, scope: &CursorScope) {

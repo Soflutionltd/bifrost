@@ -339,6 +339,18 @@ impl AccountSlot {
 }
 
 impl AccountSlot {
+    /// Whether nothing may establish `scope` now: a provider deletion of it
+    /// is raised and unhandled, or a topology cut proved it absent and no
+    /// marker has listed it since, so a consumer would ignore every edge
+    /// its establishment published (an Outlook user who saw the folder go
+    /// expects it back only once the account says it exists again). The cut
+    /// bars the scope and moves its lifecycle epoch in one delivery critical
+    /// section, so an establishment that sampled the epoch before it fails
+    /// its own epoch recheck, and one that sampled it after sees the bar.
+    pub(in crate::engine) fn establishment_blocked(&self, scope: &CursorScope) -> bool {
+        self.pending_deletions.pending(scope) || self.delivery.publication_barred(scope)
+    }
+
     /// Whether a deferred walk's scope, walked at `epoch` on the `generation`
     /// incarnation, is still cursorless with nobody else owing it, so the
     /// walk's handoff must establish it. Called under the reopen lock. False
@@ -356,7 +368,7 @@ impl AccountSlot {
         generation == self.current.load().generation()
             && self.cursors.lifecycle_epoch(scope) == epoch
             && self.cursors.snapshot(scope).is_none()
-            && !self.pending_deletions.pending(scope)
+            && !self.establishment_blocked(scope)
             && !self.deferred_repairs.owns(scope, epoch, generation)
             && !self
                 .deferred_schema_reset

@@ -265,6 +265,36 @@ impl LaneRetirements {
         Some(op)
     }
 
+    /// [`Self::post_ingress`] for a cut that must not happen without its
+    /// retirement: a sealed (detaching) attachment refuses BEFORE `cut`
+    /// runs, so nothing is retired that no purge will follow. `cut`
+    /// answering `false` registers nothing either.
+    pub(crate) fn post_ingress_if_open(
+        &self,
+        control: &SyncControl,
+        fence: crate::AttachmentFence,
+        scopes: &[CursorScope],
+        lanes: &[PurgeLane],
+        cut: impl FnOnce() -> bool,
+    ) -> Option<RetirementOp> {
+        let mut state = self.lock();
+        if state.sealed || !cut() {
+            return None;
+        }
+        let op = state.next_op(fence);
+        let retirement = Retirement {
+            scopes: scopes.to_vec(),
+            lanes: lanes.to_vec(),
+        };
+        Self::register_locked(&mut state, control, op, scopes, lanes);
+        for (scope, lane) in retirement.pairs() {
+            state.attempts.insert((op, scope.clone(), lane), None);
+        }
+        state.work.insert(op, retirement);
+        self.posted.notify_one();
+        Some(op)
+    }
+
     #[cfg(test)]
     pub(crate) fn post(
         &self,

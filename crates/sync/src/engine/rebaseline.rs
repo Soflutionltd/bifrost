@@ -711,6 +711,7 @@ async fn enumerate(
                             coverage,
                             scope,
                             key.fence,
+                            *attempt.as_bytes(),
                             cohort,
                         )
                     })

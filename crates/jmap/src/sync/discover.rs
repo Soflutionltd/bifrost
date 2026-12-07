@@ -49,6 +49,16 @@ pub(crate) fn cursor_scopes(scopes: Vec<CursorScope>) -> AccountStream<SyncEvent
 pub(crate) fn topology(
     registry: &super::registry::Registry,
 ) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+    // Read from the session registry, not the server: a repeat on the same
+    // incarnation lists exactly what the first did. That is sound for the
+    // engine's targeted topology cut, which reruns discovery after a provider
+    // deletion of a scope some marker bound: no JMAP lifecycle deletion names
+    // such a scope. A mailbox deletion maps to `Folder(encode_foreign(account,
+    // mailbox))`, while the scopes listed here are `Type(_)` and the shared
+    // ACCOUNT scopes `encode_foreign_account(account)` (an empty mailbox part,
+    // which no RFC 8620 Id can produce). A lost shared account is a session
+    // change, which the engine handles as a cutover, not a cut.
+    //
     // All roles use one family so a native account keeps its namespace when
     // promoted or demoted. The frozen session lists even accounts with no
     // live scope, and open-time skips preserve inaccessible shared mail.

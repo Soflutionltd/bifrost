@@ -51,7 +51,7 @@ pub(crate) use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent, P
 pub(crate) use changes::ChangesEvent;
 #[cfg(test)]
 pub(crate) use changes::drive_changes_stream;
-pub(crate) use deletions::{DeletionMark, PendingDeletions, Revalidation};
+pub(crate) use deletions::{DeletionMark, DeletionSnapshot, PendingDeletions, Revalidation};
 pub(crate) use fusion::{FusionOutcome, InventoryFusion};
 pub use poll::{AdaptiveCadence, PollSchedule};
 

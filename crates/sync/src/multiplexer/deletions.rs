@@ -78,9 +78,23 @@ struct State {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeletionRevision(u64);
 
+/// A recheck owed for one scope. Each reason is kept independently and
+/// merged on every owing, never replaced: a revalidation a cutover owed, the
+/// removal proof a provider deletion wants, and a return a creation wants
+/// can all stand at once, and settling one leaves the others owed.
 #[derive(Debug, Clone, Copy)]
 struct Owed {
-    generation: crate::types::AccountGeneration,
+    /// A replacement's discovery listed the scope while its deletion was
+    /// pending: bound to that incarnation. `None` when only `cut` or
+    /// `returning` is owed, which bind to whatever incarnation is current.
+    generation: Option<crate::types::AccountGeneration>,
+    /// A provider deletion was raised: the consumer's projection of the
+    /// scope wants a destructive marker proving it absent (a targeted
+    /// topology cut) if an account rebaseline is outstanding.
+    cut: bool,
+    /// A creation of a scope a cut barred: it may be established only after
+    /// a marker lists it again.
+    returning: bool,
     /// A failed or timed-out rediscovery's retry time; `None` runs as soon as
     /// the scope has no pending deletion.
     not_before: Option<tokio::time::Instant>,
@@ -109,13 +123,31 @@ impl DeletionSnapshot {
     }
 }
 
+/// [`PendingDeletions::hold`].
+pub(crate) struct HeldDeletions<'a>(std::sync::MutexGuard<'a, State>);
+
+impl HeldDeletions<'_> {
+    /// [`DeletionSnapshot::touched_since`], read under the held state.
+    pub(crate) fn touched_since(&self, snapshot: &DeletionSnapshot, scope: &CursorScope) -> bool {
+        let (seen, was_pending) = snapshot.scopes.get(scope).copied().unwrap_or_default();
+        was_pending
+            || self.0.counts.contains_key(scope)
+            || self.0.revisions.get(scope).copied().unwrap_or_default() != seen
+    }
+}
+
 /// A revalidation the listener claimed: the scope, the incarnation whose
 /// discovery owed it, and the scope's deletion revision read in the same
 /// critical section that found the count at zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Revalidation {
     pub(crate) scope: CursorScope,
-    pub(crate) generation: crate::types::AccountGeneration,
+    /// The incarnation whose discovery owed a revalidation, if one did.
+    pub(crate) generation: Option<crate::types::AccountGeneration>,
+    /// A removal proof is owed (see [`Owed::cut`]).
+    pub(crate) cut: bool,
+    /// A return is owed (see [`Owed::returning`]).
+    pub(crate) returning: bool,
     pub(crate) revision: DeletionRevision,
     /// The lifecycle epoch a failed earlier attempt sampled, when no deletion
     /// was raised since: the scope's epoch must still be this one.
@@ -163,10 +195,27 @@ impl PendingDeletions {
     }
 
     /// Record one deletion of `scope`, released when the mark drops.
+    ///
+    /// It also owes the scope a removal-proof recheck (`Owed::cut`), in
+    /// this same critical section, so the obligation outlives a deletion
+    /// request dropped unhandled. Whether a cut is actually wanted (an
+    /// account rebaseline outstanding, a consumer that may hold the scope)
+    /// is judged when the listener runs it.
     pub(crate) fn mark(self: &Arc<Self>, scope: CursorScope) -> DeletionMark {
         let mut state = self.lock();
         *state.counts.entry(scope.clone()).or_insert(0) += 1;
         state.revisions.entry(scope.clone()).or_default().0 += 1;
+        Self::merge(
+            &mut state,
+            scope.clone(),
+            Owed {
+                generation: None,
+                cut: true,
+                returning: false,
+                not_before: None,
+                since: None,
+            },
+        );
         drop(state);
         DeletionMark {
             deletions: Arc::clone(self),
@@ -182,13 +231,39 @@ impl PendingDeletions {
         scope: CursorScope,
         generation: crate::types::AccountGeneration,
     ) {
-        self.owe(scope, generation, None, None);
+        self.owe(
+            scope,
+            Owed {
+                generation: Some(generation),
+                cut: false,
+                returning: false,
+                not_before: None,
+                since: None,
+            },
+        );
+    }
+
+    /// Owe a return of `scope`, which a creation reported while a topology
+    /// cut held it barred: a fresh discovery must list it, and its marker go
+    /// out, before anything establishes it.
+    pub(crate) fn owe_return(&self, scope: CursorScope) {
+        self.owe(
+            scope,
+            Owed {
+                generation: None,
+                cut: false,
+                returning: true,
+                not_before: None,
+                since: None,
+            },
+        );
     }
 
     /// Owe `revalidation` again because a deletion was raised during it:
     /// runnable once no deletion of its scope is pending, judged afresh.
     pub(crate) fn reowe(&self, revalidation: Revalidation) {
-        self.owe(revalidation.scope, revalidation.generation, None, None);
+        let owed = Self::reasons(&revalidation, None, None);
+        self.owe(revalidation.scope, owed);
     }
 
     /// Owe `revalidation` again after its provider read failed, runnable at
@@ -201,34 +276,61 @@ impl PendingDeletions {
         epoch: crate::cursor::LifecycleEpoch,
     ) {
         let since = Some((epoch, revalidation.revision));
-        self.owe(
-            revalidation.scope,
-            revalidation.generation,
-            Some(not_before),
-            since,
-        );
+        let owed = Self::reasons(&revalidation, Some(not_before), since);
+        self.owe(revalidation.scope, owed);
     }
 
-    fn owe(
-        &self,
-        scope: CursorScope,
-        generation: crate::types::AccountGeneration,
+    /// Owe `revalidation`'s reasons again at `not_before`, with no epoch
+    /// binding: a removal proof awaiting its acknowledgement, or a cut
+    /// whose read left the scope `Unknown`.
+    pub(crate) fn defer(&self, revalidation: Revalidation, not_before: tokio::time::Instant) {
+        let owed = Self::reasons(&revalidation, Some(not_before), None);
+        self.owe(revalidation.scope, owed);
+    }
+
+    fn reasons(
+        revalidation: &Revalidation,
         not_before: Option<tokio::time::Instant>,
         since: Option<(crate::cursor::LifecycleEpoch, DeletionRevision)>,
-    ) {
+    ) -> Owed {
+        Owed {
+            generation: revalidation.generation,
+            cut: revalidation.cut,
+            returning: revalidation.returning,
+            not_before,
+            since,
+        }
+    }
+
+    fn owe(&self, scope: CursorScope, owed: Owed) {
         let mut state = self.lock();
         let runnable = !state.counts.contains_key(&scope);
-        state.owed.insert(
-            scope,
-            Owed {
-                generation,
-                not_before,
-                since,
-            },
-        );
+        Self::merge(&mut state, scope, owed);
         drop(state);
         if runnable {
             self.runnable.notify_one();
+        }
+    }
+
+    /// Merge `owed` into the scope's record. Reasons accumulate; a newer
+    /// revalidation's incarnation replaces an older one (only the installed
+    /// incarnation's discovery counts); the earlier retry time wins, an
+    /// immediate owing beating any delay; the newest epoch binding wins.
+    fn merge(state: &mut State, scope: CursorScope, owed: Owed) {
+        match state.owed.get_mut(&scope) {
+            None => {
+                state.owed.insert(scope, owed);
+            }
+            Some(existing) => {
+                existing.generation = owed.generation.or(existing.generation);
+                existing.cut |= owed.cut;
+                existing.returning |= owed.returning;
+                existing.not_before = match (existing.not_before, owed.not_before) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+                existing.since = owed.since;
+            }
         }
     }
 
@@ -260,11 +362,22 @@ impl PendingDeletions {
                 Some(Revalidation {
                     scope,
                     generation: owed.generation,
+                    cut: owed.cut,
+                    returning: owed.returning,
                     revision,
                     epoch,
                 })
             })
             .collect()
+    }
+
+    /// Hold the deletion state across a commit: no deletion can be marked
+    /// until the guard drops, so one marked is ordered wholly before the
+    /// guard's checks (and seen by them) or wholly after the commit. Take it
+    /// last (registry, then delivery, then this) and hold no lock taken
+    /// after it but the commit's own registry, coverage and retirement work.
+    pub(crate) fn hold(&self) -> HeldDeletions<'_> {
+        HeldDeletions(self.lock())
     }
 
     /// Wait for a hint that an owed revalidation may have become runnable.
@@ -361,7 +474,10 @@ mod tests {
             taken,
             [Revalidation {
                 scope: scope.clone(),
-                generation,
+                generation: Some(generation),
+                // Each mark owed a removal proof too, merged, not replaced.
+                cut: true,
+                returning: false,
                 revision: DeletionRevision(2),
                 epoch: None,
             }]

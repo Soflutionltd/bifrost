@@ -595,6 +595,13 @@ pub(super) async fn dispatch(
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
+            // A folder a topology cut proved absent: its consumer ignores the
+            // folder's edges until a marker lists it again, so the return is
+            // a fresh discovery and its marker first (`revalidate_discovery`).
+            if reopen_ctx.delivery.publication_barred(&scope) {
+                reopen_ctx.pending_deletions.owe_return(scope);
+                return;
+            }
             let epoch = reopen_ctx.cursors.lifecycle_epoch(&scope);
             let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
             reopen_ctx.park_followup(followup);
@@ -737,10 +744,43 @@ async fn revalidate_discovery(
         () = reopen_ctx.shutdown.cancelled() => return,
         guard = reopen_ctx.reopen_lock.lock() => guard,
     };
+    let delivery = &reopen_ctx.delivery;
     let incarnation = reopen_ctx.current.load_full();
+    let demand = delivery.topology_demand().is_some();
+    let recheck_at = tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK;
+    let mut deferred = false;
     let mut live = Vec::new();
-    for owed in batch {
-        if owed.generation != incarnation.generation() {
+    for mut owed in batch {
+        // A revalidation another incarnation's discovery owed is that
+        // incarnation's; its other reasons are not.
+        if owed
+            .generation
+            .is_some_and(|generation| generation != incarnation.generation())
+        {
+            owed.generation = None;
+        }
+        // The removal proof is wanted only while an account rebaseline is
+        // outstanding and a consumer may hold the scope (some discovery
+        // bound it), and only until an acknowledgement proves it.
+        if owed.cut {
+            let wanted = demand && delivery.ever_bound(&owed.scope);
+            match delivery.absence(&owed.scope) {
+                _ if !wanted => owed.cut = false,
+                Some(crate::delivery::AbsenceState::Proven) => owed.cut = false,
+                // The current marker carries the proof: wait for its
+                // acknowledgement (reissue keeps it held) without asking the
+                // provider, unless another reason needs a read anyway.
+                Some(crate::delivery::AbsenceState::Awaiting)
+                    if owed.generation.is_none() && !owed.returning =>
+                {
+                    deletions.defer(owed, recheck_at);
+                    deferred = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if owed.generation.is_none() && !owed.cut && !owed.returning {
             continue;
         }
         let epoch = reopen_ctx.cursors.lifecycle_epoch(&owed.scope);
@@ -753,14 +793,24 @@ async fn revalidate_discovery(
         if owed.epoch.is_some_and(|before| before != epoch) {
             continue;
         }
-        if reopen_ctx.cursors.snapshot(&owed.scope).is_some() {
+        // A plain revalidation of a registered scope has nothing to do.
+        if !owed.cut && !owed.returning && reopen_ctx.cursors.snapshot(&owed.scope).is_some() {
             continue;
         }
         live.push((owed, epoch));
     }
+    if deferred {
+        wake_at(reopen_ctx, recheck_at);
+    }
     if live.is_empty() {
         return;
     }
+    // Sampled before the read: a scope the read newly lists is established
+    // at the epoch it had then, so a quarantine during the read is not undone,
+    // and a cut's commit refuses if a deletion of any scope it changes was
+    // raised meanwhile.
+    let deletion_seen = deletions.snapshot();
+    let epochs_before = reopen_ctx.cursors.lifecycle_epochs();
     let read = tokio::select! {
         biased;
         () = reopen_ctx.shutdown.cancelled() => return,
@@ -769,43 +819,102 @@ async fn revalidate_discovery(
             super::attach::discover_topology_from(incarnation.as_ref().as_ref()),
         ) => read,
     };
-    let discovered: HashSet<CursorScope> = match read {
-        Ok(Ok((scopes, _))) => scopes.into_iter().collect(),
+    let (discovered, evidence) = match read {
+        Ok(Ok((scopes, evidence))) => (scopes.into_iter().collect::<HashSet<_>>(), evidence),
         failed => {
             tracing::warn!(
                 target: "bifrost.sync.changes",
                 account = ?reopen_ctx.account_id,
                 failure = ?failed.map(Result::err),
-                "could not rediscover folders whose deletion raced a reopen; retrying on \
+                "could not rediscover folders after a deletion or creation; retrying on \
                  the capacity recheck"
             );
-            let retry_at = tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK;
             for (owed, epoch) in live {
-                deletions.retry(owed, retry_at, epoch);
+                deletions.retry(owed, recheck_at, epoch);
             }
-            let deletions = Arc::clone(deletions);
-            let shutdown = reopen_ctx.shutdown.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = shutdown.cancelled() => {}
-                    () = tokio::time::sleep_until(retry_at) => deletions.wake(),
-                }
-            });
+            wake_at(reopen_ctx, recheck_at);
             return;
         }
     };
+    let installed = delivery.topology_evidence();
+    let absent: HashSet<CursorScope> = delivery.absent_under(&evidence).into_iter().collect();
+    let listed = |scope: &CursorScope| evidence.binding(scope).is_some();
+    // A cut is owed when the read proves a wanted removal, or lists a scope
+    // a cut barred (its return needs the listing marker first).
+    let install = live.iter().any(|(owed, _)| {
+        (owed.cut && absent.contains(&owed.scope))
+            || (listed(&owed.scope) && delivery.publication_barred(&owed.scope))
+    });
+    let mut committed = None;
+    if install {
+        committed = commit_topology_cut(
+            reopen_ctx,
+            &incarnation,
+            evidence.clone(),
+            &installed,
+            &live,
+            &deletion_seen,
+        )
+        .await;
+        if committed.is_none() {
+            // A deletion raced the cut, a replacement is staging, or the
+            // attachment is closing: nothing changed; look again later.
+            for (owed, _) in live {
+                deletions.defer(owed, recheck_at);
+            }
+            wake_at(reopen_ctx, recheck_at);
+            return;
+        }
+    }
     let writer = reopen_ctx.writer();
     let recovery = reopen_ctx.recovery(&writer);
-    for (owed, epoch) in live {
+    // Scopes the committed cut newly lists with no cursor get retryable
+    // establishment after its marker, through the same checks as any
+    // creation (a pending deletion, a moved epoch, a bar declines it).
+    if let Some(newly_listed) = committed {
+        for scope in newly_listed {
+            if live.iter().any(|(owed, _)| owed.scope == scope)
+                || reopen_ctx.cursors.snapshot(&scope).is_some()
+            {
+                continue;
+            }
+            let epoch = epochs_before.get(&scope).copied().unwrap_or_default();
+            let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
+            reopen_ctx.park_followup(followup);
+        }
+    }
+    for (mut owed, epoch) in live {
         if deletions.revision(&owed.scope) != owed.revision {
             deletions.reowe(owed);
             continue;
         }
-        if reopen_ctx.cursors.lifecycle_epoch(&owed.scope) != epoch
-            || !discovered.contains(&owed.scope)
-        {
+        if owed.cut && absent.contains(&owed.scope) {
+            // Proven at the marker; the proof is discharged by its
+            // acknowledgement, which the next recheck reads.
+            owed.generation = None;
+            owed.returning = false;
+            deletions.defer(owed, recheck_at);
+            wake_at(reopen_ctx, recheck_at);
             continue;
         }
+        if !discovered.contains(&owed.scope) {
+            // Neither proven absent nor listed: a removal proof still wanted
+            // (`Unknown` under its binding: an incomplete namespace) is
+            // retried; a revalidation or return of an unlisted scope ends.
+            if owed.cut {
+                owed.generation = None;
+                owed.returning = false;
+                deletions.defer(owed, recheck_at);
+                wake_at(reopen_ctx, recheck_at);
+            }
+            continue;
+        }
+        if reopen_ctx.cursors.lifecycle_epoch(&owed.scope) != epoch {
+            continue;
+        }
+        // Listed: a folder recreated since its deletion (or a stale listing,
+        // which the provider deletion stream will retire again). An Outlook
+        // user who recreated a folder expects it to fill in.
         let followup =
             super::recovery::establish_if_absent(&recovery, owed.scope.clone(), epoch).await;
         reopen_ctx.park_followup(followup);
@@ -815,6 +924,141 @@ async fn revalidate_discovery(
             deletions.reowe(owed);
         }
     }
+}
+
+/// Wake the listener at `at` for a deferred recheck.
+fn wake_at(reopen_ctx: &SlotContext, at: tokio::time::Instant) {
+    let deletions = Arc::clone(&reopen_ctx.pending_deletions);
+    let shutdown = reopen_ctx.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = tokio::time::sleep_until(at) => deletions.wake(),
+        }
+    });
+}
+
+/// Commit a targeted topology cut of `evidence` on the live incarnation; the
+/// caller holds the reopen lock. Answers the scopes the cut newly lists (for
+/// establishment after its marker), or `None` when it changed nothing.
+///
+/// A provider deletion retires a folder's cursor and purges its rows, but
+/// tells a consumer's numbered projection nothing: only an acknowledged
+/// destructive Topology marker on evidence that makes the folder absent
+/// certifies the consumer committed its removal, and until then the
+/// folder's child and gap demands hold the account rebaseline (an Outlook
+/// user who deleted a folder expects the account to settle, not to wait for
+/// the next reconnect). So the deletion owes a fresh discovery and a new
+/// marker on the SAME incarnation. No account swap, no registry generation
+/// bump (that would stale every continuation and every End already
+/// delivered), no `ViewState.topology` change.
+///
+/// The transition opens in a writer turn only now, after the read decided an
+/// install is owed: an acknowledgement already queued lands first, later
+/// ones answer stale until the install, and a recheck that installs nothing
+/// never stales the marker a consumer is still acknowledging.
+///
+/// One critical section, registry write lock then delivery lock then the
+/// held deletion state: the transition is still this one, the incarnation is
+/// the one read, no deletion of a scope whose admission changes was raised
+/// since the pre-read snapshot; then every scope the evidence proves absent
+/// is retired (fence, epoch, registry) with its both-lane purge registered
+/// atomically (refused before anything moves once detach sealed retirement),
+/// every open non-completing rebaseline terminal is voided, the absences are
+/// stamped and barred, and the marker goes out.
+async fn commit_topology_cut(
+    reopen_ctx: &SlotContext,
+    incarnation: &Arc<crate::types::Incarnation>,
+    evidence: bifrost_types::TopologyEvidence,
+    installed: &bifrost_types::TopologyEvidence,
+    live: &[(
+        crate::multiplexer::Revalidation,
+        crate::cursor::LifecycleEpoch,
+    )],
+    deletion_seen: &crate::multiplexer::DeletionSnapshot,
+) -> Option<Vec<CursorScope>> {
+    let delivery = &reopen_ctx.delivery;
+    let transition = crate::delivery::next_transition_id();
+    let _transition = crate::delivery::TransitionGuard {
+        delivery: Arc::clone(delivery),
+        id: transition,
+    };
+    reopen_ctx
+        .writer()
+        .begin_topology_transition(transition)
+        .await;
+    let newly_listed: Vec<CursorScope> = evidence
+        .namespaces
+        .iter()
+        .flat_map(|namespace| namespace.discovered.iter())
+        .filter(|scope| installed.binding(scope).is_none())
+        .cloned()
+        .collect();
+    let mut retirement = None;
+    let mut retired = Vec::new();
+    let cut = reopen_ctx.cursors.cut_topology(|registry| {
+        delivery.cut_topology(evidence, transition, |absent| {
+            let held = reopen_ctx.pending_deletions.hold();
+            if reopen_ctx.current.load().generation() != incarnation.generation() {
+                return false;
+            }
+            let touched = absent
+                .iter()
+                .chain(&newly_listed)
+                .chain(live.iter().map(|(owed, _)| &owed.scope))
+                .any(|scope| held.touched_since(deletion_seen, scope));
+            if touched {
+                return false;
+            }
+            if absent.is_empty() {
+                return true;
+            }
+            let admitted = reopen_ctx.control.retire_in_cut(absent, || {
+                for scope in absent {
+                    // Epoch first: an establishment in flight is revoked by
+                    // it, and its sends by the fence.
+                    registry.retire(scope);
+                    reopen_ctx.control.raise_scope_fence(scope);
+                }
+                true
+            });
+            match admitted {
+                Ok(op) => {
+                    retirement = op;
+                    retired = absent.to_vec();
+                    true
+                }
+                Err(()) => false,
+            }
+        })
+    });
+    cut.as_ref()?;
+    if let Some(op) = retirement {
+        reopen_ctx
+            .control
+            .start_retirement(op, &retired, &crate::PurgeLane::ALL);
+    }
+    for scope in &retired {
+        crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, scope);
+    }
+    // The cut's children, durable. Best effort, as at a cutover: an
+    // acknowledgement activates the same evidence first in its own write.
+    if let Err(error) = reopen_ctx.writer().activate_topology().await {
+        tracing::warn!(
+            target: "bifrost.sync.reopen",
+            account = ?reopen_ctx.account_id,
+            error = %error,
+            "could not record a topology cut's rebaseline children"
+        );
+    }
+    tracing::info!(
+        target: "bifrost.sync.reopen",
+        account = ?reopen_ctx.account_id,
+        absent = retired.len(),
+        listed = newly_listed.len(),
+        "installed a topology cut on the live incarnation"
+    );
+    Some(newly_listed)
 }
 
 #[cfg(test)]

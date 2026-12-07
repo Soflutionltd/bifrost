@@ -11,6 +11,7 @@ mod topology;
 use queue::{NumberedQueues, QueueReader, QueuedPublication};
 pub use topology::TopologyToken;
 pub(crate) use topology::VerdictWrite;
+pub(crate) use topology::{AbsenceState, AcceptedTopologyAck};
 pub(crate) use topology::{TransitionGuard, next_transition_id};
 
 /// Whether an event concerns the whole attachment or one real cursor.
@@ -1588,8 +1589,77 @@ impl ChangeDelivery {
     pub(crate) fn accept_topology_ack(
         &self,
         token: TopologyToken,
-    ) -> Option<(uuid::Uuid, Arc<bifrost_types::TopologyEvidence>)> {
+    ) -> Option<topology::AcceptedTopologyAck> {
         self.guard().topology.accept(token)
+    }
+
+    /// A targeted topology cut on the live incarnation: install `evidence`,
+    /// proving absent every scope an earlier discovery bound that it makes
+    /// authoritatively absent, in ONE critical section under this lock (the
+    /// caller holds the registry write lock: registry, then delivery).
+    ///
+    /// `admit` runs first, under this lock, with the absent set; it makes
+    /// every last check (the caller's transition, generation and deletion
+    /// revisions) and retires the scopes that still produce (epoch, fence,
+    /// registry), answering `false` to abandon the cut with nothing changed
+    /// here. Then: every open non-completing rebaseline terminal is voided
+    /// (the consumer discards every staged attempt at a new discovery), each
+    /// absent scope is stamped (`cursor::delivery_gap`, "Absence proofs")
+    /// and barred, and the marker goes to every live receiver. Fails closed:
+    /// a closed gate, an unbound ledger, or a transition that is not
+    /// `transition` installs nothing.
+    pub(crate) fn cut_topology(
+        &self,
+        evidence: bifrost_types::TopologyEvidence,
+        transition: u64,
+        admit: impl FnOnce(&[CursorScope]) -> bool,
+    ) -> Option<Vec<CursorScope>> {
+        let mut state = self.guard();
+        if state.tx.is_none() || !state.topology.transition_is(transition) {
+            return None;
+        }
+        let coverage = state.coverage.clone()?;
+        let absent = state.topology.absent_under(&evidence);
+        if !admit(&absent) {
+            return None;
+        }
+        coverage.void_open_rebaseline_terminals();
+        let stamp = coverage.absence_stamp();
+        let proofs: Vec<_> = absent.iter().map(|scope| (scope.clone(), stamp)).collect();
+        let marker = state.topology.cut(evidence, &proofs);
+        state.send_marker(&self.queues, &marker, None);
+        Some(absent)
+    }
+
+    /// Every scope an installed discovery bound that `evidence` would make
+    /// authoritatively absent: the set [`Self::cut_topology`] would prove.
+    pub(crate) fn absent_under(
+        &self,
+        evidence: &bifrost_types::TopologyEvidence,
+    ) -> Vec<CursorScope> {
+        self.guard().topology.absent_under(evidence)
+    }
+
+    /// Whether a targeted cut made `scope` absent and no discovery listed it
+    /// since: the consumer ignores its edges, so nothing may establish it.
+    pub(crate) fn publication_barred(&self, scope: &CursorScope) -> bool {
+        self.guard().topology.barred(scope)
+    }
+
+    /// Where a barred scope's removal proof stands.
+    pub(crate) fn absence(&self, scope: &CursorScope) -> Option<topology::AbsenceState> {
+        self.guard().topology.absence(scope)
+    }
+
+    /// Whether some installed discovery bound `scope`, so a consumer may hold
+    /// a projection of it.
+    pub(crate) fn ever_bound(&self, scope: &CursorScope) -> bool {
+        self.guard().topology.ever_bound(scope)
+    }
+
+    /// The outstanding account demand, as the writer last reported it.
+    pub(crate) fn topology_demand(&self) -> Option<uuid::Uuid> {
+        self.guard().topology.demand()
     }
 
     /// The writer's answer for the verdict on `token` it accepted. Any
@@ -1729,7 +1799,11 @@ impl ChangeDelivery {
     /// Reserve and admit one rebaseline enumeration page: a data unit, so it
     /// waits for space in the whole fan-out like any page, but it is enqueued
     /// to the attempt's cohort only (ruling 13): a receiver that missed the
-    /// Begin has no stage to put a tagged sighting in.
+    /// Begin has no stage to put a tagged sighting in. Refused once the
+    /// attempt's terminal is no longer open and non-completing: a topology
+    /// cut voids it in the critical section that sends its marker, after
+    /// which the consumer has discarded the stage this page would land in.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_rebaseline_page(
         &self,
         reservation: DeliveryReservation,
@@ -1737,12 +1811,16 @@ impl ChangeDelivery {
         coverage: &crate::cursor::PendingCoverage,
         scope: &CursorScope,
         fence: crate::cursor::ScopeFence,
+        attempt: [u8; 16],
         cohort: &[ReceiverSequence],
     ) -> FencedSend {
         reservation
             .admit(|mut admission| {
                 if admission.state.bound_elsewhere(coverage) {
                     return FencedSend::LedgerMismatch;
+                }
+                if !coverage.rebaseline_attempt_open(scope, attempt) {
+                    return FencedSend::Refused;
                 }
                 let permit = Arc::new(admission.permit.take().expect("one send per admission"));
                 let state = &admission.state;

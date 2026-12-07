@@ -241,6 +241,31 @@ impl SyncControl {
         None
     }
 
+    /// Register the retirement of `scopes` (every lane) atomically with
+    /// `cut`, refusing before `cut` runs once detach has sealed retirement
+    /// admission. `Err` when refused or when `cut` declined; `Ok(None)` for a
+    /// standalone control with no ingress store, whose `cut` still ran.
+    pub(crate) fn retire_in_cut(
+        &self,
+        scopes: &[bifrost_types::CursorScope],
+        cut: impl FnOnce() -> bool,
+    ) -> Result<Option<crate::RetirementOp>, ()> {
+        let lanes = &crate::PurgeLane::ALL;
+        match self
+            .inner
+            .retirement_store
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Some(store) => self
+                .lane_retirements()
+                .post_ingress_if_open(self, store.fence(), scopes, lanes, cut)
+                .map(Some)
+                .ok_or(()),
+            None => cut().then_some(None).ok_or(()),
+        }
+    }
+
     pub(crate) fn start_retirement(
         &self,
         op: crate::RetirementOp,

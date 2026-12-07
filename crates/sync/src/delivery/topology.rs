@@ -6,10 +6,12 @@
 //! ordered with every data send. See ruling 10 of the consumer rebaseline
 //! design in `reference/sync.md` ("Topology markers").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use bifrost_types::{Change, Rebaseline, SyncEvent, TopologyEvidence};
+use bifrost_types::{
+    Change, CursorScope, NamespaceId, Rebaseline, ScopePresence, SyncEvent, TopologyEvidence,
+};
 
 use super::{EventScope, MultiplexerEvent, ReceiverSequence};
 
@@ -56,6 +58,16 @@ impl MultiplexerEvent {
             _ => None,
         })
     }
+}
+
+/// An acknowledgement the gate accepted: the demand and evidence it settles
+/// against, and the absence proofs (scope, live-data stamp) its marker
+/// carries, which the writer retires once the verdict's write lands.
+#[derive(Debug, Clone)]
+pub(crate) struct AcceptedTopologyAck {
+    pub(crate) demand: uuid::Uuid,
+    pub(crate) evidence: Arc<TopologyEvidence>,
+    pub(crate) proofs: Vec<(CursorScope, u64)>,
 }
 
 /// Mint a topology transition id, increasing across the process.
@@ -114,6 +126,30 @@ pub(super) struct Issuance {
     /// An engine attach installed a discovery. A gate no attach installed
     /// (a standalone delivery) issues no markers.
     installed: bool,
+    /// Every scope any installed discovery has bound, with its latest
+    /// binding: the namespace a consumer recorded it under. Kept through an
+    /// omission that leaves the scope `Unknown`, so a later complete
+    /// discovery can still prove it absent.
+    bindings: HashMap<CursorScope, NamespaceId>,
+    /// Scopes a targeted topology cut made absent (`ChangeDelivery::
+    /// cut_topology`). A consumer ignores every edge into such a scope until
+    /// a later marker lists it, so while an entry stands the scope is BARRED:
+    /// no establishment may publish its data. Only a discovery listing the
+    /// scope in a namespace lifts it; an `Unknown` omission or an
+    /// unclassified sighting does not.
+    absences: HashMap<CursorScope, Absence>,
+}
+
+/// One barred scope's removal proof.
+#[derive(Debug, Clone, Copy, Default)]
+struct Absence {
+    /// The live-data stamp (`cursor::delivery_gap`) the current discovery's
+    /// marker carries for it; `None` once another discovery replaced the one
+    /// that stamped it.
+    stamp: Option<u64>,
+    /// An acknowledgement of a marker stamping it landed: the consumer
+    /// committed the removal.
+    proven: bool,
 }
 
 impl Default for Issuance {
@@ -129,8 +165,22 @@ impl Default for Issuance {
             pending: None,
             transition: None,
             ended_through: 0,
+            bindings: HashMap::new(),
+            absences: HashMap::new(),
         }
     }
+}
+
+/// Where a barred scope's removal proof stands ([`Issuance::absence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbsenceState {
+    /// An acknowledgement of a marker stamping it landed.
+    Proven,
+    /// The current discovery's marker stamps it; no acknowledgement landed.
+    Awaiting,
+    /// Barred, but the current discovery (a later cutover) carries no stamp
+    /// for it: only another cut can prove it.
+    Unstamped,
 }
 
 /// The fate of an accepted verdict's ledger write.
@@ -208,6 +258,18 @@ impl Issuance {
     /// Returns the marker every live receiver gets.
     pub(super) fn install(&mut self, evidence: TopologyEvidence) -> Marker {
         self.installed = true;
+        for namespace in &evidence.namespaces {
+            for scope in &namespace.discovered {
+                self.bindings
+                    .insert(scope.clone(), namespace.namespace.clone());
+                // Listed again: the consumer takes its edges from here on.
+                self.absences.remove(scope);
+            }
+        }
+        // A new discovery's marker carries no earlier marker's stamps.
+        for absence in self.absences.values_mut() {
+            absence.stamp = None;
+        }
         self.evidence = Arc::new(evidence);
         self.discovery = uuid::Uuid::new_v4();
         self.issued = uuid::Uuid::new_v4();
@@ -218,6 +280,71 @@ impl Issuance {
             self.ended_through = self.ended_through.max(transition);
         }
         self.marker(self.demand.is_some())
+    }
+
+    /// Every scope some installed discovery bound that `evidence` makes
+    /// authoritatively absent under that binding, barred ones included: a
+    /// cut restamps a scope a cutover left barred but unstamped.
+    pub(super) fn absent_under(&self, evidence: &TopologyEvidence) -> Vec<CursorScope> {
+        self.bindings
+            .iter()
+            .filter(|(scope, namespace)| {
+                evidence.presence(scope, namespace) == ScopePresence::Absent
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect()
+    }
+
+    /// A targeted cut: install `evidence` and bar every scope in `proofs`
+    /// under its stamp (proven again only by an acknowledgement of this
+    /// discovery).
+    pub(super) fn cut(
+        &mut self,
+        evidence: TopologyEvidence,
+        proofs: &[(CursorScope, u64)],
+    ) -> Marker {
+        let marker = self.install(evidence);
+        for (scope, stamp) in proofs {
+            self.absences.insert(
+                scope.clone(),
+                Absence {
+                    stamp: Some(*stamp),
+                    proven: false,
+                },
+            );
+        }
+        marker
+    }
+
+    /// The (scope, stamp) proofs the current discovery's marker carries.
+    pub(super) fn proofs(&self) -> Vec<(CursorScope, u64)> {
+        self.absences
+            .iter()
+            .filter_map(|(scope, absence)| absence.stamp.map(|stamp| (scope.clone(), stamp)))
+            .collect()
+    }
+
+    /// Whether a cut barred `scope` and no discovery listed it since.
+    pub(super) fn barred(&self, scope: &CursorScope) -> bool {
+        self.absences.contains_key(scope)
+    }
+
+    /// Where `scope`'s removal proof stands, if it is barred.
+    pub(super) fn absence(&self, scope: &CursorScope) -> Option<AbsenceState> {
+        self.absences.get(scope).map(|absence| {
+            if absence.proven {
+                AbsenceState::Proven
+            } else if absence.stamp.is_some() {
+                AbsenceState::Awaiting
+            } else {
+                AbsenceState::Unstamped
+            }
+        })
+    }
+
+    /// Whether some installed discovery bound `scope`.
+    pub(super) fn ever_bound(&self, scope: &CursorScope) -> bool {
+        self.bindings.contains_key(scope)
     }
 
     /// The first item for a receiver joining as `seq`: the destructive marker
@@ -292,17 +419,18 @@ impl Issuance {
     /// `None` when it is stale: another issuance, another demand, or a
     /// transition in progress. An accepted verdict is pending until
     /// `verdict_resolved`.
-    pub(super) fn accept(
-        &mut self,
-        token: TopologyToken,
-    ) -> Option<(uuid::Uuid, Arc<TopologyEvidence>)> {
+    pub(super) fn accept(&mut self, token: TopologyToken) -> Option<AcceptedTopologyAck> {
         let demand = self.demand?;
         let accepted = self.transition.is_none()
             && *self.issued.as_bytes() == token.issuance
             && *demand.as_bytes() == token.demand;
         accepted.then(|| {
             self.pending = Some(self.issued);
-            (demand, Arc::clone(&self.evidence))
+            AcceptedTopologyAck {
+                demand,
+                evidence: Arc::clone(&self.evidence),
+                proofs: self.proofs(),
+            }
         })
     }
 
@@ -326,8 +454,22 @@ impl Issuance {
         self.pending = None;
         if let VerdictWrite::Landed { reconciled } = write {
             self.acknowledged = reconciled;
+            // Any verdict certifies the removals the marker authorized.
+            for absence in self.absences.values_mut() {
+                if absence.stamp.is_some() {
+                    absence.proven = true;
+                }
+            }
         }
         (self.installed && self.owes_destructive()).then(|| self.reissue())
+    }
+
+    pub(super) fn transition_is(&self, transition: u64) -> bool {
+        self.transition == Some(transition)
+    }
+
+    pub(super) fn demand(&self) -> Option<uuid::Uuid> {
+        self.demand
     }
 
     pub(super) fn in_transition(&self) -> bool {

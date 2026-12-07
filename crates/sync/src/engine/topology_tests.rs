@@ -339,6 +339,200 @@ fn an_observer_gets_no_topology_token() {
     assert!(delivery.accept_topology_ack(token).is_some());
 }
 
+/// A `Reconciled` verdict on complete evidence listing no scope makes the
+/// children proof vacuously true; a live delivery gap not yet recorded as a
+/// demand, of a scope the marker proves nothing about, still holds the
+/// parent, and the stored account demand stays owed.
+#[tokio::test(start_paused = true)]
+async fn an_empty_discovery_does_not_settle_over_an_unrecorded_gap() {
+    let id = AccountId("topology-empty-gap".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let mut ledger = DebtLedger::new();
+    ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    store.put_ledger(&id, fence, ledger).await.expect("seed");
+    let mut account = common::StubAccount::new(Vec::new());
+    account.topology = Some(vec![
+        TopologyDiscovery::Namespace(RebaselineNamespace {
+            namespace: ns("primary", "me"),
+            discovered: Vec::new(),
+            disposition: NamespaceDisposition::Complete,
+        }),
+        TopologyDiscovery::Families {
+            authoritative: vec![NamespaceFamily("primary".into())],
+            complete: true,
+        },
+    ]);
+    let engine = attach(&id, &store, vec![Arc::new(account)]).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let token = first(&mut receiver).topology_token().expect("destructive");
+    let slot = engine.slot(&id).expect("slot");
+    slot.coverage.record_live_send(
+        &folder("unbound"),
+        crate::delivery::ReceiverSequence::for_test(0),
+        None,
+        true,
+        false,
+    );
+    assert!(slot.coverage.has_delivery_gaps(), "pending, not recorded");
+    assert_eq!(
+        engine
+            .ack_topology(&id, token, TopologyVerdict::Reconciled)
+            .await
+            .expect("ack"),
+        TopologyAckOutcome::Recorded {
+            account_settled: false
+        }
+    );
+    let ledger = store.get_ledger(&id).await.expect("ledger");
+    assert!(
+        ledger
+            .rebaseline_demands()
+            .iter()
+            .any(|demand| demand.target == RebaselineTarget::Account),
+        "the stored parent stays owed"
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+fn evidence_listing(scopes: Vec<CursorScope>) -> bifrost_types::TopologyEvidence {
+    bifrost_types::TopologyEvidence {
+        namespaces: vec![RebaselineNamespace {
+            namespace: ns("primary", "me"),
+            discovered: scopes,
+            disposition: NamespaceDisposition::Complete,
+        }],
+        authoritative_families: vec![NamespaceFamily("primary".into())],
+        families_complete: true,
+    }
+}
+
+/// Gate-level: a targeted cut proves every once-bound scope its evidence
+/// makes absent, under a NEW discovery id, bars it, and stamps the live data
+/// sent before its marker. The verdict's landing proves the removal; only a
+/// discovery listing the scope lifts the bar. A gap raised before the marker
+/// is ignored by the parent decision under the proof and retired once it
+/// lands; a gap of a scope outside the proof is not.
+#[test]
+fn a_cut_proves_its_absences_and_bars_them_until_listed() {
+    use crate::delivery::{AbsenceState, ReceiverSequence, VerdictWrite};
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let _ring = delivery.observe();
+    let control = crate::delivery::tests::lag_test_control();
+    let coverage = control.publication_ledger();
+    delivery.install_topology(evidence_listing(vec![folder("inbox"), folder("gone")]));
+    delivery.set_topology_demand(Some(uuid::Uuid::new_v4()));
+    let mut receiver = delivery.subscribe(control.clone());
+    let (_, before, _) = marker(&receiver.try_recv().expect("bootstrap"));
+    // Live data of both folders that no numbered receiver could take.
+    for scope in [folder("gone"), folder("inbox")] {
+        coverage.record_live_send(&scope, ReceiverSequence::for_test(0), None, true, false);
+    }
+
+    let refused = delivery.cut_topology(evidence_listing(vec![folder("inbox")]), 7, |_| true);
+    assert!(
+        refused.is_none(),
+        "no transition of its own: nothing installed"
+    );
+    delivery.begin_topology_transition(7);
+    assert!(
+        delivery
+            .cut_topology(evidence_listing(vec![folder("inbox")]), 7, |_| false)
+            .is_none()
+    );
+    assert!(
+        !delivery.publication_barred(&folder("gone")),
+        "a declined cut changes nothing"
+    );
+    let absent = delivery
+        .cut_topology(evidence_listing(vec![folder("inbox")]), 7, |absent| {
+            absent == [folder("gone")]
+        })
+        .expect("committed");
+    assert_eq!(absent, [folder("gone")]);
+    assert!(delivery.publication_barred(&folder("gone")));
+    assert!(!delivery.publication_barred(&folder("inbox")));
+    assert_eq!(
+        delivery.absence(&folder("gone")),
+        Some(AbsenceState::Awaiting)
+    );
+    let event = loop {
+        let event = receiver.try_recv().expect("the cut's marker");
+        if event.topology_token().is_some() {
+            break event;
+        }
+    };
+    assert_ne!(marker(&event).1, before, "a cut names a new discovery");
+    let token = event.topology_token().expect("destructive");
+    let accepted = delivery.accept_topology_ack(token).expect("current");
+    assert_eq!(accepted.proofs.len(), 1);
+    assert!(
+        coverage.has_delivery_gaps_beyond(&accepted.proofs),
+        "the inbox gap is outside the proof and still holds the parent"
+    );
+    coverage.delivery_gap_recorded(
+        &folder("inbox"),
+        coverage.delivery_gap(&folder("inbox")).expect("gap"),
+    );
+    assert!(!coverage.has_delivery_gaps_beyond(&accepted.proofs));
+    assert!(
+        coverage.has_delivery_gaps(),
+        "not yet retired: the write has not landed"
+    );
+    coverage.absence_proved(&accepted.proofs);
+    delivery.topology_verdict_resolved(token, VerdictWrite::Landed { reconciled: false });
+    assert!(!coverage.has_delivery_gaps());
+    assert_eq!(
+        delivery.absence(&folder("gone")),
+        Some(AbsenceState::Proven)
+    );
+
+    // An install omitting it under an incomplete namespace keeps the bar;
+    // one listing it lifts it.
+    let mut unknown = evidence_listing(vec![folder("inbox")]);
+    unknown.namespaces[0].disposition = NamespaceDisposition::Incomplete(Vec::new());
+    delivery.install_topology(unknown);
+    assert!(delivery.publication_barred(&folder("gone")));
+    delivery.install_topology(evidence_listing(vec![folder("inbox"), folder("gone")]));
+    assert!(!delivery.publication_barred(&folder("gone")));
+}
+
+/// Gate-level: a cut voids every open, non-completing rebaseline attempt,
+/// since the consumer discards its stage at the new discovery's marker: its
+/// pages and both Ends are refused from the marker on.
+#[test]
+fn a_cut_voids_open_rebaseline_attempts() {
+    use crate::cursor::coverage::RebaselineUnit;
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let control = crate::delivery::tests::lag_test_control();
+    let coverage = control.publication_ledger();
+    delivery.install_topology(evidence_listing(vec![folder("inbox")]));
+    let _receiver = delivery.subscribe(control.clone());
+    let attempt = [3; 16];
+    coverage
+        .with_rebaseline_unit(
+            &folder("inbox"),
+            None,
+            RebaselineUnit::Begin(attempt),
+            || vec![()],
+        )
+        .expect("begin");
+    assert!(coverage.rebaseline_attempt_open(&folder("inbox"), attempt));
+    delivery.begin_topology_transition(9);
+    delivery
+        .cut_topology(evidence_listing(vec![folder("inbox")]), 9, |_| true)
+        .expect("committed");
+    assert!(!coverage.rebaseline_attempt_open(&folder("inbox"), attempt));
+    assert!(!coverage.rebaseline_unit_admitted(
+        &folder("inbox"),
+        RebaselineUnit::End {
+            attempt,
+            complete: true
+        }
+    ));
+}
+
 /// Gate-level: a verdict pending its ledger write defers every reissue. A
 /// holder departing meanwhile reissues nothing and a subscriber gets the
 /// snapshot; the landed verdict then decides.

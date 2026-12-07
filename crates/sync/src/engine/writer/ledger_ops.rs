@@ -279,7 +279,12 @@ impl Writer {
         let Some(delivery) = self.coverage.bound_delivery() else {
             return Ok(crate::TopologyAckOutcome::Stale);
         };
-        let Some((demand, evidence)) = delivery.accept_topology_ack(token) else {
+        let Some(crate::delivery::AcceptedTopologyAck {
+            demand,
+            evidence,
+            proofs,
+        }) = delivery.accept_topology_ack(token)
+        else {
             return Ok(crate::TopologyAckOutcome::Stale);
         };
         let store = Arc::clone(&self.store);
@@ -297,8 +302,10 @@ impl Writer {
         let previous = self.swap_reconciled(reconciled.then(|| (demand, Arc::clone(&evidence))));
         let outcome = staged.apply_topology_ack(demand, &evidence);
         // The parent is the writer's one decision, which also refuses while a
-        // live delivery gap is pending.
-        let parent = self.parent_settles(&staged, &pins);
+        // live delivery gap is pending, except one this verdict's own landing
+        // retires: a gap below the absence stamp of a scope the marker proves
+        // removed (`cursor::delivery_gap`, "Absence proofs").
+        let parent = self.parent_settles(&staged, &pins, &proofs);
         if let Some(parent) = parent {
             staged.clear_account_rebaseline(parent);
         }
@@ -318,6 +325,9 @@ impl Writer {
             return Err(error);
         }
         staged.commit(ledger);
+        // Any verdict certifies the consumer committed the removals: the
+        // proven scopes' pre-marker live data has nothing left to land in.
+        self.coverage.absence_proved(&proofs);
         // The gate follows the verdict just recorded: a Reconciled one stops
         // reissues, an Unresolved one (even after a Reconciled on the same
         // issuance, whose proof the swap above just forgot) leaves the
