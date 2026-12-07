@@ -241,11 +241,17 @@ pub(crate) enum SoapFaultCode {
     /// was deleted, or is otherwise no longer usable. The worker reconnects
     /// and creates a fresh subscription.
     ErrorStreamingSubscriptionInvalid,
+    /// Microsoft EWS: `ErrorInternalServerTransientError`, an internal
+    /// server error Microsoft documents as worth retrying later. Any
+    /// operation can return it, not only streaming, so it has its own
+    /// variant rather than riding in the streaming bucket: diagnostics name
+    /// the real code. Routes to `Server(Unavailable)` with no retry hint,
+    /// the same retryable class a streaming session reconnects on.
+    ErrorInternalServerTransientError,
     /// Microsoft EWS: `ErrorSubscriptionNotFound` or
     /// `ErrorSubscriptionUnsubscribed`, the server saying the subscription
     /// is gone. Kept apart from `ErrorStreamingSubscriptionInvalid` (whose
-    /// bucket also holds the transient `ErrorInternalServerTransientError`
-    /// and the restart-time `ErrorInvalidSubscription`) because an
+    /// bucket also holds the restart-time `ErrorInvalidSubscription`) because an
     /// Unsubscribe answered with it retires its release debt; see
     /// `ReleaseClaim::settle`. At the account boundary it reconnects exactly
     /// like `ErrorStreamingSubscriptionInvalid`.
@@ -275,9 +281,10 @@ impl SoapFaultCode {
             "ErrorSubscriptionNotFound" | "ErrorSubscriptionUnsubscribed" => {
                 Self::ErrorSubscriptionNotFound
             }
-            "ErrorInvalidSubscription"
-            | "ErrorInvalidWatermark"
-            | "ErrorInternalServerTransientError" => Self::ErrorStreamingSubscriptionInvalid,
+            "ErrorInternalServerTransientError" => Self::ErrorInternalServerTransientError,
+            "ErrorInvalidSubscription" | "ErrorInvalidWatermark" => {
+                Self::ErrorStreamingSubscriptionInvalid
+            }
             _ => Self::Unknown,
         }
     }

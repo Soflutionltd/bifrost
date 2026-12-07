@@ -1493,6 +1493,45 @@ fn wire_subscription_access_denied_is_terminal_permission_denied() {
     }
 }
 
+// A transient internal error on an ordinary read keeps its own code
+// rather than the streaming bucket's, and still retries as Unavailable.
+#[test]
+fn wire_internal_transient_error_on_a_read_is_unavailable_under_its_own_code() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+  <s:Body>
+    <m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages">
+      <m:ResponseMessages>
+        <m:FindItemResponseMessage ResponseClass="Error">
+          <m:MessageText>try again later</m:MessageText>
+          <m:ResponseCode>ErrorInternalServerTransientError</m:ResponseCode>
+        </m:FindItemResponseMessage>
+      </m:ResponseMessages>
+    </m:FindItemResponse>
+  </s:Body>
+</s:Envelope>"#;
+    let parsed = crate::ews::check_response_error(xml).expect_err("must surface");
+    assert!(
+        matches!(
+            parsed,
+            EwsError::SoapFault {
+                code: SoapFaultCode::ErrorInternalServerTransientError,
+                ..
+            }
+        ),
+        "{parsed:?}"
+    );
+    let err = ews_error_to_account_error(
+        parsed,
+        GraphErrorContext::ews(AccountOperation::SyncChanges),
+    );
+    assert!(matches!(
+        err.kind(),
+        AccountErrorKind::Server(ServerErrorKind::Unavailable)
+    ));
+    assert!(err.recovery().is_retryable());
+}
+
 // End-to-end through the wire parse: `ErrorServerBusy` in a 200-OK
 // body must reach `Server(RateLimited)` with an `Account` throttle
 // scope so the engine holds the EWS lane's next session.

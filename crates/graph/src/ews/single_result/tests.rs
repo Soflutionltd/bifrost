@@ -281,3 +281,11 @@ fn unsubscribed_maps_to_the_gone_code_and_invalid_does_not() {
         SoapFaultCode::ErrorStreamingSubscriptionInvalid
     );
 }
+
+#[test]
+fn internal_transient_error_keeps_its_own_code() {
+    assert_eq!(
+        SoapFaultCode::parse("ErrorInternalServerTransientError"),
+        SoapFaultCode::ErrorInternalServerTransientError
+    );
+}

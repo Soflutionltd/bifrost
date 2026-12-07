@@ -531,6 +531,12 @@ fn soap_fault_to_account_error(
         | SoapFaultCode::ErrorSubscriptionNotFound => {
             PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
         }
+        // Any EWS operation can answer with this; Microsoft documents it as
+        // an internal error to retry later. An Outlook user expects a retry,
+        // not an error, and it carries no throttle or interval evidence.
+        SoapFaultCode::ErrorInternalServerTransientError => {
+            PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
+        }
         SoapFaultCode::Unknown => PrimaryCause::Protocol {
             kind: ProtocolErrorKind::ContractViolation,
             wire: WireCause::MalformedResponse {
