@@ -487,16 +487,17 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
-    pub(crate) async fn begin_topology_transition(&self, transition: u64) {
-        let (done, recv) = oneshot::channel();
-        if self
-            .tx
-            .send(WriterRequest::BeginTopologyTransition { transition, done })
-            .await
-            .is_ok()
-        {
-            let _ = recv.await;
-        }
+    pub(crate) async fn prepare_topology(
+        &self,
+        transition: Option<u64>,
+        evidence: &bifrost_types::TopologyEvidence,
+    ) -> Result<Vec<CursorScope>, Error> {
+        self.request(|done| WriterRequest::PrepareTopology {
+            transition,
+            listed: evidence.scopes().map(|(scope, _)| scope.clone()).collect(),
+            done,
+        })
+        .await?
     }
 
     pub(crate) async fn activate_topology(&self) -> Result<(), Error> {

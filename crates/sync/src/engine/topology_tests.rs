@@ -623,3 +623,85 @@ async fn a_topology_cut_blocks_a_fresh_supervisor_establishment() {
 
     engine.detach(&id).await.expect("detach");
 }
+
+#[tokio::test]
+async fn a_fresh_attachment_requires_a_listing_before_restoring_a_removed_folder() {
+    use super::supervisor::{ReopenRequest, SupervisorRequest, dispatch};
+
+    let id = AccountId("removed-folder-restart".into());
+    let gone = folder("gone");
+    let store = seeded(&id).await;
+    let mut listed = account();
+    listed.topology = Some(
+        evidence_listing(vec![folder("inbox"), gone.clone()])
+            .namespaces
+            .into_iter()
+            .map(TopologyDiscovery::Namespace)
+            .collect(),
+    );
+    let listed = Arc::new(listed);
+    let engine = attach(&id, &store, vec![Arc::clone(&listed), Arc::new(account())]).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let (_, discovery, _) = marker(&first(&mut receiver));
+    engine.reattach(&id).await.expect("omitting cutover");
+    let token = loop {
+        let event = receiver.recv().await.expect("cutover marker");
+        if let Some(token) = event.topology_token()
+            && marker(&event).1 != discovery
+        {
+            let SyncEvent::Batch(batch) = event.event.as_ref() else {
+                unreachable!("topology marker is a batch");
+            };
+            let [Change::Rebaseline(Rebaseline::Topology { topology, .. })] =
+                batch.items.as_slice()
+            else {
+                unreachable!("topology token belongs to a marker");
+            };
+            assert_eq!(
+                topology.presence(&gone, &ns("primary", "me")),
+                bifrost_types::ScopePresence::Absent
+            );
+            break token;
+        }
+    };
+    assert!(matches!(
+        engine
+            .ack_topology(&id, token, TopologyVerdict::Unresolved)
+            .await
+            .unwrap(),
+        TopologyAckOutcome::Recorded { .. }
+    ));
+    engine.detach(&id).await.expect("detach");
+
+    // Simulate a process restart through the public ledger codec as well as
+    // a fresh engine and delivery instance.
+    let ledger = store.get_ledger(&id).await.expect("read ledger");
+    let bytes = crate::cursor::encode_ledger(&ledger);
+    let ledger = crate::cursor::decode_ledger(&bytes).expect("decode ledger");
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    store
+        .put_ledger(&id, fence, ledger)
+        .await
+        .expect("restore ledger");
+
+    let omitting = Arc::new(account());
+    let fresh = attach(&id, &store, vec![Arc::clone(&omitting), listed]).await;
+    let slot = fresh.slot(&id).expect("slot");
+    dispatch(
+        &slot,
+        SupervisorRequest::from(ReopenRequest::ScopeCreated {
+            scope: gone.clone(),
+        }),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(
+        !omitting.established.lock().unwrap().contains(&gone),
+        "a creation may not establish the folder ahead of a listing marker"
+    );
+    assert!(slot.cursors.snapshot(&gone).is_none());
+
+    fresh.reattach(&id).await.expect("listing cutover");
+    assert!(slot.cursors.snapshot(&gone).is_some());
+    fresh.detach(&id).await.expect("detach");
+}

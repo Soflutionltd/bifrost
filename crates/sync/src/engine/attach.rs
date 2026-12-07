@@ -515,10 +515,7 @@ impl SyncEngine {
         // defer those walks until the slot can be subscribed to, so
         // consumers observe cold-start data the same way they observe
         // live changes.
-        let (scopes, evidence) = discover_topology_from(opened.as_ref()).await?;
-        // Discovery is the account's cursor model, including scopes deferred
-        // to inventory that hold no cursor yet; lifecycle mapping reads it.
-        cursors.note_discovered(&scopes);
+        let (discovered, evidence) = discover_topology_from(opened.as_ref()).await?;
         // Read every discovered scope's stored cursor BEFORE establishing any.
         //
         // An unreadable row (an envelope outside the migration window, or one
@@ -563,7 +560,7 @@ impl SyncEngine {
         // still purge a condemned row unread: account-wide schema detection is
         // this preflight's, and a runtime reader meets an unreadable row it
         // is handed as a decode failure.
-        if writer.inspect_change_rows(scopes.clone()).await? {
+        if writer.inspect_change_rows(discovered.clone()).await? {
             tracing::warn!(
                 target: "bifrost.sync.attach",
                 account = ?account_id,
@@ -572,6 +569,16 @@ impl SyncEngine {
             );
             writer.reset_account_for_schema_recovery().await?;
         }
+        let barred = writer.prepare_topology(None, &evidence).await?;
+        delivery.restore_topology_bars(barred);
+        let scopes: Vec<_> = discovered
+            .iter()
+            .filter(|scope| !delivery.publication_barred(scope))
+            .cloned()
+            .collect();
+        // Discovery is the account's cursor model, including scopes deferred
+        // to inventory that hold no cursor yet; lifecycle mapping reads it.
+        cursors.note_discovered(&discovered);
         let mut stored = HashMap::new();
         let mut unreadable = false;
         let mut blocked = HashMap::new();
@@ -1131,7 +1138,7 @@ impl SyncEngine {
             self_ref: std::sync::Weak::clone(self_ref),
             viewed_scopes: std::sync::Mutex::new(crate::consumer::ViewState::attached(
                 first_revision,
-                scopes.clone(),
+                discovered,
                 open_skips
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

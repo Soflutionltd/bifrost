@@ -1009,10 +1009,19 @@ async fn commit_topology_cut(
         delivery: Arc::clone(delivery),
         id: transition,
     };
-    reopen_ctx
+    if let Err(error) = reopen_ctx
         .writer()
-        .begin_topology_transition(transition)
-        .await;
+        .prepare_topology(Some(transition), &evidence)
+        .await
+    {
+        tracing::warn!(
+            target: "bifrost.sync.reopen",
+            account = ?reopen_ctx.account_id,
+            error = %error,
+            "could not record topology listings before publication"
+        );
+        return None;
+    }
     let newly_listed: Vec<CursorScope> = evidence
         .namespaces
         .iter()

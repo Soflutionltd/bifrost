@@ -156,7 +156,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 28 adopts shared vocabulary version 28, which advertises the
 // ScheduledSendsList operation tag (83). No layout change. The tag was already
 // writable from version 23 and decodes from there.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 28;
+// Version 29 adds the namespace-bound topology listing history.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 29;
+const TOPOLOGY_LISTED_VERSION: u32 = 29;
 /// First ledger version whose rebaseline demands may carry reason tag 6.
 const DELIVERY_GAP_REASON_VERSION: u32 = 27;
 const STAGED_REBASELINES_VERSION: u32 = 26;
@@ -346,6 +348,12 @@ fn encode_ledger_layout(
                     write_namespace(&mut out, namespace);
                 }
             }
+        }
+    }
+    if !single_domain {
+        write_count(&mut out, ledger.topology_listed.len(), "topology listings");
+        for scope in &ledger.topology_listed {
+            write_bytes(&mut out, &encode_scope(scope));
         }
     }
     // Optional v15 extension, keyed by record identity so historical digest
@@ -714,6 +722,19 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
+    let mut topology_listed = Vec::new();
+    if version >= TOPOLOGY_LISTED_VERSION {
+        let count = reader.u32()?;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..count {
+            let scope = decode_scope(&reader.bytes()?)?;
+            if !seen.insert(scope.clone()) {
+                return Err(duplicate("topology listing"));
+            }
+            topology_listed.push(scope);
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -797,6 +818,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
     }
     ledger.restore_rebaseline_repaired(repaired);
     ledger.staged_rebaselines = staged;
+    ledger.topology_listed = topology_listed;
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1376,8 +1398,8 @@ mod tests {
         let mut ledger = DebtLedger::new();
         let mut v24 = encode_ledger(&ledger);
         v24[4..8].copy_from_slice(&24u32.to_le_bytes());
-        // The demand, repaired-children and staged undo counts.
-        v24.truncate(v24.len() - 12);
+        // The demand, repaired-children, staged undo and listing counts.
+        v24.truncate(v24.len() - 16);
         assert!(decode_ledger(&v24).unwrap().rebaseline_demands().is_empty());
 
         ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);

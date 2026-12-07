@@ -1509,6 +1509,11 @@ impl ChangeDelivery {
         state.send_marker(&self.queues, &marker, None);
     }
 
+    /// Seed a fresh gate with historical scopes its attach did not bind.
+    pub(crate) fn restore_topology_bars(&self, scopes: Vec<CursorScope>) {
+        self.guard().topology.restore_bars(scopes);
+    }
+
     /// The writer's outstanding account demand. A new demand reaches every
     /// live receiver at once as a destructive marker.
     pub(crate) fn set_topology_demand(&self, demand: Option<uuid::Uuid>) {
@@ -1638,8 +1643,7 @@ impl ChangeDelivery {
         self.guard().topology.absent_under(evidence)
     }
 
-    /// Whether a targeted cut made `scope` absent and no discovery listed it
-    /// since: the consumer ignores its edges, so nothing may establish it.
+    /// Whether `scope` must appear in a listing marker before it can be established.
     pub(crate) fn publication_barred(&self, scope: &CursorScope) -> bool {
         self.guard().topology.barred(scope)
     }

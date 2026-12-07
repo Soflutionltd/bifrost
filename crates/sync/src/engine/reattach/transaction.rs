@@ -321,7 +321,9 @@ pub(in crate::engine) async fn reattach_phased(
             delivery: Arc::clone(&ctx.delivery),
             id: transition,
         };
-        ctx.writer.begin_topology_transition(transition).await;
+        ctx.writer
+            .prepare_topology(Some(transition), &evidence)
+            .await?;
         let staged = Arc::new(CursorRegistry::new());
         // The replacement's discovery is the account model from the cutover
         // on, including scopes left without a cursor below.
@@ -382,9 +384,9 @@ pub(in crate::engine) async fn reattach_phased(
                 carried.insert(scope.clone());
                 continue;
             }
-            // A scope a cut or an earlier cutover proved absent stays barred
-            // until a discovery lists it in a namespace; only such a listing
-            // (this install's, if it lists it) lifts the bar. An unclassified
+            // A scope barred by attach, a cut or an earlier cutover needs a
+            // marker that lists it in a namespace. This install lifts the
+            // bar if it lists the scope. An unclassified
             // sighting lists nothing, so the consumer still ignores the
             // scope's edges after this marker: establish nothing for it. Bars
             // move only under the reopen lock this attempt holds, so the

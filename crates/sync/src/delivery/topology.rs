@@ -131,9 +131,9 @@ pub(super) struct Issuance {
     /// omission that leaves the scope `Unknown`, so a later complete
     /// discovery can still prove it absent.
     bindings: HashMap<CursorScope, NamespaceId>,
-    /// Scopes a targeted topology cut or a cutover made absent
-    /// (`ChangeDelivery::cut_topology`, `ChangeDelivery::cutover_topology`).
-    /// A consumer ignores every edge into such a scope until
+    /// Scopes made absent by a cut or cutover, or carried forward from a
+    /// prior attachment's listing history because attach did not bind them.
+    /// A consumer ignores every edge into a removed scope until
     /// a later marker lists it, so while an entry stands the scope is BARRED:
     /// no establishment may publish its data. Only a discovery listing the
     /// scope in a namespace lifts it; an `Unknown` omission or an
@@ -327,7 +327,13 @@ impl Issuance {
             .collect()
     }
 
-    /// Whether a cut barred `scope` and no discovery listed it since.
+    /// Restore bars without an absence proof for this delivery instance.
+    pub(super) fn restore_bars(&mut self, scopes: Vec<CursorScope>) {
+        self.absences
+            .extend(scopes.into_iter().map(|scope| (scope, Absence::default())));
+    }
+
+    /// Whether a cut or prior listing requires a new listing for `scope`.
     pub(super) fn barred(&self, scope: &CursorScope) -> bool {
         self.absences.contains_key(scope)
     }

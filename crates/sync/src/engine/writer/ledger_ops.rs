@@ -238,6 +238,44 @@ impl Writer {
         Ok(())
     }
 
+    /// Remember listings before the marker can expose them. A consumer may
+    /// commit a removal and exit before its verdict reaches the writer. An
+    /// enterprise user still expects that folder to stay gone until it is
+    /// listed again, so a fresh attach treats an omitted historical key as
+    /// barred even when there is no recorded verdict.
+    pub(super) async fn prepare_topology(
+        &mut self,
+        transition: Option<u64>,
+        listed: &[CursorScope],
+    ) -> Result<Vec<CursorScope>, Error> {
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut known: std::collections::HashSet<_> = ledger.topology_listed.iter().collect();
+        let newly_listed: Vec<_> = listed
+            .iter()
+            .filter(|scope| known.insert(*scope))
+            .cloned()
+            .collect();
+        if !newly_listed.is_empty() {
+            let mut staged = ledger.stage();
+            staged.topology_listed.extend(newly_listed);
+            persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+            staged.commit(ledger);
+        }
+        if let Some(transition) = transition {
+            if let Some(delivery) = self.coverage.bound_delivery() {
+                delivery.begin_topology_transition(transition);
+            }
+            return Ok(Vec::new());
+        }
+        let listed: std::collections::HashSet<_> = listed.iter().collect();
+        Ok(ledger
+            .topology_listed
+            .iter()
+            .filter(|scope| !listed.contains(scope))
+            .cloned()
+            .collect())
+    }
+
     /// Make the current discovery's children durable: a scope demand, bound
     /// to its namespace, for every discovered scope neither outstanding nor
     /// repaired. A no-op without an account demand or a bound gate.

@@ -862,11 +862,12 @@ impl Writer {
             } => {
                 let _ = done.send(self.prepare_selection_resets(attempt, scopes).await);
             }
-            WriterRequest::BeginTopologyTransition { transition, done } => {
-                if let Some(delivery) = self.coverage.bound_delivery() {
-                    delivery.begin_topology_transition(transition);
-                }
-                let _ = done.send(());
+            WriterRequest::PrepareTopology {
+                transition,
+                listed,
+                done,
+            } => {
+                let _ = done.send(self.prepare_topology(transition, &listed).await);
             }
             WriterRequest::ActivateTopology { done } => {
                 let _ = done.send(self.activate_topology().await);

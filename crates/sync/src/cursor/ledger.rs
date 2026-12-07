@@ -987,6 +987,10 @@ pub struct DebtLedger {
     rebaseline_repaired: Vec<(CursorScope, bifrost_types::NamespaceId)>,
     /// Undo records in staging order, durable even if an abort never runs.
     pub(crate) staged_rebaselines: Vec<StagedRebaseline>,
+    /// Keys a topology marker may have listed with a namespace binding.
+    /// Kept independently of reconciliation debt because the consumer's
+    /// projection outlives both the demand and the delivery gate.
+    pub(crate) topology_listed: Vec<CursorScope>,
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -1331,6 +1335,7 @@ impl DebtLedger {
             rebaseline_demands: Vec::new(),
             rebaseline_repaired: Vec::new(),
             staged_rebaselines: Vec::new(),
+            topology_listed: Vec::new(),
         }
     }
 
@@ -1572,6 +1577,7 @@ impl DebtLedger {
             && self.rebaseline_demands.is_empty()
             && self.rebaseline_repaired.is_empty()
             && self.staged_rebaselines.is_empty()
+            && self.topology_listed.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {

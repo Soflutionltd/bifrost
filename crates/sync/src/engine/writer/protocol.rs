@@ -349,14 +349,15 @@ pub(crate) enum WriterRequest {
         scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
         done: oneshot::Sender<Result<(), Error>>,
     },
-    /// Open a topology transition in a writer turn, so every topology
-    /// acknowledgement already queued here is written before a reattach
-    /// stages against a discovery that may replace its evidence. The caller
-    /// mints `transition` and arms its abort before sending, so a cancelled
-    /// request cannot leave a transition nobody ends.
-    BeginTopologyTransition {
-        transition: u64,
-        done: oneshot::Sender<()>,
+    /// Persist namespace-bound keys before a marker lists them. At attach,
+    /// return the historical keys the new discovery must keep barred.
+    /// For a cut or cutover, open its transition in the same writer turn,
+    /// after earlier acknowledgements. The caller arms the transition's
+    /// abort before sending.
+    PrepareTopology {
+        transition: Option<u64>,
+        listed: Vec<CursorScope>,
+        done: oneshot::Sender<Result<Vec<CursorScope>, Error>>,
     },
     /// Make the current discovery's children durable
     /// (`DebtLedger::activate_topology_evidence`).
@@ -690,9 +691,7 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("PrepareSelectionResets")
                 .field("scopes", scopes)
                 .finish(),
-            Self::BeginTopologyTransition { .. } => {
-                f.debug_struct("BeginTopologyTransition").finish()
-            }
+            Self::PrepareTopology { .. } => f.debug_struct("PrepareTopology").finish(),
             Self::ActivateTopology { .. } => f.debug_struct("ActivateTopology").finish(),
             Self::AckTopology { token, verdict, .. } => f
                 .debug_struct("AckTopology")
@@ -859,10 +858,8 @@ impl WriterRequest {
             WriterRequest::ReevaluateRebaseline { done } => {
                 let _ = done.send(Err(error));
             }
-            // A writer without its ledger writes no acknowledgement, so
-            // nothing needs ordering against the transition.
-            WriterRequest::BeginTopologyTransition { done, .. } => {
-                let _ = done.send(());
+            WriterRequest::PrepareTopology { done, .. } => {
+                let _ = done.send(Err(error));
             }
             WriterRequest::DiscardBackfillProgress { done, .. } => {
                 let _ = done.send(Err(error));
