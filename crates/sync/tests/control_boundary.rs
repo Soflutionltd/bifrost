@@ -69,7 +69,7 @@ async fn idle_checkpoint_request_returns_the_latest_durable_checkpoint() {
     let h = make_control();
     // A checkpoint lands (consumer acked some earlier batch) ...
     h.control
-        .record_checkpoint(sample_checkpoint(b"stale"))
+        .record_checkpoint(sample_checkpoint(b"stale"), None)
         .await;
     // ... then the consumer asks for a safe boundary while nothing is
     // active. The already-durable checkpoint is the honest snapshot.
@@ -96,7 +96,7 @@ async fn pause_with_no_checkpoint_traffic_returns_none() {
 async fn checkpoint_now_returns_a_previously_recorded_checkpoint() {
     let h = make_control();
     h.control
-        .record_checkpoint(sample_checkpoint(b"fresh"))
+        .record_checkpoint(sample_checkpoint(b"fresh"), None)
         .await;
     let checkpoint = h
         .control
@@ -120,7 +120,9 @@ async fn checkpoint_now_restores_a_pre_existing_pause() {
     let recorder = h.control.clone();
     let (result, ()) = tokio::join!(h.control.checkpoint_now(), async move {
         tokio::task::yield_now().await;
-        recorder.record_checkpoint(sample_checkpoint(b"cp")).await;
+        recorder
+            .record_checkpoint(sample_checkpoint(b"cp"), None)
+            .await;
     });
     assert!(result.is_ok());
     assert_eq!(
@@ -138,7 +140,9 @@ async fn checkpoint_now_does_not_clobber_a_concurrent_pause() {
     let (result, ()) = tokio::join!(h.control.checkpoint_now(), async move {
         tokio::task::yield_now().await;
         boundary.set(BoundaryRequest::Pause);
-        recorder.record_checkpoint(sample_checkpoint(b"cp")).await;
+        recorder
+            .record_checkpoint(sample_checkpoint(b"cp"), None)
+            .await;
     });
     assert!(result.is_ok());
     assert_eq!(
@@ -163,7 +167,9 @@ async fn control_calls_never_resurrect_a_stopping_account() {
     let recorder = h.control.clone();
     let (result, ()) = tokio::join!(h.control.checkpoint_now(), async move {
         tokio::task::yield_now().await;
-        recorder.record_checkpoint(sample_checkpoint(b"cp")).await;
+        recorder
+            .record_checkpoint(sample_checkpoint(b"cp"), None)
+            .await;
     });
     // A stopped control is closed: the request is refused as detached rather
     // than certified by a final flush the consumer can no longer rely on.
@@ -181,7 +187,9 @@ async fn pause_leaves_the_boundary_paused_after_resolving() {
     let recorder = h.control.clone();
     let (result, ()) = tokio::join!(h.control.pause(), async move {
         tokio::task::yield_now().await;
-        recorder.record_checkpoint(sample_checkpoint(b"cp")).await;
+        recorder
+            .record_checkpoint(sample_checkpoint(b"cp"), None)
+            .await;
     });
     assert!(result.is_ok());
     assert_eq!(h.boundary.snapshot(), BoundaryRequest::Pause);
@@ -213,7 +221,9 @@ async fn priority_and_bandwidth_snapshots_reflect_control_calls() {
 #[tokio::test]
 async fn sequential_idle_checkpoint_requests_share_the_latest_snapshot() {
     let h = make_control();
-    h.control.record_checkpoint(sample_checkpoint(b"one")).await;
+    h.control
+        .record_checkpoint(sample_checkpoint(b"one"), None)
+        .await;
     let first = h.control.checkpoint_now().await.expect("first request");
     let second = h.control.checkpoint_now().await.expect("second request");
     assert_eq!(first, second);

@@ -542,6 +542,9 @@ pub(super) async fn persist_ack_request(
     // a re-walk of a folder the consumer fully persisted. Only an
     // acknowledgement submitted after the departure can be a successor's that
     // stands past a prefix the departed receiver held.
+    let covered = stored_row_covers(account_id, store, ledger, provisional, coverage, req)
+        .await
+        .map_err(AckFailure::Store)?;
     let Some(lookup) = coverage.claim_checkpoint_unless_void(
         req.publication.clone(),
         &req.checkpoint,
@@ -564,6 +567,13 @@ pub(super) async fn persist_ack_request(
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
     };
     let lane_generation = req.publication.1.claim.lane_generation;
+    // The stored row IS this position: the atomic row-and-ledger write of an
+    // earlier attempt landed and its reply was lost. Settled before any of
+    // the receipt's evidence is ingested again, which could reopen debt a
+    // repair has discharged since; answered durable, nothing written.
+    if covered == Some(StoredCover::Exact) {
+        return Ok(AckPersistOutcome::AlreadyPersisted);
+    }
     let mut candidate = ledger.stage();
     match lookup {
         ClaimLookup::Apply(claim) => {
@@ -864,6 +874,22 @@ pub(super) async fn persist_ack_request(
         matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row))
             .then_some(generation);
 
+    // A deeper position of the same chain is already the stored row: this is
+    // a retry of an older acknowledgement whose reply was lost after a newer
+    // one committed. Writing it would rewind the scope, and on a
+    // snapshot-diff provider an object created between the two positions and
+    // deleted on the server later is then in neither snapshot. Its row
+    // already covers this position, so no row is written; the receipt's
+    // evidence, which may never have landed, is committed with the ledger
+    // alone, and the consumer is told durable, which it is.
+    if covered == Some(StoredCover::Deeper) {
+        persist_ledger_only(account_id, store, &candidate)
+            .await
+            .map_err(AckFailure::Store)?;
+        candidate.commit(ledger);
+        return Ok(AckPersistOutcome::AlreadyPersisted);
+    }
+
     // A live position that has a place in its row ancestry is written under
     // it (`cursor::chain`), so a successor's saved receipt can tell after a
     // restart that it descends from this row.
@@ -886,4 +912,65 @@ pub(super) async fn persist_ack_request(
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
     Ok(AckPersistOutcome::Committed(completion_generation))
+}
+
+/// How the stored change row stands to an acknowledgement's chain position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredCover {
+    /// The stored row is this position.
+    Exact,
+    /// The stored row is a deeper position of the same chain.
+    Deeper,
+}
+
+/// Whether the stored change row already covers this acknowledgement, read
+/// before its claim is looked up.
+///
+/// Asked for every chain-bearing change acknowledgement this ledger minted,
+/// not only for receipt fallbacks: an in-memory token retried after a lost
+/// reply can resolve its own claim again (`ClaimLookup::Apply`), so the lookup
+/// arm cannot tell a first attempt from a retry. The row tag is evidence only
+/// where nothing can still remove the row: no provisional row (an abort can
+/// still delete a birth-marked one) and no owed change-lane purge or
+/// retirement (that row is condemned, and its settle comes first). A tag of
+/// another chain orders nothing: a retry of a position from before a rootless
+/// chain restart (one stepping past changes no receiver took) is still
+/// written as before. A store failure fails the acknowledgement, as any
+/// failed write does.
+async fn stored_row_covers(
+    account_id: &AccountId,
+    store: &Arc<super::FencedStore>,
+    ledger: &crate::cursor::DebtLedger,
+    provisional: &ProvisionalMap,
+    coverage: &PendingCoverage,
+    req: &AckRequest,
+) -> Result<Option<StoredCover>, Error> {
+    let (Checkpoint::Change(_), Some(chain), Some(generation)) = (
+        &req.checkpoint,
+        req.publication.1.chain,
+        req.publication.1.claim.lane_generation,
+    ) else {
+        return Ok(None);
+    };
+    if !coverage.minted_here(&req.publication)
+        || provisional.contains_key(&req.scope)
+        || ledger
+            .owed_retirement(&req.scope, PurgeLane::Change)
+            .is_some()
+        || ledger.purge_owed(&req.scope, PurgeLane::Change)
+    {
+        return Ok(None);
+    }
+    let stored = store.read_change_metadata(account_id, &req.scope).await?;
+    let Some(tag) = stored.tag.filter(|_| stored.present) else {
+        return Ok(None);
+    };
+    if stored.generation != generation || tag.epoch != chain.tag.epoch {
+        return Ok(None);
+    }
+    Ok(match tag.sequence.cmp(&chain.tag.sequence) {
+        std::cmp::Ordering::Equal => Some(StoredCover::Exact),
+        std::cmp::Ordering::Greater => Some(StoredCover::Deeper),
+        std::cmp::Ordering::Less => None,
+    })
 }

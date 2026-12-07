@@ -184,13 +184,17 @@ impl SyncEngine {
     ///
     /// Answers the control and the tokens this attach did not settle: change
     /// tokens of a scope it did not establish (not discovered this time, or
-    /// held back by a purge the store refuses). The consumer keeps those and
-    /// hands them again at the next attach; every other token handed in is
-    /// settled, adopted or acknowledged, and is dropped (one not adopted now
-    /// can never be later, and `SyncEngine::ack` answers a prior
-    /// attachment's receipt `Withheld`). A store failure while adopting or
-    /// acknowledging fails the attach; the consumer keeps every token and
-    /// retries.
+    /// held back by a purge the store refuses) that a later attach could
+    /// still adopt, judged against the scope's row as it stands: of its lane
+    /// generation, and reachable from its position directly or through
+    /// another such token. The consumer keeps those and hands them again at
+    /// the next attach; every other token handed in is settled, adopted or
+    /// acknowledged, and is dropped (one not adopted now can never be later,
+    /// and `SyncEngine::ack` answers a prior attachment's receipt
+    /// `Withheld`). A row that owes a purge is no ancestor, so a token of a
+    /// purge-blocked scope is not handed back. A store failure while
+    /// adopting, sorting or acknowledging fails the attach; the consumer
+    /// keeps every token and retries.
     ///
     /// A process that dies between the consumer's commit and the engine's
     /// acknowledgement leaves the durable cursor behind what the consumer
@@ -645,21 +649,29 @@ impl SyncEngine {
         // attach succeeded with that debt unrecorded.
         //
         // A change token of a scope this attach did not establish (not
-        // discovered this time, or held back by a refused purge) is
-        // acknowledged too, for its debt, but handed back unsettled: the
-        // scope's row has not moved, so a later attach can still adopt it.
+        // discovered this time, or held back by a refused purge) is sorted
+        // against its scope's row first, writing nothing
+        // (`Writer::classify_saved`). One a later attach could still adopt is
+        // acknowledged too, for its debt, and handed back unsettled; one the
+        // stored row already covers is settled as adoption settles it, with
+        // nothing replayed; every other one can never be adopted (a retired
+        // lane generation, a condemned or absent row, no path from the row) and
+        // is acknowledged and dropped like any token. Without the sort a token
+        // of a retired generation came back at every attach while its scope
+        // stayed absent, replaying its debt and writing the ledger each time.
+        // A store failure fails the attach, as adoption's does.
+        let mut kept: Vec<crate::cursor::AckToken> = Vec::new();
+        for (scope, receipts) in saved_by_scope {
+            let verdict = writer.classify_saved(scope, receipts).await?;
+            adopted.extend(verdict.covered);
+            kept.extend(verdict.keep);
+        }
         let mut unsettled = Vec::new();
         for token in saved {
             if adopted.contains(&token) {
                 continue;
             }
-            // Only a token adoption could ever take: one with a chain
-            // position, that this account's writer accepts.
-            let keep = token.1.chain.is_some()
-                && matches!(token.checkpoint(),
-                    Some(bifrost_types::Checkpoint::Change(cursor))
-                        if saved_by_scope.contains_key(&cursor.scope));
-            let held = keep.then(|| token.clone());
+            let held = kept.contains(&token).then(|| token.clone());
             match writer.ack(token).await {
                 Ok(_) => unsettled.extend(held),
                 Err(error @ (Error::AckStore(_) | Error::ShuttingDown)) => return Err(error),

@@ -187,16 +187,30 @@ pub(crate) async fn drive_changes_stream_admitted(
             actual: cursor.scope,
         });
     }
-    let registered = cursors
-        .snapshot_registered(&scope)
-        .filter(|entry| entry.cursor == cursor);
+    // Lane authority (the lane generation, and with it the chain position) is
+    // taken with the drive's input: the entry its lease captured, never one
+    // looked up again by cursor bytes. A byte-equal lookup could lend a
+    // replacement entry's generation to the old cursor and chain. The one
+    // registry snapshot below only confirms the leased entry is still the
+    // registered one, whole: a replaced entry, even with equal bytes, leaves
+    // the drive with no authority, as a byte mismatch always did. A
+    // replacement landing after this snapshot is invisible here, as it was to
+    // the lookup this replaced; a per-publication fence for it is open work.
+    //
+    // The cfg(test) door has no lease, and only it falls back to the
+    // byte-equal lookup; it never carries a chain position.
+    let current = cursors.snapshot_registered(&scope);
+    let registered = match &leased {
+        Some(entry) => current
+            .filter(|current| current == entry && entry.cursor == cursor)
+            .map(|_| entry.clone()),
+        None => current.filter(|entry| entry.cursor == cursor),
+    };
     let from_registry = registered.is_some();
-    let lane_generation = registered.and_then(|entry| entry.lane_generation);
-    // The position the next publication extends. Only from the entry the lease
-    // captured: a position is never inferred from a byte-equal registry
-    // lookup.
+    let lane_generation = registered.as_ref().and_then(|entry| entry.lane_generation);
+    // The position the next publication extends, from the leased entry only.
     let mut position = leased
-        .filter(|entry| entry.cursor == cursor && lane_generation.is_some())
+        .filter(|_| from_registry && lane_generation.is_some())
         .and_then(|entry| entry.chain);
     // A deferred turn returns before the establishment-window check below, on
     // purpose: a scope whose window was voided is restarted by its first

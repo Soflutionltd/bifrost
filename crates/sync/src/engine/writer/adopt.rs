@@ -38,10 +38,173 @@ impl Writer {
     pub(super) async fn adopt_saved(
         &mut self,
         scope: &CursorScope,
-        mut receipts: Vec<crate::cursor::AckToken>,
+        receipts: Vec<crate::cursor::AckToken>,
     ) -> Result<Vec<crate::cursor::AckToken>, Error> {
         let mut adopted = Vec::new();
-        // Admission that does not depend on the stored row: decided once.
+        let mut admitted = self.admit_saved(scope, receipts).await?;
+        loop {
+            if self.row_condemned(scope) {
+                break;
+            }
+            let stored = self
+                .store
+                .read_change_metadata(&self.account_id, scope)
+                .await?;
+            let Some(tag) = stored.tag.filter(|_| stored.present) else {
+                break;
+            };
+            let current = |request: &AckRequest| {
+                request.publication.1.claim.lane_generation == Some(stored.generation)
+            };
+            // A receipt whose position IS the stored row was already made
+            // durable (its acknowledgement landed and the reply was lost):
+            // settled, with nothing written and no debt replayed, or its
+            // replay could reopen debt that acknowledgement discharged.
+            let mut index = 0;
+            while index < admitted.len() {
+                if current(&admitted[index]) && covered_by(&admitted[index], tag) {
+                    adopted.push(admitted.swap_remove(index).publication);
+                } else {
+                    index += 1;
+                }
+            }
+            let candidates: Vec<usize> = admitted
+                .iter()
+                .enumerate()
+                .filter(|(_, request)| {
+                    current(request)
+                        && request
+                            .publication
+                            .1
+                            .chain
+                            .is_some_and(|chain| chain.descends_from(tag))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let chains: HashSet<u64> = candidates
+                .iter()
+                .filter_map(|&index| admitted[index].publication.1.chain)
+                .map(|chain| chain.tag.epoch)
+                .collect();
+            if chains.len() > 1 {
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?self.account_id,
+                    scope = ?scope,
+                    "saved acknowledgements name more than one branch from the stored \
+                     position; none is adopted"
+                );
+                break;
+            }
+            let Some(&deepest) = candidates.iter().max_by_key(|&&index| {
+                admitted[index]
+                    .publication
+                    .1
+                    .chain
+                    .map_or(0, crate::cursor::ChainPosition::depth)
+            }) else {
+                break;
+            };
+            let request = admitted.swap_remove(deepest);
+            if !self.adopt_one(scope, &request, stored.generation).await? {
+                continue;
+            }
+            adopted.push(request.publication);
+        }
+        Ok(adopted)
+    }
+
+    /// Sort the saved change receipts of a scope this attach did not
+    /// establish, with no side effect: which a later attach could still adopt,
+    /// and which the stored row already covers.
+    ///
+    /// The scope has no producer, so its row moves only by deletion, purge or
+    /// reset, each of which leaves a receipt less adoptable, never more; a
+    /// receipt kept now that becomes unadoptable is dropped at the attach
+    /// that finds it so. Kept: receipts admitted as `adopt_saved` admits them
+    /// that are reachable from the stored row at its generation, directly or
+    /// through other kept receipts (a later adoption re-reads the row after
+    /// each write, so a receipt rooted at another saved receipt's position is
+    /// a bridge, not a stranger). Competing reachable branches are all kept;
+    /// the adopting attach refuses them as it refuses any. Covered: admitted
+    /// receipts at or shallower than the stored row on its own chain, settled
+    /// as adoption settles them, with nothing replayed. Nothing is kept or
+    /// covered while the row is absent, untagged or condemned by an owed
+    /// purge or retirement: nothing can descend from a row whose removal is
+    /// owed. A token of a retired lane generation (a lane retirement, or the
+    /// account-wide schema reset) fails the generation test and is not kept,
+    /// so it is not handed back, its debt replayed, at every later attach.
+    pub(super) async fn classify_saved(
+        &mut self,
+        scope: &CursorScope,
+        receipts: Vec<crate::cursor::AckToken>,
+    ) -> Result<SavedClassification, Error> {
+        let mut verdict = SavedClassification::default();
+        let admitted = self.admit_saved(scope, receipts).await?;
+        if self.row_condemned(scope) {
+            return Ok(verdict);
+        }
+        let stored = self
+            .store
+            .read_change_metadata(&self.account_id, scope)
+            .await?;
+        let Some(tag) = stored.tag.filter(|_| stored.present) else {
+            return Ok(verdict);
+        };
+        let (current, _): (Vec<AckRequest>, Vec<AckRequest>) =
+            admitted.into_iter().partition(|request| {
+                request.publication.1.claim.lane_generation == Some(stored.generation)
+            });
+        let (covered, mut pending): (Vec<AckRequest>, Vec<AckRequest>) = current
+            .into_iter()
+            .partition(|request| covered_by(request, tag));
+        verdict.covered = covered
+            .into_iter()
+            .map(|request| request.publication)
+            .collect();
+        let mut reached = vec![tag];
+        loop {
+            let (bridged, rest): (Vec<AckRequest>, Vec<AckRequest>) =
+                pending.into_iter().partition(|request| {
+                    request
+                        .publication
+                        .1
+                        .chain
+                        .is_some_and(|chain| reached.iter().any(|&from| chain.descends_from(from)))
+                });
+            pending = rest;
+            if bridged.is_empty() {
+                break;
+            }
+            for request in bridged {
+                reached.extend(request.publication.1.chain.map(|chain| chain.tag));
+                verdict.keep.push(request.publication);
+            }
+        }
+        Ok(verdict)
+    }
+
+    /// Whether `scope`'s change row is condemned: an owed change-lane
+    /// retirement or purge, or a provisional row an abort can still remove.
+    /// A row whose removal is owed is no ancestor.
+    fn row_condemned(&self, scope: &CursorScope) -> bool {
+        let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
+        ledger.owed_retirement(scope, PurgeLane::Change).is_some()
+            || ledger.purge_owed(scope, PurgeLane::Change)
+            || self.provisional.rows.contains_key(scope)
+    }
+
+    /// Admission of saved receipts that does not depend on the stored row: a
+    /// change receipt of this scope and account that this ledger did not mint
+    /// (a receipt this attachment minted is acknowledged the ordinary way),
+    /// with a chain position, bound to its own checkpoint, of the scope's
+    /// current lineage. A lineage the store could not read fails, never a
+    /// verdict, or a transient read would cost the token for good.
+    async fn admit_saved(
+        &mut self,
+        scope: &CursorScope,
+        mut receipts: Vec<crate::cursor::AckToken>,
+    ) -> Result<Vec<AckRequest>, Error> {
         let mut admitted = Vec::new();
         for receipt in receipts.drain(..) {
             let Some(Checkpoint::Change(cursor)) = receipt.checkpoint().cloned() else {
@@ -82,86 +245,7 @@ impl Writer {
             }
             admitted.push(request);
         }
-        loop {
-            let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
-            if ledger.owed_retirement(scope, PurgeLane::Change).is_some()
-                || ledger.purge_owed(scope, PurgeLane::Change)
-                || self.provisional.rows.contains_key(scope)
-            {
-                break;
-            }
-            let stored = self
-                .store
-                .read_change_metadata(&self.account_id, scope)
-                .await?;
-            let Some(tag) = stored.tag.filter(|_| stored.present) else {
-                break;
-            };
-            let current = |request: &AckRequest| {
-                request.publication.1.claim.lane_generation == Some(stored.generation)
-            };
-            // A receipt whose position IS the stored row was already made
-            // durable (its acknowledgement landed and the reply was lost):
-            // settled, with nothing written and no debt replayed, or its
-            // replay could reopen debt that acknowledgement discharged.
-            let mut index = 0;
-            while index < admitted.len() {
-                // The stored row's own position, or a shallower one of its
-                // chain, which the stored row already covers.
-                if current(&admitted[index])
-                    && admitted[index].publication.1.chain.is_some_and(|chain| {
-                        chain.tag.epoch == tag.epoch && chain.tag.sequence <= tag.sequence
-                    })
-                {
-                    adopted.push(admitted.swap_remove(index).publication);
-                } else {
-                    index += 1;
-                }
-            }
-            let candidates: Vec<usize> = admitted
-                .iter()
-                .enumerate()
-                .filter(|(_, request)| {
-                    request.publication.1.claim.lane_generation == Some(stored.generation)
-                        && request
-                            .publication
-                            .1
-                            .chain
-                            .is_some_and(|chain| chain.descends_from(tag))
-                })
-                .map(|(index, _)| index)
-                .collect();
-            let chains: HashSet<u64> = candidates
-                .iter()
-                .filter_map(|&index| admitted[index].publication.1.chain)
-                .map(|chain| chain.tag.epoch)
-                .collect();
-            if chains.len() > 1 {
-                tracing::warn!(
-                    target: "bifrost.sync.changes",
-                    account = ?self.account_id,
-                    scope = ?scope,
-                    "saved acknowledgements name more than one branch from the stored \
-                     position; none is adopted"
-                );
-                break;
-            }
-            let Some(&deepest) = candidates.iter().max_by_key(|&&index| {
-                admitted[index]
-                    .publication
-                    .1
-                    .chain
-                    .map_or(0, crate::cursor::ChainPosition::depth)
-            }) else {
-                break;
-            };
-            let request = admitted.swap_remove(deepest);
-            if !self.adopt_one(scope, &request, stored.generation).await? {
-                continue;
-            }
-            adopted.push(request.publication);
-        }
-        Ok(adopted)
+        Ok(admitted)
     }
 
     /// Write one eligible receipt's position under its chain tag, with the
@@ -235,4 +319,25 @@ impl Writer {
         self.control.announce_durable(request.checkpoint.clone());
         Ok(true)
     }
+}
+
+/// The stored row tagged `tag` already covers this receipt: it is the
+/// receipt's own position, or a deeper one of the receipt's chain.
+fn covered_by(request: &AckRequest, tag: crate::RowTag) -> bool {
+    request
+        .publication
+        .1
+        .chain
+        .is_some_and(|chain| chain.tag.epoch == tag.epoch && chain.tag.sequence <= tag.sequence)
+}
+
+/// `Writer::classify_saved`'s answer for one scope. A receipt in neither list
+/// can never be adopted: it is acknowledged the ordinary way, for its debt,
+/// and dropped.
+#[derive(Debug, Default)]
+pub(crate) struct SavedClassification {
+    /// A later attach could still adopt these: handed back unsettled.
+    pub(crate) keep: Vec<crate::cursor::AckToken>,
+    /// The stored row already covers these: settled, nothing replayed.
+    pub(crate) covered: Vec<crate::cursor::AckToken>,
 }

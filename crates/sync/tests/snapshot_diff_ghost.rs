@@ -544,6 +544,54 @@ async fn a_token_of_an_undiscovered_scope_is_handed_back_unsettled() {
     );
 }
 
+/// A token of an undiscovered scope whose row a reset has since cleared can
+/// never be adopted, so it is not handed back: it would otherwise come back at
+/// every attach while the scope stays absent, its debt replayed each time.
+/// Bites: handed back whenever it carries a chain position, it is.
+#[tokio::test(start_paused = true)]
+async fn a_token_of_a_cleared_row_is_not_handed_back() {
+    let mut world = World::new();
+    world.process(Handoff::Nothing, &["x"], 0, false).await;
+    let fence = world
+        .store
+        .inner
+        .claim_attachment(&world.account_id)
+        .await
+        .expect("claim");
+    let ledger = world
+        .store
+        .inner
+        .get_ledger(&world.account_id)
+        .await
+        .expect("ledger");
+    world
+        .store
+        .inner
+        .clear_account_checkpoints(&world.account_id, fence, ledger)
+        .await
+        .expect("account-wide clear");
+    let engine = world.engine();
+    let ready = Arc::new(AtomicBool::new(false));
+    let elsewhere = CursorScope::Type(bifrost_types::ObjectType::Contact);
+    let factory: Arc<dyn AccountFactory> = Arc::new(common::StubFactory::queue(vec![Arc::new(
+        snapshot_stub(&elsewhere, Arc::clone(&world.server), Arc::clone(&ready)),
+    )]));
+    let saved = world.saved(Handoff::All);
+    assert!(!saved.is_empty());
+    let (_, unsettled) = engine
+        .attach_resuming(world.account_id.clone(), factory, saved)
+        .await
+        .expect("attach succeeds");
+    assert!(
+        unsettled.is_empty(),
+        "a token of a cleared row was handed back"
+    );
+    engine
+        .detach(&world.account_id)
+        .await
+        .expect("detach succeeds");
+}
+
 /// The plain attach door keeps today's answer: with no token handed back the
 /// engine has nothing to order the lost position by, and the ghost stays.
 /// Pinned so a change that starts adopting positions from somewhere else is

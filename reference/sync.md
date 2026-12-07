@@ -1980,8 +1980,20 @@ received (which ends its chain, below) or on a branch an earlier one does not
 share, and then only the earlier one recovers its position. It answers the
 control and the tokens it did not settle: change tokens of a scope this attach
 did not establish (not discovered this time, or held back by a purge the store
-refuses), whose row has not moved; the consumer keeps those for the next
-attach. Every other token handed in is settled, adopted or acknowledged, and
+refuses) that a later attach could still adopt; the consumer keeps those for
+the next attach. The writer sorts them against the scope's row without writing
+(`Writer::classify_saved`): kept are tokens admitted as adoption admits them,
+of the row's lane generation, reachable from the row's position directly or
+through another kept token (a later adoption re-reads the row after each write,
+so such a token is a bridge); covered are tokens at or shallower than the row
+on its own chain, settled with nothing replayed. Nothing is kept for an absent
+or untagged row, or one condemned by an owed purge or retirement, so a token of
+a purge-blocked scope, or of a lane a retirement or the account-wide schema
+reset moved to a new generation, is acknowledged for its debt and dropped
+rather than handed back at every attach. The scope has no producer, so its row
+only moves in ways that make a token less adoptable. A store failure while
+sorting fails the attach. Every other token handed in is settled, adopted or
+acknowledged, and
 the consumer drops it: a token not adopted now can never be later (the stored
 row only moves forward on this attachment's own chains), and
 `SyncEngine::ack` answers a prior attachment's receipt `Withheld`.
@@ -2004,7 +2016,11 @@ ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
 - Each publication of a lease-holding live drive (the multiplexer poll and the
   push reconciler, through `CursorRegistry::with_drive_entry`) carries the
   next position of the chain of the entry the lease captured, and installs it.
-  A drive without a lease carries none (only tests build one). A batch of changes that reached no numbered receiver ends the chain:
+  A drive without a lease carries none (only tests build one). A drive's lane
+  authority (lane generation and chain) comes from that leased entry, never
+  from a registry lookup by cursor bytes; the drive keeps it only if the
+  registry still holds that exact entry when it starts, and a replacement
+  landing later is not yet fenced per publication. A batch of changes that reached no numbered receiver ends the chain:
   its installed entry starts a new rootless one, so no later receipt is
   adopted past changes no consumer committed (resuming from the older row
   offers them again). A checkpoint-free page of changes that reached nobody
@@ -4802,15 +4818,34 @@ one of them:
   and provisional promotion. The writer still releases the publication and
   answers `AckOutcome::Durable`. That answer certifies the store commit and
   the lane can already have retired by the time the answer arrives.
-  `record_checkpoint` is a value-identified form for standalone callers
-  that hold only a checkpoint. It publishes without lane authority.
+  `record_checkpoint(checkpoint, lane_generation)` is a value-identified
+  form for callers that hold only a checkpoint, and answers whether it
+  announced. A standalone control (never bound to a store) announces
+  unchecked. On a control an attachment owns it needs the lane authority a
+  writer announcement has: `None` is refused, and it announces only while
+  the retirement registry admits the lane and the store reports that lane
+  generation, under the registry lock. A retired or retiring lane, a store
+  that cannot answer and an ended attachment all refuse. Not closed, and
+  not closable by a value: a current-generation checkpoint older than one
+  committed since still announces over it, and the value release can match
+  another outstanding broadcast with an equal checkpoint; an attached
+  consumer holding the token acknowledges instead.
 - `release_acknowledged`, when `persist_ack_request` answers
   `AlreadyPersisted`: the lane's watermark already covers this
   publication under the same lane generation. An earlier acknowledgement
   wrote it or acknowledged a later publication that superseded it. The
   writer checks that the generation is still current and has no owed
   retirement. It releases the entry without writing a row or changing
-  the snapshot.
+  the snapshot. The same answer covers a change acknowledgement with a
+  chain position whose stored row, read before the claim lookup, is that
+  position (an earlier attempt landed with its reply lost: nothing of the
+  receipt is ingested again) or a deeper one of the same chain (a retry of
+  an older acknowledgement after a newer one committed: no row is written,
+  which would rewind the scope, and the receipt's evidence is committed
+  with the ledger alone). The row counts only when nothing can still remove
+  it (no provisional row, no owed change-lane purge or retirement); a row of
+  another chain orders nothing, so a retry from before a rootless chain
+  restart still writes.
   The consumer sees `AckOutcome::Durable` for both this and
   `Committed`.
 - `retire_publication`, fired when the ack was processed but produced
@@ -6397,6 +6432,16 @@ serving requests and skips the drain and purge flush. Later callers receive
 `Error::ShuttingDown`. Uncommitted work is left for the successor to rediscover,
 as after a crash. Consumers should arrange one active owner per account and
 store.
+
+Within one process, claims of one account on one store allocation are
+admitted one at a time, in admission order (`FencedStore::claim`): an admitted
+claim runs in a detached task to the store's terminal reply even if its caller
+is dropped, and the next claim waits for it. So a standalone writer aborted
+mid-claim cannot land its claim after a successor's and fence the successor
+out, and a caller dropped while still queued issues no claim. Not covered: two
+handles reaching one backend through distinct store allocations, a runtime
+shut down with a claim in flight, and claims from other processes; those stay
+the one-active-owner rule above.
 
 A lane's identity is the pair of account reset generation and scope lane
 generation. Read both counters and the optional row in the same backend

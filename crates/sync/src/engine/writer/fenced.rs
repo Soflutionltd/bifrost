@@ -162,6 +162,11 @@ fn purge_marks(ledger: &DebtLedger) -> PurgeMarks {
         .collect()
 }
 
+/// Per (store allocation, account) admission for `FencedStore::claim`.
+type ClaimKey = (usize, AccountId);
+static CLAIM_ADMISSION: std::sync::LazyLock<Mutex<HashMap<ClaimKey, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 impl FencedStore {
     pub(crate) fn new(store: Arc<DynCheckpointStore>, fence: AttachmentFence) -> Self {
         Self {
@@ -174,11 +179,58 @@ impl FencedStore {
     }
 
     /// Claim `account` in `store` and hold the fence it returns.
+    ///
+    /// Claims of one account on one store allocation are admitted one at a
+    /// time, in admission order, and an admitted claim runs to the store's
+    /// terminal reply even if its caller is dropped: the store call runs in a
+    /// detached task that holds the admission until it answers. Without that,
+    /// a writer aborted mid-claim (the standalone `WriterHandle::spawn` door
+    /// claims inside its own task) could land its `claim_attachment` after a
+    /// successor's and advance the epoch past it, fencing the successor out.
+    /// A caller dropped while still queued issues no store call at all.
+    ///
+    /// The guarantee is in claim-admission order, not in the order callers
+    /// were spawned. Its limits: identity is the store's `Arc` allocation, so
+    /// two handles reaching one backend through distinct allocations are not
+    /// ordered against each other; a runtime shut down while a claim is in
+    /// flight drops the task with the backend call outstanding; and nothing
+    /// here orders claims across processes. Those stay the store contract's
+    /// one-active-owner-per-account rule (`reference/sync.md`).
     pub(crate) async fn claim(
         store: Arc<DynCheckpointStore>,
         account: &AccountId,
     ) -> Result<Self, Error> {
-        let fence = store.claim_attachment(account).await?;
+        let key = (Arc::as_ptr(&store).cast::<()>() as usize, account.clone());
+        let admission = Arc::clone(
+            CLAIM_ADMISSION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let admitted = admission.lock_owned().await;
+        let task = tokio::spawn({
+            let store = Arc::clone(&store);
+            let account = account.clone();
+            async move {
+                let fence = store.claim_attachment(&account).await;
+                drop(admitted);
+                let mut admissions = CLAIM_ADMISSION
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Only the map holds it: no claimant is queued or admitted.
+                if admissions
+                    .get(&key)
+                    .is_some_and(|entry| Arc::strong_count(entry) == 1)
+                {
+                    admissions.remove(&key);
+                }
+                fence
+            }
+        });
+        let fence = task.await.map_err(|error| {
+            Error::CheckpointStore(format!("the attachment claim task failed: {error}"))
+        })??;
         Ok(Self::new(store, fence))
     }
 

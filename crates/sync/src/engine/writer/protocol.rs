@@ -328,6 +328,14 @@ pub(crate) enum WriterRequest {
         receipts: Vec<crate::cursor::AckToken>,
         done: oneshot::Sender<Result<Vec<crate::cursor::AckToken>, Error>>,
     },
+    /// Sort the saved change receipts of a scope this attach did not
+    /// establish into those a later attach could adopt and those the stored
+    /// row already covers, writing nothing (`Writer::classify_saved`).
+    ClassifySaved {
+        scope: CursorScope,
+        receipts: Vec<crate::cursor::AckToken>,
+        done: oneshot::Sender<Result<super::adopt::SavedClassification, Error>>,
+    },
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
         cursor: ChangeCursor,
@@ -589,6 +597,13 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", scope)
                 .field("receipts", &receipts.len())
                 .finish(),
+            Self::ClassifySaved {
+                scope, receipts, ..
+            } => f
+                .debug_struct("ClassifySaved")
+                .field("scope", scope)
+                .field("receipts", &receipts.len())
+                .finish(),
             Self::IssueBackfillPermit { scope, .. } => f
                 .debug_struct("IssueBackfillPermit")
                 .field("scope", scope)
@@ -671,6 +686,9 @@ impl WriterRequest {
                 let _ = done.send(Err(error));
             }
             WriterRequest::AdoptSaved { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::ClassifySaved { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::BeginLineage { done, .. } => {

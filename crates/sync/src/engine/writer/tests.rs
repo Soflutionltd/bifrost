@@ -31,6 +31,14 @@ struct FlakyLedgerStore {
     stall_change_read: std::sync::atomic::AtomicBool,
     change_read_entered: tokio::sync::Notify,
     release_change_read: tokio::sync::Notify,
+    /// The next attachment claim waits for `release_claim` before reaching
+    /// the store; `claim_entered` is notified when it starts.
+    stall_claim: std::sync::atomic::AtomicBool,
+    claim_entered: tokio::sync::Notify,
+    release_claim: tokio::sync::Notify,
+    /// A stalled claim whose caller dropped it before it answered; a remote
+    /// store would still land it, which the test then does by hand.
+    claim_dropped: std::sync::atomic::AtomicBool,
 }
 
 impl CheckpointStore for FlakyLedgerStore {
@@ -99,7 +107,26 @@ impl CheckpointStore for FlakyLedgerStore {
                 + 'a,
         >,
     > {
-        self.inner.claim_attachment(account)
+        Box::pin(async move {
+            if self
+                .stall_claim
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                struct Armed<'a>(&'a std::sync::atomic::AtomicBool, bool);
+                impl Drop for Armed<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut armed = Armed(&self.claim_dropped, true);
+                self.claim_entered.notify_one();
+                self.release_claim.notified().await;
+                armed.1 = false;
+            }
+            self.inner.claim_attachment(account).await
+        })
     }
 
     fn get_scope_lineage<'a>(
@@ -479,6 +506,10 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         stall_change_read: std::sync::atomic::AtomicBool::new(false),
         change_read_entered: tokio::sync::Notify::new(),
         release_change_read: tokio::sync::Notify::new(),
+        stall_claim: std::sync::atomic::AtomicBool::new(false),
+        claim_entered: tokio::sync::Notify::new(),
+        release_claim: tokio::sync::Notify::new(),
+        claim_dropped: std::sync::atomic::AtomicBool::new(false),
     });
     let report = bifrost_types::InventoryCoverageReport::degraded(
         bifrost_types::CoverageDomain::full(email_scope()),
@@ -499,6 +530,52 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         .await
         .expect("seed debt");
     store
+}
+
+#[tokio::test]
+async fn a_standalone_writer_aborted_mid_claim_cannot_fence_its_successor() {
+    use std::sync::atomic::Ordering;
+
+    let account = AccountId("acct".into());
+    let store = seeded_store().await;
+    store.stall_claim.store(true, Ordering::SeqCst);
+    let control = || {
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _priority_view) =
+            tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+        SyncControl::new(account.clone(), boundary, priority, bandwidth)
+    };
+    let entered = store.claim_entered.notified();
+    let dyn_store = || -> Arc<crate::cursor::DynCheckpointStore> { Arc::clone(&store) as _ };
+    let (first, first_task) = WriterHandle::spawn(account.clone(), dyn_store(), control(), 1);
+    entered.await;
+    first_task.abort();
+    let _ = first_task.await;
+    drop(first);
+    let (second, second_task) = WriterHandle::spawn(account.clone(), dyn_store(), control(), 1);
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    // The aborted writer's claim answers now. Had its caller dropped it, a
+    // remote store would still land it, after the successor's.
+    store.release_claim.notify_one();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    if store.claim_dropped.load(Ordering::SeqCst) {
+        store
+            .inner
+            .claim_attachment(&account)
+            .await
+            .expect("the late claim lands");
+    }
+    second
+        .persist_established(change_cursor(b"next"))
+        .await
+        .expect("the successor still owns the account");
+    drop(second);
+    second_task.await.expect("writer drained");
 }
 
 #[tokio::test]
@@ -1754,6 +1831,147 @@ async fn a_stalled_ingress_invalidation_does_not_hold_its_caller() {
             .admit(&scope, &[PurgeLane::Change]),
         Err(Error::LaneRetirementPending)
     ));
+}
+
+/// On a control bound to an attachment's store, the value-only
+/// `record_checkpoint` announces only with the lane authority the writer
+/// needs: a lane generation the store still holds, and no retirement pending.
+/// Bites: the ungated form announces every one of these.
+#[tokio::test(start_paused = true)]
+async fn a_bound_record_checkpoint_announces_only_with_lane_authority() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    store
+        .stall_invalidations
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let backend: Arc<DynCheckpointStore> = Arc::clone(&store) as _;
+    let fenced = Arc::new(FencedStore::claim(backend, &account).await.expect("claim"));
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    control.bind_retirement_store(&fenced);
+    let current = fenced
+        .read_change_metadata(&account, &scope)
+        .await
+        .expect("read the lane")
+        .generation;
+    let checkpoint = Checkpoint::Change(change_cursor(b"recorded"));
+    let announced = || control.durable_snapshot();
+    let retired = crate::LaneGeneration {
+        lane: current.lane + 1,
+        ..current
+    };
+
+    assert!(!control.record_checkpoint(checkpoint.clone(), None).await);
+    assert!(
+        !control
+            .record_checkpoint(checkpoint.clone(), Some(retired))
+            .await
+    );
+    assert_eq!(announced(), crate::DurableCheckpointSet::default());
+
+    assert!(
+        control
+            .record_checkpoint(checkpoint.clone(), Some(current))
+            .await
+    );
+    assert_eq!(
+        announced(),
+        crate::DurableCheckpointSet::new(vec![checkpoint.clone()])
+    );
+
+    let other = Checkpoint::Change(change_cursor(b"while-retiring"));
+    control
+        .retire_at_ingress(std::slice::from_ref(&scope), &[PurgeLane::Change])
+        .await
+        .expect("retirement registered");
+    assert!(!control.record_checkpoint(other, Some(current)).await);
+    // Registering the retirement forgot the lane's announced checkpoint, and
+    // the gated record announced nothing in its place.
+    assert_eq!(announced(), crate::DurableCheckpointSet::default());
+}
+
+/// Two acknowledgements of one chain both commit with lost replies, and the
+/// consumer retries the older: the stored deeper row covers it, so the retry
+/// is answered durable and writes nothing, and a retry of the newer one is
+/// settled as the row it already is. Bites: without the stored-row check the
+/// older retry writes its position back over the newer row.
+#[tokio::test]
+async fn a_retried_older_acknowledgement_does_not_rewind_its_chain() {
+    use std::sync::atomic::Ordering;
+
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    // The writer's ledger load binds the coverage ledger to the account.
+    writer.get_ledger().await.expect("ledger loads");
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let generation = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap()
+        .generation;
+    let first = crate::cursor::ChainPosition::start(None).next();
+    let publish = |bytes: &[u8], chain| {
+        control
+            .publish_live_checkpoint(
+                Checkpoint::Change(change_cursor(bytes)),
+                coverage.scope_fence(&scope),
+                &crate::cursor::coverage::LineageClaim::Announcing(None),
+                Some(generation),
+                Some(chain),
+            )
+            .expect("live publication")
+    };
+    let older = publish(b"older", first);
+    let newer = publish(b"newer", first.next());
+    for token in [&older, &newer] {
+        store.lose_transition_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            writer.ack(token.clone()).await,
+            Err(Error::AckStore(_))
+        ));
+    }
+    let stored = || async {
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .unwrap()
+    };
+    assert_eq!(stored().await, Some(change_cursor(b"newer")));
+
+    assert!(matches!(
+        writer.ack(older).await,
+        Ok(crate::AckOutcome::Durable)
+    ));
+    assert_eq!(
+        stored().await,
+        Some(change_cursor(b"newer")),
+        "the retried older acknowledgement rewound the row"
+    );
+    assert!(matches!(
+        writer.ack(newer).await,
+        Ok(crate::AckOutcome::Durable)
+    ));
+    assert_eq!(stored().await, Some(change_cursor(b"newer")));
+    drop(writer);
+    task.await.unwrap();
 }
 
 /// A retirement the store refused stays gated only until the store recovers:

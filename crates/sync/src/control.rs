@@ -376,7 +376,72 @@ impl SyncControl {
     /// path by design. An audit finding it unused has found the intended state,
     /// not dead code; it is published and so not removable. Same standing as
     /// [`crate::cursor::PendingCoverage::claim`].
-    pub async fn record_checkpoint(&self, checkpoint: Checkpoint) {
+    ///
+    /// Answers whether it announced. On a control an attachment owns (one the
+    /// engine bound to its checkpoint store) the value form carries lane
+    /// authority, as every writer announcement does: `lane_generation` names
+    /// the lane incarnation the checkpoint was written under, `None` is
+    /// refused (a position with no lane generation is never written or
+    /// announced by any writer), and the announcement happens only while the
+    /// lane is admitted by the retirement registry and the store reports that
+    /// generation for it, the admission held through the announcement.
+    /// A retired lane, one being retired, a store that cannot answer, or an
+    /// attachment that has ended refuses. What the gate does not close, and
+    /// the value form cannot: a checkpoint of the current generation older
+    /// than a newer one committed since still announces over it, and the
+    /// value release can match a different outstanding broadcast whose
+    /// checkpoint is equal. An attached consumer that holds the token should
+    /// acknowledge through `SyncEngine::ack` instead. A standalone control
+    /// (never bound to a store) has no lanes to retire and announces
+    /// unchecked, `lane_generation` ignored.
+    pub async fn record_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        lane_generation: Option<crate::LaneGeneration>,
+    ) -> bool {
+        let Some(bound) = self.inner.retirement_store.get() else {
+            self.announce_and_release(checkpoint);
+            return true;
+        };
+        let (Some(store), Some(expected)) = (bound.upgrade(), lane_generation) else {
+            return false;
+        };
+        let (scope, lane) = match &checkpoint {
+            Checkpoint::Change(cursor) => (cursor.scope.clone(), crate::PurgeLane::Change),
+            Checkpoint::Backfill(row) => (row.scope.clone(), crate::PurgeLane::Backfill),
+            _ => return false,
+        };
+        let retirements = self.lane_retirements();
+        let Ok(admission) = retirements.admit(&scope, &[lane]) else {
+            return false;
+        };
+        let current = match lane {
+            crate::PurgeLane::Change => store
+                .read_change_metadata(&self.inner.account, &scope)
+                .await
+                .map(|read| read.generation),
+            crate::PurgeLane::Backfill => store
+                .read_backfill_lane(&self.inner.account, &scope)
+                .await
+                .map(|read| read.generation),
+        };
+        if current.ok() != Some(expected) {
+            return false;
+        }
+        {
+            // Announced under the registry lock, as the writer announces.
+            let Ok(_admitted) = retirements.validate(&scope, &admission) else {
+                return false;
+            };
+            self.announce_durable(checkpoint.clone());
+        }
+        // Released after it, as the writer releases.
+        self.inner.publications.acknowledge_checkpoint(&checkpoint);
+        self.publish_boundary_progress();
+        true
+    }
+
+    fn announce_and_release(&self, checkpoint: Checkpoint) {
         let released = checkpoint.clone();
         self.announce_durable(checkpoint);
         self.inner.publications.acknowledge_checkpoint(&released);
@@ -1268,7 +1333,7 @@ mod tests {
             "quiescent workers are not safe while a consumer ack is outstanding"
         );
 
-        control.record_checkpoint(expected.clone()).await;
+        control.record_checkpoint(expected.clone(), None).await;
         assert_eq!(
             waiter.await.expect("waiter task").expect("pause"),
             durable(expected)
@@ -1305,7 +1370,7 @@ mod tests {
             "a newer broadcast on the same scope supersedes its predecessors"
         );
 
-        control.record_checkpoint(checkpoint(b"three")).await;
+        control.record_checkpoint(checkpoint(b"three"), None).await;
         assert_eq!(
             control.pause().await.expect("pause"),
             durable(checkpoint(b"three"))
@@ -1415,7 +1480,9 @@ mod tests {
     #[tokio::test]
     async fn a_failed_ack_retires_its_broadcast_without_advancing_the_snapshot() {
         let control = control();
-        control.record_checkpoint(checkpoint(b"durable")).await;
+        control
+            .record_checkpoint(checkpoint(b"durable"), None)
+            .await;
         let failed = control.expect_checkpoint(checkpoint(b"never-persisted"));
 
         control.retire_publication(failed);

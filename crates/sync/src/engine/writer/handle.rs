@@ -550,6 +550,21 @@ impl WriterHandle {
         .await?
     }
 
+    /// Sort the saved receipts of a scope this attach did not establish; see
+    /// `WriterRequest::ClassifySaved`. Attach only. Writes nothing.
+    pub(crate) async fn classify_saved(
+        &self,
+        scope: CursorScope,
+        receipts: Vec<crate::cursor::AckToken>,
+    ) -> Result<super::adopt::SavedClassification, Error> {
+        self.request(|done| WriterRequest::ClassifySaved {
+            scope,
+            receipts,
+            done,
+        })
+        .await?
+    }
+
     /// Persist a live establishment's cursor. `stamp` is the walk it was
     /// established under (see `EstablishedStamp`); `None` only at initial
     /// attach. Tests only: the engine writes under a chain position.

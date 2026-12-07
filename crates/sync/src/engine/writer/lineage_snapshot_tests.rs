@@ -148,7 +148,7 @@ async fn a_lineage_begin_drops_the_lanes_it_deletes_from_the_snapshot() {
         backfill_row(inbox.clone(), b"b"),
         foreign.clone(),
     ] {
-        h.control.record_checkpoint(checkpoint).await;
+        h.control.record_checkpoint(checkpoint, None).await;
     }
     assert_eq!(lanes(&h.control).len(), 4);
 

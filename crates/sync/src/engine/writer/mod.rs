@@ -86,7 +86,10 @@ pub(crate) async fn ack_writer(
     // Claimed before the first request is served, so nothing this writer does
     // runs without the fence. A store that refuses the claim leaves the writer
     // with no authority; dropping the inbox answers every caller
-    // `ShuttingDown`.
+    // `ShuttingDown`. Aborting this task mid-claim is safe: the claim itself
+    // runs detached and holds its account's claim admission until the store
+    // answers, so a successor's claim cannot be overtaken by it
+    // (`FencedStore::claim`).
     let store = match store.into() {
         WriterStore::Claimed(store) => store,
         WriterStore::Unclaimed(store) => match FencedStore::claim(store, &account_id).await {
@@ -712,6 +715,13 @@ impl Writer {
                 done,
             } => {
                 let _ = done.send(self.adopt_saved(&scope, receipts).await);
+            }
+            WriterRequest::ClassifySaved {
+                scope,
+                receipts,
+                done,
+            } => {
+                let _ = done.send(self.classify_saved(&scope, receipts).await);
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;

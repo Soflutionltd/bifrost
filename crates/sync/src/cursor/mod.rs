@@ -113,7 +113,7 @@ struct RegistryState {
     reach: ScopeShapes,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RegisteredCursor {
     pub(crate) cursor: ChangeCursor,
     pub(crate) lane_generation: Option<LaneGeneration>,

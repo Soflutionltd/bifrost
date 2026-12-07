@@ -169,7 +169,7 @@ async fn reset_paths_drop_the_lanes_they_delete_from_the_snapshot() {
     let page = Checkpoint::Backfill(backfill_row(&inbox, b"a"));
     let foreign = Checkpoint::Backfill(backfill_row(&other, b"p"));
     for checkpoint in [change, page.clone(), foreign.clone()] {
-        h.control.record_checkpoint(checkpoint).await;
+        h.control.record_checkpoint(checkpoint, None).await;
     }
 
     h.writer
