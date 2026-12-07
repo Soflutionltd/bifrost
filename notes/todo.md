@@ -208,16 +208,6 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **`reference/types.md` recurrence-key text predates the fixed-offset
-  fallback.** JMAP and CalDAV now write a zoneless offset start in UTC only
-  where the rule is proven to expand alike there, and otherwise on a
-  fixed-offset zone (`Etc/GMT-N`; CalDAV also a resource-local definition for
-  fractional offsets or clashes; JMAP refuses fractional offsets), with keys,
-  `UNTIL` and the start on one clock (reference/caldav.md, reference/jmap.md).
-  The shared recurrence-key documentation in `reference/types.md` still
-  describes the UTC-only writing and should say so. Left by the ZONELESS
-  chain, whose last link could not edit that file.
-
 - **Copying a CalDAV event with a resource-local fixed zone loses its zone
   definition.** Read-back carries `Bifrost-Fixed-N` and the resolved instant,
   but a fresh `EventCreate` from those fields has no source VTIMEZONE. The
@@ -557,24 +547,16 @@ by the yardstick, then build.
 
 ### New capability
 
-- **Observability residue (OBSERV, 2026-12-07).** Spans, events, trace
-  context and the `metrics` feature landed (reference/net.md Trace context and
-  Request telemetry, reference/sync.md Spans and metrics). Not built, each a
-  product decision: (a) queued mutations and other work handed to an engine
-  task do not carry the consumer's ambient `TraceContext` (it would need
-  capture into the operation envelope at submission); (b) a recording hook so
-  a consumer tracer creates bifrost's attempt spans and exports a real child
-  tree (today bifrost forwards the consumer context as a non-recording
-  intermediary); (d) no sync counter for
-  change batches published or backfill pages durably acknowledged: delivery
-  has many publish doors and a page published is not a page acknowledged, so a
-  correct count needs its own design; (e) IMAP and SMTP have no
-  per-connection span (the socket protocols send no trace header but their
-  sessions could still nest); (f) a consumer's `subscribe_push` and passthrough
-  doors run in the consumer's task, so provider work they spawn nests under
-  the consumer's span, not the account's. In flight as a chain: rulings
-  (including the corrected premise of (a)) and links in
-  `notes/OBSERV-design.md`; link 1, the streamed body end, landed.
+- **Observability residue (OBSERV, 2026-12-07).** Remaining chain work is
+  the per-Net recording hook for HTTP and the JMAP WebSocket upgrade (b),
+  sync publication and checkpoint decision counters plus the count of
+  durably acknowledged backfill pages (d), and IMAP and SMTP connection
+  telemetry (e). Rulings and links are in `notes/OBSERV-design.md`.
+
+- **Link webhook intake to coalesced push reconciliation.** Explore bounded
+  local tracing links from contributing webhook spans to a reconcile under
+  the attachment. The reconcile remains independent of consumer W3C header
+  propagation when multiple hints coalesce.
 
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
@@ -787,17 +769,22 @@ Narrow edge cases, audits with no known defect, and design work.
   on a successor. A bounded lock wait in the push controls alone is a valid
   smaller step if it distinguishes a timeout before the lock from one after
   provider deletes began.
-- **A failed Graph reopen leaves its replacement transport attached.**
-  `GraphAccountFactory::open` (`crates/graph/src/account/mod.rs`) calls
-  `GraphClient::attach_account` before the profile read, which replaces the
-  family's shared `AccountNet` (or retags an injected one) and detaches the
-  old registration. Any open that fails after that point (a profile 500,
-  discovery failure, or the new owner-mismatch refusal) returns `Err` while
-  the still-running previous account issues requests on the replaced
-  transport, priority reset to `Normal`. Deferring the attachment (a
-  provisional transport for the profile read) until open succeeds would
-  close it; it reshapes reattach ordering for every failure path.
-  (GRAPHCONC spar lateral.)
+- **A priority set during a reopen's cutover window never reaches the
+  replacement** (sync). Reattach applies controls to `next` before topology
+  discovery and publishes it later; a control the worker applies in between
+  loads `current` (the old account) and is not replayed at the swap
+  (`crates/sync/src/engine/reattach/transaction.rs`, the control worker in
+  `crates/sync/src/engine/attach.rs`). Every protocol that mints a transport
+  per open (JMAP, Google, and Graph since each open owns its fork) leaves the
+  successor at the earlier priority until the next control event. Fix in the
+  engine: re-read and apply the current controls to the successor at
+  publication.
+- **One injected Graph `AccountNet` opened under two engine ids moves its
+  registration between them** (graph). With `with_account_net` there is no
+  parent `Net`, so `GraphClient::open_transport` retags the template handle;
+  a seed used for A then B, followed by a reopen of A (even one that fails),
+  retags B's live registration back to A. Deciding whether an injected seed
+  binds to its first engine id and refuses another is a product ruling.
 
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
