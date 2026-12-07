@@ -604,6 +604,57 @@ async fn a_resumed_walk_proves_nothing() {
     }
 }
 
+/// A barrier on a resumed walk's first report still names the acknowledged
+/// prefix the walk was admitted from; a fresh walk's names nothing.
+///
+/// Ablation: starting fusion's walk from `InventoryWalk::default()` records
+/// `None` for the resumed walk too.
+#[tokio::test]
+async fn a_resumed_walks_first_barrier_records_its_resume_position() {
+    for resumed in [None, Some(cursor(b"G2"))] {
+        let (h, _) = Harness::seeded().await;
+        let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+        account.cursor_identity = Some(classify);
+        let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Request(
+            bifrost_types::RequestCause::Malformed {
+                detail: bifrost_types::DiagnosticText::support_only("barrier"),
+            },
+        ))
+        .try_build()
+        .expect("valid error");
+        let coverage = bifrost_types::InventoryCoverageReport::degraded(
+            bifrost_types::CoverageDomain::full(scope()),
+            vec![bifrost_types::InventoryObligation::Region {
+                key: bifrost_types::ObligationKey(b"blocked-page".to_vec()),
+                failure_label: "unidentifiable-value".into(),
+                error,
+                recovery: bifrost_types::RegionRecovery::barrier(),
+            }],
+        );
+        let mut completion = bifrost_types::InventoryCompletion::new(
+            Some(Checkpoint::Change(cursor(b"G3"))),
+            coverage,
+            bifrost_types::PartitionEnd::Exhausted,
+        );
+        completion.identity = Some(generation(G));
+        let walk: bifrost_types::AccountStream<InventoryEvent> = Box::pin(futures::stream::iter(
+            vec![InventoryEvent::Done(completion)],
+        ));
+        h.fusion()
+            .await
+            .run_stream_with(Some(&account), scope(), walk, resumed.as_ref())
+            .await
+            .expect("walk");
+        let ledger = h.writer.get_ledger().await.expect("ledger");
+        let barrier = ledger.barriers().next().expect("the barrier is recorded");
+        assert_eq!(
+            barrier.resume_from,
+            resumed.clone().map(Checkpoint::Change),
+            "resumed: {resumed:?}"
+        );
+    }
+}
+
 /// A resumed walk whose selection is no longer its input cursor's generation
 /// would skip the new generation's prefix. It publishes nothing, begins
 /// nothing, and asks for the fresh walk a restart runs.

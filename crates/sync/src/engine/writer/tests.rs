@@ -1617,6 +1617,67 @@ async fn unread_ledger_refuses_writes_then_recovers_without_erasing_debt() {
     task.await.expect("writer exits");
 }
 
+/// Release lifts only a barrier block: a blocked debt entry (whose block may be
+/// the automatic one an exhausted lineage budget set) and a waived barrier
+/// (the terminal, audited policy) both answer `false` and stay as they were.
+#[tokio::test]
+async fn release_touches_neither_entry_blocks_nor_waivers() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let entry_key = bifrost_types::ObligationKey(b"owed".to_vec());
+    let wall = bifrost_types::ObligationKey(b"wall".to_vec());
+    let bifrost_types::InventoryObligation::Object { error, .. } = unrepresentable("wall") else {
+        unreachable!();
+    };
+    let mut ledger = store.inner.get_ledger(&account).await.expect("ledger");
+    ledger.record_barrier(crate::cursor::BarrierIncident {
+        key: wall.clone(),
+        domain: bifrost_types::CoverageDomain::full(email_scope()),
+        generation: crate::cursor::WalkGeneration::for_test(2),
+        failure_label: "wall".into(),
+        evidence: error.into(),
+        policy: crate::cursor::BarrierPolicy::Undecided,
+        resume_from: None,
+    });
+    assert!(ledger.waive(&wall, "operator".into(), 2));
+    assert!(ledger.block(&entry_key));
+    let fence = store
+        .inner
+        .claim_attachment(&account)
+        .await
+        .expect("claim seed ownership");
+    store
+        .inner
+        .put_ledger(&account, fence, ledger)
+        .await
+        .expect("seed");
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    for key in [&entry_key, &wall] {
+        assert!(
+            !writer
+                .operator_decision(key.clone(), OperatorDecision::Release)
+                .await
+                .expect("answered")
+        );
+    }
+    let ledger = store.inner.get_ledger(&account).await.expect("durable");
+    assert_eq!(
+        ledger.entry(&entry_key).expect("seeded").policy,
+        crate::cursor::EntryPolicy::OperatorBlocked
+    );
+    assert!(
+        ledger
+            .barriers()
+            .next()
+            .expect("incident")
+            .policy
+            .is_waived()
+    );
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
 #[tokio::test]
 async fn failed_operator_decisions_do_not_leak_into_later_writes() {
     for decision in [
@@ -3534,6 +3595,50 @@ async fn an_account_clear_drops_barrier_resume_positions_and_keeps_the_block() {
         );
         assert!(ledger.scope_has_blocked_barrier(&scope));
     }
+
+    // The block survived the reset, so the operator needs a way to let the
+    // walk look again without declaring loss. A release whose write fails
+    // must leave the block in force, in memory as well as durably.
+    store.fail_writes.store(true, Ordering::SeqCst);
+    assert!(
+        writer
+            .operator_decision(key.clone(), OperatorDecision::Release)
+            .await
+            .is_err()
+    );
+    store.fail_writes.store(false, Ordering::SeqCst);
+    for ledger in [
+        writer.get_ledger().await.expect("ledger"),
+        store.inner.get_ledger(&account).await.expect("durable"),
+    ] {
+        assert!(ledger.scope_has_blocked_barrier(&scope));
+    }
+
+    assert!(
+        writer
+            .operator_decision(key.clone(), OperatorDecision::Release)
+            .await
+            .expect("release persisted")
+    );
+    for ledger in [
+        writer.get_ledger().await.expect("ledger"),
+        store.inner.get_ledger(&account).await.expect("durable"),
+    ] {
+        let barrier = ledger.barriers().next().expect("the incident stays");
+        assert_eq!(barrier.policy, crate::cursor::BarrierPolicy::Undecided);
+        assert!(!ledger.scope_has_blocked_barrier(&scope));
+        assert!(
+            !ledger.completion_permitted(&scope),
+            "released is not waived: completion stays withheld"
+        );
+    }
+    assert!(
+        !writer
+            .operator_decision(key.clone(), OperatorDecision::Release)
+            .await
+            .expect("answered"),
+        "an undecided incident has nothing to release"
+    );
     drop(writer);
     task.await.expect("writer drained");
 }

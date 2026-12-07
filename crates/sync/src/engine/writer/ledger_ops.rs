@@ -155,6 +155,7 @@ impl Writer {
                 at_unix_seconds,
             } => decided.waive(&key, by, at_unix_seconds),
             OperatorDecision::Block => decided.block(&key),
+            OperatorDecision::Release => decided.release_barrier(&key),
         };
         let result = if changed {
             let result = persist_ledger_only(&account_id, &store, &decided).await;

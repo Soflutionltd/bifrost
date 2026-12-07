@@ -656,6 +656,28 @@ mod tests {
         assert_eq!(encode_ledger(&live), before);
     }
 
+    /// `PendingCoverage::raise_generation_floor` trusts the imported debt to
+    /// sit inside the issuable range. An authenticated token whose nested
+    /// report is stamped past it is refused here, before any debt merges.
+    #[test]
+    fn an_authenticated_token_whose_report_is_past_the_issuable_range_is_refused() {
+        let token_at = |generation: u64| {
+            let generation = crate::cursor::WalkGeneration::for_test(generation);
+            let token = PendingCoverage::new().register(
+                checkpoint(b"saved"),
+                CoverageClaim::new(degraded(), generation),
+            );
+            encode_ack_token(&token, &KEY)
+        };
+        assert!(decode_ack_token(&token_at(1), &KEY).is_ok());
+        for generation in [u64::MAX / 2 + 1, u64::MAX] {
+            assert!(matches!(
+                decode_ack_token(&token_at(generation), &KEY),
+                Err(Error::Other(reason)) if reason.contains("past the issuable range")
+            ));
+        }
+    }
+
     #[test]
     fn token_rejects_corruption_truncation_trailing_bytes_and_a_wrong_key() {
         let issuing = PendingCoverage::new();

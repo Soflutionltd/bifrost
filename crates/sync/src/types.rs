@@ -215,7 +215,7 @@ impl Default for MutationConfig {
 }
 
 /// Identity of an installed account connection, owned by `Incarnation`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AccountGeneration(u64);
 
 impl AccountGeneration {

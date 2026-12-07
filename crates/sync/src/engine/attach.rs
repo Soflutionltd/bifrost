@@ -422,9 +422,16 @@ impl SyncEngine {
         // forgotten purge mark condemned, so sync restarts from empty
         // checkpoints. What is lost: open debt (items outside a re-walk's reach
         // stay missing), operator waivers and blocks, discharge audits and
-        // retry budgets. A saved receipt handed to `attach_resuming` can bring
-        // an old observation back as fresh debt, without the operator
-        // decision that may have closed it. The account demand survives the
+        // retry budgets. A prior attachment's change receipt acknowledged
+        // afterwards (handed to `attach_resuming`, which adopts nothing from
+        // the cleared rows, or to `SyncEngine::ack`) on a lineage-free scope
+        // still imports its debt, now `Automatic` and unresolved: the decision
+        // that closed it went with the ledger, and the re-walk would reopen
+        // the same key anyway. Kept on purpose, because the receipt can be
+        // the only record of a gap the re-walk cannot reconstruct; the cost is
+        // that it can also hold debt the re-walk never raises (an object
+        // deleted since), which outlives a clean walk stamped below it and
+        // costs a repair. The account demand survives the
         // clear so the consumer projection can be reconciled. A downgrade takes the same path; no
         // compatibility is owed across builds. Any other ledger read error is
         // the store's and fails the attach with nothing touched.
@@ -919,7 +926,9 @@ impl SyncEngine {
             throttles: Arc::clone(&throttles),
             boundary: boundary_view.clone(),
         };
-        self.sink.register(account_id.clone(), sink_target.clone());
+        // The attachment's first topology revision, allocated here so the
+        // sink's identity and the slot's view state name the same attachment.
+        let first_revision = crate::TopologyRevision::first();
 
         let mut workers: Vec<WorkerTask> = Vec::new();
 
@@ -1113,6 +1122,7 @@ impl SyncEngine {
         let ctx = Arc::new_cyclic(|self_ref| AccountSlot {
             self_ref: std::sync::Weak::clone(self_ref),
             viewed_scopes: std::sync::Mutex::new(crate::consumer::ViewState::attached(
+                first_revision,
                 scopes.clone(),
                 open_skips
                     .lock()
@@ -1307,6 +1317,17 @@ impl SyncEngine {
         }
 
         *ctx.workers.lock().expect("worker list lock poisoned") = workers;
+        // Published with the slot, once nothing fallible remains: a failed
+        // attach leaves no sink entry retaining its closed provider, and
+        // `SlotRegistrations` (above) owns the unregister from here.
+        self.sink.register(
+            account_id.clone(),
+            sink_target,
+            crate::push::SinkIdentity {
+                attachment: first_revision.attachment(),
+                current: Arc::clone(&current),
+            },
+        );
         self.accounts.insert(account_id.clone(), ctx);
 
         Ok((control, unsettled))
@@ -2219,14 +2240,20 @@ async fn walk_deferred_item(
             }
             Ok(crate::multiplexer::FusionOutcome::Established) => {
                 let _turn = memberships.lock().await;
-                let current = account.load_full();
+                // The account and the topology it belongs to, read in one
+                // cut: a cutover swaps the handle and advances the
+                // generation together, so this refresh can never link an
+                // old account's memberships into the replaced topology.
+                let (generation, current) =
+                    cursors.topology_generation_with(|| account.load_full());
                 // No shutdown arm on this provider poll, unlike the walk above:
                 // a wedged `discover_memberships` keeps this worker alive until
                 // detach aborts it at its worker deadline. The detach teardown
                 // tests rely on exactly that to stage a straggler, so arming it
                 // means restaging them - with the `Drop`-instant probe kept.
                 if let Err(err) =
-                    link_discovered_memberships(current.as_ref().as_ref(), &cursors).await
+                    link_discovered_memberships_at(current.as_ref().as_ref(), &cursors, generation)
+                        .await
                 {
                     tracing::warn!(
                         target: "bifrost.sync.changes",
@@ -2478,24 +2505,56 @@ pub(in crate::engine) async fn wait_for_real_subscriber(
     }
 }
 
+/// [`link_discovered_memberships_at`] fenced on the topology generation
+/// current at entry. That pairing is only as sound as the caller's account
+/// selection: it holds for a private registry nobody replaces (reattach
+/// staging, first attach) and for a caller that holds the engine's
+/// `reopen_lock` from loading `account` through this refresh, since a
+/// reattach takes that lock before its cutover. Any other caller samples the
+/// generation together with its account load and calls the `_at` form.
 pub(super) async fn link_discovered_memberships(
     account: &dyn Account,
     cursors: &CursorRegistry,
+) -> Result<(), Error> {
+    let (generation, ()) = cursors.topology_generation_with(|| ());
+    link_discovered_memberships_at(account, cursors, generation).await
+}
+
+/// Refresh the membership index from `account.discover_memberships()`.
+///
+/// Each batch is linked against the scope incarnations live when it arrived,
+/// in one registry cut that refuses it whole if `generation` (the topology
+/// `account` belongs to) has moved and skips edges to a scope deleted or
+/// re-established meanwhile. A moved generation ends the refresh with `Ok`,
+/// a stale stream's `Terminated` included: the refresh is best-effort and the
+/// replacement topology owns its own, so a retired account's failure must
+/// not reach the caller's logging or recovery pacing.
+pub(super) async fn link_discovered_memberships_at(
+    account: &dyn Account,
+    cursors: &CursorRegistry,
+    generation: crate::cursor::TopologyGeneration,
 ) -> Result<(), Error> {
     let mut stream = account.discover_memberships();
     while let Some(event) = stream.next().await {
         match event {
             SyncEvent::Batch(batch) => {
-                let known_scopes = cursors.all_scopes();
+                let known_scopes = cursors.all_scope_incarnations();
+                let mut edges = Vec::new();
                 for membership in batch.items {
-                    for scope in &known_scopes {
+                    for (scope, incarnation) in &known_scopes {
                         if scope.covers(&membership) {
-                            cursors.link_membership(membership.clone(), scope.clone());
+                            edges.push((membership.clone(), scope.clone(), *incarnation));
                         }
                     }
                 }
+                if !cursors.link_memberships_if(generation, edges) {
+                    return Ok(());
+                }
             }
             SyncEvent::Done(_) => break,
+            SyncEvent::Terminated(_) if cursors.topology_generation_with(|| ()).0 != generation => {
+                return Ok(());
+            }
             SyncEvent::Terminated(err) => {
                 // Surface the structured error to the caller instead
                 // of returning `Ok(())` with an empty membership index.

@@ -104,6 +104,16 @@ impl PageVerdict {
 }
 
 impl InventoryWalk {
+    /// A walk that continues from an acknowledged position: a barrier met
+    /// before it accepts a page of its own records that position, not
+    /// nothing. A fresh walk passes `None` and certifies no prefix.
+    pub(crate) fn resuming_from(resumed: Option<Checkpoint>) -> Self {
+        Self {
+            last_accepted: resumed,
+            ..Self::default()
+        }
+    }
+
     /// Crossing is ordered by the writer against operator decisions. A refused
     /// barrier write fails the walk before any barrier page or warning goes out.
     /// A walk a reset has replaced gets `Error::Superseded` from either writer

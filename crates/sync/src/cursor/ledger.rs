@@ -2781,6 +2781,32 @@ impl DebtLedger {
         self.settle_lineages();
         blocked
     }
+
+    /// Operator action: lift a block on the barrier at `key` WITHOUT accepting
+    /// the loss, returning the incident to `Undecided` so automatic walks may
+    /// look again.
+    ///
+    /// An enterprise operator who blocked a wall whose region has since
+    /// vanished (deleted mail, ids re-minted by a schema reset) expects to say
+    /// "look again" without declaring loss nobody has seen; waiving was the
+    /// only lever before. The incident stays: it still withholds completion
+    /// until a covering proof removes it or an operator waives it.
+    ///
+    /// Barriers only, and only `OperatorBlocked`. A waiver is the terminal,
+    /// audited policy and is not revoked here. A same-key entry is untouched:
+    /// an entry's block may be the automatic one an exhausted lineage budget
+    /// sets, and re-arming it is a budget decision, not a re-observation.
+    ///
+    /// Returns whether an incident changed.
+    pub fn release_barrier(&mut self, key: &ObligationKey) -> bool {
+        match self.barriers.get_mut(key) {
+            Some(barrier) if matches!(barrier.policy, BarrierPolicy::OperatorBlocked) => {
+                barrier.policy = BarrierPolicy::Undecided;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
@@ -3798,6 +3824,67 @@ mod tests {
         ledger.waive(&ObligationKey(b"a".to_vec()), "operator".into(), 1);
         ledger.block(&ObligationKey(b"b".to_vec()));
         assert_eq!(ledger.repairable().count(), 0);
+    }
+
+    /// A prior attachment's receipt replayed onto a ledger that holds its key
+    /// keeps the operator's waiver and block: replay adds evidence, never
+    /// policy. Onto the ledger an unreadable-ledger discard leaves (no
+    /// entries, the account rebaseline demand only) the same receipt opens
+    /// its keys `Automatic`, and that debt outlives a clean walk stamped
+    /// below it, which a ledger without the receipt would have let complete.
+    /// The decision was lost by the discard; what replay adds is debt a fresh
+    /// walk might never raise (an object deleted since), costing a repair.
+    #[test]
+    fn a_replayed_receipt_keeps_a_recorded_decision_and_reopens_only_what_a_discard_forgot() {
+        let (waived, blocked) = (ObligationKey(b"a".to_vec()), ObligationKey(b"b".to_vec()));
+        let mut receipt = DebtLedger::new();
+        receipt.ingest(
+            &InventoryCoverageReport::degraded(
+                CoverageDomain::full(scope()),
+                vec![object("a"), object("b")],
+            ),
+            g(5),
+            10,
+        );
+
+        let mut intact = receipt.clone();
+        assert!(intact.waive(&waived, "operator".into(), 20));
+        assert!(intact.block(&blocked));
+        intact.replay_ack_report(&receipt, 30, false);
+        assert!(intact.entry(&waived).expect("kept").policy.is_waived());
+        assert_eq!(
+            intact.entry(&blocked).expect("kept").policy,
+            EntryPolicy::OperatorBlocked
+        );
+        assert_eq!(intact.repairable().count(), 0);
+
+        let discarded = || {
+            let mut ledger = DebtLedger::default();
+            ledger.rebaseline_after_account_clear(crate::RebaselineReason::UnreadableLedger);
+            ledger
+        };
+        let mut replayed = discarded();
+        replayed.replay_ack_report(&receipt, 30, false);
+        for key in [&waived, &blocked] {
+            let entry = replayed.entry(key).expect("imported");
+            assert_eq!(entry.policy, EntryPolicy::Automatic);
+            assert_eq!(entry.proof, ProofStatus::Unresolved);
+        }
+        assert_eq!(replayed.repairable().count(), 2);
+
+        let mut fresh = discarded();
+        for ledger in [&mut fresh, &mut replayed] {
+            ledger.ingest(
+                &InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+                g(1),
+                40,
+            );
+        }
+        assert!(fresh.completion_permitted(&scope()));
+        assert!(
+            !replayed.completion_permitted(&scope()),
+            "a clean walk stamped below the receipt cannot discharge its debt"
+        );
     }
 
     /// A spent budget stops automatic work and NOTHING else. It must never

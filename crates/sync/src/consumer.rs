@@ -108,7 +108,38 @@ pub enum WatchEvent {
 /// control events are acted on synchronously. Callers must retain and retry
 /// `SinkPush::Refused`, including through a consumer pause.
 pub trait InvalidationSink: Send + Sync + 'static {
+    /// Unattributed door: the event acts on whichever incarnation is
+    /// installed when it is handled. A termination from a watch set up
+    /// before a reattach (or before a detach and re-attach of the same id)
+    /// can therefore restart, reset or disable the replacement; a receiver
+    /// that can bind its watch to a revision should use
+    /// [`Self::push_attributed`].
     fn push(&self, account: AccountId, event: WatchEvent) -> SinkPush;
+
+    /// Attributed door: `revision` names the incarnation the consumer's
+    /// watch was established against, read from `SyncEngine::topology` or
+    /// `AccountControl::Replaced` when the watch (webhook subscription,
+    /// Pub/Sub subscriber) was set up, and kept with it. Resubmit a
+    /// `Refused` event with the same revision, never a newer one: the
+    /// revision is the watch's, not the retry's.
+    ///
+    /// A revision of another attachment returns [`SinkPush::Superseded`]
+    /// for every event, with no effect. A revision of an earlier cutover of
+    /// this attachment returns `Superseded` for `Terminated`,
+    /// `Disconnected` and `Warning` (no recovery, no throttle, no banner
+    /// about a retired watch), while `Invalidated` and `Reconnected` still
+    /// wake a full reconcile: they report real changes on the same account
+    /// and a user must not miss mail because the subscription that saw it
+    /// predates a reconnect. A current revision routes as [`Self::push`],
+    /// except that an engine directive is stamped with the revision's
+    /// incarnation, so a reattach that commits before the recovery listener
+    /// reaches it gets it declined.
+    fn push_attributed(
+        &self,
+        account: AccountId,
+        revision: TopologyRevision,
+        event: WatchEvent,
+    ) -> SinkPush;
 }
 
 /// Result of synchronous consumer push delivery.
@@ -124,6 +155,10 @@ pub enum SinkPush {
     Refused(WatchEvent),
     /// No such account is attached.
     NotAttached,
+    /// `push_attributed` only: the revision names an incarnation that is no
+    /// longer installed, and the event was dropped. Do not resubmit it; the
+    /// watch that produced it belongs to a retired connection.
+    Superseded,
 }
 
 /// Consumer-to-producer control handle returned alongside every
@@ -186,10 +221,18 @@ pub enum AccountControl {
 /// belongs to and the cutover that produced it. Two attachments of the same
 /// account never share a revision, so a view decided against an earlier
 /// attachment cannot be applied to a later one.
+///
+/// It is also the consumer's name for one installed incarnation: `cutover`
+/// is the [`crate::types::AccountGeneration`] of the incarnation the snapshot was
+/// installed with. Both start at the initial generation at attach and both
+/// advance by one `successor` in the single cutover critical section of a
+/// committed replacement, so they move together. The push sink relies on
+/// this to turn an attributed push into a recovery stamp
+/// ([`InvalidationSink::push_attributed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TopologyRevision {
     attachment: u64,
-    cutover: u64,
+    cutover: crate::types::AccountGeneration,
 }
 
 impl TopologyRevision {
@@ -197,15 +240,24 @@ impl TopologyRevision {
         static NEXT_ATTACHMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             attachment: NEXT_ATTACHMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            cutover: 0,
+            cutover: crate::types::Incarnation::initial_generation(),
         }
     }
 
     pub(crate) fn successor(self) -> Self {
         Self {
             attachment: self.attachment,
-            cutover: self.cutover + 1,
+            cutover: self.cutover.successor(),
         }
+    }
+
+    pub(crate) fn attachment(self) -> u64 {
+        self.attachment
+    }
+
+    /// The generation of the incarnation this revision was installed with.
+    pub(crate) fn generation(self) -> crate::types::AccountGeneration {
+        self.cutover
     }
 }
 
@@ -247,6 +299,7 @@ pub(crate) struct ViewState {
 
 impl ViewState {
     pub(crate) fn attached(
+        revision: TopologyRevision,
         discovered: Vec<bifrost_types::CursorScope>,
         skipped: Vec<bifrost_types::SkippedScope>,
         evidence: bifrost_types::TopologyEvidence,
@@ -254,7 +307,7 @@ impl ViewState {
         Self {
             scopes: std::collections::HashMap::new(),
             topology: AccountTopology {
-                revision: TopologyRevision::first(),
+                revision,
                 discovered,
                 evidence,
                 vanished: Vec::new(),
@@ -267,7 +320,12 @@ impl ViewState {
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self::attached(Vec::new(), Vec::new(), Default::default())
+        Self::attached(
+            TopologyRevision::first(),
+            Vec::new(),
+            Vec::new(),
+            Default::default(),
+        )
     }
 }
 

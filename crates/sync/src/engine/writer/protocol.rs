@@ -633,6 +633,10 @@ pub(crate) enum OperatorDecision {
     /// Stop automatic retries without accepting the loss. Stays visible, stays
     /// blocking, stays manually retryable.
     Block,
+    /// Lift an operator block on a barrier incident without accepting the
+    /// loss: the incident returns to `Undecided` and automatic walks may look
+    /// again. Never touches a waiver or a same-key entry.
+    Release,
 }
 
 impl From<AckRequest> for WriterRequest {

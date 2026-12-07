@@ -398,10 +398,14 @@ impl InventoryFusion {
             .control
             .begin_activity()
             .ok_or(Error::Paused)?;
-        // The last checkpoint this walk published. If a later page turns out to
-        // be a barrier, this is the position a future walk resumes from - it
-        // certifies a prefix ending before the barrier region begins.
-        let mut walk = InventoryWalk::default();
+        // The barrier incident's observed position: the last checkpoint this
+        // walk accepted, seeded with the acknowledged position a resumed walk
+        // was admitted from, so a barrier on its first page still names the
+        // prefix behind it. It is an observation only - later walks resume
+        // from durable checkpoint rows - and the seed grants no completion
+        // proof, which stays keyed on `resumed` below.
+        let mut walk =
+            InventoryWalk::resuming_from(resumed.map(|cursor| Checkpoint::Change(cursor.clone())));
         // The walk's fence. It starts as the owner's and moves exactly once if
         // this walk begins a new lineage, to the fence that begin minted.
         let mut fence = self.expected_fence;

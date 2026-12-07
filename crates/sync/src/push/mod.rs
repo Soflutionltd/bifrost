@@ -49,6 +49,40 @@ pub struct SinkTarget {
     pub boundary: BoundaryView,
 }
 
+/// What the sink needs to judge an attributed push: the attachment the
+/// target was registered for and the slot's installed incarnation, whose
+/// generation is the cutover half of a current [`crate::TopologyRevision`].
+#[derive(Clone)]
+pub(crate) struct SinkIdentity {
+    pub(crate) attachment: u64,
+    pub(crate) current: Arc<arc_swap::ArcSwap<crate::types::Incarnation>>,
+}
+
+impl std::fmt::Debug for SinkIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkIdentity")
+            .field("attachment", &self.attachment)
+            .field("generation", &self.current.load().generation())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+struct Registered {
+    target: SinkTarget,
+    identity: SinkIdentity,
+}
+
+/// How an attributed push relates to the installed incarnation.
+enum Attribution {
+    /// Names the installed incarnation, whose generation stamps a directive.
+    Current(crate::types::AccountGeneration),
+    /// An earlier cutover of this attachment: wakes only.
+    Earlier,
+    /// Another attachment, or a cutover that was never installed: nothing.
+    Foreign,
+}
+
 /// Engine-side `InvalidationSink` implementation.
 ///
 /// `targets` is the registry of attached accounts: `attach` inserts,
@@ -57,7 +91,7 @@ pub struct SinkTarget {
 /// published as `bifrost_sync_push_dropped_total`.
 #[derive(Debug)]
 pub struct InvalidationSinkInner {
-    targets: DashMap<AccountId, SinkTarget>,
+    targets: DashMap<AccountId, Registered>,
     coarsened: Arc<AtomicU64>,
 }
 
@@ -71,14 +105,15 @@ impl InvalidationSinkInner {
     }
     /// Route consumer pushes for `account` to `target`, replacing any
     /// earlier registration.
-    pub fn register(&self, account: AccountId, target: SinkTarget) {
-        self.targets.insert(account, target);
+    pub(crate) fn register(&self, account: AccountId, target: SinkTarget, identity: SinkIdentity) {
+        self.targets
+            .insert(account, Registered { target, identity });
     }
     /// Stop routing pushes for `account` and close its ingress, so the
     /// reconciler finishes its sweep and returns.
     pub fn unregister(&self, account: &AccountId) {
-        if let Some((_, target)) = self.targets.remove(account) {
-            target.ingress.close();
+        if let Some((_, registered)) = self.targets.remove(account) {
+            registered.target.ingress.close();
         }
     }
     /// Number of distinct-hint coarsenings into a full reconcile. No
@@ -104,11 +139,68 @@ impl Default for InvalidationSinkInner {
 impl InvalidationSink for InvalidationSinkInner {
     fn push(&self, account: AccountId, event: WatchEvent) -> SinkPush {
         let outcome = match self.targets.get(&account) {
-            Some(target) => route_watch_event(target.value(), &account, event),
+            Some(entry) => {
+                route_watch_event(&entry.value().target, &account, event, Stamp::Unattributed)
+            }
             None => SinkPush::NotAttached,
         };
         crate::telemetry::push_intake(&outcome);
         outcome
+    }
+
+    fn push_attributed(
+        &self,
+        account: AccountId,
+        revision: crate::TopologyRevision,
+        event: WatchEvent,
+    ) -> SinkPush {
+        let outcome = match self.targets.get(&account) {
+            Some(entry) => {
+                let Registered { target, identity } = entry.value();
+                match attribute(identity, revision) {
+                    Attribution::Current(generation) => {
+                        route_watch_event(target, &account, event, Stamp::Incarnation(generation))
+                    }
+                    // A superseded watch's invalidation still reports a real
+                    // change on this account: a user must not miss mail
+                    // because the subscription that saw it predates a
+                    // reconnect. Its hint was resolved against the retired
+                    // topology, so it wakes a full reconcile rather than a
+                    // narrow one. Its health, advice and terminations
+                    // describe a connection that is gone and are dropped,
+                    // throttles included.
+                    Attribution::Earlier => match event {
+                        WatchEvent::Invalidated { .. } | WatchEvent::Reconnected => {
+                            target.ingress.request_full();
+                            SinkPush::Accepted
+                        }
+                        _ => SinkPush::Superseded,
+                    },
+                    Attribution::Foreign => SinkPush::Superseded,
+                }
+            }
+            None => SinkPush::NotAttached,
+        };
+        crate::telemetry::push_intake(&outcome);
+        outcome
+    }
+}
+
+/// One load of the installed incarnation is the admission point. Effects
+/// admitted here may land just after a cutover that commits concurrently
+/// (a throttle or warning, like the engine's own lanes); a queued directive
+/// is still fenced, by its stamp, at the recovery listener.
+fn attribute(identity: &SinkIdentity, revision: crate::TopologyRevision) -> Attribution {
+    if revision.attachment() != identity.attachment {
+        return Attribution::Foreign;
+    }
+    let installed = identity.current.load().generation();
+    match revision.generation().cmp(&installed) {
+        std::cmp::Ordering::Equal => Attribution::Current(installed),
+        std::cmp::Ordering::Less => Attribution::Earlier,
+        // Ahead of the installed incarnation cannot happen while revision
+        // and generation move together; fail closed if it ever does.
+        std::cmp::Ordering::Greater => Attribution::Foreign,
     }
 }
 
@@ -141,6 +233,7 @@ pub(crate) fn route_watch_event(
     target: &SinkTarget,
     account: &AccountId,
     event: WatchEvent,
+    stamp: Stamp,
 ) -> SinkPush {
     match event {
         WatchEvent::Invalidated { hint } => target.ingress.invalidate(&hint.payload),
@@ -162,16 +255,17 @@ pub(crate) fn route_watch_event(
                 if target.boundary.peek() != BoundaryRequest::Run {
                     return SinkPush::Refused(WatchEvent::Terminated(error));
                 }
-                // Unstamped by policy: an accepted injected directive applies
-                // to whichever incarnation is current when the listener
-                // reaches it. The consumer's watch is not one of the engine's
-                // connections and the push names no instance, and sampling the
+                // `push` sends `Stamp::Unattributed`: that door names no
+                // instance, so the directive applies to whichever incarnation
+                // is current when the listener reaches it, and sampling the
                 // current generation here would label an event that may
                 // predate a reattach with the replacement's identity.
+                // `push_attributed` stamps the incarnation the consumer's own
+                // revision names, never one sampled for it.
                 return match target.reopen_tx.try_send(ReopenRequest::Recovery {
                     scope: directive.target_scope(),
                     error,
-                    stamp: Stamp::Unattributed,
+                    stamp,
                 }) {
                     Ok(()) => SinkPush::Accepted,
                     Err(mpsc::error::TrySendError::Full(ReopenRequest::Recovery {
@@ -234,6 +328,22 @@ mod tests {
         mpsc::Receiver<ReopenRequest>,
         tokio::sync::broadcast::Receiver<MultiplexerEvent>,
     ) {
+        let (sink, account, target, boundary, reopen_rx, rx, _, _) = setup_attributed();
+        (sink, account, target, boundary, reopen_rx, rx)
+    }
+    /// [`setup`] plus the registered identity: the slot's installed
+    /// incarnation and the first topology revision of its attachment.
+    #[allow(clippy::type_complexity)]
+    fn setup_attributed() -> (
+        InvalidationSinkInner,
+        AccountId,
+        SinkTarget,
+        Boundary,
+        mpsc::Receiver<ReopenRequest>,
+        tokio::sync::broadcast::Receiver<MultiplexerEvent>,
+        SinkIdentity,
+        crate::TopologyRevision,
+    ) {
         let sink = InvalidationSinkInner::new();
         let account = AccountId("sink".into());
         let (boundary, view) = Boundary::new();
@@ -246,8 +356,37 @@ mod tests {
             throttles: Arc::new(ThrottleBucket::new()),
             boundary: view,
         };
-        sink.register(account.clone(), target.clone());
-        (sink, account, target, boundary, reopen_rx, rx)
+        let revision = crate::TopologyRevision::first();
+        let stub: Arc<dyn bifrost_types::Account> =
+            Arc::new(crate::test_common::StubAccount::new(Vec::new()));
+        let identity = SinkIdentity {
+            attachment: revision.attachment(),
+            current: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::types::Incarnation::new(
+                    stub,
+                    crate::types::Incarnation::initial_generation(),
+                ),
+            )),
+        };
+        sink.register(account.clone(), target.clone(), identity.clone());
+        (
+            sink, account, target, boundary, reopen_rx, rx, identity, revision,
+        )
+    }
+    /// Installs the next incarnation, as a committed cutover does, and
+    /// returns the revision that cutover publishes.
+    fn cut_over(
+        identity: &SinkIdentity,
+        revision: crate::TopologyRevision,
+    ) -> crate::TopologyRevision {
+        let installed = identity.current.load_full();
+        identity
+            .current
+            .store(Arc::new(crate::types::Incarnation::new(
+                Arc::clone(installed.account()),
+                installed.replacement_generation(),
+            )));
+        revision.successor()
     }
     fn restart() -> AccountError {
         AccountErrorBuilder::new(PrimaryCause::State(StateCause::CapabilityChanged {
@@ -297,11 +436,11 @@ mod tests {
     /// original termination back, and a closed one reads as not attached.
     #[test]
     fn sink_on_the_engine_queue_refuses_when_full_and_is_not_attached_when_closed() {
-        let (sink, account, mut target, _boundary, _, _) = setup();
+        let (sink, account, mut target, _boundary, _, _, identity, _) = setup_attributed();
         let (engine_tx, mut engine_rx) =
             mpsc::channel::<crate::engine::supervisor::SupervisorRequest>(1);
         target.reopen_tx = ReopenSender::supervisor(engine_tx);
-        sink.register(account.clone(), target);
+        sink.register(account.clone(), target, identity);
         assert!(matches!(
             sink.push(account.clone(), WatchEvent::Terminated(restart())),
             SinkPush::Accepted
@@ -462,6 +601,118 @@ mod tests {
         assert!(matches!(
             rx.try_recv().expect("warning").event.as_ref(),
             SyncEvent::Warning(_)
+        ));
+    }
+    fn folder_hint() -> WatchEvent {
+        WatchEvent::Invalidated {
+            hint: bifrost_types::InvalidationHint {
+                source: bifrost_types::PushSource::GraphSubscription,
+                payload: bifrost_types::HintPayload::SpecificCursorScope(CursorScope::Folder(
+                    bifrost_types::FolderId("inbox".into()),
+                )),
+            },
+        }
+    }
+    fn rate_limited() -> AccountError {
+        use bifrost_types::{RetryHint, ServerCause, ThrottleScope};
+        AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+            throttle: Default::default(),
+            retry_hint: Some(RetryHint::After(std::time::Duration::from_secs(20))),
+        }))
+        .with_throttle(|throttle| throttle.scope = Some(ThrottleScope::Account))
+        .try_build()
+        .expect("throttle")
+    }
+    /// A current revision stamps the engine directive with the incarnation
+    /// it names, before and after a cutover, so the recovery listener can
+    /// decline it if a reattach commits before it is dispatched.
+    /// Ablation: routing `push_attributed` with `Stamp::Unattributed` fails
+    /// both matches.
+    #[test]
+    fn an_attributed_termination_is_stamped_with_its_revisions_incarnation() {
+        let (sink, account, _, _boundary, mut reopen, _, identity, first) = setup_attributed();
+        assert!(matches!(
+            sink.push_attributed(account.clone(), first, WatchEvent::Terminated(restart())),
+            SinkPush::Accepted
+        ));
+        assert!(matches!(
+            reopen.try_recv(),
+            Ok(ReopenRequest::Recovery { stamp: Stamp::Incarnation(generation), .. })
+                if generation == first.generation()
+        ));
+        let second = cut_over(&identity, first);
+        assert!(matches!(
+            sink.push_attributed(account, second, WatchEvent::Terminated(restart())),
+            SinkPush::Accepted
+        ));
+        assert!(matches!(
+            reopen.try_recv(),
+            Ok(ReopenRequest::Recovery { stamp: Stamp::Incarnation(generation), .. })
+                if generation == second.generation() && generation != first.generation()
+        ));
+    }
+    /// A watch bound to an earlier cutover of this attachment cannot restart,
+    /// throttle or warn about the replacement; its invalidations and
+    /// reconnects still wake a full reconcile, never the retired hint.
+    /// Ablation: attributing an earlier revision as current queues the
+    /// directive and records the throttle.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_revision_only_wakes_a_full_reconcile() {
+        let (sink, account, target, _boundary, mut reopen, mut rx, identity, first) =
+            setup_attributed();
+        let _second = cut_over(&identity, first);
+        for event in [
+            WatchEvent::Terminated(restart()),
+            WatchEvent::Terminated(rate_limited()),
+            WatchEvent::Disconnected,
+            WatchEvent::Warning(Warning::user_safe(WarningKind::Other, "advice")),
+        ] {
+            assert!(matches!(
+                sink.push_attributed(account.clone(), first, event),
+                SinkPush::Superseded
+            ));
+        }
+        assert!(reopen.try_recv().is_err(), "no directive queued");
+        assert!(rx.try_recv().is_err(), "no warning broadcast");
+        assert_eq!(
+            crate::throttle::account_throttle_wait(&target.throttles, &account),
+            None
+        );
+        for event in [folder_hint(), WatchEvent::Reconnected] {
+            assert!(matches!(
+                sink.push_attributed(account.clone(), first, event),
+                SinkPush::Accepted
+            ));
+            assert!(matches!(
+                target.ingress.take().intent,
+                InvalidationIntent::Full
+            ));
+        }
+    }
+    /// Another attachment's revision, or one ahead of the installed
+    /// incarnation, has no effect at all, invalidations included.
+    #[test]
+    fn a_foreign_or_future_revision_is_superseded_without_effect() {
+        let (sink, account, target, _boundary, mut reopen, mut rx, _, first) = setup_attributed();
+        let foreign = crate::TopologyRevision::first();
+        for revision in [foreign, first.successor()] {
+            for event in [
+                WatchEvent::Terminated(restart()),
+                folder_hint(),
+                WatchEvent::Reconnected,
+                WatchEvent::Disconnected,
+            ] {
+                assert!(matches!(
+                    sink.push_attributed(account.clone(), revision, event),
+                    SinkPush::Superseded
+                ));
+            }
+        }
+        assert!(reopen.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            target.ingress.take().intent,
+            InvalidationIntent::Specific(hints) if hints.scopes.is_empty() && hints.memberships.is_empty()
         ));
     }
 }

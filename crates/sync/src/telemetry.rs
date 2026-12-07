@@ -95,6 +95,7 @@ pub(crate) fn push_intake(outcome: &crate::SinkPush) {
         crate::SinkPush::Accepted => "accepted",
         crate::SinkPush::Refused(_) => "refused",
         crate::SinkPush::NotAttached => "not_attached",
+        crate::SinkPush::Superseded => "superseded",
     };
     tracing::trace!(target: "bifrost.sync.push", outcome, "push intake");
     #[cfg(feature = "metrics")]

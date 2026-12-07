@@ -1501,6 +1501,30 @@ impl SyncEngine {
             .await
     }
 
+    /// Lift a [`Self::block_obligation`] on the barrier at `key` WITHOUT
+    /// accepting the loss: the incident returns to undecided, so the scope's
+    /// orchestrated backfill stops parking on it and may walk again.
+    ///
+    /// For a wall whose region may have vanished since the block (deleted
+    /// mail, ids re-minted by a schema reset), where waiving would declare a
+    /// loss nobody has seen. The incident still withholds completion until a
+    /// covering proof removes it or an operator waives it; a walk that hits
+    /// the same wall again records it as undecided, and the operator may block
+    /// or waive again. A waiver is never revoked, and a same-key debt entry is
+    /// untouched.
+    ///
+    /// Returns `true` only when a blocked barrier incident durably changed;
+    /// an unknown key, an undecided or waived incident, or a key naming only a
+    /// debt entry answer `false` with no write.
+    pub async fn release_barrier(
+        &self,
+        account_id: &AccountId,
+        key: bifrost_types::ObligationKey,
+    ) -> Result<bool, Error> {
+        self.operator_decision(account_id, key, OperatorDecision::Release)
+            .await
+    }
+
     async fn operator_decision(
         &self,
         account_id: &AccountId,

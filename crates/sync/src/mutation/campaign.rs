@@ -488,8 +488,10 @@ impl Campaign {
         if self.cohorts[index].remaining.is_empty() {
             self.cohorts[index].finish();
         } else {
+            // `retry_at` stays as `submit` set it: a read that came back
+            // early leaves the rest of the write floor in place, and a late
+            // one adds no second wait.
             self.cohorts[index].phase = CohortPhase::Submitted;
-            self.cohorts[index].retry_at = tokio::time::Instant::now();
         }
     }
 
@@ -831,9 +833,10 @@ impl Campaign {
             &submission.targets,
             submission.retry_ids,
             submission.reconcile_at,
-            submission
-                .stream_termination_advice
-                .or(submission.item_retry_advice),
+            next_write_at(&[
+                submission.stream_termination_advice.as_ref(),
+                submission.item_retry_advice.as_ref(),
+            ]),
             shutting_down,
         );
         submission.directives
@@ -845,10 +848,14 @@ impl Campaign {
         remaining: &[bifrost_types::ObjectId],
         retry_ids: Vec<bifrost_types::ObjectId>,
         reconcile_at: tokio::time::Instant,
-        advice: Option<RetryAdvice>,
+        write_at: tokio::time::Instant,
         shutting_down: bool,
     ) {
         self.cohorts[index].reconcile_at = reconcile_at;
+        // Set whichever way the cohort goes: a direct replay waits for it,
+        // and a reassertion after read-back keeps it (`read_back`), so no two
+        // writes of a cohort are closer than the floor or a server deadline.
+        self.cohorts[index].retry_at = write_at;
         self.cohorts[index].attempt = self.cohorts[index].attempt.saturating_add(1);
         // Every submitted target must occupy a lane, even when a stream
         // ends without reporting it. Such an omission is uncertain.
@@ -884,14 +891,6 @@ impl Campaign {
             self.cohorts[index].phase = CohortPhase::Readback;
         } else {
             self.cohorts[index].remaining = next;
-            if let Some(advice) = advice {
-                self.cohorts[index].retry_at = tokio::time::Instant::now()
-                    + crate::recovery::retry_delay(
-                        &advice,
-                        std::time::SystemTime::now(),
-                        crate::recovery::HINTLESS_RETRY_WAIT,
-                    );
-            }
         }
     }
 
@@ -1593,6 +1592,31 @@ fn retry_available(attempts: u64, max_retries: u32) -> bool {
     attempts <= u64::from(max_retries)
 }
 
+/// The earliest moment a cohort may write again: the latest of the engine's
+/// hintless wait and every server deadline the round carried, resolved from
+/// one clock sample.
+///
+/// A floor, not a fallback. bifrost-net floors its own waits at local
+/// backoff but does not sleep after its terminal attempt, so a zero or
+/// elapsed hint used to resubmit at once, up to `mutation_max_retries`
+/// writes back to back. An Outlook user whose send or move is being retried
+/// expects it paced, never hammered, and never ahead of what the server
+/// asked. Both advice sources count: preferring the stream's would let a
+/// zero stream hint erase a longer per-item one.
+fn next_write_at(advice: &[Option<&RetryAdvice>]) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    let wall = std::time::SystemTime::now();
+    advice
+        .iter()
+        .flatten()
+        .filter_map(|advice| advice.retry_hint)
+        .map(|hint| hint.deadline(wall, now))
+        .fold(
+            now + crate::recovery::HINTLESS_RETRY_WAIT,
+            std::cmp::Ord::max,
+        )
+}
+
 #[cfg(test)]
 mod campaign_tests {
     use super::*;
@@ -1726,7 +1750,7 @@ mod campaign_tests {
                 &remaining,
                 remaining.clone(),
                 tokio::time::Instant::now(),
-                None,
+                tokio::time::Instant::now(),
                 false,
             );
             assert_eq!(campaign.key(index).sequence, keys[index].sequence);
@@ -1742,7 +1766,7 @@ mod campaign_tests {
                 &remaining,
                 Vec::new(),
                 tokio::time::Instant::now(),
-                None,
+                tokio::time::Instant::now(),
                 false,
             );
             let report = HashMap::from([(id.clone(), ObjectReadback::Unsatisfied)]);
@@ -2405,9 +2429,9 @@ mod campaign_tests {
 mod partial_commit_throttle_tests {
     use super::*;
     use bifrost_types::{
-        AccountErrorBuilder, Application, CompensationOutcome, ErrorScope, PartialCommitBuilder,
-        PrimaryCause, PrimaryLeg, PrincipalId, RetryHint, ServerCause, StepEffect, StepReplay,
-        StepTargets, ThrottleBudget, ThrottleKey, ThrottleScope,
+        AccountErrorBuilder, Application, CompensationOutcome, ErrorScope, ObjectId,
+        PartialCommitBuilder, PrimaryCause, PrimaryLeg, PrincipalId, RetryHint, ServerCause,
+        StepEffect, StepReplay, StepTargets, ThrottleBudget, ThrottleKey, ThrottleScope,
     };
     fn throttle(mailbox: &str, seconds: u64, budget: Option<&str>) -> AccountError {
         let mut builder =
@@ -2485,5 +2509,122 @@ mod partial_commit_throttle_tests {
             None
         );
         assert_eq!(bucket.wait_for_account(&account, now), None);
+    }
+
+    fn paced_campaign() -> (Campaign, Vec<ObjectId>) {
+        let account = crate::test_common::StubAccount::new(Vec::new());
+        let vendor = super::super::IdempotencyVendor::with_run_id(
+            bifrost_types::RunId("paced".into()),
+            Box::new(|_| String::new()),
+        );
+        let targets = vec![ObjectId("a".into())];
+        let campaign = Campaign::new(
+            targets.clone().into(),
+            BulkPipelineOp::Destroy,
+            &account,
+            &AccountId("paced".into()),
+            &vendor,
+            bifrost_types::ProtocolKind::Graph,
+            &crate::types::EngineConfig::default(),
+        );
+        (campaign, targets)
+    }
+
+    fn hinted(hint: Option<bifrost_types::RetryHint>) -> RetryAdvice {
+        RetryAdvice::new(
+            bifrost_types::RetryDisposition::SameRequest,
+            hint,
+            bifrost_types::RetryReason::Transport,
+            None,
+        )
+    }
+
+    /// A round whose hints are zero, elapsed or absent still waits the
+    /// engine's floor before the cohort writes again, and a zero stream hint
+    /// does not erase a longer per-item one.
+    ///
+    /// Ablation: the old `retry_delay(stream.or(item))` replays the zero and
+    /// elapsed cases at once and drops the per-item 30s to zero.
+    #[tokio::test(start_paused = true)]
+    async fn a_resubmission_waits_the_floor_and_the_latest_hint() {
+        use bifrost_types::{MutationReassertion, RetryHint};
+        let elapsed = RetryHint::At(std::time::SystemTime::now() - Duration::from_secs(60));
+        let cases = [
+            (
+                Some(hinted(Some(RetryHint::After(Duration::ZERO)))),
+                None,
+                None,
+            ),
+            (Some(hinted(Some(elapsed))), None, None),
+            (None, None, None),
+            (
+                Some(hinted(Some(RetryHint::After(Duration::ZERO)))),
+                Some(hinted(Some(RetryHint::After(Duration::from_secs(30))))),
+                Some(Duration::from_secs(30)),
+            ),
+        ];
+        for (stream, item, at_least) in cases {
+            let (mut campaign, targets) = paced_campaign();
+            let mut remaining = targets.clone();
+            let mut submission = campaign
+                .begin_submission(
+                    0,
+                    &mut remaining,
+                    &MutationReassertion {
+                        set_flags: false,
+                        destroy: false,
+                    },
+                )
+                .expect("submission");
+            submission.retry_ids = targets.clone();
+            submission.terminated = true;
+            submission.stream_termination_advice = stream;
+            submission.item_retry_advice = item;
+            let before = tokio::time::Instant::now();
+            campaign.finish_submission(0, submission, false);
+            assert_eq!(campaign.cohorts[0].remaining, targets, "the cohort replays");
+            let wait = campaign.cohorts[0].retry_at - before;
+            assert!(
+                wait >= crate::recovery::HINTLESS_RETRY_WAIT,
+                "resubmitted after {wait:?}"
+            );
+            if let Some(at_least) = at_least {
+                assert!(wait >= at_least, "per-item hint dropped: {wait:?}");
+            }
+        }
+    }
+
+    /// A reassertion authorized by a read that came back early still waits
+    /// out the write floor its round set.
+    ///
+    /// Ablation: resetting `retry_at` to now in `read_back` lets the
+    /// reassertion write at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_reassertion_keeps_the_write_floor() {
+        use crate::mutation::readback::ObjectReadback;
+        let reassertion = bifrost_types::MutationReassertion {
+            set_flags: false,
+            destroy: true,
+        };
+        let (mut campaign, targets) = paced_campaign();
+        let mut remaining = targets.clone();
+        assert!(
+            campaign
+                .begin_submission(0, &mut remaining, &reassertion)
+                .is_some()
+        );
+        let floor = tokio::time::Instant::now() + Duration::from_secs(30);
+        campaign.submit(
+            0,
+            &remaining,
+            Vec::new(),
+            tokio::time::Instant::now(),
+            floor,
+            false,
+        );
+        let report = HashMap::from([(targets[0].clone(), ObjectReadback::Unsatisfied)]);
+        campaign.read_back(0, remaining, Some(&report), &reassertion);
+        assert!(campaign.cohorts[0].phase == CohortPhase::Submitted);
+        assert_eq!(campaign.cohorts[0].retry_at, floor);
     }
 }

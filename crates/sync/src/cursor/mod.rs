@@ -580,6 +580,59 @@ impl CursorRegistry {
         }
     }
 
+    /// The current topology generation, sampled together with `f` under the
+    /// registry read lock. A reattach swaps its account handle under the
+    /// write lock in the same cut that advances the generation
+    /// (`replace_topology_committing`), so an account handle loaded in `f`
+    /// is the one this generation belongs to.
+    pub(crate) fn topology_generation_with<R>(
+        &self,
+        f: impl FnOnce() -> R,
+    ) -> (TopologyGeneration, R) {
+        let _guard = self.state.read().expect("poisoned");
+        (
+            TopologyGeneration(self.registry_generation.load(Ordering::SeqCst)),
+            f(),
+        )
+    }
+
+    /// Link a batch of discovered membership edges, each naming the scope
+    /// incarnation it was computed against, in one cut under the write lock.
+    ///
+    /// Answers `false`, linking nothing, when the topology generation is no
+    /// longer `generation`: the edges came from an account a cutover has
+    /// replaced, and the new topology runs its own refresh. An edge whose
+    /// scope is gone, or was deleted and re-established since the snapshot
+    /// (another incarnation), is skipped: `delete_locked` removed that
+    /// scope's edges, and relinking would route hints and lifecycle deletion
+    /// to a scope that no longer exists, or to a new incarnation on the
+    /// strength of a discovery made against the old one.
+    pub(crate) fn link_memberships_if(
+        &self,
+        generation: TopologyGeneration,
+        edges: Vec<(MembershipScope, CursorScope, ScopeIncarnation)>,
+    ) -> bool {
+        let mut guard = self.state.write().expect("poisoned");
+        if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst)) != generation {
+            return false;
+        }
+        for (membership, scope, incarnation) in edges {
+            if guard.incarnations.get(&scope) != Some(&incarnation)
+                || !guard.cursors.contains_key(&scope)
+            {
+                continue;
+            }
+            let entry = guard
+                .membership_index
+                .entry(membership.canonical())
+                .or_default();
+            if !entry.contains(&scope) {
+                entry.push(scope);
+            }
+        }
+        true
+    }
+
     /// Enumerate the cursor scopes covering a membership.
     #[must_use]
     pub fn scopes_for_membership(&self, membership: &MembershipScope) -> Vec<CursorScope> {
@@ -1233,6 +1286,51 @@ mod tests {
         drop(first);
         acquired_rx.await.expect("contender acquires after release");
         contender.await.expect("contender task completes");
+    }
+
+    /// A membership refresh's batch links only into the topology and scope
+    /// incarnations it was computed against: a scope deleted, or deleted and
+    /// re-established, after the snapshot gets no edge back, and a batch from
+    /// before a topology replacement links nothing.
+    ///
+    /// Ablation: linking each edge through `link_membership` relinks all three.
+    #[test]
+    fn a_membership_batch_links_only_into_its_own_topology_and_incarnations() {
+        let membership = MembershipScope::Mailbox(MailboxId("inbox".into()));
+        let scope = CursorScope::Type(ObjectType::Email);
+        let edges = |registry: &CursorRegistry| {
+            registry
+                .all_scope_incarnations()
+                .into_iter()
+                .map(|(scope, incarnation)| (membership.clone(), scope, incarnation))
+                .collect::<Vec<_>>()
+        };
+
+        let registry = CursorRegistry::new();
+        registry.put(cursor(scope.clone(), b"a"));
+        let (generation, ()) = registry.topology_generation_with(|| ());
+        let batch = edges(&registry);
+        registry.delete(&scope);
+        assert!(registry.link_memberships_if(generation, batch.clone()));
+        assert!(registry.scopes_for_membership(&membership).is_empty());
+
+        registry.put(cursor(scope.clone(), b"b"));
+        assert!(registry.link_memberships_if(generation, batch));
+        assert!(
+            registry.scopes_for_membership(&membership).is_empty(),
+            "a re-established scope is another incarnation"
+        );
+
+        let batch = edges(&registry);
+        let replacement = CursorRegistry::new();
+        replacement.put(cursor(scope.clone(), b"c"));
+        registry.replace_topology_preserving_cursors(&replacement);
+        assert!(!registry.link_memberships_if(generation, batch));
+        assert!(registry.scopes_for_membership(&membership).is_empty());
+
+        let (generation, ()) = registry.topology_generation_with(|| ());
+        assert!(registry.link_memberships_if(generation, edges(&registry)));
+        assert_eq!(registry.scopes_for_membership(&membership), vec![scope]);
     }
 
     #[test]

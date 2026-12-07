@@ -24,7 +24,9 @@ per durable lane, compares independently of lane order, and is empty before
 any checkpoint becomes durable. Its private lane identity helper lives with it.
 
 `InvalidationSink::push` is synchronous so a webhook or Pub/Sub receiver can
-inject `WatchEvent` from a non-async thread. `SinkPush::Refused` returns the
+inject `WatchEvent` from a non-async thread; `push_attributed` additionally
+names the `TopologyRevision` the watch was bound to, so a retired watch cannot
+act on the replacement (see "Push"). `SinkPush::Refused` returns the
 event for resubmission after pause or saturation. Invalidations are retained as
 bounded intent and may widen into a full reconcile; controls are handled
 synchronously and may overtake pending invalidations. `AccountControl` reports
@@ -234,6 +236,15 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    Mailbox or Thread. Contact and calendar types cannot claim it by string
    equality. `Folder` memberships have no type tag and retain exact FolderId
    matching; their identity cannot disambiguate equal mail and DAV folder ids.
+   Every refresh (this one, the deferred inventory worker's, a scope
+   re-establishment's, reattach staging's) links each batch in one registry
+   cut fenced on the topology generation its account belongs to and on each
+   target scope's incarnation from the batch's snapshot: a scope deleted or
+   re-established meanwhile gets no edge back, and a refresh from an account
+   a cutover replaced links nothing and ends quietly. The deferred worker
+   samples generation and account handle together under the registry lock;
+   the entry-sampling form is sound only for a private registry or a caller
+   holding `reopen_lock` from account load through refresh.
 6. Spawn workers: ack writer, control applier, push reconciler,
    push lane supervisor, multiplexer,
    backfill orchestrator, deferred-inventory worker (if any),
@@ -632,7 +643,16 @@ memberships into a temporary registry, establishes newly-appeared
 scopes, removes vanished cursors, recreates registered push
 subscriptions whose requested scopes still exist, refreshes the
 capability snapshot, and then swaps the
-handle and registry topology. On a successful swap the replacement
+handle and registry topology. Right after the synchronous cutover it
+replays the priority onto the replacement, because the control applier
+loads the installed (retiring) account for any priority set during the
+unbounded window between the open and the swap; a protocol that mints a
+transport per open would otherwise keep the priority it was opened at
+until the next control event. The bandwidth cap is not replayed there:
+provider cap setters write a budget shared by account id, and a reopen
+stalled past detach's timeout could overwrite a fresh attach's cap. A
+cap set in that window stays unapplied to the successor until the next
+cap event. On a successful swap the replacement
 open's `skipped_scopes` replace the slot's stored lane, so a healed
 namespace disappears from `open_skipped_scopes` and a still-degraded
 one reappears with a fresh classification. The public entry is what a consumer pairs
@@ -681,10 +701,12 @@ reset or disable the replacement. Declining is safe because the replacement's
 own workers re-drive the preserved cursors and streams and raise the directive
 again if the fault persists, and a cursorless deferred scope is established by
 reattach's own discovery. The only `Stamp::Unattributed` producer is a
-consumer-injected `InvalidationSink::push` termination, which by policy acts on whichever
-incarnation is current: the consumer's watch is not one of the engine's
-connections, and sampling the current generation at push time would label an
-event that may predate a reattach with the replacement's identity. The decline
+termination through the unattributed consumer door, `InvalidationSink::push`,
+which acts on whichever incarnation is current: that push names no instance,
+and sampling the current generation at push time would label an event that may
+predate a reattach with the replacement's identity. A consumer that binds its
+watch to a `TopologyRevision` uses `push_attributed` instead, which stamps the
+incarnation the revision names (see "Push"). The decline
 is pinned by `a_stale_stamped_recovery_is_declined_after_its_account_was_replaced`; the
 producers' stamps by `a_lifecycle_termination_is_stamped_with_its_streams_incarnation`,
 `a_deferred_walk_recovery_is_stamped_with_the_incarnation_it_walked`, and the
@@ -1476,10 +1498,23 @@ unconfirmed. A deferred restart keeps the op with its scope lifecycle and
 resumes that retirement before establishing. The writer carries a
 recorded backfill loss across the restart's scope fence as a backfill purge
 mark so the user can replay missing mail. A classified restart otherwise
-preserves backfill progress. A parked `Restart` that never ran still relies
-on the slot record. `ScopeCreated` can reach the same parked intent before
-classifying the row, so retiring it at that point could delete evidence that
-would have triggered an account schema reset.
+preserves backfill progress. A directive restart (`RestartScope`, a capability
+or strategy downgrade's restart) of a cursorless scope that a capacity miss
+declines while the account runs makes its condemnation durable before it
+parks: under the scope owner and an activity guard it reserves and starts the
+same classified retirement its admitted path would, so only the walk waits,
+and a detach before the wake leaves the op to the ledger instead of handing
+the next attachment the rejected row. An op the slot already holds at that
+epoch is reused, never minted twice; `restart_scope_admitted` reuses it too
+for a scope still cursorless. A paused account cuts nothing (a repair reaching
+a paused account deletes nothing), so a pause-declined restart still relies on
+the slot record and is forgotten at detach until a durable restart intent
+exists. The establishment family (`ScopeCreated`, discovery revalidation,
+recorded obligations) keeps the memory-only record on purpose: it classifies
+the row before resetting, an unreadable row being the evidence an account
+schema reset needs, and losing that record at detach is the same as the folder
+having been created while detached. Pinned by
+`a_capacity_declined_restart_retires_the_row_before_it_parks`.
 
 `reset_scope_for_disable` also cleans up scopes that vanished from a
 reattach's discovery. A surviving row is valid to resume, so disable owes no
@@ -2966,9 +3001,13 @@ before entering the writer turn, so it can still handle control and persistence
 requests while delivery is full.
 
 `ChangeDelivery` privately owns the raw broadcast sender. Slot, recovery,
-multiplexer and backfill wiring carry no parallel sender. `new` and `with_numbered_capacity` take the
-sender from the caller, so this holds only because the caller keeps no clone
-to send on: attach keeps only the channel's sentinel receiver. Status
+multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
+and `with_capacities` build the channel inside the gate, so no raw sender
+exists outside it; a caller that needs the ring kept open holds an `observe`
+receiver. The older `new` and `with_numbered_capacity` still take the sender
+from the caller, so through them this holds only because the caller keeps no
+clone to send on: attach keeps only the channel's sentinel receiver. They
+remain until their last callers move to the owning constructors. Status
 publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses data events, including checkpoint-free pages. Observers subscribe through `observe`.
 
 `PagePublisher` supplies each inventory walk with required delivery, control,
@@ -3690,7 +3729,7 @@ lost. Its synchronous mutex and latched `Notify` work off-runtime too.
 Unregister closes the ingress and wakes its reader.
 
 `InvalidationSink::push` returns `SinkPush`: `Accepted`, `Refused(event)` or
-`NotAttached`. It acts on controls synchronously: reconnect requests a full
+`NotAttached` (`push_attributed` adds `Superseded`, below). It acts on controls synchronously: reconnect requests a full
 reconcile, disconnect and warnings broadcast account-scoped warnings, retry
 and reconcile failures record shared throttles and warn
 (`EngineNotice::PushRetrying`), terminal failures broadcast an account-scoped
@@ -3704,6 +3743,32 @@ are submitted to the bounded recovery queue only while the boundary reads
 event for resubmission. A refusal may persist through a consumer pause.
 Controls intentionally overtake pending invalidations: invalidations are
 idempotent wake-ups and no control verdict discharges them.
+
+`InvalidationSink::push_attributed(account, revision, event)` is the
+attributed door, for a receiver that bound its watch to the
+`TopologyRevision` current when the watch was set up (from
+`SyncEngine::topology` or `AccountControl::Replaced`). A revision's cutover is
+the installed incarnation's `AccountGeneration`: both start at the initial
+generation at attach and advance together in the one cutover critical section
+of a committed replacement. The sink registers the attachment id and the
+slot's installed incarnation when attach publishes the slot (not before, so a
+failed attach leaves no entry), and judges a push with one load of the
+incarnation, never taking the view lock (a provider callback inside
+`set_viewed_scopes` may push). A current revision routes as `push`, except
+that an engine directive is stamped `Stamp::Incarnation` with the revision's
+generation, so a reattach that commits before the listener reaches it gets
+the request declined. A revision of an earlier cutover of this attachment
+returns `SinkPush::Superseded` for `Terminated`, `Disconnected` and `Warning`
+(no directive, no throttle, no banner about a retired watch), while
+`Invalidated` and `Reconnected` still wake a full reconcile: an enterprise
+user must not miss mail because the subscription that saw it predates a
+reconnect, and the retired watch's narrow hint may name a reused scope.
+Another attachment's revision, or one ahead of the installed incarnation,
+returns `Superseded` with no effect at all. Effects admitted at the load may
+land just after a concurrent cutover (a throttle or warning, as for the
+engine's own lanes); only the queued directive is fenced afterwards. A
+matching narrow hint can still resolve in a newer topology after it sits in
+the ingress: the attribution fences recovery, not hint resolution.
 
 Ingress and retained work share `InvalidationIntent::bound`: crossing the
 distinct hint capacity replaces narrow intent with a full sweep and counts
@@ -4514,6 +4579,15 @@ wire method and final read-back guard. Campaign flow:
    and enter read-back rather than disappearing from accounting. Slots
    are reserved when retries are scheduled, before readiness waits, so a
    held cohort can consume slots before another cohort retries.
+
+   Each round sets the cohort's next write no earlier than the latest of
+   `HINTLESS_RETRY_WAIT` and every server deadline the round carried (the
+   stream termination's and the per-item answers', resolved from one clock
+   sample). It is a floor, not a fallback: a zero or elapsed hint, or none,
+   still waits it, because net does not sleep after its terminal attempt and
+   an enterprise user expects a retried send or move paced, not hammered.
+   A reassertion authorized by read-back keeps the same deadline, so an early
+   read leaves the rest of the wait and a late one adds none.
 
 4. Read back unresolved submitted objects per cohort. Satisfied observations
    become `Skipped`; failed, missing or indeterminate observations become
@@ -5363,7 +5437,10 @@ orders waived-barrier crossing and incident recording through the writer, tracks
 whether the walk is degraded, and returns `PageVerdict`. A store refusal is
 logged in this shared path and fails either front end before forwarding or
 announcing the barrier. The incident's `resume_from` records the last
-checkpoint the walk accepted before the barrier, if any. It is an observed
+checkpoint the walk accepted before the barrier, if any; a resumed fusion
+walk starts with the acknowledged position it was admitted from, so a barrier
+on its first page names that prefix (the seed grants no completion proof,
+which stays withheld from resumed walks). It is an observed
 position that may precede consumer acknowledgement. Later walks resume from
 durable checkpoint rows. The backfill front end therefore never mints or publishes a positional checkpoint
 for a refused page.
@@ -5438,9 +5515,24 @@ reset keeps, as debt does. Writer order cannot tell "just before the reset"
 from "long before it". The operator's block or waiver is a decision about the
 account's mail that an engine-internal recovery does not revoke: a retained
 `OperatorBlocked` incident keeps parking the scope's orchestrated backfill
-until the operator waives it or a covering proof releases it. The clear's
-staged ledger drops each incident's observed `resume_from` position together
-with every owed deletion purge of either lane.
+until the operator waives it, the operator releases it, or a covering proof
+removes it. The clear's staged ledger drops each incident's observed
+`resume_from` position together with every owed deletion purge of either lane.
+
+`SyncEngine::release_barrier` (`OperatorDecision::Release`,
+`DebtLedger::release_barrier`) is the third operator door: it returns an
+`OperatorBlocked` incident to `Undecided` without accepting any loss. A block
+on a region that has since vanished (deleted mail, ids a schema reset
+re-minted) otherwise had only the waiver as its way out, which declares loss
+nobody has seen; an enterprise operator expects "look again" instead. The
+release changes only the incident's policy, staged and persisted like the
+other decisions. The incident stays and keeps withholding completion until a
+covering proof removes it or a waiver accepts it; a walk that hits the wall
+again re-records it under the same key and keeps `Undecided`. It answers
+`false` with no write for an unknown key, an `Undecided` or `Waived` incident
+(a waiver is never revoked) and a key naming only a debt entry: an entry's
+block may be the automatic one an exhausted lineage budget sets, and re-arming
+it is a budget decision, not a re-observation.
 
 An `OperatorBlocked` barrier parks the scope's backfill BEFORE any wire work:
 the orchestrator asks the writer (`WriterRequest::ScopeBarrierBlocked`) once
@@ -5450,8 +5542,8 @@ deliberate. The check is cheap but it runs on the single account writer that
 also owns every durable mutation, and the rescan tick is one second: without
 recording the park, a blocked scope's retry deadline stays in the past and it
 re-asks the writer every second for as long as the block stands. Recording it
-puts the query on the same 5s-doubling-to-5min ramp, and a later waiver
-releases the scope on the next elapsed tick.
+puts the query on the same 5s-doubling-to-5min ramp, and a later waiver or
+release lets the scope walk on the next elapsed tick.
 
 `bifrost-graph` reports its id-less-value case as `CheckpointBarrier`. The only
 token at page granularity is a continuation of that delta session, dead as soon
@@ -6347,9 +6439,16 @@ cannot decode (`Error::LedgerUnreadable`: `TooOld`, `TooNew` or `Corrupt`) is
 discarded: attach clears every checkpoint row of the account with a ledger
 containing only the account rebaseline demand. Sync starts from empty
 checkpoints. Refusing it failed every attach of the account forever. Open debt, operator waivers and blocks,
-discharge audits and retry budgets are lost (logged at error level); a saved
-receipt handed to `attach_resuming` can bring an old observation back as fresh
-debt without the operator decision that may have closed it. The rebaseline
+discharge audits and retry budgets are lost (logged at error level). A prior
+attachment's change receipt acknowledged afterwards (through `attach_resuming`,
+which adopts nothing from the cleared rows, or `SyncEngine::ack`) on a
+lineage-free scope still imports its debt as `Automatic` and unresolved: the
+decision went with the ledger, and the re-walk reopens the same key anyway.
+The import is kept because the receipt can be the only record of a gap the
+re-walk cannot reconstruct; its cost is debt the re-walk never raises (an
+object deleted since), which a clean walk stamped below it cannot discharge,
+so it costs a repair. Pinned at the ledger by
+`a_replayed_receipt_keeps_a_recorded_decision_and_reopens_only_what_a_discard_forgot`. The rebaseline
 demand tracks the consumer projection owed after the clear. A downgrade takes
 the same path. Any other ledger load error, or a failed clear, fails attach
 and closes the opened
@@ -8084,7 +8183,7 @@ use the `metrics` facade with bounded labels that carry no account IDs:
 
 | Name | Labels | Counted |
 |---|---|---|
-| `bifrost_sync_push_intake_total` | outcome (accepted, refused, not_attached) | per `InvalidationSink::push` |
+| `bifrost_sync_push_intake_total` | outcome (accepted, refused, not_attached, superseded) | per `InvalidationSink::push` and `push_attributed` |
 | `bifrost_sync_push_dropped_total` | - | per coarsening into full intent |
 | `bifrost_sync_stream_failures_total` | recovery (the error's recovery class) | once per failed stream, at `dispatch_stream_failure` |
 | `bifrost_sync_reopens_total` | outcome (installed, not_installed) | per account restart request run |
@@ -8167,7 +8266,8 @@ crates/sync/src/
     mod.rs                // SyncEngine, SyncEngineBuilder, Drop;
                           // detach / reattach / shutdown;
                           // ack, ack, debt,
-                          // repair_debt, waive/block_obligation;
+                          // repair_debt, waive/block_obligation,
+                          // release_barrier;
                           // account_changes_stream,
                           // account_control_stream, invalidation_sink,
                           // subscribe/unsubscribe_push,
@@ -8353,7 +8453,7 @@ no in-engine caller - teardown pulses the slot's
 `PendingCoverage::wake_capacity` directly, having the coverage and no gate - and
 is kept as published surface rather than removed, the same standing as
 `SyncControl::record_checkpoint`. `ChangeDelivery` is public from `delivery`
-(`new`, `with_numbered_capacity`, `reserve`, `observe`, `publish_backfill`,
+(`with_ring_capacity`, `with_capacities`, `new`, `with_numbered_capacity`, `reserve`, `observe`, `publish_backfill`,
 `subscribe`, `min_live`).
 `PendingCoverage` is the sole name for the publication ledger; the `Publications`
 alias is removed. Its guarded state separates `Claims` (pending claims,

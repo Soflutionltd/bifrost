@@ -1455,6 +1455,17 @@ impl PendingCoverage {
     /// allocator, seeded from the durable ledger at attach, never reached; a
     /// walk numbered below it could never discharge that debt, so the scope
     /// would stay owed until a restart reseeded the allocator.
+    ///
+    /// No range guard here, deliberately: `floor` is always a ledger's latest
+    /// generation (or a repair binding the engine minted), and what reaches a
+    /// ledger is bounded before it merges. A codec-restored receipt report is
+    /// refused at decode past the ledger codec's generation ceiling (a token's
+    /// own header generation stamps nothing), and an unencoded receipt
+    /// (`Apply`, or `receipt_debt` on the folded and fenced paths) carries
+    /// stamps a real allocator issued. A report exactly at the ceiling is
+    /// accepted and can push one walk past it; that costs the next load one
+    /// discard, the trade the ceiling documents, never this `expect`.
+    /// Saturating instead would only move the panic to `next_generation`.
     pub(crate) fn raise_generation_floor(&self, floor: WalkGeneration) {
         let next = floor
             .0
