@@ -24,8 +24,11 @@
 //! the resource's VTIMEZONE defines still reads; a floating value is read as
 //! a series-local wall clock; a date stays a date. A writer converts the other
 //! way, from the clock the caller's start names to the clock the provider
-//! writes the start in ([`SeriesClock::rekey`]); the two differ only when a
-//! provider writes a zoneless explicit-offset start in UTC.
+//! writes the start in ([`SeriesClock::rekey`]). CalDAV and JMAP use UTC for
+//! a zoneless explicit-offset start when there is no rule or the rule is
+//! proven to expand alike there. When that proof fails, a named fixed-offset
+//! zone preserves the caller's wall clock and key labels. CalDAV can define
+//! a resource-local zone. JMAP requires a supported whole-hour zone.
 //!
 //! # What cannot be represented
 //!
@@ -318,9 +321,9 @@ impl SeriesClock {
 /// Whether `rule`, written beside `start` on the `wire` clock, is proven to
 /// generate the occurrences it names on `keys`, the clock the caller's start
 /// names (see [`RecurrenceRule::expands_alike_after_shift`]). Writers use
-/// this before encoding a zoneless explicit-offset start in UTC. Keys can
-/// be rekeyed for UTC, while the rule needs this proof to keep the meetings
-/// at their intended instants.
+/// this to decide whether a zoneless explicit-offset start can use UTC with
+/// the rule. Where the proof fails, a named fixed-offset zone can preserve
+/// the wall clock the rule and keys use.
 ///
 /// `false` whenever the shift cannot be shown constant: a clock without fixed
 /// offset rules, or a start with no instant.
@@ -1235,7 +1238,7 @@ mod tests {
                 "RDATE;VALUE=PERIOD;TZID=Europe/Oslo:20260501T090000/PT1H".to_owned(),
             ])
         );
-        // A `09:00+01:00` start with no zone is written in UTC: its keys move.
+        // Writing an unnamed fixed clock as UTC moves its key labels.
         let plus_one = SeriesClock::fixed(Offset::constant(1));
         assert_eq!(
             write_key("EXDATE", key("2026-04-20T09:00:00"), &plus_one, &plus_one),

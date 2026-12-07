@@ -1299,20 +1299,32 @@ a fall-back hour has no key); a floating value is series-local; a date stays a
 date. A nominal period duration is kept as written on the series' own clock and
 carried as its end otherwise. The writers convert from the clock the caller's
 start names to the clock the provider writes the start in
-(`SeriesClock::rekey`), which differs only for a zoneless explicit-offset
-start that a provider writes in UTC, and spell the result with `TZID=`, a `Z`,
+(`SeriesClock::rekey`). CalDAV spells the result with `TZID=`, a `Z`,
 or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs. Only RDATE accepts
 periods. The shared writer refuses an EXDATE period because a reader would
 discard it, leaving the excluded meeting visible after sync.
-The RRULE text cannot be
-rekeyed that way (`BYDAY=MO` from Monday `00:30+01:00`, written beside Sunday
-`23:30Z`, would generate Monday nights), so the writers refuse, as
-`Unsupported`, a rule `rule_survives_rekey` does not PROVE expands alike on the
-written clock (`RecurrenceRule::expands_alike_after_shift` states the proof;
-unproven is refused, not proven wrong), and a start-only edit that moves such a
-start off its stored clock while keeping a stored rule that is not proven
-alike. The caller sends the start with its zone, or the start and rule
-restated in UTC. `recurrence_id` is read-side identity: no create writes it (a
+
+When CalDAV or JMAP writes a zoneless explicit-offset start, it uses UTC if
+the rule is absent or `rule_survives_rekey` proves the rule expands alike in
+UTC. For example, moving a Monday `00:30+01:00` start to Sunday `23:30Z`
+with `BYDAY=MO` would generate Monday nights. The proof is defined by
+`RecurrenceRule::expands_alike_after_shift`. If the proof fails, the writer
+preserves the caller's wall clock and offset in a named fixed zone so a
+copied series keeps its meeting times and weekdays. Both use a verified
+whole-hour `Etc/GMT` name (`Etc/GMT-1` for +01:00). CalDAV writes a
+single-offset VTIMEZONE and uses a resource-local `Bifrost-Fixed-N` name for
+fractional offsets or conflicting definitions. JMAP returns `Unsupported`
+if the fallback needs an offset with no supported fixed zone, including a
+fractional offset.
+
+Recurrence keys follow the selected start clock. CalDAV converts a supplied
+local DATE-TIME `UNTIL` for a timed fixed-zone start to UTC using that zone.
+JMAP renders a supplied UTC cutoff as a local time on the selected clock.
+Read-back carries the generated zone, and an offset echo of the same wall
+time and instant keeps a stored fixed zone. The provider references describe
+the rules for moving a start while retaining stored recurrence.
+
+`recurrence_id` is read-side identity: no create writes it (a
 created event is standalone, so a copied occurrence row becomes its own event).
 A CalDAV resource holding only overrides is keyed on the one basis they all
 state (one clock, one value type); overrides stating different bases fail the
