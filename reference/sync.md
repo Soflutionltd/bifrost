@@ -860,10 +860,12 @@ before the swap closes the replacement and leaves the running handle
 installed - and any subscription already created on that replacement is
 torn down first, with every handle whose delete did not succeed kept in
 the registry as an orphan (`teardown_unconfirmed`, not `desired`).
-`close()` does not delete server-side subscriptions, so a handle the
-engine forgets is an orphan that keeps delivering until the provider
-expires it; an orphan is therefore never recreated against a replacement,
-is carried across swaps, and is retried by the next reopen,
+The engine uses explicit `push_unsubscribe` to confirm deletion. Provider
+implementations may also clean up subscriptions during `close()`, as Graph
+does for webhook and EWS subscriptions. An unconfirmed subscription can
+keep delivering until it is deleted or expires. The engine carries orphan
+handles across swaps without recreating their subscriptions and retries
+their deletion on the next reopen,
 `unsubscribe_push`, or the account's orphan-teardown timer
 (`PushConfig::orphan_teardown_retry_interval`). Each timer-driven teardown uses
 sync scheduler admission and checks the current incarnation's declared throttle
@@ -3260,7 +3262,10 @@ removes the departing number and sweeps against the ledger's own live set in
 one ledger transition). The retirement
 carries the pages' debt forward in the same ledger transition that removes
 the entries, and announces a
-`ChangeStreamLagged` warning on the stream. A page registered but not yet sent
+`ChangeStreamLagged` warning on the stream. The warning reports the retired
+batches and the retained debt. Pause and checkpoint requests can still
+complete and may return a checkpoint that predates those batches.
+A page registered but not yet sent
 is never swept, since a receiver subscribing in that window really does receive
 it. One mutex orders a send with its stamp, a subscribe with its number, and a
 receiver's destruction with its unregister and sweep; the lock order is

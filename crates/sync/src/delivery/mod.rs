@@ -175,8 +175,7 @@ impl Drop for ChangesReceiver {
             target: "bifrost.sync.changes",
             retired,
             "change stream dropped with unacknowledged batches; no live receiver can \
-             acknowledge them, so their coverage debt is carried forward and the \
-             consumer should reconcile from its last durable checkpoint"
+             acknowledge them, so their coverage debt is carried forward"
         );
     }
 }
@@ -1894,14 +1893,11 @@ impl ChangeDelivery {
             bifrost_types::WarningKind::ChangeStreamLagged,
             format!(
                 "a change stream was dropped holding {retired} unacknowledged batches; \
-                 no live receiver can acknowledge them"
+                 no live receiver can acknowledge them. Sync retains their coverage debt. \
+                 Pause and checkpoint requests can still complete and may return a \
+                 checkpoint that predates those batches."
             ),
-        )
-        .with_next_action(bifrost_types::DiagnosticText::user_safe(
-            "their coverage debt is carried forward; re-read from the last durable \
-             checkpoint. Boundary waits (pause / checkpoint_now) stay usable, but the \
-             checkpoint they report may predate the retired batches.",
-        ));
+        );
         let _ = self.publish_unacked(MultiplexerEvent::unacked(
             EventScope::Account,
             Arc::new(SyncEvent::Warning(warning)),
