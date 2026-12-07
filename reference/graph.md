@@ -1296,18 +1296,37 @@ raw token; `with_source` / `with_account_net` take a shared
 one api-base: the client speaks `v1.0` only, and a beta endpoint is not
 configurable because no call site reads one.
 
-`attach_account` is called again on every reopen with the same engine
-id. When the client owns a parent `Net` it mints a fresh `AccountNet`,
-installs it, and then calls `detach()` on the handle it displaced.
-`Net::attach_account` issues a distinct registration token per call and
-does not unregister a previous attachment for the same id, so without
-that explicit teardown each reopen would leak one meter attachment and
-one governor attach count and the host bucket would never be reclaimed.
-Detaching after the install keeps the shared counts from reaching zero,
-so requests still in flight on the displaced handle continue to meter
-against the same counters. When the client was built with
-`with_account_net` there is no parent `Net` and the existing handle is
-retagged instead, which moves its token rather than minting a new one.
+The factory's client is a template that no opened account sends on. Every
+`open` first calls `open_transport`, which forks the template into a client of
+its own (same mailbox route, primary identity, sources and cloud, its own
+transport slot) and attaches only the fork. When the template owns a parent
+`Net`, the fork gets a fresh `AccountNet` registration and the template slot
+is never written, so each opened account owns its transport: the last clone
+of that handle releases its exact registration (bifrost-net's drop of the
+handle inner), and nothing detaches it explicitly, since `close` does not
+bound when admitted work and push cleanup stop using it. A reopen that
+fails after the attach (a profile 500, a `page_owner` read, the
+owner-mismatch refusal, folder discovery), is dropped mid-open, or whose
+replacement the engine discards at cutover therefore leaves the running
+account on the transport, priority and registration it had - an Outlook user
+whose reconnect fails expects the session they have to keep working as it
+was, not to lose its place in the queue. Old and new registrations coexist
+during a cutover; the bandwidth budget is keyed by id, so both draw on one.
+The template's token source is coordinated once at construction, so the
+overlapping registrations share one token cache and one refresh flight.
+
+`attach_account` on a client that already holds a handle still installs the
+replacement and then `detach()`es the displaced one: `Net::attach_account`
+issues a distinct token per call and never unregisters an earlier one, and
+detaching after the install keeps the shared counts from reaching zero.
+
+When the client was built with `with_account_net` there is no parent `Net`
+to mint from: the template's handle is retagged to the engine id under one
+write lock (read, retag and publish together, so concurrent opens cannot
+publish an inert loser), the binding persists even if the open fails, and
+the fork shares that handle. A failed reopen is then harmless only for a seed
+used under a single engine id; opening one seed under a second id moves the
+registration between the two accounts.
 
 `GraphAccountFactory` carries a `GraphClient`, a `PushConfig`,
 a `shared_mailboxes: Vec<String>`, and
@@ -1421,9 +1440,10 @@ serialization so the admitted URL is the sent one.
 
 Every send path takes its transport from one accessor, `attached_net`, and an
 EWS lane from `public_folder::ews_client`. A client with no attached
-`AccountNet` is unreachable - the factory attaches before any `GraphAccount`
-exists, `with_account_net` fills the slot at construction, derived clients
-copy a filled slot, and nothing empties it - so an empty or poisoned slot
+`AccountNet` is unreachable - the factory attaches its per-open fork before
+any `GraphAccount` exists, `with_account_net` fills the slot at construction,
+clients derived from an opened account copy its filled slot, and nothing
+empties it - so an empty or poisoned slot
 is `GraphError::Internal` /
 `EwsError::Internal` -> `Internal(InvariantViolated)`. It used to be minted as
 `Network(Unsent)`, which the engine retried forever although a retry of the
@@ -1514,7 +1534,7 @@ classification. Text runs that do not unescape are a malformed answer rather
 than silently dropped, since dropping one would splice its neighbours into a
 different address.
 
-`AccountFactory::open(account_id)` attaches the `GraphClient` to `bifrost-net`
+`AccountFactory::open(account_id)` attaches a per-open fork of the `GraphClient` to `bifrost-net`
 under the engine `AccountId`, validates the token with a `users/me` profile
 fetch (`get_profile`, whose `mail`/`userPrincipalName` seeds the public-folder
 Autodiscover lookups), constructs a `GraphAccount`, and runs
@@ -1666,7 +1686,8 @@ those transitions therefore live on the registry holding the relevant lock.
   discovery-completeness flag and bounded item-class cache. The discovered
   `user_email` remains account configuration.
 - `set_priority` / `set_bandwidth_cap` delegate to `AccountNet`.
-  Open attaches before account construction; same-id reattachment preserves
+  Open attaches its own fork before account construction, so a setting
+  reaches only that account's handle; same-id reattachment preserves
   the bandwidth budget, while cross-id retagging selects the destination budget.
 
 `crates/graph/src/etag.rs` defines the crate-private `GraphETag` validator.
@@ -4038,8 +4059,8 @@ the engine then records ALONE.
   one (the unrouted profile, or a routed open's
   `/me` bearer read in `page_owner`) is refused with a configuration error
   before the primary identity changes, since the family's open handles were
-  prepared for the old owner. The transport attachment `open` installs before
-  its profile read stays replaced, as after any open that fails there. A user who signs in as someone else gets a new account
+  prepared for the old owner. The refused open's transport is its own fork's
+  and goes with it; the running account keeps its own. A user who signs in as someone else gets a new account
   on a source bound to them.
   Before the profile is read the primary uses the engine account id, which
   never shares. A shared-mailbox client is `mailbox:{key}`, its lowercased

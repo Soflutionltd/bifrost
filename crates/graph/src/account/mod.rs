@@ -523,14 +523,17 @@ impl AccountFactory for GraphAccountFactory {
         &self,
         account_id: bifrost_types::AccountId,
     ) -> AccountFuture<Result<OpenedAccount, AccountError>> {
-        let client = self.client.clone();
+        let template = self.client.clone();
         let push_config = self.push_config.clone();
         let shared_mailboxes = self.shared_mailboxes.clone();
         let public_folders = self.public_folders.clone();
         let delegate_discovery = self.delegate_discovery;
         let webhook_store = Arc::clone(&self.webhook_store);
         Box::pin(async move {
-            client.attach_account(account_id);
+            // The account gets a transport of its own; until this future
+            // returns `Ok` nothing a running sibling reads has changed, so a
+            // failed or dropped reopen leaves the previous account as it was.
+            let client = template.open_transport(account_id);
             let profile = client.get_profile().await.map_err(|e| {
                 super::account::graph_error::into_account_error(
                     e,

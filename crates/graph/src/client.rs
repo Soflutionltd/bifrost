@@ -361,6 +361,10 @@ impl GraphClient {
         let api_base = Base::parse(api_base);
         let rate_limit_host = host_from_api_base(&api_base);
         let outlook_base = derive_outlook_base(&api_base);
+        // Coordinated once here, so every registration `open` mints (an old
+        // and a new account overlap during a reopen) shares one token cache
+        // and one refresh flight; Net keeps a coordinating source as given.
+        let source = Arc::clone(bifrost_net::coordinate(source).as_source());
         Self {
             tally: None,
             inner: Arc::new(ClientInner {
@@ -474,19 +478,69 @@ impl GraphClient {
         // `with_account_net`. Retag the existing `AccountNet` so
         // per-account metering and host bookkeeping move under the
         // engine id; in-flight requests on the old handle continue.
-        let existing = self.account_net();
-        let Some(existing) = existing else {
+        // Read, retag and publish under one write lock, so two concurrent
+        // opens cannot both retag the same source handle and publish the
+        // inert loser over the live winner.
+        let mut slot = self.inner.account_net.write().unwrap_or_else(|poisoned| {
+            tracing::warn!("account_net lock poisoned; recovering attachment slot");
+            poisoned.into_inner()
+        });
+        let Some(existing) = slot.as_ref() else {
             return;
         };
         if existing.account() == &account_id {
             return;
         }
         let retagged = existing.retag(account_id);
-        let mut slot = self.inner.account_net.write().unwrap_or_else(|poisoned| {
-            tracing::warn!("account_net lock poisoned; recovering attachment slot");
-            poisoned.into_inner()
-        });
         *slot = Some(retagged);
+    }
+
+    /// The client one `AccountFactory::open` builds its account on: this
+    /// client's whole family (mailbox route, primary identity, sources,
+    /// cloud) with a transport slot of its own, attached under `account_id`.
+    ///
+    /// With a parent `Net` the fork gets a fresh registration and the
+    /// template's slot is never written, so each opened account owns its
+    /// transport and the last clone of it releases the registration (Net's
+    /// drop of the handle inner). A reopen that fails, is cancelled, or
+    /// whose replacement the engine discards therefore leaves the running
+    /// account on the transport, priority and registration it had: an
+    /// Outlook user whose reconnect fails expects the session they have to
+    /// keep working as it was. Old and new registrations coexist during a
+    /// cutover; the bandwidth budget is per id, so both draw on one budget.
+    ///
+    /// An injected handle (`with_account_net`) has no `Net` to mint from:
+    /// it is retagged in the template slot as before and the fork shares it.
+    /// That keeps a failed reopen harmless only for a seed used under a
+    /// single engine id; a second id moves the registration between them.
+    pub(crate) fn open_transport(&self, account_id: AccountId) -> Self {
+        if self.inner.net.is_none() {
+            self.attach_account(account_id.clone());
+        }
+        let fork = Self {
+            tally: self.tally.clone(),
+            inner: Arc::new(ClientInner {
+                net: self.inner.net.clone(),
+                account_net: RwLock::new(if self.inner.net.is_some() {
+                    None
+                } else {
+                    self.account_net()
+                }),
+                cloud: self.inner.cloud.clone(),
+                rate_limit_host: self.inner.rate_limit_host.clone(),
+                token_source: Arc::clone(&self.inner.token_source),
+                outlook_source: self.inner.outlook_source.clone(),
+                mailbox_id: self.inner.mailbox_id.clone(),
+                primary: Arc::clone(&self.inner.primary),
+                primary_account: Arc::clone(&self.inner.primary_account),
+                #[cfg(test)]
+                scripted: Arc::clone(&self.inner.scripted),
+            }),
+        };
+        if fork.inner.net.is_some() {
+            fork.attach_account(account_id);
+        }
+        fork
     }
 
     pub(crate) fn account_net(&self) -> Option<AccountNet> {

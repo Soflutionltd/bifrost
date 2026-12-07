@@ -1173,6 +1173,51 @@ fn reattaching_the_same_engine_id_does_not_leak_registrations() {
     );
 }
 
+/// A reopen's transport is its own: building, failing and dropping the
+/// replacement leaves the running account's handle, priority and
+/// registration exactly as they were, and the template slot unwritten.
+#[test]
+fn a_discarded_reopen_leaves_the_running_transport_untouched() {
+    let template = GraphClient::new("token");
+    let id = AccountId("graph-discarded-reopen-probe".to_string());
+    let net = template
+        .inner
+        .net
+        .clone()
+        .expect("default client owns a Net");
+
+    let running = template.open_transport(id.clone());
+    let running_net = running.account_net().expect("running account attached");
+    running_net.set_priority(bifrost_types::Priority::Background);
+
+    let replacement = template.open_transport(id.clone());
+    let replacement_net = replacement.account_net().expect("replacement attached");
+    assert_eq!(replacement_net.priority(), bifrost_types::Priority::Normal);
+    drop(replacement_net);
+    drop(replacement);
+
+    assert!(
+        template.account_net().is_none(),
+        "the template slot is unwritten"
+    );
+    let still = running.account_net().expect("running account attached");
+    assert_eq!(still.priority(), bifrost_types::Priority::Background);
+    bifrost_net::MeterSink::record_bytes_in(net.meter().as_ref(), &id, 5);
+    assert_eq!(
+        net.meter().account(id.clone()).bytes_in(),
+        5,
+        "the running account's registration must survive the discarded reopen"
+    );
+    drop(still);
+    drop(running_net);
+    drop(running);
+    assert_eq!(
+        net.meter().account(id).bytes_in(),
+        0,
+        "the last clone of the running handle releases its registration"
+    );
+}
+
 #[tokio::test]
 async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response() {
     let client = GraphClient::new("token");
