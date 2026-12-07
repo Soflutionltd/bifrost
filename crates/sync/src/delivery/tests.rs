@@ -1613,3 +1613,101 @@ async fn a_termination_reaches_a_numbered_reader_whose_advisory_allowance_is_spe
         SyncEvent::Terminated(_)
     ));
 }
+
+fn live_deletion(scope: &CursorScope) -> MultiplexerEvent {
+    MultiplexerEvent::unacked(
+        EventScope::Cursor(scope.clone()),
+        Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+            items: vec![bifrost_types::Change::ObjectChange(
+                bifrost_types::ObjectChange {
+                    id: bifrost_types::ObjectId("x".into()),
+                    kind: bifrost_types::ObjectChangeKind::Destroyed,
+                },
+            )],
+            page_boundary: bifrost_types::PageBoundary::Page,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        })),
+    )
+}
+
+async fn send_live(
+    delivery: &Arc<ChangeDelivery>,
+    coverage: &crate::cursor::PendingCoverage,
+    scope: &CursorScope,
+) -> FencedSend {
+    let reservation = delivery.reserve().await.expect("open gate");
+    reservation
+        .admit(|admission| {
+            admission.publish_live_if_fence(
+                live_deletion(scope),
+                coverage,
+                scope,
+                coverage.scope_fence(scope),
+                &crate::cursor::coverage::LineageClaim::Current,
+                None,
+                true,
+            )
+        })
+        .expect("admitted")
+}
+
+/// R takes a live deletion, S subscribes after it, R departs uncommitted:
+/// no live receiver can ever hold the deletion, so the scope owes a sweep.
+#[tokio::test]
+async fn a_live_batch_lost_with_its_departing_receiver_raises_a_delivery_gap() {
+    let (tx, _) = broadcast::channel(8);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let departing = delivery.subscribe(None, Arc::clone(&coverage));
+    assert_eq!(
+        send_live(&delivery, &coverage, &scope).await,
+        FencedSend::Sent(true)
+    );
+    let _successor = delivery.subscribe(None, Arc::clone(&coverage));
+    assert!(coverage.delivery_gap(&scope).is_none());
+    drop(departing);
+    assert!(
+        coverage.delivery_gap(&scope).is_some(),
+        "the successor joined behind the deletion"
+    );
+}
+
+/// An overlapping successor that was live at the send still holds it.
+#[tokio::test]
+async fn a_departure_leaving_an_eligible_reader_raises_no_delivery_gap() {
+    let (tx, _) = broadcast::channel(8);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let departing = delivery.subscribe(None, Arc::clone(&coverage));
+    let _overlapping = delivery.subscribe(None, Arc::clone(&coverage));
+    send_live(&delivery, &coverage, &scope).await;
+    drop(departing);
+    assert!(coverage.delivery_gap(&scope).is_none());
+}
+
+/// A live batch of changes sent while no numbered receiver is live is a gap
+/// at once; a departure during teardown raises none.
+#[tokio::test]
+async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
+    let (tx, _) = broadcast::channel(8);
+    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    drop(delivery.subscribe(None, Arc::clone(&coverage)));
+    assert_eq!(
+        send_live(&delivery, &coverage, &scope).await,
+        FencedSend::Sent(false)
+    );
+    assert!(coverage.delivery_gap(&scope).is_some());
+
+    let other = CursorScope::Folder(bifrost_types::FolderId("other".into()));
+    let departing = delivery.subscribe(None, Arc::clone(&coverage));
+    send_live(&delivery, &coverage, &other).await;
+    delivery.begin_teardown(&coverage);
+    drop(departing);
+    assert!(coverage.delivery_gap(&other).is_none());
+}

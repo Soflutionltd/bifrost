@@ -1567,6 +1567,12 @@ impl ChangeDelivery {
             return None;
         }
         let event = mint()?;
+        // A complete End's token certifies the scope's live sends before it
+        // (`cursor::delivery_gap`), including checkpoint-free pages no later
+        // checkpoint of their own drive certified. Only an End carries one.
+        if let Some(id) = &event.publication {
+            coverage.certify_by_rebaseline_end(scope, id);
+        }
         let targets: Vec<ReceiverSequence> = match cohort {
             Some(cohort) => cohort
                 .iter()
@@ -1829,6 +1835,48 @@ impl DeliveryAdmission<'_> {
     }
 
     pub(crate) fn publish_inventory_if_fence(
+        self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+        announcement: Option<bifrost_types::Change>,
+    ) -> FencedSend {
+        self.publish_fenced(event, coverage, scope, fence, lineage, announcement, None)
+    }
+
+    /// [`Self::publish_inventory_if_fence`] for a live drive's publication
+    /// (poll or push): an admitted send is also recorded as live exposure
+    /// under this delivery lock (`PendingCoverage::record_live_send`), so a
+    /// receiver departing with it uncommitted, or a send of changes that
+    /// reached no numbered receiver, is a live delivery gap.
+    /// `carries_changes` is false for a page that carries only the synthetic
+    /// membership announcement or a checkpoint-only `Done`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_live_if_fence(
+        self,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        lineage: &crate::cursor::coverage::LineageClaim,
+        announcement: Option<bifrost_types::Change>,
+        carries_changes: bool,
+    ) -> FencedSend {
+        self.publish_fenced(
+            event,
+            coverage,
+            scope,
+            fence,
+            lineage,
+            announcement,
+            Some(carries_changes),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_fenced(
         mut self,
         event: MultiplexerEvent,
         coverage: &crate::cursor::PendingCoverage,
@@ -1836,6 +1884,7 @@ impl DeliveryAdmission<'_> {
         fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
         announcement: Option<bifrost_types::Change>,
+        live: Option<bool>,
     ) -> FencedSend {
         let lead = announcement.map(|head| {
             MultiplexerEvent::unacked(
@@ -1878,6 +1927,12 @@ impl DeliveryAdmission<'_> {
             self.send(lead, event);
             FencedSend::Sent(reached)
         });
+        // Still under the delivery lock that numbered `issued`.
+        if result.is_some()
+            && let Some(data) = live
+        {
+            coverage.record_live_send(scope, issued, publication.as_ref(), data, reached);
+        }
         if result == Some(FencedSend::Sent(true))
             && backfill
             && let Some(id) = &publication

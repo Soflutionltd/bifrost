@@ -588,6 +588,23 @@ impl DetachingAccount {
                     }
                 }
             }
+            // A live delivery gap detected before teardown whose demand the
+            // repair worker (already stopped) never wrote: one level-triggered
+            // writer turn records it, on the same budget. Departures during
+            // teardown raise none (`PendingCoverage::receiver_departed`).
+            if slot.coverage.has_delivery_gaps()
+                && !matches!(
+                    tokio::time::timeout_at(writer_deadline, writer.reevaluate_rebaseline()).await,
+                    Ok(Ok(()))
+                )
+            {
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?account_id,
+                    "could not record the rebaseline owed for live data lost before \
+                     detaching; the next attach does not sweep those scopes for it"
+                );
+            }
         }
         // The writer drains on its OWN budget, and a writer that exhausts it is
         // answered explicitly rather than by falling through the generic

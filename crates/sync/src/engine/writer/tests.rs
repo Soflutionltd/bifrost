@@ -3579,6 +3579,103 @@ async fn account_clear_keeps_each_invalidated_reports_generation() {
     task.await.expect("writer drained");
 }
 
+/// A change row past a live delivery gap carries the gap's repair demand in
+/// the same store operation; while a staged replacement owns the scope's
+/// demand, the row is withheld instead.
+#[tokio::test]
+async fn a_row_past_a_delivery_gap_writes_its_demand_with_it() {
+    use super::rebaseline::GapStage;
+    use crate::cursor::{CoverageClaim, DebtLedger, WalkGeneration};
+    use bifrost_types::{CoverageDomain, InventoryCoverageReport};
+
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            &account,
+        )
+        .await
+        .expect("claim"),
+    );
+    let scope = email_scope();
+    let generation = store
+        .read_change_lane(&account, &scope)
+        .await
+        .expect("read authority")
+        .generation;
+    let coverage = PendingCoverage::new();
+    let ack = |bytes: &[u8]| {
+        let checkpoint = Checkpoint::Change(change_cursor(bytes));
+        let publication = coverage.register(
+            checkpoint.clone(),
+            CoverageClaim::new(
+                InventoryCoverageReport::complete(CoverageDomain::full(scope.clone())),
+                WalkGeneration::for_test(1),
+            )
+            .with_test_generation(generation),
+        );
+        AckRequest {
+            scope: scope.clone(),
+            checkpoint,
+            publication,
+            admitted_whole: false,
+            complete: None,
+        }
+    };
+    let mut ledger = DebtLedger::default();
+
+    let held = super::acknowledge::persist_ack_with_gap(
+        &account,
+        &store,
+        &coverage,
+        &mut ledger,
+        &ack(b"held"),
+        &mut HashMap::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+        &GapStage::Hold,
+    )
+    .await
+    .expect("withheld");
+    assert_eq!(
+        held,
+        super::acknowledge::AckPersistOutcome::Withheld(CompletionRefusal::DeliveryGapPending)
+    );
+    assert!(
+        store
+            .read_change_lane(&account, &scope)
+            .await
+            .expect("read")
+            .checkpoint
+            .is_none(),
+        "no row past the gap"
+    );
+
+    let demand = crate::RebaselineDemand::new(
+        crate::RebaselineTarget::Scope(scope.clone()),
+        crate::RebaselineReason::DeliveryGap,
+    );
+    let outcome = super::acknowledge::persist_ack_with_gap(
+        &account,
+        &store,
+        &coverage,
+        &mut ledger,
+        &ack(b"past"),
+        &mut HashMap::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+        &GapStage::Put(demand.clone(), 1),
+    )
+    .await
+    .expect("acknowledge");
+    assert_eq!(
+        outcome,
+        super::acknowledge::AckPersistOutcome::Committed(None)
+    );
+    let durable = store.get_ledger(&account).await.expect("durable ledger");
+    assert_eq!(durable.rebaseline_demands(), &[demand]);
+}
+
 #[tokio::test]
 async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
     use crate::cursor::{CoverageClaim, DebtLedger, WalkGeneration};

@@ -175,6 +175,13 @@ impl Writer {
             }
             return;
         }
+        // A live delivery gap of this scope rides the row write that would
+        // stand past it (`cursor::delivery_gap`), read in this turn: an
+        // acknowledgement submitted after the departure finds the gap here.
+        let gap = match &req.checkpoint {
+            Checkpoint::Change(_) => self.gap_stage(&req.scope),
+            _ => super::rebaseline::GapStage::Clear,
+        };
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
@@ -189,7 +196,7 @@ impl Writer {
         // from its checkpoint, and released a live sibling publication's
         // capacity on the strength of an acknowledgement the ledger had just
         // refused.
-        let result = persist_ack_request(
+        let result = persist_ack_with_gap(
             &account_id,
             &store,
             &coverage,
@@ -198,8 +205,17 @@ impl Writer {
             &mut self.completed_backfills,
             &mut self.backfill_permits,
             provisional,
+            &gap,
         )
         .await;
+        match (&gap, &result) {
+            (super::rebaseline::GapStage::Covered(revision), _)
+            | (
+                super::rebaseline::GapStage::Put(_, revision),
+                Ok(AckPersistOutcome::Committed(_)),
+            ) => coverage.delivery_gap_recorded(&req.scope, *revision),
+            _ => {}
+        }
         match result {
             Ok(AckPersistOutcome::Withheld(reason)) => {
                 // Only the ledger may have landed. Retire the boundary so
@@ -577,6 +593,9 @@ impl CompletionRefusal {
             Self::Unvouchable => {
                 "the publication does not establish authority for the completion position"
             }
+            Self::DeliveryGapPending => {
+                "live data of the scope was lost and its repair cannot be recorded yet"
+            }
         }
     }
 }
@@ -602,6 +621,7 @@ impl CompletionRefusal {
 // A free function for the reason `discard_backfill` is one: the writer state it
 // updates is borrowed piecewise, and each argument is a distinct piece of it.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) async fn persist_ack_request(
     account_id: &AccountId,
     store: &Arc<super::FencedStore>,
@@ -611,6 +631,34 @@ pub(super) async fn persist_ack_request(
     completed_backfills: &mut HashMap<CursorScope, crate::LaneGeneration>,
     permits: &mut BackfillPermits,
     provisional: &mut ProvisionalMap,
+) -> Result<AckPersistOutcome, AckFailure> {
+    persist_ack_with_gap(
+        account_id,
+        store,
+        coverage,
+        ledger,
+        req,
+        completed_backfills,
+        permits,
+        provisional,
+        &super::rebaseline::GapStage::Clear,
+    )
+    .await
+}
+
+/// [`persist_ack_request`], with the scope's live delivery gap as the writer
+/// read it in this turn (`Writer::gap_stage`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn persist_ack_with_gap(
+    account_id: &AccountId,
+    store: &Arc<super::FencedStore>,
+    coverage: &PendingCoverage,
+    ledger: &mut crate::cursor::DebtLedger,
+    req: &AckRequest,
+    completed_backfills: &mut HashMap<CursorScope, crate::LaneGeneration>,
+    permits: &mut BackfillPermits,
+    provisional: &mut ProvisionalMap,
+    gap: &super::rebaseline::GapStage,
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
     // A prior attachment's BACKFILL receipt is withheld before the claim
@@ -1013,6 +1061,35 @@ pub(super) async fn persist_ack_request(
             .map_err(AckFailure::Store)?;
         candidate.commit(ledger);
         return Ok(AckPersistOutcome::AlreadyPersisted);
+    }
+
+    // A live delivery gap of the scope (`cursor::delivery_gap`): the row
+    // would stand past live data no consumer committed, so its repair is
+    // written in the same store operation, and no row past the gap is ever
+    // durable without it. While a replacement being staged owns the scope's
+    // demand, the repair cannot be written (the staged demand's abort would
+    // take it back), so the row waits: an Outlook user expects the folder to
+    // catch up a moment later, not to keep a message deleted elsewhere.
+    match gap {
+        super::rebaseline::GapStage::Hold => {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?account_id,
+                scope = ?req.scope,
+                "withholding a live position past lost live data while a replacement \
+                 owns the scope's rebaseline demand"
+            );
+            persist_ledger_only(account_id, store, ledger)
+                .await
+                .map_err(AckFailure::Store)?;
+            return Ok(AckPersistOutcome::Withheld(
+                CompletionRefusal::DeliveryGapPending,
+            ));
+        }
+        super::rebaseline::GapStage::Put(demand, _) => {
+            candidate.put_rebaseline_demand(demand.clone());
+        }
+        super::rebaseline::GapStage::Clear | super::rebaseline::GapStage::Covered(_) => {}
     }
 
     if matches!(req.checkpoint, Checkpoint::Change(_)) {

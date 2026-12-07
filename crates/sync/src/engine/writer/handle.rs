@@ -166,6 +166,13 @@ impl WriterHandle {
             .coverage
             .as_ref()
             .is_some_and(|coverage| !coverage.establishment_void(&token));
+        // The same point orders the acknowledgement against a departure for
+        // live delivery gaps: submitted first, it certifies the live data
+        // through it, so the departure finds nothing lost
+        // (`cursor::delivery_gap`).
+        if let Some(coverage) = &self.coverage {
+            coverage.certify_live_submission(&token);
+        }
         self.request(|done| {
             WriterRequest::Ack(AckRequest {
                 scope,

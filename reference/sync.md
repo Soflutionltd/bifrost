@@ -2207,8 +2207,9 @@ there after a restart, and the store that holds it is the consumer's; a
 consumer that acknowledges past a gap in its own store is outside the contract,
 as one that acknowledges before committing is. The engine-side gaps it can see
 (a page that reached no numbered receiver, a departing receiver) are its own to
-handle; see the establishment window below and the delivery-gap chain break in
-the live drive. The `SyncEngine::ack` doc carries the same text for consumers.
+handle; see the establishment window below, the delivery-gap chain break in
+the live drive, and "Live delivery gaps" under the rebaseline demands. The
+`SyncEngine::ack` doc carries the same text for consumers.
 
 `account_changes_observer` uses the same receive API over a best-effort
 broadcast ring. Overflow yields an account-scoped `ChangeStreamLagged` warning
@@ -6197,15 +6198,15 @@ and the void window still blocks its acknowledgements. Pinned by
 replacement hole (A departs with a batch unacknowledged, B acknowledges a
 successor) outside any establishment, and so does a live batch sent while no
 numbered receiver is live (its registration is retired, its cursor still
-installed); it is not covered here. The window's scope restart is NOT a
+installed); this window does not cover it. The window's scope restart is NOT a
 recovery for it: a provider whose fresh establishment is `Ready` samples a
 server head past the lost batch and past anything that arrived since, and a
 same-lineage re-walk keeps rows the lost batch deleted, so applying this
 window to the live lane would lose mail the engine delivers today. Replaying
 from the last durable row is not one either (a snapshot-diff cursor cannot
 replay a deletion, and provisional reattach rows are not a certified floor).
-Closing it needs a recorded per-scope delivery gap that blocks durable
-advance, plus a reconciliation walk that removes absent entries.
+It is a live delivery gap instead, answered by a rebaseline sweep of the
+scope: see "Live delivery gaps" under the rebaseline demands.
 
 Restart seeds the allocator from durable rows only, so a receipt the previous
 attachment minted can carry a generation this attachment issues again. No
@@ -6859,9 +6860,59 @@ detach), or a restart discards the stage. A hydration result never creates an ob
 domain object from a request issued before an applied complete End is
 discarded and re-requested.
 
-Not guaranteed here: live data a receiver was sent and lost by departing
-before committing, with a later receiver acknowledging past it. That is the
-general live delivery gap every scope has, not a rebaseline property.
+### Live delivery gaps
+
+Live change data no committing consumer can hold any more, while the scope's
+installed cursor and a later acknowledgement step past it, is a LIVE DELIVERY
+GAP (`cursor/delivery_gap.rs`). Two doors: a numbered receiver departs holding
+live data it never committed and every receiver still live subscribed after
+that data was sent; or a live batch carrying changes is sent while no numbered
+receiver is live. A user who deleted a message elsewhere expects it gone, so
+the gap becomes a scope rebaseline demand, reason `DeliveryGap`, and the sweep
+above shows the consumer what it missed (its complete End deletes every edge
+the enumeration lacks).
+
+- **Exposure.** Every admitted live-drive send (poll or push,
+  `DeliveryAdmission::publish_live_if_fence`) is recorded under the delivery
+  lock with the receiver count at the send and its certifier: the number of
+  the first change publication of the scope at or after it. Fusion is not:
+  its pages stay under the establishment window. A checkpoint-only `Done`
+  adds nothing but certifies the data before it. Bounded per scope: past the
+  cap the two oldest entries fold into one (older readers, later certifier),
+  which can only cost a spurious sweep.
+- **Certification** is judged when the consumer submits an acknowledgement
+  (`WriterHandle::ack`), as the establishment window is: a change publication
+  of this ledger numbered `n` certifies the scope's exposure through `n`,
+  because an acknowledgement certifies the shared consumer store holds the
+  prefix through it. That is a dependency on the contract, not a check: an
+  acknowledgement of a later position while the receiver holding earlier data
+  has not committed it erases the evidence before the departure can see it.
+  A complete rebaseline End, when minted, certifies every live send before it
+  (the attempt's lease kept live sends out of it).
+- **Gaps** are raised at a departure (front exposure beyond every live
+  receiver) and at a readerless send of changes. A departure during detach
+  teardown raises none, for the same ruling that makes the departure sweep
+  inert. Exposure and gaps survive scope and account fences: a fence revokes a
+  producer's authority, it does not relieve the obligation to the consumer.
+- **Durability.** A change row written by an acknowledgement while its scope
+  has a pending gap carries the demand in the same store operation, so no row
+  past a gap is durable without its repair. The repair worker also wakes on
+  every gap and has the writer record pending gaps (`reevaluate_rebaseline`
+  records them first, even with no account demand); detach records the rest
+  on the writer's budget. An outstanding scope demand whose sweep has not
+  issued a complete End absorbs the gap; one whose End is issued is replaced
+  under a fresh id (that End's enumeration may predate the lost data). While
+  a replacement being staged owns the scope's demand, nothing can be made
+  durable (its abort would take it back), so a change row of that scope is
+  withheld, `CompletionRefusal::DeliveryGapPending`, until the cutover or
+  abort. The account demand does not clear while any gap is pending
+  (`Writer::parent_settles`, read after its registry cut).
+
+Not guaranteed: a gap is lost if the process ends before the writer records
+it, even with no later acknowledgement and no row advance (a durable pre-send
+marker would cost an awaited store write per live batch). A demand for a scope
+with no installed cursor waits until the scope returns or topology absence
+resolves it.
 
 ## Checkpoint store
 
@@ -8093,6 +8144,7 @@ crates/sync/src/
                           // capacity (`backfill_in_flight`,
                           // `await_backfill_capacity`,
                           // `receiver_departed`)
+    delivery_gap.rs       // live exposure and delivery gaps (DeliveryGap demands)
     envelope.rs           // types-owned cursor codec + engine error translation
     ledger.rs             // DebtLedger: entries, barriers, retained proofs,
                           // compacted discharge audit, folded parent links

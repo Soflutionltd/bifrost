@@ -16,6 +16,7 @@ pub(crate) mod chain;
 pub(crate) use chain::ChainPosition;
 pub(crate) mod continuation;
 pub mod coverage;
+mod delivery_gap;
 pub mod envelope;
 mod establishment;
 pub mod ledger;

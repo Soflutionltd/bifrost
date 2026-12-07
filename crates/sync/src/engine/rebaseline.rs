@@ -104,9 +104,26 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
         }
         let certified = slot.cursors.continuation_notified();
         let subscribed = slot.subscriber_notify.notified();
-        tokio::pin!(certified, subscribed);
+        let gapped = slot.coverage.delivery_gap_raised();
+        tokio::pin!(certified, subscribed, gapped);
         certified.as_mut().enable();
         subscribed.as_mut().enable();
+        gapped.as_mut().enable();
+        // A live delivery gap is work even with no durable demand yet: the
+        // writer turns it into one (`reevaluate_rebaseline` records gaps
+        // first). Read after the wake is armed, so a gap raised in between
+        // still wakes the loop.
+        let gaps = slot.coverage.has_delivery_gaps();
+        // Before the ledger read, so a gap's fresh demand is swept in this
+        // pass rather than after the next tick.
+        if gaps
+            && matches!(
+                writer.reevaluate_rebaseline().await,
+                Err(Error::ShuttingDown)
+            )
+        {
+            return;
+        }
         let ledger = match writer.get_ledger().await {
             Ok(ledger) => ledger,
             Err(Error::ShuttingDown) => return,
@@ -191,6 +208,7 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
         tokio::select! {
             () = slot.shutdown.cancelled() => return,
             () = &mut certified => {}
+            () = &mut gapped => {}
             () = &mut subscribed, if !receivers => {}
             () = tokio::time::sleep_until(wake), if !idle => {}
             () = idle_wait(&slot), if idle => {}

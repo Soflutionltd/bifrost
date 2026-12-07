@@ -152,7 +152,10 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 24 adds the per-lane retirement op tables before optional reasons.
 // Version 25 adds rebaseline demands before optional reasons.
 // Version 26 adds the staged rebaseline undo table after repaired children.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 26;
+// Version 27 adds the DeliveryGap rebaseline reason tag (6).
+pub const LEDGER_ENVELOPE_VERSION: u32 = 27;
+/// First ledger version whose rebaseline demands may carry reason tag 6.
+const DELIVERY_GAP_REASON_VERSION: u32 = 27;
 const STAGED_REBASELINES_VERSION: u32 = 26;
 const REBASELINE_DEMANDS_VERSION: u32 = 25;
 const RETIREMENT_OPS_VERSION: u32 = 24;
@@ -406,6 +409,7 @@ fn write_rebaseline_demand(out: &mut Vec<u8>, demand: &RebaselineDemand) {
         RebaselineReason::MissingCheckpoint => 3,
         RebaselineReason::UntrustedInventoryResume => 4,
         RebaselineReason::UnprovenContinuation => 5,
+        RebaselineReason::DeliveryGap => 6,
     });
     match &demand.namespace {
         None => out.push(0),
@@ -416,7 +420,10 @@ fn write_rebaseline_demand(out: &mut Vec<u8>, demand: &RebaselineDemand) {
     }
 }
 
-fn read_rebaseline_demand(reader: &mut Reader<'_>) -> Result<RebaselineDemand, Error> {
+fn read_rebaseline_demand(
+    reader: &mut Reader<'_>,
+    version: u32,
+) -> Result<RebaselineDemand, Error> {
     let id = uuid::Uuid::from_bytes(reader.array()?);
     let target = match reader.u8()? {
         0 => RebaselineTarget::Account,
@@ -434,6 +441,7 @@ fn read_rebaseline_demand(reader: &mut Reader<'_>) -> Result<RebaselineDemand, E
         3 => RebaselineReason::MissingCheckpoint,
         4 => RebaselineReason::UntrustedInventoryResume,
         5 => RebaselineReason::UnprovenContinuation,
+        6 if version >= DELIVERY_GAP_REASON_VERSION => RebaselineReason::DeliveryGap,
         _ => {
             return Err(Error::Other(
                 "ledger envelope: unknown rebaseline reason".into(),
@@ -648,7 +656,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         let mut ids = std::collections::HashSet::new();
         let mut targets = std::collections::HashSet::new();
         for _ in 0..count {
-            let demand = read_rebaseline_demand(&mut reader)?;
+            let demand = read_rebaseline_demand(&mut reader, version)?;
             if !ids.insert(demand.id) || !targets.insert(demand.target.clone()) {
                 return Err(duplicate("rebaseline demand"));
             }
@@ -683,7 +691,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
             let prior = match reader.u8()? {
                 0 => StagedRebaselinePrior::Nothing,
                 1 => {
-                    let demand = read_rebaseline_demand(&mut reader)?;
+                    let demand = read_rebaseline_demand(&mut reader, version)?;
                     if demand.target != RebaselineTarget::Scope(scope.clone()) {
                         return Err(Error::Other(
                             "ledger envelope: staged prior belongs to another scope".into(),

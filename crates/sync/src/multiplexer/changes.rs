@@ -618,9 +618,15 @@ pub(crate) async fn drive_changes_stream_admitted(
                     }
                     None => None,
                 };
-                match admission
-                    .publish_inventory_if_fence(me, &coverage, &scope, fence, &lineage, lead)
-                {
+                match admission.publish_live_if_fence(
+                    me,
+                    &coverage,
+                    &scope,
+                    fence,
+                    &lineage,
+                    lead,
+                    carries_changes,
+                ) {
                     FencedSend::Sent(reached) => Some((reached, expected)),
                     refused => {
                         if let Some(id) = expected {
@@ -747,12 +753,14 @@ pub(crate) async fn drive_changes_stream_admitted(
             //
             // Its cursor is still installed, so a receiver subscribing later
             // and acknowledging a successor commits past a batch nobody
-            // persisted. Known and deliberately not answered here: neither
-            // holding the cursor back (the poll re-sends the same page to
-            // observers forever while no acknowledger exists) nor the
-            // establishment window's scope restart (a `Ready` provider's fresh
-            // probe skips the batch and everything since) is a recovery; it
-            // needs a recorded delivery gap and a reconciliation walk.
+            // persisted. Neither holding the cursor back (the poll re-sends
+            // the same page to observers forever while no acknowledger
+            // exists) nor the establishment window's scope restart (a `Ready`
+            // provider's fresh probe skips the batch and everything since)
+            // recovers it. The send recorded a live delivery gap for the
+            // scope instead (`cursor::delivery_gap`), which the writer makes a
+            // `DeliveryGap` rebaseline demand: the sweep re-enumerates the
+            // scope and the consumer drops what the enumeration lacks.
             control.retire_publication(expected);
         }
         if let Some(outcome) =

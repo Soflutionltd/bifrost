@@ -893,6 +893,11 @@ pub enum RebaselineReason {
     /// on: its chain restarted (changes reached no receiver), or it was
     /// repaired before a restart and this incarnation holds no anchor for it.
     UnprovenContinuation,
+    /// Live change data of the scope was lost before any consumer committed
+    /// it: the last receiver that could hold it departed, or it was sent
+    /// while no numbered receiver was live. A later acknowledgement can
+    /// commit past it, so only a sweep shows the consumer what it missed.
+    DeliveryGap,
 }
 
 impl RebaselineDemand {

@@ -368,6 +368,12 @@ pub enum CompletionRefusal {
     /// written (an unfenced change token still contributes its debt); or it is a completion marker whose walk
     /// this attachment can no longer judge. The stored position is unchanged.
     Unvouchable,
+    /// Live change data of the scope was lost before any consumer committed
+    /// it, and a replacement being staged owns the scope's rebaseline demand,
+    /// so the repair cannot be made durable yet. The position is not written
+    /// (it would stand past the lost data with no repair owed); acknowledge
+    /// a later batch once the replacement has settled.
+    DeliveryGapPending,
 }
 
 /// Re-export of `bifrost_types::Warning`. Engine callers continue to

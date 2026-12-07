@@ -80,7 +80,93 @@ pub(crate) struct RebaselineState {
     accepted: HashSet<uuid::Uuid>,
 }
 
+/// How a pending live delivery gap of a scope (`cursor::delivery_gap`)
+/// becomes durable in the write the writer is about to make.
+#[derive(Debug)]
+pub(crate) enum GapStage {
+    /// No gap pending.
+    Clear,
+    /// The scope's outstanding demand already covers it: its sweep has not
+    /// issued a complete End, so the enumeration will postdate the lost data.
+    /// The gap is consumed without a write.
+    Covered(u64),
+    /// Put this demand in the write; the gap is consumed once it lands.
+    Put(crate::RebaselineDemand, u64),
+    /// A replacement being staged owns the scope's demand and its abort would
+    /// take back anything written over it: nothing can be made durable yet.
+    Hold,
+}
+
 impl Writer {
+    /// How `scope`'s pending live delivery gap rides the next write.
+    ///
+    /// A fresh `DeliveryGap` demand when the scope owes none, or when the
+    /// writer already issued a complete End for the one it owes: that End's
+    /// enumeration may predate the lost data (live sends resume once the
+    /// attempt releases its lease), so settling it must not discharge the
+    /// gap, and the fresh id makes it stale. Conservative: a late departure
+    /// revealing data sent before the End costs one more sweep.
+    pub(super) fn gap_stage(&self, scope: &CursorScope) -> GapStage {
+        let Some(revision) = self.coverage.delivery_gap(scope) else {
+            return GapStage::Clear;
+        };
+        let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
+        let target = crate::RebaselineTarget::Scope(scope.clone());
+        let fresh = || {
+            GapStage::Put(
+                crate::RebaselineDemand::new(target.clone(), crate::RebaselineReason::DeliveryGap),
+                revision,
+            )
+        };
+        match ledger
+            .rebaseline_demands()
+            .iter()
+            .find(|demand| demand.target == target)
+        {
+            None => fresh(),
+            Some(owed) if !self.coverage.staged_demand_sweepable(ledger, owed.id) => GapStage::Hold,
+            Some(owed) if self.rebaseline.issued.contains_key(&owed.id) => fresh(),
+            Some(_) => GapStage::Covered(revision),
+        }
+    }
+
+    /// Make every pending live delivery gap durable as a scope demand, in one
+    /// ledger write (`cursor::delivery_gap`). Level-triggered from the repair
+    /// worker and the detach drain; a failed write consumes nothing, and a
+    /// gap whose scope demand a staged replacement owns waits for its cut or
+    /// abort.
+    pub(super) async fn record_delivery_gaps(&mut self) -> Result<(), Error> {
+        let pending = self.coverage.delivery_gaps();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut written = Vec::new();
+        let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
+        let mut staged = ledger.stage();
+        for (scope, _) in pending {
+            match self.gap_stage(&scope) {
+                GapStage::Covered(revision) => {
+                    self.coverage.delivery_gap_recorded(&scope, revision);
+                }
+                GapStage::Put(demand, revision) => {
+                    staged.put_rebaseline_demand(demand);
+                    written.push((scope, revision));
+                }
+                GapStage::Clear | GapStage::Hold => {}
+            }
+        }
+        if written.is_empty() {
+            return Ok(());
+        }
+        persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        staged.commit(ledger);
+        for (scope, revision) in written {
+            self.coverage.delivery_gap_recorded(&scope, revision);
+        }
+        Ok(())
+    }
+
     /// Whether `demand` is `scope`'s outstanding demand and may be swept now:
     /// one a reattach attempt staged is not, until that attempt's cutover
     /// commits (`PendingCoverage::staged_demand_sweepable`). This one test
@@ -366,6 +452,13 @@ impl Writer {
         }
         // Every child judged at one registry cut.
         let current = self.registry.as_ref()?.current_validations(&self.coverage);
+        // Read after the cut: a live delivery gap raised before it (and not
+        // yet a demand in `ledger`) holds the parent, so it cannot clear over
+        // a child projection that just lost data. One raised after the cut
+        // is a loss after the proof, an independent scope demand.
+        if self.coverage.has_delivery_gaps() {
+            return None;
+        }
         ledger
             .account_rebaseline_settles(evidence, |scope| {
                 matches!((current.get(scope), pins.get(scope)),
@@ -392,6 +485,9 @@ impl Writer {
     /// repaired children whose continuation is unproven, and clear the
     /// account demand if every proof now holds.
     pub(super) async fn reevaluate_rebaseline(&mut self) -> Result<(), Error> {
+        // First, so a child that just lost live data owes its sweep before
+        // the parent is judged.
+        self.record_delivery_gaps().await?;
         let accepted: Vec<uuid::Uuid> = self.rebaseline.accepted.iter().copied().collect();
         for demand in accepted {
             let _settled = self.settle_end(demand).await?;

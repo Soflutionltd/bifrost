@@ -333,7 +333,20 @@ impl Writer {
                     error = %error,
                     "could not durably roll back staged rebaseline demands"
                 );
+                return;
             }
+        }
+        // A live delivery gap held behind a staged demand can be recorded
+        // now that the staged id is gone; in the same turn, so an abort
+        // served by the final drain does not let the writer exit with it.
+        if let Err(error) = self.record_delivery_gaps().await {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?self.account_id,
+                error = %error,
+                "could not record the rebaseline owed for lost live data after a \
+                 replacement was rolled back"
+            );
         }
     }
 

@@ -810,6 +810,9 @@ struct Ledger {
     /// here so a publication is admitted against it under this guard. See
     /// `crate::cursor::lineage`.
     lineages: HashMap<CursorScope, crate::cursor::lineage::LineageGate>,
+    /// Live data no committing consumer may hold, and the gaps it left. Not a
+    /// fence: no reset discharges it. See `cursor::delivery_gap`.
+    delivery_gaps: super::delivery_gap::DeliveryGaps,
 }
 
 #[derive(Debug, Default)]
@@ -1058,6 +1061,7 @@ impl Ledger {
             last_backfill_mint: HashMap::new(),
             chain_successors: HashMap::new(),
             lineages: HashMap::new(),
+            delivery_gaps: super::delivery_gap::DeliveryGaps::default(),
         }
     }
 
@@ -1160,6 +1164,10 @@ pub struct PendingCoverage {
     /// [`PendingCoverage::establishment_disturbed`] for its own scope, which is
     /// the authority. See [`PendingCoverage::disturbances`].
     disturbances: tokio::sync::watch::Sender<u64>,
+    /// Fired when a live delivery gap is raised, so the repair worker asks the
+    /// writer to make it durable at once. A wake only; the gap set is the
+    /// authority. See [`PendingCoverage::delivery_gap_raised`].
+    gap_raised: tokio::sync::Notify,
 }
 
 /// A publication proven minted by one specific ledger
@@ -1296,6 +1304,7 @@ impl Default for PendingCoverage {
             capacity: tokio::sync::Notify::new(),
             owners: Mutex::new(HashMap::new()),
             disturbances: tokio::sync::watch::Sender::new(0),
+            gap_raised: tokio::sync::Notify::new(),
         }
     }
 }
@@ -2566,30 +2575,114 @@ impl PendingCoverage {
         // receiver may hold unpersisted pages of an establishment in flight,
         // which the sweep cannot see because they were never registered.
         //
-        // Ordinary live change batches it held unacknowledged are judged
-        // nowhere, deliberately: voiding their scope would route it to the
-        // window's scope restart, and for a provider whose fresh establishment
-        // is `Ready` that restart samples a head past the lost batch and past
-        // anything newer, losing mail the successor's acknowledgement would
-        // at least have delivered. That hole needs a delivery-gap record and
-        // a reconciliation walk, not this window.
+        // Ordinary live change data it held uncommitted is not voided here:
+        // voiding the scope would route it to the window's scope restart, and
+        // for a provider whose fresh establishment is `Ready` that restart
+        // samples a head past the lost data and past anything newer. It is a
+        // live delivery gap instead (below, `cursor::delivery_gap`), answered
+        // by a rebaseline sweep of the scope.
         let voided = if was_live {
             self.disturb_establishments(&mut ledger)
         } else {
             0
         };
+        let tearing_down = self.loss.tearing_down.load(Ordering::Acquire);
+        let min_live = ledger.ring.live.iter().next().copied();
+        // Inert during teardown, like the sweep and for the same ruling: a
+        // consumer that ends the attachment holding uncommitted data forfeits
+        // it by contract.
+        let gap = was_live && !tearing_down && ledger.delivery_gaps.departed(min_live);
         let retired = voided
-            + if self.loss.tearing_down.load(Ordering::Acquire) {
+            + if tearing_down {
                 0
             } else {
-                let min_live = ledger.ring.live.iter().next().copied();
                 self.sweep_undelivered(&mut ledger, min_live)
             };
         drop(ledger);
+        if gap {
+            self.gap_raised.notify_one();
+        }
         if was_live || retired > 0 {
             self.wake_capacity();
         }
         retired
+    }
+
+    /// A live drive's fenced send of `scope` went out (see
+    /// `cursor::delivery_gap`). Called under the delivery lock that numbered
+    /// `issued`, after the send, so no departure or subscription falls between
+    /// the two. `data` is whether it carries changes, `reached` whether a
+    /// numbered receiver was live.
+    pub(crate) fn record_live_send(
+        &self,
+        scope: &CursorScope,
+        issued: crate::delivery::ReceiverSequence,
+        publication: Option<&AckToken>,
+        data: bool,
+        reached: bool,
+    ) {
+        let number = publication
+            .filter(|id| self.minted_here(id))
+            .map(|id| id.0.0);
+        let gap = self
+            .guard()
+            .delivery_gaps
+            .sent(scope, issued, number, data, reached);
+        if gap {
+            self.gap_raised.notify_one();
+        }
+    }
+
+    /// The consumer submitted an acknowledgement of `id`: if it is one of this
+    /// ledger's change publications, the shared consumer store holds the
+    /// scope's live data through it. Judged at submission, as the
+    /// establishment window is: the commit it certifies already happened.
+    pub(crate) fn certify_live_submission(&self, id: &AckToken) {
+        if !self.minted_here(id) {
+            return;
+        }
+        let Some(Checkpoint::Change(cursor)) = id.1.checkpoint.as_ref() else {
+            return;
+        };
+        self.guard().delivery_gaps.certified(&cursor.scope, id.0.0);
+    }
+
+    /// A complete rebaseline End of `scope` was minted as `id`: it reconciles
+    /// every live send before it (the attempt's lease kept them out of the
+    /// attempt), so it certifies the scope's uncertified suffix.
+    pub(crate) fn certify_by_rebaseline_end(&self, scope: &CursorScope, id: &AckToken) {
+        if self.minted_here(id) {
+            self.guard().delivery_gaps.certify_suffix(scope, id.0.0);
+        }
+    }
+
+    /// Live delivery gaps not yet made durable, `(scope, revision)`, oldest
+    /// first.
+    pub(crate) fn delivery_gaps(&self) -> Vec<(CursorScope, u64)> {
+        self.guard().delivery_gaps.pending()
+    }
+
+    /// The revision of `scope`'s pending live delivery gap, if any.
+    pub(crate) fn delivery_gap(&self, scope: &CursorScope) -> Option<u64> {
+        self.guard().delivery_gaps.pending_for(scope)
+    }
+
+    /// Whether any live delivery gap waits to be made durable.
+    pub(crate) fn has_delivery_gaps(&self) -> bool {
+        self.guard().delivery_gaps.any_pending()
+    }
+
+    /// The writer made `revision` of `scope`'s gap durable as a demand (or
+    /// found one that covers it); a newer revision stays.
+    pub(crate) fn delivery_gap_recorded(&self, scope: &CursorScope, revision: u64) {
+        self.guard().delivery_gaps.recorded(scope, revision);
+    }
+
+    /// Resolves when a live delivery gap is raised after this call. Create it
+    /// BEFORE reading [`Self::has_delivery_gaps`]; a raise with no waiter
+    /// leaves a permit.
+    pub(crate) fn delivery_gap_raised(&self) -> tokio::sync::futures::Notified<'_> {
+        self.gap_raised.notified()
     }
 
     /// Backfill capacity currently in flight: published pages some live numbered

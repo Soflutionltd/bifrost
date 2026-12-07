@@ -323,28 +323,6 @@ can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
 
-## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
-
-**Reported by:** the fusion establishment-window fix and re-traced from
-source during live delivery review. The remaining work is tracked in
-`notes/todo.md` under "Live data lost with a departing receiver is never
-recovered."
-
-When the last eligible numbered receiver departs before committing a live
-batch, `PendingCoverage::receiver_departed` leaves the lost live prefix
-unjudged. A receiver that joined after the enqueue can acknowledge a successor
-and commit past that prefix, even if the two subscriptions overlapped.
-`ChangesReceiver::drop` sends no retirement warning when nothing was retired.
-
-A live batch sent with no numbered receiver has a related gap. The live drive
-can install its cursor and retire the undelivered publication, allowing a
-later acknowledgement to advance past the skipped batch. Numbered queue
-saturation backpressures the producer, so it does not cause this gap.
-
-The remaining work is to detect and record live delivery gaps before a later
-acknowledgement can commit past them, then use the existing scope rebaseline
-demand and repair drive to reconcile the consumer's projection.
-
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 
 **Reported by:** the Graph thread-search fix (latent; traced from source, not
