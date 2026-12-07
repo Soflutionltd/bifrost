@@ -155,7 +155,7 @@ impl Drop for ChangesReceiver {
 /// when `n` numbers had been issued can reach only receivers numbered below
 /// `n`. This lets the departure sweep find batches no reader can still reach.
 ///
-////// A count, or a "has anyone left" epoch, answers correctly only when the
+/// A count, or a "has anyone left" epoch, answers correctly only when the
 /// account passes through zero subscribers, and a consumer replaced by an
 /// OVERLAPPING successor never does: A holds unacknowledged pages, B subscribes,
 /// A drops, the count goes 1 -> 2 -> 1 without reaching zero, and B started

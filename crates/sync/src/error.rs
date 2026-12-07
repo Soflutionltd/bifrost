@@ -222,10 +222,9 @@ pub enum PushAskStall {
     /// rather than one per retry.
     #[error("an earlier request is still unanswered")]
     Backpressure,
-    /// The request was NOT sent: the provider asked the engine to hold off,
-    /// account-wide or by refusing an earlier push subscription request on
-    /// the same account id, and `wait` of that hold was left when the
-    /// request was made. Ask again once it has run.
+    /// The engine withheld the request because a provider hold applied to
+    /// this registration. The hold had `wait` remaining when the request
+    /// was made. Ask again after that interval.
     #[error("the provider asked to wait {wait:?} before asking again")]
     Held { wait: std::time::Duration },
     /// The provider call panicked. Whether it created a subscription is
