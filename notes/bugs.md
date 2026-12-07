@@ -325,42 +325,25 @@ without dropping others'. The same observation identity closes it.
 
 ## BUG-549 - A live change batch lost to a departing receiver is skipped by its replacement's acknowledgement
 
-**Reported by:** the fusion establishment-window fix (codex spar 01a23e9e,
-traced from source, not reproduced). Re-traced by T-live (codex spar
-01a23ed0), which refused the filed fix direction; needs an owner ruling.
+**Reported by:** the fusion establishment-window fix and re-traced from
+source during live delivery review. The remaining work is tracked in
+`notes/todo.md` under "Live data lost with a departing receiver is never
+recovered."
 
-Two doors remain open. Receiver A takes live batch c1 and departs
-unacknowledged; B, subscribing later, acknowledges successor c2 and the
-durable cursor skips c1. And a live batch sent while no numbered receiver is
-live is retired but its cursor stays installed (`multiplexer/changes.rs`,
-the `!reached` arm), so the next acknowledger commits past it too. A
-departure that loses only live batches also warns nobody
-(`ChangesReceiver::drop` returns early when nothing was retired).
+When the last eligible numbered receiver departs before committing a live
+batch, `PendingCoverage::receiver_departed` leaves the lost live prefix
+unjudged. A receiver that joined after the enqueue can acknowledge a successor
+and commit past that prefix, even if the two subscriptions overlapped.
+`ChangesReceiver::drop` sends no retirement warning when nothing was retired.
 
-The lag door is closed: numbered receivers get lossless bounded queues and a
-full queue backpressures the producer, so an acknowledger can no longer lag
-over a batch. Only observers lag.
+A live batch sent with no numbered receiver has a related gap. The live drive
+can install its cursor and retire the undelivered publication, allowing a
+later acknowledgement to advance past the skipped batch. Numbered queue
+saturation backpressures the producer, so it does not cause this gap.
 
-The filed direction (an establishment-window analogue: void the scope and
-restart it) is WORSE than today on `Ready`-establishing providers: the restart
-deletes the row and JMAP's fresh probe samples a server head past c1 and past
-any mail Y that arrived since, which the current drive would have delivered.
-A same-lineage inventory re-walk also keeps rows a lost deletion should have
-removed. Replaying from the last durable row fails for snapshot-diff cursors
-(IMAP known-UID, CardDAV, tokenless CalDAV: an add persisted unacked then
-deleted is never re-reported) and provisional reattach rows are not a
-certified floor. Holding the cursor back on a readerless send re-sends the
-same page to observers forever. Detection would also have to track sends
-independently of pending claims (cap eviction, checkpoint-free item batches)
-and bind the acknowledging role to a receiver session (overlapping handoff).
-
-What a fix needs: a recorded per-scope delivery gap that blocks durable
-advance while preserving the last certified row, and a reconciliation walk
-that removes entries absent from the authoritative view, owned outside the
-drive (engine recovery, and a way to force inventory where a provider would
-answer `Ready`, which is a `bifrost-types` surface). Product question for the
-owner: is a scope blocked on a recorded gap (no new mail shown in that folder
-until reconciliation exists) acceptable, against today's silent skip?
+The remaining work is to detect and record live delivery gaps before a later
+acknowledgement can commit past them, then use the existing scope rebaseline
+demand and repair drive to reconcile the consumer's projection.
 
 ## BUG-399 - An unplaceable thread-search hit strands the rest of the walk
 

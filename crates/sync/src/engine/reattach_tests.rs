@@ -18,6 +18,49 @@ use bifrost_types::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SCOPE: CursorScope = CursorScope::Type(ObjectType::Email);
+
+#[tokio::test]
+async fn reattach_publishes_capabilities_changed_once_per_nonempty_delta() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let initial = common::StubAccount::new(vec![SCOPE]);
+    let replacement = || {
+        let mut account = common::StubAccount::new(vec![SCOPE]);
+        account.caps.blob_digest_pre_download = !initial.caps.blob_digest_pre_download;
+        account
+    };
+    let changed = replacement();
+    let unchanged = replacement();
+    let expected = bifrost_types::CapabilityDelta::between(&initial.caps, &changed.caps);
+    assert!(!expected.is_empty());
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(initial),
+        Arc::new(changed),
+        Arc::new(unchanged),
+    ])))
+    .await;
+    let mut controls = fixture
+        .engine
+        .account_control_stream(&fixture.id)
+        .expect("control stream");
+
+    for expected in [vec![expected], vec![]] {
+        fixture.engine.reattach(&fixture.id).await.expect("cutover");
+        // Reattach publishes controls synchronously during cutover.
+        let mut changes = Vec::new();
+        loop {
+            match controls.try_recv() {
+                Ok(crate::AccountControl::CapabilitiesChanged(delta)) => changes.push(delta),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(error) => panic!("control stream lost events: {error}"),
+            }
+        }
+        assert_eq!(changes, expected);
+    }
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
 /// A plain resumed establishment of [`SCOPE`] at its current epoch.
 fn resume(ctx: &RecoveryContext<'_>) -> super::recovery::Continuation {
     super::recovery::Continuation {

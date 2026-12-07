@@ -625,28 +625,6 @@ by the yardstick, then build.
   (`originalStartTimeZone`). Such a patch is refused as `Unsupported` where
   it could be compiled.
 
-- **Two durable docs still describe the ghost the rebaseline demand now
-  covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
-  still lists a fusion baseline whose `Done` acknowledgement never landed as
-  "its own ghost on every provider", and `notes/bugs.md` BUG-549 still says a
-  fix needs a reconciliation walk and a way to force inventory. Since the
-  CONSUMERSIG chain an establishment without a trusted continuation writes a
-  durable scope rebaseline demand before it installs a cursor or publishes
-  inventory, and the repair drive sweeps it, so a crash before `Done` is
-  durable no longer leaves the consumer holding objects the server deleted.
-  Reword the sentence to say adoption recovers nothing there and the demand
-  carries the repair, and narrow BUG-549 to the departure doors the todo entry
-  "Live data lost with a departing receiver is never recovered" now owns
-  (CONSUMERSIG accounting, item C).
-
-- **`AccountControl::CapabilitiesChanged` publication has no test.** The only
-  references are the variant (`crates/sync/src/consumer.rs`) and the publish
-  site in `engine/reattach/transaction.rs`, which publishes only for a
-  nonempty `CapabilityDelta`; `AccountControl::Replaced` is pinned in
-  `engine/reattach_tests.rs`. A replacement that changes capabilities should
-  be seen to publish exactly one `CapabilitiesChanged`, and one that does not
-  to publish none (CONSUMERSIG accounting, scout L2).
-
 - **The zoneless-offset-rule entry names a CalDAV reader gap that is closed.**
   "A zoneless offset start's rule is refused wherever UTC changes its
   meaning" (section 4) says the CalDAV reader would have to resolve a

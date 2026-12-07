@@ -2126,10 +2126,12 @@ by then a drive may have published from the stored row, and a sibling written
 over its successor would rewind the scope.
 
 Accepted limits, each recovering nothing rather than writing a wrong row:
-a fusion baseline whose `Done` acknowledgement never landed (no durable root;
-the uncommitted inventory baseline is its own ghost on every provider), and
-one whose final inventory page was acknowledged but not its `Done` (the page's
-row is not the chain's depth 0); an untagged baseline (a cursor written with
+a fusion baseline whose `Done` acknowledgement never landed (no durable root),
+including one whose final inventory page was acknowledged (the page's row is
+not the chain's depth 0). Adoption recovers nothing in these cases. When
+establishment lacks a trusted continuation, the durable scope rebaseline
+demand carries the repair (see "Consumer rebaseline demands"). Other limits
+include an untagged baseline (a cursor written with
 `put_change_cursor`, or a row from before row tags); a reattach insert that
 kept another row; a custom drive; a handoff missing the token that bridges two chains; and a
 retirement a prior attachment decided (a raised fence) but died before making
