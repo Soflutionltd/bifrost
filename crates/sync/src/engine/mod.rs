@@ -1012,45 +1012,49 @@ fn spawn_push_deletes(
     let throttles = Arc::clone(&slot.throttles);
     let account_id = slot.account_id.clone();
     let topology = slot.push_topology_tx.clone();
-    tokio::spawn(async move {
-        let _reopen_guard = reopen_guard;
-        let teardown = subscriptions.teardown(&account_id, &throttles);
-        let mut settled = PushDeletes::default();
-        for record in records {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                settled.unconfirmed += 1;
-                teardown.retain_orphans(vec![record], 0);
-                continue;
-            }
-            let _topology = TopologyBump(&topology);
-            let deleted = within_caught(remaining, || {
-                teardown.delete(account.as_ref().as_ref(), &record.handle)
-            })
-            .await;
-            match deleted {
-                Caught::Answered(Ok(())) => subscriptions.remove_orphan(&record.handle),
-                Caught::Answered(Err(refusal)) => {
-                    settled.first_refusal.get_or_insert(refusal.error);
-                    teardown.retain_orphans(vec![record], 0);
-                }
-                Caught::TimedOut => {
+    let span = slot.span.clone();
+    tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            let _reopen_guard = reopen_guard;
+            let teardown = subscriptions.teardown(&account_id, &throttles);
+            let mut settled = PushDeletes::default();
+            for record in records {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
                     settled.unconfirmed += 1;
                     teardown.retain_orphans(vec![record], 0);
+                    continue;
                 }
-                Caught::Panicked => {
-                    tracing::error!(
-                        target: "bifrost.sync.push",
-                        account = ?account_id,
-                        "push unsubscribe panicked; retaining the handle for retry"
-                    );
-                    settled.unconfirmed += 1;
-                    teardown.retain_orphans(vec![record], 0);
+                let _topology = TopologyBump(&topology);
+                let deleted = within_caught(remaining, || {
+                    teardown.delete(account.as_ref().as_ref(), &record.handle)
+                })
+                .await;
+                match deleted {
+                    Caught::Answered(Ok(())) => subscriptions.remove_orphan(&record.handle),
+                    Caught::Answered(Err(refusal)) => {
+                        settled.first_refusal.get_or_insert(refusal.error);
+                        teardown.retain_orphans(vec![record], 0);
+                    }
+                    Caught::TimedOut => {
+                        settled.unconfirmed += 1;
+                        teardown.retain_orphans(vec![record], 0);
+                    }
+                    Caught::Panicked => {
+                        tracing::error!(
+                            target: "bifrost.sync.push",
+                            account = ?account_id,
+                            "push unsubscribe panicked; retaining the handle for retry"
+                        );
+                        settled.unconfirmed += 1;
+                        teardown.retain_orphans(vec![record], 0);
+                    }
                 }
             }
-        }
-        settled
-    })
+            settled
+        },
+        span,
+    ))
 }
 
 impl SyncEngine {
@@ -1586,6 +1590,8 @@ impl SyncEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
         .map(WriterWitness::spawn);
+        // The departing attachment's own span, taken from the removed slot.
+        let span = slot.span.clone();
         let teardown = DetachingAccount {
             teardown_writer: slot.take_writer(),
             ack_writer: owned_writer.as_ref().map(|(writer, _)| writer.clone()),
@@ -1601,107 +1607,117 @@ impl SyncEngine {
         // released after ALL teardown, including when this final wait is cancelled.
         // The task owns only the factory and the reopen lock past `run`, so a
         // deferred forget does not pin the retired slot.
-        tokio::spawn(async move {
-            // `run` executes on its own task so that a panic in it ends that
-            // task rather than this one: this owner then still releases the
-            // reservation. Provider calls inside `run` are already contained
-            // where they are made, so what reaches here is an engine bug; a
-            // user who can never re-add the account until the app restarts is
-            // the worse outcome than the residue salvage cannot reach.
-            let run_account_id = account_id.clone();
-            let departed =
-                match tokio::spawn(async move { teardown.run(&run_account_id).await }).await {
-                    Ok(departed) => {
-                        drop(salvage_slot);
-                        departed
-                    }
-                    Err(join) => {
-                        tracing::error!(
-                            target: "bifrost.sync.changes",
-                            account = ?account_id,
-                            error = %join,
-                            "detach teardown panicked; salvaging the slot and releasing the id"
-                        );
-                        salvage_after_panic(&salvage_slot);
-                        drop(salvage_slot);
-                        Departed {
-                            reopen_guard: None,
-                            push: Err(Error::TeardownPanicked(account_id.clone())),
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                // `run` executes on its own task so that a panic in it ends that
+                // task rather than this one: this owner then still releases the
+                // reservation. Provider calls inside `run` are already contained
+                // where they are made, so what reaches here is an engine bug; a
+                // user who can never re-add the account until the app restarts is
+                // the worse outcome than the residue salvage cannot reach.
+                let run_account_id = account_id.clone();
+                let departed =
+                    match tokio::spawn(tracing::Instrument::in_current_span(async move {
+                        teardown.run(&run_account_id).await
+                    }))
+                    .await
+                    {
+                        Ok(departed) => {
+                            drop(salvage_slot);
+                            departed
                         }
-                    }
-                };
-            let Departed {
-                reopen_guard: guard,
-                push,
-            } = departed;
-            // An ack writer whose exit has not been observed - aborted on its
-            // budget, or still running because `run` unwound before its phase -
-            // is aborted here (a no-op for one that already finished) and its
-            // exit awaited before the id is released; `answer_and_release`
-            // reads whether that is still owed at the release itself. The
-            // caller is answered first on that path, so the detach bound holds;
-            // the id stays reserved until the old writer's future, and any
-            // store call it was parked in, has been dropped.
-            let writer_pending = owned_writer.inspect(|(writer, _)| writer.abort.abort());
-            if departure == Departure::Remove {
-                // `push` carries the push phase's outcome (or the run's
-                // panic); it wins over the forget's own result on both
-                // branches below, and the forget runs regardless.
-                let guard = match guard {
-                    Some(guard) => Some(guard),
-                    // The close phase timed out on the lock. Give it one more
-                    // budget; beyond that, answer the caller now and keep the
-                    // reservation until the reopen lets go.
-                    None => tokio::time::timeout(timeout, Arc::clone(&reopen_lock).lock_owned())
-                        .await
-                        .ok(),
-                };
-                let guard = match guard {
-                    Some(guard) => guard,
-                    None => {
-                        tracing::warn!(
-                            target: "bifrost.sync.reopen",
-                            account = ?account_id,
-                            "account removed but a reopen still holds its lock; the factory \
-                             forgets the account, and the id becomes reusable, once it yields"
-                        );
-                        let _ = reply.send(push);
-                        let guard = reopen_lock.lock_owned().await;
-                        if let Err(error) = forget(&*factory, &account_id) {
-                            tracing::warn!(
+                        Err(join) => {
+                            tracing::error!(
                                 target: "bifrost.sync.changes",
                                 account = ?account_id,
-                                error = %error,
-                                "deferred factory forget failed"
+                                error = %join,
+                                "detach teardown panicked; salvaging the slot and releasing the id"
                             );
+                            salvage_after_panic(&salvage_slot);
+                            drop(salvage_slot);
+                            Departed {
+                                reopen_guard: None,
+                                push: Err(Error::TeardownPanicked(account_id.clone())),
+                            }
                         }
-                        drop(guard);
-                        if let Some((_, witness)) = writer_pending {
-                            await_writer_exit(witness).await;
+                    };
+                let Departed {
+                    reopen_guard: guard,
+                    push,
+                } = departed;
+                // An ack writer whose exit has not been observed - aborted on its
+                // budget, or still running because `run` unwound before its phase -
+                // is aborted here (a no-op for one that already finished) and its
+                // exit awaited before the id is released; `answer_and_release`
+                // reads whether that is still owed at the release itself. The
+                // caller is answered first on that path, so the detach bound holds;
+                // the id stays reserved until the old writer's future, and any
+                // store call it was parked in, has been dropped.
+                let writer_pending = owned_writer.inspect(|(writer, _)| writer.abort.abort());
+                if departure == Departure::Remove {
+                    // `push` carries the push phase's outcome (or the run's
+                    // panic); it wins over the forget's own result on both
+                    // branches below, and the forget runs regardless.
+                    let guard = match guard {
+                        Some(guard) => Some(guard),
+                        // The close phase timed out on the lock. Give it one more
+                        // budget; beyond that, answer the caller now and keep the
+                        // reservation until the reopen lets go.
+                        None => {
+                            tokio::time::timeout(timeout, Arc::clone(&reopen_lock).lock_owned())
+                                .await
+                                .ok()
                         }
-                        lifecycle.lock().await.remove(&account_id);
-                        return;
+                    };
+                    let guard = match guard {
+                        Some(guard) => guard,
+                        None => {
+                            tracing::warn!(
+                                target: "bifrost.sync.reopen",
+                                account = ?account_id,
+                                "account removed but a reopen still holds its lock; the factory \
+                                 forgets the account, and the id becomes reusable, once it yields"
+                            );
+                            let _ = reply.send(push);
+                            let guard = reopen_lock.lock_owned().await;
+                            if let Err(error) = forget(&*factory, &account_id) {
+                                tracing::warn!(
+                                    target: "bifrost.sync.changes",
+                                    account = ?account_id,
+                                    error = %error,
+                                    "deferred factory forget failed"
+                                );
+                            }
+                            drop(guard);
+                            if let Some((_, witness)) = writer_pending {
+                                await_writer_exit(witness).await;
+                            }
+                            lifecycle.lock().await.remove(&account_id);
+                            return;
+                        }
+                    };
+                    let forgotten = forget(&*factory, &account_id);
+                    if push.is_err()
+                        && let Err(error) = &forgotten
+                    {
+                        tracing::warn!(
+                            target: "bifrost.sync.changes",
+                            account = ?account_id,
+                            error = %error,
+                            "factory forget failed after a push teardown error; reporting the push error"
+                        );
                     }
-                };
-                let forgotten = forget(&*factory, &account_id);
-                if push.is_err()
-                    && let Err(error) = &forgotten
-                {
-                    tracing::warn!(
-                        target: "bifrost.sync.changes",
-                        account = ?account_id,
-                        error = %error,
-                        "factory forget failed after a push teardown error; reporting the push error"
-                    );
+                    let result = push.and(forgotten);
+                    drop(guard);
+                    answer_and_release(reply, result, writer_pending, &lifecycle, &account_id)
+                        .await;
+                    return;
                 }
-                let result = push.and(forgotten);
                 drop(guard);
-                answer_and_release(reply, result, writer_pending, &lifecycle, &account_id).await;
-                return;
-            }
-            drop(guard);
-            answer_and_release(reply, push, writer_pending, &lifecycle, &account_id).await;
-        });
+                answer_and_release(reply, push, writer_pending, &lifecycle, &account_id).await;
+            },
+            span,
+        ));
         answer
             .await
             .map_err(|_| Error::Other("detach task failed before answering".to_owned()))?
@@ -1766,6 +1782,18 @@ impl SyncEngine {
             .get(account_id)
             .map(|r| Arc::clone(r.value()))
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
+        // Runs under the attachment's span, not the caller's: what the swap
+        // spawns (retirement of the old handle's push work) outlives this
+        // call and belongs to the account.
+        let span = slot.span.clone();
+        tracing::Instrument::instrument(self.reattach_slot(&slot, account_id), span).await
+    }
+
+    async fn reattach_slot(
+        &self,
+        slot: &Arc<AccountSlot>,
+        account_id: &AccountId,
+    ) -> Result<(), Error> {
         let writer_tx = slot.writer();
         let writer = writer_tx;
         let ctx = slot.recovery(&writer);

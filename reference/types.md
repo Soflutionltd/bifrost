@@ -120,6 +120,19 @@ future or stream that installs it on every poll; exempt methods and `close`
 forward unchanged, so `inventory_resume_stream`'s `Some`/`None` and the
 synchronous close are untouched.
 
+## Trace context
+
+`TraceContext` (`trace_context.rs`) is a validated W3C Trace Context, version
+`00` only (trace id, parent id, flags, optional `tracestate` of at most 512
+printable ASCII bytes; all-zero ids refused). It is ambient the same way as
+`WorkClass`: `TraceContext::scope` / `scope_stream` install it per poll,
+`enter` for a synchronous call, and it does not cross a spawn. A consumer
+installs its own tracer's current context around a call into an account;
+`bifrost-net` then forwards it intact on that call's wire exchanges (see
+`reference/net.md`, Trace context), which is the consumer's authorization to
+disclose it there. Engine-driven work runs on engine tasks and never carries a
+consumer's context. Its `Debug` hides the `tracestate` value.
+
 ## Closed-account stream policy
 
 The wrapper is `bifrost_types::ClosingAccount`, with its `Account` impl

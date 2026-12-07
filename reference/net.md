@@ -8,7 +8,7 @@ Current architecture of the shared HTTP transport crate.
 
 Scope: HTTP/2 connection pool, OAuth bearer-token refresh, retry
 budget, per-host rate limiting, per-account bandwidth metering,
-native-tls, W3C `traceparent` injection, URL component-encoding
+native-tls, W3C Trace Context propagation, request telemetry, URL component-encoding
 helpers shared by the HTTP protocol crates. Used by `bifrost-jmap`,
 `bifrost-google`, `bifrost-graph`, and - through `bifrost-dav-core` -
 `bifrost-caldav` and `bifrost-carddav`.
@@ -883,7 +883,7 @@ by account attachment.
 WebSocket setup has the JMAP timeout, a User-Agent and one rejected-token-aware
 401 refresh retry. WebSocket setup shares the owning Net's proxy snapshot and
 TLS trust, uses CONNECT when a proxy applies, and refuses redirects. It emits trace context through
-`trace::current_traceparent()`.
+one `trace::ExchangeTrace` covering the handshake and its 401 retry.
 
 `TokenSource::snapshot()` returns `Result<auth::TokenSnapshot, Error>` without
 refreshing, polling async work, or waiting for a cache lock. The three snapshot
@@ -1649,15 +1649,83 @@ The shared account mapper preserves response diagnostics and classifies it as
 passed-through 3xx responses as ordinary response data; consumers opt into this
 failure when their protocol requires success.
 
-## traceparent
+## Trace context
 
-`trace::current_traceparent()` is public so upgrade handshakes can use the
-same builder as HTTP requests. JMAP's WebSocket handshake uses it.
-W3C `traceparent` injected on every outbound request. Span id is
-read from `tracing::Span::current()` when available; trace id is
-freshly minted via `uuid::Uuid::new_v4` per request as a stopgap.
-Full trace propagation (reading trace_id from the current
-`tracing-opentelemetry` context) is a follow-up.
+One `trace::ExchangeTrace` per logical exchange: every wire attempt, the 401
+refresh retry and every redirect hop share it. It picks its mode once, when the
+exchange starts:
+
+- **Explicit.** The caller set a `traceparent` header. It (with exactly one
+  `tracestate` beside it) leaves the ordinary header copy and is forwarded
+  intact. A malformed, duplicated or non-`00` explicit value declines
+  propagation for the exchange (a `bifrost.net.trace` debug event), never
+  repaired or replaced.
+- **Inherited.** The consumer installed a `bifrost_types::TraceContext` with
+  `TraceContext::scope` (ambient per poll, like `WorkClass`; it does not cross
+  `tokio::spawn`, so engine-driven work never carries it). Forwarded intact,
+  `tracestate` included: bifrost exports no span, so it is a non-recording
+  intermediary and the server's parent is the consumer's own span.
+- **Generated.** Neither: bifrost is the root. One fresh trace id per exchange,
+  a fresh span id per wire attempt, flags `00` (nothing of bifrost's is
+  exported, so it does not claim sampling).
+
+Installing a context is the consumer's authorization to send it to the
+first-hop destination of every bifrost-owned exchange made under it, provider-
+issued session URLs and caller URLs given to `AccountNet` included. Whatever
+the mode, the pair goes only to the exchange's first-hop origin (scheme, host,
+effective port), checked per attempt against the URL actually sent: a redirect
+hop to another origin carries neither header, a hop back carries them again.
+An orphan `tracestate` is dropped. Only version `00` is understood. The OAuth
+issuer traffic of a consumer `TokenSource` is outside this guarantee; the
+guarantee covers bifrost-owned wire paths. JMAP's WebSocket upgrade begins one
+exchange for its handshake and 401 retry (`ExchangeTrace::begin_for`).
+
+The trace id sent is recorded on the request span (`trace_id`, `trace_mode`)
+and each generated attempt's span id on its attempt event, so support can give
+a provider the id its logs carry. It is distinct from the trace id an error's
+diagnostics read off a provider RESPONSE (`trace_id_from_headers`).
+
+## Request telemetry
+
+Every exchange runs in an `info` span `bifrost.net.request` (target
+`bifrost.net.request`) with fields `method` (standard and DAV methods by name,
+else `other`), `class` (work class), `host` (only a host the account declared
+in a `RateLimit`: a configured literal, never one expanded from a provider
+template that could carry an id), `trace_mode`, `trace_id`, `attempts` (wire
+attempts dispatched), `status`, `outcome` (`response`, a typed
+`Error::kind_name`, or `cancelled` when the future is dropped). Net knows no
+account: the span nests under whatever is current, which in the sync engine is
+the account's span. Events: `attempt answered` / `attempt failed in transport`
+(debug, per attempt, with `attempt_span_id`), `retrying` (info; `reason`
+transport / status / auth_refresh / redirect, `wait_ms`, `wait_source`
+retry_after or backoff), `server wait returned to the caller` (info, a wait
+over `max_absorbed_wait` or past the deadline), `request failed` (info) /
+`request ended` (debug), and `buffered body drained` for `send`. Nothing logs a
+path, query, header value, body, `tracestate` or foreign error text.
+
+The token refresher (`OAuthRefresher`, in net-core) runs each single-flight
+issuer refresh in its own root span `bifrost.net.token_refresh` (target
+`bifrost.net.auth`), never a child of the request that started it, since it
+serves every waiter. Starting and joining a flight are debug events at the
+caller; the flight records `outcome` once: `refreshed`, `failed_kept_token`
+(fallback to a still-valid token), `failed`, `failed_terminal` (warn, typed
+error kind and consecutive failures).
+
+### Metrics
+
+Behind the optional `metrics` feature (net-core's, net's, and sync's, which
+enable each other downward), through the `metrics` facade; a no-op until the
+consumer installs a recorder. Labels are bounded; none names an account.
+
+| Name | Kind | Labels | Counted |
+|---|---|---|---|
+| `bifrost_net_exchanges_total` | counter | method, outcome, status | once per exchange, at header handoff (a streamed body's own end is not counted) |
+| `bifrost_net_attempts_total` | counter | method, result (status class or `transport_error`) | per wire attempt answered or failed |
+| `bifrost_net_retries_total` | counter | reason | per decision to make another attempt (a wait begun, a refresh done, a redirect followed) |
+| `bifrost_net_absorbed_wait_seconds` | histogram | source | elapsed time of each wait slept in full |
+| `bifrost_net_returned_waits_total` | counter | status | server waits returned to the caller |
+| `bifrost_net_buffered_bodies_total` | counter | outcome | `send` body drains |
+| `bifrost_net_token_refreshes_total` | counter | outcome | once per issuer refresh flight |
 
 ## Error model
 
@@ -1885,7 +1953,8 @@ crates/net/src/
   status_line.rs  // HTTP status-line parsing shared by the DAV crates
   test_support.rs // scripted wire dispatcher (feature "test-support")
   upload.rs       // exact-sized outbound Body + admission-aware header clock
-  trace.rs        // traceparent injection (current: uuid trace id)
+  trace.rs        // per-exchange W3C trace context (ExchangeTrace)
+  telemetry.rs    // bifrost.net.request span, attempt events, metrics
   url.rs          // distinct path-component and query-value encoders
 
 crates/net-core/src/

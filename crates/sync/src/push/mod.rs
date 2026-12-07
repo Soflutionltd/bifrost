@@ -52,8 +52,9 @@ pub struct SinkTarget {
 /// Engine-side `InvalidationSink` implementation.
 ///
 /// `targets` is the registry of attached accounts: `attach` inserts,
-/// `detach` removes. The coarsening counter is exposed as
-/// `bifrost_sync_push_dropped_total`.
+/// `detach` removes. The coarsening counter is read by
+/// [`InvalidationSinkInner::dropped`], and with the `metrics` feature is also
+/// published as `bifrost_sync_push_dropped_total`.
 #[derive(Debug)]
 pub struct InvalidationSinkInner {
     targets: DashMap<AccountId, SinkTarget>,
@@ -102,10 +103,12 @@ impl Default for InvalidationSinkInner {
 }
 impl InvalidationSink for InvalidationSinkInner {
     fn push(&self, account: AccountId, event: WatchEvent) -> SinkPush {
-        let Some(target) = self.targets.get(&account) else {
-            return SinkPush::NotAttached;
+        let outcome = match self.targets.get(&account) {
+            Some(target) => route_watch_event(target.value(), &account, event),
+            None => SinkPush::NotAttached,
         };
-        route_watch_event(target.value(), &account, event)
+        crate::telemetry::push_intake(&outcome);
+        outcome
     }
 }
 

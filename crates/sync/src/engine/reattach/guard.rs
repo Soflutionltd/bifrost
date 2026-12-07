@@ -260,16 +260,19 @@ impl ReattachGuard {
         let issuer = Arc::clone(&self.account);
         let ctx = self.ask_ctx.clone();
         let mut debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), 0);
-        self.runtime.spawn(async move {
-            // The installed account is current: a refusal is retained as an
-            // orphan, whose timer retries it there and honours any hold.
-            let abandoned =
-                super::ask::settle_abandoned(asks, issuer.as_ref(), &ctx, &mut debt).await;
-            if !abandoned.refused.is_empty() {
-                super::ask::retain_ordered(&ctx, abandoned.refused, &mut debt).await;
-            }
-            drop(abandoned.permits);
-        });
+        // Detached work of the attachment: it keeps the account span the
+        // reattach runs under (see `crate::telemetry`).
+        self.runtime
+            .spawn(tracing::Instrument::in_current_span(async move {
+                // The installed account is current: a refusal is retained as an
+                // orphan, whose timer retries it there and honours any hold.
+                let abandoned =
+                    super::ask::settle_abandoned(asks, issuer.as_ref(), &ctx, &mut debt).await;
+                if !abandoned.refused.is_empty() {
+                    super::ask::retain_ordered(&ctx, abandoned.refused, &mut debt).await;
+                }
+                drop(abandoned.permits);
+            }));
     }
 
     /// The commit exit, called only AFTER the registry has accepted clones of
@@ -368,7 +371,7 @@ fn spawn_owed_close(
     // unwind into the caller, which may still hold records it has yet to
     // retain; it is contained and logged like a panic inside the future.
     let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| account.close()));
-    tokio::spawn(async move {
+    tokio::spawn(tracing::Instrument::in_current_span(async move {
         let _account = account;
         let Ok(closing) = closing else {
             tracing::error!(
@@ -387,7 +390,7 @@ fn spawn_owed_close(
             "{failure}"
         );
         deadline
-    })
+    }))
 }
 
 impl Drop for ReattachGuard {
@@ -422,23 +425,26 @@ impl ReattachGuard {
             return;
         }
         let debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), live.len());
-        self.runtime.spawn(retire_stranded(Stranded {
-            account: Arc::clone(&self.account),
-            subscriptions: Arc::clone(&self.subscriptions),
-            account_id: self.account_id.clone(),
-            throttles: Arc::clone(&self.throttles),
-            reopen_lock: Arc::clone(&self.reopen_lock),
-            live,
-            debt,
-            close,
-            delete_wait: self.delete_wait,
-            asks,
-            // Past the swap the account owed the close is the previous one,
-            // which the replacement's asks have nothing to do with.
-            close_after_asks: !self.commit_owed,
-            ask_ctx: self.ask_ctx.clone(),
-            hold,
-        }));
+        self.runtime
+            .spawn(tracing::Instrument::in_current_span(retire_stranded(
+                Stranded {
+                    account: Arc::clone(&self.account),
+                    subscriptions: Arc::clone(&self.subscriptions),
+                    account_id: self.account_id.clone(),
+                    throttles: Arc::clone(&self.throttles),
+                    reopen_lock: Arc::clone(&self.reopen_lock),
+                    live,
+                    debt,
+                    close,
+                    delete_wait: self.delete_wait,
+                    asks,
+                    // Past the swap the account owed the close is the previous one,
+                    // which the replacement's asks have nothing to do with.
+                    close_after_asks: !self.commit_owed,
+                    ask_ctx: self.ask_ctx.clone(),
+                    hold,
+                },
+            )));
     }
 }
 

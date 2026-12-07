@@ -91,6 +91,11 @@ pub(crate) struct AccountSlot {
     /// Sender ownership lives only in the closable SyncControl handle.
     #[allow(dead_code)]
     pub _account_control_sentinel: broadcast::Receiver<AccountControl>,
+    /// The attachment's `bifrost.sync.account` span. Work the slot starts
+    /// after attach (teardown, reopen retirement, parked retries) runs under
+    /// it, cloned from here, never looked up by account id: a successor
+    /// attachment of the same id has its own.
+    pub span: tracing::Span,
     /// Notify fired when a new real subscriber arrives on
     /// `changes_tx`. Lets deferred-inventory workers park on `notified`
     /// instead of hot-polling `receiver_count`.

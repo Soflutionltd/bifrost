@@ -88,6 +88,7 @@ pub(crate) fn dispatch_stream_failure(
         operation = ?view.operation,
         "dispatching stream failure"
     );
+    crate::telemetry::stream_failure(view.recovery_discriminant);
     // Timing fallback belongs to the lane that actually retries. Preserve None
     // so consumers can distinguish provider advice from local pacing.
     plan_recovery(error)

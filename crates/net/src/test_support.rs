@@ -131,7 +131,7 @@ pub struct RequestSnapshot {
     /// Fully resolved request URL, after any redirect hop.
     pub url: reqwest::Url,
     /// Headers as sent, including the transport-injected
-    /// `Authorization` and `traceparent`.
+    /// `Authorization` and trace context.
     pub headers: HeaderMap,
     /// Request body, if the request carried one in memory.
     pub body: Option<Bytes>,

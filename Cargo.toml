@@ -87,6 +87,9 @@ zeroize = "1"
 # reasoning; reopening it needs evidence about a real build configuration.
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = "0.3"
+# The metrics facade behind each crate's optional `metrics` feature: a
+# no-op until the consumer installs a recorder.
+metrics = { version = "0.24", default-features = false }
 
 [workspace.lints.clippy]
 # Style: modern idiomatic Rust

@@ -411,6 +411,11 @@ impl Client {
     pub(crate) async fn connect_ws(
         &self,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
+        // One trace context for the upgrade, its 401 retry included: the same
+        // exchange rule as an HTTP request (see `bifrost_net::trace`). Begun
+        // by the first handshake that reaches the URL; redirects are refused,
+        // so that first hop is the only destination.
+        let mut trace = None;
         tokio::time::timeout(self.timeout, async {
             let mut retried = false;
             loop {
@@ -425,7 +430,7 @@ impl Client {
                     }
                     crate::client::Authorization::Basic(_) => (self.authorization().await?, None),
                 };
-                let result = self.connect_ws_inner(&authorization).await;
+                let result = self.connect_ws_inner(&authorization, &mut trace).await;
                 if !retried
                     && matches!(
                         &result,
@@ -460,6 +465,7 @@ impl Client {
     async fn connect_ws_inner(
         &self,
         authorization: &str,
+        trace: &mut Option<bifrost_net::trace::ExchangeTrace>,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
         let session = self.session();
         // Absent and malformed part company here. No websocket block is
@@ -515,19 +521,38 @@ impl Client {
             }
         };
 
+        let attempt_trace = match reqwest::Url::parse(&url) {
+            Ok(parsed) => trace
+                .get_or_insert_with(|| bifrost_net::trace::ExchangeTrace::begin_for(&parsed))
+                .attempt(&parsed),
+            Err(_) => None,
+        };
+
         // Redirects are refused; routing and TLS trust belong to the HTTP Net.
-        let builder = ClientBuilder::from_uri(uri.clone())
+        let mut builder = ClientBuilder::from_uri(uri.clone())
             .add_header(
                 header::USER_AGENT,
                 HeaderValue::from_static(concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION"))),
             )
-            .map_err(crate::Error::WebSocketHandshake)?
-            .add_header(
-                header::HeaderName::from_static("traceparent"),
-                HeaderValue::from_str(&bifrost_net::trace::current_traceparent())
-                    .map_err(crate::Error::from_invalid_header)?,
-            )
-            .map_err(crate::Error::WebSocketHandshake)?
+            .map_err(crate::Error::WebSocketHandshake)?;
+        if let Some(attempt_trace) = attempt_trace {
+            builder = builder
+                .add_header(
+                    header::HeaderName::from_static("traceparent"),
+                    HeaderValue::from_str(&attempt_trace.traceparent)
+                        .map_err(crate::Error::from_invalid_header)?,
+                )
+                .map_err(crate::Error::WebSocketHandshake)?;
+            if let Some(state) = &attempt_trace.tracestate {
+                builder = builder
+                    .add_header(
+                        header::HeaderName::from_static("tracestate"),
+                        HeaderValue::from_str(state).map_err(crate::Error::from_invalid_header)?,
+                    )
+                    .map_err(crate::Error::WebSocketHandshake)?;
+            }
+        }
+        let builder = builder
             .add_header(header::AUTHORIZATION, auth_value)
             .map_err(crate::Error::WebSocketHandshake)?
             .add_header(

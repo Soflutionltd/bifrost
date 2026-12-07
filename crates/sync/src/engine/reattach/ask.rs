@@ -214,7 +214,7 @@ impl PushAsk {
         let (tx, rx) = oneshot::channel();
         let ctx = ctx.clone();
         let runtime = tokio::runtime::Handle::current();
-        tokio::spawn(async move {
+        tokio::spawn(tracing::Instrument::in_current_span(async move {
             // Relinquished before the provider was entered: nothing was sent
             // anywhere, so nothing is owed. Releases the unit and the slot.
             if tx.is_closed() {
@@ -266,7 +266,7 @@ impl PushAsk {
             // A refused send hands the answer back; dropping it retires any
             // handle it holds.
             drop(tx.send(answer));
-        });
+        }));
         Self { rx: Some(rx) }
     }
 
@@ -386,13 +386,14 @@ impl Drop for Answer {
         // The unit is owned by the task's future from here: a runtime that
         // drops it unpolled strands the unit rather than leaving it pending.
         let debt = DebtUnits::new(Arc::clone(&self.ctx.registry), 1);
-        self.runtime.spawn(retire_late(
-            record,
-            debt,
-            Arc::clone(&self.issuer),
-            self.ctx.clone(),
-            self.permit.take(),
-        ));
+        self.runtime
+            .spawn(tracing::Instrument::in_current_span(retire_late(
+                record,
+                debt,
+                Arc::clone(&self.issuer),
+                self.ctx.clone(),
+                self.permit.take(),
+            )));
     }
 }
 

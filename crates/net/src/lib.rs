@@ -11,8 +11,12 @@
 //!
 //! `bifrost-net` owns the HTTP/2 connection pool, bearer-token injection,
 //! retry budget with `Retry-After` honor, per-host token bucket rate
-//! limiter, native-tls configuration, and W3C `traceparent` injection. It
-//! does not own protocol-level JSON shapes, IMAP, or SMTP transport.
+//! limiter, native-tls configuration, W3C Trace Context propagation (see
+//! [`trace`]: a consumer's ambient context forwarded intact, else one
+//! generated trace per logical exchange), and the request telemetry (the
+//! `bifrost.net.request` span, per-attempt events, and the optional `metrics`
+//! feature). It does not own protocol-level JSON shapes, IMAP, or SMTP
+//! transport.
 //! Credentials, token sources, bandwidth budgets and meters, and the
 //! transport `Error` are `bifrost-net-core`'s, re-exported here.
 //!
@@ -45,6 +49,7 @@ pub mod request;
 pub mod resumable;
 pub mod retry;
 pub mod status_line;
+mod telemetry;
 // Compiled for this crate's own unit tests as well, so the scripted
 // double has exactly one definition rather than a private copy here
 // and a published copy for downstream.
@@ -82,7 +87,8 @@ pub use http_status::{HttpErrorPolicy, StatusOverride, StatusPolicy, classify_st
 // which is a feature-graph accident rather than a contract.
 pub use bifrost_net_core::MeteredStream;
 pub use bifrost_types::{
-    AccountFuture, AccountId, ByteRange, Priority, RetryHint, TransmissionState, WorkClass,
+    AccountFuture, AccountId, ByteRange, Priority, RetryHint, TraceContext, TransmissionState,
+    WorkClass,
 };
 pub use concurrency::ConcurrencyLimit;
 pub use config::{DEFAULT_MAX_BUFFERED_RESPONSE, NetConfig};

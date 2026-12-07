@@ -803,6 +803,7 @@ impl RequestBuilder {
         // Held until the body is drained: this function returning, by any
         // path, is the end of the request.
         let _permit = internal.permit;
+        let span = internal.span;
         let mut evidence = Some(internal.evidence);
         // Drain the body into a single `Bytes`. The retry loop has
         // already validated status; everything from here is a
@@ -818,7 +819,13 @@ impl RequestBuilder {
         let mut accum: Vec<u8> = Vec::new();
         use futures::StreamExt;
         while let Some(chunk) = body_stream.next().await {
-            let chunk = chunk.map_err(|error| evidence.take().unwrap_or_default().finish(error))?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    crate::telemetry::body_drained(&span, Err(&error));
+                    return Err(evidence.take().unwrap_or_default().finish(error));
+                }
+            };
             // Checked before the extend, so the ceiling bounds what is
             // actually held rather than being noticed one chunk after
             // the allocation that mattered. The stream drops here, so a
@@ -826,13 +833,13 @@ impl RequestBuilder {
             if let Some(limit) = limit
                 && accum.len() + chunk.len() > limit
             {
-                return Err(evidence
-                    .take()
-                    .unwrap_or_default()
-                    .finish(Error::ResponseTooLarge { limit }));
+                let error = Error::ResponseTooLarge { limit };
+                crate::telemetry::body_drained(&span, Err(&error));
+                return Err(evidence.take().unwrap_or_default().finish(error));
             }
             accum.extend_from_slice(&chunk);
         }
+        crate::telemetry::body_drained(&span, Ok(()));
         Ok(Response {
             status: internal.status,
             headers: internal.headers,
@@ -1119,6 +1126,9 @@ pub(crate) struct InternalStreaming {
     /// The request's owned concurrency claims. Whoever exposes the body
     /// owns releasing all of them at the body's end.
     pub(crate) permit: Vec<ConcurrencyPermit>,
+    /// The exchange's `bifrost.net.request` span, for events about the body
+    /// after the walker returned.
+    pub(crate) span: tracing::Span,
 }
 
 /// Tie concurrency claims to a body stream: released when the stream ends or
@@ -1215,6 +1225,38 @@ pub(crate) async fn send_streaming_inner(
     builder: RequestBuilder,
     buffered: bool,
 ) -> Result<InternalStreaming, Error> {
+    use tracing::Instrument as _;
+    // The class is resolved here exactly as `exchange` resolves it for
+    // admission, on the same first poll.
+    let class = builder
+        .inner
+        .work_class
+        .unwrap_or_else(bifrost_types::WorkClass::current);
+    let method = builder.inner.method.clone();
+    let span = crate::telemetry::exchange_span(&method, class);
+    let guard = crate::telemetry::ExchangeGuard {
+        span: span.clone(),
+        method,
+        ended: false,
+    };
+    let result = exchange(builder, buffered, span.clone())
+        .instrument(span)
+        .await;
+    match &result {
+        Ok(internal) => guard.end(&crate::telemetry::ExchangeEnd::Response(internal.status)),
+        Err(error) => guard.end(&crate::telemetry::ExchangeEnd::Failed(error)),
+    }
+    result
+}
+
+/// The exchange walker behind [`send_streaming_inner`], polled inside the
+/// exchange's `bifrost.net.request` span.
+async fn exchange(
+    builder: RequestBuilder,
+    buffered: bool,
+    span: tracing::Span,
+) -> Result<InternalStreaming, Error> {
+    use crate::telemetry::{RetryReason, WaitSource};
     let RequestBuilderInner {
         account,
         method,
@@ -1252,6 +1294,14 @@ pub(crate) async fn send_streaming_inner(
         return Err(err);
     }
     let url = url?;
+    // One trace context for the whole exchange, chosen before any hop and
+    // taking a caller's explicit traceparent/tracestate out of the ordinary
+    // header copy (see `trace`).
+    let trace = crate::trace::ExchangeTrace::begin(&url, &mut headers);
+    span.record("trace_mode", trace.mode().as_str());
+    if let Some(trace_id) = trace.trace_id() {
+        span.record("trace_id", trace_id.as_str());
+    }
 
     let policy = retry.unwrap_or_else(|| account.default_retry().clone());
     let retry_attempt_limit = policy.max_attempts;
@@ -1309,6 +1359,13 @@ pub(crate) async fn send_streaming_inner(
         cost_units: 1,
     };
     hop.resolve_rate_key(&account);
+    if let Some(host) = hop
+        .host
+        .as_deref()
+        .and_then(|host| account.declared_host(host))
+    {
+        span.record("host", host);
+    }
 
     let mut retry_after_history: Vec<bifrost_types::RetryHint> = Vec::new();
     let mut bytes_out = 0_u64;
@@ -1344,6 +1401,9 @@ pub(crate) async fn send_streaming_inner(
     let mut ledger = crate::AttemptLedger::default();
     let mut pending_response = None;
     let mut refreshed_token = None;
+    // Wire attempts actually dispatched, across retries, 401 refresh and
+    // redirect hops.
+    let mut dispatched_attempts = 0_u32;
     let outcome = async {
         'outer: loop {
             deadline.remaining()?;
@@ -1503,6 +1563,12 @@ pub(crate) async fn send_streaming_inner(
             }
 
             let header_clock = crate::upload::HeaderClock::new();
+            // Decided per attempt against the hop actually sent: a redirect
+            // off the first-hop origin carries no trace context.
+            let attempt_trace = trace.attempt(&hop.url);
+            let attempt_span_id = attempt_trace
+                .as_ref()
+                .and_then(|attempt| attempt.span_id.clone());
             let request = build_reqwest(
                 account.net().client(),
                 &hop.method,
@@ -1513,7 +1579,10 @@ pub(crate) async fn send_streaming_inner(
                 deadline.remaining()?,
                 &account,
                 &header_clock,
+                attempt_trace.as_ref(),
             );
+            dispatched_attempts = dispatched_attempts.saturating_add(1);
+            span.record("attempts", dispatched_attempts);
 
             let dispatched = account.net().dispatch().send(request);
             let dispatched = async {
@@ -1531,6 +1600,12 @@ pub(crate) async fn send_streaming_inner(
             let received = tokio::time::Instant::now();
             let response = match dispatched {
                 Ok(r) => {
+                    crate::telemetry::attempt_answered(
+                        &hop.method,
+                        attempt,
+                        r.status(),
+                        attempt_span_id.as_deref(),
+                    );
                     // A 401 explicitly rejects the request before
                     // authentication, so it cannot be evidence that this
                     // non-idempotent attempt committed. Keep any earlier
@@ -1548,6 +1623,12 @@ pub(crate) async fn send_streaming_inner(
                     r
                 }
                 Err(e) => {
+                    crate::telemetry::attempt_failed(
+                        &hop.method,
+                        attempt,
+                        &e,
+                        attempt_span_id.as_deref(),
+                    );
                     if let Some(admission) = &admission
                         && matches!(e, Error::ProxyAuthentication)
                     {
@@ -1560,7 +1641,15 @@ pub(crate) async fn send_streaming_inner(
                     {
                         let delay = backoff_for(&policy, attempt);
                         prior_attempts.push(e);
+                        crate::telemetry::retrying(
+                            RetryReason::Transport,
+                            attempt,
+                            Some((delay, WaitSource::Backoff)),
+                            None,
+                        );
+                        let started = tokio::time::Instant::now();
                         deadline.sleep(delay).await?;
+                        crate::telemetry::waited(WaitSource::Backoff, started.elapsed());
                         continue;
                     }
                     return Err(e);
@@ -1620,6 +1709,12 @@ pub(crate) async fn send_streaming_inner(
                     let rejected_token = token.expect("authenticated request minted a token");
                     let refresh = source.refresh_if_unchanged(rejected_token);
                     let replacement = deadline.bound(refresh).await??;
+                    crate::telemetry::retrying(
+                        RetryReason::AuthRefresh,
+                        attempt,
+                        None,
+                        Some(status),
+                    );
                     refreshed_token = Some((Arc::clone(source), replacement));
                     attempts.discard_current();
                     continue 'outer;
@@ -1678,15 +1773,21 @@ pub(crate) async fn send_streaming_inner(
                     // local backoff: a `Retry-After: 0` or an already elapsed
                     // hint must not retry hot.
                     let backoff = backoff_for(&policy, attempt);
-                    let wait = retry_after
-                        .map(|hint| hint.min_delay(std::time::SystemTime::now()))
-                        .map_or(backoff, |server| server.max(backoff));
+                    let server_wait =
+                        retry_after.map(|hint| hint.min_delay(std::time::SystemTime::now()));
+                    let wait = server_wait.map_or(backoff, |server| server.max(backoff));
+                    let wait_source = if server_wait.is_some_and(|server| server > backoff) {
+                        WaitSource::Server
+                    } else {
+                        WaitSource::Backoff
+                    };
                     // Net absorbs only short waits (see `RetryPolicy`). A
                     // longer one, or one the deadline leaves no attempt
                     // after, returns now with the server's uncapped hint so
                     // the caller paces the retry no earlier than asked. The
                     // old shape clamped the hint and retried early.
                     if wait > policy.max_absorbed_wait || !deadline.fits(wait) {
+                        crate::telemetry::wait_returned(status, wait);
                         return Err(server_wait_refusal(status, evidence, retry_after_history));
                     }
                     // A throttled attempt must keep its debit so sibling
@@ -1696,6 +1797,13 @@ pub(crate) async fn send_streaming_inner(
                     {
                         debit.refund_acknowledged();
                     }
+                    crate::telemetry::retrying(
+                        RetryReason::Status,
+                        attempt,
+                        Some((wait, wait_source)),
+                        Some(status),
+                    );
+                    let started = tokio::time::Instant::now();
                     let slept = deadline.sleep(wait).await;
                     // A timer can wake past a deadline the wait fitted when
                     // it was checked. The received failure and its hint are
@@ -1704,6 +1812,7 @@ pub(crate) async fn send_streaming_inner(
                     if slept.is_err() || deadline.remaining().is_err() {
                         return Err(server_wait_refusal(status, evidence, retry_after_history));
                     }
+                    crate::telemetry::waited(wait_source, started.elapsed());
                     prior_attempts.push(status_evidence(evidence));
                     continue;
                 }
@@ -1779,6 +1888,12 @@ pub(crate) async fn send_streaming_inner(
                                     debit.refund_acknowledged();
                                 }
                                 hop.follow(step, hop_policy.as_deref(), &account)?;
+                                crate::telemetry::retrying(
+                                    RetryReason::Redirect,
+                                    attempt,
+                                    None,
+                                    Some(status),
+                                );
                                 refreshed_token = None;
                                 // Reset retry counter for the next hop:
                                 // a redirect is a fresh logical request,
@@ -1826,6 +1941,7 @@ pub(crate) async fn send_streaming_inner(
                 bytes_out,
                 bytes_in,
                 permit,
+                span,
             })
         }
         Err(error) => {
@@ -1856,6 +1972,7 @@ fn build_reqwest(
     timeout: Option<Duration>,
     account: &AccountNet,
     clock: &Arc<crate::upload::HeaderClock>,
+    trace: Option<&crate::trace::AttemptTrace>,
 ) -> reqwest::RequestBuilder {
     let mut req = client.request(method.clone(), url.clone());
     for (k, v) in headers {
@@ -1869,10 +1986,18 @@ fn build_reqwest(
     {
         req = req.header(AUTHORIZATION, val);
     }
-    // W3C traceparent.
-    let tp = crate::trace::current_traceparent();
-    if let Ok(val) = HeaderValue::from_str(&tp) {
-        req = req.header(HeaderName::from_static("traceparent"), val);
+    // W3C trace context: the exchange's pair for this attempt, already
+    // cleared for this hop's origin. The header map never holds either name
+    // (`ExchangeTrace::begin` took them out), so this is the only value sent.
+    if let Some(trace) = trace {
+        if let Ok(val) = HeaderValue::from_str(&trace.traceparent) {
+            req = req.header(crate::trace::TRACEPARENT, val);
+        }
+        if let Some(state) = &trace.tracestate
+            && let Ok(val) = HeaderValue::from_str(state)
+        {
+            req = req.header(crate::trace::TRACESTATE, val);
+        }
     }
     if let Some(t) = timeout {
         req = req.timeout(t);
@@ -4742,6 +4867,111 @@ mod tests {
         assert!(
             HeaderValue::from_str("fine").is_ok(),
             "an ordinary value must still be accepted"
+        );
+    }
+
+    // ---- trace context on the wire ------------------------------------
+
+    fn sent_traceparent(request: &crate::test_support::RequestSnapshot) -> Option<String> {
+        request
+            .headers
+            .get(crate::trace::TRACEPARENT)
+            .map(|value| value.to_str().expect("ascii").to_owned())
+    }
+
+    /// One generated trace per logical exchange: every attempt of it, a retry
+    /// and a redirect hop back home included, sends the same trace id under
+    /// its own span id, and the hop that left the first origin sends none.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_exchange_keeps_one_trace_and_withholds_it_off_its_origin() {
+        let mut away = HeaderMap::new();
+        away.insert(LOCATION, HeaderValue::from_static("https://cdn.test/hop"));
+        let mut home = HeaderMap::new();
+        home.insert(
+            LOCATION,
+            HeaderValue::from_static("https://origin.test/final"),
+        );
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::SERVICE_UNAVAILABLE, b""),
+            canned_with_headers(StatusCode::TEMPORARY_REDIRECT, away, b""),
+            canned_with_headers(StatusCode::TEMPORARY_REDIRECT, home, b""),
+            canned(StatusCode::OK, b"done"),
+        ]);
+        let account = scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+        account
+            .get("https://origin.test/start")
+            .without_bearer_auth()
+            .send()
+            .await
+            .expect("the chain ends in a 200");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            sent_traceparent(&requests[2]),
+            None,
+            "cdn.test is off the origin"
+        );
+        let home_attempts: Vec<_> = [0, 1, 3]
+            .into_iter()
+            .map(|i| {
+                let value = sent_traceparent(&requests[i]).expect("origin attempts carry it");
+                bifrost_types::TraceContext::parse(&value, None).expect("valid traceparent")
+            })
+            .collect();
+        for context in &home_attempts {
+            assert_eq!(context.trace_id(), home_attempts[0].trace_id());
+            assert_eq!(context.flags(), 0);
+        }
+        assert_ne!(home_attempts[0].parent_id(), home_attempts[1].parent_id());
+        assert_ne!(home_attempts[1].parent_id(), home_attempts[2].parent_id());
+    }
+
+    /// A consumer's ambient context is forwarded intact, `tracestate`
+    /// included, and a caller's explicit pair wins over it without being
+    /// sent twice.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ambient_or_explicit_context_is_forwarded_intact() {
+        const AMBIENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        const EXPLICIT: &str = "00-11111111111111111111111111111111-2222222222222222-00";
+        let script =
+            ScriptedDispatch::new([canned(StatusCode::OK, b""), canned(StatusCode::OK, b"")]);
+        let account = scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
+        let context = bifrost_types::TraceContext::parse(AMBIENT, Some("vendor=1")).expect("valid");
+        context
+            .clone()
+            .scope(async {
+                account
+                    .get("https://origin.test/a")
+                    .without_bearer_auth()
+                    .send()
+                    .await
+                    .expect("ok");
+                account
+                    .get("https://origin.test/b")
+                    .without_bearer_auth()
+                    .header("traceparent", EXPLICIT)
+                    .send()
+                    .await
+                    .expect("ok");
+            })
+            .await;
+        let requests = script.requests();
+        assert_eq!(sent_traceparent(&requests[0]).as_deref(), Some(AMBIENT));
+        assert_eq!(
+            requests[0].headers.get(crate::trace::TRACESTATE),
+            Some(&HeaderValue::from_static("vendor=1"))
+        );
+        assert_eq!(
+            requests[1]
+                .headers
+                .get_all(crate::trace::TRACEPARENT)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&HeaderValue::from_static(EXPLICIT)]
+        );
+        assert!(
+            !requests[1].headers.contains_key(crate::trace::TRACESTATE),
+            "the ambient tracestate never rides an explicit context"
         );
     }
 

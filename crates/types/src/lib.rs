@@ -52,7 +52,9 @@ pub use push::{
 pub mod repair;
 pub mod search;
 pub mod settings;
+pub mod trace_context;
 pub mod wire;
+pub use trace_context::{TraceContext, TraceContextError};
 pub mod work_class;
 pub use work_class::{ClassedAccount, WorkClass};
 

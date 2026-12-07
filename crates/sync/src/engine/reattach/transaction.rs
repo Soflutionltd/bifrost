@@ -1589,6 +1589,19 @@ pub(in crate::engine) async fn restart_account_watching(
     ctx: &RecoveryContext<'_>,
     watch: Option<&CursorScope>,
 ) -> Option<Restarted> {
+    let restarted = restart_account_attempts(ctx, watch).await;
+    crate::telemetry::reopened(if restarted.is_some() {
+        "installed"
+    } else {
+        "not_installed"
+    });
+    restarted
+}
+
+async fn restart_account_attempts(
+    ctx: &RecoveryContext<'_>,
+    watch: Option<&CursorScope>,
+) -> Option<Restarted> {
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
     let mut last_error: Option<(AccountError, RestartExhaustion)> = None;
     let mut attempt = 0;

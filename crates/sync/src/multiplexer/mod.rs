@@ -39,6 +39,7 @@ use futures::stream::StreamExt;
 use tokio::sync::broadcast;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::cancel::BoundaryView;
 use crate::control::SyncControl;
@@ -289,7 +290,8 @@ impl Multiplexer {
                 account_id: account_id.clone(),
                 boundary: boundary.clone(),
             }
-            .run(),
+            .run()
+            .in_current_span(),
         ));
 
         // Park until shutdown while periodically noticing cursors
@@ -420,28 +422,38 @@ fn spawn_and_track_scope_poll(
     );
     let cleanup_tokens = Arc::clone(&scope_tokens);
     let cleanup_scope = scope.clone();
-    tokio::spawn(async move {
-        spawn_scope_poll_inner(
-            account_id,
-            account,
-            cursors,
-            config,
-            boundary,
-            delivery,
-            control,
-            shutdown,
-            scope_cancel,
-            reopen_tx,
-            throttles,
-            scheduler,
-            scope,
-            wake_rx,
-        )
-        .await;
-        // Parking belongs to the registry. Task cleanup only retires this
-        // task's registration, and can never remove a successor's entry.
-        retire_scope_token(&cleanup_tokens, &cleanup_scope, generation);
-    });
+    // One span per scope poll task, a child of whichever worker spawned it,
+    // so every change request it makes names its folder.
+    let span = tracing::info_span!(
+        target: "bifrost.sync.changes",
+        "bifrost.sync.changes",
+        scope = ?scope,
+    );
+    tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            spawn_scope_poll_inner(
+                account_id,
+                account,
+                cursors,
+                config,
+                boundary,
+                delivery,
+                control,
+                shutdown,
+                scope_cancel,
+                reopen_tx,
+                throttles,
+                scheduler,
+                scope,
+                wake_rx,
+            )
+            .await;
+            // Parking belongs to the registry. Task cleanup only retires this
+            // task's registration, and can never remove a successor's entry.
+            retire_scope_token(&cleanup_tokens, &cleanup_scope, generation);
+        },
+        span,
+    ));
 }
 
 /// Drop an exiting poll task's registration, by identity.

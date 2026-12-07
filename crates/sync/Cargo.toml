@@ -14,7 +14,13 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+# Engine counters through the `metrics` facade (see reference/sync.md).
+# Enables bifrost-net's request metrics too.
+metrics = ["dep:metrics", "bifrost-net/metrics"]
+
 [dependencies]
+metrics = { workspace = true, optional = true }
 bifrost-types = { path = "../types" }
 bifrost-net = { path = "../net" }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }

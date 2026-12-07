@@ -652,6 +652,16 @@ impl AccountNet {
             .unwrap_or(&crate::QuotaScope::HostOnly)
     }
 
+    /// `host` as this account declared it in a `RateLimit`, else `None`. The
+    /// one host name request telemetry records: a configured literal, never a
+    /// host expanded from a provider template that could carry an id.
+    pub(crate) fn declared_host<'a>(&'a self, host: &str) -> Option<&'a str> {
+        self.inner
+            .rate_scopes
+            .get_key_value(host)
+            .map(|(declared, _)| declared.as_str())
+    }
+
     /// Whether this account declared several quota scopes on `host`, so a
     /// request without an explicit scope falls to the first-declared one.
     pub(crate) fn has_ambiguous_rate_scope(&self, host: &str) -> bool {
@@ -793,6 +803,7 @@ impl AccountNet {
             bytes_out: _,
             bytes_in,
             permit,
+            span: _,
         } = send_streaming_inner(builder, false).await?;
 
         // Ranged-download safety: if the caller asked for a specific

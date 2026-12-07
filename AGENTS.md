@@ -83,8 +83,10 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
   workspace selection donates the non-default features in-workspace consumers
   ask for (`bifrost-jmap/sync` via bifrost-sync, `bifrost-smtp/tokio` via
   bifrost-imap, `bifrost-net/test-support` via dav-core's dev-dependency).
-- `smtp-dkim` - `bifrost-smtp` with `dkim`, the one optional feature no member
+- `smtp-dkim` - `bifrost-smtp` with `dkim`, an optional feature no member
   enables.
+- `metrics` - `bifrost-net-core`, `bifrost-net` and `bifrost-sync` with their
+  `metrics` features, which no member enables either.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus
   `calendars`, plus `sync`, pinned to `feature_unification = "selected"`. It
   typechecks `#[cfg(not(feature = "calendars"))]` code, the exhaustiveness

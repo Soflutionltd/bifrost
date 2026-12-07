@@ -428,6 +428,43 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// A stable name for the variant, for logs and metric labels. Carries no
+    /// response evidence, URL or foreign error text. An `AttemptHistory` is
+    /// named by the terminal error it wraps.
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::HopPolicy(_) => "hop_policy",
+            Self::LocalHold { .. } => "local_hold",
+            Self::AttemptHistory { source, .. } => source.kind_name(),
+            Self::Network { .. } => "network",
+            Self::Timeout { .. } => "timeout",
+            Self::Tls { .. } => "tls",
+            Self::ProxyAuthentication | Self::ProxyAuthenticationResponse { .. } => {
+                "proxy_authentication"
+            }
+            Self::Status { .. } => "status",
+            Self::UnexpectedResponse { .. } => "unexpected_response",
+            Self::RetryBudgetExhausted { .. } => "retry_budget_exhausted",
+            Self::AuthLost { .. } => "auth_lost",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Cancelled => "cancelled",
+            Self::ResponseTooLarge { .. } => "response_too_large",
+            Self::CostExceedsBurst { .. } => "cost_exceeds_burst",
+            Self::EncodeBody { .. } => "encode_body",
+            Self::InvalidHeader { .. } => "invalid_header",
+            Self::InvalidRequest { .. } => "invalid_request",
+            Self::RefreshFailed { .. } => "refresh_failed",
+            Self::RangeNotHonored { .. } => "range_not_honored",
+            Self::RedirectRejected { .. } => "redirect_rejected",
+            Self::UnauthenticatedRedirectHop { .. } => "unauthenticated_redirect_hop",
+            Self::MalformedRedirect { .. } => "malformed_redirect",
+            Self::RedirectLoop { .. } => "redirect_loop",
+        }
+    }
+}
+
 // Debug must not expose raw response evidence or foreign error text.
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

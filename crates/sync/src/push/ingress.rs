@@ -144,6 +144,7 @@ impl PushIngress {
     }
     pub(crate) fn count_coarsening(&self) {
         self.coarsened.fetch_add(1, Ordering::Relaxed);
+        crate::telemetry::push_coarsened();
     }
 }
 

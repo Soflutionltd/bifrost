@@ -26,6 +26,9 @@ struct AttachingWriter {
     close_timeout: Duration,
     runtime: tokio::runtime::Handle,
     bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+    /// The attachment's `bifrost.sync.account` span, carried into the
+    /// cleanup owner, which can outlive the attach call.
+    span: tracing::Span,
 }
 
 impl AttachingWriter {
@@ -51,65 +54,69 @@ impl AttachingWriter {
         let close_timeout = self.close_timeout;
         let bandwidth_budget = self.bandwidth_budget.take();
         let (bounded_done, bounded_done_rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            // Workers or consumer-owned checkpoint handles can retain senders
-            // after setup fails. As on detach, bound the drain so a retained
-            // handle cannot reserve this account forever. A timed-out writer
-            // forfeits unpersisted acknowledgements, allowing redelivery.
-            let mut aborted_writer = None;
-            if let Some(mut writer) = writer
-                && tokio::time::timeout(close_timeout, &mut writer)
-                    .await
-                    .is_err()
-            {
-                writer.abort();
-                tracing::warn!(
-                    target: "bifrost.sync.attach",
-                    timeout = ?close_timeout,
-                    "ack writer did not drain while unwinding attach; aborted with \
-                     potentially unpersisted checkpoints"
-                );
-                aborted_writer = Some(writer);
-            }
-            if let Some(account) = account {
-                match close_within(account.as_ref(), close_timeout).await {
-                    CloseOutcome::Closed => {}
-                    CloseOutcome::Refused(error) => tracing::warn!(
-                        target: "bifrost.sync.attach",
-                        error = ?error,
-                        "account close failed while unwinding attach"
-                    ),
-                    CloseOutcome::TimedOut => tracing::warn!(
+        let span = self.span.clone();
+        self.runtime.spawn(tracing::Instrument::instrument(
+            async move {
+                // Workers or consumer-owned checkpoint handles can retain senders
+                // after setup fails. As on detach, bound the drain so a retained
+                // handle cannot reserve this account forever. A timed-out writer
+                // forfeits unpersisted acknowledgements, allowing redelivery.
+                let mut aborted_writer = None;
+                if let Some(mut writer) = writer
+                    && tokio::time::timeout(close_timeout, &mut writer)
+                        .await
+                        .is_err()
+                {
+                    writer.abort();
+                    tracing::warn!(
                         target: "bifrost.sync.attach",
                         timeout = ?close_timeout,
-                        "account close timed out while unwinding attach"
-                    ),
-                    CloseOutcome::Panicked => tracing::error!(
-                        target: "bifrost.sync.attach",
-                        "account close panicked while unwinding attach"
-                    ),
+                        "ack writer did not drain while unwinding attach; aborted with \
+                         potentially unpersisted checkpoints"
+                    );
+                    aborted_writer = Some(writer);
                 }
-            }
-            drop(bandwidth_budget);
-            // Decided now, after the close, not at the abort: a writer that
-            // finished meanwhile needs no join, and must not cost an immediate
-            // retry a spurious refusal.
-            if let Some(writer) = aborted_writer.filter(|writer| !writer.is_finished()) {
-                let _ = bounded_done.send(());
-                // Observe the aborted writer's exit before the id is reusable.
-                // Its outcome is already known to be a forfeit; only the exit
-                // matters here.
-                let _ = writer.await;
-                if let Some((inflight, account_id)) = lifecycle {
-                    inflight.lock().await.remove(&account_id);
+                if let Some(account) = account {
+                    match close_within(account.as_ref(), close_timeout).await {
+                        CloseOutcome::Closed => {}
+                        CloseOutcome::Refused(error) => tracing::warn!(
+                            target: "bifrost.sync.attach",
+                            error = ?error,
+                            "account close failed while unwinding attach"
+                        ),
+                        CloseOutcome::TimedOut => tracing::warn!(
+                            target: "bifrost.sync.attach",
+                            timeout = ?close_timeout,
+                            "account close timed out while unwinding attach"
+                        ),
+                        CloseOutcome::Panicked => tracing::error!(
+                            target: "bifrost.sync.attach",
+                            "account close panicked while unwinding attach"
+                        ),
+                    }
                 }
-            } else {
-                if let Some((inflight, account_id)) = lifecycle {
-                    inflight.lock().await.remove(&account_id);
+                drop(bandwidth_budget);
+                // Decided now, after the close, not at the abort: a writer that
+                // finished meanwhile needs no join, and must not cost an immediate
+                // retry a spurious refusal.
+                if let Some(writer) = aborted_writer.filter(|writer| !writer.is_finished()) {
+                    let _ = bounded_done.send(());
+                    // Observe the aborted writer's exit before the id is reusable.
+                    // Its outcome is already known to be a forfeit; only the exit
+                    // matters here.
+                    let _ = writer.await;
+                    if let Some((inflight, account_id)) = lifecycle {
+                        inflight.lock().await.remove(&account_id);
+                    }
+                } else {
+                    if let Some((inflight, account_id)) = lifecycle {
+                        inflight.lock().await.remove(&account_id);
+                    }
+                    let _ = bounded_done.send(());
                 }
-                let _ = bounded_done.send(());
-            }
-        });
+            },
+            span,
+        ));
         bounded_done_rx
     }
 }
@@ -193,6 +200,9 @@ impl SyncEngine {
             }
             guard.insert(account_id.clone());
         }
+        // The attachment's root span: opening, establishment, every worker
+        // and the teardown run under it (see `crate::telemetry`).
+        let span = crate::telemetry::account_span(&account_id);
         let mut cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&self.lifecycle_inflight), account_id.clone())),
             account: None,
@@ -200,10 +210,13 @@ impl SyncEngine {
             close_timeout: self.config.detach_timeout,
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            span: span.clone(),
         };
-        let result = self
-            .attach_inner(account_id, factory, saved, &mut cleanup)
-            .await;
+        let result = tracing::Instrument::instrument(
+            self.attach_inner(account_id, factory, saved, &mut cleanup),
+            span,
+        )
+        .await;
         if result.is_ok() {
             cleanup.account = None;
         }
@@ -391,12 +404,17 @@ impl SyncEngine {
         let writer = WriterHandle::new(ack_tx)
             .with_coverage(Arc::clone(&pending_coverage))
             .with_registry(Arc::clone(&cursors));
-        cleanup.writer = Some(tokio::spawn(ack_writer(
-            account_id.clone(),
-            writer::WriterStore::Claimed(fenced),
-            control.clone(),
-            Arc::clone(&pending_coverage),
-            writer.inbox(ack_rx),
+        let account_span = cleanup.span.clone();
+        cleanup.writer = Some(tokio::spawn(crate::telemetry::worker(
+            &account_span,
+            crate::engine::context::WorkerRole::AckWriter,
+            ack_writer(
+                account_id.clone(),
+                writer::WriterStore::Claimed(fenced),
+                control.clone(),
+                Arc::clone(&pending_coverage),
+                writer.inbox(ack_rx),
+            ),
         )));
 
         // Drive cursor establishment per scope. We do this before
@@ -708,31 +726,35 @@ impl SyncEngine {
             let mut bandwidth_view = bandwidth_cap_rx.clone();
             spawn(
                 crate::engine::context::WorkerRole::ControlApplier,
-                tokio::spawn(async move {
-                    {
-                        let account = control_account.load_full();
-                        applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
-                    }
-                    loop {
-                        tokio::select! {
-                            () = control_shutdown.cancelled() => return,
-                            changed = priority_view.changed() => {
-                                if changed.is_err() {
-                                    return;
+                tokio::spawn(crate::telemetry::worker(
+                    &account_span,
+                    crate::engine::context::WorkerRole::ControlApplier,
+                    async move {
+                        {
+                            let account = control_account.load_full();
+                            applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
+                        }
+                        loop {
+                            tokio::select! {
+                                () = control_shutdown.cancelled() => return,
+                                changed = priority_view.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    let account = control_account.load_full();
+                                    applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
                                 }
-                                let account = control_account.load_full();
-                                applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
-                            }
-                            changed = bandwidth_view.changed() => {
-                                if changed.is_err() {
-                                    return;
+                                changed = bandwidth_view.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    let account = control_account.load_full();
+                                    applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
                                 }
-                                let account = control_account.load_full();
-                                applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
                             }
                         }
-                    }
-                }),
+                    },
+                )),
             );
         }
 
@@ -759,7 +781,11 @@ impl SyncEngine {
         };
         spawn(
             crate::engine::context::WorkerRole::PushReconciler,
-            tokio::spawn(reconciler.run(Arc::clone(&ingress))),
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::PushReconciler,
+                reconciler.run(Arc::clone(&ingress)),
+            )),
         );
 
         let (push_health_tx, _) = watch::channel(crate::push::health::PushHealth {
@@ -793,7 +819,11 @@ impl SyncEngine {
         };
         spawn(
             crate::engine::context::WorkerRole::PushSupervisor,
-            tokio::spawn(push_supervisor.run()),
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::PushSupervisor,
+                push_supervisor.run(),
+            )),
         );
 
         // Spawn the multiplexer.
@@ -815,7 +845,11 @@ impl SyncEngine {
         };
         spawn(
             crate::engine::context::WorkerRole::Multiplexer,
-            tokio::spawn(mux.run()),
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::Multiplexer,
+                mux.run(),
+            )),
         );
 
         // Spawn the backfill orchestrator. It walks the registered
@@ -877,6 +911,7 @@ impl SyncEngine {
             },
             _sentinel_rx: sentinel_rx,
             _account_control_sentinel: account_control_sentinel,
+            span: account_span.clone(),
             workers: std::sync::Mutex::new(Vec::new()),
             registrations: std::sync::Mutex::new(Some(context::SlotRegistrations {
                 account_id: account_id.clone(),
@@ -910,9 +945,13 @@ impl SyncEngine {
         let backfill_ctx = Arc::clone(&ctx);
         spawn(
             crate::engine::context::WorkerRole::BackfillOrchestrator,
-            tokio::spawn(async move {
-                run_backfill_orchestrator(backfill_ctx, backfill_wiring).await;
-            }),
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::BackfillOrchestrator,
+                async move {
+                    run_backfill_orchestrator(backfill_ctx, backfill_wiring).await;
+                },
+            )),
         );
 
         // Deferred inventory establishment must happen after the slot
@@ -927,30 +966,39 @@ impl SyncEngine {
             let recorded = ctx.current.load().generation();
             spawn(
                 crate::engine::context::WorkerRole::DeferredInventory,
-                tokio::spawn(async move {
-                    run_deferred_inventory_establishment(
-                        inventory_ctx,
-                        deferred_inventory_scopes,
-                        recorded,
-                    )
-                    .await;
-                }),
+                tokio::spawn(crate::telemetry::worker(
+                    &account_span,
+                    crate::engine::context::WorkerRole::DeferredInventory,
+                    async move {
+                        run_deferred_inventory_establishment(
+                            inventory_ctx,
+                            deferred_inventory_scopes,
+                            recorded,
+                        )
+                        .await;
+                    },
+                )),
             );
         }
 
         // The account supervisor serializes recovery and lifecycle requests.
         spawn(
             crate::engine::context::WorkerRole::ReopenListener,
-            tokio::spawn(super::supervisor::run(Arc::clone(&ctx), reopen_rx)),
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::ReopenListener,
+                super::supervisor::run(Arc::clone(&ctx), reopen_rx),
+            )),
         );
 
         if let Some(interval) = self.config.push.orphan_teardown_retry_interval {
             let retrier_ctx = Arc::clone(&ctx);
             spawn(
                 crate::engine::context::WorkerRole::OrphanTeardownRetrier,
-                tokio::spawn(super::orphan_teardown::run_orphan_teardown_retrier(
-                    retrier_ctx,
-                    interval,
+                tokio::spawn(crate::telemetry::worker(
+                    &account_span,
+                    crate::engine::context::WorkerRole::OrphanTeardownRetrier,
+                    super::orphan_teardown::run_orphan_teardown_retrier(retrier_ctx, interval),
                 )),
             );
         }
@@ -1955,6 +2003,7 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            span: tracing::Span::none(),
         };
         let bounded = cleanup.launch_cleanup();
         tokio::time::timeout(Duration::from_secs(2), bounded)
@@ -2023,6 +2072,7 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            span: tracing::Span::none(),
         };
         let _ = cleanup.launch_cleanup().await;
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -2054,6 +2104,7 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            span: tracing::Span::none(),
         };
         std::thread::spawn(move || drop(cleanup))
             .join()

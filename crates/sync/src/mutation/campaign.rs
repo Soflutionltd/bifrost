@@ -953,6 +953,17 @@ impl Campaign {
                         .or_else(|| self.engine_block.clone()),
                     _ => None,
                 };
+                crate::telemetry::mutation_outcome(match &outcome {
+                    super::TargetOutcome::Applied => "applied",
+                    super::TargetOutcome::Moved { .. } => "moved",
+                    super::TargetOutcome::Downgraded(_) => "downgraded",
+                    super::TargetOutcome::Skipped => "skipped",
+                    super::TargetOutcome::FailedTerminal => "failed_terminal",
+                    super::TargetOutcome::BlockedByEngine => "blocked_by_engine",
+                    super::TargetOutcome::Unsent => "unsent",
+                    super::TargetOutcome::ObservedUnsatisfied => "observed_unsatisfied",
+                    super::TargetOutcome::Unconfirmed => "unconfirmed",
+                });
                 super::MutationTargetReport { id, outcome, error }
             })
             .collect();

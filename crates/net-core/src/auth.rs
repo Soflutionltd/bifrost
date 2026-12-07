@@ -544,13 +544,42 @@ impl OAuthRefresher {
 
         match role {
             DriverRole::Driver(rx) => {
+                use tracing::Instrument as _;
                 let driver = self.clone_handle();
-                tokio::spawn(async move {
-                    let _ = driver.drive_refresh().await;
-                });
+                // The flight serves every waiter that joins it, whatever
+                // trace each came from, so its span is a root of its own and
+                // never a child of the request that happened to start it.
+                let span = tracing::info_span!(
+                    target: "bifrost.net.auth",
+                    parent: None,
+                    "bifrost.net.token_refresh",
+                    forced = force,
+                    after_rejection = rejected.is_some(),
+                    outcome = tracing::field::Empty,
+                );
+                tracing::debug!(
+                    target: "bifrost.net.auth",
+                    forced = force,
+                    after_rejection = rejected.is_some(),
+                    "starting a token refresh"
+                );
+                tokio::spawn(
+                    async move {
+                        let _ = driver.drive_refresh().await;
+                    }
+                    .instrument(span),
+                );
                 wait_for_refresh(rx).await
             }
-            DriverRole::Waiter(rx) => wait_for_refresh(rx).await,
+            DriverRole::Waiter(rx) => {
+                tracing::debug!(
+                    target: "bifrost.net.auth",
+                    forced = force,
+                    after_rejection = rejected.is_some(),
+                    "joined an in-flight token refresh"
+                );
+                wait_for_refresh(rx).await
+            }
         }
     }
 
@@ -575,6 +604,7 @@ impl OAuthRefresher {
 
         match result {
             Ok(token) => {
+                refresh_ended("refreshed", None, 0);
                 self.consecutive_failures.store(0, Ordering::Relaxed);
                 *state = RefreshState::Fresh {
                     token: token.clone(),
@@ -602,6 +632,7 @@ impl OAuthRefresher {
                         .and_then(|(token, _)| token_expiry(token))
                         .is_some_and(|expires_at| tokio::time::Instant::now() < expires_at);
                 if can_fallback {
+                    refresh_ended("failed_kept_token", Some(&err), 0);
                     self.proxy_deferred.store(proxy_rejected, Ordering::Relaxed);
                     let (token, refreshed_at) = fallback.expect("fallback was checked as present");
                     *state = RefreshState::Fresh {
@@ -635,6 +666,15 @@ impl OAuthRefresher {
                     .consecutive_failures
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1);
+                refresh_ended(
+                    if terminal {
+                        "failed_terminal"
+                    } else {
+                        "failed"
+                    },
+                    Some(&err),
+                    consecutive,
+                );
                 let shared = Arc::new(err);
                 *state = RefreshState::Backoff {
                     error: Arc::clone(&shared),
@@ -762,6 +802,25 @@ enum DriverRole {
     /// Another task is already driving the refresh; this caller is
     /// parked on a oneshot until the driver finishes.
     Waiter(oneshot::Receiver<Result<AccessToken, Arc<Error>>>),
+}
+
+/// Record how one issuer refresh ended, once per flight, on the flight's
+/// `bifrost.net.token_refresh` span (current while the driver runs). The
+/// error is named by its typed kind only: issuer text may quote a token.
+fn refresh_ended(outcome: &'static str, error: Option<&Error>, consecutive_failures: u32) {
+    tracing::Span::current().record("outcome", outcome);
+    match error {
+        None => tracing::debug!(target: "bifrost.net.auth", outcome, "token refresh ended"),
+        Some(error) => tracing::warn!(
+            target: "bifrost.net.auth",
+            outcome,
+            error = error.kind_name(),
+            consecutive_failures,
+            "token refresh failed"
+        ),
+    }
+    #[cfg(feature = "metrics")]
+    metrics::counter!("bifrost_net_token_refreshes_total", "outcome" => outcome).increment(1);
 }
 
 async fn wait_for_refresh(

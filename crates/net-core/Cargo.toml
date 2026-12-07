@@ -14,6 +14,10 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+# Token-refresh counters through the `metrics` facade (see reference/net.md).
+metrics = ["dep:metrics"]
+
 # Deliberately free of reqwest, hyper, hyper-util and h2: bifrost-smtp and
 # bifrost-imap (without its `dav` feature) depend on this crate and must not
 # compile an HTTP stack. `http` supplies only the status and header vocabulary
@@ -29,6 +33,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true, features = ["std"] }
 httpdate = { workspace = true }
 zeroize = { workspace = true }
+metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "io-util"] }

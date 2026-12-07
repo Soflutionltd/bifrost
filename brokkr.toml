@@ -24,6 +24,7 @@ description = "Every sweep, tests concurrent within each binary"
 sweeps = [
     "workspace",
     "smtp-dkim",
+    "metrics",
     "jmap-calendars-off",
     "jmap-contacts-off",
     "no-default",
@@ -54,6 +55,15 @@ name = "workspace"
 name = "smtp-dkim"
 packages = ["bifrost-smtp"]
 features = ["dkim"]
+
+# The `metrics` features of net-core, net and sync: optional, enabled by no
+# workspace member, so invisible to every other sweep. Each crate's own
+# feature is named so the net-core and net counters are typechecked without
+# riding sync's.
+[[check]]
+name = "metrics"
+packages = ["bifrost-net-core", "bifrost-net", "bifrost-sync"]
+features = ["bifrost-net-core/metrics", "bifrost-net/metrics", "bifrost-sync/metrics"]
 
 # The feature-OFF leg. Everything above compiles bifrost-jmap with its default
 # feature set, so the `#[cfg(not(feature = "calendars"))]` code and the

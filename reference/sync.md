@@ -3415,7 +3415,7 @@ and account boundary. The ingress stores invalidation intent only: distinct
 cursor scopes and memberships in `InvalidationIntent::Specific(PushHints)`,
 or `InvalidationIntent::Full`. Past `MultiplexerConfig::watch_capacity`
 (default 256), it replaces specific hints with full intent. `dropped()` and
-`bifrost_sync_push_dropped_total` count these coarsenings, including coarsenings of merged reconciler work. No reconcile is
+`bifrost_sync_push_dropped_total` (with the `metrics` feature) count these coarsenings, including coarsenings of merged reconciler work. No reconcile is
 lost. Its synchronous mutex and latched `Notify` work off-runtime too.
 Unregister closes the ingress and wakes its reader.
 
@@ -7183,6 +7183,41 @@ Inventory and repair lanes ask the handle for operations rather than building
 request variants and reply channels. Handle replies preserve channel loss
 separately from a store refusal where inventory uses those answers differently.
 Worker drain deadlines and writer-last ordering live in `engine::teardown`.
+
+## Spans and metrics
+
+`crate::telemetry` owns both. Each attachment gets a root `info` span
+`bifrost.sync.account` (target the same) with `account_id` and `attachment` (a
+process-wide counter, so a detach and re-attach of one id are two
+attachments), made with no parent: never a child of the consumer's attach
+call. Opening, establishment and the failed-attach cleanup owner run under it;
+it is stored on the slot (`AccountSlot::span`) and survives in-place reopen.
+Every worker spawned at attach runs under a `bifrost.sync.worker` child naming
+its `role`. Per-scope poll tasks run under `bifrost.sync.changes` (field
+`scope`) and backfill partitions under `bifrost.sync.backfill` (`scope`).
+Detach teardown, push deletes and explicit `SyncEngine::reattach` take the span
+from the slot they act on, never by looking the id up, so a successor
+attachment's span is never borrowed; reattach's detached retirements inherit
+it. Provider and `bifrost-net` work polled under these spans nests in them,
+which is how a `bifrost.net.request` event names its account. No provider
+generation is recorded on any span: a late result of an old handle cannot be
+attributed to the wrong incarnation.
+
+The fields are local diagnostics. Span ancestry carries `account_id` and
+`scope` onto every descendant event, net's included; an exporter that must
+honour the diagnostics consent tiers (`reference/error-model.md`) redacts them
+at its export boundary.
+
+Behind the optional `metrics` feature (which enables `bifrost-net/metrics`),
+counters through the `metrics` facade, labels bounded, none naming an account:
+
+| Name | Labels | Counted |
+|---|---|---|
+| `bifrost_sync_push_intake_total` | outcome (accepted, refused, not_attached) | per `InvalidationSink::push` |
+| `bifrost_sync_push_dropped_total` | - | per coarsening into full intent |
+| `bifrost_sync_stream_failures_total` | recovery (the error's recovery class) | once per failed stream, at `dispatch_stream_failure` |
+| `bifrost_sync_reopens_total` | outcome (installed, not_installed) | per account restart request run |
+| `bifrost_sync_mutation_outcomes_total` | outcome (one per `TargetOutcome`) | per target, when a campaign finalizes |
 
 ## File map
 

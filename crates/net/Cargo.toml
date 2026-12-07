@@ -20,6 +20,9 @@ workspace = true
 # and rate-limit pipeline instead of hand-rolling a double that has to
 # re-derive this crate's status contract. Dev-dependency only.
 test-support = []
+# Request counters and wait histograms through the `metrics` facade (see
+# reference/net.md). Enables net-core's token-refresh counters too.
+metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 
 [dependencies]
 bifrost-net-core = { path = "../net-core" }
@@ -46,6 +49,7 @@ h2 = { workspace = true }
 hyper-util = { version = "0.1.21", features = ["client-proxy", "client-legacy"] }
 tokio-native-tls = { workspace = true }
 base64 = { workspace = true }
+metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "io-util"] }

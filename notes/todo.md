@@ -569,6 +569,24 @@ by the yardstick, then build.
 
 ### New capability
 
+- **Observability residue (OBSERV, 2026-12-07).** Spans, events, trace
+  context and the `metrics` feature landed (reference/net.md Trace context and
+  Request telemetry, reference/sync.md Spans and metrics). Not built, each a
+  product decision: (a) queued mutations and other work handed to an engine
+  task do not carry the consumer's ambient `TraceContext` (it would need
+  capture into the operation envelope at submission); (b) a recording hook so
+  a consumer tracer creates bifrost's attempt spans and exports a real child
+  tree (today bifrost forwards the consumer context as a non-recording
+  intermediary); (c) a streamed response body's end (EOF, error, drop) is
+  counted by no metric, only buffered drains are; (d) no sync counter for
+  change batches published or backfill pages durably acknowledged: delivery
+  has many publish doors and a page published is not a page acknowledged, so a
+  correct count needs its own design; (e) IMAP and SMTP have no
+  per-connection span (the socket protocols send no trace header but their
+  sessions could still nest); (f) a consumer's `subscribe_push` and passthrough
+  doors run in the consumer's task, so provider work they spawn nests under
+  the consumer's span, not the account's.
+
 - **JMAP `draft_send` does not apply an origination instant.** It no longer
   refuses one (an outbox's queued draft must not become unsendable over
   metadata); the stored Email goes out with whatever Date it holds, as

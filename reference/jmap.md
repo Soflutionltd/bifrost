@@ -1802,8 +1802,8 @@ body in `bifrost_net::Error::UnexpectedResponse`. The shared mapper classifies
 this as an acknowledged protocol contract violation. These bodies bypass JMAP
 Problem Details parsing so they cannot replace that classification.
 
-The WebSocket handshake uses the public `bifrost_net::trace::current_traceparent`
-builder, sharing HTTP's current trace policy. Its ReqwestTransport exposes the
+The WebSocket handshake uses the public `bifrost_net::trace::ExchangeTrace`,
+one exchange for the handshake and its 401 retry, sharing HTTP's trace policy. Its ReqwestTransport exposes the
 actual AccountNet internally for upgrade setup. Net owns the construction-time
 proxy snapshot used by reqwest and by `AccountNet::connect_tunnel`: ws/wss use
 HTTP/HTTPS routing and bypass rules, with CONNECT through an HTTP(S) proxy or

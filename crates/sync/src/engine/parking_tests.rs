@@ -184,6 +184,7 @@ impl Harness {
             },
             _sentinel_rx: broadcast::channel(1).1,
             _account_control_sentinel: broadcast::channel(1).1,
+            span: tracing::Span::none(),
             workers: Mutex::new(Vec::new()),
             registrations: Mutex::new(None),
         });
