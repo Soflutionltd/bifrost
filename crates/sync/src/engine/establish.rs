@@ -236,6 +236,14 @@ pub(in crate::engine) enum ReadyLineage {
     Adopted,
     /// A stored cursor of another lineage: drop it and walk afresh.
     Condemned,
+    /// The bootstrap begin refused the classified read as stale (see
+    /// `BeginFailure::reread`): a lane retirement registered or settled
+    /// since it. No verdict about the row and no loss of ownership: the
+    /// caller parks a retry that reads again, as for a backfill deferral of
+    /// the read itself. Failing instead failed the whole attach, or spent a
+    /// scoped repair's attempt, over a folder whose history was merely being
+    /// rebuilt; an enterprise user expects that folder to resume shortly.
+    Deferred,
 }
 
 /// Judge a `Ready` cursor against the scope's lineage before it is installed.
@@ -316,6 +324,9 @@ pub(in crate::engine) async fn ready_lineage(
             Err(failure) => {
                 if let Some(minted) = failure.minted {
                     *fence = minted;
+                }
+                if failure.reread {
+                    return Ok(ReadyLineage::Deferred);
                 }
                 Err(failure.error)
             }
@@ -420,7 +431,7 @@ pub(in crate::engine) async fn run_establish(
             // verdict about the change row: the caller parks a retry without
             // condemning it.
             Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
-                *purge = PurgeEvidence::BackfillDeferred;
+                *purge = PurgeEvidence::Deferred { reset: false };
                 return Err(error);
             }
             // A replacement can still abort. Never clear an unreadable stored
@@ -469,11 +480,23 @@ pub(in crate::engine) async fn run_establish(
                     .await
                 {
                     Ok(lane) => lane,
+                    // Classified as the first read is, keeping the committed
+                    // reset: a deferral resumes the emptied row rather than
+                    // owing the served restart again.
                     Err(crate::engine::writer::ChangeRead::BackfillDeferred(error)) => {
-                        *purge = PurgeEvidence::BackfillDeferred;
+                        *purge = PurgeEvidence::Deferred { reset: true };
                         return Err(error);
                     }
-                    Err(read) => return Err(read.into_error()),
+                    Err(crate::engine::writer::ChangeRead::PurgeBlocked(error, op)) => {
+                        *purge = PurgeEvidence::Failed(op);
+                        return Err(error);
+                    }
+                    Err(crate::engine::writer::ChangeRead::Failed(Error::SchemaIncompatible)) => {
+                        return Err(Error::Account(crate::engine_errors::cursor_decode_failure(
+                            bifrost_types::AccountOperation::EstablishCursor,
+                        )));
+                    }
+                    Err(crate::engine::writer::ChangeRead::Failed(other)) => return Err(other),
                 };
                 if lane.checkpoint.is_some() {
                     // A row written since the reset belongs to another
@@ -530,6 +553,10 @@ pub(in crate::engine) async fn run_establish(
                 .await?
                 {
                     ReadyLineage::Adopted => {}
+                    ReadyLineage::Deferred => {
+                        *purge = PurgeEvidence::Deferred { reset: false };
+                        return Err(Error::LaneRetirementPending);
+                    }
                     ReadyLineage::Condemned => {
                         // A stored cursor of another lineage cannot have been
                         // reached by the consumer's rows: drop it and ask for
@@ -739,11 +766,15 @@ pub(in crate::engine) enum PurgeEvidence {
     /// nothing may read it before a purge commits. If this establishment
     /// registered a retirement, its retry resumes the original op.
     Failed(Option<crate::RetirementOp>),
-    /// Not purge evidence at all: an unsettled backfill-lane retirement
-    /// refused the resume read before anything was learned about the change
-    /// row, which stays uncondemned. The caller parks a retry of the same
-    /// repair on the capacity recheck instead of spending its retry budget.
-    BackfillDeferred,
+    /// The establishment's read authority was refused before anything was
+    /// learned about the change row, which stays uncondemned: an unsettled
+    /// backfill-lane retirement refused the resume read, or a lineage begin
+    /// found the classified read stale ([`ReadyLineage::Deferred`]). The
+    /// caller parks a retry of the same repair on the capacity recheck
+    /// instead of spending its retry budget. `reset` is whether this call's
+    /// own restart reset committed first: the deferred row is then the
+    /// emptied one, the condemnation is served, and the retry resumes.
+    Deferred { reset: bool },
 }
 
 impl PurgeEvidence {
@@ -1047,8 +1078,10 @@ mod ready_lineage_tests {
             &mut lane,
         )
         .await;
+        // The establishment still owns the scope: only its read is stale, so
+        // it is deferred to a fresh read rather than ended as superseded.
         assert!(
-            matches!(result, Err(Error::Superseded)),
+            matches!(result, Ok(ReadyLineage::Deferred)),
             "stale classified row"
         );
         assert_eq!(
@@ -1100,7 +1133,7 @@ mod ready_lineage_tests {
         )
         .await;
         assert!(
-            matches!(result, Err(Error::Superseded)),
+            matches!(result, Ok(ReadyLineage::Deferred)),
             "stale backfill authority"
         );
         assert_eq!(

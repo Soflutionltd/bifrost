@@ -1419,6 +1419,7 @@ async fn the_writer_mirrors_the_lineage_it_reads_and_begins() {
         Err(crate::engine::writer::BeginFailure {
             error: Error::Superseded,
             minted: None,
+            reread: false,
         })
     ));
 }

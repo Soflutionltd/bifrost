@@ -628,13 +628,23 @@ impl WriterHandle {
         &self,
         scope: CursorScope,
         receipts: Vec<crate::cursor::AckToken>,
-    ) -> Result<Vec<crate::cursor::AckToken>, Error> {
+    ) -> Result<super::adopt::SavedAdoption, Error> {
         self.request(|done| WriterRequest::AdoptSaved {
             scope,
             receipts,
             done,
         })
         .await?
+    }
+
+    /// Read a stored change row for its schema verdict only; see
+    /// `WriterRequest::InspectChangeRow`. Attach preflight only.
+    pub(crate) async fn inspect_change_row(
+        &self,
+        scope: CursorScope,
+    ) -> Result<Option<ChangeCursor>, Error> {
+        self.request(|done| WriterRequest::InspectChangeRow { scope, done })
+            .await?
     }
 
     /// Sort the saved receipts of a scope this attach did not establish; see

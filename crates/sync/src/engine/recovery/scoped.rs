@@ -472,7 +472,10 @@ pub(in crate::engine) fn begin_scope_repair(
 /// re-establishment failures the scope is abandoned, a
 /// `SyncEvent::Terminated(last_error)` is broadcast for that scope, and the
 /// operator is alerted via `EngineNotice::EstablishRetryBudgetExhausted`. The
-/// other scopes keep running. (sync-D6, sync-D7)
+/// other scopes keep running. (sync-D6, sync-D7) A budget that ends on the
+/// checkpoint store parks the scope's repair instead, and an attempt whose own
+/// committed reset returned before walking earns one extra pass (see
+/// `re_establish_scope_inner`).
 ///
 /// `epoch` is the one the caller's admission checks ran at
 /// ([`repair_epoch`]), never a fresh read: for an unattributed request a
@@ -662,6 +665,46 @@ fn park_for_reader(
     );
 }
 
+/// Park the repair a continuation would re-offer on the capacity recheck,
+/// after its retry budget ran out on the checkpoint store; `false` when the
+/// scope is no longer this repair's to park (a cursor installed, a deletion
+/// or quarantine moved its epoch or fence, a deletion is pending), and the
+/// caller reports exhaustion as before. An owed restart's condemnation is
+/// recorded under the scope's owner first ([`condemn_absent`]).
+async fn park_after_store_failure(
+    ctx: &RecoveryContext<'_>,
+    scope: &CursorScope,
+    walk_fence: &crate::cursor::ScopeFence,
+    continuation: Continuation,
+) -> bool {
+    if ctx.cursors.snapshot(scope).is_some()
+        || ctx.cursors.lifecycle_epoch(scope) != continuation.epoch
+        || ctx.coverage.scope_fence(scope) != *walk_fence
+        || deletion_pending(ctx, scope)
+    {
+        return false;
+    }
+    let repair = continuation.reader_repair();
+    if repair == ScopeRepair::Restart && !condemn_absent(ctx, scope, continuation.epoch).await {
+        return false;
+    }
+    tracing::warn!(
+        target: "bifrost.sync.changes",
+        account = ?&ctx.account_id,
+        scope = ?scope,
+        "scope re-establishment: retries spent on the checkpoint store; parked for the \
+         capacity recheck"
+    );
+    ctx.deferred_repairs.park_capacity(
+        scope.clone(),
+        continuation.epoch,
+        ctx.current.load().generation(),
+        repair,
+        ctx.slot,
+    );
+    true
+}
+
 async fn re_establish_scope_inner(
     ctx: &RecoveryContext<'_>,
     scope: CursorScope,
@@ -677,7 +720,18 @@ async fn re_establish_scope_inner(
     let mut backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
     let mut last_account_error: Option<AccountError> = None;
     let mut pacing = RepairPacing::default();
-    for attempt in 0..REOPEN_RETRY_BUDGET.0 {
+    let mut budget = REOPEN_RETRY_BUDGET.0;
+    // Granted once, below, to an attempt whose own reset committed and
+    // handed back a restart before any fresh establishment ran.
+    let mut extended = false;
+    // Whether the latest attempt failed on the checkpoint store.
+    let mut store_failed = false;
+    let mut attempt = 0;
+    while attempt < budget {
+        let this_attempt = attempt;
+        attempt += 1;
+        let attempt = this_attempt;
+        store_failed = false;
         if attempt > 0 && pacing.local_deadline.is_none() {
             let sleep_for = backoff.record_failure(crate::backoff::jitter_seed());
             if !sleep_unless_shutdown(sleep_for, &ctx.shutdown).await {
@@ -717,6 +771,26 @@ async fn re_establish_scope_inner(
                 if continuation.origin != Origin::AfterSchemaReset {
                     continuation.origin = Origin::Restart { reset: true };
                 }
+                // A condemned lineage or a resumed walk's own restart request
+                // resets and returns before the fresh walk it asks for. On the
+                // last attempt that left the scope emptied, its condemnation
+                // discharged and nothing owning it: the restart was served
+                // and never walked. One extra pass runs the walk; it cannot
+                // repeat, since the emptied scope resumes nothing.
+                let restart_requested = matches!(
+                    &result,
+                    Err(Error::Account(error) | Error::EstablishCursorTerminated(error))
+                        if matches!(
+                            error.recovery(),
+                            bifrost_types::RecoveryClass::Engine(
+                                EngineDirective::RestartScope(restart)
+                            ) if *restart == scope
+                        )
+                );
+                if restart_requested && !extended {
+                    extended = true;
+                    budget += 1;
+                }
             }
             // The walk condemned its row and could not purge it: a retry
             // would read it again. The purge stays owed instead.
@@ -729,11 +803,19 @@ async fn re_establish_scope_inner(
                 }
                 return;
             }
-            // An unsettled backfill retirement refused the read. The row is
-            // not condemned by it: park the same repair this continuation
-            // would re-offer (an owed restart stays owed, a resume stays a
-            // resume) on the capacity recheck, spending no retry budget.
-            PurgeEvidence::BackfillDeferred => {
+            // A lane retirement refused the read's authority. The row is not
+            // condemned by it: park the same repair this continuation would
+            // re-offer (an owed restart stays owed, a resume stays a resume;
+            // after this call's own committed reset, a resume of the emptied
+            // row) on the capacity recheck, spending no retry budget.
+            PurgeEvidence::Deferred { reset } => {
+                if reset {
+                    ctx.deferred_repairs
+                        .discharge_purge(&scope, continuation.epoch);
+                    if continuation.origin != Origin::AfterSchemaReset {
+                        continuation.origin = Origin::Restart { reset: true };
+                    }
+                }
                 if ctx.cursors.lifecycle_epoch(&scope) == continuation.epoch
                     && ctx.cursors.snapshot(&scope).is_none()
                 {
@@ -853,6 +935,7 @@ async fn re_establish_scope_inner(
                     error = %err,
                     "scope re-establishment failed (engine error)"
                 );
+                store_failed = matches!(err, Error::CheckpointStore(_));
                 // Engine-level errors (EstablishCursorFailed,
                 // CheckpointStore, ...) carry no AccountError of their
                 // own. Synthesize one so a budget exhausted entirely on
@@ -865,6 +948,17 @@ async fn re_establish_scope_inner(
                 ));
             }
         }
+    }
+    // A budget that ran out on the local checkpoint store says nothing about
+    // the provider or the folder: an enterprise user whose disk hiccupped
+    // expects the folder to come back once it recovers, not to stay empty
+    // until the next restart. The scope is cursorless here and nothing else
+    // owns it, so its repair is parked on the capacity recheck (a store that
+    // stays down is retried at that pace, not spun on), as
+    // `establish_if_absent` owes its restart after a final read failure.
+    // Provider failures keep the documented termination below.
+    if store_failed && park_after_store_failure(ctx, &scope, &walk_fence, continuation).await {
+        return;
     }
     // Budget exhausted for this scope. A retry or reconciliation verdict no
     // longer describes an action the engine will take, so publish an

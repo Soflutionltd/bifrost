@@ -4737,6 +4737,63 @@ async fn a_backfill_only_retirement_defers_the_classified_read_without_condemnin
     task.await.unwrap();
 }
 
+/// A retirement registered after the classified read refuses the lineage
+/// begin as a stale read (`reread`), not as a plain error the establishment
+/// would fail on, and opens nothing: the fence stays the owner's.
+#[tokio::test]
+async fn a_retirement_after_the_classified_read_refuses_the_begin_as_stale() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let fence = store.claim_attachment(&account).await.unwrap();
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let coverage = control.publication_ledger();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let writer = WriterHandle::new(tx);
+    let backend: Arc<crate::cursor::DynCheckpointStore> = Arc::clone(&store) as _;
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        FencedStore::new(backend, fence),
+        control.clone(),
+        Arc::clone(&coverage),
+        rx,
+    ));
+    let lane = writer
+        .get_change_cursor_classified(scope.clone(), None)
+        .await
+        .unwrap();
+    let owner_fence = coverage.scope_fence(&scope);
+    control.lane_retirements().register(
+        &control,
+        crate::RetirementOp::new(fence, 1),
+        std::slice::from_ref(&scope),
+        &[PurgeLane::Backfill],
+    );
+    let begun = writer
+        .begin_lineage(
+            scope.clone(),
+            bifrost_types::IdentityGeneration(vec![b'G']),
+            false,
+            owner_fence,
+            Some(LineageAuthority {
+                generations: lane.generations(),
+                change_row: Some(lane.row_identity()),
+            }),
+        )
+        .await;
+    let Err(failure) = begun else {
+        panic!("a pending retirement must refuse the begin");
+    };
+    assert!(failure.reread, "a stale read, not a lost scope");
+    assert!(failure.minted.is_none());
+    assert_eq!(coverage.scope_fence(&scope), owner_fence);
+    drop(writer);
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_committed_ack_cannot_publish_a_retired_lane_to_the_snapshot() {
     use crate::Control;

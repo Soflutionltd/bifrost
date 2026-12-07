@@ -380,12 +380,12 @@ pub(crate) enum WriterRequest {
     /// Make durable the deepest of a consumer's saved change receipts for
     /// `scope` whose position descends from the stored row (`cursor::chain`),
     /// repeatedly, before any producer of this attachment exists. Answers the
-    /// receipts it adopted; every other one is left for the ordinary
-    /// acknowledgement path.
+    /// receipts it adopted, and whether a change-lane retirement took its
+    /// authority (`SavedAdoption`).
     AdoptSaved {
         scope: CursorScope,
         receipts: Vec<crate::cursor::AckToken>,
-        done: oneshot::Sender<Result<Vec<crate::cursor::AckToken>, Error>>,
+        done: oneshot::Sender<Result<super::adopt::SavedAdoption, Error>>,
     },
     /// Sort the saved change receipts of a scope this attach did not
     /// establish into those a later attach could adopt and those the stored
@@ -394,6 +394,15 @@ pub(crate) enum WriterRequest {
         scope: CursorScope,
         receipts: Vec<crate::cursor::AckToken>,
         done: oneshot::Sender<Result<super::adopt::SavedClassification, Error>>,
+    },
+    /// Read `scope`'s stored change row for its schema verdict only: no lane
+    /// admission, no purge settled, and the answer is never a position,
+    /// lineage input or receipt ancestor. Attach preflight uses it on a scope
+    /// whose classified read was refused, so an unreadable row there still
+    /// triggers the account-wide clear before any sibling establishes.
+    InspectChangeRow {
+        scope: CursorScope,
+        done: oneshot::Sender<Result<Option<ChangeCursor>, Error>>,
     },
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
@@ -557,10 +566,21 @@ pub(crate) enum WriterRequest {
 /// reset that superseded it and strand the scope with no cursor and no retry.
 /// `None` when the begin never opened (a stale owner, an unloaded ledger, a
 /// departed writer) or when something else moved the fence while it ran.
+///
+/// `reread` marks a refusal of the caller's AUTHORITY rather than of its
+/// ownership: a lane retirement pending at admission or registered while the
+/// begin ran, an owed retirement or purge the begin settled itself, or the
+/// store refusing the generations or row identity the caller classified. The
+/// caller still owns the scope and its classified read is merely stale: a
+/// fresh read decides again. Without the mark these answered a plain error or
+/// `Superseded`, so attach failed the whole account and a scoped repair
+/// either spent an attempt or returned with nothing left to own the folder.
+/// A moved fence (another owner) is never `reread`, and outranks it.
 #[derive(Debug)]
 pub(crate) struct BeginFailure {
     pub(crate) error: Error,
     pub(crate) minted: Option<crate::cursor::ScopeFence>,
+    pub(crate) reread: bool,
 }
 
 impl From<Error> for BeginFailure {
@@ -568,6 +588,17 @@ impl From<Error> for BeginFailure {
         Self {
             error,
             minted: None,
+            reread: false,
+        }
+    }
+}
+
+impl BeginFailure {
+    pub(super) fn stale(error: Error, minted: Option<crate::cursor::ScopeFence>) -> Self {
+        Self {
+            error,
+            minted,
+            reread: true,
         }
     }
 }
@@ -680,6 +711,10 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", scope)
                 .field("receipts", &receipts.len())
                 .finish(),
+            Self::InspectChangeRow { scope, .. } => f
+                .debug_struct("InspectChangeRow")
+                .field("scope", scope)
+                .finish(),
             Self::IssueBackfillPermit { scope, .. } => f
                 .debug_struct("IssueBackfillPermit")
                 .field("scope", scope)
@@ -770,6 +805,9 @@ impl WriterRequest {
                 let _ = done.send(Err(error));
             }
             WriterRequest::ClassifySaved { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::InspectChangeRow { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::BeginLineage { done, .. } => {

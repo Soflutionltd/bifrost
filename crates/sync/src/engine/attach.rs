@@ -12,8 +12,10 @@ enum Established {
     /// decision was made at, for the parked restart that retries it.
     PurgeBlocked(crate::cursor::LifecycleEpoch, Option<crate::RetirementOp>),
     /// The scope's change row is not condemned (any restart it needed
-    /// committed), but an unsettled backfill-lane retirement refused the read
-    /// establishment needs; it is retried later by a parked `Resume`.
+    /// committed), but a lane retirement refused the read's authority (an
+    /// unsettled backfill-lane retirement refused the read itself, or a
+    /// lineage begin found it stale); it is retried later by a parked
+    /// `Resume`.
     BackfillDeferred(crate::cursor::LifecycleEpoch),
 }
 
@@ -574,6 +576,37 @@ impl SyncEngine {
                 Err(ChangeRead::Failed(error)) => return Err(error),
             }
         }
+        // A refused classified read hands out no row, but the row behind it
+        // is evidence all the same: inspected for its schema verdict only, so
+        // one unreadable row on a held-back folder still clears the account
+        // before any sibling establishes over completion markers the clear
+        // exists to remove. A failed inspection fails the attach like any
+        // failed preflight read; a row the refused read's own settlement
+        // already purged is gone, as on every other scope.
+        if !unreadable {
+            for scope in blocked.keys().chain(deferred.keys()) {
+                match writer.inspect_change_row(scope.clone()).await {
+                    Ok(row) => {
+                        if row.as_ref().is_some_and(|cursor| {
+                            crate::engine_errors::classify_envelope(
+                                cursor,
+                                crate::engine_errors::CursorOrigin::Stored,
+                                bifrost_types::AccountOperation::EstablishCursor,
+                                scope,
+                            )
+                            .is_err()
+                        }) {
+                            unreadable = true;
+                        }
+                    }
+                    Err(Error::SchemaIncompatible) => unreadable = true,
+                    Err(error) => return Err(error),
+                }
+                if unreadable {
+                    break;
+                }
+            }
+        }
         if unreadable {
             tracing::warn!(
                 target: "bifrost.sync.attach",
@@ -606,28 +639,35 @@ impl SyncEngine {
         let mut adopted: Vec<crate::cursor::AckToken> = Vec::new();
         let mut deferred_inventory_scopes = Vec::new();
         for scope in scopes.clone() {
-            if blocked.contains_key(&scope) || deferred.contains_key(&scope) {
+            // A purge-blocked scope's row is condemned: nothing descends from
+            // it, so its receipts are only sorted, below.
+            if blocked.contains_key(&scope) {
                 continue;
             }
             // A reread refused only by an unsettled backfill retirement defers
             // the scope like preflight does, rather than failing the attach.
-            let mut lane = match stored.remove(&scope) {
-                Some(lane) => lane,
-                // The schema clear advanced the generation, even for lanes
-                // that were empty during preflight.
-                None => match writer
-                    .get_change_cursor_classified(scope.clone(), None)
-                    .await
-                {
-                    Ok(lane) => lane,
-                    Err(ChangeRead::BackfillDeferred(error)) => {
-                        log_backfill_deferred(&account_id, &scope, &error);
-                        deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
-                        continue;
-                    }
-                    Err(read) => return Err(read.into_error()),
-                },
+            let lane = if deferred.contains_key(&scope) {
+                None
+            } else {
+                match stored.remove(&scope) {
+                    Some(lane) => Some(lane),
+                    // The schema clear advanced the generation, even for lanes
+                    // that were empty during preflight.
+                    None => match writer
+                        .get_change_cursor_classified(scope.clone(), None)
+                        .await
+                    {
+                        Ok(lane) => Some(lane),
+                        Err(ChangeRead::BackfillDeferred(error)) => {
+                            log_backfill_deferred(&account_id, &scope, &error);
+                            deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
+                            None
+                        }
+                        Err(read) => return Err(read.into_error()),
+                    },
+                }
             };
+            let mut adopted_here = false;
             if let Some(receipts) = saved_by_scope.remove(&scope) {
                 // A store failure fails the attach, as a failed row read does:
                 // resuming from the older row would publish from it, and its
@@ -635,7 +675,34 @@ impl SyncEngine {
                 // ineligible for good, keeping a deleted object the user can
                 // never get rid of. The consumer retries the attach with the
                 // same tokens, as it retries any failed attach.
-                adopted.extend(writer.adopt_saved(scope.clone(), receipts).await?);
+                //
+                // A scope deferred on its backfill lane adopts too: adoption
+                // is fenced on the change lane alone, so the parked resume
+                // continues from the adopted position instead of handing the
+                // receipts back for a later attach.
+                let adoption = writer.adopt_saved(scope.clone(), receipts.clone()).await?;
+                if adoption.lost_authority {
+                    // A change retirement took the scope: it is not
+                    // established here, and the receipts it did not adopt
+                    // take the path of every unestablished scope.
+                    let rest: Vec<_> = receipts
+                        .into_iter()
+                        .filter(|token| !adoption.adopted.contains(token))
+                        .collect();
+                    adopted.extend(adoption.adopted);
+                    saved_by_scope.insert(scope.clone(), rest);
+                    deferred
+                        .entry(scope.clone())
+                        .or_insert_with(|| cursors.lifecycle_epoch(&scope));
+                    continue;
+                }
+                adopted.extend(adoption.adopted);
+                adopted_here = true;
+            }
+            let Some(mut lane) = lane else {
+                continue;
+            };
+            if adopted_here {
                 lane = match writer
                     .get_change_cursor_classified(scope.clone(), None)
                     .await
@@ -706,7 +773,8 @@ impl SyncEngine {
         // attach succeeded with that debt unrecorded.
         //
         // A change token of a scope this attach did not establish (not
-        // discovered this time, or held back by a refused purge) is sorted
+        // discovered this time, held back by a refused purge, or whose adoption
+        // a change retirement interrupted) is sorted
         // against its scope's row first, writing nothing
         // (`Writer::classify_saved`). One a later attach could still adopt is
         // acknowledged too, for its debt, and handed back unsettled; one the
@@ -1263,6 +1331,11 @@ impl SyncEngine {
                 .await?
                 {
                     super::establish::ReadyLineage::Adopted => {}
+                    super::establish::ReadyLineage::Deferred => {
+                        return Ok(Established::BackfillDeferred(
+                            cursors.lifecycle_epoch(&scope),
+                        ));
+                    }
                     super::establish::ReadyLineage::Condemned => {
                         // A stored cursor of a retired lineage: drop it and
                         // establish the scope by a fresh walk, as a restart

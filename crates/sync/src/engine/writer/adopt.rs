@@ -35,12 +35,28 @@ impl Writer {
     /// change-lane retirement or purge and hold no provisional row: a row
     /// whose removal is owed is no ancestor. Candidates on more than one chain
     /// are branches nothing orders, and adopt nothing.
+    ///
+    /// Adoption reads and writes only the change lane, so it is fenced on
+    /// that lane's ingress retirement gate alone: admitted at entry and
+    /// revalidated after each row read and before each write. A backfill
+    /// retirement holds nothing back, which is what lets a scope whose
+    /// establishment is deferred on its backfill lane adopt at the attach
+    /// that defers it. A change retirement registered before the durable mark
+    /// lands is invisible to [`Self::row_condemned`]; the gate is what sees
+    /// it. Losing the gate stops adoption with `lost_authority` set, keeping
+    /// what already committed.
     pub(super) async fn adopt_saved(
         &mut self,
         scope: &CursorScope,
         receipts: Vec<crate::cursor::AckToken>,
-    ) -> Result<Vec<crate::cursor::AckToken>, Error> {
-        let mut adopted = Vec::new();
+    ) -> Result<SavedAdoption, Error> {
+        let mut answer = SavedAdoption::default();
+        let retirements = Arc::clone(self.control.lane_retirements());
+        let Ok(admission) = retirements.admit(scope, &[PurgeLane::Change]) else {
+            answer.lost_authority = true;
+            return Ok(answer);
+        };
+        let adopted = &mut answer.adopted;
         let mut admitted = self.admit_saved(scope, receipts).await?;
         loop {
             if self.row_condemned(scope) {
@@ -50,6 +66,10 @@ impl Writer {
                 .store
                 .read_change_metadata(&self.account_id, scope)
                 .await?;
+            if retirements.validate(scope, &admission).is_err() {
+                answer.lost_authority = true;
+                break;
+            }
             let Some(tag) = stored.tag.filter(|_| stored.present) else {
                 break;
             };
@@ -106,12 +126,27 @@ impl Writer {
                 break;
             };
             let request = admitted.swap_remove(deepest);
-            if !self.adopt_one(scope, &request, stored.generation).await? {
-                continue;
+            if retirements.validate(scope, &admission).is_err() {
+                answer.lost_authority = true;
+                break;
             }
-            adopted.push(request.publication);
+            match self
+                .adopt_one(scope, &request, stored.generation, &admission)
+                .await
+            {
+                Ok(true) => adopted.push(request.publication),
+                Ok(false) => {}
+                // The generation compare refused the write because a
+                // retirement won the race to the store: lost authority, not
+                // a store failure.
+                Err(_) if retirements.validate(scope, &admission).is_err() => {
+                    answer.lost_authority = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(adopted)
+        Ok(answer)
     }
 
     /// Sort the saved change receipts of a scope this attach did not
@@ -258,6 +293,7 @@ impl Writer {
         scope: &CursorScope,
         request: &AckRequest,
         generation: crate::LaneGeneration,
+        admission: &crate::cursor::retirements::LaneAdmission,
     ) -> Result<bool, Error> {
         let chain = request
             .publication
@@ -316,7 +352,11 @@ impl Writer {
             depth = chain.depth(),
             "a saved acknowledgement from a prior attachment made its position durable"
         );
-        self.control.announce_durable(request.checkpoint.clone());
+        // Committed either way; announced only while no change retirement
+        // registered during the write, whose purge now owns the row.
+        if let Ok(_admitted) = self.control.lane_retirements().validate(scope, admission) {
+            self.control.announce_durable(request.checkpoint.clone());
+        }
         Ok(true)
     }
 }
@@ -329,6 +369,17 @@ fn covered_by(request: &AckRequest, tag: crate::RowTag) -> bool {
         .1
         .chain
         .is_some_and(|chain| chain.tag.epoch == tag.epoch && chain.tag.sequence <= tag.sequence)
+}
+
+/// `Writer::adopt_saved`'s answer for one scope.
+#[derive(Debug, Default)]
+pub(crate) struct SavedAdoption {
+    /// Receipts whose position is now durable, or was already.
+    pub(crate) adopted: Vec<crate::cursor::AckToken>,
+    /// A change-lane retirement took adoption's authority before it finished:
+    /// the scope is not established in this attachment, and every receipt not
+    /// in `adopted` takes the path of a scope this attach did not establish.
+    pub(crate) lost_authority: bool,
 }
 
 /// `Writer::classify_saved`'s answer for one scope. A receipt in neither list

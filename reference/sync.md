@@ -1992,9 +1992,14 @@ them, not the newest per scope: a later token can stand past a batch nobody
 received (which ends its chain, below) or on a branch an earlier one does not
 share, and then only the earlier one recovers its position. It answers the
 control and the tokens it did not settle: change tokens of a scope this attach
-did not establish (not discovered this time, or held back by a purge the store
-refuses) that a later attach could still adopt; the consumer keeps those for
-the next attach. The writer sorts them against the scope's row without writing
+did not establish (not discovered this time, held back by a purge the store
+refuses, or whose adoption a change-lane retirement interrupted) that a later
+attach could still adopt; the consumer keeps those for the next attach.
+Adoption reads and writes only the change lane and is fenced on that lane's
+ingress retirement gate alone (admitted at entry, revalidated after each row
+read and before each write, and before the durable announcement), so a scope
+whose establishment is deferred on its backfill lane still adopts at the attach
+that defers it, and its parked resume continues from the adopted position. The writer sorts them against the scope's row without writing
 (`Writer::classify_saved`): kept are tokens admitted as adoption admits them,
 of the row's lane generation, reachable from the row's position directly or
 through another kept token (a later adoption re-reads the row after each write,
@@ -2324,7 +2329,7 @@ the numbered queues, checkpoints and walks intact.
   answered as `ChangeRead::BackfillDeferred`, never as `PurgeBlocked`: it is
   no verdict about the change row. Attach (preflight and every establishment
   reread) parks such a scope as a `Resume` on the capacity recheck; `run_establish`
-  reports `PurgeEvidence::BackfillDeferred`, which scoped recovery parks as the
+  reports `PurgeEvidence::Deferred`, which scoped recovery parks as the
   repair its continuation would re-offer and a reattach stages as
   `StagedWait::Capacity`; a deferred-inventory reread requeues the walk; and a
   classified restart counts it as its change retirement settled. Treating it
@@ -2332,8 +2337,36 @@ the numbered queues, checkpoints and walks intact.
   change cursor; an enterprise user expects the folder to resume where it
   was, not re-download. Because a parked resume can now reach a row attach
   never inspected, the live `run_establish` path restarts a stored cursor
-  whose native selection changed, as attach's `establish_one` does. Pinned by
+  whose native selection changed, as attach's `establish_one` does. Its reread
+  after that reset is classified as the first read is (a purge block owes the
+  purge, an unreadable row is the schema directive), and a deferral there
+  carries the committed reset (`PurgeEvidence::Deferred { reset: true }`), so
+  the parked retry resumes the emptied row instead of owing the served restart
+  again. Pinned by
   `a_backfill_only_retirement_defers_the_classified_read_without_condemning`.
+  A Ready bootstrap's lineage begin answers the same way when it finds the
+  classified read stale: a lane retirement pending at its admission or
+  registered during its write, an owed mark it settled itself, or the store
+  refusing the generations or row identity the read supplied
+  (`BeginFailure::reread`, `ReadyLineage::Deferred`). The establishment still
+  owns the scope, so it is deferred to a fresh read like the backfill refusal
+  of the read itself: attach parks a `Resume` instead of failing the account,
+  scoped recovery parks without spending an attempt, a reattach stages a
+  capacity wait. These answered a plain error or `Superseded` before, failing
+  the attach or leaving a scoped repair with nothing to own the folder. A fence
+  another owner moved stays a plain `Superseded` and outranks the mark; a
+  failed settle keeps its own error. Pinned by
+  `a_retirement_after_the_classified_read_refuses_the_begin_as_stale` and the
+  `ckpt_bootstrap_refuses_*` pair. The fusion walk's deleting begin still
+  reads a stale-authority refusal as `Superseded` or a plain error.
+  Preflight also inspects the row behind every refused classified read
+  (purge-blocked or deferred) for its schema verdict alone
+  (`WriterHandle::inspect_change_row`: no admission, no settle, never a
+  position), so an unreadable row on a held-back folder still clears the
+  account before any sibling establishes; a failed inspection fails the attach
+  like any failed preflight read. A row the refused read's own settlement
+  already purged is gone, as on every scope. Pinned by
+  `an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_attach`.
   A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
   deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
@@ -6091,7 +6124,8 @@ larger in-memory field panics at the encoding boundary instead of
 writing a false truncated prefix and silently corrupting the envelope.
 
 An unreadable row is classified where it is found. Attach pre-reads every
-discovered scope before establishing any. An unreadable envelope or failed
+discovered scope before establishing any, inspecting the row behind a refused
+classified read for its schema verdict alone. An unreadable envelope or failed
 outer validation clears every checkpoint row of that account, including
 undiscovered scopes, and atomically records an account rebaseline demand
 alongside the existing coverage debt. Every scope then establishes fresh.
@@ -6826,7 +6860,10 @@ read that observes the replacement generation must be retried if the
 operation began before retirement. The writer answers
 `Error::LaneRetirementPending`. Classified change reads route a change-lane
 refusal through the scope's purge retry path and a backfill-only refusal
-through a non-condemning `BackfillDeferred` retry.
+through a non-condemning `BackfillDeferred` retry. A Ready bootstrap's
+non-deleting lineage begin answers any lane refusal as a stale read
+(`BeginFailure::reread`), retried by a fresh classified read without
+condemning the row.
 
 Deferred inventory keeps both lane generations from attach's classified read,
 including when the row is absent. Scoped establishment passes the generations
@@ -7248,8 +7285,19 @@ dispatches each failure through `plan_recovery` rather than
 blind-retrying every class: a `DisableScope` establish failure
 quarantines the scope immediately (same rule attach applies), and a
 terminal class skips the remaining budget straight into the
-exhaustion tail - another attempt cannot repair it. After the budget
-is spent (or short-circuited terminal) the engine
+exhaustion tail - another attempt cannot repair it. Two exceptions keep a
+cursorless scope owned. An attempt whose own committed reset handed back a
+restart of the scope (a condemned lineage, a resumed walk's `RestartScope`)
+before any fresh walk ran grants one extra attempt, once: on the last attempt
+it otherwise served the restart and never walked. And a per-scope budget that
+ends on `Error::CheckpointStore` parks the repair its continuation would
+re-offer on the capacity recheck (a `Restart` condemns under the scope's owner
+first) instead of terminating, while the scope is still cursorless at its
+entry epoch and fence: a local store failure says nothing about the provider,
+and an enterprise user expects the folder back once the disk recovers, not
+an empty folder until restart. Pinned by
+`a_repair_spent_on_the_checkpoint_store_parks_instead_of_terminating`. After
+the budget is spent (or short-circuited terminal) the engine
 broadcasts `SyncEvent::Terminated(last_error)` for the affected
 scope (per-scope re-establishment) or for the account
 (`RestartAccount`). When the last failure is engine-internal and has no

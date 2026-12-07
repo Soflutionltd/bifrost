@@ -810,6 +810,10 @@ impl Writer {
             } => {
                 let _ = done.send(self.classify_saved(&scope, receipts).await);
             }
+            WriterRequest::InspectChangeRow { scope, done } => {
+                let read = self.store.read_change_lane(&self.account_id, &scope).await;
+                let _ = done.send(read.map(|lane| lane.checkpoint));
+            }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;
             }

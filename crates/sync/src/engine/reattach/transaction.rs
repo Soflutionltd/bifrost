@@ -511,10 +511,17 @@ pub(in crate::engine) async fn reattach_phased(
                     }
                     result = Err(Error::InventoryUndelivered);
                 }
-                // An unsettled backfill retirement refused the resume read:
-                // staged below as a capacity wait, a `Resume` that condemns
-                // nothing, like a walk that reached no reader.
-                PurgeEvidence::BackfillDeferred => result = Err(Error::InventoryUndelivered),
+                // A lane retirement refused the read's authority (the resume
+                // read itself, or a lineage begin finding it stale): staged
+                // below as a capacity wait, a `Resume` that condemns nothing,
+                // like a walk that reached no reader. A reset this walk
+                // committed first is served all the same.
+                PurgeEvidence::Deferred { reset } => {
+                    if reset {
+                        ctx.deferred_repairs.discharge_purge(scope, epoch);
+                    }
+                    result = Err(Error::InventoryUndelivered);
+                }
             }
             // A walk that reached no reader, or whose row awaits its purge, is
             // not a failed replacement: stage its obligation with the scope's
@@ -534,7 +541,7 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 if matches!(purge, PurgeEvidence::Failed(_)) {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
-                } else if purge == PurgeEvidence::BackfillDeferred
+                } else if matches!(purge, PurgeEvidence::Deferred { .. })
                     && ctx.cursors.snapshot_registered(scope).is_none()
                 {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Capacity));

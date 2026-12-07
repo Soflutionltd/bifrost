@@ -3184,6 +3184,202 @@ impl crate::cursor::CheckpointStore for RefusingDeleteStore {
     }
 }
 
+/// An in-memory store whose change-lane reads fail while `failures` is
+/// positive, one failure per read.
+struct FailingChangeReads {
+    inner: Arc<crate::cursor::InMemoryCheckpointStore>,
+    failures: Arc<AtomicUsize>,
+}
+
+impl crate::cursor::CheckpointStore for FailingChangeReads {
+    crate::delegate_store_bookkeeping!(inner, custom_change_read);
+
+    fn read_change_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<crate::ChangeLaneRead, Error>> {
+        if self
+            .failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Box::pin(async { Err(Error::CheckpointStore("read refused".into())) });
+        }
+        self.inner.read_change_lane(account, scope)
+    }
+
+    fn clear_account_checkpoints<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.clear_account_checkpoints(account, fence, ledger)
+    }
+
+    fn apply_transition<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
+        transition: crate::cursor::store::CheckpointTransition,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.apply_transition(account, fence, transition)
+    }
+
+    fn get_change_cursor<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<Option<ChangeCursor>, Error>> {
+        self.inner.get_change_cursor(account, scope)
+    }
+
+    fn read_backfill_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        scope: &'a CursorScope,
+    ) -> StoreFuture<'a, Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>> {
+        self.inner.read_backfill_lane(account, scope)
+    }
+
+    fn put_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
+        ledger: crate::cursor::DebtLedger,
+    ) -> StoreFuture<'a, Result<(), Error>> {
+        self.inner.put_ledger(account, fence, ledger)
+    }
+
+    fn get_ledger<'a>(
+        &'a self,
+        account: &'a AccountId,
+    ) -> StoreFuture<'a, Result<crate::cursor::DebtLedger, Error>> {
+        self.inner.get_ledger(account)
+    }
+
+    fn retire_lane<'a>(
+        &'a self,
+        account: &'a AccountId,
+        fence: crate::cursor::AttachmentFence,
+        scope: &'a CursorScope,
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> StoreFuture<'a, Result<bool, Error>> {
+        self.inner.retire_lane(account, fence, scope, lane, expect)
+    }
+}
+
+/// A scoped repair whose every attempt fails on the checkpoint store leaves
+/// the cursorless folder to a capacity-recheck wake instead of terminating
+/// it: the local store recovered, and the folder establishes. Bites: without
+/// the park the budget broadcasts `Terminated` and nothing ever retries.
+#[tokio::test(start_paused = true)]
+async fn a_repair_spent_on_the_checkpoint_store_parks_instead_of_terminating() {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let engine = SyncEngine::builder(Arc::new(FailingChangeReads {
+        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+        failures: Arc::clone(&failures),
+    }))
+    .build()
+    .expect("engine");
+    let id = AccountId("repair".into());
+    let account = Arc::new(common::StubAccount::new(vec![]));
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![
+                Arc::<common::StubAccount>::clone(&account),
+            ])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let mut events = slot.delivery.observe();
+    let writer = slot.writer();
+    let ctx = slot.recovery(&writer);
+    failures.store(
+        usize::try_from(super::recovery::pacing::REOPEN_RETRY_BUDGET.0).expect("budget"),
+        Ordering::SeqCst,
+    );
+    re_establish_scope_with_backoff(
+        &ctx,
+        SCOPE,
+        &ctx.control,
+        slot.coverage.scope_fence(&SCOPE),
+        resume(&ctx),
+    )
+    .await;
+    assert!(slot.cursors.snapshot(&SCOPE).is_none());
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&SCOPE),
+        Some(super::recovery::ScopeRepair::Resume)
+    );
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event.event.as_ref(), SyncEvent::Terminated(_)),
+            "a store failure does not terminate the folder: {event:?}"
+        );
+    }
+    drop(ctx);
+    drop(writer);
+    for _ in 0..4 {
+        step(31).await;
+    }
+    assert_eq!(slot.deferred_repairs.parked_repair(&SCOPE), None);
+    assert!(slot.cursors.snapshot(&SCOPE).is_some());
+    engine.detach(&id).await.expect("detach");
+}
+
+/// An unreadable row on a folder whose classified read a pending backfill
+/// retirement refused at attach still triggers the account-wide clear before
+/// anything establishes: the refused read handed out no row, so preflight
+/// inspects it for its schema verdict alone. Bites: without the inspection the
+/// deferred folder is skipped and its unreadable row survives the attach.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_attach() {
+    use crate::cursor::CheckpointStore;
+    let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let id = AccountId("repair".into());
+    let fence = store.claim_attachment(&id).await.expect("seed ownership");
+    let mut invalid = common::cursor_for(&SCOPE, b"legacy-page");
+    invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    store
+        .put_change_cursor(&id, fence, invalid)
+        .await
+        .expect("seed unreadable row");
+    let mut ledger = store.get_ledger(&id).await.expect("ledger");
+    ledger.owe_retirement(
+        SCOPE,
+        crate::PurgeLane::Backfill,
+        crate::RetirementOp::new(fence, 1),
+    );
+    store.put_ledger(&id, fence, ledger).await.expect("seed op");
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<crate::cursor::DynCheckpointStore>)
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(
+                common::StubAccount::new(vec![SCOPE]),
+            )])),
+        )
+        .await
+        .expect("attach");
+    let row = store.get_change_cursor(&id, &SCOPE).await.expect("read");
+    assert!(
+        row.is_none_or(
+            |cursor| cursor.envelope_version != bifrost_types::TraitEnvelopeVersion::new(u32::MAX)
+        ),
+        "the account clear removed the unreadable row"
+    );
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A folder the first account never discovered, whose durable change-lane
 /// purge mark the store refuses to settle, does not fail a reattach that
 /// discovers it: the replacement cuts over with its sibling, the folder is

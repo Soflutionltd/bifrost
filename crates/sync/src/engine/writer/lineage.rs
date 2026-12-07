@@ -73,8 +73,10 @@ impl Writer {
         let retirements = self.control.lane_retirements();
         let admission = match retirements.admit(&scope, &PurgeLane::ALL) {
             Ok(admission) => admission,
+            // A retirement pending since the caller's classified read: its
+            // authority is stale, not its ownership (see `BeginFailure`).
             Err(error) => {
-                let _ = done.send(Err(error.into()));
+                let _ = done.send(Err(BeginFailure::stale(error, None)));
                 return;
             }
         };
@@ -91,7 +93,12 @@ impl Writer {
                     lane,
                 )
                 .await;
-                let _ = done.send(Err(settled.err().unwrap_or(Error::Superseded).into()));
+                // Settled: the caller's read predates it and rereads. A
+                // failed settle keeps its own error and the owed mark.
+                let _ = done.send(Err(match settled {
+                    Ok(()) => BeginFailure::stale(Error::Superseded, None),
+                    Err(error) => error.into(),
+                }));
                 return;
             }
         }
@@ -117,7 +124,10 @@ impl Writer {
                     PurgeLane::Change,
                 )
                 .await;
-                let _ = done.send(Err(settled.err().unwrap_or(Error::Superseded).into()));
+                let _ = done.send(Err(match settled {
+                    Ok(()) => BeginFailure::stale(Error::Superseded, None),
+                    Err(error) => error.into(),
+                }));
                 return;
             }
         }
@@ -185,10 +195,14 @@ impl Writer {
                     LineageGate::Present(lineage.clone()),
                     minted,
                 );
+                // A moved fence (another owner) outranks a retirement that
+                // registered during the write; that one leaves the begin
+                // committed under the minted fence the owner keeps, with only
+                // its read stale.
                 let _ = done.send(match admitted {
-                    Err(error) => Err(error.into()),
-                    Ok(_guard) if current => Ok((lineage, minted, generations)),
-                    Ok(_guard) => Err(Error::Superseded.into()),
+                    _ if !current => Err(Error::Superseded.into()),
+                    Err(error) => Err(BeginFailure::stale(error, Some(minted))),
+                    Ok(_guard) => Ok((lineage, minted, generations)),
                 });
             }
             Err(error) => {
@@ -226,7 +240,16 @@ impl Writer {
                 // something else has moved it since, so its retry is not
                 // mistaken for a walk a reset superseded.
                 let minted = (self.coverage.scope_fence(&scope) == minted).then_some(minted);
-                let _ = done.send(Err(BeginFailure { error, minted }));
+                // The store's `Superseded` is its refusal of the generations
+                // or row identity the caller classified; while the owner's
+                // minted fence still stands that is a stale read, not a lost
+                // scope.
+                let reread = minted.is_some() && matches!(error, Error::Superseded);
+                let _ = done.send(Err(BeginFailure {
+                    error,
+                    minted,
+                    reread,
+                }));
             }
         }
     }
