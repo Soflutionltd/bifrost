@@ -576,10 +576,23 @@ pub(crate) async fn drive_changes_stream_admitted(
         // A position stepping past a page of changes this drive sent to no
         // numbered receiver starts a rootless chain BEFORE its receipt is
         // minted: the receipt must not claim descent across the gap.
+        // The restart is recorded as the old chain's successor before its first
+        // receipt is minted, so a lost-reply retry of an old-chain position
+        // can never be written over a committed row of the new chain
+        // (`PendingCoverage::record_chain_successor`).
         let next_position = match &checkpoint {
-            Some(Checkpoint::Change(_)) if unseen_changes => {
-                position.map(|_| crate::cursor::ChainPosition::start(None))
-            }
+            Some(Checkpoint::Change(_)) if unseen_changes => position.map(|old| {
+                let restarted = crate::cursor::ChainPosition::start(None);
+                if let Some(generation) = lane_generation {
+                    coverage.record_chain_successor(
+                        &scope,
+                        generation,
+                        old.tag.epoch,
+                        restarted.tag.epoch,
+                    );
+                }
+                restarted
+            }),
             Some(Checkpoint::Change(_)) => position.map(crate::cursor::ChainPosition::next),
             _ => None,
         };
@@ -692,6 +705,16 @@ pub(crate) async fn drive_changes_stream_admitted(
                 && let Some(Checkpoint::Change(installed)) = &checkpoint
             {
                 let broken = crate::cursor::ChainPosition::start(None);
+                // Before the install, and so before any receipt of `broken`
+                // exists. A rechain that loses leaves an edge nothing uses.
+                if let (Some(generation), Some(old)) = (lane_generation, next_position) {
+                    coverage.record_chain_successor(
+                        &scope,
+                        generation,
+                        old.tag.epoch,
+                        broken.tag.epoch,
+                    );
+                }
                 cursors.rechain_if(&scope, installed, next_position, broken);
                 position = Some(broken);
             }

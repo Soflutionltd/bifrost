@@ -1210,7 +1210,11 @@ and an older generation cannot write a position after it. The registry also
 suppresses local bookkeeping for a write that committed before retirement
 and replied afterwards. If the process exits before either the invalidation
 or its fallback mark is durable, the next attachment may find the old row.
-A plain deletion request from a consumer-built reader still depends on
+That is an accepted limit of the current lifecycle feed, which delivers a
+deletion with no replay position to withhold: a restart is decided again
+only if the provider rejects the old row again, and a deleted scope's rows
+stay orphaned until a scope of the same id is discovered and resumes from
+them (see `SyncControl::retire_at_ingress`). A plain deletion request from a consumer-built reader still depends on
 delivery to the supervisor. A retirement whose epoch bump precedes `run_establish`'s sample but
 whose fence raise lags past the write passes both stamp checks; for a
 provider deletion the lifecycle reader marks the scope pending before that
@@ -4868,9 +4872,21 @@ one of them:
   an older acknowledgement after a newer one committed: no row is written,
   which would rewind the scope, and the receipt's evidence is committed
   with the ledger alone). The row counts only when nothing can still remove
-  it (no provisional row, no owed change-lane purge or retirement); a row of
-  another chain orders nothing, so a retry from before a rootless chain
-  restart still writes.
+  it (no provisional row, no owed change-lane purge or retirement). A row of
+  another chain counts as deeper only when this attachment's drive restarted
+  onto that chain, directly or through further restarts, from the receipt's
+  chain in the same lane generation: a live drive stepping past changes no
+  numbered receiver took records the new rootless chain as the old one's
+  successor (`PendingCoverage::record_chain_successor`) before the new
+  chain's first receipt is minted, so a retry from before the restart is
+  answered durable and writes nothing. The edge orders resume positions
+  only; it is not descent (a successor's saved receipt is still not adopted
+  across the gap) and not evidence that the stepped-past page was
+  delivered. Any other chain (a prior attachment's row, a seed, an external
+  replacement, a fusion terminal) orders nothing and is written as before.
+  An End splice superseded this way keeps its existing answer: the chain
+  change invalidates its continuation key, so it is `RebaselineStale` and
+  the demand waits for a fresh sweep.
   The consumer sees `AckOutcome::Durable` for both this and
   `Committed`.
 - `retire_publication`, fired when the ack was processed but produced

@@ -770,6 +770,11 @@ struct Ledger {
     /// rows a whole-scope `delete_backfill` would take with it - and that
     /// question is about what was minted, not about what is still in flight.
     last_backfill_mint: HashMap<(CursorScope, Option<crate::LaneGeneration>), PublicationNumber>,
+    /// Rootless chain restarts a live drive made over its own chain, keyed by
+    /// scope and successor chain id, naming the predecessor chain id and the
+    /// change-lane generation both live in. See
+    /// [`PendingCoverage::record_chain_successor`].
+    chain_successors: HashMap<(CursorScope, u64), (u64, crate::LaneGeneration)>,
     /// The writer's lineage of every scope it has loaded or begun, mirrored
     /// here so a publication is admitted against it under this guard. See
     /// `crate::cursor::lineage`.
@@ -993,6 +998,7 @@ impl Ledger {
                 next: segment << PendingCoverage::SEGMENT_SHIFT,
             },
             last_backfill_mint: HashMap::new(),
+            chain_successors: HashMap::new(),
             lineages: HashMap::new(),
         }
     }
@@ -2001,6 +2007,7 @@ impl PendingCoverage {
             .folded
             .retain(|(stream, _), _| stream.scope().is_none());
         ledger.last_backfill_mint.clear();
+        ledger.chain_successors.clear();
         ledger.fences.fenced_backfill_generations.clear();
         drop(ledger);
         self.wake_capacity();
@@ -2176,6 +2183,68 @@ impl PendingCoverage {
     /// recognisable without keeping any state about the attachment that minted
     /// it. The segment is not the test: it restarts at zero with the process,
     /// so a receipt saved before a restart can carry this ledger's segment.
+    /// Record that a live drive of `scope` stepped from its own chain
+    /// `predecessor` onto the rootless chain `successor` (a position past
+    /// changes no numbered receiver took), both in change-lane `generation`.
+    ///
+    /// Recorded BEFORE the successor's first receipt can be minted, so no
+    /// acknowledgement of the successor can be written while the edge is
+    /// still missing. The edge orders resume positions only: every position
+    /// of `successor` was published after every position of `predecessor`,
+    /// so a stored row of the successor is newer than any receipt of the
+    /// predecessor. It is NOT evidence that the page the restart stepped
+    /// past was delivered, and it is never descent: a successor's saved
+    /// receipt is still not adoptable across the gap (`cursor::chain`).
+    /// Only this transition adds an edge; seeds, external replacements,
+    /// fusion terminals and splices keep their own authority. Edges of an
+    /// older lane generation of the scope are dropped here, so the map holds
+    /// one entry per restart of the current generation.
+    pub(crate) fn record_chain_successor(
+        &self,
+        scope: &CursorScope,
+        generation: crate::LaneGeneration,
+        predecessor: u64,
+        successor: u64,
+    ) {
+        let mut ledger = self.guard();
+        ledger
+            .chain_successors
+            .retain(|(key, _), (_, kept)| key != scope || *kept == generation);
+        ledger
+            .chain_successors
+            .insert((scope.clone(), successor), (predecessor, generation));
+    }
+
+    /// Whether the chain `stored` was reached from the chain `receipt` by
+    /// rootless restarts this ledger recorded for `scope` in `generation`
+    /// (see [`Self::record_chain_successor`]): then every position of
+    /// `stored` is newer than every position of `receipt`.
+    #[must_use]
+    pub(crate) fn chain_succeeds(
+        &self,
+        scope: &CursorScope,
+        generation: crate::LaneGeneration,
+        receipt: u64,
+        stored: u64,
+    ) -> bool {
+        let ledger = self.guard();
+        let mut current = stored;
+        // Each step moves to a chain started strictly earlier, so the walk
+        // ends; the bound only guards a corrupted map.
+        for _ in 0..=ledger.chain_successors.len() {
+            match ledger.chain_successors.get(&(scope.clone(), current)) {
+                Some(&(predecessor, kept)) if kept == generation => {
+                    if predecessor == receipt {
+                        return true;
+                    }
+                    current = predecessor;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     #[must_use]
     pub(crate) fn minted_here(&self, id: &AckToken) -> bool {
         id.1.account == self.account && id.1.issuer == Some(self.issuer)

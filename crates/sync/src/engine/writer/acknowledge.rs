@@ -904,7 +904,8 @@ pub(super) async fn persist_ack_request(
         matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row))
             .then_some(generation);
 
-    // A deeper position of the same chain is already the stored row: this is
+    // A deeper position of the same chain (or of a chain the drive restarted
+    // onto after this one) is already the stored row: this is
     // a retry of an older acknowledgement whose reply was lost after a newer
     // one committed. Writing it would rewind the scope, and on a
     // snapshot-diff provider an object created between the two positions and
@@ -949,7 +950,8 @@ pub(super) async fn persist_ack_request(
 enum StoredCover {
     /// The stored row is this position.
     Exact,
-    /// The stored row is a deeper position of the same chain.
+    /// The stored row is a deeper position of the same chain, or a position
+    /// of a chain the drive restarted onto after this one.
     Deeper,
 }
 
@@ -963,10 +965,12 @@ enum StoredCover {
 /// where nothing can still remove the row: no provisional row (an abort can
 /// still delete a birth-marked one) and no owed change-lane purge or
 /// retirement (that row is condemned, and its settle comes first). A tag of
-/// another chain orders nothing: a retry of a position from before a rootless
-/// chain restart (one stepping past changes no receiver took) is still
-/// written as before. A store failure fails the acknowledgement, as any
-/// failed write does.
+/// another chain is ordered only by the rootless restarts this attachment's
+/// drive recorded (`PendingCoverage::chain_succeeds`): a stored row on a chain
+/// restarted after the receipt's covers it, so a retry from before the restart
+/// cannot rewind the scope. Any other chain (a prior attachment's row, a seed,
+/// an external replacement) orders nothing and is written as before. A store
+/// failure fails the acknowledgement, as any failed write does.
 async fn stored_row_covers(
     account_id: &AccountId,
     store: &Arc<super::FencedStore>,
@@ -995,8 +999,16 @@ async fn stored_row_covers(
     let Some(tag) = stored.tag.filter(|_| stored.present) else {
         return Ok(None);
     };
-    if stored.generation != generation || tag.epoch != chain.tag.epoch {
+    if stored.generation != generation {
         return Ok(None);
+    }
+    if tag.epoch != chain.tag.epoch {
+        // A row of a chain this attachment's drive restarted onto, directly
+        // or through further restarts, after the receipt's chain: the drive
+        // published every position of it later, so the row is newer.
+        return Ok(coverage
+            .chain_succeeds(&req.scope, generation, chain.tag.epoch, tag.epoch)
+            .then_some(StoredCover::Deeper));
     }
     Ok(match tag.sequence.cmp(&chain.tag.sequence) {
         std::cmp::Ordering::Equal => Some(StoredCover::Exact),

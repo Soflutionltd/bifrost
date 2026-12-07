@@ -1974,6 +1974,93 @@ async fn a_retried_older_acknowledgement_does_not_rewind_its_chain() {
     task.await.unwrap();
 }
 
+/// The drive restarts a rootless chain past a page no receiver took, and a
+/// row of the new chain commits; a lost-reply retry of an old-chain position
+/// is then covered by the recorded restart and writes nothing. A chain the
+/// drive never restarted onto still orders nothing. Bites: without the
+/// recorded successor the retry writes its older position over the newer row.
+#[tokio::test]
+async fn a_retried_acknowledgement_from_before_a_rootless_restart_does_not_rewind() {
+    use std::sync::atomic::Ordering;
+
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    writer.get_ledger().await.expect("ledger loads");
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _priority_view) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth_view) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    let generation = store
+        .inner
+        .read_change_metadata(&account, &scope)
+        .await
+        .unwrap()
+        .generation;
+    let publish = |bytes: &[u8], chain| {
+        control
+            .publish_live_checkpoint(
+                Checkpoint::Change(change_cursor(bytes)),
+                coverage.scope_fence(&scope),
+                &crate::cursor::coverage::LineageClaim::Announcing(None),
+                Some(generation),
+                Some(chain),
+            )
+            .expect("live publication")
+    };
+    let old_chain = crate::cursor::ChainPosition::start(None).next();
+    let older = publish(b"older", old_chain);
+    let restarted = crate::cursor::ChainPosition::start(None);
+    coverage.record_chain_successor(&scope, generation, old_chain.tag.epoch, restarted.tag.epoch);
+    let newer = publish(b"newer", restarted.next());
+    for token in [&older, &newer] {
+        store.lose_transition_reply.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            writer.ack(token.clone()).await,
+            Err(Error::AckStore(_))
+        ));
+    }
+    let stored = || async {
+        store
+            .inner
+            .get_change_cursor(&account, &scope)
+            .await
+            .unwrap()
+    };
+    assert_eq!(stored().await, Some(change_cursor(b"newer")));
+    assert!(matches!(
+        writer.ack(older).await,
+        Ok(crate::AckOutcome::Durable)
+    ));
+    assert_eq!(
+        stored().await,
+        Some(change_cursor(b"newer")),
+        "the retried pre-restart acknowledgement rewound the row"
+    );
+
+    // A sibling chain with no recorded restart edge is not ordered.
+    let unrelated = publish(
+        b"unrelated",
+        crate::cursor::ChainPosition::start(None).next(),
+    );
+    assert!(matches!(
+        writer.ack(unrelated).await,
+        Ok(crate::AckOutcome::Durable)
+    ));
+    assert_eq!(stored().await, Some(change_cursor(b"unrelated")));
+    drop(writer);
+    task.await.unwrap();
+}
+
 /// A retirement the store refused stays gated only until the store recovers:
 /// the writer retries it on a timer, without a new post, request or close.
 /// Bites: with only the posted wake and the close drain, the lane stays gated

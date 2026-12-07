@@ -169,6 +169,20 @@ impl SyncControl {
         // holding its deletion marks and polling no further events, even
         // after the writer's own attempt had landed. A late landing is
         // harmless, as the store orders invalidations by op.
+        //
+        // Known limit, accepted: registration is memory only, so a process
+        // exit before the invalidation or the writer's fallback mark is
+        // durable loses the retirement. No design at this layer closes it.
+        // The lifecycle feed delivers `Deleted` with no replay position or
+        // acknowledgement to withhold, so awaiting a durable write here only
+        // moves the window (and froze the reader when it was tried). What the
+        // next attachment finds: a classified restart is decided again only
+        // if the provider rejects the old row again, and a deleted scope's
+        // rows are orphaned (attach reads only scopes discovery names) until
+        // a scope with the same id is discovered and resumes from them.
+        // Closing those needs a replayable lifecycle feed whose position
+        // advances only once this effect is durable, or scope-identity
+        // validation on resume for providers with a reliable identity.
         let control = self.clone();
         let scopes = scopes.to_vec();
         let lanes = lanes.to_vec();
