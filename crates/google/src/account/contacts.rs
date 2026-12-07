@@ -28,6 +28,7 @@ use crate::people::types::*;
 
 use super::error::{self, GmailErrorContext};
 use super::non_empty;
+use super::page_cursor::PageOwner;
 
 const CONTACTS_BOOK_ID: &str = "google:contacts";
 /// Synthetic address book that surfaces Google People `otherContacts`
@@ -128,6 +129,7 @@ fn address_book_walk_refusal(
 
 pub(crate) fn list(
     client: Arc<GmailClient>,
+    owner: PageOwner,
     address_book: Option<AddressBookId>,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
@@ -138,11 +140,16 @@ pub(crate) fn list(
         // synthetic other-contacts id (it is read-only, not creatable/
         // searchable through the personal paths).
         if is_other_contacts_book(address_book.as_ref()) {
-            return list_other_contacts(&client, page_cursor).await;
+            return list_other_contacts(&client, &owner, page_cursor).await;
         }
         validate_address_book(address_book.as_ref(), AccountOperation::ContactsList)?;
         let group_filter = contact_group_filter(address_book.as_ref());
-        let page_token = super::page_cursor::decode(page_cursor, AccountOperation::ContactsList)?;
+        let page_token = super::page_cursor::decode(
+            page_cursor.as_ref(),
+            &owner,
+            AccountOperation::ContactsList,
+            "",
+        )?;
         let mut url = format!(
             "{}/people/me/connections?personFields={}&pageSize=1000",
             client.people_base(),
@@ -158,6 +165,7 @@ pub(crate) fn list(
             .await
             .map_err(|error| collection_error(error, AccountOperation::ContactsList))?;
         Ok(page_from_people(
+            &owner,
             response.connections.unwrap_or_default(),
             response.next_page_token,
             group_filter,
@@ -173,9 +181,15 @@ pub(crate) fn list(
 /// synthetic other-contacts book with the `OtherAutoCollected` corpus.
 async fn list_other_contacts(
     client: &GmailClient,
+    owner: &PageOwner,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> Result<Page<ContactCard>, AccountError> {
-    let page_token = super::page_cursor::decode(page_cursor, AccountOperation::ContactsList)?;
+    let page_token = super::page_cursor::decode(
+        page_cursor.as_ref(),
+        owner,
+        AccountOperation::ContactsList,
+        "",
+    )?;
     let mut url = format!(
         "{}/otherContacts?readMask={}&pageSize=1000",
         client.people_base(),
@@ -191,6 +205,7 @@ async fn list_other_contacts(
         .await
         .map_err(|error| collection_error(error, AccountOperation::ContactsList))?;
     Ok(page_from_people(
+        owner,
         response.other_contacts.unwrap_or_default(),
         response.next_page_token,
         None,
@@ -461,12 +476,17 @@ pub(crate) fn delete(
 
 pub(crate) fn search(
     client: Arc<GmailClient>,
+    owner: PageOwner,
     request: ContactSearchRequest,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
-        if let Some(cursor) = &request.page_cursor {
-            super::page_cursor::token(cursor, AccountOperation::ContactSearch)?;
-        }
+        // Checked before the warmup, so a foreign cursor costs no request.
+        let page_token = super::page_cursor::decode(
+            request.page_cursor.as_ref(),
+            &owner,
+            AccountOperation::ContactSearch,
+            "",
+        )?;
         validate_address_book(
             request.address_book_id.as_ref(),
             AccountOperation::ContactSearch,
@@ -483,7 +503,7 @@ pub(crate) fn search(
             // This request only primes the search cache. A transient failure
             // does not make the actual contact query less authoritative.
         }
-        let url = search_url(client.people_base(), &request)?;
+        let url = search_url(client.people_base(), &request, page_token.as_deref());
         let response: PeopleSearchResponse = client
             .people()
             .get(&url)
@@ -500,9 +520,9 @@ pub(crate) fn search(
         Ok(Page {
             truncated: false,
             items,
-            next_cursor: response
-                .next_page_token
-                .map(|token| super::page_cursor::encode(AccountOperation::ContactSearch, &token)),
+            next_cursor: response.next_page_token.map(|token| {
+                super::page_cursor::encode(&owner, AccountOperation::ContactSearch, "", &token)
+            }),
             estimated_total: None,
             failed_ids: Vec::new(),
             skipped_scopes: Vec::new(),
@@ -521,14 +541,19 @@ pub(crate) fn search(
 /// access to be actionable, rather than an apparently empty organization.
 pub(crate) fn directory_search(
     client: Arc<GmailClient>,
+    owner: PageOwner,
     query: String,
     limit: Option<u32>,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> AccountFuture<Result<Page<DirectoryCard>, AccountError>> {
     Box::pin(async move {
-        if let Some(cursor) = &page_cursor {
-            super::page_cursor::token(cursor, AccountOperation::DirectorySearch)?;
-        }
+        // Checked before the warmup, so a foreign cursor costs no request.
+        let page_token = super::page_cursor::decode(
+            page_cursor.as_ref(),
+            &owner,
+            AccountOperation::DirectorySearch,
+            "",
+        )?;
         if !query.is_empty() {
             // A transient cache-priming failure can defer to the real query.
             // A terminal refusal must remain visible even on the first page.
@@ -545,8 +570,7 @@ pub(crate) fn directory_search(
                 // Transient: ignore and proceed to the real query.
             }
         }
-        let url =
-            directory_search_url(client.people_base(), &query, limit, page_cursor.as_deref())?;
+        let url = directory_search_url(client.people_base(), &query, limit, page_token.as_deref());
         let response: DirectoryPeopleResponse = client
             .people()
             .get(&url)
@@ -561,9 +585,9 @@ pub(crate) fn directory_search(
         Ok(Page {
             truncated: false,
             items,
-            next_cursor: response
-                .next_page_token
-                .map(|token| super::page_cursor::encode(AccountOperation::DirectorySearch, &token)),
+            next_cursor: response.next_page_token.map(|token| {
+                super::page_cursor::encode(&owner, AccountOperation::DirectorySearch, "", &token)
+            }),
             estimated_total: None,
             failed_ids: Vec::new(),
             skipped_scopes: Vec::new(),
@@ -732,6 +756,7 @@ fn validate_address_book(
 }
 
 fn page_from_people(
+    owner: &PageOwner,
     people: Vec<Person>,
     next_page_token: Option<String>,
     group_filter: Option<&str>,
@@ -744,8 +769,9 @@ fn page_from_people(
             .filter(|person| person_in_group(person, group_filter))
             .map(|person| contact_from_person(person, corpus))
             .collect(),
-        next_cursor: next_page_token
-            .map(|token| super::page_cursor::encode(AccountOperation::ContactsList, &token)),
+        next_cursor: next_page_token.map(|token| {
+            super::page_cursor::encode(owner, AccountOperation::ContactsList, "", &token)
+        }),
         estimated_total: None,
         failed_ids: Vec::new(),
         skipped_scopes: Vec::new(),
@@ -2273,7 +2299,9 @@ mod tests {
         }))
         .expect("otherContacts response");
 
+        let owner = super::super::page_cursor::PageOwner::for_test("owner");
         let page = page_from_people(
+            &owner,
             response.other_contacts.unwrap_or_default(),
             response.next_page_token,
             None,
@@ -2281,9 +2309,14 @@ mod tests {
         );
 
         assert_eq!(
-            super::super::page_cursor::decode(page.next_cursor, AccountOperation::ContactsList)
-                .unwrap()
-                .as_deref(),
+            super::super::page_cursor::decode(
+                page.next_cursor.as_ref(),
+                &owner,
+                AccountOperation::ContactsList,
+                ""
+            )
+            .unwrap()
+            .as_deref(),
             Some("tok2")
         );
         let card = &page.items[0];
@@ -2341,12 +2374,12 @@ mod tests {
     #[tokio::test]
     async fn contact_cursor_is_refused_by_directory_before_warmup() {
         let (client, script) = scripted_client(br#"{"connections":[],"nextPageToken":"next"}"#);
-        let cursor = list(Arc::clone(&client), None, None)
+        let cursor = list(Arc::clone(&client), owner(), None, None)
             .await
             .expect("contacts page")
             .next_cursor
             .expect("continuation");
-        let error = directory_search(client, "Ada".into(), None, Some(cursor))
+        let error = directory_search(client, owner(), "Ada".into(), None, Some(cursor))
             .await
             .expect_err("foreign cursor must be refused before warmup");
         assert_eq!(error.operation(), Some(AccountOperation::DirectorySearch));
@@ -2362,6 +2395,60 @@ mod tests {
             1,
             "only the contacts page was fetched"
         );
+    }
+
+    fn owner() -> super::super::page_cursor::PageOwner {
+        super::super::page_cursor::PageOwner::for_test("owner")
+    }
+
+    /// Every People surface refuses a cursor another account minted, before
+    /// any request (the searches' warmup included) goes out.
+    #[tokio::test]
+    async fn people_cursors_are_refused_by_another_account_before_io() {
+        let (client, script) = scripted_client(br#"{"connections":[],"nextPageToken":"next"}"#);
+        let other = super::super::page_cursor::PageOwner::for_test("other-owner");
+        let mint = |operation| super::super::page_cursor::encode(&owner(), operation, "", "next");
+        let assert_refused = |error: AccountError, operation| {
+            assert_eq!(error.operation(), Some(operation));
+            assert!(error.chain().iter().any(|cause| matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )));
+        };
+        for book in [
+            None,
+            Some(AddressBookId(OTHER_CONTACTS_BOOK_ID.to_string())),
+        ] {
+            let error = list(
+                Arc::clone(&client),
+                other.clone(),
+                book,
+                Some(mint(AccountOperation::ContactsList)),
+            )
+            .await
+            .expect_err("foreign list cursor");
+            assert_refused(error, AccountOperation::ContactsList);
+        }
+        let mut request = ContactSearchRequest::new("Ada");
+        request.page_cursor = Some(mint(AccountOperation::ContactSearch));
+        let error = search(Arc::clone(&client), other.clone(), request)
+            .await
+            .expect_err("foreign contact search cursor");
+        assert_refused(error, AccountOperation::ContactSearch);
+        let error = directory_search(
+            client,
+            other,
+            "Ada".into(),
+            None,
+            Some(mint(AccountOperation::DirectorySearch)),
+        )
+        .await
+        .expect_err("foreign directory cursor");
+        assert_refused(error, AccountOperation::DirectorySearch);
+        assert!(script.requests().is_empty());
     }
 
     #[tokio::test]
@@ -2381,7 +2468,7 @@ mod tests {
             },
         ]);
 
-        let page = search(client, ContactSearchRequest::new("Ada"))
+        let page = search(client, owner(), ContactSearchRequest::new("Ada"))
             .await
             .expect("the actual search remains authoritative after a warmup blip");
 
@@ -2402,7 +2489,7 @@ mod tests {
             ),
         }]);
 
-        let error = search(client, ContactSearchRequest::new("Ada"))
+        let error = search(client, owner(), ContactSearchRequest::new("Ada"))
             .await
             .expect_err("terminal authorization refusal is not a cache-prime blip");
 
@@ -2431,7 +2518,7 @@ mod tests {
                     headers: reqwest::header::HeaderMap::new(),
                     body: Bytes::from(body),
                 }]);
-                let error = directory_search(client, query.to_string(), None, None)
+                let error = directory_search(client, owner(), query.to_string(), None, None)
                     .await
                     .expect_err("lost access must not appear as an empty directory");
                 assert!(matches!(error.kind(), AccountErrorKind::Authorization(_)));

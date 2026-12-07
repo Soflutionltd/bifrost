@@ -127,8 +127,8 @@ pub(crate) fn directory_search_url(
     people_base: &str,
     query: &str,
     limit: Option<u32>,
-    page_cursor: Option<&[u8]>,
-) -> std::result::Result<String, AccountError> {
+    page_token: Option<&str>,
+) -> String {
     let page_size = limit.unwrap_or(1000).min(1000);
     let mut url = if query.is_empty() {
         format!(
@@ -142,12 +142,11 @@ pub(crate) fn directory_search_url(
             bifrost_net::url::encode_query_value(DIRECTORY_READ_MASK)
         )
     };
-    if let Some(cursor) = page_cursor {
-        let token = crate::account::page_cursor::token(cursor, AccountOperation::DirectorySearch)?;
+    if let Some(token) = page_token {
         url.push_str("&pageToken=");
         url.push_str(&bifrost_net::url::encode_query_value(token));
     }
-    Ok(url)
+    url
 }
 
 pub(crate) fn contact_groups_url(people_base: &str, page_token: Option<&str>) -> String {
@@ -172,7 +171,8 @@ pub(crate) fn search_warmup_url(people_base: &str) -> String {
 pub(crate) fn search_url(
     people_base: &str,
     request: &ContactSearchRequest,
-) -> std::result::Result<String, AccountError> {
+    page_token: Option<&str>,
+) -> String {
     let mut url = format!(
         "{people_base}/people:searchContacts?query={}&readMask={}",
         bifrost_net::url::encode_query_value(&request.query),
@@ -182,12 +182,11 @@ pub(crate) fn search_url(
         url.push_str("&pageSize=");
         url.push_str(&limit.min(30).to_string());
     }
-    if let Some(cursor) = request.page_cursor.as_ref() {
-        let token = crate::account::page_cursor::token(cursor, AccountOperation::ContactSearch)?;
+    if let Some(token) = page_token {
         url.push_str("&pageToken=");
         url.push_str(&bifrost_net::url::encode_query_value(token));
     }
-    Ok(url)
+    url
 }
 
 pub(crate) fn update_contact_photo_request(
@@ -263,14 +262,11 @@ mod url_tests {
             &ContactSearchRequest {
                 query: "Ada Lovelace".to_string(),
                 address_book_id: None,
-                page_cursor: Some(crate::account::page_cursor::encode(
-                    AccountOperation::ContactSearch,
-                    "next token",
-                )),
+                page_cursor: None,
                 limit: Some(100),
             },
-        )
-        .expect("search url");
+            Some("next token"),
+        );
 
         assert!(url.starts_with("https://people.mock.test/v1/people:searchContacts"));
         assert!(url.contains("query=Ada%20Lovelace"));
@@ -290,8 +286,7 @@ mod url_tests {
 
     #[test]
     fn directory_search_empty_query_lists_directory_people() {
-        let url =
-            directory_search_url("https://people.mock.test/v1", "", Some(2000), None).expect("url");
+        let url = directory_search_url("https://people.mock.test/v1", "", Some(2000), None);
 
         assert!(url.starts_with("https://people.mock.test/v1/people:listDirectoryPeople"));
         assert!(url.contains("people:listDirectoryPeople"));
@@ -307,12 +302,8 @@ mod url_tests {
             "https://people.mock.test/v1",
             "Ada Lovelace",
             None,
-            Some(&crate::account::page_cursor::encode(
-                AccountOperation::DirectorySearch,
-                "tok",
-            )),
-        )
-        .expect("url");
+            Some("tok"),
+        );
 
         assert!(url.starts_with("https://people.mock.test/v1/people:searchDirectoryPeople"));
         assert!(url.contains("people:searchDirectoryPeople"));

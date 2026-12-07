@@ -228,6 +228,8 @@ struct GoogleAccount {
     client: Arc<GmailClient>,
     capabilities: AccountCapabilities,
     profile: GmailProfile,
+    /// The account every caller-owned page cursor is bound to, fixed at open.
+    page_owner: page_cursor::PageOwner,
     seed_state: OpaqueChangeState,
     pubsub: Arc<PubSubControl>,
     scope_cache: ScopeCache,
@@ -273,10 +275,12 @@ impl GoogleAccount {
             shutdown.clone(),
             &profile.email_address,
         ));
+        let page_owner = page_cursor::PageOwner::new(&client, &profile.email_address);
         Ok(Arc::new(Self {
             client: Arc::clone(&client),
             capabilities: gmail_capabilities(),
             profile,
+            page_owner,
             seed_state,
             pubsub,
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
@@ -987,7 +991,7 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::Search,
-            pim::search(Arc::clone(&self.client), request),
+            pim::search(Arc::clone(&self.client), self.page_owner.clone(), request),
         )
     }
 
@@ -997,7 +1001,7 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::SearchMessages,
-            pim::search_messages(Arc::clone(&self.client), request),
+            pim::search_messages(Arc::clone(&self.client), self.page_owner.clone(), request),
         )
     }
 
@@ -1165,7 +1169,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
         self.shutdown_future(
             AccountOperation::ContactsList,
-            contacts::list(Arc::clone(&self.client), address_book, page_cursor),
+            contacts::list(
+                Arc::clone(&self.client),
+                self.page_owner.clone(),
+                address_book,
+                page_cursor,
+            ),
         )
     }
 
@@ -1212,7 +1221,7 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
         self.shutdown_future(
             AccountOperation::ContactSearch,
-            contacts::search(Arc::clone(&self.client), request),
+            contacts::search(Arc::clone(&self.client), self.page_owner.clone(), request),
         )
     }
 
@@ -1224,7 +1233,13 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<DirectoryCard>, AccountError>> {
         self.shutdown_future(
             AccountOperation::DirectorySearch,
-            contacts::directory_search(Arc::clone(&self.client), query, limit, page_cursor),
+            contacts::directory_search(
+                Arc::clone(&self.client),
+                self.page_owner.clone(),
+                query,
+                limit,
+                page_cursor,
+            ),
         )
     }
 
@@ -1272,7 +1287,7 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
         self.shutdown_future(
             AccountOperation::EventsInRange,
-            calendar::events_in_range(Arc::clone(&self.client), range),
+            calendar::events_in_range(Arc::clone(&self.client), self.page_owner.clone(), range),
         )
     }
 
@@ -1364,7 +1379,7 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
         self.shutdown_future(
             AccountOperation::EventSearch,
-            calendar::search(Arc::clone(&self.client), request),
+            calendar::search(Arc::clone(&self.client), self.page_owner.clone(), request),
         )
     }
 
@@ -1681,6 +1696,7 @@ mod tests {
                 email_address: "user@gmail.test".to_owned(),
                 history_id: crate::types::HistoryId(1),
             },
+            page_owner: page_cursor::PageOwner::new(&client, "user@gmail.test"),
             seed_state: encode_gmail_state(&GmailChangeState::new(1, "user@gmail.test".to_owned())),
             // A mailbox per call: the watch registry is process-wide and
             // libtest runs these tests in parallel.

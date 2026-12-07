@@ -906,8 +906,8 @@ dates. A cancelled row is never pruned: it is deletion evidence for an
 occurrence the consumer may hold. A page the pruning empties still carries
 its continuation.
 
-Range continuations use the versioned `google-page-2` envelope. The provider
-token is bound to the calendar id, the planned window's exact instants and
+Range continuations use the owner-bound `google-page-3` envelope (see
+"Caller-owned page cursors"). The provider token is bound to the calendar id, the planned window's exact instants and
 civil dates, the viewer's zone, and the emitted selection and ordering
 parameters (including `timeMin` and `timeMax`).
 The local overlap guard can change even when the widened provider bounds
@@ -2504,31 +2504,52 @@ vanished thread gone from view but a missing destination reported as an error.
 ## Caller-owned page cursors
 
 All paginated Account surfaces use the shared opaque `PageCursor` type.
-`account/page_cursor.rs` owns the versioned envelopes, each tagged with the
-stable AccountOperation ledger tag. The `google-page-1` envelope carries an
-operation tag and token. Calendar range and Gmail search use `google-page-2`
-to bind their walk criteria as well. Each Google token is returned only
-inside its surface's envelope; thread/message search, contact list/search,
-directory search and calendar range/search reject one another's cursors.
-Untagged legacy bytes, foreign tags and malformed UTF-8 use
-`AccountError::invalid_page_cursor` with the receiving operation and its Gmail,
-GooglePeople or GoogleCalendar protocol. Contact/directory warmup requests
-validate that envelope before I/O. An enterprise Outlook user expects stale
-results to reload that caller-owned walk without resetting account sync state.
+`account/page_cursor.rs` owns the one envelope,
+`google-page-3:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}`
+(lengths in bytes): the stable AccountOperation ledger tag, the minting
+account's owner, the walk criteria (empty on surfaces that bind none) and
+Google's token. Each Google token is returned only inside its surface's
+envelope; thread/message search, contact list/search, directory search and
+calendar range/search reject one another's cursors. The owner-less
+`google-page-1` and `google-page-2` layouts, untagged bytes, foreign tags and
+malformed UTF-8 use `AccountError::invalid_page_cursor` with the receiving
+operation and its Gmail, GooglePeople or GoogleCalendar protocol. Every
+surface validates the envelope (version, tag, owner, criteria) once, before
+any I/O: before the contact and directory warmups and before the
+cross-calendar search enumerates calendars. The cross-calendar position inside
+it is parsed after that enumeration.
+An enterprise Outlook user expects stale results to reload that caller-owned
+walk without resetting account sync state.
 
-Gmail thread and message search use a `google-page-2` envelope instead, which
-also binds the exact `q` the provider token was issued for (length-prefixed,
-empty when no query was sent). `search` compiles `q` once, checks a resumed
+The owner (`PageOwner`, fixed in `GoogleAccount::open`) is the mailbox address
+Gmail's `getProfile` reported, case-folded by `MailboxAddress`, together with
+the configured Gmail, People and Calendar API bases. One owner covers all
+three surfaces because one `GoogleAccount` serves them under one token source,
+and a token source serves one user for life. A cursor from another account,
+or from the same login behind another API base, is refused before its
+position is sent under this account's bearer. The owner is stable across
+reopens rather than a per-handle nonce, because an enterprise Outlook user
+expects a saved search to keep scrolling after the app restarts; Google's
+stable subject id would need an OpenID scope the caller's token is not
+required to carry. Known limit: a Workspace address reassigned to a different
+person, with the same bases, accepts a cursor its previous holder persisted.
+That cursor is then followed under the new person's own token against their
+own data, so nothing is disclosed; the walk may skip or repeat rows. A rename
+restarts the walk once a later open observes the new address (an open handle
+keeps the owner it read, and a case-only change keeps the same key).
+
+Gmail thread and message search bind, as criteria, the exact `q` the provider
+token was issued for (empty when no query was sent). `search` compiles `q` once, checks a resumed
 cursor against it, sends that same `q`, and binds the next cursor to it. A
 mismatch is `invalid_page_cursor`: Gmail does not define a `pageToken` sent
 with a different `q`, and an enterprise user who changes a query expects fresh
 results. The binding is the emitted `q`, not the structured request, so two
 requests compiling to the same `q` continue each other; `limit` is not bound.
-Search cursors in the `google-page-1` layout are refused.
 
-Cross-calendar search retains its calendar-id/provider-token position inside
-the `google-page-1` envelope; disappearance of its calendar remains a state-refresh
-conflict.
+Cross-calendar search carries its calendar-id/provider-token position as the
+token of an EventSearch envelope with empty criteria; disappearance of its
+calendar remains a state-refresh conflict. The per-calendar fetch returns
+Google's raw next token, and only the account boundary mints a cursor.
 
 HTTP resource fallback uses only the operation resource hint or typed scope.
 Scopeless filter and directory errors do not invent a Message subject on 403
