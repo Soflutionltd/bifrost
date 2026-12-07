@@ -1569,7 +1569,7 @@ pub(crate) fn send_raw_message(
 
 /// How a refused send's cleanup of its own Email ended.
 #[derive(Debug)]
-enum SendCleanup {
+pub(super) enum SendCleanup {
     /// The guarded destroy was sent; this is its compensation outcome.
     Ran(CompensationOutcome),
     /// The working copy was left where it is, for `reason` (support-only
@@ -1612,7 +1612,7 @@ const CLEANUP_CHANGE_PAGES: usize = 8;
 /// `Protocol(PartialResponse)`) `Unconfirmed`, as the destroy may have
 /// applied. A destroy answered `notFound` keeps nothing: the Email is
 /// already gone, but this call did not remove it.
-async fn discard_created_send_email(
+pub(super) async fn discard_created_send_email(
     mail: &MailAccount,
     submission: &SubmissionAccount,
     email_id: &EmailId,
@@ -1769,11 +1769,40 @@ async fn changed_since(
     Recheck::Unknown
 }
 
+/// [`draft_send_at`] with no origination instant: the stored draft goes out
+/// as it stands.
+#[cfg(test)]
 pub(crate) fn draft_send(
     submission: SubmissionAccount,
     draft: bifrost_types::DraftHandle,
     save_to_sent: Option<bool>,
     scheduled: Option<SystemTime>,
+    max_delayed_send: usize,
+) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
+    draft_send_at(
+        submission,
+        draft,
+        save_to_sent,
+        scheduled,
+        None,
+        max_delayed_send,
+    )
+}
+
+/// Submit a stored draft. With an `origination` instant (the moment the user
+/// pressed Send, replayed by an outbox), an unsigned draft goes out as a
+/// staging Email whose `Date` is that instant, and the draft is retired once
+/// the send is accepted: RFC 8621 makes a stored Email's Date immutable, and
+/// an Outlook user expects a queued message to carry the time they sent it,
+/// as IMAP and Gmail do. `staged_send` documents the protocol and its
+/// concurrency rules. Without an instant, or for a DKIM-signed draft, the
+/// stored Email is submitted as it stands.
+pub(crate) fn draft_send_at(
+    submission: SubmissionAccount,
+    draft: bifrost_types::DraftHandle,
+    save_to_sent: Option<bool>,
+    scheduled: Option<SystemTime>,
+    origination: Option<SystemTime>,
     max_delayed_send: usize,
 ) -> AccountFuture<Result<bifrost_types::SendReceipt, AccountError>> {
     let email_states = submission.email_states.clone();
@@ -1811,6 +1840,17 @@ pub(crate) fn draft_send(
         } else {
             None
         };
+        // Refused before any wire contact, as every provider refuses an
+        // instant RFC 5322 cannot write.
+        let origination = origination
+            .map(|at| {
+                bifrost_types::compose::validate_origination_date(
+                    at,
+                    bifrost_types::Protocol::Jmap,
+                    op,
+                )
+            })
+            .transpose()?;
 
         let draft_id = EmailId::new(mail.family_wire(&draft.0, op)?);
         let public_email = mail.public_id(draft_id.as_str());
@@ -1843,8 +1883,18 @@ pub(crate) fn draft_send(
         // the same Email, between its cancel and its replacement, is seen by
         // either side: the replacement is guarded the same way and queries
         // for this send first (`reschedule_send`).
+        //
+        // A restamped send submits a staging Email rather than the draft, so
+        // the preflight also reads the staging Emails linked to the draft,
+        // after the submission state and before the draft itself: a pending
+        // or final submission naming one is this draft's send, already
+        // accepted, and the call completes it instead of sending again,
+        // whatever state the draft is in (see `staged_send`).
         let mut attempts_left = DRAFT_SEND_ATTEMPTS;
-        let (submission, listed_submission, mut response, submission_handle, prior_state) = loop {
+        // The restamped bytes' blob, uploaded once: `Some(None)` is a draft
+        // that goes out as stored (DKIM-signed).
+        let mut staged = None;
+        let (submission, listed_submission, mut response, submission_handle, prior_state, import) = loop {
             attempts_left -= 1;
             let submission_state = submission
                 .call(
@@ -1856,6 +1906,27 @@ pub(crate) fn draft_send(
                 .map_err(read_error)?
                 .state()
                 .clone();
+            let stagings = super::staged_send::linked_stagings(&mail, &draft_id)
+                .await
+                .map_err(to_acct_err(op))
+                .map_err(read_error)?;
+            for staging in &stagings {
+                if let Some(found) = super::draft_update::submission_naming(&submission, staging)
+                    .await
+                    .map_err(to_acct_err(op))
+                    .map_err(read_error)?
+                {
+                    return Ok(complete_staged_send(
+                        &mail,
+                        draft.clone(),
+                        &draft_id,
+                        staging,
+                        &found,
+                        scheduled.is_some(),
+                    )
+                    .await);
+                }
+            }
             let mut properties = vec![
                 EmailProperty::Id,
                 EmailProperty::Keywords,
@@ -1863,6 +1934,9 @@ pub(crate) fn draft_send(
             ];
             if hold_until.is_some() {
                 properties.extend([EmailProperty::To, EmailProperty::Cc, EmailProperty::Bcc]);
+            }
+            if origination.is_some() {
+                properties.extend([EmailProperty::BlobId, EmailProperty::MailboxIds]);
             }
             let response = mail
                 .call(
@@ -1875,6 +1949,9 @@ pub(crate) fn draft_send(
                 .map_err(read_error)?;
             let not_found = response.not_found().contains(&draft_id);
             let answer_context = response.answer_context;
+            // The import of a staging Email is guarded by the state this read
+            // proved the draft live and unsubmitted at.
+            let draft_state = response.state().clone();
             let draft = crate::sync::single_get::require_one(
                 response.into_list(),
                 |email| email.id() == Some(&draft_id),
@@ -1908,10 +1985,19 @@ pub(crate) fn draft_send(
                         "The draft requires a single From address.",
                     )
                 })?;
+            if let (Some(at), None) = (origination, &staged) {
+                staged = Some(
+                    restamp_draft(&mail, &draft, at, &from, scope.clone())
+                        .await
+                        .map_err(read_error)?,
+                );
+            }
+            let staged_blob = staged.clone().flatten();
             let mut submission_set = EmailSubmissionSet::new().if_in_state(submission_state);
-            let submit = submission_set
-                .create_with_id(SUBMISSION_CREATE_ID)
-                .email_id(draft_id.clone());
+            let submit = submission_set.create_with_id(SUBMISSION_CREATE_ID);
+            if staged_blob.is_none() {
+                submit.email_id(draft_id.clone());
+            }
             if let Some(hold_until) = hold_until.clone() {
                 let recipients = [draft.to(), draft.cc(), draft.bcc()]
                     .into_iter()
@@ -1969,6 +2055,35 @@ pub(crate) fn draft_send(
             submission_set
                 .on_success_update_email(SUBMISSION_CREATE_ID)
                 .submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
+            // The staging Email: outside the draft lifecycle (no `$draft`, so
+            // no door offers it for editing or sending), in Drafts (or where
+            // the draft is, on an account with no Drafts role), linked to
+            // the draft by keyword. Imported in the same request as its
+            // submission, guarded by the state the draft was proved live at:
+            // a draft edited or discarded since fails the import, and the
+            // submission's creation reference then sends nothing.
+            let import = staged_blob.map(|blob| {
+                let mut import =
+                    crate::email::import::EmailImportRequest::new().if_in_state(draft_state);
+                let create_id = {
+                    let entry = import.email(blob);
+                    match draft_mailbox.as_ref() {
+                        Some(drafts) => entry.mailbox_ids([drafts.clone()]),
+                        None => entry.mailbox_ids(draft.mailbox_ids().into_iter().cloned()),
+                    };
+                    entry.keywords([
+                        super::staged_send::staging_keyword(&draft_id),
+                        crate::email::keyword::Keyword::parse("$seen")
+                            .expect("valid standard keyword"),
+                    ]);
+                    entry.received_at(jiff::Timestamp::now());
+                    entry.create_id()
+                };
+                submission_set
+                    .create_with_id(SUBMISSION_CREATE_ID)
+                    .email_id_creation_ref(create_id.clone());
+                (import, create_id)
+            });
             // A slow preflight must not submit for a release time that has
             // already passed: the check runs again just before each dispatch.
             if let Some(at) = scheduled {
@@ -1979,6 +2094,15 @@ pub(crate) fn draft_send(
             // Asks for `createdIds`, as the other send doors do: its
             // `submit0` entry can name a handle the create answer left out.
             request.created_ids = Some(std::collections::HashMap::new());
+            let import = match import {
+                Some((import, create_id)) => Some((
+                    request
+                        .call(import)
+                        .map_err(to_acct_err(AccountOperation::DraftSend))?,
+                    create_id,
+                )),
+                None => None,
+            };
             let submission_handle = request
                 .call_as(submission_set)
                 .map_err(to_acct_err(AccountOperation::DraftSend))?;
@@ -1986,6 +2110,36 @@ pub(crate) fn draft_send(
                 AccountOperation::DraftSend,
                 Some(EmailId::new(public_email.clone())),
             ))?;
+            // The staging Email this request imported, and the state its
+            // import produced (the guard of a refused send's cleanup). An
+            // import refused for a moved Email state sent nothing: the
+            // draft changed, so the whole preflight runs again.
+            let mut imported = None;
+            let mut import_failure = None;
+            if let Some((handle, create_id)) = &import {
+                match response.get(handle) {
+                    Ok(mut result) => {
+                        let state = result.new_state().clone();
+                        email_states
+                            .observe_set(state_cache::set_transition(
+                                result.old_state(),
+                                Some(result.new_state()),
+                            ))
+                            .await;
+                        let id = result
+                            .created(create_id)
+                            .ok()
+                            .and_then(|email| email.id().cloned());
+                        imported = Some((id, state));
+                    }
+                    Err(error)
+                        if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => import_failure = Some(error),
+                }
+            }
             // A proven refusal is the plain leaf (a lone `NotApplied` primary);
             // anything else is an uncertain submission of the caller's draft,
             // which `draft_send` never compensates.
@@ -1993,21 +2147,49 @@ pub(crate) fn draft_send(
             let created = response
                 .get(&submission_handle)
                 .and_then(|mut result| result.created(SUBMISSION_CREATE_ID));
+            // A staging Email this request imported whose submission was
+            // provably refused is removed: only this request could have
+            // submitted it (no call reuses another's staging Email), so
+            // nothing hides behind it. The cleanup's own guard and
+            // submission check still apply.
+            let discard_staging = |imported: Option<(Option<EmailId>, _)>| async {
+                if let Some((Some(staging), state)) = imported {
+                    discard_created_send_email(&mail, &submission, &staging, Some(&state)).await;
+                }
+            };
             match created {
                 Ok(created) => {
-                    break (created, listed, response, submission_handle, prior_state);
+                    let import = import.map(|(_, create_id)| (create_id, imported));
+                    break (
+                        created,
+                        listed,
+                        response,
+                        submission_handle,
+                        prior_state,
+                        import,
+                    );
                 }
                 // A mismatch the map contradicts may have queued this
                 // attempt: it is never retried into a second submission.
                 Err(error)
                     if attempts_left > 0
                         && crate::sync::error::is_state_mismatch(&error)
-                        && !refusal_contradicted(&error, &listed) => {}
+                        && !refusal_contradicted(&error, &listed) =>
+                {
+                    discard_staging(imported).await;
+                }
                 Err(error) => {
                     let (error, rejected) =
                         submission_create_error(error, &listed, AccountOperation::DraftSend);
                     return Err(if rejected {
-                        error
+                        discard_staging(imported).await;
+                        // A refused submission behind a failed import was
+                        // refused for want of the Email: the import's own
+                        // failure is the cause worth reporting.
+                        match import_failure {
+                            Some(import_error) => to_acct_err(op)(import_error),
+                            None => error,
+                        }
                     } else {
                         uncertain_submission(error, Some(&EmailId::new(&public_email)))
                     });
@@ -2017,12 +2199,30 @@ pub(crate) fn draft_send(
         // The submission is already committed. A failed cache refresh must
         // not turn that success into an error that invites a duplicate send;
         // the stale state will be reconciled by the next conditional mutation.
-        let (implicit_state, implicit) = take_implicit_email_set(
-            &mut response,
-            &submission_handle,
-            &draft_id,
-            OnSuccess::File,
-        );
+        // The Email that went out: the draft itself, or the staging Email,
+        // named by the same three sources a raw send reads.
+        let submitted = match &import {
+            None => SubmittedEmail::Identified(draft_id.clone()),
+            Some((create_id, imported)) => submitted_email_id(
+                match imported {
+                    Some((Some(id), _)) => CreateEvidence::Named(id.clone()),
+                    _ => CreateEvidence::Unknown,
+                },
+                response.created_id(create_id),
+                &submission,
+                op,
+            ),
+        };
+        let handle = named_submission(&submission, listed_submission);
+        let (implicit_state, implicit) = match &submitted {
+            SubmittedEmail::Identified(email_id) => take_implicit_email_set(
+                &mut response,
+                &submission_handle,
+                email_id,
+                OnSuccess::File,
+            ),
+            _ => take_unattributed_implicit(&mut response, &submission_handle),
+        };
         if implicit_state.is_some() {
             email_states.observe_set(implicit_state).await;
         } else if let Ok(fresh) = crate::sync::mail_set::probe_email_state(&mail).await {
@@ -2030,13 +2230,45 @@ pub(crate) fn draft_send(
                 .observe_probe(prior_state.as_ref(), fresh)
                 .await;
         }
-        let email = ObjectId(public_email);
+        // The send was accepted: a staged one retires the draft it replaced.
+        // A failed retirement rides the receipt; `draft_discard` of the draft
+        // is its follow-up and accepts a draft whose staging Email went out.
+        let retired = if import.is_some() {
+            super::staged_send::retire_source(&mail, &draft_id)
+                .await
+                .map(|error| bifrost_types::DraftDiscardFailure::new(draft.clone(), error))
+        } else {
+            None
+        };
+        let with_retirement = |receipt: bifrost_types::SendReceipt| match retired {
+            Some(failure) => receipt.with_draft_discard(failure),
+            None => receipt,
+        };
+        let email_id = match submitted {
+            SubmittedEmail::Identified(email_id) => email_id,
+            SubmittedEmail::Unidentified => {
+                return Ok(with_retirement(unidentified_receipt(
+                    handle.as_deref(),
+                    implicit,
+                    OnSuccess::File,
+                    scheduled.is_some(),
+                    |id| mail.public_id(id),
+                )));
+            }
+            SubmittedEmail::Contradicted { error, created } => {
+                let public_submission = handle.as_deref().map(|id| mail.public_id(id));
+                return Err(acknowledged_send_error(
+                    error,
+                    created,
+                    public_submission.as_deref(),
+                ));
+            }
+        };
+        let email = ObjectId(mail.public_id(email_id.as_str()));
         let id = if scheduled.is_some() {
-            scheduled_ref(
-                named_submission(&submission, listed_submission).as_deref(),
-                Some(&email),
-                |native| mail.public_id(native),
-            )
+            scheduled_ref(handle.as_deref(), Some(&email), |native| {
+                mail.public_id(native)
+            })
         } else {
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
         };
@@ -2048,8 +2280,133 @@ pub(crate) fn draft_send(
         // be invited to resend an accepted message from that evidence; leave
         // recipients_not_accepted empty rather than reinterpret delivery as
         // submission refusal. This applies to scheduled submissions too.
-        Ok(receipt(id, sent_copy, staging))
+        Ok(with_retirement(receipt(id, sent_copy, staging)))
     })
+}
+
+/// Restamp the draft for a staged send: download it, set `Date` to `at` and
+/// mint a fresh Message-ID under its author's domain, and upload the result.
+/// `None` when the draft goes out as stored (DKIM-signed). Nothing here
+/// writes an Email, so every failure is safe to retry.
+async fn restamp_draft(
+    mail: &MailAccount,
+    draft: &Email,
+    at: jiff::Timestamp,
+    from: &bifrost_types::Address,
+    scope: ErrorScope,
+) -> Result<Option<crate::core::id::BlobId>, AccountError> {
+    const OP: AccountOperation = AccountOperation::DraftSend;
+    let blob = draft.blob_id().ok_or_else(|| {
+        invalid_draft_send_input(
+            scope.clone(),
+            "The server did not return the stored draft's message.",
+        )
+    })?;
+    let raw = mail
+        .client()
+        .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
+        .await
+        .map_err(to_acct_err(OP))?;
+    let message_id = bifrost_mime::generate_message_id(&[from]);
+    let bytes = match super::staged_send::restamped(&raw, at, &message_id) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(super::staged_send::StampRefusal::Render(error)) => {
+            return Err(error
+                .into_builder()
+                .operation(OP)
+                .protocol(bifrost_types::Protocol::Jmap)
+                .try_build()
+                .expect("valid restamp refusal"));
+        }
+        Err(super::staged_send::StampRefusal::Malformed(detail)) => {
+            return Err(invalid_draft_send_input(scope, detail));
+        }
+    };
+    let upload = mail
+        .upload(bytes, Some("message/rfc822"))
+        .await
+        .map_err(to_acct_err(OP))?;
+    Ok(Some(upload.blob_id))
+}
+
+/// Finish a send another call (or an earlier attempt of this one) already
+/// submitted from the draft's staging Email: retire the draft if it is still
+/// there, and report the send. This call filed nothing, so the Sent copy is
+/// what the staging Email's current mailboxes show, and an unreadable or
+/// unfiled one is unconfirmed, never claimed.
+async fn complete_staged_send(
+    mail: &MailAccount,
+    draft: bifrost_types::DraftHandle,
+    draft_id: &EmailId,
+    staging: &EmailId,
+    submission: &crate::email_submission::EmailSubmissionId,
+    scheduled: bool,
+) -> bifrost_types::SendReceipt {
+    use bifrost_types::{SentCopy, StagingAction, StagingEmail, StagingOutcome};
+    let email = ObjectId(mail.public_id(staging.as_str()));
+    let id = if scheduled {
+        scheduled_ref(Some(submission.as_str()), Some(&email), |native| {
+            mail.public_id(native)
+        })
+    } else {
+        bifrost_types::SubmissionRef::Message(email.clone())
+    };
+    let filed = async {
+        let roles = role_mailboxes(mail, &[FolderRole::Sent], AccountOperation::DraftSend)
+            .await
+            .ok()?;
+        let sent = roles.get(&FolderRole::Sent)?.clone();
+        let read = mail
+            .call(
+                EmailGet::new()
+                    .ids([staging.clone()])
+                    .properties([EmailProperty::Id, EmailProperty::MailboxIds]),
+            )
+            .await
+            .ok()?;
+        let row = read
+            .into_list()
+            .into_iter()
+            .find(|email| email.id() == Some(staging))?;
+        Some(row.mailbox_ids().into_iter().any(|id| *id == sent))
+    }
+    .await;
+    let (sent_copy, staging_record) = if filed == Some(true) {
+        (
+            SentCopy::Filed {
+                id: Some(email.clone()),
+            },
+            None,
+        )
+    } else {
+        let detail = bifrost_types::Warning::user_safe(
+            bifrost_types::WarningKind::OperatorAttentionNeeded,
+            if scheduled {
+                "Message scheduled earlier, but its copy was not confirmed in Sent; it may remain in Drafts."
+            } else {
+                "Message sent earlier, but its copy was not confirmed in Sent; it may remain in Drafts."
+            },
+        );
+        (
+            SentCopy::Uncertain {
+                detail: detail.clone(),
+            },
+            Some(StagingEmail::new(
+                Some(email),
+                StagingAction::FileToSent,
+                StagingOutcome::Unconfirmed,
+                detail,
+            )),
+        )
+    };
+    let receipt = receipt(id, sent_copy, staging_record);
+    match super::staged_send::retire_source(mail, draft_id).await {
+        Some(error) => {
+            receipt.with_draft_discard(bifrost_types::DraftDiscardFailure::new(draft, error))
+        }
+        None => receipt,
+    }
 }
 
 fn invalid_draft_send_input(scope: ErrorScope, detail: &str) -> AccountError {

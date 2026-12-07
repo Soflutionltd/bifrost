@@ -653,16 +653,31 @@ and PushSubscription expiry take `jiff::Timestamp`. There is no epoch-substituti
 integer conversion. `send_message` sets `sentAt` from
 `SendRequest::origination_date` (refused before any request when out of range,
 see `SendRequest::resolve_origination_date`) and leaves it to the server when
-`None`. `draft_send` submits the stored Email with the Date it already
-carries and does not apply a supplied origination instant, as Graph does: RFC
-8621 makes an existing Email's `sentAt` immutable, and refusing would leave an
-outbox's queued draft permanently unsendable over metadata. The stored Date is
-whatever the draft holds, not a substitute bifrost invents, and is not
-guaranteed to be the moment the user pressed Send (a header-only
-`draft_update` stamps its own save time, other saves leave it to the server).
-Honouring the instant needs a replacement Email under an attempt claim on the
-draft, and recovering that claim after a lost answer or a dropped call needs
-durable evidence no single call carries. The sync boundary validates search and vacation `SystemTime`
+`None`. `draft_send` with an origination instant sends a staging Email in the
+draft's place, since RFC 8621 makes a stored Email's Date immutable: the draft
+is downloaded, its `Date` set to the instant and its `Message-ID` minted fresh,
+and the result imported (no `$draft`, in Drafts, carrying the linkage keyword
+`$bifrost-sent-for-<sha256 of the draft id>`) and submitted in ONE request, the
+import guarded by the Email state that proved the draft live, the submission
+by the EmailSubmission state read before that. The draft is destroyed once the
+send is accepted; a failed retirement rides `SendReceipt::draft_discard`. A
+DKIM-signed draft, or a call with no instant, submits the stored Email as it
+stands. There is no claim on the draft: every door reads the linked staging
+Emails instead. `draft_send` reads them first, and a pending or final
+submission naming one completes that earlier send (retiring the draft, never
+submitting again), so a lost answer finishes on the outbox's next replay;
+`draft_update` refuses a draft whose staging Email was sent and
+`draft_discard` removes it as a leftover; both remove unsubmitted staging Emails
+first under the state they read the draft at. A staging Email is submitted only
+by the request that imported it. Accepted limits: a server that forgets
+accepted submissions, a non-bifrost client sending the draft, and a staging
+Email whose Sent filing failed being destroyed by a concurrent discard or edit
+between that door's submission check and its guarded destroy (the window every
+send cleanup has), which erases the evidence and lets a surviving draft be sent
+again. A repaired import (RFC 8621 s4.8) is what goes out, as for any stored
+draft. `crates/jmap/src/sync/pim/staged_send.rs` carries the full rules. An
+Outlook user expects a queued message to carry the moment they pressed Send
+and to go out once. The sync boundary validates search and vacation `SystemTime`
 values before sending, refusing unrepresentable instants as Request(Malformed).
 An Outlook user expects the requested date to be saved or refused, never changed
 silently to 1970.

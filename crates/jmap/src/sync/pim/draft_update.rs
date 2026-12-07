@@ -76,6 +76,18 @@ pub(crate) fn draft_update(
             attempt += 1;
             let stored = read_stored(&mail, &source, header_only).await?;
             check_editable(&mail, &stored.email, &source, submission.as_ref(), OP).await?;
+            // A staging Email a restamped `draft_send` made from this draft:
+            // one that was submitted refuses the edit; an unsubmitted one is
+            // removed under `stored.state`, so the write below is fenced
+            // against an import this sweep did not see.
+            super::staged_send::settle_stagings(
+                &mail,
+                submission.as_ref(),
+                &source,
+                &stored.state,
+                OP,
+            )
+            .await?;
             if empty {
                 // Nothing to write, but the handle was proved a live,
                 // editable draft before success is claimed for it.
@@ -245,6 +257,14 @@ pub(super) async fn email_submitted(
     submission: &SubmissionAccount,
     id: &EmailId,
 ) -> Result<bool, crate::Error> {
+    Ok(submission_naming(submission, id).await?.is_some())
+}
+
+/// [`email_submitted`], naming the first pending or final submission found.
+pub(super) async fn submission_naming(
+    submission: &SubmissionAccount,
+    id: &EmailId,
+) -> Result<Option<crate::email_submission::EmailSubmissionId>, crate::Error> {
     use crate::email_submission::{UndoStatus, query::Filter};
     let found = submission
         .call(
@@ -259,8 +279,8 @@ pub(super) async fn email_submitted(
                 .limit(1),
         )
         .await?;
-    if !found.ids().is_empty() {
-        return Ok(true);
+    if let Some(first) = found.ids().first() {
+        return Ok(Some(first.clone()));
     }
     // An empty page proves no match only when it is the first page and the
     // server allowed it a row (RFC 8620 s5.5 lets it lower `limit`, even to
@@ -271,7 +291,7 @@ pub(super) async fn email_submitted(
             "an EmailSubmission/query page that can prove no submission names the Email",
         ));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// One fresh Message-ID per call, kept across re-reads, under the domain of

@@ -1080,10 +1080,10 @@ therefore include candidates whose overlap cannot be established locally.
 schedule. It carries the time the user pressed Send independently of deferred
 delivery. IMAP and Gmail use it to finalize the Date for unsigned drafts. Exchange
 owns the date for Graph draft submissions, which ignore the instant. JMAP
-submits the stored Email with the Date it already carries and does not apply
-the instant, because an existing Email's `sentAt` is immutable; its
-`pim_methods.origination_date` stays true because that flag describes
-`send_message`. No provider refuses a draft send over the instant: an outbox
+applies it by sending a restamped staging Email in the draft's place and
+retiring the draft once the send is accepted, because an existing Email's Date
+is immutable (`reference/jmap.md`). IMAP, Gmail and JMAP refuse an instant
+outside RFC 5322's range before any wire contact. No provider refuses a draft send over the instant: an outbox
 replay of a queued draft must not become permanently unsendable over
 metadata. Dav-only accounts refuse `draft_send` outright.
 

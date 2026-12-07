@@ -1075,6 +1075,13 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             json!({"queryState": "q1", "canCalculateChanges": false, "position": 0,
                 "ids": []}),
         ),
+        // No staging Email of a restamped send is linked to the draft.
+        ok(
+            "Email/query",
+            PRIMARY,
+            json!({"queryState": "eq1", "canCalculateChanges": false, "position": 0,
+                "ids": [], "total": 0}),
+        ),
         forbidden("Email/set", PRIMARY),
     ]);
     report.judge(
@@ -1113,8 +1120,16 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         json!({"queryState": "q1", "canCalculateChanges": false, "position": 0,
             "ids": []}),
     );
+    // ... and that no staging Email of a restamped send already went out.
+    let no_stagings = ok(
+        "Email/query",
+        PRIMARY,
+        json!({"queryState": "eq1", "canCalculateChanges": false, "position": 0,
+            "ids": [], "total": 0}),
+    );
     wire.arm(vec![
         submission_state.clone(),
+        no_stagings.clone(),
         draft.clone(),
         unsubmitted.clone(),
         ok(
@@ -1140,6 +1155,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
 
     wire.arm(vec![
         submission_state,
+        no_stagings,
         draft,
         unsubmitted,
         ok(
@@ -1828,9 +1844,9 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
         error.unsupported_reason(),
         Some(bifrost_types::UnsupportedReason::ScheduledSendUnavailable)
     );
-    // A stored draft's `sentAt` is immutable, so a queued origination
-    // instant is not applied, and it is no reason to refuse: the scheduled
-    // gate still decides, exactly as without it.
+    // A queued origination instant is applied through a staging Email, never
+    // a reason to refuse: the scheduled gate still decides, exactly as
+    // without it.
     let error = account
         .draft_send(
             DraftHandle(crate::sync::foreign::encode_object(PRIMARY, "d1")),

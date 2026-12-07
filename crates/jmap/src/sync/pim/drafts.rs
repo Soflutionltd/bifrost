@@ -205,6 +205,12 @@ pub(crate) fn draft_discard(
             };
             super::draft_update::check_editable(&mail, &email, &id, submission.as_ref(), OP)
                 .await?;
+            // A draft whose restamped send went out is the leftover that send
+            // failed to retire, and is discarded; an unsubmitted staging Email
+            // is removed first, under `state`, so the destroy below is fenced
+            // against an import this sweep did not see.
+            super::staged_send::settle_stagings(&mail, submission.as_ref(), &id, &state, OP)
+                .await?;
             let target = id.clone();
             let destroyed = crate::sync::mail_set::execute(
                 &mail,

@@ -1269,10 +1269,11 @@ pub trait Account: Send + Sync {
     /// `origination_date` carries the instant the user pressed Send for
     /// an outbox replay. IMAP and Gmail use it for the submitted Date,
     /// preserving the bytes of a DKIM-signed draft. Graph leaves the
-    /// date to Exchange. JMAP submits the stored Email with the Date it
-    /// already carries, because an existing Email's `sentAt` is immutable,
-    /// and does not apply the instant. No provider refuses a draft send over
-    /// it. The instant is independent of the delivery schedule.
+    /// date to Exchange. JMAP, whose stored Email is immutable, sends a
+    /// restamped copy in the draft's place and retires the draft once the
+    /// send is accepted; the receipt then names that copy. No provider
+    /// refuses a draft send over a representable instant. The instant is
+    /// independent of the delivery schedule.
     ///
     /// This is also the retry door for a `send_message` whose draft leg
     /// committed and whose later leg failed (Graph): the failure's

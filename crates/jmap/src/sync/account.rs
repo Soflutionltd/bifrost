@@ -1290,19 +1290,11 @@ impl Account for JmapAccount {
         draft: DraftHandle,
         save_to_sent: Option<bool>,
         scheduled: Option<std::time::SystemTime>,
-        _origination_date: Option<std::time::SystemTime>,
+        origination_date: Option<std::time::SystemTime>,
     ) -> AccountFuture<Result<SendReceipt, AccountError>> {
-        // RFC 8621 makes an existing Email's `sentAt` immutable, so the
-        // stored draft is submitted with the Date it already carries and the
-        // instant is not applied, as Graph does. Refusing would leave an
-        // outbox's queued draft permanently unsendable over metadata, which
-        // no enterprise user expects: the message goes out either way.
-        // Honouring the instant needs a replacement Email, and a safe
-        // replacement needs an attempt claim on the draft whose recovery
-        // after a lost answer or a dropped call cannot be settled inside one
-        // call. `pim_methods.origination_date` stays true because it
-        // describes `send_message`, which writes `sentAt` at create.
-        // The advertised flags gate the door before any handle is read: a
+        // RFC 8621 makes an existing Email's Date immutable, so an
+        // origination instant is applied by sending a restamped staging
+        // Email in the draft's place (`pim::draft_send_at`). The advertised flags gate the door before any handle is read: a
         // session whose Submission family is off, or whose window is zero
         // for a scheduled send, refuses exactly as `pim_methods` says.
         if self.registry.families.submission.is_none() {
@@ -1337,7 +1329,14 @@ impl Account for JmapAccount {
             ));
         };
         let max_delayed_send = self.max_delayed_send_of(submission.id_str());
-        pim::draft_send(submission, draft, save_to_sent, scheduled, max_delayed_send)
+        pim::draft_send_at(
+            submission,
+            draft,
+            save_to_sent,
+            scheduled,
+            origination_date,
+            max_delayed_send,
+        )
     }
 
     fn cancel_scheduled_send(

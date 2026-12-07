@@ -3258,6 +3258,10 @@ struct SendTransport {
     /// The raw `createdIds` JSON a request asking for the map is answered
     /// with.
     created_ids_reply: Option<&'static str>,
+    /// Staging Emails a restamped send linked to the draft (`Email/query`).
+    stagings: Vec<&'static str>,
+    /// Whether a submission names those staging Emails.
+    staging_sent: bool,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -3311,6 +3315,8 @@ impl SendTransport {
             drop_mailbox_get: false,
             identity_rows_for: HashMap::new(),
             created_ids_reply: None,
+            stagings: Vec::new(),
+            staging_sent: false,
         }
     }
 
@@ -3524,6 +3530,27 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     ],
                     "notFound": []
                 }),
+                "Email/query" => serde_json::json!({
+                    "accountId": account_id,
+                    "queryState": "email-query",
+                    "canCalculateChanges": false,
+                    "position": 0,
+                    "ids": self.stagings,
+                    "total": self.stagings.len()
+                }),
+                "EmailSubmission/query"
+                    if self.stagings.iter().any(|id| {
+                        args["filter"]["conditions"][0]["emailIds"][0] == serde_json::json!(id)
+                    }) =>
+                {
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "queryState": "submission-query",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "ids": if self.staging_sent { vec!["staged-submission"] } else { Vec::new() }
+                    })
+                }
                 "EmailSubmission/query" => {
                     let mut result = serde_json::json!({
                         "accountId": account_id,
@@ -3592,6 +3619,12 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                             serde_json::json!([{"email": "identity@example.test"}]);
                                         email["to"] =
                                             serde_json::json!([{"email": "rcpt@example.test"}]);
+                                    }
+                                    if args["properties"].as_array().is_some_and(|names| {
+                                        names.iter().any(|name| name == "blobId")
+                                    }) {
+                                        email["blobId"] = serde_json::json!("draft-blob");
+                                        email["mailboxIds"] = serde_json::json!({"drafts": true});
                                     }
                                     if let Some(keywords) = &self.draft_keywords
                                         && args["properties"].as_array().is_some_and(|names| {
@@ -3956,7 +3989,15 @@ impl crate::test_wire::ServerDouble for SendTransport {
             .to_string(),
         ))
     }
+
+    /// The stored draft's message, for a restamped send.
+    fn download(&self, _url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        Ok(bytes::Bytes::from_static(STORED_DRAFT))
+    }
 }
+
+/// The message the send double's draft holds, dated long before it is sent.
+const STORED_DRAFT: &[u8] = b"From: identity@example.test\r\nTo: rcpt@example.test\r\nDate: Mon, 1 Jan 2001 00:00:00 +0000\r\nMessage-ID: <draft@example.test>\r\nSubject: s\r\n\r\nbody\r\n";
 
 fn send_account(transport: SendTransport) -> MailAccount {
     let mut session = serde_json::to_value(search_session()).expect("session serializes");
@@ -4530,6 +4571,7 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
         transport.method_sequence(),
         [
             "EmailSubmission/get",
+            "Email/query",
             "Email/get",
             "EmailSubmission/query",
             "Identity/get",
@@ -4614,6 +4656,7 @@ async fn submission_regression_immediate_draft_uses_identity_and_implicit_state(
         transport.method_sequence(),
         vec![
             "EmailSubmission/get",
+            "Email/query",
             "Email/get",
             "EmailSubmission/query",
             "Identity/get",
@@ -4673,7 +4716,7 @@ async fn submission_regression_draft_preflight_refuses_stale_or_missing_email() 
         );
         assert_eq!(
             transport.method_sequence(),
-            ["EmailSubmission/get", "Email/get"]
+            ["EmailSubmission/get", "Email/query", "Email/get"]
         );
     }
 }
@@ -5420,6 +5463,7 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
         transport.method_sequence(),
         vec![
             "EmailSubmission/get",
+            "Email/query",
             "Email/get",
             "EmailSubmission/query",
             "Identity/get",
@@ -5971,7 +6015,12 @@ async fn draft_send_refuses_a_draft_already_submitted() {
     );
     assert_eq!(
         transport.method_sequence(),
-        ["EmailSubmission/get", "Email/get", "EmailSubmission/query"]
+        [
+            "EmailSubmission/get",
+            "Email/query",
+            "Email/get",
+            "EmailSubmission/query"
+        ]
     );
 }
 
@@ -5988,6 +6037,195 @@ async fn draft_send_against(
         0,
     )
     .await
+}
+
+async fn draft_send_stamped(
+    transport: &SendTransport,
+    origination: Option<SystemTime>,
+) -> Result<bifrost_types::SendReceipt, AccountError> {
+    draft_send_at(
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle(pq("email-old")),
+        None,
+        None,
+        origination,
+        0,
+    )
+    .await
+}
+
+/// 2023-11-14 22:13:20 UTC, the moment the user pressed Send.
+fn pressed_send() -> SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+}
+
+/// An origination instant sends a staging Email restamped with it, imported
+/// and submitted in one request, the import guarded by the state the draft
+/// was proved live at, the submission referencing the import; once accepted,
+/// the draft is retired.
+#[tokio::test]
+async fn a_draft_sent_with_an_origination_instant_goes_out_restamped() {
+    let transport = SendTransport::new(false, false, false, false);
+    let receipt = draft_send_stamped(&transport, Some(pressed_send()))
+        .await
+        .expect("the restamped draft is sent");
+
+    let uploaded = String::from_utf8(transport.uploads()[0].clone()).unwrap();
+    assert!(
+        uploaded.contains("Date: Tue, 14 Nov 2023 22:13:20 +0000"),
+        "{uploaded}"
+    );
+    assert!(
+        !uploaded.contains("2001"),
+        "the stored Date is gone: {uploaded}"
+    );
+    assert!(
+        !uploaded.contains("draft@example.test"),
+        "a fresh Message-ID: {uploaded}"
+    );
+    assert!(uploaded.ends_with("\r\n\r\nbody\r\n"), "{uploaded}");
+
+    let request = transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|calls| calls.iter().any(|call| call[0] == "Email/import"))
+        .cloned()
+        .expect("an import request");
+    let methods = request
+        .iter()
+        .map(|call| call[0].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(methods, ["Email/import", "EmailSubmission/set"]);
+    let import = &request[0][1];
+    assert_eq!(import["ifInState"], "email-state");
+    let staged = import["emails"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let keywords = staged["keywords"].as_object().unwrap();
+    let link = super::staged_send::staging_keyword(&EmailId::new("email-old"));
+    assert!(keywords.contains_key(link.as_str()), "{keywords:?}");
+    assert!(
+        !keywords.keys().any(|k| k.eq_ignore_ascii_case("$draft")),
+        "a staging Email is outside the draft lifecycle"
+    );
+    let submit = &request[1][1];
+    assert_eq!(submit["ifInState"], "submission-state");
+    assert_eq!(submit["create"]["submit0"]["emailId"], "#i0");
+
+    let retired = transport
+        .calls("Email/set")
+        .into_iter()
+        .filter(|call| call["destroy"] == serde_json::json!(["email-old"]))
+        .collect::<Vec<_>>();
+    assert_eq!(retired.len(), 1, "the draft is retired once");
+    assert_eq!(retired[0]["ifInState"], "email-state");
+    assert!(receipt.draft_discard.is_none());
+    assert!(matches!(
+        &receipt.id,
+        bifrost_types::SubmissionRef::Message(id) if id.0 == pq("email-created")
+    ));
+}
+
+/// Without an instant the stored Email is submitted as it stands: no
+/// download, no import, no retirement.
+#[tokio::test]
+async fn a_draft_sent_without_an_instant_submits_the_stored_email() {
+    let transport = SendTransport::new(false, false, false, false);
+    draft_send_stamped(&transport, None)
+        .await
+        .expect("the draft is sent");
+    assert!(transport.uploads().is_empty());
+    assert!(transport.calls("Email/import").is_empty());
+    assert_eq!(
+        transport.calls("EmailSubmission/set")[0]["create"]["submit0"]["emailId"],
+        "email-old"
+    );
+}
+
+/// A refused submission of a staging Email removes it: only this request
+/// could have submitted it.
+#[tokio::test]
+async fn a_refused_restamped_send_removes_its_staging_email() {
+    let transport = SendTransport::new(true, false, false, false);
+    draft_send_stamped(&transport, Some(pressed_send()))
+        .await
+        .expect_err("the relay refused the recipients");
+    let destroys = transport
+        .calls("Email/set")
+        .into_iter()
+        .filter(|call| call["destroy"].is_array())
+        .collect::<Vec<_>>();
+    assert_eq!(destroys.len(), 1);
+    assert_eq!(destroys[0]["destroy"], serde_json::json!(["email-created"]));
+    assert_eq!(destroys[0]["ifInState"], "email-imported-state");
+}
+
+/// A submitted staging Email is this draft's send, already accepted (a lost
+/// answer, a caller that died before recording it, a rival call that won):
+/// the call completes it, retiring the draft, and never submits again.
+#[tokio::test]
+async fn a_draft_whose_staging_email_was_submitted_completes_without_sending_again() {
+    for origination in [None, Some(pressed_send())] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.stagings = vec!["email-staged"];
+        transport.staging_sent = true;
+        let receipt = draft_send_stamped(&transport, origination)
+            .await
+            .expect("the earlier send is reported");
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+        assert!(transport.calls("Email/import").is_empty());
+        assert!(matches!(
+            &receipt.id,
+            bifrost_types::SubmissionRef::Message(id) if id.0 == pq("email-staged")
+        ));
+        assert!(
+            transport
+                .calls("Email/set")
+                .iter()
+                .any(|call| call["destroy"] == serde_json::json!(["email-old"])),
+            "the leftover draft is retired"
+        );
+    }
+}
+
+/// An unsubmitted staging Email belongs to a request that will never submit
+/// it again (or is still in flight); `draft_send` does not reuse it.
+#[tokio::test]
+async fn an_unsubmitted_staging_email_is_never_reused() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.stagings = vec!["email-staged"];
+    draft_send_stamped(&transport, Some(pressed_send()))
+        .await
+        .expect("sent with its own staging Email");
+    assert_eq!(
+        transport.calls("EmailSubmission/set")[0]["create"]["submit0"]["emailId"],
+        "#i0"
+    );
+}
+
+/// An out-of-range instant is refused before any wire contact, as every
+/// provider refuses one RFC 5322 cannot write.
+#[tokio::test]
+async fn a_draft_send_refuses_an_out_of_range_instant_before_any_wire_contact() {
+    let transport = SendTransport::new(false, false, false, false);
+    let error = draft_send_stamped(
+        &transport,
+        Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(3_000_000_000)),
+    )
+    .await
+    .expect_err("an 1874 instant is out of range");
+    assert!(matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::Request(_)
+    ));
+    assert!(transport.method_sequence().is_empty());
 }
 
 /// Two sends of one draft: the other caller's submission lands between this

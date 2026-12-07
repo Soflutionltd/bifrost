@@ -10,6 +10,7 @@ mod message;
 mod scheduled;
 mod search;
 mod settings;
+mod staged_send;
 mod submission;
 
 pub(crate) use containers::{
@@ -29,7 +30,7 @@ pub(crate) use settings::{
 };
 pub(crate) use submission::ForeignSubmission;
 pub(crate) use submission::{
-    cancel_scheduled_send, draft_send, reschedule_send, send_message, send_raw_message,
+    cancel_scheduled_send, draft_send_at, reschedule_send, send_message, send_raw_message,
 };
 
 type MailAccount = super::registry::Slot;

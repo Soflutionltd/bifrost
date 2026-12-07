@@ -37,6 +37,10 @@ struct DraftServer {
     contradict: bool,
     /// The id the server gives the replacement.
     created_id: &'static str,
+    /// Staging Emails a restamped send linked to the draft.
+    stagings: Vec<&'static str>,
+    /// Whether a submission names those staging Emails.
+    staging_sent: bool,
 }
 
 impl DraftServer {
@@ -53,6 +57,8 @@ impl DraftServer {
             survives: true,
             contradict: false,
             created_id: "d2",
+            stagings: Vec::new(),
+            staging_sent: false,
         }
     }
 
@@ -144,9 +150,22 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     "list": [{"id": "identity-selected", "name": "Sender",
                         "email": "selected@example.test"}]
                 }, call[2]]),
-                "EmailSubmission/query" => json!([method, {
-                    "accountId": "primary", "queryState": "q1", "canCalculateChanges": false,
-                    "position": 0, "ids": if self.pending { json!(["sub1"]) } else { json!([]) }
+                "EmailSubmission/query" => {
+                    let named = &args["filter"]["conditions"][0]["emailIds"][0];
+                    let staged = self.stagings.iter().any(|id| named == &json!(id));
+                    let found = if staged {
+                        self.staging_sent
+                    } else {
+                        self.pending
+                    };
+                    json!([method, {
+                        "accountId": "primary", "queryState": "q1", "canCalculateChanges": false,
+                        "position": 0, "ids": if found { json!(["sub1"]) } else { json!([]) }
+                    }, call[2]])
+                }
+                "Email/query" => json!([method, {
+                    "accountId": "primary", "queryState": "eq1", "canCalculateChanges": false,
+                    "position": 0, "ids": self.stagings, "total": self.stagings.len()
                 }, call[2]]),
                 "Email/get" if args["properties"] == json!(["id"]) => {
                     let found = self.survives;
@@ -173,7 +192,7 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     "forbidden" => json!([method, {"accountId": "primary", "oldState": "s2",
                         "newState": "s2", "notDestroyed": {"d1": {"type": "forbidden"}}}, call[2]]),
                     _ => json!([method, {"accountId": "primary", "oldState": "s2",
-                        "newState": "s3", "destroyed": ["d1"]}, call[2]]),
+                        "newState": "s3", "destroyed": args["destroy"]}, call[2]]),
                 },
                 other => panic!("unexpected method {other}"),
             };
@@ -298,6 +317,7 @@ async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
         [
             "Email/get",
             "EmailSubmission/query",
+            "Email/query",
             "Email/import",
             "Email/set"
         ]
@@ -435,11 +455,55 @@ async fn discard_destroys_only_a_draft_and_guards_the_destroy() {
     discard(&server).await.unwrap();
     assert_eq!(
         server.methods(),
-        ["Email/get", "EmailSubmission/query", "Email/set"]
+        [
+            "Email/get",
+            "EmailSubmission/query",
+            "Email/query",
+            "Email/set"
+        ]
     );
     let destroy = &server.args("Email/set")[0];
     assert_eq!(destroy["ifInState"], "s1");
     assert_eq!(destroy["destroy"], json!(["d1"]));
+}
+
+/// A draft whose restamped send went out is the leftover that send failed to
+/// retire: a discard removes it, an edit refuses it.
+#[tokio::test]
+async fn a_draft_whose_staging_email_was_sent_is_discarded_but_not_edited() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    server.staging_sent = true;
+    discard(&server).await.unwrap();
+    let destroys = server.args("Email/set");
+    assert_eq!(destroys.len(), 1);
+    assert_eq!(destroys[0]["destroy"], json!(["d1"]));
+
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    server.staging_sent = true;
+    let error = update(&server, subject_only()).await.unwrap_err();
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(UnsupportedReason::RequestShape)
+    );
+    assert!(server.args("Email/import").is_empty());
+    assert!(server.args("Email/set").is_empty());
+}
+
+/// An unsubmitted staging Email is removed before the draft is touched,
+/// guarded by the state the draft was read at, so an import the sweep did
+/// not see fails the door's own guarded write.
+#[tokio::test]
+async fn a_discard_removes_an_unsubmitted_staging_email_first_under_its_read_state() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    discard(&server).await.unwrap();
+    let destroys = server.args("Email/set");
+    assert_eq!(destroys.len(), 2);
+    assert_eq!(destroys[0]["destroy"], json!(["st1"]));
+    assert_eq!(destroys[0]["ifInState"], "s1");
+    assert_eq!(destroys[1]["destroy"], json!(["d1"]));
 }
 
 /// A state that moved between the read and the destroy re-runs the whole
@@ -487,7 +551,10 @@ async fn an_empty_patch_proves_the_draft_editable_and_writes_nothing() {
     let updated = update(&server, DraftPatch::default()).await.unwrap();
     assert_eq!(updated.draft.id(), Some(&handle("d1")));
     assert!(matches!(updated.original, OriginalDraft::EditedInPlace));
-    assert_eq!(server.methods(), ["Email/get", "EmailSubmission/query"]);
+    assert_eq!(
+        server.methods(),
+        ["Email/get", "EmailSubmission/query", "Email/query"]
+    );
 
     let mut stored = stored_header_only();
     stored["keywords"] = json!({"$seen": true});
@@ -530,9 +597,11 @@ async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
         [
             "Email/get",
             "EmailSubmission/query",
+            "Email/query",
             "Email/import",
             "Email/get",
             "EmailSubmission/query",
+            "Email/query",
             "Email/import",
             "Email/set"
         ]
