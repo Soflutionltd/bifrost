@@ -567,6 +567,8 @@ fn period_runs_forwards(period: &Period, clock: &SeriesClock) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DateWriteRefusal {
+    /// A period supplied for EXDATE, which only accepts occurrence keys.
+    ExdatePeriod,
     /// A period that does not run forwards.
     BackwardsPeriod,
     /// The key is on a clock the written start's clock cannot be converted
@@ -586,6 +588,7 @@ impl DateWriteRefusal {
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
+            Self::ExdatePeriod => "is a period, which EXDATE cannot carry",
             Self::BackwardsPeriod => "is a period that does not run forwards",
             Self::Unconvertible => "cannot be converted to the clock the event start is written in",
             Self::FractionalSecond => "has a fractional second, which iCalendar cannot carry",
@@ -629,8 +632,9 @@ pub fn write_key(
 }
 
 /// The content lines for an `rdate` or `exdate` list, one value per line,
-/// converted as [`write_key`] does. A period's nominal duration is carried as
-/// written on the same clock, and as the end it lands on otherwise.
+/// converted as [`write_key`] does. Only RDATE accepts periods. A period's
+/// nominal duration is carried as written on the same clock, and as the end
+/// it lands on otherwise.
 pub fn write_lines(
     property: DateProperty,
     values: &[RecurrenceDate],
@@ -643,6 +647,11 @@ pub fn write_lines(
         .iter()
         .map(|value| match value {
             RecurrenceDate::Occurrence(key) => write_key(name, *key, keys, wire),
+            // Reject a value that a reader would discard and leave the
+            // excluded meeting visible after sync.
+            RecurrenceDate::Period(_) if property == DateProperty::Exdate => {
+                Err(DateWriteRefusal::ExdatePeriod)
+            }
             RecurrenceDate::Period(period) => {
                 if !period_runs_forwards(period, keys) {
                     return Err(DateWriteRefusal::BackwardsPeriod);
@@ -1285,6 +1294,22 @@ mod tests {
         assert_eq!(
             write_lines(DateProperty::Rdate, &backwards, &oslo, &oslo),
             Err(DateWriteRefusal::BackwardsPeriod)
+        );
+    }
+
+    #[test]
+    fn write_lines_refuses_exdate_period() {
+        let clock = SeriesClock::floating();
+        let values = [
+            key("2026-04-20T09:00:00").into(),
+            RecurrenceDate::Period(Period {
+                start: "2026-05-01T09:00:00".parse().unwrap(),
+                end: PeriodEnd::Duration(RfcDuration::parse("PT1H").unwrap()),
+            }),
+        ];
+        assert_eq!(
+            write_lines(DateProperty::Exdate, &values, &clock, &clock),
+            Err(DateWriteRefusal::ExdatePeriod)
         );
     }
 

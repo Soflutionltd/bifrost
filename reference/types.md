@@ -1182,7 +1182,10 @@ carried as its end otherwise. The writers convert from the clock the caller's
 start names to the clock the provider writes the start in
 (`SeriesClock::rekey`), which differs only for a zoneless explicit-offset
 start that a provider writes in UTC, and spell the result with `TZID=`, a `Z`,
-or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs. The RRULE text cannot be
+or `VALUE=DATE` / `VALUE=PERIOD` as that clock needs. Only RDATE accepts
+periods. The shared writer refuses an EXDATE period because a reader would
+discard it, leaving the excluded meeting visible after sync.
+The RRULE text cannot be
 rekeyed that way (`BYDAY=MO` from Monday `00:30+01:00`, written beside Sunday
 `23:30Z`, would generate Monday nights), so the writers refuse, as
 `Unsupported`, a rule `rule_survives_rekey` does not PROVE expands alike on the
