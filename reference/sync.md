@@ -1056,8 +1056,7 @@ Every other writer wait made under the reopen lock is deliberately awaited
 inline under the current settlement contracts: `run_establish`'s requests
 for the scoped repairs and discovery revalidation, the scoped
 repairs' own reads and resets, schema recovery's account reset,
-`handle_deletion`'s two-lane reset, and the cutover's topology and
-vanished-scope requests. For a provider deletion's in-place
+and `handle_deletion`'s two-lane reset. For a provider deletion's in-place
 topology cut (`commit_topology_cut`), an over-budget prepare leaves the cut
 uncommitted and defers the discovery batch to the capacity recheck, paced
 from the failure. An over-budget activation keeps the committed topology and
@@ -1103,9 +1102,21 @@ retirement (ingress retired the scope in memory first) and what it guards
 needs the stalled writer, so queueing it behind the listener is not visible.
 A `restart_account` dispatch holds the listener through its retry budget and
 then pauses with operator attention, which is the retry-then-error a user
-expects. What remains visible is tracked as separate defects: a committed
-reconnect whose tail stalls does not answer its caller although `Replaced` is
-published.
+expects.
+
+At replacement cutover the engine transfers the commit verdict, retirement of
+the old connection, and the remaining resets to a task in the same poll as the
+swap. It holds the reopen lock and the activity registration through
+settlement. Public reconnect answers after the bounded commit and retirement
+handoffs, bounded topology activation, and deferred-walk handoff. A user whose
+mail is already connected to the replacement expects that reconnect to answer
+even when durable cleanup stalls. Activation reconciles the evidence installed
+when the writer processes it and moves no fence. The reopen listener waits for
+the full tail while the attachment runs. Caller cancellation leaves the task
+running. Detach seals reset admission and gives requests already sent the
+writer-drain budget. The task drops its strong sender before awaiting each
+reset reply, and channel loss ends the loop. The reopen-lock phase then orders
+the close against the retiring task as usual.
 
 The provider steps a reopen waits on under the lock are bounded, each by its own
 `reopen_step_timeout` (default two minutes): the replacement's

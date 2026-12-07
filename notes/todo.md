@@ -66,50 +66,18 @@ Re-verify each item against the code as usual.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **A lost ingress retirement is not rediscovered.** Process exit before an
-  ingress retirement is durable is an accepted limit of the current lifecycle
-  feed (documented at `SyncControl::retire_at_ingress` and in
-  `reference/sync.md`). The recoverable residue: a recreated scope with a
-  reused id resumes from the deleted scope's orphaned rows (closable by
-  validating scope identity on resume where the provider exposes a reliable
-  one), and a lost classified restart is decided again only if the provider
-  rejects the old row again (closable only by a replayable lifecycle feed
-  whose durable position advances after the effect is durable).
-- **`park_inner` merges obligations without merging their bindings.**
-  `DeferredScopeRepairs::park_inner` (`crates/sync/src/engine/recovery/parked.rs`)
-  keeps a pending same-epoch, current-generation `Restart` when an incoming
-  `Run` park arrives, so an unbound incoming obligation (a pause-declined or
-  clear-yielded `ScopeCreated`) is absorbed into a generation-bound entry and a
-  reattach whose discovery omits the scope unproven drops it. The reverse
-  order loses the binding too: an incoming bound park replaces an unbound
-  `Restart` because `keeps_restart` only protects entries stamped with the
-  installed generation. Keeping the restart kind and keeping the longer-lived
-  binding are independent decisions the merge conflates. Filed by the ONESHOT
-  pass (spar finding, not reproduced).
-- **A cursorless establishment's first deferral binds it to the current
-  incarnation.** Capacity, reader, hold and store-retry parks
-  (`defer_or_park`, `park_for_reader`, `park_for_retry`, `owe_purge`) all
-  stamp the current generation, so an obligation that began unbound (a
-  provider `ScopeCreated`, a lifecycle return) is dropped by a reattach whose
-  discovery omits the folder without proving it deleted. Pre-existing for
-  every cursorless establishment and accepted as the engine's ownership rule
-  today (the replacement's discovery owns the scope); carrying unbound
-  provenance through every re-park would change it. Filed by the ONESHOT
-  pass as a proposal.
-- **A schema replay's `establish_owed` does not yield to a same-epoch park.**
-  `establish_owed` (`crates/sync/src/engine/recovery/schema.rs`) attempts
-  every cursorless scope in its map even when a current park already owns
-  the scope at that epoch, repeating the attempt or replacing an unbound park
-  with a generation-bound one. Filed by the ONESHOT pass (spar finding, not
-  reproduced).
-- **An `EstablishIfAbsent` `Restart` queued before a schema clear resets
-  after it.** The clear revokes the `ParkedRepair` wakes it takes, but a
-  plain `EstablishIfAbsent` from the deferred inventory worker carries no
-  revision or clear era, so one queued behind the `SchemaReset` wake runs
-  `establish_if_absent` after the commit and resets a scope the clear left
-  cursorless (a spare reset and walk, or progress discarded if the clear's
-  own park walked first). Filed by the ONESHOT pass (spar finding, not
-  reproduced).
+- **A DAV server with counter sync tokens may resume a recreated collection
+  from its orphaned row.** A lost ingress retirement leaves the deleted
+  scope's row; IMAP (UIDVALIDITY) and the never-reusing id providers reject
+  or never meet it (`SyncControl::retire_at_ingress`), and a DAV server is
+  meant to reject a token it did not issue for the collection (RFC 6578). A
+  server whose tokens are a per-collection counter restarted by a recreate
+  (suspected of SabreDAV-family servers, not verified) may instead answer an
+  old token newer than its own with an empty change set, so the recreated
+  calendar or address book would sync nothing until its counter passes the
+  old one. Needs a live check against such a server; a fix would compare the
+  collection's current `DAV:sync-token` to the cursor's on resume where the
+  server's tokens are known to be ordered.
 
 ## 2. Blocked on a live probe
 
@@ -132,6 +100,19 @@ Nothing hermetic can settle these.
   - Is a shared-mailbox key accepted for REST mail also accepted by
     `/users/{key}/translateExchangeIds`?
   - Concurrent category-edit conflict behaviour under `NeverOverwrite`.
+
+- **EWS public folders: does `FindItem` page on the internet article
+  number?** A dense window (1,000+ rows of one segment stamped within one
+  second, as bulk imports and migrations do) is read on
+  `PR_INTERNET_ARTICLE_NUMBER` (`0x0E23`, `window_walk` in
+  `crates/graph/src/account/public_folder.rs`). On a live public folder,
+  including a bulk-imported one: does every item carry it, unique within the
+  folder and fixed while the item stays; does `FindItem` project it as an
+  `Integer` extended property, sort on it and restrict on it with
+  `IsGreaterThanOrEqualTo` and `Exists`; and does a negated `>=` on a sort
+  time complement the same `>=` exactly? A no anywhere leaves a dense window
+  at the crate's limit (fail-safe, not a skip), and the walk then needs
+  another unique key.
 
 - **EWS: does an occurrence's `ChangeKey` equal its recurring master's?**
   Microsoft's `RecurringMasterItemId` page says a master and a single
@@ -159,6 +140,20 @@ Nothing hermetic can settle these.
   is a select-narrowing retry after the first 403 (narrow all properties
   outside the basic set and re-issue), NOT dropping them from the query, which
   would give every tenant the degraded projection.
+- **Graph EWS public-folder keyset walk: unverified server assumptions.**
+  Repair, establishment and the full scan of a public mail folder now read by
+  keyset (`keyset_walk`, reference/graph.md "EWS public-folder rebaseline"),
+  resting on: every item carries `DateTimeCreated`; neither
+  `DateTimeReceived` nor `DateTimeCreated` changes while a row stays in the
+  folder, and a row never gains or loses `DateTimeReceived`; an ascending
+  sort with a `>=` restriction on either is consistent across queries within
+  the one-second step-back (no rendering that rounds up by more); a
+  cross-folder move gives the item a new `ItemId`. Probe each on a live
+  Exchange Online and on-premises public folder. The older fence idea
+  (`PidTagLocalCommitTimeMax` plus `PidTagDeletedCountTotal` via
+  ExtendedFieldURI on GetFolder, equal before and after a walk) would let a
+  repair claim one state; whether EWS returns them on a public folder and
+  whether equality certifies an unchanged mail projection are also unprobed.
 - **Graph event delta without `$select` may not return `changeKey`.** Event
   inventory and changes pages no longer send `$select` (Graph documents it as
   unsupported on event delta) and receive Graph's default delta property set.
@@ -230,22 +225,6 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **A CalDAV series under a tz-database name redefined with an
-  offset-changing definition is read and copied on the tz database's
-  rules.** A constant redefinition now reads back as its offset
-  (`resource_local_offset`). An offset-changing one (a stale pre-2007
-  `America/New_York` block) keeps the label, so the consumer's expansion and
-  a copy place occurrences where the definitions disagree on the tz
-  database's clock, not the server's. Candidate: mark the recurrence
-  `incomplete` when the definitions disagree over the series' envelope (rule
-  `UNTIL`, RDATEs and period ends included; anchor compared in wall-clock
-  terms so a fold at the start is not missed). Blocker found in the
-  CALDAVTZ spar: this crate's own `vtimezone_component` writes a finite
-  transition table (about a century), so an honest full-range comparison
-  marks every open-ended series bifrost created, and the new bit can trip
-  `define_written_zones`' before/after projection comparison; a short cap
-  hides the defect instead. A fix decides what the writer guarantees over
-  a named-zone series' life first.
 
 ### Error model and published surface
 
@@ -276,112 +255,8 @@ by the yardstick, then build.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **A JMAP cancel cannot say "cancelled, draft restoration unconfirmed".**
-  The JMAP side is built: `cancel_held`
-  (`crates/jmap/src/sync/pim/submission.rs`) classifies the restore riding
-  on the cancel into `held_send::Restore` (restored, gone, refused,
-  unconfirmed, or no restore attached), and `cancel_scheduled_send` drops
-  it. Residue: a cancel receipt on the `Account` trait carrying that state,
-  threaded through `SyncEngine::cancel_scheduled_send`
-  (`crates/sync/src/engine/passthrough.rs`) and every implementer and test
-  double; `Ok` stays tied to the proven withdrawal.
-- **A JMAP filed cancel's return to Drafts is not crash durable.**
-  `cancel_held` (`crates/jmap/src/sync/pim/submission.rs`) restores a filed
-  Email by a separate exact-state write after the confirmed withdrawal
-  (`filed_send::settle`), so a crash between the two leaves the cancelled
-  message in Sent with no marker recovery can find. Closing it needs a
-  durable cancel intent written before the withdrawal that takes part in the
-  same claim-ownership rules as the reschedule's (`filed_send` module doc).
-  Filed by JMAPFILED (spar finding).
-- **A JMAP reschedule claim whose outcome is unknowable locks the message
-  against the generic doors indefinitely.** A filed Email left with a
-  dispatching marker (a lost create answer whose implicit cleanup also
-  failed, or a crash between claim and create), or with a withdrawing
-  marker whose original submission the provider purged, is refused by
-  move, destroy and the draft doors forever, since a dispatch may have gone
-  out and no clock may release it. A crash between the pre-cancel claim and
-  the cancel also blocks rescheduling (not cancelling) that send until the
-  original resolves. Needs an explicit user-visible abandonment door (or a
-  `prepared` phase recovery may take over), decided by the yardstick.
-  Filed by JMAPFILED (spar finding).
-- **JMAP plan derivation has no non-gating role for an unproven staging
-  create beside a refused send.** `failed_submission`
-  (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
-  contradicted or undecodable Email create beside a proven submission refusal
-  only as a support-only diagnostic, because `PartialCommit` plan derivation
-  (`crates/types/src/error/partial.rs`) gates replay on every uncertain,
-  effect-bearing sibling with a Reconcile recovery before it reads
-  `StepReplay`, which would turn a retryable refusal into a wait on a target
-  nobody can name. Recording it properly needs an explicit residual role for
-  auxiliary uncertain steps, and the committed-step loop only feeds
-  `Blocking` steps into the plan, so an uncompensated `Repeatable` create
-  (the unidentified one now recorded) never reaches `plan.residual` either.
-  Needs the error-model owner.
 
 ### Engine behaviour
-
-- **A public folder that loses continuity after the account demand cleared
-  gets no repair.** Once the account rebaseline demand is settled, a later
-  `Account::cursor_continuity_lost` verdict on a public folder re-raises
-  nothing (by design: the demand was a finite sweep, pinned by
-  `a_loss_after_the_parent_cleared_leaves_it_settled`). But the loss is real
-  for live sync: an over-cap poll can drop the tracked id of a message the
-  consumer holds, and its later deletion then goes unreported; shrinking
-  below the cap cannot rebuild the id. Whether a loss owes its own scope
-  repair outside an account demand is a live-sync policy question, and the
-  answer must not depend on store latency (a loss landing during the
-  clearing write behaves as a post-clear one). Found by the REBASERES2 link 2
-  spar (01a25057-95f1-7153-a0b1-eaab8b436f3f).
-
-- **An EWS public-folder certificate cannot see a read toggle the consumer
-  hydrated inside.** A hydration that returns an intermediate read state,
-  reverted before the next scan under an unchanged ChangeKey, leaves the
-  cursor baseline and the listing equal, so a certifying cycle announces
-  nothing while the consumer shows the intermediate state. The certificate
-  is now documented as covering the scan-based reconciliation only
-  (`reduce_public_folder_poll` doc, reference/graph.md certification text).
-  Closes for this case if the live-verification entry shows EWS moves the
-  ChangeKey on per-user read state across a read/unread round trip, in both
-  the listing and the flag read-back. Otherwise it needs a consumer apply
-  fence: the consumer acknowledging which observation it applied, tied to
-  the checkpoint, with older hydration and write results fenced out; that
-  is a bifrost-types / bifrost-sync contract change. Rejected in Graph: an
-  account-side hydration ledger (records fetches, not application; a
-  dropped stream or reordered result defeats it) and re-announcing every
-  observed item at each certifying scan (a full-folder refresh every scan
-  interval). A narrower mitigation, forcing a refresh only for ids whose
-  hydrated state differed from the baseline, was judged a mitigation, not
-  a proof. Found by the PROBEKEPT spar; settled by the PFFLAGS spar
-  (01a250b7-820a-78f1-9684-1b8b42f8d969).
-
-- **Graph EWS public-folder repair refuses every folder over 1,000 items.**
-  `fetch_rebaseline_items` needs one exhausted FindItem response, now asked
-  at Exchange's 1,000-row default limit, because a repair must list the
-  membership at one state and no multi-request read proves that (offset reads
-  shift; the live keyset walk misses rows moved in behind its frontier; point
-  reads cannot find unlisted ids). Lifting it needs a folder-wide fence read
-  before and after an ordinary walk. Candidates from MS-OXCFXICS,
-  `PidTagLocalCommitTimeMax` plus `PidTagDeletedCountTotal` via EWS
-  ExtendedFieldURI on GetFolder, are unverified: nothing documents that their
-  equality certifies an unchanged mail projection on a public folder, or that
-  EWS returns them there. Needs a live Exchange probe before it can be built.
-
-- **A backfill after a fresh baseline can materialize a created-and-deleted
-  object.** With no repair running, an ordinary inventory walk that lists X
-  after a change cursor R was installed, where X is created after R and
-  deleted before the first live observation, gives the consumer X while a
-  snapshot diff from R never mentions it. The general inventory/live race;
-  explicitly not closed by the rebaseline observation gate (same spar).
-
-- **A live delivery gap is lost if the process ends before the writer
-  records it.** `cursor::delivery_gap` keeps detected gaps in memory until
-  the repair worker (woken at once), the next change row of the scope, or the
-  detach drain writes the demand; a crash in between loses it, even with no
-  later acknowledgement (a snapshot-diff provider then never re-reports the
-  deletion). Closing it needs a durable exposure marker armed before live
-  data is sent, amortized over an epoch so it does not cost a store write per
-  batch. Documented as a limit in `reference/sync.md` ("Live delivery
-  gaps"). (LIVEGAP spar 01a250e0-3d4f-7820-9fc2-7a790799fd32.)
 
 - **A cursorless scope can hold a bounded push slot a healthy sibling
   wanted, and push re-admission has no trigger for scopes that gain a cursor,
@@ -399,43 +274,8 @@ by the yardstick, then build.
   Withdrawing cursorless scopes from the asks becomes safe once every
   establishment path that installs a live cursor wakes re-admission; that
   hook (and a definitive-refusal eligibility rule) is the remaining work.
-- **A queued push, deferred-walk or campaign `DisableScope` can still
-  quarantine a cursor restored since.** Poll and push-reconciler drives now stamp
-  `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
-  directives are fenced; three producers are not. (1) The push lane
-  (`crates/sync/src/push/supervisor.rs`) has no unit-attempt identity, and
-  sampling at receipt is too late: IMAP's NOTIFY path validates a batch of
-  refusals and yields them one at a time, so a restore between two yields
-  would hand the second refusal the replacement's identity. Declining a stale
-  push refusal is also not enough by itself: the provider-side exclusion
-  stays (IMAP `push_restore_scope` clears only a withdrawn folder), so the
-  cursor survives with the folder silently out of push. A fix needs the
-  provider to attribute the unit outcome to the subscription attempt, plus a
-  rule for that exclusion's lifetime. (2) The deferred inventory worker
-  carries scope and epoch only (`RecoveryContext::attributed`); a cursorless
-  attribution cannot be validated under the reopen lock because a walk
-  installs under the establishment owner, and "cursorless at epoch E" has an
-  ABA (install, then a restart that deletes and parks) that only the delete
-  generation could fence. (3) Campaign and read-back directives stay
-  account-stamped: a campaign acts on object ids and learns the scope only by
-  classifying the outcome, so it never drove the named cursor, and a registry
-  snapshot at admission would decline a revocation observed against a cursor
-  restored after admission (the reason is at the stamp in
-  `crates/sync/src/engine/bulk.rs`). A queued campaign `ScopeRevoked`
-  (`DisableScope`) can therefore still quarantine a cursor restored since
-  within one generation; a fix needs the provider to attribute the outcome to
-  the folder state it acted on. Direct-call advice raises only `RestartScope`,
-  so it cannot quarantine, but a stale one can still reset a cursor restarted
-  since within one generation. The consumer's attributed push
-  (`InvalidationSink::push_attributed`) has the same limit: its stamp is the
-  account generation, not a scope identity.
 
 ### New capability
-
-- **Link webhook intake to coalesced push reconciliation.** Explore bounded
-  local tracing links from contributing webhook spans to a reconcile under
-  the attachment. The reconcile remains independent of consumer W3C header
-  propagation when multiple hints coalesce.
 
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
@@ -475,21 +315,6 @@ by the yardstick, then build.
   with provider close; cutting the engine's input stream alone cannot tell
   buffered, preflight and dispatched work apart (JMAP route buffers, Graph EWS
   per-item loop, IMAP multi-command groups such as expunge after `\Deleted`).
-
-- **No-UIDPLUS permanent delete can remove another client's `\Deleted`
-  message: owner question.** `expunge_uids_or_fall_back`
-  (`account/mutate.rs`) runs `UID SEARCH DELETED` then a mailbox-wide
-  `EXPUNGE`; a message another client marks `\Deleted` between the two goes
-  with ours. IMAP has no target-scoped expunge without UIDPLUS (RFC 4315's
-  clear-expunge-restore fallback still races, and a failure before the
-  restore changes other users' flags durably), so the race cannot be closed.
-  What now holds: a survivor probe reports a target another client
-  un-deleted as `ConcurrencyConflict`, a failed probe reports the removal
-  uncertain, and every plain EXPUNGE wakes the folder so the collateral
-  removal reaches sync. Residue is a capability ruling: keep best-effort
-  permanent delete on such servers (the user's message goes; a message its
-  owner already asked to be removed at the next expunge may go early), or
-  withdraw permanent delete there.
 
 ## 5. Low priority
 
@@ -538,52 +363,6 @@ Narrow edge cases, audits with no known defect, and design work.
   Closing this window requires ordering retirement durably against in-flight
   store writes. The caller's baseline epoch fences writes that have yet to
   enter the store.
-- **A reattach awaits the replacement's open with no bound and no shutdown
-  arm, and its discovery and membership read with no time bound.**
-  `open_replacement_admitted` (`crates/sync/src/engine/reattach/transaction.rs`)
-  awaits `ctx.factory.open` under the reopen guard. It cannot simply be
-  abandoned: the open would then run outside the lock that orders it against
-  `remove_account`'s `forget_account`, and a factory may record per-account
-  state while it opens (JMAP's refusal history), so a late open could
-  repopulate forgotten state, or a late cleanup forget a successor's. It needs
-  a factory contract first: an open that can be abandoned, or a publication
-  fenced against a forget. The discovery and membership read now end on
-  detach's shutdown token, but while the slot stays attached a provider that
-  never answers either still holds the serial reopen listener (and every
-  queued provider deletion and restart of the account). A time bound needs a
-  ruling on a preparation budget, which is how long the engine will block
-  other work rather than how long a healthy discovery takes, or preparation
-  moved outside the lock with a fenced publication. Not established whether
-  each provider's own transport timeouts already bound these calls.
-- **A stalled checkpoint store, through writer waits under the reopen lock,
-  holds work that needs no writer.** Per-request reply timeouts were refused
-  (the reasons are at `run_establish` in `crates/sync/src/engine/establish.rs`
-  and in `reference/sync.md` on writer waits under the lock; detach is already
-  bounded without them). What the inline waits still hold: (a)
-  `subscribe_push` / `unsubscribe_push` (`engine/mod.rs`), which take the lock
-  unbounded and make no writer request; (b) writer-free lifecycle work queued
-  behind the listener's current dispatch, such as a registered retirement's
-  local `handle_deletion` work (`engine/supervisor.rs`); (c) past a cutover,
-  the old account's push drain and close, which wait behind
-  `activate_topology` and the vanished-scope `reset_scope_for_disable` loop
-  (`reattach/transaction.rs`). Releasing the mutex while the dispatch still
-  waits inline frees only (a); (b) needs the dispatch to end or suspend with a
-  safe hand-off. Direction from the spar: pre-cutover work that waits off the
-  lock carries an attempt identity and revalidates incarnation, scope epochs
-  and subscription state before publication; post-cutover obligations transfer
-  to the writer while the old account retires independently, with the retired
-  scope's identity carried through `Disable`'s lane forget, both invalidation
-  passes and `carry_backfill_loss` (`engine/writer/reset.rs`) so it cannot act
-  on a successor. A bounded lock wait in the push controls alone is a valid
-  smaller step if it distinguishes a timeout before the lock from one after
-  provider deletes began.
-- **`record_proof` still scans within one bucket** (low, performance). Both
-  halves are indexed now (`ProofIndex` for discharge, the target index for
-  retention), but a target can still scan its whole bucket (same scope, same
-  coordinate kind, same UIDVALIDITY for UIDs), and
-  the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
-  targets. Fine while one scope holds few same-kind proofs; revisit if a
-  provider makes one bucket large.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
@@ -605,23 +384,6 @@ Narrow edge cases, audits with no known defect, and design work.
   blind 28-hour widening can turn a short query into a limit error. Needs
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
-
-- **No persistence contract for a `ChangeCursor` held outside the engine.**
-  bifrost#3 offered it as the alternative to the UID polling surface; the
-  surface landed instead. The cursor codec lives in bifrost-sync and nothing
-  documents how a direct `Account` consumer persists and migrates a cursor.
-  Design work, no consumer asking today.
-
-- **Barrier proof still needs an empty-partition carrier and a successor
-  identity rule.** A clean empty backfill partition has no final data page to
-  carry its terminal proof (`backfill/runner.rs`). Carry its exact verified
-  extent through an acknowledgement even when it emitted zero items, so a
-  released incident can clear before the completion gate permits a sentinel.
-  A fresh full-scope proof already covers older extents in that scope.
-  Partition proofs under a successor provider identity cannot join across
-  incomparable domains, such as UID ranges across UIDVALIDITY. Define what
-  evidence lets an exhaustive partitioned walk retire the old incident
-  while preserving proof ordering.
 
 ## Coverage gaps from the October 2026 hunt
 

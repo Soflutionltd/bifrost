@@ -898,10 +898,10 @@ pub enum RebaselineReason {
     /// while no numbered receiver was live. A later acknowledgement can
     /// commit past it, so only a sweep shows the consumer what it missed.
     DeliveryGap,
-}
-
     /// Ordinary backfill may expose objects absent from the live baseline.
     InventorySighting,
+}
+
 impl RebaselineDemand {
     pub(crate) fn new(target: RebaselineTarget, reason: RebaselineReason) -> Self {
         Self {
