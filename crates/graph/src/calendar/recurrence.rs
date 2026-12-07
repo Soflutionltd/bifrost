@@ -21,6 +21,7 @@ pub(crate) struct RuleProjection {
     pub(crate) exact: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
     project_graph_rule(recurrence).map(|projection| projection.rule)
 }
@@ -539,8 +540,33 @@ impl RecurrenceAnchor {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn rrule_echoes(
+    requested: &str,
+    stored: &GraphRecurrence,
+    anchor: Option<&RecurrenceAnchor>,
+) -> bool {
+    matches!(
+        match_stored_rule(requested, stored, anchor),
+        Ok(StoredRuleMatch::Echo)
+    )
+}
+
+/// How a requested rule stands against the series Graph holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StoredRuleMatch {
+    /// The rule the consumer reads: the recurrence is left out of the patch.
+    Echo,
+    /// The shown rule of an inexactly read series with only its end moved:
+    /// the stored recurrence is sent back with this inclusive `endDate`.
+    EndEdit(civil::Date),
+    /// Compile the request as the new series.
+    Replace,
+}
+
 /// Whether `requested` restates exactly the rule a consumer reads for
-/// `stored` ([`rrule_from_graph`]). Such an echo is not a replacement: the
+/// `stored` (the [`project_graph_rule`] rule), and if not, what it asks of
+/// it. Such an echo is not a replacement: the
 /// patch leaves the recurrence out and Graph keeps the series as it holds
 /// it, range start and interval phase included. Recompiling it would either
 /// re-anchor a series nobody asked to change or refuse it over a start the
@@ -554,19 +580,28 @@ impl RecurrenceAnchor {
 /// `UNTIL` where the consumer may have written a timed one. A timed `UNTIL`
 /// echoes the stored end when the write path's own cutoff rule
 /// (`timed_until_end`), judged against `anchor` (the fetched event start, the
-/// anchor a replacement would use) and the stored pattern, lands on exactly
+/// anchor a replacement would use) and the STORED pattern, lands on exactly
 /// the stored end date: the client re-sending the rule it wrote gets its
-/// series untouched, as an Outlook user re-saving a meeting expects. Without
-/// an anchor, or where the cutoff is undeterminable, the timed form is no
-/// echo and the rule is compiled as a replacement. It is also no echo where
-/// the read projection dropped a stored field that decides which dates
-/// occur (an inexact `project_graph_rule`), since the cutoff would then be
-/// judged against a different series than the one the request names.
-pub(crate) fn rrule_echoes(
+/// series untouched, as an Outlook user re-saving a meeting expects. Cutting
+/// the stored series at that cutoff leaves it as it is, so this holds over an
+/// inexact projection too, the way the DATE echo does.
+///
+/// Over an exact projection anything else is a replacement, and a timed
+/// cutoff that cannot be placed is left for the compiler to refuse. Over an
+/// inexact one (`project_graph_rule` could not read a stored field that
+/// decides which dates occur) compiling the request would overwrite the
+/// stored series with the lossy rule, so a request that restates the shown
+/// rule with only its `UNTIL` changed is an end edit
+/// ([`StoredRuleMatch::EndEdit`]): an Outlook user moving a series' end date
+/// expects its days kept. Such a request whose cutoff cannot be placed on the
+/// stored series (no anchor, an undeterminable cutoff) is refused rather than
+/// compiled into the lossy rule; a caller that does mean to replace the
+/// pattern says so by spelling a part the shown rule left out.
+pub(crate) fn match_stored_rule(
     requested: &str,
     stored: &GraphRecurrence,
     anchor: Option<&RecurrenceAnchor>,
-) -> bool {
+) -> Result<StoredRuleMatch, RecurrenceRefusal> {
     fn parts(rule: &str) -> Option<std::collections::BTreeMap<String, String>> {
         let mut out = std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -608,11 +643,40 @@ pub(crate) fn rrule_echoes(
         }
         Some(out)
     }
-    let Some(projected) = rrule_from_graph(stored) else {
-        return false;
+    let Some(projection) = project_graph_rule(stored) else {
+        return Ok(StoredRuleMatch::Replace);
     };
-    match (parts(requested), parts(&projected)) {
-        (Some(mut requested), Some(projected)) => {
+    // The projection never writes the defaults, so an explicit `INTERVAL=1`
+    // or `WKST=MO` may supply the very field it could not read: an
+    // unreadable interval, or on a weekly series whose interval is not known
+    // to be one (where the week start decides nothing) a week start not
+    // known to be Monday, since the projection then leaves it out even when
+    // it reads Sunday. The caller is then restating the pattern, a
+    // replacement.
+    // Where the field was read, or decides nothing, the default is read as
+    // the default and the request is matched as usual.
+    if let Some(pattern) = stored.pattern.as_ref() {
+        let interval = pattern
+            .interval
+            .filter(|interval| (1..=I32_MAX).contains(interval));
+        let interval_unread = interval.is_none();
+        let week_start_unread = pattern.kind.as_deref() == Some("weekly")
+            && interval != Some(1)
+            && read_week_start(pattern) != Some("MO");
+        let fills_unread = requested.split(';').any(|part| {
+            part.split_once('=').is_some_and(|(name, value)| {
+                let name = name.trim().to_ascii_uppercase();
+                let value = value.trim().to_ascii_uppercase();
+                (interval_unread && name == "INTERVAL" && value.parse::<i64>().ok() == Some(1))
+                    || (week_start_unread && name == "WKST" && value == "MO")
+            })
+        });
+        if fills_unread {
+            return Ok(StoredRuleMatch::Replace);
+        }
+    }
+    match (parts(requested), parts(&projection.rule)) {
+        (Some(mut requested), Some(mut projected)) => {
             // A lone `BYMONTHDAY=-1` is the last day of every month, which
             // `graph_recurrence_rule` writes as Graph's longest day of the
             // month. It is matched against the stored pattern rather than
@@ -629,47 +693,65 @@ pub(crate) fn rrule_echoes(
                     }
                 }
             }
-            if let (Some(until), Some(stored_until)) =
-                (requested.get("UNTIL"), projected.get("UNTIL"))
-                && until.contains('T')
-                && timed_until_echoes(until, stored, anchor)
-            {
-                requested.insert("UNTIL".to_string(), stored_until.clone());
+            if requested == projected {
+                return Ok(StoredRuleMatch::Echo);
             }
-            requested == projected
+            let (Some(until), Some(_)) = (requested.remove("UNTIL"), projected.remove("UNTIL"))
+            else {
+                return Ok(StoredRuleMatch::Replace);
+            };
+            if requested != projected {
+                return Ok(StoredRuleMatch::Replace);
+            }
+            match requested_end(&until, stored, anchor) {
+                Ok(end) if Some(end) == range_end_date_of(stored) => Ok(StoredRuleMatch::Echo),
+                // Over an exact projection the request names the stored
+                // series with another end, and compiling it writes exactly
+                // that; an undeterminable cutoff is refused by the compiler.
+                _ if projection.exact => Ok(StoredRuleMatch::Replace),
+                result => result.map(StoredRuleMatch::EndEdit),
+            }
         }
-        _ => false,
+        _ => Ok(StoredRuleMatch::Replace),
     }
 }
 
-/// Whether the timed `until` lands, under the write path's cutoff rule, on
-/// the stored series' end date.
-fn timed_until_echoes(
+/// The stored series' readable `endDate`, for an `endDate` range only.
+fn range_end_date_of(stored: &GraphRecurrence) -> Option<civil::Date> {
+    let range = stored.range.as_ref()?;
+    if range.kind.as_deref() != Some("endDate") {
+        return None;
+    }
+    range.end_date.as_deref().and_then(range_end_date)
+}
+
+/// The inclusive end date `until` puts on the STORED series: a DATE is its
+/// own end, a timed cutoff is placed by the write path's cutoff rule
+/// (`timed_until_end`) against the stored pattern and `anchor`. The stored
+/// pattern is the series being kept, and its admission check proves only
+/// from fields it could read, so an unreadable field makes the placement more
+/// conservative, never wrong.
+fn requested_end(
     until: &str,
     stored: &GraphRecurrence,
     anchor: Option<&RecurrenceAnchor>,
-) -> bool {
-    let (Some(anchor), Some(pattern), Some(range)) =
-        (anchor, stored.pattern.as_ref(), stored.range.as_ref())
-    else {
-        return false;
-    };
-    // A cutoff judged on a stored pattern the projection could not read
-    // exactly says nothing about the rule the consumer sent.
-    if range.kind.as_deref() != Some("endDate")
-        || !project_graph_rule(stored).is_some_and(|projection| projection.exact)
-    {
-        return false;
+) -> Result<civil::Date, RecurrenceRefusal> {
+    let until = until
+        .parse::<bifrost_types::calendar::RecurrenceUntil>()
+        .map_err(|_| malformed_rrule("UNTIL is not a DATE or DATE-TIME"))?;
+    match project_until(until)? {
+        RRuleUntil::Date(date) => Ok(date),
+        until => {
+            let pattern = stored
+                .pattern
+                .as_ref()
+                .ok_or_else(|| undeterminable_end("the stored series has no pattern"))?;
+            let anchor = anchor.ok_or_else(|| {
+                undeterminable_end("the event's start in the series' time zone could not be read")
+            })?;
+            timed_until_end(until, anchor, pattern)
+        }
     }
-    let Some(stored_end) = range.end_date.as_deref().and_then(range_end_date) else {
-        return false;
-    };
-    let Ok(until) = until.parse::<bifrost_types::calendar::RecurrenceUntil>() else {
-        return false;
-    };
-    project_until(until)
-        .and_then(|until| timed_until_end(until, anchor, pattern))
-        .is_ok_and(|end| end == stored_end)
 }
 
 /// Whether Graph's stored absolute pattern falls on the last day of every
@@ -1805,9 +1887,8 @@ mod tests {
         ));
         // A relative pattern with no index is Graph's first Monday, read
         // exactly as the explicit `first`; every Monday is a different
-        // series. An unrecognised index leaves the projection inexact: no
-        // timed echo. The cutoff, on Wednesday the 29th, is on no date any of
-        // these patterns selects, so the cutoff rule alone would land on the
+        // series. The cutoff, on Wednesday the 29th, is on no date any of
+        // these patterns selects, so the cutoff rule alone lands on the
         // stored end.
         let mut relative = pattern("relativeMonthly");
         relative.days_of_week = Some(vec!["Monday".to_string()]);
@@ -1828,13 +1909,167 @@ mod tests {
                 Some(&anchor)
             ));
         }
+        // An unrecognised index leaves the projection inexact, and the shown
+        // rule with a timed UNTIL still echoes: the cutoff is placed on the
+        // stored pattern, which cannot rule the 29th out, so the 10:00 Oslo
+        // meeting decides and the 29th is kept, the stored end.
         relative.index = Some("fifth".to_string());
         stored.pattern = Some(relative);
-        assert!(!rrule_echoes(
+        assert!(rrule_echoes(
             "FREQ=MONTHLY;BYDAY=MO;UNTIL=20260429T080000Z",
             &stored,
             Some(&anchor)
         ));
+    }
+
+    /// Over an inexact projection, the shown rule with only its UNTIL moved
+    /// keeps the stored pattern instead of compiling the lossy rule; a cutoff
+    /// that cannot be placed on the stored series is refused. Over an exact
+    /// one the same request is an ordinary replacement.
+    #[test]
+    fn an_inexact_series_end_moves_without_its_lossy_rule() {
+        let mut weekly = pattern("weekly");
+        weekly.days_of_week = Some(vec!["funday".to_string()]);
+        let mut stored = GraphRecurrence {
+            pattern: Some(weekly),
+            range: Some(GraphRecurrenceRange {
+                kind: Some("endDate".to_string()),
+                start_date: Some("2026-04-01".to_string()),
+                end_date: Some("2026-04-29".to_string()),
+                recurrence_time_zone: Some("Europe/Oslo".to_string()),
+                number_of_occurrences: None,
+            }),
+        };
+        let anchor = RecurrenceAnchor {
+            start: civil::date(2026, 4, 1),
+            zone: resolve_time_zone("Europe/Oslo"),
+            zone_name: Some("Europe/Oslo".to_string()),
+            clocks: vec![civil::time(10, 0, 0, 0)],
+        };
+        let shown = project_graph_rule(&stored).expect("weekly");
+        assert!(!shown.exact);
+        assert_eq!(shown.rule, "FREQ=WEEKLY;UNTIL=20260429");
+        let check = |rule: &str, anchor: Option<&RecurrenceAnchor>, stored: &GraphRecurrence| {
+            match_stored_rule(rule, stored, anchor).map_err(|refusal| format!("{refusal:?}"))
+        };
+        for (rule, expected) in [
+            ("FREQ=WEEKLY;UNTIL=20260429", StoredRuleMatch::Echo),
+            ("FREQ=WEEKLY;UNTIL=20260429T080000Z", StoredRuleMatch::Echo),
+            (
+                "FREQ=WEEKLY;UNTIL=20260520",
+                StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)),
+            ),
+            // 07:00 UTC on 20 May is before that day's 10:00 Oslo meeting.
+            (
+                "FREQ=WEEKLY;UNTIL=20260520T070000Z",
+                StoredRuleMatch::EndEdit(civil::date(2026, 5, 19)),
+            ),
+            // A part the shown rule left out is a deliberate replacement.
+            (
+                "FREQ=WEEKLY;BYDAY=WE;UNTIL=20260520",
+                StoredRuleMatch::Replace,
+            ),
+            (
+                "FREQ=WEEKLY;INTERVAL=2;UNTIL=20260520",
+                StoredRuleMatch::Replace,
+            ),
+            // A spelled default of a field that was read, or that decides
+            // nothing here, is the default.
+            (
+                "FREQ=WEEKLY;WKST=MO;UNTIL=20260520",
+                StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)),
+            ),
+            (
+                "FREQ=WEEKLY;INTERVAL=1;UNTIL=20260429",
+                StoredRuleMatch::Echo,
+            ),
+            ("FREQ=WEEKLY", StoredRuleMatch::Replace),
+        ] {
+            assert_eq!(check(rule, Some(&anchor), &stored), Ok(expected), "{rule}");
+        }
+        // A DATE end needs no anchor; a timed one cannot be placed without.
+        assert_eq!(
+            check("FREQ=WEEKLY;UNTIL=20260520", None, &stored),
+            Ok(StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)))
+        );
+        assert!(check("FREQ=WEEKLY;UNTIL=20260520T070000Z", None, &stored).is_err());
+        // A spelled default that supplies the unread field restates the
+        // pattern: an unreadable interval, or an unreadable week start on a
+        // series that skips weeks.
+        let mut unread_interval = stored.clone();
+        unread_interval.pattern.as_mut().expect("pattern").interval = Some(0);
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;INTERVAL=1;UNTIL=20260520",
+                Some(&anchor),
+                &unread_interval
+            ),
+            Ok(StoredRuleMatch::Replace)
+        );
+        // A readable Sunday week start beside that unreadable interval is
+        // left out of the shown rule too, so `WKST=MO` restates it.
+        unread_interval
+            .pattern
+            .as_mut()
+            .expect("pattern")
+            .first_day_of_week = Some("sunday".to_string());
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;WKST=MO;UNTIL=20260520",
+                Some(&anchor),
+                &unread_interval
+            ),
+            Ok(StoredRuleMatch::Replace)
+        );
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;WKST=MO;UNTIL=20260429",
+                Some(&anchor),
+                &unread_interval
+            ),
+            Ok(StoredRuleMatch::Replace)
+        );
+        let mut unread_week_start = stored.clone();
+        if let Some(pattern) = unread_week_start.pattern.as_mut() {
+            pattern.interval = Some(2);
+            pattern.first_day_of_week = Some("someday".to_string());
+        }
+        assert_eq!(
+            project_graph_rule(&unread_week_start).map(|projection| projection.rule),
+            Some("FREQ=WEEKLY;INTERVAL=2;UNTIL=20260429".to_string())
+        );
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;INTERVAL=2;WKST=MO;UNTIL=20260520",
+                Some(&anchor),
+                &unread_week_start
+            ),
+            Ok(StoredRuleMatch::Replace)
+        );
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;INTERVAL=2;UNTIL=20260520",
+                Some(&anchor),
+                &unread_week_start
+            ),
+            Ok(StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)))
+        );
+        // Readable weekdays: the same request names the stored series with
+        // another end and compiles exactly.
+        stored.pattern.as_mut().expect("pattern").days_of_week =
+            Some(vec!["Wednesday".to_string()]);
+        assert_eq!(
+            check(
+                "FREQ=WEEKLY;BYDAY=WE;UNTIL=20260520",
+                Some(&anchor),
+                &stored
+            ),
+            Ok(StoredRuleMatch::Replace)
+        );
+        assert_eq!(
+            check("FREQ=WEEKLY;BYDAY=WE;UNTIL=20260520T070000Z", None, &stored),
+            Ok(StoredRuleMatch::Replace)
+        );
     }
 
     /// Every date-deciding field is read the way Graph holds it: names in
