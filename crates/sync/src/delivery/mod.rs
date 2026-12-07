@@ -882,10 +882,8 @@ impl SubscriberState {
                 reached.push(seq);
             }
         }
-        if only.is_none()
-            && let Some(tx) = &self.tx
-        {
-            let _ = tx.send(marker.event.clone());
+        if only.is_none() {
+            self.broadcast(marker.event.clone());
         }
         if !reached.is_empty() {
             crate::telemetry::publication("topology", marker.destructive);
@@ -930,6 +928,26 @@ impl SubscriberState {
         }
         #[cfg(feature = "metrics")]
         record_publication(event);
+    }
+
+    /// Put a copy of `event` on the observer ring, returning how many ring
+    /// receivers took it. Every ring write goes through here.
+    ///
+    /// The copy never carries an acknowledgement token: observers certify
+    /// nothing, and the ring is lossy, so an observer can lose an
+    /// announcement lead and still hold the terminal `Done` after it. A token
+    /// on that copy would be the one way a send that reached no numbered
+    /// receiver - whose registration is retired - could still be resolved by
+    /// the writer's receipt fallback and persisted. Stripping it here makes
+    /// the "observer acks are a contract violation" rule structural instead
+    /// of a convention. The checkpoint stays: it is inert without a token
+    /// (`SyncEngine::ack` takes only an `AckToken`) and an observer may read
+    /// progress from it.
+    fn broadcast(&self, mut event: MultiplexerEvent) -> usize {
+        event.publication = None;
+        self.tx
+            .as_ref()
+            .map_or(0, |tx| tx.send(event).unwrap_or_default())
     }
 
     fn min_live(&self) -> Option<ReceiverSequence> {
@@ -1083,9 +1101,9 @@ impl ChangeDelivery {
     }
 
     fn send_unacked(&self, state: &SubscriberState, event: MultiplexerEvent) -> UnackedPublication {
-        let Some(tx) = &state.tx else {
+        if state.tx.is_none() {
             return UnackedPublication::NoReceivers;
-        };
+        }
         // Data needs a reservation even when it carries no checkpoint.
         if matches!(
             event.event.as_ref(),
@@ -1102,7 +1120,7 @@ impl ChangeDelivery {
             state.enqueue(permit, None, &event);
             state.numbered.len()
         });
-        let accepted = numbered + tx.send(event).unwrap_or_default();
+        let accepted = numbered + state.broadcast(event);
         if accepted == 0 {
             UnackedPublication::NoReceivers
         } else {
@@ -1673,8 +1691,8 @@ impl ChangeDelivery {
                     reached.push(seq);
                 }
             }
-            if ring && let Some(tx) = &state.tx {
-                let _ = tx.send(event.clone());
+            if ring {
+                state.broadcast(event.clone());
             }
             reached
         };
@@ -1854,21 +1872,20 @@ impl DeliveryAdmission<'_> {
     fn send(&mut self, lead: Option<MultiplexerEvent>, event: MultiplexerEvent) {
         let permit = self.permit.take().expect("one send per admission");
         self.state.enqueue(permit, lead.as_ref(), &event);
-        if let Some(tx) = &self.state.tx {
-            if let Some(lead) = lead {
-                let _ = tx.send(lead);
-            }
-            let _ = tx.send(event);
+        if let Some(lead) = lead {
+            self.state.broadcast(lead);
         }
+        self.state.broadcast(event);
     }
 
     /// Sends an already minted publication as it is. Its delivery rank
     /// (`PublicationReceipt::page_rank`) is whatever its mint gave it: a
     /// ranked token resent repeats its rank, and a token minted while no
     /// numbered receiver was live stays unranked, so a fresh commit of it
-    /// adds nothing to the acknowledged-page count. That undercount is
-    /// accepted for a caller forwarding an observer's copy here; giving it a
-    /// rank now could duplicate a rank a numbered receiver already holds.
+    /// adds nothing to the acknowledged-page count; giving it a rank now could
+    /// duplicate a rank a numbered receiver already holds. An observer's copy
+    /// carries no token (observer ring copies are stripped), so forwarding one
+    /// here republishes it as data nobody can acknowledge.
     pub fn publish_backfill(
         mut self,
         event: MultiplexerEvent,

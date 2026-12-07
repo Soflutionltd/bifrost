@@ -332,9 +332,14 @@ async fn a_published_change_checkpoint_always_carries_its_publication_id() {
             checkpoint: Some(Checkpoint::Change(cursor_for(&cursor.scope, b"next"))),
         })]
     }));
-    let mut h = Harness::new(account);
+    let h = Harness::new(account);
+    // Read from a numbered receiver: observer ring copies (the raw broadcast
+    // receiver included) never carry a token.
+    let mut numbered = h
+        .delivery
+        .subscribe(Some(h.control.clone()), h.control.publication_ledger());
     h.drive().await.expect("the stub stream completes cleanly");
-    let published = h.rx().try_recv().expect("a batch reached subscribers");
+    let published = numbered.try_recv().expect("a batch reached subscribers");
     assert!(published.checkpoint.is_some());
     assert!(
         published.ack_token().is_some(),

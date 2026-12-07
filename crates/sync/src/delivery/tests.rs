@@ -205,18 +205,65 @@ fn an_unreachable_page_is_retired_and_records_the_walk_loss() {
             )
             .expect("current fence")
     );
-    assert!(
-        observer
-            .try_recv()
-            .expect("observer delivery")
-            .publication
-            .is_some()
-    );
+    // The observer still sees the terminal Done and its checkpoint, but no
+    // token: a retired, unreached publication must leave no receipt anywhere
+    // the writer's receipt fallback could resolve and persist.
+    let copy = observer.try_recv().expect("observer delivery");
+    assert!(copy.checkpoint.is_some());
+    assert!(copy.publication.is_none());
     assert_eq!(h.coverage.pending_checkpoints(), 0);
     assert_ne!(
         h.coverage.undelivered_watermark(&CursorScope::Account),
         before
     );
+}
+
+/// One fenced send reaches both doors: the numbered receiver holds the token
+/// it acknowledges with, and the observer ring copy carries none. Observers
+/// certify nothing, structurally, even when the send reached a numbered
+/// receiver.
+///
+/// Ablation: broadcasting the event unstripped in `SubscriberState::broadcast`
+/// fails the observer assertion.
+#[test]
+fn only_the_numbered_copy_of_a_fenced_send_carries_a_token() {
+    let h = delivery_harness(4);
+    let mut observer = h.delivery.observe();
+    let mut receiver = h.subscribe();
+    let (writer_tx, _writer_rx) = mpsc::channel(4);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let checkpoint = Delivery::backfill_page("page:0:10");
+    let event = MultiplexerEvent {
+        scope: EventScope::Cursor(CursorScope::Account),
+        event: Arc::new(SyncEvent::Done(Some(checkpoint.clone()))),
+        checkpoint: Some(checkpoint),
+        publication: None,
+    };
+    assert!(
+        publisher
+            .publish_page(
+                &CursorScope::Account,
+                event,
+                crate::cursor::CoverageClaim::new(
+                    bifrost_types::InventoryCoverageReport::complete(
+                        bifrost_types::CoverageDomain::full(CursorScope::Account),
+                    ),
+                    h.coverage.next_generation(),
+                ),
+                h.coverage.scope_fence(&CursorScope::Account),
+            )
+            .expect("current fence")
+    );
+    let numbered = receiver.try_recv().expect("numbered delivery");
+    assert!(numbered.publication.is_some());
+    let copy = observer.try_recv().expect("observer delivery");
+    assert_eq!(copy.checkpoint, numbered.checkpoint);
+    assert!(copy.publication.is_none());
 }
 
 /// The delivery rank the acknowledged-page count rests on: only a page minted
@@ -269,7 +316,15 @@ fn backfill_pages_are_ranked_in_numbered_delivery_order() {
     let rank = |event: MultiplexerEvent| event.publication.expect("token-bearing page").1.page_rank;
 
     assert!(!publish("page:0:10"), "no numbered receiver yet");
-    assert_eq!(rank(observer.try_recv().expect("observer copy")), None);
+    // The observer copy carries no token, so its rank is unobservable; a
+    // rank minted for it would show as a shifted numbered sequence below.
+    assert!(
+        observer
+            .try_recv()
+            .expect("observer copy")
+            .publication
+            .is_none()
+    );
 
     let mut receiver = h.subscribe();
     assert!(publish("page:10:20"));

@@ -4066,7 +4066,14 @@ impl PendingCoverage {
                     // exactly this prefix's evidence; `Folded` admits it without
                     // overwriting a newer open entry's repair binding.
                     ClaimLookup::Folded(receipt_debt(&id))
-                } else if id
+                } else if
+                // The receipt fallback. Its holders are numbered receivers
+                // (a registration retired by a close race or a restart) and
+                // foreign receipts the writer withholds. A send that reached
+                // no numbered receiver hands its token to nobody: the observer
+                // ring copy is stripped (`SubscriberState::broadcast`), so
+                // this arm cannot certify a page only an observer saw.
+                id
                     .1
                     .checkpoint
                     .as_ref()
