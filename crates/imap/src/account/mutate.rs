@@ -178,7 +178,7 @@ pub(super) fn submission_stream(
     kind: MutationKind,
 ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
     let (tx, rx) = tokio::sync::mpsc::channel(super::STREAM_CAPACITY);
-    tokio::spawn(async move {
+    super::spawn_classed(async move {
         let move_destination = match validated_move_destination(&account.dav_scopes, &kind) {
             Ok(destination) => destination,
             Err(error) => {

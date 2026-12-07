@@ -1429,7 +1429,7 @@ The one published surface beside the factory, added at the owner's request for c
 Submodules:
 
 - `factory.rs` - `ImapAccountConfig`, `AccountFactory::open(account_id)`, optional `BandwidthMeter`/`MeterSink` wiring, fail-soft CardDAV/CalDAV sub-account open (`DavAttach`), open-time construction of the `DavScopeIndex` from each attached DAV account's collection-folder cursor scopes, `ID` probe, QRESYNC negotiation, folder LIST, and A5c NAMESPACE/ACL shared-folder discovery (`discover_shared_folders`).
-- `pool.rs` - per-folder data checkout under one physical session budget. Every session owns a permit from connector start through driver exit; parked members retain theirs. Checkouts adopt local parked members (affinity first) or dial. At the cap, ordinary checkout and fresh acquisition can retire an idle member parked by another incarnation sharing the budget. Returned members go directly to the oldest waiter, parking only when nobody waits, so a re-checkout cannot barge. Fresh acquisition for push and replacement never adopts: it queues once on the session semaphore before retiring its own or a parked member (bounded LOGOUT, then terminate and join) to make room. Both queues are FIFO; a simultaneous member and permit grant keeps the member and releases the permit. The connector seam spawns as its final step, taking the lease handoff without an intervening await and returning immediately, so cancellation cannot leave an unregistered live driver. Every dial receives the account meter and bandwidth budget and is brought to the account's QRESYNC policy before handout; see "CONDSTORE / QRESYNC strategy". At the cap, discarded and non-reusable sessions can delay the next dial through the driver's bounded LOGOUT. Replacement on pre-UNSELECT servers can wait behind older acquisitions; it holds no session while waiting.
+- `pool.rs` - per-folder data checkout under one physical session budget. Every session owns a permit from connector start through driver exit; parked members retain theirs. Checkouts adopt local parked members (affinity first) or dial. At the cap, ordinary checkout and fresh acquisition can retire an idle member parked by another incarnation sharing the budget. Returned members go directly to the best-ranked waiter (by work class, see "`set_priority`" below; FIFO within a class), parking only when nobody waits, so a re-checkout cannot barge. Fresh acquisition for push and replacement never adopts: it queues once on the session semaphore before retiring its own or a parked member (bounded LOGOUT, then terminate and join) to make room. The session semaphore is FIFO; a simultaneous member and permit grant keeps the member and releases the permit. The connector seam spawns as its final step, taking the lease handoff without an intervening await and returning immediately, so cancellation cannot leave an unregistered live driver. Every dial receives the account meter and bandwidth budget and is brought to the account's QRESYNC policy before handout; see "CONDSTORE / QRESYNC strategy". At the cap, discarded and non-reusable sessions can delay the next dial through the driver's bounded LOGOUT. Replacement on pre-UNSELECT servers can wait behind older acquisitions; it holds no session while waiting.
 - `folder_registry.rs` - mailbox map plus per-folder cursor and MODSEQ caches (`record_modseq`, `modseq`, `clear_modseqs`, `clear_modseq_ranges`), keyed by `(folder, uidvalidity, uid)`, storing LIST delimiter/attributes, the A5c `shared_owner` tag, discovery's MYRIGHTS set, the SELECT observation (UID stickiness and partition ceiling) and last-seen instant, clearing on UIDVALIDITY change, delete, or rename; it also resolves account folder roles. One `Arc<FolderEntry>` is one folder incarnation: its per-concern locks stay in one entry so a delete or recreate drops every piece of state together, and a command that began on an entry records its observations on that entry (`select_walk` marks the retained entry seen, never a fresh name lookup). Folder operations resolve a `FolderWalk` once before checkout: changes, inventory, hydration, mutation, raw reads, polling, search, thread resolution, draft reads and container commands retain the entry whose owner classifies every later failure and whose SELECT observation and caches receive every effect. An entry absent at admission is never looked up again. Hydration records MODSEQs there; mutations read opportunistic UNCHANGEDSINCE guards and clear affected UIDs there, including patch and destroy partial effects. COPY/MOVE retain both endpoints before checkout and prefer a known shared source, otherwise a shared destination, when classifying permission loss. A write onto an orphaned old entry is invisible to the recreated folder, even when the server reuses UIDVALIDITY; inventory partition planning then reads only the new entry's own observations. Registry cache helpers used for test setup are test-only; unused by-name clear and seen helpers are removed. Push snapshots folder entries before reserving its dedicated session, so a target reassigned during a pending dial uses that admission snapshot too; a target absent from it stays absent for that session. Its SELECT observations, IDLE FETCH/VANISHED cache effects and SELECT/NOTIFY/IDLE failure classifications all retain that identity. Mailbox lifecycle events still update the registry itself. A decision over several listing facts reads one `listing()` snapshot.
 - `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic, and Held for a retained selection) plus `encode_cursor`/`decode_cursor` over `OpaqueChangeState`, and the id and thread-handle codecs (`imap2`/`imap3`, `imapthread2`/`imapthread3`).
 - `retained.rs` - `RetainedSelections`: the held sessions of folders whose UIDs are not sticky, their leases, expiry, hierarchy barriers and slot accounting (see "Retained selections").
@@ -2903,10 +2903,37 @@ polling scheduler. Explicit changes requests always check current state; delayin
 flag or deletion observations would leave stale mail visible. Polling cadence
 belongs to the engine. `set_priority` is forwarded to composed DAV accounts,
 whose bifrost-net admission ranks requests by work class and account priority.
-IMAP mail itself does not rank: the session pool is FIFO and blind to work class
-and priority, so an open competes with a walk's checkouts on equal terms, and the
-engine's scheduler is the only ordering IMAP work gets. No published knob is
-removed.
+IMAP mail ranks by work class, not account priority (one account's pool has
+nothing else to rank against):
+
+- A returned session goes to the best-ranked queued checkout by
+  `bifrost-net-core`'s precedence rule: Interactive (a message the user opened)
+  first, FIFO among itself, then Live ahead of Backfill with bounded overtaking.
+  At the cap sessions circulate by return, so this decides who runs next. An
+  enterprise Outlook user who clicks a message during initial sync expects it to
+  open now. Fresh capacity is not ranked: the session semaphore stays FIFO and
+  shared with sibling incarnations and push, and sibling reclamation is
+  class-blind. Push reservations and overlapping-open reclamation rank `Live`.
+- Provider workers (inventory, hydration, raw open, changes, containers,
+  mutations, scope lifecycle) are spawned through `spawn_classed`, which carries
+  the operation's class into the task; the class does not cross a spawn on its
+  own, and an unscoped worker would read as Interactive.
+- An ordinary inventory walk hands its session to a queued Interactive checkout
+  at safe points (`inventory.rs` `WalkSession`): before each FETCH (a band is
+  fetched in commands of `INVENTORY_UIDS_PER_FETCH` UIDs), while a page waits on
+  a full channel, and before terminal output. A walk without MODSEQ yields only
+  between bands, since within a band the fold merges unsolicited FLAGS updates
+  for rows not yet emitted. It takes a session back under its own class and
+  continues on its original cursor only if the reselection shows the same
+  UIDVALIDITY, still sticky and not retained, and (when it began with MODSEQ) a
+  MODSEQ no lower than any selection the walk saw; otherwise a full walk asks for
+  a relist and a window walk fails uncertified.
+- Limits: an open waits behind at most one FETCH command of a yielding walk. A
+  walk on a retained selection, or on the ordinary one-shot UIDNOTSTICKY
+  fallback, does not yield (giving up the selection would invalidate the ids it
+  minted), nor does the `UID SEARCH` that stands in for a missing UIDNEXT.
+
+No published knob is removed.
 
 Role name fallback honors the LIST hierarchy delimiter exactly. A NIL delimiter
 means a flat namespace: `Projects/Sent` is an ordinary literal name and cannot

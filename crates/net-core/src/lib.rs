@@ -30,6 +30,7 @@ pub mod error;
 pub mod hold;
 pub mod http_status;
 mod metered_stream;
+pub mod precedence;
 pub mod retry_after;
 
 pub use account_error::{

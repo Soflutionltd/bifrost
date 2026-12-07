@@ -166,7 +166,7 @@ fn inventory_walk_from(
     // incarnation, whatever happens to the name meanwhile.
     let folder_walk = account.begin_walk(&folder);
     let owner = folder_walk.owner();
-    let task = tokio::spawn(async move {
+    let task = super::spawn_classed(async move {
         match run_inventory(
             account.clone(),
             scope.clone(),
@@ -450,6 +450,147 @@ pub(super) async fn search_inventory_uids(
 }
 
 const INVENTORY_UID_BAND: u32 = 65_536;
+/// How many UIDs of a band one FETCH asks for. A walk that yields its
+/// session to a user's open does so between these commands, so this bounds
+/// how much wire work an open can wait behind.
+const INVENTORY_UIDS_PER_FETCH: u32 = 8_192;
+
+/// The ordinary session an inventory walk runs on, which it hands over to a
+/// user's open at a safe point and takes back for its next command.
+///
+/// An enterprise Outlook user who clicks a message during initial sync
+/// expects it to open now, not after the folder's walk. The pool ranks a
+/// returned session to a queued Interactive checkout (`pool.rs`
+/// `acquire_member`), so releasing is enough to hand it over; the walk's own
+/// re-checkout runs under the walk's class and queues behind the open.
+///
+/// Safe points: before each FETCH command, and while a page waits on a full
+/// channel (the rows are in memory; a stalled consumer must not hold the
+/// session). The session is also dropped before terminal output. A walk
+/// with no MODSEQ (Basic) yields only between bands: within a band the
+/// fold merges unsolicited FLAGS updates for rows not yet emitted, which a
+/// selection gap would lose with no MODSEQ to recover them.
+///
+/// Continuation: the walk keeps its original cursor, ceiling, known set and
+/// obligations; a new selection only has to show the walk may go on: the
+/// same UIDVALIDITY, still sticky and not retained, and, when the walk
+/// started with a MODSEQ, a MODSEQ no lower than any selection this walk
+/// saw. Otherwise a full walk ends asking for a relist and a window walk
+/// fails before certifying.
+struct WalkSession {
+    conn: Option<super::PooledConn>,
+    previous_bytes_in: u64,
+    /// Bytes read by released sessions, not yet on a page.
+    carried_bytes_in: u64,
+    modseq_floor: Option<u64>,
+    uidvalidity: crate::types::UidValidity,
+    attrs: Vec<FetchAttr>,
+    include_modseq: bool,
+}
+
+impl WalkSession {
+    /// The inbound bytes since the last page.
+    fn bytes_in(&mut self) -> u64 {
+        let measured = self.conn.as_ref().map_or(0, |conn| {
+            super::measured_bytes_in(conn.connection(), &mut self.previous_bytes_in)
+        });
+        measured + std::mem::take(&mut self.carried_bytes_in)
+    }
+
+    fn release(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.carried_bytes_in +=
+                super::measured_bytes_in(conn.connection(), &mut self.previous_bytes_in);
+        }
+    }
+
+    /// Release the session if an open is queued for one.
+    fn yield_if_demanded(&mut self, account: &ImapAccount) {
+        if self.conn.is_some() && account.pool.interactive_waiting() {
+            self.release();
+        }
+    }
+
+    /// Hold a session again, reselecting, if it was released.
+    async fn ensure(
+        &mut self,
+        account: &ImapAccount,
+        walk: &super::FolderWalk,
+        scope: &CursorScope,
+        window: bool,
+    ) -> Result<(), InventoryError> {
+        if self.conn.is_none() {
+            let opened = account
+                .open_walk(
+                    walk,
+                    super::SelectPurpose::Read,
+                    super::Intent::Redeem(None),
+                )
+                .await
+                .map_err(InventoryError::Imap)?;
+            let mailbox = &opened.selected.mailbox;
+            let modseq = mailbox.modseq().map(crate::types::ModSeq::get);
+            let continues = opened.held.is_none()
+                && !mailbox.uid_not_sticky
+                && super::selected_uidvalidity(mailbox)? == self.uidvalidity
+                && match (self.modseq_floor, modseq) {
+                    (Some(floor), Some(current)) => current >= floor,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+            if !continues {
+                return Err(InventoryError::Account(if window {
+                    super::error::uidvalidity_changed_error(
+                        bifrost_types::AccountOperation::SyncInventory,
+                        &walk.name,
+                    )
+                } else {
+                    super::error::inventory_restart_error(
+                        bifrost_types::AccountOperation::SyncInventory,
+                        scope,
+                        "the folder changed while its inventory gave way to an open; relist it",
+                    )
+                }));
+            }
+            if self.modseq_floor.is_some() {
+                self.modseq_floor = modseq;
+            }
+            let mut attrs = inventory_attrs(self.include_modseq);
+            super::hydration::push_native_thread_attrs(
+                &mut attrs,
+                &opened.conn.connection().server_profile(),
+            );
+            self.attrs = attrs;
+            self.previous_bytes_in = opened.bytes_before;
+            self.conn = Some(opened.conn);
+        }
+        Ok(())
+    }
+
+    /// Send `event`, handing the session over if an open queues while the
+    /// channel is full.
+    async fn send(
+        &mut self,
+        account: &ImapAccount,
+        tx: &tokio::sync::mpsc::Sender<SyncEvent<InventoryEntry>>,
+        event: SyncEvent<InventoryEntry>,
+    ) -> Result<(), InventoryError> {
+        let permit = if self.conn.is_some() {
+            tokio::select! {
+                biased;
+                permit = tx.reserve() => permit,
+                () = account.pool.interactive_demand() => {
+                    self.release();
+                    tx.reserve().await
+                }
+            }
+        } else {
+            tx.reserve().await
+        };
+        permit.map_err(|_| ChannelDropped)?.send(event);
+        Ok(())
+    }
+}
 /// How many of a retained selection's UIDs one FETCH asks for. Each FETCH
 /// completes before its pages are sent, so this bounds what is buffered.
 pub(super) const HELD_UIDS_PER_FETCH: usize = 1_024;
@@ -560,6 +701,8 @@ async fn run_inventory(
         ));
     }
     if window.is_some_and(|window| window.from() == window.to() || window.to() <= 1) {
+        // No more wire work: a full channel must not hold the session.
+        drop(conn);
         tx.send(SyncEvent::Done(None))
             .await
             .map_err(|_| ChannelDropped)?;
@@ -673,72 +816,118 @@ async fn run_inventory(
     let floor = window.map_or(1, |window| {
         u32::try_from(window.from().max(1)).expect("nonempty UID window starts within UID space")
     });
+    let mut session = WalkSession {
+        modseq_floor: selected.mailbox.modseq().map(crate::types::ModSeq::get),
+        conn: Some(conn),
+        previous_bytes_in,
+        carried_bytes_in: 0,
+        uidvalidity,
+        attrs,
+        include_modseq,
+    };
     while ceiling >= floor {
         let lower = ceiling.saturating_sub(INVENTORY_UID_BAND - 1).max(floor);
-        let uids = UidSetExpr::range(
-            crate::types::Uid::new(lower).expect("band starts above zero"),
-            crate::types::Uid::new(ceiling).expect("band ends above zero"),
-        );
-        let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_stream(
-            uids.as_sequence_set(),
-            &attrs,
-            account.command_timeout(),
-        )?;
-        tokio::pin!(fetch_fut);
-        let mut fetch_result = None;
+        // A band boundary is a safe point for every walk.
+        session.yield_if_demanded(&account);
         let mut positions = std::collections::HashMap::new();
         let mut observations: Vec<FetchResponse> = Vec::new();
+        let mut answered = std::collections::HashSet::new();
+        let mut observed_modseq: Option<u64> = None;
+        let mut top = ceiling;
         loop {
-            tokio::select! {
-                result = &mut fetch_fut, if fetch_result.is_none() => {
-                    fetch_result = Some(result);
-                }
-                item = fetch_rx.recv() => {
-                    let Some(item) = item else {
-                        // The driver closes the stream before answering the command.
-                        // Only tagged success can certify this band's observations.
-                        match fetch_result.take() {
-                            Some(result) => result?,
-                            None => (&mut fetch_fut).await?,
-                        }
-                        break;
-                    };
-                    let fetch = item?;
-                    // A user expects one complete row per requested message.
-                    // Other bands' unsolicited updates cannot supply inventory rows.
-                    let Some(uid) = fetch.uid.filter(|uid| (lower..=ceiling).contains(uid)) else {
-                        continue;
-                    };
-                    if let Some(modseq) = fetch.mod_seq {
-                        walk.record_modseq(uidvalidity, uid, modseq)?;
+            let bottom = top.saturating_sub(INVENTORY_UIDS_PER_FETCH - 1).max(lower);
+            // Within a band only a walk with MODSEQ may give way (see
+            // `WalkSession`).
+            if top != ceiling && include_modseq {
+                session.yield_if_demanded(&account);
+            }
+            session
+                .ensure(&account, &walk, &scope, window.is_some())
+                .await?;
+            let conn = session.conn.as_ref().expect("session held");
+            let uids = UidSetExpr::range(
+                crate::types::Uid::new(bottom).expect("command starts above zero"),
+                crate::types::Uid::new(top).expect("command ends above zero"),
+            );
+            let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_stream(
+                uids.as_sequence_set(),
+                &session.attrs,
+                account.command_timeout(),
+            )?;
+            tokio::pin!(fetch_fut);
+            let mut fetch_result = None;
+            loop {
+                tokio::select! {
+                    result = &mut fetch_fut, if fetch_result.is_none() => {
+                        fetch_result = Some(result);
                     }
-                    // Keep only the metadata used by inventory while the
-                    // band is buffered. An unsolicited literal can otherwise
-                    // keep an entire response backing alive per UID.
-                    let fetch = FetchResponse {
-                        uid: Some(uid),
-                        flags: fetch.flags,
-                        envelope: fetch.envelope,
-                        rfc822_size: fetch.rfc822_size,
-                        mod_seq: fetch.mod_seq,
-                        thread_id: fetch.thread_id,
-                        gmail_thread_id: fetch.gmail_thread_id,
-                        ..FetchResponse::default()
-                    };
-                    match positions.entry(uid) {
-                        std::collections::hash_map::Entry::Occupied(position) => {
-                            super::get::merge_fetch_response(&mut observations[*position.get()], fetch);
+                    item = fetch_rx.recv() => {
+                        let Some(item) = item else {
+                            // The driver closes the stream before answering the command.
+                            // Only tagged success can certify this band's observations.
+                            match fetch_result.take() {
+                                Some(result) => result?,
+                                None => (&mut fetch_fut).await?,
+                            }
+                            break;
+                        };
+                        let fetch = item?;
+                        // A user expects one complete row per requested message.
+                        // Other bands' unsolicited updates cannot supply inventory rows.
+                        let Some(uid) = fetch.uid.filter(|uid| (lower..=ceiling).contains(uid)) else {
+                            continue;
+                        };
+                        if let Some(modseq) = fetch.mod_seq {
+                            walk.record_modseq(uidvalidity, uid, modseq)?;
+                            observed_modseq = observed_modseq.max(Some(modseq.get()));
                         }
-                        std::collections::hash_map::Entry::Vacant(position) => {
-                            position.insert(observations.len());
-                            observations.push(fetch);
+                        // Only a row answering the command that asked for it
+                        // proves the message exists: an unsolicited update
+                        // for a UID of a later command may name one expunged
+                        // before that command runs.
+                        if (bottom..=top).contains(&uid) {
+                            answered.insert(uid);
+                        }
+                        // Keep only the metadata used by inventory while the
+                        // band is buffered. An unsolicited literal can otherwise
+                        // keep an entire response backing alive per UID.
+                        let fetch = FetchResponse {
+                            uid: Some(uid),
+                            flags: fetch.flags,
+                            envelope: fetch.envelope,
+                            rfc822_size: fetch.rfc822_size,
+                            mod_seq: fetch.mod_seq,
+                            thread_id: fetch.thread_id,
+                            gmail_thread_id: fetch.gmail_thread_id,
+                            ..FetchResponse::default()
+                        };
+                        match positions.entry(uid) {
+                            std::collections::hash_map::Entry::Occupied(position) => {
+                                super::get::merge_fetch_response(&mut observations[*position.get()], fetch);
+                            }
+                            std::collections::hash_map::Entry::Vacant(position) => {
+                                position.insert(observations.len());
+                                observations.push(fetch);
+                            }
                         }
                     }
                 }
             }
+            // A reselection must not show a MODSEQ below what this walk has
+            // already read, or a rolled-back row would be published.
+            if session.modseq_floor.is_some() {
+                session.modseq_floor = session.modseq_floor.max(observed_modseq);
+            }
+            if bottom == lower {
+                break;
+            }
+            top = bottom - 1;
         }
         for fetch in observations {
             let uid = fetch.uid.expect("observations have a requested UID");
+            if !answered.contains(&uid) {
+                continue;
+            }
             if window.is_none() {
                 known.push(uid);
             }
@@ -757,17 +946,21 @@ async fn run_inventory(
             }
             if batch_items.len() >= BATCH_ITEMS {
                 let out = std::mem::take(&mut batch_items);
-                let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-                tx.send(batch(out, PageBoundary::Page, None, bytes_in))
-                    .await
-                    .map_err(|_| ChannelDropped)?;
+                let bytes_in = session.bytes_in();
+                session
+                    .send(
+                        &account,
+                        &tx,
+                        batch(out, PageBoundary::Page, None, bytes_in),
+                    )
+                    .await?;
             }
         }
         // Flush even a sparse band before requesting older UIDs. These pages
         // cannot certify the baseline; only finish_inventory can do that.
         if !batch_items.is_empty() && window.is_none() && lower > 1 {
             let out = std::mem::take(&mut batch_items);
-            let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+            let bytes_in = session.bytes_in();
             // Every UID at or above `lower` has now been walked and its debt
             // recorded, so this page can certify the band as a resume point.
             // A band that leaves no trailing page certifies nothing; the next
@@ -782,17 +975,24 @@ async fn run_inventory(
                     },
                 ))
             });
-            tx.send(batch(out, PageBoundary::Page, checkpoint, bytes_in))
-                .await
-                .map_err(|_| ChannelDropped)?;
+            session
+                .send(
+                    &account,
+                    &tx,
+                    batch(out, PageBoundary::Page, checkpoint, bytes_in),
+                )
+                .await?;
         }
         ceiling = lower - 1;
     }
+    // The last wire command is done: terminal output, which can wait on a
+    // full channel, must not hold the session.
+    session.release();
 
     if window.is_some() {
         // A partial baseline must never replace the folder change cursor.
         if !batch_items.is_empty() {
-            let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+            let bytes_in = session.bytes_in();
             tx.send(batch(batch_items, PageBoundary::Final, None, bytes_in))
                 .await
                 .map_err(|_| ChannelDropped)?;
@@ -807,7 +1007,7 @@ async fn run_inventory(
         Some(base) => with_known(base, known_uids),
         None => account.cursor_from_select(&selected.mailbox, Some(known_uids))?,
     };
-    let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+    let bytes_in = session.bytes_in();
     finish_inventory(&walk, cursor, batch_items, &tx, bytes_in).await?;
     Ok(())
 }

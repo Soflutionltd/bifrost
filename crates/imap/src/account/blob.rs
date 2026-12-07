@@ -63,7 +63,7 @@ pub(crate) fn open_raw_rfc822(
     // in flight while the consumer works on the current one.
     let (tx, rx) = tokio::sync::mpsc::channel(RAW_QUEUE);
     let scope_id = message.0.clone();
-    let task = tokio::spawn(async move {
+    let task = super::spawn_classed(async move {
         match run_raw(account.clone(), message.clone(), &tx).await {
             Ok(()) => {
                 let _ = tx.send(SyncEvent::Done(None::<Checkpoint>)).await;

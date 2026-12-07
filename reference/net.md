@@ -1068,7 +1068,9 @@ its calls through `ClassedAccount` (`Live` unless it installs `Backfill` for a
 walk admitted as backfill or `Interactive` in a passthrough door).
 `AccountNet::priority` starts at `Normal`, the engine's default.
 
-Both queues (`precedence.rs`) order the same way. Interactive waiters go
+Both queues order the same way, by the rule in `bifrost-net-core`'s
+`precedence` module, which `bifrost-imap`'s session pool also uses for its
+returned-session queue. Interactive waiters go
 ahead of every non-Interactive waiter, FIFO among themselves, and charge
 nothing. Non-Interactive waiters are ordered by rank, FIFO within a rank; a
 later arrival of strictly better rank passes a waiter, but each waiter can be
@@ -1085,7 +1087,7 @@ weighted Interactive head can hold a later single-unit one behind it; capacity
 granted before a shrink is not reclaimed; a claim holds its unit through
 credential waits, absorbed retry waits and its whole body; shared credential
 refresh is a dependency outside the queues; IMAP mail does not admit through
-net at all.
+net at all (its session pool ranks by the same rule; see `reference/imap.md`).
 
 `AccountNet::shared_concurrency_limit(key, limit)` accesses a registry on its
 owning `Net`, shared across that Net's accounts, never process-global. Entries

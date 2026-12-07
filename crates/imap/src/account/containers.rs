@@ -89,7 +89,7 @@ async fn commit_hierarchy_write(
     barriers: Vec<super::retained::HierarchyBarrier>,
     map_err: impl FnOnce(crate::error::Error) -> AccountError + Send + 'static,
 ) -> Result<Option<MailboxName>, AccountError> {
-    let task = tokio::spawn(async move {
+    let task = super::spawn_classed(async move {
         // Held until the write and its refresh have finished, committed,
         // refused or uncertain: no folder under the edited names is retained
         // meanwhile, and no selection made before the barrier is published.

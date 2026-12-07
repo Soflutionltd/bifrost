@@ -180,7 +180,7 @@ pub(crate) fn scope_lifecycle_stream(
 ) -> bifrost_types::AccountStream<bifrost_types::ScopeLifecycleEvent> {
     let shutdown = account.shutdown.clone();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
+    super::spawn_classed(async move {
         shutdown.cancelled().await;
         drop(tx);
     });

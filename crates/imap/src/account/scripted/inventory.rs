@@ -29,9 +29,29 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool, split: bool) {
             )
             .await;
         }
-        for (range, uid) in [("2:65537", 65537), ("1", 1)] {
+        // The band 2:65537 goes out as contiguous FETCH commands of 8,192
+        // UIDs from the top, the first holding UID 65537 and the others
+        // finding nothing. Then band 1.
+        let mut top = 65_537_u32;
+        loop {
             let fetch = read_line(&mut server).await;
-            assert!(fetch.contains(&format!("UID FETCH {range} ")), "{fetch}");
+            assert!(fetch.contains("UID FETCH "), "{fetch}");
+            if top >= 2 {
+                let bottom = top.saturating_sub(8_191).max(2);
+                assert!(
+                    fetch.contains(&format!("UID FETCH {bottom}:{top} ")),
+                    "{fetch}"
+                );
+                top = bottom - 1;
+            }
+            let uid = if fetch.contains("UID FETCH 1 ") {
+                1
+            } else if fetch.contains(":65537 ") {
+                65537
+            } else {
+                respond(&mut server, &format!("{} OK fetched\r\n", tag_of(&fetch))).await;
+                continue;
+            };
             assert!(
                 observed
                     .folders
@@ -59,6 +79,9 @@ async fn bounded_inventory(uidnext: Option<u32>, fail_last: bool, split: bool) {
                     ),
                 )
                 .await;
+            }
+            if uid == 1 {
+                break;
             }
         }
         server
@@ -135,10 +158,10 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
     let folder = crate::types::MailboxName::new("INBOX").unwrap();
     let script = tokio::spawn(async move {
         let mut fetches = Vec::new();
-        // First walk: band 2:65537 answers, band 1 is refused. Resumed walk:
-        // only band 1, under a newer MODSEQ.
-        for (modseq, answers) in [(10, vec![Some(65537), None]), (12, vec![Some(1)])] {
-            let mut answers = answers.into_iter();
+        // First walk: band 2:65537 answers (UID 65537 in its top FETCH, the
+        // band's other FETCH commands find nothing), band 1 is refused.
+        // Resumed walk: only band 1, under a newer MODSEQ.
+        for (modseq, refuse_band_one) in [(10, true), (12, false)] {
             loop {
                 let line = read_line(&mut server).await;
                 if line.contains("EXAMINE") || line.contains("SELECT") {
@@ -147,7 +170,18 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
                 }
                 assert!(line.contains("UID FETCH"), "{line}");
                 fetches.push(line.clone());
-                match answers.next().expect("a scripted band") {
+                let band_one = line.contains("UID FETCH 1 ");
+                let answer = if band_one && refuse_band_one {
+                    None
+                } else if band_one {
+                    Some(1)
+                } else if line.contains(":65537 ") {
+                    Some(65537)
+                } else {
+                    respond(&mut server, &format!("{} OK fetched\r\n", tag_of(&line))).await;
+                    continue;
+                };
+                match answer {
                     Some(uid) => {
                         respond(
                             &mut server,
@@ -162,7 +196,7 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
                         respond(&mut server, &format!("{} NO refused\r\n", tag_of(&line))).await;
                     }
                 }
-                if answers.len() == 0 {
+                if band_one {
                     break;
                 }
             }
@@ -198,8 +232,16 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
         }
     }
     let fetches = script.await.unwrap();
-    assert_eq!(fetches.len(), 3, "{fetches:?}");
-    assert!(fetches[2].contains("UID FETCH 1 "), "{fetches:?}");
+    // The resumed walk asks for band 1 alone.
+    let band_one = fetches
+        .iter()
+        .position(|fetch| fetch.contains("UID FETCH 1 "))
+        .expect("the first walk reached band 1");
+    assert_eq!(fetches.len(), band_one + 2, "{fetches:?}");
+    assert!(
+        fetches[band_one + 1].contains("UID FETCH 1 "),
+        "{fetches:?}"
+    );
     let Some(bifrost_types::Checkpoint::Change(cursor)) = finished else {
         panic!("the resumed walk ends on a change cursor");
     };
@@ -211,6 +253,93 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
             known_uids: crate::account::UidSet::from_numbers([1, 65537]),
         },
         "the original selection's MODSEQ, and both passes' UIDs"
+    );
+}
+
+/// On a one-session account, a user's open queued while a backfill walk's
+/// FETCH is on the wire gets the session before the walk's next FETCH; the
+/// walk then takes it back, reselects, and finishes on its original cursor.
+#[tokio::test]
+async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let served = std::sync::Arc::new(AtomicBool::new(false));
+    let script_served = std::sync::Arc::clone(&served);
+    let (first_fetch, first_fetch_seen) = tokio::sync::oneshot::channel();
+    let (open_queued, mut open_queued_seen) = tokio::sync::oneshot::channel::<()>();
+    let script = tokio::spawn(async move {
+        let mut first_fetch = Some(first_fetch);
+        let mut fetches = 0;
+        // The reselection after the handoff reports a newer MODSEQ, which
+        // the walk's cursor must not adopt.
+        let mut modseq = 10;
+        loop {
+            let line = read_line(&mut server).await;
+            if line.contains("EXAMINE") || line.contains("SELECT") {
+                respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n* OK [HIGHESTMODSEQ {modseq}] modseq\r\n{} OK selected\r\n", tag_of(&line))).await;
+                modseq = 12;
+                continue;
+            }
+            assert!(line.contains("UID FETCH"), "{line}");
+            fetches += 1;
+            if let Some(seen) = first_fetch.take() {
+                seen.send(()).unwrap();
+                (&mut open_queued_seen).await.unwrap();
+            } else if fetches == 2 {
+                assert!(
+                    script_served.load(Ordering::SeqCst),
+                    "the walk sent its next FETCH before the queued open ran"
+                );
+            }
+            let row = if line.contains(":65537 ") {
+                "* 1 FETCH (UID 65537 FLAGS (\\Seen) MODSEQ (3))\r\n"
+            } else if line.contains("UID FETCH 1 ") {
+                "* 2 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (3))\r\n"
+            } else {
+                ""
+            };
+            respond(
+                &mut server,
+                &format!("{row}{} OK fetched\r\n", tag_of(&line)),
+            )
+            .await;
+            if line.contains("UID FETCH 1 ") {
+                return server;
+            }
+        }
+    });
+    let stream = {
+        let _walk = bifrost_types::WorkClass::Backfill.enter();
+        account.inventory_stream(crate::account::folder_scope(&folder))
+    };
+    let events = tokio::spawn(stream.collect::<Vec<_>>());
+    first_fetch_seen.await.unwrap();
+    let pool = std::sync::Arc::clone(&account.pool);
+    let open = tokio::spawn(async move { pool.checkout_any().await });
+    while !account.pool.interactive_waiting() {
+        tokio::task::yield_now().await;
+    }
+    open_queued.send(()).unwrap();
+    let opened = open.await.unwrap().expect("the open is handed the session");
+    served.store(true, Ordering::SeqCst);
+    drop(opened);
+    let events = events.await.unwrap();
+    let _server = script.await.unwrap();
+    let Some(InventoryEvent::Done(completion)) = events.last() else {
+        panic!("the walk finished: {events:?}");
+    };
+    let Some(bifrost_types::Checkpoint::Change(cursor)) = completion.checkpoint.offered() else {
+        panic!("a full walk ends on a change cursor");
+    };
+    assert_eq!(
+        crate::account::envelope::decode_cursor(cursor).expect("a change cursor"),
+        crate::account::FolderCursor::Condstore {
+            uidvalidity: crate::types::UidValidity::new(5).unwrap(),
+            modseq: crate::types::ModSeq::new(10).unwrap(),
+            known_uids: crate::account::UidSet::from_numbers([1, 65537]),
+        },
     );
 }
 

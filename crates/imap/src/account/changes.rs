@@ -160,7 +160,7 @@ pub(crate) fn changes_stream(
         }
     };
     let (tx, rx) = tokio::sync::mpsc::channel(super::STREAM_CAPACITY);
-    let task = tokio::spawn(async move {
+    let task = super::spawn_classed(async move {
         match run_changes(account.clone(), cursor, folder.clone(), tx.clone()).await {
             Ok(()) | Err(ChangeError::ChannelDropped) => {}
             Err(ChangeError::Account(err)) => {

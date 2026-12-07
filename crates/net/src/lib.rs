@@ -40,7 +40,7 @@ pub mod exchange;
 pub mod hold;
 pub mod net;
 pub mod pagination;
-mod precedence;
+use bifrost_net_core::precedence;
 pub mod proxy;
 pub mod rate;
 pub mod redirect;

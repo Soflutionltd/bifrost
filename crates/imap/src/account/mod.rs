@@ -440,7 +440,7 @@ pub(crate) struct ImapAccountInner {
     pub(crate) retained: Arc<retained::RetainedSelections>,
     /// How many inventory walks may run at once (see
     /// `Account::establishment_concurrency`): a walk pins one data session
-    /// for its whole length, so it is the data sessions push leaves, less one
+    /// for its whole length (lending it only to a queued user open), so it is the data sessions push leaves, less one
     /// kept for the live polls of folders already established. With a
     /// single data session walks and polls share it.
     establishment_concurrency: std::num::NonZeroUsize,
@@ -958,10 +958,10 @@ impl Account for ImapAccount {
 
     // Account: forwards the engine priority to the composed DAV accounts.
     fn set_priority(&self, priority: Priority) {
-        // IMAP mail admission (the session pool) does not rank by priority or
-        // work class: the engine's scheduler orders IMAP work before it
-        // reaches the pool, and an open competes FIFO for a session. The
-        // composed DAV accounts admit through bifrost-net, which ranks by it.
+        // IMAP mail admission (the session pool) ranks by work class alone,
+        // resolved against `Normal` (`pool.rs` `waiter`): one account's
+        // pool has no other account to rank against. The composed DAV
+        // accounts admit through bifrost-net, which ranks by priority too.
         if let Some(contacts) = &self.contacts {
             contacts.set_priority(priority);
         }
@@ -1869,6 +1869,20 @@ impl From<(Error, error::ImapErrorContext)> for TerminatedCause {
     fn from((err, ctx): (Error, error::ImapErrorContext)) -> Self {
         Self::Classify(Box::new((err, ctx)))
     }
+}
+
+/// `tokio::spawn` for a provider worker, carrying the caller's `WorkClass`
+/// into the task: the class is ambient per poll and does not cross a spawn
+/// on its own, and a worker polled with none would read as Interactive and
+/// take a returned session ahead of a user's open (`pool.rs`
+/// `acquire_member`). Call it synchronously inside the operation, where the
+/// class is installed.
+pub(crate) fn spawn_classed<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(bifrost_types::WorkClass::current().scope(future))
 }
 
 /// Wrap output from a detached producer. State-changing work keeps its

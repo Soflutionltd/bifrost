@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use bifrost_net_core::precedence::{self, Precedence};
+use bifrost_types::WorkClass;
 use futures::FutureExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -73,14 +75,24 @@ struct IdleState {
     /// Each parked member still owns its session permit through its driver
     /// exit slot; parking releases no capacity.
     parked: Vec<PoolMember>,
-    /// Acquisitions waiting for a returned member, oldest first.
+    /// Acquisitions waiting for a returned member, in precedence order
+    /// (`bifrost_net_core::precedence`): Interactive first, FIFO among
+    /// itself, then Live ahead of Backfill with a bounded overtake.
     waiters: VecDeque<Waiter>,
     next_waiter: u64,
+}
+
+impl IdleState {
+    fn interactive_waiting(&self) -> bool {
+        self.waiters.iter().any(|w| w.precedence.interactive())
+    }
 }
 
 struct Waiter {
     id: u64,
     tx: tokio::sync::oneshot::Sender<PoolMember>,
+    precedence: Precedence,
+    overtaken: u8,
 }
 
 /// Built under the idle lock in the same synchronous section that pushes its
@@ -200,6 +212,10 @@ struct PoolInner {
     // the write guard before draining, so no admitted dial outlives completion.
     dials: tokio::sync::RwLock<()>,
     cancel_dials: tokio_util::sync::CancellationToken,
+    /// Signalled whenever an Interactive waiter queues, so a walk holding a
+    /// session can hand it over at its next safe point
+    /// (`Pool::interactive_demand`).
+    demand: tokio::sync::Notify,
     close_completion:
         std::sync::OnceLock<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>,
     /// The account's `scope_wakes` and pending flag checks, installed as the
@@ -282,6 +298,7 @@ impl Pool {
                 }]),
                 dials: tokio::sync::RwLock::new(()),
                 cancel_dials: tokio_util::sync::CancellationToken::new(),
+                demand: tokio::sync::Notify::new(),
                 close_completion: std::sync::OnceLock::new(),
                 wakes,
             }),
@@ -369,6 +386,30 @@ impl Pool {
         })
     }
 
+    /// Whether an Interactive acquisition is queued for a returned member.
+    pub(crate) fn interactive_waiting(&self) -> bool {
+        self.inner
+            .idle
+            .lock()
+            .expect("pool lock poisoned")
+            .interactive_waiting()
+    }
+
+    /// Resolves once an Interactive acquisition is queued for a returned
+    /// member: at once if one already is. The wake is registered before the
+    /// queue is read, so a waiter that queues in between is not missed.
+    pub(crate) async fn interactive_demand(&self) {
+        loop {
+            let notified = self.inner.demand.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.interactive_waiting() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(super) fn long_lived_slots(&self) -> &Arc<Semaphore> {
         &self.inner.long_lived.slots
     }
@@ -446,7 +487,9 @@ impl Pool {
                         lease: None,
                     });
                 }
-                inner.waiter(&mut idle)
+                // Admission of an overlapping open keeps the account
+                // current; it is not a click a user waits on.
+                inner.waiter(&mut idle, WorkClass::Live)
             };
             let member = tokio::select! {
                 biased;
@@ -462,12 +505,14 @@ impl Pool {
     }
 
     /// Capacity for a fresh session that never comes from the parked list
-    /// (push). `extra` values live as long as the session's transport.
+    /// (push). `extra` values live as long as the session's transport. Push
+    /// keeps the account current, so its wait for a returned member ranks
+    /// as `Live` whatever task drives it.
     pub(crate) async fn reserve_fresh(
         &self,
         extra: Vec<Box<dyn Send>>,
     ) -> Result<FreshReservation, Error> {
-        self.inner.reserve_fresh(extra, None).await
+        self.inner.reserve_fresh(extra, None, WorkClass::Live).await
     }
 
     /// `reserve_fresh(extra)`, then dial.
@@ -584,18 +629,25 @@ impl PoolInner {
     /// A data checkout: adopt a parked member (affinity first), else wait for
     /// a returned member or a session permit, whichever comes first.
     ///
-    /// Fairness: both queues are FIFO - the waiter queue for returned
-    /// members, tokio's semaphore for released sessions. A new acquisition
-    /// never adopts while anyone waits, so a re-checkout loop cannot overtake
-    /// a queued waiter, and each acquisition holds one semaphore position for
-    /// its whole call. The remaining non-FIFO edge is between the two queues:
-    /// a waiter granted a permit and a member at once keeps the member and
-    /// releases the permit to the next semaphore waiter. No physical-cap
-    /// property depends on fairness; latency at the cap does.
+    /// Ordering: the waiter queue for returned members is ranked by the
+    /// caller's `WorkClass` (`bifrost_net_core::precedence`): a returned
+    /// session goes to a queued Interactive acquisition (a message a user
+    /// opened) ahead of live polls and backfill walks, as an enterprise
+    /// Outlook user expects a click to open while the account syncs. At the
+    /// cap sessions circulate by return, so this is the queue that decides
+    /// who runs next. Fresh capacity is not ranked: tokio's semaphore stays
+    /// FIFO and shared with sibling incarnations and push, as does sibling
+    /// reclamation. A new acquisition never adopts while anyone waits, so a
+    /// re-checkout loop cannot overtake a queued waiter, and each acquisition
+    /// holds one semaphore position for its whole call. A waiter granted a
+    /// permit and a member at once keeps the member and releases the permit
+    /// to the next semaphore waiter. No physical-cap property depends on
+    /// ordering; latency at the cap does.
     async fn acquire_member(
         self: &Arc<Self>,
         affinity: Option<&MailboxName>,
     ) -> Result<PoolMember, Error> {
+        let class = WorkClass::current();
         let acquire = Arc::clone(&self.sessions).acquire_owned();
         tokio::pin!(acquire);
         loop {
@@ -617,7 +669,7 @@ impl PoolInner {
                         return Ok(member);
                     }
                 }
-                self.waiter(&mut idle)
+                self.waiter(&mut idle, class)
             };
             loop {
                 tokio::select! {
@@ -697,11 +749,27 @@ impl PoolInner {
         })
     }
 
-    fn waiter(self: &Arc<Self>, idle: &mut IdleState) -> WaiterGuard {
+    fn waiter(self: &Arc<Self>, idle: &mut IdleState, class: WorkClass) -> WaiterGuard {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = idle.next_waiter;
         idle.next_waiter = idle.next_waiter.wrapping_add(1);
-        idle.waiters.push_back(Waiter { id, tx });
+        // IMAP has no account priority of its own (`set_priority` stores
+        // nothing), so every class is resolved against `Normal`.
+        let precedence = Precedence::new(class, bifrost_types::Priority::Normal);
+        precedence::insert(
+            &mut idle.waiters,
+            Waiter {
+                id,
+                tx,
+                precedence,
+                overtaken: 0,
+            },
+            precedence,
+            |waiter| (waiter.precedence, &mut waiter.overtaken),
+        );
+        if precedence.interactive() {
+            self.demand.notify_waiters();
+        }
         WaiterGuard {
             pool: Arc::clone(self),
             id,
@@ -709,7 +777,7 @@ impl PoolInner {
         }
     }
 
-    /// Hand a reusable member to the oldest waiter still listening, or park
+    /// Hand a reusable member to the best-ranked waiter still listening, or park
     /// it when nobody waits. A closed pool drops it. No await.
     fn return_member(&self, mut member: PoolMember) {
         let mut idle = self.idle.lock().expect("pool lock poisoned");
@@ -791,6 +859,7 @@ impl PoolInner {
         self: &Arc<Self>,
         extra: Vec<Box<dyn Send>>,
         retiring: Option<PoolMember>,
+        class: WorkClass,
     ) -> Result<FreshReservation, Error> {
         if self.is_closed() {
             return Err(Error::closed());
@@ -821,7 +890,7 @@ impl PoolInner {
                 if idle.waiters.is_empty() && !idle.parked.is_empty() {
                     (idle.parked.pop(), None)
                 } else {
-                    (None, Some(self.waiter(&mut idle)))
+                    (None, Some(self.waiter(&mut idle, class)))
                 }
             };
             if let Some(member) = taken {
@@ -1239,7 +1308,7 @@ impl PooledConn {
         self.member = Some(PoolMember {
             conn: self
                 .pool
-                .reserve_fresh(Vec::new(), old)
+                .reserve_fresh(Vec::new(), old, WorkClass::current())
                 .await?
                 .dial()
                 .await?,
@@ -1293,7 +1362,7 @@ mod tests {
     use std::time::Duration;
 
     use super::super::factory::ImapAccountConfig;
-    use super::{Pool, PoolMember, SessionRegistration};
+    use super::{Pool, PoolMember, SessionRegistration, WorkClass};
     use crate::connection::test_support::{
         driver_pair, preauth_greeting, read_line, respond, tag_of,
     };
@@ -2349,6 +2418,53 @@ mod tests {
             panic!("oldest waiter was not handed the member")
         };
         assert!(held.connection().server_profile().supports(Capability::Acl));
+    }
+
+    /// A user's open queued behind a walk's and a poll's checkouts takes
+    /// the next returned session; the poll then goes ahead of the older
+    /// backfill.
+    #[tokio::test]
+    async fn a_returned_member_goes_to_an_interactive_waiter_before_older_background_work() {
+        let (pool, _peer, _) = budget_pool(1, 0).await;
+        let held = pool.checkout_any().await.unwrap();
+        let mut backfill = Box::pin(WorkClass::Backfill.scope(pool.checkout_any()));
+        assert!(futures::poll!(&mut backfill).is_pending());
+        let mut live = Box::pin(WorkClass::Live.scope(pool.checkout_any()));
+        assert!(futures::poll!(&mut live).is_pending());
+        assert!(!pool.interactive_waiting());
+        let mut open = Box::pin(pool.checkout_any());
+        assert!(futures::poll!(&mut open).is_pending());
+        assert!(pool.interactive_waiting());
+        drop(held);
+        assert!(futures::poll!(&mut backfill).is_pending());
+        assert!(futures::poll!(&mut live).is_pending());
+        let std::task::Poll::Ready(Ok(held)) = futures::poll!(&mut open) else {
+            panic!("the open was not handed the member")
+        };
+        assert!(!pool.interactive_waiting());
+        drop(held);
+        assert!(futures::poll!(&mut backfill).is_pending());
+        assert!(matches!(
+            futures::poll!(&mut live),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    }
+
+    /// The demand signal a walk waits on fires for an Interactive waiter
+    /// only, and at once when one is already queued.
+    #[tokio::test]
+    async fn interactive_demand_fires_for_a_queued_open_only() {
+        let (pool, _peer, _) = budget_pool(1, 0).await;
+        let _held = pool.checkout_any().await.unwrap();
+        let mut demand = Box::pin(pool.interactive_demand());
+        assert!(futures::poll!(&mut demand).is_pending());
+        let mut live = Box::pin(WorkClass::Live.scope(pool.checkout_any()));
+        assert!(futures::poll!(&mut live).is_pending());
+        assert!(futures::poll!(&mut demand).is_pending());
+        let mut open = Box::pin(pool.checkout_any());
+        assert!(futures::poll!(&mut open).is_pending());
+        assert!(futures::poll!(&mut demand).is_ready());
+        assert!(futures::poll!(Box::pin(pool.interactive_demand())).is_ready());
     }
 
     #[tokio::test]

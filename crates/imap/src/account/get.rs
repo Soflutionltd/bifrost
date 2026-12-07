@@ -55,7 +55,7 @@ pub(crate) fn get_stream(
         );
     }
     let (tx, rx) = tokio::sync::mpsc::channel(super::STREAM_CAPACITY);
-    let task = tokio::spawn(async move {
+    let task = super::spawn_classed(async move {
         let mut grouped: HashMap<String, (MailboxName, Vec<DecodedObjectId>)> = HashMap::new();
         let mut buffered = 0usize;
         while let Some(id) = ids.next().await {
