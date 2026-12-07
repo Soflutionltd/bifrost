@@ -125,6 +125,32 @@ impl EwsClient {
         Ok(item)
     }
 
+    /// Point-read one item's identity and class, nothing else: the
+    /// public-folder deletion probe. A paged `FindItem` scan can omit a live
+    /// row when the folder shifts between pages, so an id the scan did not
+    /// list is judged here before anything is destroyed. Same correlation and
+    /// identity checks as `get_item`: an uncorrelated refusal or a different
+    /// item answering is `MalformedXml`, never a not-found.
+    pub(crate) async fn item_presence(
+        &self,
+        item_id: &str,
+        headers: &EwsHeaders,
+    ) -> Result<EwsItem, EwsError> {
+        let body = item_presence_body(item_id);
+        let xml = self
+            .execute_correlated(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
+            .await?;
+        let item = parse_single_get_item(&xml, item_id)?;
+        if item.item_id != item_id {
+            return Err(EwsError::MalformedXml(
+                bifrost_types::DiagnosticText::support_only(
+                    "GetItem answered a different item than the one requested".to_string(),
+                ),
+            ));
+        }
+        Ok(item)
+    }
+
     /// Fetch one attachment's bytes. EWS has no byte-stream attachment
     /// endpoint (unlike Graph REST's `/attachments/{id}/$value`), so the
     /// content arrives base64-inline in the SOAP body and the parser decodes
@@ -266,6 +292,15 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
     <t:ItemId Id="{escaped_id}"/>
   </m:ItemIds>
 </m:GetItem>"#
+    )
+}
+
+// IdOnly plus the class: valid for every item type, so a probe of an item
+// that turned into a contact or task is never refused over a property.
+fn item_presence_body(item_id: &str) -> String {
+    let escaped_id = xml_escape(item_id);
+    format!(
+        r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds></m:GetItem>"#
     )
 }
 
@@ -499,6 +534,7 @@ mod tests {
             get_item_body("AAMkItem=", super::super::EwsItemShape::Message),
             get_item_body("AAMkItem=", super::super::EwsItemShape::NonMessage),
             get_attachment_body("AAMkAtt="),
+            item_presence_body("AAMkItem="),
         ] {
             assert_eq!(
                 super::super::per_answer_request_ids(&body),

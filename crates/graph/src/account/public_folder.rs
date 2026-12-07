@@ -34,7 +34,10 @@
 //! - **Deletion diffing needs the FULL baseline vs. the FULL scan.**
 //!   Diffing a complete baseline against a partial scan would falsely
 //!   emit the unvisited tail as `Destroyed`; diffing a degraded (empty)
-//!   baseline emits nothing.
+//!   baseline emits nothing. Even a COMPLETE offset-paged walk can skip a
+//!   live row when the folder shifts between pages, so an absence is only a
+//!   candidate: `Destroyed` needs the item's own point read to answer
+//!   not-found or non-mail (`scan_candidates`, `Probe`).
 //!
 //! Conditions:
 //!
@@ -299,6 +302,55 @@ pub(crate) fn deleted_ids(prior_snapshot: &[String], scan_set: &[String]) -> Vec
         .iter()
         .filter(|id| !live.contains(id.as_str()))
         .cloned()
+        .collect()
+}
+
+/// The deletion probe's verdict on one id a full scan did not affirmatively
+/// list (`EwsClient::item_presence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// A correlated `ErrorItemNotFound`, or the item answered as no longer
+    /// mail. The id is gone from the mail projection: emit `Destroyed`.
+    Gone,
+    /// The item answered as mail, or the answer settled nothing (no class, a
+    /// malformed or uncorrelated reply). Keep it tracked; the next scan asks
+    /// again.
+    Kept,
+}
+
+/// The ids a complete full scan cannot judge off its own rows: every id the
+/// cursor tracks (the prior baseline, plus this cycle's incremental
+/// admissions, which the consumer is about to hold) that the scan did not
+/// list with a settled class.
+///
+/// An offset-paged `FindItem` walk over a folder that changes between pages
+/// can skip a live row (a deletion ahead of the cursor shifts the rest left)
+/// or list one twice, but it never invents a row. So a row it did list is
+/// affirmative evidence - of presence, or of a retirement out of mail - while
+/// an absence proves nothing until the item is read on its own. A degraded
+/// folder diffs nothing, so it has no candidates.
+fn scan_candidates(pf: &PublicFolderCursor, poll: &ItemWalk, scan: &ItemWalk) -> Vec<String> {
+    use std::collections::HashSet;
+    if pf.degraded || !poll.complete || !scan.complete {
+        return Vec::new();
+    }
+    let poll = admit_mail(poll.clone());
+    let admitted = incremental_added_ids(
+        &poll.items,
+        pf.watermark.as_deref(),
+        &pf.boundary_ids,
+        &pf.live_ids,
+    );
+    let unresolved: HashSet<&str> = scan.unresolved.iter().map(String::as_str).collect();
+    let affirmed: HashSet<&str> = scan
+        .items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .filter(|id| !unresolved.contains(id))
+        .collect();
+    extend_live_ids(pf.live_ids.clone(), &admitted)
+        .into_iter()
+        .filter(|id| !affirmed.contains(id.as_str()))
         .collect()
 }
 
@@ -759,6 +811,43 @@ struct ItemWalk {
     /// Whether an incomplete walk stopped at `PUBLIC_FOLDER_PAGE_CAP` rather
     /// than on a stalled offset. Picks the error the caller reports.
     capped: bool,
+    /// Ids the walk listed without settling what they are: rows of one id
+    /// that disagree on whether it is mail (a class change landing between
+    /// pages of a shifting listing), or a row with no `ItemClass`. Their rows
+    /// are not trusted to retire or destroy anything; the deletion probe
+    /// decides them (`scan_candidates`).
+    unresolved: Vec<String>,
+}
+
+/// Settle the rows of an offset-paged walk. A listing that shifts between
+/// pages can return the same id twice; the first row stands. Rows of one id
+/// that disagree on mail-ness are both dropped and the id is unresolved, as is
+/// any id whose row carries no class.
+fn settle_rows(rows: Vec<EwsItem>) -> (Vec<EwsItem>, Vec<String>) {
+    use std::collections::{HashMap, HashSet};
+    let mut first_mail: HashMap<String, bool> = HashMap::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
+    let mut kept: Vec<EwsItem> = Vec::new();
+    for row in rows {
+        if row.item_class.is_empty() && !unresolved.contains(&row.item_id) {
+            unresolved.push(row.item_id.clone());
+        }
+        match first_mail.get(&row.item_id) {
+            None => {
+                first_mail.insert(row.item_id.clone(), row.is_mail());
+                kept.push(row);
+            }
+            Some(mail) if *mail != row.is_mail() => {
+                if conflicted.insert(row.item_id.clone()) && !unresolved.contains(&row.item_id) {
+                    unresolved.push(row.item_id.clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    kept.retain(|row| !conflicted.contains(&row.item_id));
+    (kept, unresolved)
 }
 
 impl ItemWalk {
@@ -819,11 +908,13 @@ async fn fetch_all_items(
             PUBLIC_FOLDER_PAGE_CAP,
         ) {
             PageStep::Complete => {
+                let (items, unresolved) = settle_rows(all);
                 return Ok(ItemWalk {
-                    items: all,
+                    items,
                     unhandled_classes: unhandled,
                     complete: true,
                     capped: false,
+                    unresolved,
                 });
             }
             step @ (PageStep::Incomplete | PageStep::CapReached) => {
@@ -835,6 +926,7 @@ async fn fetch_all_items(
                     unhandled_classes: unhandled,
                     complete: false,
                     capped: matches!(step, PageStep::CapReached),
+                    unresolved: Vec::new(),
                 });
             }
             PageStep::Continue(next) => offset = next,
@@ -870,6 +962,7 @@ async fn fetch_rebaseline_items(
         unhandled_classes: page.unhandled_classes,
         complete: true,
         capped: false,
+        unresolved: Vec::new(),
     }))
 }
 
@@ -1438,6 +1531,7 @@ fn reduce_public_folder_poll(
     mut pf: PublicFolderCursor,
     poll: &ItemWalk,
     scan: Option<&ItemWalk>,
+    probes: &std::collections::HashMap<String, Probe>,
     now: u64,
 ) -> PollOutcome {
     use std::collections::HashSet;
@@ -1447,6 +1541,12 @@ fn reduce_public_folder_poll(
     if !poll.complete {
         return PollOutcome::Retry;
     }
+    // Judged against the cursor as it stood, before this poll moves it.
+    let candidates: HashSet<String> = scan
+        .map(|scan| scan_candidates(&pf, poll, scan))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
 
     let poll = admit_mail(poll.clone());
     let scan = scan.cloned().map(admit_mail);
@@ -1530,8 +1630,39 @@ fn reduce_public_folder_poll(
         }
         // A degraded (empty snapshot, was over cap) folder skips the
         // deletion diff and emits no Destroyed.
+        //
+        // The diff runs over everything the cursor tracks: the prior baseline
+        // and this cycle's incremental admissions, which the consumer is
+        // about to hold. An id the scan listed as non-mail is an observed
+        // retirement. An id the scan did not settle is destroyed only on the
+        // probe's `Gone`; otherwise it stays tracked with the observations it
+        // already had. A torn offset-paged walk cannot make an Outlook user
+        // watch a live post vanish, and a post really deleted elsewhere still
+        // leaves view at this scan.
+        let mut retained: Vec<String> = Vec::new();
         if !pf.degraded {
-            for gone in deleted_ids(&pf.live_ids, &scan_set) {
+            let tracked = extend_live_ids(pf.live_ids.clone(), &incremental_ids);
+            let mut gone_ids: Vec<String> = Vec::new();
+            for id in deleted_ids(&tracked, &scan_set) {
+                if candidates.contains(&id) && probes.get(&id) != Some(&Probe::Gone) {
+                    retained.push(id);
+                } else {
+                    gone_ids.push(id);
+                }
+            }
+            // A removal verdict governs the whole batch: an `Updated` before
+            // the `Destroyed` would send the consumer to hydrate a deleted
+            // item, so this cycle's other changes for the id are withdrawn.
+            let gone_encoded: HashSet<ObjectId> = gone_ids
+                .iter()
+                .map(|id| super::foreign::encode_public_item_id(&folder, id))
+                .collect();
+            changes.retain(|change| match change {
+                Change::ObjectChange(object) => !gone_encoded.contains(&object.id),
+                Change::ScopeChange(scope) => !gone_encoded.contains(&scope.id),
+                _ => true,
+            });
+            for gone in gone_ids {
                 // Same folder-qualified id form the additions use, so the
                 // consumer's destroy matches the id it stored.
                 changes.push(Change::ObjectChange(ObjectChange {
@@ -1555,11 +1686,39 @@ fn reduce_public_folder_poll(
         }
         // The full scan is authoritative for the baseline (it already
         // includes this cycle's incremental emissions), so reassign from the
-        // scan set and cap/degrade uniformly.
+        // scan set and cap/degrade uniformly. A retained id keeps the
+        // observations it had: the prior baseline's, or for an admission made
+        // this cycle, the poll row's.
+        let mut versions = item_versions(&scan.items);
+        let mut flags = item_flags(&scan.items);
+        if !retained.is_empty() {
+            let keep: HashSet<&str> = retained.iter().map(String::as_str).collect();
+            let prior_ids: HashSet<&str> = pf.live_ids.iter().map(String::as_str).collect();
+            versions.extend(
+                pf.live_versions
+                    .iter()
+                    .filter(|(id, _)| keep.contains(id.as_str()))
+                    .cloned(),
+            );
+            flags.extend(
+                pf.live_flags
+                    .iter()
+                    .filter(|(id, _)| keep.contains(id.as_str()))
+                    .cloned(),
+            );
+            for item in poll.items.iter().filter(|item| {
+                keep.contains(item.item_id.as_str()) && !prior_ids.contains(item.item_id.as_str())
+            }) {
+                if let Some(key) = &item.change_key {
+                    versions.push((item.item_id.clone(), key.clone()));
+                }
+                flags.push((item.item_id.clone(), item_flags_hash(item)));
+            }
+        }
         let baseline = capped_baseline(
-            scan_set,
-            item_versions(&scan.items),
-            item_flags(&scan.items),
+            extend_live_ids(scan_set, &retained),
+            versions,
+            flags,
             pf.degraded,
         );
         pf.live_ids = baseline.live_ids;
@@ -1739,7 +1898,42 @@ pub(crate) fn public_folder_changes_stream(
             account.public_folders.record_public_item_classes(&folder, &scan.items).await;
         }
 
-        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), now) {
+        // 3. Judge every tracked id the scan did not settle before anything
+        // is destroyed (`scan_candidates`). This rests on public folders
+        // granting read per folder, never per item: in a cycle whose FindItem
+        // on this folder just succeeded under the same routing, a correlated
+        // ErrorItemNotFound means the item is gone, not hidden. Any failure
+        // that is not about the one item - transport, throttling, access,
+        // every other EWS code - terminates the poll through the usual
+        // mapping and nothing from this cycle applies; only a reply that
+        // settles nothing about the item (malformed or uncorrelated) leaves
+        // it tracked for the next scan. Every candidate is probed every scan:
+        // a mass purge costs one point read per removed item, once.
+        let mut probes = std::collections::HashMap::new();
+        if let Some(scan) = &scan {
+            let headers = pf.routing.headers();
+            for id in scan_candidates(&pf, &poll, scan) {
+                let verdict = match ews.item_presence(&id, &headers).await {
+                    Ok(item) if item.item_class.is_empty() || item.is_mail() => Probe::Kept,
+                    Ok(_) => Probe::Gone,
+                    Err(EwsError::SoapFault {
+                        code: crate::ews::SoapFaultCode::ErrorItemNotFound,
+                        ..
+                    }) => Probe::Gone,
+                    Err(EwsError::MalformedXml(_)) => Probe::Kept,
+                    Err(error) => {
+                        let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
+                            .with_scope(ErrorScope::Cursor(scope.clone()));
+                        yield SyncEvent::Terminated(ews_shared_scope_error(
+                            error, &scope, Some(&owner), ctx));
+                        return;
+                    }
+                };
+                probes.insert(id, verdict);
+            }
+        }
+
+        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), &probes, now) {
             PollOutcome::Retry => {
                 // An incomplete walk: no batch, no checkpoint. Retry next
                 // cycle (the folder id is stable across the moved cursor).
@@ -1835,6 +2029,8 @@ mod tests {
             ),
             find_item_response(empty),
             find_item_response(empty),
+            // The scan no longer lists it, so the probe reads it on its own.
+            not_found_get_item(),
         ]);
 
         let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
@@ -1859,7 +2055,210 @@ mod tests {
             panic!("expected a complete live poll: {changes:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("added")]);
-        assert_eq!(script.requests().len(), 3);
+        assert_eq!(script.requests().len(), 4);
+    }
+
+    fn not_found_get_item() -> bifrost_net::test_support::Canned {
+        ews_response(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#.to_string(),
+        )
+    }
+
+    fn present_get_item(id: &str, class: &str) -> bifrost_net::test_support::Canned {
+        ews_response(format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="ck-{id}"/><t:ItemClass>{class}</t:ItemClass></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+        ))
+    }
+
+    fn rows(ids: &[&str]) -> String {
+        ids.iter()
+            .map(|id| {
+                format!(
+                    r#"<t:Message><t:ItemId Id="{id}" ChangeKey="ck-{id}"/><t:ItemClass>IPM.Note</t:ItemClass><t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>"#
+                )
+            })
+            .collect()
+    }
+
+    /// The torn listing itself: the baseline is A..E, and between the scan's
+    /// two pages the folder shifted so C was never listed, while E really
+    /// was deleted. Absence alone used to destroy both. Now each unlisted id
+    /// is read on its own: C answers as live mail and stays, E answers
+    /// not-found and is destroyed.
+    #[tokio::test]
+    async fn a_torn_scan_destroys_only_what_the_probe_proves_gone() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, script) = scripted_ews_account([
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
+            ),
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="false" IndexedPagingOffset="2"><t:Items>{}</t:Items></m:RootFolder>"#,
+                rows(&["A", "B"]),
+            )),
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                rows(&["D"]),
+            )),
+            present_get_item("C", "IPM.Note"),
+            not_found_get_item(),
+        ]);
+        let mut pf = cursor(
+            Some("2026-01-01T00:00:00Z"),
+            None,
+            &["A", "B", "C", "D", "E"],
+        );
+        pf.live_versions = vec![("C".to_string(), "ck-C".to_string())];
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(pf),
+        )
+        .unwrap();
+
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = events.as_slice() else {
+            panic!("expected a complete live poll: {events:?}");
+        };
+        assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("E")]);
+        assert_eq!(script.requests().len(), 5);
+        let Some(Checkpoint::Change(advanced)) = batch.checkpoint.as_ref() else {
+            panic!("an applied poll checkpoints");
+        };
+        let GraphCursorPayload::PublicFolder(next) = decode_cursor(advanced).unwrap() else {
+            panic!("public-folder cursor");
+        };
+        let mut live = next.live_ids.clone();
+        live.sort();
+        assert_eq!(live, ["A", "B", "C", "D"]);
+        // The kept id keeps the observation it had, so no update is lost.
+        assert!(
+            next.live_versions
+                .contains(&("C".to_string(), "ck-C".to_string()))
+        );
+    }
+
+    /// A probe answer that is not about the one item stops the poll: nothing
+    /// from the cycle applies, so no unproven absence turns into a removal.
+    #[tokio::test]
+    async fn a_failed_probe_terminates_the_poll_without_destroying() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
+        let (account, _script) = scripted_ews_account([
+            find_item_response(empty),
+            find_item_response(empty),
+            bifrost_net::test_support::Canned::Response {
+                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                headers: reqwest::header::HeaderMap::new(),
+                body: bytes::Bytes::new(),
+            },
+        ]);
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(cursor(
+                Some("2026-01-01T00:00:00Z"),
+                None,
+                &["gone-or-not"],
+            )),
+        )
+        .unwrap();
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Terminated(_)] = events.as_slice() else {
+            panic!("a failed probe must terminate the poll: {events:?}");
+        };
+    }
+
+    /// The probe's verdicts drive the pure reducer: a kept id stays tracked
+    /// with its prior observations and emits nothing; a gone incremental
+    /// admission withdraws its same-cycle Added rather than sending the
+    /// consumer to hydrate a deleted item first.
+    #[test]
+    fn probe_verdicts_keep_or_withdraw_and_destroy() {
+        let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["kept"]);
+        pf.live_versions = vec![("kept".to_string(), "prior".to_string())];
+        let poll = walk(
+            vec![item("fresh", Some("2026-01-02T00:00:00Z"), false)],
+            &[],
+            true,
+        );
+        let scan = walk(Vec::new(), &[], true);
+        assert_eq!(
+            scan_candidates(&pf, &poll, &scan),
+            vec!["kept".to_string(), "fresh".to_string()]
+        );
+        let probes = [
+            ("kept".to_string(), Probe::Kept),
+            ("fresh".to_string(), Probe::Gone),
+        ]
+        .into_iter()
+        .collect();
+        let (changes, _, next) = unbox_apply(super::reduce_public_folder_poll(
+            pf,
+            &poll,
+            Some(&scan),
+            &probes,
+            5,
+        ));
+        let [Change::ObjectChange(only)] = changes.as_slice() else {
+            panic!("exactly the withdrawal's Destroyed: {changes:?}");
+        };
+        assert_eq!(only.id, emitted_id("fresh"));
+        assert_eq!(only.kind, ObjectChangeKind::Destroyed);
+        assert_eq!(next.live_ids, ["kept"]);
+        assert_eq!(
+            next.live_versions,
+            [("kept".to_string(), "prior".to_string())]
+        );
+    }
+
+    /// A kept incremental admission the scan skipped stays tracked, seeded
+    /// from its poll row, so a later deletion of it can still be reported.
+    #[test]
+    fn a_kept_admission_the_scan_skipped_enters_the_baseline() {
+        let pf = cursor(Some("2026-01-01T00:00:00Z"), None, &[]);
+        let poll = walk(
+            vec![item("fresh", Some("2026-01-02T00:00:00Z"), false)],
+            &[],
+            true,
+        );
+        let scan = walk(Vec::new(), &[], true);
+        let probes = [("fresh".to_string(), Probe::Kept)].into_iter().collect();
+        let (changes, _, next) = unbox_apply(super::reduce_public_folder_poll(
+            pf,
+            &poll,
+            Some(&scan),
+            &probes,
+            5,
+        ));
+        assert_eq!(count_object_change(&changes, "fresh", true), 0);
+        assert_eq!(next.live_ids, ["fresh"]);
+        assert_eq!(
+            next.live_versions,
+            [("fresh".to_string(), "ck-fresh".to_string())]
+        );
+    }
+
+    /// A shifting listing can repeat a row; the first stands. Rows of one id
+    /// that disagree on mail-ness, or a row with no class, settle nothing.
+    #[test]
+    fn settle_rows_dedupes_and_marks_contradictions_unresolved() {
+        let mut task = item("flip", None, false);
+        task.item_class = "IPM.Task".to_string();
+        let mut classless = item("bare", None, false);
+        classless.item_class = String::new();
+        let (kept, unresolved) = settle_rows(vec![
+            item("dup", None, false),
+            item("flip", None, false),
+            item("dup", None, true),
+            task,
+            classless,
+        ]);
+        let ids: Vec<&str> = kept.iter().map(|row| row.item_id.as_str()).collect();
+        assert_eq!(ids, ["dup", "bare"]);
+        assert_eq!(unresolved, ["flip", "bare"]);
     }
 
     #[tokio::test]
@@ -2454,12 +2853,14 @@ mod tests {
             unhandled_classes: Vec::new(),
             complete: true,
             capped: false,
+            unresolved: Vec::new(),
         };
         let scan = ItemWalk {
             items: vec![item("same", Some("2026-01-01T00:00:00Z"), true)],
             unhandled_classes: Vec::new(),
             complete: true,
             capped: false,
+            unresolved: Vec::new(),
         };
         let PollOutcome::Apply {
             changes, cursor, ..
@@ -2553,6 +2954,7 @@ mod tests {
                 unhandled_classes: Vec::new(),
                 complete: false,
                 capped,
+                unresolved: Vec::new(),
             };
             super::super::graph_error::ews_error_to_account_error(
                 walk.incomplete_error("big-folder"),
@@ -2612,7 +3014,28 @@ mod tests {
             unhandled_classes: unhandled.iter().map(|s| (*s).to_string()).collect(),
             complete,
             capped: false,
+            unresolved: Vec::new(),
         }
+    }
+
+    // The reducer with every deletion candidate confirmed gone by the probe:
+    // the verdict a scan's absence carried before the probe existed, so the
+    // tests that pin the rest of the contract read as they always did. The
+    // probe's own tests call `super::reduce_public_folder_poll` with
+    // explicit verdicts.
+    fn reduce_public_folder_poll(
+        pf: PublicFolderCursor,
+        poll: &ItemWalk,
+        scan: Option<&ItemWalk>,
+        now: u64,
+    ) -> PollOutcome {
+        let probes = scan
+            .map(|scan| scan_candidates(&pf, poll, scan))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| (id, Probe::Gone))
+            .collect();
+        super::reduce_public_folder_poll(pf, poll, scan, &probes, now)
     }
 
     #[test]

@@ -1795,6 +1795,28 @@ id with a changed key or flag observation emits `Updated`; a previously admitted
 or non-mail emits `Destroyed`; a newly admitted mail item emits the object
 and its folder membership even below the watermark. An excluded item disappearing
 emits nothing. Incomplete walks cannot advance or reconcile this baseline.
+The scan pages by `IndexedPagingOffset`, and a folder that changes between
+pages can make it skip a live row or repeat one; it never invents a row. So a
+listed row is evidence (repeats collapse to the first row; rows of one id that
+disagree on mail-ness, or a row without a class, settle nothing), while an
+absence is only a candidate. Every tracked id (the prior baseline plus this
+cycle's incremental admissions) the scan did not settle is point-read with an
+IdOnly `GetItem` (`EwsClient::item_presence`) before the reducer runs: a
+correlated `ErrorItemNotFound` or a non-mail answer is `Destroyed`, and that
+verdict withdraws the id's same-cycle `Updated` and `Added`, so the consumer is
+never sent to hydrate a deleted item first; a mail answer, a classless answer
+or a malformed or uncorrelated reply keeps the id tracked with the observations
+it had (an admission seeded from its poll row), to be asked again next scan.
+Any other probe failure terminates the poll through the usual EWS mapping and
+nothing from the cycle applies. Reading not-found as deleted rests on public
+folders granting read per folder, never per item, in a cycle whose `FindItem`
+on that folder just succeeded under the same routing. Chosen by the Outlook
+yardstick: a torn listing must never make a live post vanish, and a post
+deleted elsewhere must still leave view at the next scan. Accepted costs: every
+candidate is probed every scan (a mass purge costs one point read per removed
+item, replayed whole if the poll fails late), and a folder already at
+`PUBLIC_FOLDER_LIVE_IDS_CAP` that keeps an unsettled id degrades like any
+over-cap folder.
 `FindItem` requests flag status and categories and observes read state when
 the default shape supplies it. EWS inventory and polling use the same
 provider-state hash as REST inventory. Incremental
