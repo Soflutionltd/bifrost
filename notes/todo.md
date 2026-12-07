@@ -75,19 +75,15 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **A scoped establishment's wait-budget exhaustion strands a cursorless
-  scope.** `re_establish_scope_inner`'s `WaitBudgetExhausted` exit (in
-  `crates/sync/src/engine/recovery/scoped.rs`) warns and returns with neither
-  a termination nor a retained obligation, so a provider hold can leave a
-  walked or handed-on cursorless scope with no wakeup before its attempt
-  budget is spent. Filed by the SYNCRES7 pass (spar finding, not reproduced).
-- **A parked scope wake does not yield to a schema clear parked after it.**
-  The `ParkedRepair` arm claims and establishes without rechecking
-  `deferred_schema_reset.adopt`, so on resume a parked scope can establish
-  from its old row ahead of a clear queued during the pause; the clear then
-  re-establishes it. Cost is a spare walk and brief old-row visibility, never
-  a lost scope. Pre-existing for every parked obligation. Filed by the
-  SYNCRES7 pass (spar finding, not reproduced).
+- **One-shot establishments do not yield to a pending schema clear.** The
+  `ParkedRepair` arm (`crates/sync/src/engine/supervisor.rs`) now re-arms
+  instead of establishing while a clear is pending, but `EstablishIfAbsent`,
+  `ScopeCreated` and `revalidate_discovery` still establish a cursorless
+  scope ahead of a queued `SchemaReset` wake. Cost is the same spare walk and
+  brief old-row visibility, never a lost scope. Yielding needs the one-shot
+  recorded in the scope table first (a `Restart` record needs the
+  establishment owner, as `condemn_absent` takes it). Filed by the SYNCRES8
+  pass.
 
 ## 2. Blocked on a live probe
 
@@ -208,14 +204,15 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **Copying a CalDAV event with a resource-local fixed zone loses its zone
-  definition.** Read-back carries `Bifrost-Fixed-N` and the resolved instant,
-  but a fresh `EventCreate` from those fields has no source VTIMEZONE. The
-  named start bypasses fixed-zone allocation, and `push_vtimezones` can emit
-  a bare definition that cannot resolve the projected start. An explicit UTC
-  end then has no comparable start instant in the new resource. The same
-  resource's patch retains its existing zone definition. Found in the
-  ZONELESS cold review.
+- **A CalDAV copy of a resource that redefines a tz-database name follows
+  the tz database, not the resource.** A resource defining `Etc/GMT-1` as
+  `+0200`, or a lazy single-offset `Europe/Oslo` block, projects under the
+  name with the resource's instant; a create from those fields writes the tz
+  database's definition, so the copy's instants can differ from the source's
+  (half a year apart for the Oslo case). Which meaning a copy should keep is
+  undecided; custom names the tz database does not know already project as
+  offset times when constant (`resource_local_offset`). Found in the
+  CALDAVCOPY spar.
 
 ### Error model and published surface
 
@@ -247,33 +244,29 @@ by the yardstick, then build.
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
 - **A JMAP cancel cannot say "cancelled, draft restoration unconfirmed".**
-  The cancel door returns `Result<(), AccountError>` and, after a proven
-  withdrawal of a held schedule, returns `Ok` whatever the draft restore did,
-  because an Outlook user must never be told a landed cancel failed. When
-  the restore stays unconfirmed the message remains held in Drafts and the
-  user gets no signal. The honest shape is a cancel receipt that carries the
-  restoration state. It changes the `Account` trait and so reaches
-  `crates/sync`, which is why it is not built in the JMAP crate alone.
-- **JMAP filed schedules stay unprotected at the generic mail doors.** A
-  schedule whose Email was filed into Sent carries no hold marker, so the
-  generic flag, move and destroy doors treat it as any message. Destroying or
-  moving that Sent copy strands the schedule. Protecting it needs a way to
-  recognise a filed schedule's Email, which the hold keyword does not
-  provide; decide the mechanism and whether those doors refuse or route
-  through cancel.
-- **JMAP withdrawal has no durable intent for crash recovery.** A cancel or
-  reschedule that withdraws a held schedule and then crashes before the
-  draft restore leaves the Email held with nothing recording that a
-  withdrawal was in flight. A canceled-only recovery sweep is unsafe, since
-  a held Email named only by a canceled submission is also a reschedule
-  between its cancel and its replacement, and restoring it there opens the
-  draft doors to a duplicate. A durable withdrawal intent, written before the
-  cancel, would let recovery tell the two apart.
-- **JMAP hold digest is not bound to the native Email id.** The digest
-  keyword stops a copied marker from authorizing the destroying sweep or a
-  restore, but it is not bound to the Email's native id, so a marker copied
-  with its digest onto another message is not distinguished by identity.
-  Binding the digest to the native Email id would close that.
+  The JMAP side is built: `cancel_held`
+  (`crates/jmap/src/sync/pim/submission.rs`) classifies the restore riding
+  on the cancel into `held_send::Restore` (restored, gone, refused,
+  unconfirmed, or no restore attached), and `cancel_scheduled_send` drops
+  it. Residue: a cancel receipt on the `Account` trait carrying that state,
+  threaded through `SyncEngine::cancel_scheduled_send`
+  (`crates/sync/src/engine/passthrough.rs`) and every implementer and test
+  double; `Ok` stays tied to the proven withdrawal.
+- **A JMAP reschedule crash leaves a held Email with no withdrawal
+  intent.** Chain JMAPHELD3 in flight. Links 3 and 4 remain in
+  `notes/JMAPHELD3-design.md` (generation-tagged withdrawn/dispatching
+  markers, an exact-state claim race and sweep recovery).
+- **A JMAP filed reschedule has no pending row between its cancel and its
+  replacement.** Even with the generic doors refusing Emails a pending
+  submission names, a filed (Sent copy) schedule being rescheduled has only
+  a canceled row in that window, so an expunge or move can strand it. Needs
+  a transient, operation-specific claim the mutation doors check, for both
+  kinds of schedule. Filed by JMAPHELD3 (spar finding).
+- **A cancelled JMAP filed schedule stays in Sent.** An Outlook user expects
+  a withdrawn message back in Drafts; the held restore cannot do that for a
+  filed copy, which needs a mailbox transition and a rule for other
+  memberships and for schedules another client created. Filed by JMAPHELD3
+  (spar finding).
 - **JMAP plan derivation has no non-gating role for an unproven staging
   create beside a refused send.** `failed_submission`
   (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
@@ -547,12 +540,6 @@ by the yardstick, then build.
 
 ### New capability
 
-- **Observability residue (OBSERV, 2026-12-07).** Remaining chain work is
-  the per-Net recording hook for HTTP and the JMAP WebSocket upgrade (b),
-  sync publication and checkpoint decision counters plus the count of
-  durably acknowledged backfill pages (d), and IMAP and SMTP connection
-  telemetry (e). Rulings and links are in `notes/OBSERV-design.md`.
-
 - **Link webhook intake to coalesced push reconciliation.** Explore bounded
   local tracing links from contributing webhook spans to a reconcile under
   the attachment. The reconcile remains independent of consumer W3C header
@@ -618,31 +605,51 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **An explicit recurrence write on an occurrence row is not refused.**
-  A `RecurrenceEdit::Set` carrying a rule, or `RecurrenceEdit::Clear`, on
-  an event id naming one occurrence or exception reaches Graph and Google
-  writers as a schedule write on that instance (JMAP refuses occurrence ids
-  before I/O; CalDAV refuses on override VEVENTs). Changing the repeat
-  schedule belongs to the master; an Outlook user editing one meeting
-  expects only that meeting touched. Decide: refuse `Unsupported` before
-  I/O on a known instance, as JMAP does. (A copied identity-only recurrence
-  is already no edit.)
-
-- **Graph treats an echoed, unchanged start as a series move.**
-  `restarted_series` (`crates/graph/src/account/calendar.rs`) re-sends the
-  stored recurrence with its range start moved to any supplied `start`,
-  without comparing it to the fetched start. A consumer copying the read
-  start into a title edit can reset a range that Graph holds earlier than
-  the first occurrence, shifting the interval phase or a `COUNT` origin.
-  CalDAV already treats an echoed start as no move (`start_is_echo`).
-
-- **A copied partial recurrence can be replayed onto another snapshot.**
+- **CalDAV replays a copied partial recurrence onto another snapshot.**
   A `RecurrenceEdit::Set` built from an `incomplete` read that still has a
-  rule or dates (Google/CalDAV lost RDATE or EXDATE values, aliased keys) is
-  a schedule write. The Google, CalDAV and JMAP guards check the snapshot
-  being written over, not whether the input itself is complete, so a copy
-  replayed against a repaired or different snapshot can rewrite the series
-  with the partial dates.
+  rule or dates (lost RDATE or EXDATE values, aliased keys) is a schedule
+  write, and the CalDAV guard (`UnrepresentableRecurrence` in
+  `crates/caldav/src/ical.rs`) checks the resource being written over, not
+  the input, so a copy replayed against a repaired or different resource
+  rewrites the series with the partial dates. Google and JMAP now refuse
+  such a `Set` `Unsupported` before any I/O, Graph refuses it unless it is
+  the echo or range edit of the stored series; CalDAV should refuse it the
+  same way (patch and, if the shared contract follows, create).
+
+- **The shared contract still says `EventRecurrence::incomplete` is
+  ignored on writes.** `crates/types/src/calendar.rs` (field doc, and
+  `RecurrenceEdit`) and `reference/types.md` "Recurrence patches" say the
+  flag is ignored and that a `Set` with a rule or dates is a schedule write
+  even when copied from an incomplete read. Graph, Google and JMAP now read
+  the flag: an incomplete `Set` is refused unless the provider proves it an
+  echo or range edit (Graph). The types text should say so. Related, from
+  the same spar: `EventCreate` carrying an incomplete recurrence is not
+  refused anywhere; and an explicit rule-only or range-only edit (keep the
+  stored dates, change the rule or end) would let a consumer change the
+  schedule of a series read incomplete, which the refusals now block on
+  Google and JMAP for a series incomplete only through aliased keys.
+
+- **A Graph series write with no change key is unconditional.** `update`
+  sends the PATCH without `If-Match` when the fetch returned no change key
+  and the caller passed no version. A range edit (`stored_range_moved`) and
+  a start move (`restarted_series`) send the whole fetched recurrence back,
+  so a pattern a delegate changed after the fetch is silently restored.
+  Requiring a validator on those branches is the candidate fix.
+
+- **A Graph start write in a DST fold names either pass.** A shown series
+  start in the second pass of a fall-back hour carries its instant, but
+  `graph_time` sends only the wall clock and zone, which Graph may read as
+  the first pass. Pre-existing for every start write; noted because a copied
+  start (now recognised as no move for the recurrence) still goes out.
+  Separately, a title edit copying only the start of an all-day Graph event
+  is refused by the one-bound all-day rule.
+
+- **Google lossy reads that are not `incomplete` can be replayed.** A second
+  RRULE, an EXRULE or an unwritable parameter sets `lossy` in
+  `crates/google/src/account/calendar/recurrence.rs` but not `incomplete`,
+  so a copy of such a read passes the new input refusal and can replace a
+  clean target with the one shown rule. The same-snapshot guard still
+  refuses it over the lossy original.
 
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
