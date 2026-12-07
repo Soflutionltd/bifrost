@@ -285,17 +285,25 @@ by the yardstick, then build.
   threaded through `SyncEngine::cancel_scheduled_send`
   (`crates/sync/src/engine/passthrough.rs`) and every implementer and test
   double; `Ok` stays tied to the proven withdrawal.
-- **A JMAP filed reschedule has no pending row between its cancel and its
-  replacement.** Even with the generic doors refusing Emails a pending
-  submission names, a filed (Sent copy) schedule being rescheduled has only
-  a canceled row in that window, so an expunge or move can strand it. Needs
-  a transient, operation-specific claim the mutation doors check, for both
-  kinds of schedule. Filed by JMAPHELD3 (spar finding).
-- **A cancelled JMAP filed schedule stays in Sent.** An Outlook user expects
-  a withdrawn message back in Drafts; the held restore cannot do that for a
-  filed copy, which needs a mailbox transition and a rule for other
-  memberships and for schedules another client created. Filed by JMAPHELD3
-  (spar finding).
+- **A JMAP filed cancel's return to Drafts is not crash durable.**
+  `cancel_held` (`crates/jmap/src/sync/pim/submission.rs`) restores a filed
+  Email by a separate exact-state write after the confirmed withdrawal
+  (`filed_send::settle`), so a crash between the two leaves the cancelled
+  message in Sent with no marker recovery can find. Closing it needs a
+  durable cancel intent written before the withdrawal that takes part in the
+  same claim-ownership rules as the reschedule's (`filed_send` module doc).
+  Filed by JMAPFILED (spar finding).
+- **A JMAP reschedule claim whose outcome is unknowable locks the message
+  against the generic doors indefinitely.** A filed Email left with a
+  dispatching marker (a lost create answer whose implicit cleanup also
+  failed, or a crash between claim and create), or with a withdrawing
+  marker whose original submission the provider purged, is refused by
+  move, destroy and the draft doors forever, since a dispatch may have gone
+  out and no clock may release it. A crash between the pre-cancel claim and
+  the cancel also blocks rescheduling (not cancelling) that send until the
+  original resolves. Needs an explicit user-visible abandonment door (or a
+  `prepared` phase recovery may take over), decided by the yardstick.
+  Filed by JMAPFILED (spar finding).
 - **JMAP plan derivation has no non-gating role for an unproven staging
   create beside a refused send.** `failed_submission`
   (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
@@ -311,29 +319,6 @@ by the yardstick, then build.
   Needs the error-model owner.
 
 ### Engine behaviour
-
-- **A transient ledger failure can lose a successful cutover's commit
-  verdict.** If the store rejects the write that removes a reattach's
-  attempt-owned undo records, `pardon_rows`
-  (`crates/sync/src/engine/writer/provisional.rs`) logs the failure and drops
-  the verdict, and ordinary ledger writes carry the undo records forward. If
-  the attachment ends before a qualifying replacement row is persisted, the
-  next writer treats the cutover as abandoned and restores the old priors.
-  Keeping the verdict for retry after reconciliation and through detach
-  drain would close it; that is a durability guarantee the REBASERES2 design
-  did not rule. (REBASERES2 green cold review 01a25081-be3d-7452-9014-
-  f3ebde37cc14, P2, filed per the scope-fence rule.)
-
-- **A panic inside a reattach's commit hook can abort a committed cut.**
-  `replace_topology_committing`'s hook (`engine/reattach/transaction.rs`)
-  swaps the account and marks the attempt cut, then fences scopes and
-  installs the topology; `guard.swapped` runs only after the hook returns. If
-  the hook unwinds in between, the guard still sees `rollback_owed` and posts
-  an abort for a cutover that happened, undoing the replacement's staged
-  demands. The same ambiguity exists for the account swap itself. Fix by
-  moving the guard's commit-ownership transition (and `admitted`) into the
-  hook at the swap. Found by the REBASERES2 link 5 spar
-  (01a25086-9aa3-78f0-a668-09f74683d5f7), not reproduced.
 
 - **A public folder that loses continuity after the account demand cleared
   gets no repair.** Once the account rebaseline demand is settled, a later
@@ -369,23 +354,6 @@ by the yardstick, then build.
   a proof. Found by the PROBEKEPT spar; settled by the PFFLAGS spar
   (01a250b7-820a-78f1-9684-1b8b42f8d969).
 
-- **CaughtUp's documented meaning is wider than an EWS public folder can
-  deliver.** The bifrost-types `CaughtUp` / `LiveFrontier` docs and the
-  rebaseline children proof in reference/sync.md read as "the consumer holds
-  everything through the frontier"; the Graph public-folder lane now states
-  it certifies scan-based reconciliation only (entry above). The shared
-  docs should say which of the two the engine's proof relies on. Lateral
-  from the PFFLAGS spar (01a250b7-820a-78f1-9684-1b8b42f8d969).
-
-- **Rebaseline attempts are not drained before detach closes the
-  provider.** The repair worker's `JoinSet` aborts its attempt tasks when the
-  worker returns, but nothing waits for those children to drop their provider
-  streams, drive leases and establishment owners, so the worker's exit is not
-  a witness that they are gone. If teardown relies on that witness before
-  closing the account, it needs a child-drain path or direct ownership of the
-  attempts. Found by the REBASERES2 spar (01a2503e-2748-7b91-abfc-40389799dff3),
-  not reproduced.
-
 - **Graph EWS public-folder repair refuses every folder over 1,000 items.**
   `fetch_rebaseline_items` needs one exhausted FindItem response, now asked
   at Exchange's 1,000-row default limit, because a repair must list the
@@ -414,16 +382,6 @@ by the yardstick, then build.
   data is sent, amortized over an epoch so it does not cost a store write per
   batch. Documented as a limit in `reference/sync.md` ("Live delivery
   gaps"). (LIVEGAP spar 01a250e0-3d4f-7820-9fc2-7a790799fd32.)
-
-- **Topology bars die with the delivery instance.** `Issuance::absences`
-  and `bindings` live in one attachment's `ChangeDelivery`. A consumer that
-  committed a destructive removal of F, then a detach and an attach whose
-  discovery still omits F: the fresh gate has no bar, so a later
-  `Created(F)` establishes and publishes without a listing marker, into a
-  key the consumer ignores. Needs the listing requirement to live as long as
-  the consumer's removal (durable bars, or a rule that a fresh attachment
-  publishes a newly known scope only after a marker lists it). Attach path,
-  not the cutover. (CUTOVERBAR spar 01a25207-ac24-7333-82c1-321c8a73b843.)
 
 - **A cursorless scope can hold a bounded push slot a healthy sibling
   wanted, and push re-admission has no trigger for scopes that gain a cursor,
@@ -535,15 +493,6 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **An id named both as an entry and as a removal on one inventory page has
-  no order.** `publish_inventory` lays entries before removals; Graph delta
-  splits values and tombstones into separate vectors
-  (`crates/graph/src/account/delta.rs`), so provider order between the two
-  is lost. The consumer contract (reference/sync.md, "Inventory entries")
-  now says the layout is not evidence; preserving provider order, or
-  reconciling the conflict at the producer, would make it so. Found by the
-  inventory-content spar.
-
 - **A pause-declined directive restart is forgotten at detach.** A
   `RestartScope` (or a downgrade's restart) of a cursorless scope declined
   by capacity while the account runs now cuts its row durably before it
@@ -628,24 +577,6 @@ Narrow edge cases, audits with no known defect, and design work.
   on a successor. A bounded lock wait in the push controls alone is a valid
   smaller step if it distinguishes a timeout before the lock from one after
   provider deletes began.
-- **A bandwidth cap set during a reopen's cutover window never reaches the
-  replacement, and cap writes are not fenced by attachment** (sync). The
-  priority is now replayed after the cutover in `reattach_phased`; the cap is
-  deliberately not, because provider cap setters (Google forwards to
-  `AccountNet`, which writes the `BandwidthBudget` shared by account id) are
-  not owned by one attachment: a reopen stalled past detach's `reopen_lock`
-  timeout, or the pre-discovery `apply_to(next, None)`, or a control applier
-  mid-apply, can overwrite the cap a fresh same-id attach just reset to
-  `None`. Fix: an attachment-ownership fence where the shared budget is
-  mutated, then replay the cap at the cutover beside the priority. Found by
-  spar on the priority replay (codex session 01a251a6).
-- **One injected Graph `AccountNet` opened under two engine ids moves its
-  registration between them** (graph). With `with_account_net` there is no
-  parent `Net`, so `GraphClient::open_transport` retags the template handle;
-  a seed used for A then B, followed by a reopen of A (even one that fails),
-  retags B's live registration back to A. Deciding whether an injected seed
-  binds to its first engine id and refuses another is a product ruling.
-
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
   retention), but a target can still scan its whole bucket (same scope, same

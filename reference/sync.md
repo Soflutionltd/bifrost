@@ -3461,9 +3461,14 @@ replay can drop a gap the receipt alone records; the accepted costs are a
 redundant repair per replay, and a delayed receipt's expired token spending
 the lineage budget into an operator-visible block. A repair result cannot
 discharge what an import rebound, because results bind to an entry revision
-(see "Repair and lineage budgets"). The backfill lane stays closed for another
-reason: a stored completion marker reads the scope back as complete so
-reopened debt would wait on nothing. The position is withheld because nothing orders it
+(see "Repair and lineage budgets"). When a prior attachment's change receipt
+imports debt that blocks completion, the writer reopens the live backfill scan
+and records a backfill purge with the imported debt. This invalidates stored
+completion and resume positions even if the process exits before the rescan.
+It also applies to saved change receipts adopted at attach and to markers
+written by inventory fusion. Enterprise users expect missing mail to arrive
+even after a folder previously finished syncing. The position is withheld on
+ordinary acknowledgement because nothing orders it
 against what this attachment made durable since: a change cursor written back
 over a later one rewinds the scope, and a snapshot-diff provider (CardDAV,
 CalDAV without a sync token, the IMAP known-UID diff) then diffs the server
@@ -6850,6 +6855,8 @@ was at version 23, and the public ledger API could already write it, so it
 decodes from version 23 (`wire::ledger::SCHEDULED_SENDS_LIST_OPERATION_VERSION`)
 rather than from 28: a stricter floor would read such a row as corrupt, and
 attach clears a corrupt ledger with every checkpoint of the account.
+Version 29 adds a counted table of previously listed topology scope keys
+before the optional reasons. Older rows start with an empty listing history.
 The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through
@@ -6926,6 +6933,14 @@ bootstrap marker never goes to the ring. Pinned by
   destructive (with the account demand) if a demand is outstanding,
   unacknowledged, and no live receiver holds it; otherwise a provenance
   snapshot with no demand. A gate no attach installed issues no marker.
+  The writer durably remembers namespace-bound scope keys before exposing
+  an attach, cutover or cut marker that lists them. A fresh attachment bars
+  any historical key its discovery does not bind, including a key sighted
+  only as unclassified. A later listing marker lifts the bar before the
+  scope can publish. This keeps a removed folder from returning unlisted
+  even if the consumer committed its removal and exited before acknowledging
+  the destructive marker. An aborted topology change may conservatively add
+  keys to the history.
 - **Cutover** swaps the account handle, bumps the drive generation, raises the
   scope fence of every scope the retiring incarnation may still produce for
   that the new discovery does not list, and enqueues the marker to every live

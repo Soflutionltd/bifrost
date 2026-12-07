@@ -2317,6 +2317,9 @@ state defensively. A page with neither link is a contract violation, never a
 successful cursor-less completion.
 `@removed` entries populate `InventoryBatch::removed` using the same scoped
 object ids as live entries, and mail removals evict their cached change key.
+On each inventory or rebaseline page, the last wire occurrence of a scoped
+object id determines its sole sighting or removal. Outlook users expect a
+restored item to stay visible and a later removal to take effect.
 Harvested etags fold into the bounded LRU `account.etag_index` for the next
 `If-Match`. Both engine inventory paths emit these tombstones as
 `ScopeChange::Removed` in the same batch as the page's accepted checkpoint.
