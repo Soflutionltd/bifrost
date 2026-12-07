@@ -2856,12 +2856,9 @@ async fn a_withheld_completion_sentinel_is_not_announced_durable() {
     writer.await.expect("writer exits");
 }
 
-/// A waiver releases the scope - and only a waiver can.
-///
-/// Without it the barrier and the withheld sentinel together would leave a
-/// permanently-degraded scope with no escape at all, which is the trade the
-/// project explicitly refused: declared loss beats permanent
-/// non-convergence.
+/// A waiver accepts declared loss and releases the withheld sentinel without
+/// claiming proof. A covering proof or an explicit `SyncEngine::release_barrier`
+/// can also unblock the scope.
 #[tokio::test]
 async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
     let (account, store, coverage, tx, writer) = writer_harness();
