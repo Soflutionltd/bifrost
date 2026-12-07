@@ -234,22 +234,27 @@ Google factories use the shared default Net.
 a shorter quota deadline cannot relabel a longer rate deadline, and a shorter
 rate deadline cannot weaken a longer quota hold.
 
-`RequestBuilder::hold_gate(key)` checks that registry immediately before every
-wire attempt, after concurrency admission, rate admission and token lookup or
-refresh. This includes net-internal retries and redirect hops. A held gate
-returns `Error::LocalHold { key, held, evidence }` without dispatching or
-recording anything back into the hold. Already dispatched attempts finish.
-Rate admission is refunded by the existing debit guard on a local refusal.
+`RequestBuilder::hold_gate(key)` checks that registry three times per wire
+attempt, including net-internal retries and redirect hops: at the top of each
+pass, before token lookup and before any concurrency claim, so a known hold
+never queues for capacity; again right after the claim is granted, before rate
+admission; and immediately before dispatch, after rate admission and token
+lookup. A held gate returns `Error::LocalHold { key, held, evidence }` without
+dispatching or recording anything back into the hold. Already dispatched
+attempts finish. The claim is released, and an armed rate debit refunded,
+before the hold is decided.
 
 `RequestBuilder::absorb_short_holds()` applies the "Who owns a retry" split
-to the gate. Before each pass of the attempt loop (ahead of rate admission,
-token lookup and attempt counting), a held key whose remaining time, added
+to the gate. At any of those checks, a held key whose remaining time, added
 to the hold time the request has already slept, is at most
-`RetryPolicy::max_absorbed_wait` and fits the deadline is slept and re-read;
-any other hold refuses there with `LocalHold`. The gate sleep allowance is
-separate from the status-retry one. The dispatch-time check is unchanged, so
-a hold recorded during admission or token lookup still refuses. Graph opts
-in; Gmail's project hold does not.
+`RetryPolicy::max_absorbed_wait` and fits the deadline is slept, holding no
+claim and no rate debit, and the pass restarts; any other hold refuses with
+`LocalHold` carrying the hold observed. Bounces never number an attempt. The
+gate sleep allowance is separate from the status-retry one. Graph opts in;
+Gmail's project hold does not, and refuses at whichever check sees the hold.
+Not covered: a request already parked in rate admission when a hold is
+published learns of it only when admitted (or when its deadline ends), still
+holding its claim meanwhile.
 
 `evidence.attempts()` retains the earlier diagnostics in order, including transport state and
 response status, headers and capped diagnostic body. An initial refusal has no
@@ -388,7 +393,8 @@ different moments. `RequestBuilder::timeout` (or `deadline`) is an
 **end-to-end** deadline running from the call: it bounds the wait for a
 concurrency claim as well as everything after. `AccountSpec::execution_timeout`
 is the account's **execution budget** for buffered requests (`send`): its
-clock starts only once the request holds its concurrency claims, because
+clock runs from the call but is paused for every concurrency-claim wait (a
+request claims per wire attempt, so a retry can queue again), because
 queueing behind healthy sibling requests is not a slow server, and counting it
 turned a busy backfill into local `Timeout { Unsent }` errors that a mutation
 campaign spent its retries on without reaching the wire. When both apply, the
@@ -401,11 +407,11 @@ continues making progress distinct from a stalled one. JMAP, DAV, Google and
 Graph set an execution budget; Google and Graph exempt their payload doors
 (`reference/google.md`, `reference/graph.md`).
 
-The total deadline is computed once before the redirect walk (the execution
-budget joins it once the claims are held). Every wire
+The total deadline is computed once before the redirect walk; the execution
+budget's end moves later by each claim wait (`ExecutionClock`). Every wire
 attempt receives only the time remaining, and rate-limit admission, token
 lookup or refresh, response-header waits, and retry sleeps are bounded by the
-same deadline. Redirects reset their per-hop retry and 401 budgets but never
+earlier of the two; claim waits are bounded by the total deadline alone. Redirects reset their per-hop retry and 401 budgets but never
 the deadline. Retry attempts, the one-shot 401 recovery, redirect hops, and the
 overall deadline are represented by separate budget types so their arithmetic
 cannot be reset or borrowed from one another. `RequestDeadline` owns all of its
@@ -1053,9 +1059,24 @@ removes it; cancelling an unpolled grant releases its full demand. Transfer to
 an owned guard happens synchronously under the mutex. Wakers are collected
 under the mutex and woken or dropped after unlocking.
 
-Claims are acquired once before the first wire attempt and held across retries
-and redirect hops until the response body ends. The request's total deadline
-bounds admission and expires as `Timeout { Unsent }`. `send` releases on return;
+Claims are taken per wire attempt and held only while the request makes wire
+progress. Each pass of the attempt loop decides a known hold and looks up its
+credential first, holding nothing, then claims, then takes rate admission,
+then dispatches. Every local wait releases the claim before it starts: a
+transport backoff (which also refunds the unanswered attempt's rate debit at
+once), an absorbed status retry sleep, the 401 refresh, a hold sleep, and the
+move to a redirect hop after the 3xx body drains. The next attempt queues
+again at its original precedence, behind same-rank waiters already queued.
+The provider limits the claims model (JMAP `maxConcurrentRequests`, Graph's
+per-mailbox four) count concurrent server work, which an answered and drained
+attempt no longer is. The final attempt keeps its claims until the response
+body ends. The request's total deadline bounds each admission and expires as
+`Timeout { Unsent }`, carrying earlier attempts as evidence. Each re-entry
+looks up the credential again: a token whose issuer expiry passed while the
+attempt queued for its claim or rate slot sends the pass back once to resolve
+it outside admission rather than spending the single 401 recovery; a 401
+replacement token is kept until the attempt that sends it dispatches.
+`send` releases on return;
 `send_streaming` and `download_stream` carry the owned guard collection in the
 body stream until it ends, fails or is dropped. Keeping a streamed body open
 while awaiting more work on the same limit can deadlock.
@@ -1094,8 +1115,9 @@ non-Interactive grants leave one unit for Interactive work, except while a
 full-width non-Interactive grant is outstanding. Not covered: an earlier
 weighted Interactive head can hold a later single-unit one behind it; capacity
 granted before a shrink is not reclaimed; a claim holds its unit through
-credential waits, absorbed retry waits and its whole body; shared credential
-refresh is a dependency outside the queues; IMAP mail does not admit through
+rate admission and its whole body; shared credential refresh is single-flight and outside the queues, so an
+open can wait on a refresh a backfill request started (it needs that token
+regardless, and the wait holds no claim); IMAP mail does not admit through
 net at all (its session pool ranks by the same rule; see `reference/imap.md`).
 
 `AccountNet::shared_concurrency_limit(key, limit)` accesses a registry on its

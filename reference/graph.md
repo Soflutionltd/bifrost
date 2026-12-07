@@ -3786,15 +3786,13 @@ the engine then records ALONE.
   user opening a message during a sibling's brief throttle sees a delay rather
   than an error, and a longer one refuses with `LocalHold` before dispatch,
   stamped with that mailbox's budget (operation-only engine pacing, see
-  `reference/net.md`). A hold recorded while a request already waits in
-  rate admission or token lookup refuses rather than sleeps. A chunk mixing
+  `reference/net.md`). A known hold is decided before the envelope queues for
+  mailbox capacity, and a short hold, including one recorded while it queued
+  or waited in rate admission, is slept holding no claim. A chunk mixing
   mailboxes is partitioned (Batch admission above), so a held mailbox
   withholds only its own legs and the healthy mailboxes' legs are sent. A
   batch's outer 429 publishes nothing: Microsoft throttles at several scopes,
-  so it does not prove the partition's mailbox was the one refused. Residual:
-  net acquires a request's concurrency claim before its first hold check, so
-  a batch envelope can queue for (or sleep holding) mailbox capacity before
-  a known hold refuses it; it never dispatches into the hold.
+  so it does not prove the partition's mailbox was the one refused.
 - **Ungated streams and Exchange surfaces.** Downloads add no Outlook claim:
   a streamed body holds its permit until drained or dropped, and Graph has
   no admission deadline, so a claim risks an indefinite local stall where a

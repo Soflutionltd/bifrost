@@ -35,7 +35,8 @@ use crate::precedence::Precedence;
 /// Granted waiters may resume in any order; a granted future neither polled
 /// nor dropped reserves capacity.
 ///
-/// Requests hold demand across retries and redirects until the response body
+/// Requests claim demand per wire attempt, release it before every local wait
+/// between attempts, and the final attempt holds it until the response body
 /// ends, fails or is dropped. Keeping a streamed body open while awaiting more
 /// work on the same limit can deadlock. Admission waits obey the total request
 /// deadline and expire as `Timeout { Unsent }`.

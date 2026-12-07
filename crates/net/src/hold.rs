@@ -296,6 +296,115 @@ mod tests {
         assert_eq!(script.requests().len(), 1);
     }
 
+    /// A hold already known is decided before the request queues for a
+    /// claim: it refuses at once against a limit another request fills.
+    #[tokio::test(start_paused = true)]
+    async fn a_known_hold_refuses_without_queueing_for_a_claim() {
+        let script = ScriptedDispatch::new([Canned::Pending]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let limit = ConcurrencyLimit::new(1);
+        let mut first = std::pin::pin!(
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .send()
+        );
+        assert!(first.as_mut().now_or_never().is_none());
+        net.shared_hold("parked")
+            .record(deadline(60), HoldKind::QuotaExhausted);
+        let refused = account
+            .get("https://hold.test")
+            .without_bearer_auth()
+            .concurrency_limit(limit)
+            .hold_gate("parked")
+            .absorb_short_holds()
+            .send()
+            .now_or_never();
+        assert!(
+            matches!(refused, Some(Err(Error::LocalHold { .. }))),
+            "the known hold refused before the claim queue"
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// An absorbing gate sleeps a short known hold holding no claim, so a
+    /// sibling on the same limit runs during the sleep.
+    #[tokio::test(start_paused = true)]
+    async fn an_absorbed_hold_sleeps_without_holding_capacity() {
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::OK, b"sibling"),
+            canned(StatusCode::OK, b"absorbed"),
+        ]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let limit = ConcurrencyLimit::new(1);
+        net.shared_hold("short")
+            .record(deadline(3), HoldKind::RateLimited);
+        let mut absorbing = Box::pin(
+            account
+                .get("https://hold.test/absorbed")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .hold_gate("short")
+                .absorb_short_holds()
+                .send(),
+        );
+        assert!(absorbing.as_mut().now_or_never().is_none());
+        let sibling = account
+            .get("https://hold.test/sibling")
+            .without_bearer_auth()
+            .concurrency_limit(limit)
+            .send()
+            .now_or_never()
+            .expect("the sibling is not queued behind the sleeping request")
+            .expect("sibling succeeds");
+        assert_eq!(sibling.body, bytes::Bytes::from_static(b"sibling"));
+        let absorbed = absorbing.await.expect("dispatched after the hold");
+        assert_eq!(absorbed.body, bytes::Bytes::from_static(b"absorbed"));
+    }
+
+    /// A short hold recorded while an absorbing request queued for its
+    /// claim is slept, with the claim released, rather than refused.
+    #[tokio::test(start_paused = true)]
+    async fn an_absorbing_gate_sleeps_a_hold_recorded_while_it_queued() {
+        let script = ScriptedDispatch::new([Canned::Pending, canned(StatusCode::OK, b"absorbed")]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let limit = ConcurrencyLimit::new(1);
+        let mut first = Box::pin(
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .send(),
+        );
+        assert!(first.as_mut().now_or_never().is_none());
+        let queued = tokio::spawn({
+            let account = account.clone();
+            async move {
+                account
+                    .get("https://hold.test/absorbed")
+                    .without_bearer_auth()
+                    .concurrency_limit(limit)
+                    .hold_gate("late")
+                    .absorb_short_holds()
+                    .send()
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        net.shared_hold("late")
+            .record(deadline(3), HoldKind::RateLimited);
+        drop(first);
+        let start = Instant::now();
+        let absorbed = queued.await.unwrap().expect("dispatched after the hold");
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        assert_eq!(absorbed.body, bytes::Bytes::from_static(b"absorbed"));
+        assert_eq!(script.requests().len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn hold_recorded_during_rate_admission_prevents_dispatch() {
         let script = ScriptedDispatch::new([canned(StatusCode::OK, b"")]);

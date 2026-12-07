@@ -450,14 +450,13 @@ impl RequestBuilder {
 
     /// Sleep through a short hold on the `hold_gate` key instead of refusing.
     ///
-    /// Checked before each pass of the attempt loop (before rate admission,
-    /// token lookup and attempt counting): a held key whose remaining time,
-    /// added to the hold time this request has already slept, is at most
-    /// `RetryPolicy::max_absorbed_wait` and fits the deadline is slept, then
-    /// re-read. Any other hold refuses there with `Error::LocalHold`. The
-    /// gate sleep budget is separate from the status-retry allowance. The
-    /// dispatch-time gate still refuses a hold recorded while admission or
-    /// token lookup waited. This is the "Who owns a retry" split applied to
+    /// Applies at every gate check (before the claim, after the claim grant,
+    /// and at dispatch): a held key whose remaining time, added to the hold
+    /// time this request has already slept, is at most
+    /// `RetryPolicy::max_absorbed_wait` and fits the deadline is slept with
+    /// no claim or rate debit held, then the pass restarts. Any other hold
+    /// refuses with `Error::LocalHold`. The gate sleep budget is separate
+    /// from the status-retry allowance. This is the "Who owns a retry" split applied to
     /// holds: a user waiting on a request a sibling's short throttle blocks
     /// sees a brief delay, not an error.
     #[must_use]
@@ -575,8 +574,9 @@ impl RequestBuilder {
     /// Add a weight-1 claim on `limit`, in addition to the account claim
     /// and every other request claim. Repeated limits have their weights summed.
     ///
-    /// The slot is taken before the first wire attempt and held across
-    /// retries and redirect hops until the response body ends. For
+    /// The slot is taken per wire attempt and released before every local
+    /// wait (retry sleep, 401 refresh, hold sleep, redirect hop); the final
+    /// attempt holds it until the response body ends. For
     /// `send_streaming` that is when the body stream ends, fails or is
     /// dropped; see [`ConcurrencyLimit`] for the deadlock that follows from
     /// holding a streamed body open while awaiting another request on the
@@ -1226,6 +1226,53 @@ fn normalize_claims(
     Ok(normalized)
 }
 
+/// Decide an observed hold: an absorbing gate sleeps it when it fits both
+/// the remaining absorb budget and the deadline, and every other case
+/// refuses with the hold in hand. A timer waking past the deadline keeps
+/// the hold as the caller's pacing evidence rather than a bare timeout.
+/// The caller has released its claims and rate debit before calling, so the
+/// sleep holds neither.
+async fn absorb_or_refuse(
+    held: crate::Held,
+    absorbing: bool,
+    budget: Duration,
+    deadline: RequestDeadline,
+) -> Result<Duration, crate::Held> {
+    let wait = held.deadline.remaining();
+    if !absorbing || wait > budget || !deadline.fits(wait) {
+        return Err(held);
+    }
+    let slept = deadline.sleep(wait).await;
+    if slept.is_err() || deadline.remaining().is_err() {
+        return Err(held);
+    }
+    Ok(wait)
+}
+
+/// Whether the issuer-given expiry of `token` has passed, on the tokio clock
+/// the token refresher also judges expiry by. Opaque tokens never are.
+fn token_expired(token: &AccessToken) -> bool {
+    token
+        .expires_at()
+        .is_some_and(|at| tokio::time::Instant::from_std(at) <= tokio::time::Instant::now())
+}
+
+fn local_hold(
+    key: &crate::HoldKey,
+    held: crate::Held,
+    prior_attempts: &mut Vec<Error>,
+    ledger: &crate::AttemptLedger,
+) -> Error {
+    Error::LocalHold {
+        key: key.as_str().to_owned(),
+        held,
+        evidence: crate::RequestEvidence::from_ledger(
+            std::mem::take(prior_attempts),
+            ledger.clone(),
+        ),
+    }
+}
+
 async fn acquire_claims(
     claims: Vec<(ConcurrencyLimit, usize)>,
     precedence: crate::precedence::Precedence,
@@ -1345,11 +1392,12 @@ async fn exchange(
     let policy = retry.unwrap_or_else(|| account.default_retry().clone());
     let retry_attempt_limit = policy.max_attempts;
     let redirect_policy = redirect_override.unwrap_or_else(|| account.follow_redirects().clone());
-    let deadline = timeout.end_to_end();
-    // Claims for the whole logical request, taken before the first attempt
-    // and bounded by the caller's end-to-end deadline, so an expiry here is
-    // `Timeout { Unsent }`. Held across retries and redirect hops: see
-    // `ConcurrencyLimit`.
+    // Claims for the logical request, normalized once and taken per wire
+    // attempt (see `ConcurrencyLimit`): acquired after the known-hold check
+    // and the credential lookup, released before every retry sleep, 401
+    // refresh, hold sleep and redirect hop, and held by the final attempt
+    // until its response body ends. A slot is spent on wire progress, never
+    // on a local wait, so backfill cannot sit on capacity an open needs.
     let claims = normalize_claims(account.concurrency_limit(), concurrency)?;
     // The request's standing in every admission queue: its work class (set
     // on the builder, else the class installed around this first poll, else
@@ -1359,19 +1407,25 @@ async fn exchange(
         work_class.unwrap_or_else(bifrost_types::WorkClass::current),
         account.priority(),
     );
-    let permit = deadline.bound(acquire_claims(claims, precedence)).await?;
-    // The account's execution budget starts only now. Waiting for a
-    // concurrency slot behind healthy sibling requests is queueing, not a
-    // slow server: counting it would turn a busy backfill into local
-    // timeouts that a mutation campaign then spends its retries on without
-    // ever reaching the wire. It bounds buffered API calls only; a streamed
-    // body may be legitimately long, and stays bounded by its per-attempt
-    // header and inactivity timeouts plus any deadline the caller set.
-    let deadline = if buffered && execution_budget && timeout.takes_execution_budget() {
-        deadline.tightened(account.execution_timeout())
-    } else {
-        deadline
-    };
+    // The account's execution budget runs from here but excludes every
+    // claim wait. Waiting for a concurrency slot behind healthy sibling
+    // requests is queueing, not a slow server: counting it would turn a busy
+    // backfill into local timeouts that a mutation campaign then spends its
+    // retries on without ever reaching the wire. It bounds buffered API
+    // calls only; a streamed body may be legitimately long, and stays
+    // bounded by its per-attempt header and inactivity timeouts plus any
+    // deadline the caller set. Claim waits are bounded by the end-to-end
+    // deadline alone and expire as `Timeout { Unsent }`.
+    let mut clock = crate::exchange::ExecutionClock::start(
+        timeout.end_to_end(),
+        if buffered && execution_budget && timeout.takes_execution_budget() {
+            account.execution_timeout()
+        } else {
+            None
+        },
+    );
+    let mut deadline = clock.deadline();
+    let mut permit: Option<Vec<ConcurrencyPermit>> = None;
     if !headers.contains_key(reqwest::header::USER_AGENT) {
         let value = reqwest::header::HeaderValue::from_str(account.user_agent()).map_err(|e| {
             Error::InvalidRequest {
@@ -1439,48 +1493,41 @@ async fn exchange(
     // replaying the original operation.
     let mut ledger = crate::AttemptLedger::default();
     let mut pending_response = None;
-    let mut refreshed_token = None;
+    let mut refreshed_token: Option<(Arc<dyn crate::TokenSource>, AccessToken)> = None;
     // Wire attempts actually dispatched, across retries, 401 refresh and
     // redirect hops.
     let mut dispatched_attempts = 0_u32;
     // Hold time this request has slept at its gate (`absorb_short_holds`).
     let mut hold_slept = Duration::ZERO;
+    // Whether the coming dispatch already bounced once on an expired token.
+    let mut expiry_bounced = false;
     let outcome = async {
         'outer: loop {
+            // Every pass starts holding no claim: each `continue` below
+            // released it before its wait.
+            debug_assert!(permit.is_none());
             deadline.remaining()?;
-            // A hold already known is decided before any admission, token or
-            // attempt state is touched, so sleeping it spends none of them.
-            if absorb_short_holds
-                && let Some(key) = hold_gate.as_ref()
+            // A hold already known is decided before any admission, token,
+            // claim or attempt state is touched, so neither sleeping it nor
+            // refusing on it spends any of them. A known-held Graph mailbox
+            // envelope never queues for mailbox capacity.
+            if let Some(key) = hold_gate.as_ref()
                 && let Some(held) = account.shared_hold(key).current()
             {
-                let wait = held.deadline.remaining();
-                let budget = policy.max_absorbed_wait.saturating_sub(hold_slept);
-                if wait > budget || !deadline.fits(wait) {
-                    return Err(Error::LocalHold {
-                        key: key.as_str().to_owned(),
-                        held,
-                        evidence: crate::RequestEvidence::from_ledger(
-                            std::mem::take(&mut prior_attempts),
-                            ledger.clone(),
-                        ),
-                    });
+                match absorb_or_refuse(
+                    held,
+                    absorb_short_holds,
+                    policy.max_absorbed_wait.saturating_sub(hold_slept),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(slept) => {
+                        hold_slept += slept;
+                        continue 'outer;
+                    }
+                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
                 }
-                let slept = deadline.sleep(wait).await;
-                hold_slept += wait;
-                // A timer waking past the deadline keeps the hold as the
-                // caller's pacing evidence rather than a bare timeout.
-                if slept.is_err() || deadline.remaining().is_err() {
-                    return Err(Error::LocalHold {
-                        key: key.as_str().to_owned(),
-                        held,
-                        evidence: crate::RequestEvidence::from_ledger(
-                            std::mem::take(&mut prior_attempts),
-                            ledger.clone(),
-                        ),
-                    });
-                }
-                continue 'outer;
             }
             let hop_credential = hop.credential(hop_policy.as_deref())?;
             // Per-leg HopPolicy admission above is authoritative for its own
@@ -1506,7 +1553,6 @@ async fn exchange(
             if let Some(crate::HopCredential::Header(value)) = &hop_credential {
                 hop.headers.insert(AUTHORIZATION, value.clone());
             }
-            let attempt = attempts.begin();
             // Resolved per attempt rather than once, because a redirect hop
             // can rewrite the method: RFC 7231 section 6.4 turns a 301/302/303 on a
             // POST into a GET, and the GET that results is replayable even
@@ -1526,6 +1572,87 @@ async fn exchange(
                 ledger.record_error(&Error::ProxyAuthentication, replayable);
                 return Err(Error::ProxyAuthentication);
             }
+
+            // Mint a fresh `Authorization` from the token source, before any
+            // claim is taken, so an issuer refresh never waits on a slot. The
+            // token source itself handles single-flight refresh.
+            //
+            // Error classification: `auth.rs::arc_err_to_error` already
+            // sorts the underlying failure into the right typed variant -
+            // `AuthLost` for terminal auth failures (revoked refresh
+            // token, 401/403 from the token endpoint), `RefreshFailed`
+            // wrapping a transient `Network`/`Timeout` for everything
+            // else. We pass the variant through unchanged so callers can
+            // pattern-match for retry-vs-give-up decisions; collapsing
+            // every variant into `AuthLost` would discard that signal.
+            let token = if let Some(source) = &hop_source {
+                // Use the value returned by refresh even if a coordinating
+                // source exposes a stale current() view. Bind it to the exact
+                // source selected for this origin, and clear it on relocation.
+                // It is kept until the attempt that sends it dispatches, so a
+                // hold or expiry bounce before dispatch cannot lose it.
+                // A replacement that expired while an earlier pass queued is
+                // refreshed against itself, never by re-reading `current()`,
+                // which may still expose the token the server rejected.
+                match &mut refreshed_token {
+                    Some((refreshed_source, token)) if Arc::ptr_eq(source, refreshed_source) => {
+                        if token_expired(token) {
+                            *token = deadline
+                                .bound(source.refresh_if_unchanged(token.clone()))
+                                .await??;
+                        }
+                        Some(token.clone())
+                    }
+                    _ => Some(deadline.bound(source.current()).await??),
+                }
+            } else {
+                if hop_policy.is_none() && hop.auth_for_next_hop {
+                    return Err(Error::InvalidRequest {
+                        field: "bearer_auth",
+                        detail: "bearer authentication requires an AccountSpec token source".into(),
+                    });
+                }
+                None
+            };
+
+            // Claim this attempt's concurrency. Bounded by the end-to-end
+            // deadline alone, and the wait is excluded from the execution
+            // budget.
+            // A credential future can win its race with an already passed
+            // execution deadline; never enter a claim wait the total
+            // deadline alone (possibly none) would bound.
+            deadline.remaining()?;
+            let queued_from = tokio::time::Instant::now();
+            let granted = clock
+                .total()
+                .bound(acquire_claims(claims.clone(), precedence))
+                .await?;
+            clock.pause_for(queued_from.elapsed());
+            deadline = clock.deadline();
+            permit = Some(granted);
+            deadline.remaining()?;
+            // A hold recorded while this request queued is decided before it
+            // joins the rate queue, with the claim released first.
+            if let Some(key) = hold_gate.as_ref()
+                && let Some(held) = account.shared_hold(key).current()
+            {
+                permit = None;
+                match absorb_or_refuse(
+                    held,
+                    absorb_short_holds,
+                    policy.max_absorbed_wait.saturating_sub(hold_slept),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(slept) => {
+                        hold_slept += slept;
+                        continue 'outer;
+                    }
+                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
+                }
+            }
+
             // Acquire a rate-limit slot. No-op if no host is configured.
             // Surfaces `Error::CostExceedsBurst` if the caller asked for
             // more units than the host's bucket can ever hold; that is a
@@ -1558,36 +1685,18 @@ async fn exchange(
                 )
             });
 
-            // Mint a fresh `Authorization` from the token source. The
-            // token source itself handles single-flight refresh.
-            //
-            // Error classification: `auth.rs::arc_err_to_error` already
-            // sorts the underlying failure into the right typed variant -
-            // `AuthLost` for terminal auth failures (revoked refresh
-            // token, 401/403 from the token endpoint), `RefreshFailed`
-            // wrapping a transient `Network`/`Timeout` for everything
-            // else. We pass the variant through unchanged so callers can
-            // pattern-match for retry-vs-give-up decisions; collapsing
-            // every variant into `AuthLost` would discard that signal.
-            let token = if let Some(source) = &hop_source {
-                // Use the value returned by refresh even if a coordinating
-                // source exposes a stale current() view. Bind it to the exact
-                // source selected for this origin, and clear it on relocation.
-                match refreshed_token.take() {
-                    Some((refreshed_source, token)) if Arc::ptr_eq(source, &refreshed_source) => {
-                        Some(token)
-                    }
-                    _ => Some(deadline.bound(source.current()).await??),
-                }
-            } else {
-                if hop_policy.is_none() && hop.auth_for_next_hop {
-                    return Err(Error::InvalidRequest {
-                        field: "bearer_auth",
-                        detail: "bearer authentication requires an AccountSpec token source".into(),
-                    });
-                }
-                None
-            };
+            // A token whose issuer-given expiry passed while this attempt
+            // queued for its claim or rate slot would only earn a 401 and
+            // spend the single auth recovery. Release both and resolve again
+            // outside admission, once per dispatch: a source that keeps
+            // handing back an expired token is left to the server's answer.
+            // Opaque tokens carry no expiry and are not checked.
+            if !expiry_bounced && token.as_ref().is_some_and(token_expired) {
+                expiry_bounced = true;
+                permit = None;
+                rate_debit = None;
+                continue 'outer;
+            }
 
             if let Some(policy) = &hop_policy {
                 // Dialect exclusions can change while admission or token
@@ -1596,18 +1705,36 @@ async fn exchange(
                 policy.check_target(&hop.method, &hop.url, &hop.headers)?;
             }
 
+            // The dispatch-time check: a hold recorded during rate admission
+            // or after the claim grant still stops this attempt. The claim
+            // and the armed rate debit (refunded on drop) are released
+            // before the hold is slept.
             if let Some(key) = hold_gate.as_ref()
                 && let Some(held) = account.shared_hold(key).current()
             {
-                return Err(Error::LocalHold {
-                    key: key.as_str().to_owned(),
+                permit = None;
+                rate_debit = None;
+                match absorb_or_refuse(
                     held,
-                    evidence: crate::RequestEvidence::from_ledger(
-                        std::mem::take(&mut prior_attempts),
-                        ledger.clone(),
-                    ),
-                });
+                    absorb_short_holds,
+                    policy.max_absorbed_wait.saturating_sub(hold_slept),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(slept) => {
+                        hold_slept += slept;
+                        continue 'outer;
+                    }
+                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
+                }
             }
+
+            // Numbered only now, so a bounce before dispatch never counts as
+            // an attempt; the replacement token is spent by this dispatch.
+            let attempt = attempts.begin();
+            refreshed_token = None;
+            expiry_bounced = false;
 
             // Final latch check, atomically with the epoch this dispatch runs
             // in: a refusal learned while the waits above were pending stops
@@ -1716,6 +1843,11 @@ async fn exchange(
                     {
                         let delay = backoff_for(&policy, attempt);
                         prior_attempts.push(e);
+                        // The backoff holds no claim, and the still-armed
+                        // debit of an unanswered attempt refunds now rather
+                        // than after the sleep.
+                        permit = None;
+                        rate_debit = None;
                         crate::telemetry::retrying(
                             RetryReason::Transport,
                             attempt,
@@ -1786,6 +1918,8 @@ async fn exchange(
                     if let Some(debit) = rate_debit.as_ref() {
                         debit.refund_acknowledged();
                     }
+                    // The refresh holds no claim.
+                    permit = None;
                     let rejected_token = token.expect("authenticated request minted a token");
                     let refresh = source.refresh_if_unchanged(rejected_token);
                     let replacement = deadline.bound(refresh).await??;
@@ -1883,6 +2017,8 @@ async fn exchange(
                         Some((wait, wait_source)),
                         Some(status),
                     );
+                    // The absorbed wait holds no claim.
+                    permit = None;
                     let started = tokio::time::Instant::now();
                     let slept = deadline.sleep(wait).await;
                     // A timer can wake past a deadline the wait fitted when
@@ -1959,6 +2095,9 @@ async fn exchange(
                                     .take()
                                     .expect("response recorded at receipt");
                                 prior_attempts.push(status_evidence(evidence));
+                                // The drained hop's claim is released; the
+                                // next hop claims afresh.
+                                permit = None;
                                 redirects.follow()?;
                                 // The next hop will issue a fresh request
                                 // and debit anew, so refund the slot the
@@ -2020,7 +2159,9 @@ async fn exchange(
                 deadline,
                 bytes_out,
                 bytes_in,
-                permit,
+                permit: permit
+                    .take()
+                    .expect("a dispatched attempt holds its claims"),
                 span,
             })
         }
@@ -4556,6 +4697,254 @@ mod tests {
             .expect("task")
             .expect("queueing does not spend the execution budget");
         assert_eq!(response.body, Bytes::from_static(b"queued"));
+    }
+
+    use futures::FutureExt as _;
+
+    fn one_retry() -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: 2,
+            max_absorbed_wait: Duration::from_secs(10),
+            max_backoff: Duration::ZERO,
+            ..RetryPolicy::default()
+        }
+    }
+
+    fn retry_after(seconds: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static(seconds));
+        headers
+    }
+
+    /// An absorbed retry sleep holds no claim: a sibling on the same
+    /// one-slot limit runs while the retrying request sleeps.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_retry_sleep_releases_the_concurrency_claim() {
+        let script = ScriptedDispatch::new([
+            canned_with_headers(StatusCode::SERVICE_UNAVAILABLE, retry_after("2"), b"busy"),
+            canned(StatusCode::OK, b"sibling"),
+            canned(StatusCode::OK, b"retried"),
+        ]);
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(
+                crate::AccountId("retry-claim".to_owned()),
+                crate::AccountSpec::new(None),
+            );
+        let limit = crate::ConcurrencyLimit::new(1);
+        let mut retrying = Box::pin(
+            account
+                .get("https://claim.test/retrying")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .retry(one_retry())
+                .send(),
+        );
+        assert!(retrying.as_mut().now_or_never().is_none());
+        assert_eq!(script.requests().len(), 1);
+        let sibling = account
+            .get("https://claim.test/sibling")
+            .without_bearer_auth()
+            .concurrency_limit(limit)
+            .send()
+            .now_or_never()
+            .expect("the sibling does not queue behind a sleeping retry")
+            .expect("sibling succeeds");
+        assert_eq!(sibling.body, Bytes::from_static(b"sibling"));
+        let retried = retrying.await.expect("the retry succeeds");
+        assert_eq!(retried.body, Bytes::from_static(b"retried"));
+    }
+
+    /// A credential lookup that waits on the issuer holds no claim.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_token_wait_holds_no_concurrency_claim() {
+        struct ParkedToken(
+            std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<crate::AccessToken>>>,
+        );
+        impl crate::TokenSource for ParkedToken {
+            fn current(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                let receiver = self.0.lock().unwrap().take().expect("one token lookup");
+                Box::pin(async move { Ok(receiver.await.expect("token supplied")) })
+            }
+            fn refresh(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                self.current()
+            }
+        }
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::OK, b"sibling"),
+            canned(StatusCode::OK, b"authenticated"),
+        ]);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let source = Arc::new(ParkedToken(std::sync::Mutex::new(Some(receiver))));
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(
+                crate::AccountId("token-claim".to_owned()),
+                crate::AccountSpec::new(Some(source)),
+            );
+        let limit = crate::ConcurrencyLimit::new(1);
+        let mut waiting = Box::pin(
+            account
+                .get("https://claim.test/authenticated")
+                .concurrency_limit(limit.clone())
+                .send(),
+        );
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let sibling = account
+            .get("https://claim.test/sibling")
+            .without_bearer_auth()
+            .concurrency_limit(limit)
+            .send()
+            .now_or_never()
+            .expect("the sibling does not queue behind a token wait")
+            .expect("sibling succeeds");
+        assert_eq!(sibling.body, Bytes::from_static(b"sibling"));
+        sender.send(crate::AccessToken::new("fresh", None)).unwrap();
+        let response = waiting.await.expect("dispatched once the token arrives");
+        assert_eq!(response.body, Bytes::from_static(b"authenticated"));
+    }
+
+    /// A token whose issuer expiry has passed by dispatch is resolved again
+    /// outside admission rather than sent for a certain 401, and a source
+    /// that keeps returning it is bounced only once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_expired_token_is_resolved_again_before_dispatch() {
+        struct Expiring(std::sync::atomic::AtomicU32, bool);
+        impl crate::TokenSource for Expiring {
+            fn current(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let expired = std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(3600))
+                    .expect("an instant in the past");
+                let token = if call == 0 || self.1 {
+                    crate::AccessToken::new("stale", Some(expired))
+                } else {
+                    crate::AccessToken::new("fresh", None)
+                };
+                Box::pin(async move { Ok(token) })
+            }
+            fn refresh(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                self.current()
+            }
+        }
+        for always_stale in [false, true] {
+            let script = ScriptedDispatch::new([canned(StatusCode::OK, b"ok")]);
+            let source = Arc::new(Expiring(std::sync::atomic::AtomicU32::new(0), always_stale));
+            let account = crate::test_support::scripted_net(&script, NetConfig::default())
+                .attach_account(
+                    crate::AccountId("expiry".to_owned()),
+                    crate::AccountSpec::new(Some(Arc::clone(&source) as _)),
+                );
+            account
+                .get("https://claim.test/expiry")
+                .send()
+                .await
+                .expect("dispatched");
+            assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let requests = script.requests();
+            assert_eq!(requests.len(), 1);
+            let expected = if always_stale {
+                "Bearer stale"
+            } else {
+                "Bearer fresh"
+            };
+            assert_eq!(requests[0].headers[AUTHORIZATION], expected);
+        }
+    }
+
+    /// A 401 replacement that expired before its attempt dispatched is
+    /// refreshed against itself: the rejected token a stale coordinating
+    /// cache still exposes is never sent again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_expired_replacement_never_resends_the_rejected_token() {
+        struct StaleCache(std::sync::atomic::AtomicU32);
+        impl crate::TokenSource for StaleCache {
+            fn is_coordinating(&self) -> bool {
+                true
+            }
+            fn current(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                Box::pin(async { Ok(crate::AccessToken::new("rejected", None)) })
+            }
+            fn refresh(&self) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                self.current()
+            }
+            fn refresh_if_unchanged(
+                &self,
+                _used: crate::AccessToken,
+            ) -> crate::AccountFuture<Result<crate::AccessToken, Error>> {
+                let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let token = if call == 0 {
+                    let expired = std::time::Instant::now()
+                        .checked_sub(Duration::from_secs(3600))
+                        .expect("an instant in the past");
+                    crate::AccessToken::new("expired-replacement", Some(expired))
+                } else {
+                    crate::AccessToken::new("replacement", None)
+                };
+                Box::pin(async move { Ok(token) })
+            }
+        }
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::UNAUTHORIZED, b""),
+            canned(StatusCode::OK, b"ok"),
+        ]);
+        let source = Arc::new(StaleCache(std::sync::atomic::AtomicU32::new(0)));
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(
+                crate::AccountId("replacement".to_owned()),
+                crate::AccountSpec::new(Some(Arc::clone(&source) as _)),
+            );
+        account
+            .get("https://claim.test/replacement")
+            .send()
+            .await
+            .expect("the refreshed replacement succeeds");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers[AUTHORIZATION], "Bearer rejected");
+        assert_eq!(requests[1].headers[AUTHORIZATION], "Bearer replacement");
+    }
+
+    /// A retry that queues again for its claim does not spend the execution
+    /// budget on that wait, while its retry sleep still does.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_requeued_claim_wait_is_not_execution_time() {
+        let script = ScriptedDispatch::new([
+            canned_with_headers(StatusCode::SERVICE_UNAVAILABLE, retry_after("1"), b"busy"),
+            Canned::Stream {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                chunks: vec![Bytes::from_static(b"held")],
+            },
+            canned(StatusCode::OK, b"retried"),
+        ]);
+        let mut spec = crate::AccountSpec::new(None);
+        spec.execution_timeout = Some(Duration::from_secs(5));
+        spec.concurrency_limit = Some(crate::ConcurrencyLimit::new(1));
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(crate::AccountId("requeue".to_owned()), spec);
+        let mut retrying = Box::pin(
+            account
+                .get("https://claim.test/retrying")
+                .without_bearer_auth()
+                .retry(one_retry())
+                .send(),
+        );
+        assert!(retrying.as_mut().now_or_never().is_none());
+        let holder = account
+            .get("https://claim.test/holder")
+            .without_bearer_auth()
+            .send_streaming()
+            .now_or_never()
+            .expect("the holder takes the slot the sleeping retry released")
+            .expect("the holder opens");
+        let started = tokio::time::Instant::now();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(holder);
+        };
+        let (response, ()) = tokio::join!(retrying, release);
+        let response = response.expect("the requeue wait is not execution time");
+        assert_eq!(response.body, Bytes::from_static(b"retried"));
+        assert!(started.elapsed() >= Duration::from_secs(10));
     }
 
     /// A streamed response never takes the account execution budget: a

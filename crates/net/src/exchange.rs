@@ -145,6 +145,57 @@ impl RequestDeadline {
     }
 }
 
+/// The execution budget's clock, kept apart from the immutable end-to-end
+/// deadline. It starts when the exchange starts and is paused for every
+/// concurrency-claim wait: a request claims per wire attempt, and waiting
+/// for a slot behind healthy sibling requests is queueing, not a slow
+/// server. Credential lookups, hold sleeps, rate admission and retry
+/// sleeps all spend it, as they did when the claim was taken once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExecutionClock {
+    total: RequestDeadline,
+    budget: Option<Duration>,
+    started: tokio::time::Instant,
+    paused: Duration,
+}
+
+impl ExecutionClock {
+    pub fn start(total: RequestDeadline, budget: Option<Duration>) -> Self {
+        Self {
+            total,
+            budget,
+            started: tokio::time::Instant::now(),
+            paused: Duration::ZERO,
+        }
+    }
+
+    /// The end-to-end deadline alone, which bounds claim waits.
+    pub fn total(self) -> RequestDeadline {
+        self.total
+    }
+
+    /// Exclude a claim wait from the execution budget.
+    pub fn pause_for(&mut self, queued: Duration) {
+        self.paused = self.paused.saturating_add(queued);
+    }
+
+    /// The deadline every non-claim wait is bounded by: the earlier of the
+    /// end-to-end deadline and the execution budget's end.
+    pub fn deadline(self) -> RequestDeadline {
+        let Some(budget) = self.budget else {
+            return self.total;
+        };
+        let end = self
+            .started
+            .checked_add(budget.saturating_add(self.paused))
+            .unwrap_or_else(far_future);
+        RequestDeadline(Some(match self.total.0 {
+            Some(at) => at.min(end),
+            None => end,
+        }))
+    }
+}
+
 /// A tokio instant far enough out to stand for "never" without overflow.
 fn far_future() -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_secs(86_400 * 365 * 30)
