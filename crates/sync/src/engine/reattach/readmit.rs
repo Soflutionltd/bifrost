@@ -1,5 +1,4 @@
-//! Push re-admission between reopens, for requests a committed reopen could
-//! not make and knows when to make again.
+//! Push re-admission for live scopes with uncovered consumer intent.
 //!
 //! A reopen that commits with push coverage owed (its RECREATE ask was
 //! withheld by a pending hold, refused with one, or failed on a restart's
@@ -22,10 +21,9 @@
 //! not terminally parked. Owed coverage is asked first and on its own, so a
 //! hold or fault on the RETRY scopes never delays or fails it.
 //!
-//! Left to the next reopen, and only there: a scope without a cursor when the
-//! task runs (nothing wakes re-admission when one is installed later), a
-//! scope refused with no hold to wait out, and a scope that returns to
-//! discovery during a steady attachment.
+//! Once the reopen's timed batches are settled, cursor installation and new
+//! intent wake admission. Definitively refused scopes stay polled for the
+//! lifetime of their cursor incarnation.
 
 use super::*;
 
@@ -41,7 +39,7 @@ pub(in crate::engine) struct Batch {
     /// Owed coverage (the registry's `owed`), or a held RETRY ask's scopes.
     owed: bool,
     /// For a RETRY batch, the scopes the held ask named.
-    scopes: Vec<CursorScope>,
+    scopes: Option<Vec<CursorScope>>,
     /// Not before this: the hold the reopen saw, or its backoff.
     not_before: tokio::time::Instant,
     pub(super) late_hold: Option<super::ask::LateHold>,
@@ -51,7 +49,7 @@ impl Batch {
     pub(in crate::engine) fn owed(not_before: tokio::time::Instant) -> Self {
         Self {
             owed: true,
-            scopes: Vec::new(),
+            scopes: None,
             not_before,
             late_hold: None,
         }
@@ -63,7 +61,7 @@ impl Batch {
     ) -> Self {
         Self {
             owed: false,
-            scopes,
+            scopes: Some(scopes),
             not_before,
             late_hold: None,
         }
@@ -76,14 +74,14 @@ pub(in crate::engine) fn backoff_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + READMIT_BACKOFF.initial()
 }
 
-/// Arm re-admission for the generation a reopen just installed. Owed batches
-/// run before RETRY batches whatever order they are passed in.
+/// Arm one worker for this generation, from cutover or a consumer request.
+/// Reopen batches with owed coverage run before RETRY batches.
 pub(in crate::engine) fn arm(
     slot: &AccountSlot,
     generation: crate::types::AccountGeneration,
     mut batches: Vec<Batch>,
 ) {
-    if batches.is_empty() {
+    if !slot.subscriptions.arm_readmission(generation) {
         return;
     }
     batches.sort_by_key(|batch| !batch.owed);
@@ -91,8 +89,9 @@ pub(in crate::engine) fn arm(
     let shutdown = slot.shutdown.clone();
     let installed = slot.account_generation_tx.subscribe();
     let span = slot.span.clone();
+    let eligibility = slot.cursors.watch_push_eligibility();
     tokio::spawn(tracing::Instrument::instrument(
-        run(weak, shutdown, installed, generation, batches),
+        run(weak, shutdown, installed, eligibility, generation, batches),
         span,
     ));
 }
@@ -100,7 +99,7 @@ pub(in crate::engine) fn arm(
 enum Step {
     /// The batch is settled, or has nothing eligible left.
     Done,
-    /// Nothing more to do: detached, superseded, or a terminal answer.
+    /// Nothing more to do: detached, superseded, or no push lanes.
     Stop,
     /// Try again no earlier than this.
     Again(tokio::time::Instant),
@@ -113,6 +112,7 @@ async fn run(
     weak: std::sync::Weak<AccountSlot>,
     shutdown: CancellationToken,
     mut installed: watch::Receiver<crate::types::AccountGeneration>,
+    mut eligibility: watch::Receiver<()>,
     generation: crate::types::AccountGeneration,
     batches: Vec<Batch>,
 ) {
@@ -153,6 +153,76 @@ async fn run(
             }
         }
     }
+
+    let mut backoff = crate::backoff::ReconnectBackoff::new(READMIT_BACKOFF);
+    loop {
+        eligibility.borrow_and_update();
+        let step = {
+            let Some(slot) = weak.upgrade() else {
+                return;
+            };
+            let now = tokio::time::Instant::now();
+            match round(&slot, generation, &Batch::owed(now)).await {
+                Step::Done => {
+                    let ordinary = Batch {
+                        owed: false,
+                        scopes: None,
+                        not_before: now,
+                        late_hold: None,
+                    };
+                    round(&slot, generation, &ordinary).await
+                }
+                pending => pending,
+            }
+        };
+        let wake = async {
+            match step {
+                Step::Stop => return false,
+                Step::Done => {
+                    backoff = crate::backoff::ReconnectBackoff::new(READMIT_BACKOFF);
+                    return eligibility.changed().await.is_ok();
+                }
+                Step::Again(at) => tokio::time::sleep_until(at).await,
+                Step::Backoff(hold) => {
+                    let wait = tokio::time::Instant::now()
+                        + backoff.record_failure(crate::backoff::jitter_seed());
+                    tokio::time::sleep_until(hold.map_or(wait, |hold| hold.max(wait))).await;
+                }
+            }
+            true
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = installed.wait_for(|installed| *installed > generation) => return,
+            keep_running = wake => if !keep_running { return; }
+        }
+    }
+}
+
+/// A standing refusal is only evidence about this provider view of the
+/// folder. Keep it polled until a fresh establishment or reopen. Temporary
+/// failures, including hintless failures, stay eligible with pacing.
+pub(in crate::engine) fn definitive(error: &AccountError) -> bool {
+    !matches!(
+        error.recovery(),
+        bifrost_types::RecoveryClass::Retry(_) | bifrost_types::RecoveryClass::Reconcile(_)
+    )
+}
+
+/// Scopes whose result suppresses automatic replay. An uncertain result
+/// can already have created coverage, so polling is safer than reissuing it.
+pub(in crate::engine) fn suppressed_scopes<'a>(
+    scopes: &'a [CursorScope],
+    result: &'a bifrost_types::PushSubscription,
+) -> impl Iterator<Item = &'a CursorScope> {
+    result
+        .outcomes()
+        .failed()
+        .iter()
+        .filter(|failure| definitive(&failure.error))
+        .map(|failure| failure.item)
+        .chain(result.outcomes().uncertain().iter().map(|item| item.item))
+        .filter_map(|item| scopes.get(item.0))
 }
 
 /// What a refused re-admission ask, answered in time or late, does next.
@@ -160,6 +230,7 @@ fn refused(
     slot: &AccountSlot,
     result: Result<bifrost_types::PushSubscription, AccountError>,
     hold: Option<tokio::time::Instant>,
+    requested: Vec<(CursorScope, crate::cursor::ScopeIncarnation)>,
 ) -> Step {
     let Err(error) = result else {
         return Step::Backoff(hold);
@@ -170,16 +241,14 @@ fn refused(
         error = %error,
         "push re-admission ask failed; push stays polled"
     );
-    match crate::recovery::plan_recovery(error) {
-        crate::recovery::RecoveryPlan::Retry(_) | crate::recovery::RecoveryPlan::Reconcile(_) => {
-            Step::Backoff(hold)
-        }
-        // A terminal fault is not this batch's to retry: its scopes wait for
-        // the next reopen, and a separate batch still gets its own ask (an
-        // account-wide refusal will refuse that one too, and end there).
-        crate::recovery::RecoveryPlan::Terminal(_) => Step::Done,
-        // An engine directive is the reopen listener's; nothing more here.
-        _ => Step::Stop,
+    if let Some(hold) = hold.filter(|hold| *hold > tokio::time::Instant::now()) {
+        return Step::Backoff(Some(hold));
+    }
+    if definitive(&error) {
+        slot.subscriptions.note_push_refusals(requested);
+        Step::Done
+    } else {
+        Step::Backoff(hold)
     }
 }
 
@@ -204,29 +273,33 @@ async fn round(
     let Some(activity) = slot.control.begin_activity() else {
         return Step::Again(tokio::time::Instant::now());
     };
-    let present: Vec<CursorScope> = slot
-        .cursors
-        .all_scopes()
-        .into_iter()
-        .filter(|scope| !slot.cursors.scope_is_parked(scope))
-        .collect();
     let owed = slot.subscriptions.owed();
-    let scopes: Vec<CursorScope> = if batch.owed {
-        owed.into_iter()
-            .filter(|scope| present.contains(scope))
-            .collect()
+    let candidates = if batch.owed {
+        owed.clone()
     } else {
         slot.subscriptions
             .uncovered_intent()
             .into_iter()
             .filter(|scope| {
-                batch.scopes.contains(scope) && !owed.contains(scope) && present.contains(scope)
+                batch
+                    .scopes
+                    .as_ref()
+                    .is_none_or(|scopes| scopes.contains(scope))
+                    && !owed.contains(scope)
             })
             .collect()
     };
-    if scopes.is_empty() {
+    let requested: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|scope| {
+            let incarnation = slot.cursors.push_incarnation(&scope)?;
+            (!slot.subscriptions.push_refused(&scope, incarnation)).then_some((scope, incarnation))
+        })
+        .collect();
+    if requested.is_empty() {
         return Step::Done;
     }
+    let scopes: Vec<_> = requested.iter().map(|(scope, _)| scope.clone()).collect();
     let account = slot.current.load_full();
     if bifrost_types::effective_push_lanes(account.as_ref().as_ref()).is_empty() {
         return Step::Stop;
@@ -261,7 +334,9 @@ async fn round(
             // it. A late handle is deleted by the answer's own drop.
             drop(activity);
             drop(reopen_guard);
+            let mut installed = slot.account_generation_tx.subscribe();
             let settled = tokio::select! {
+                _ = installed.wait_for(|installed| *installed > generation) => return Step::Stop,
                 () = slot.shutdown.cancelled() => return Step::Stop,
                 answer = ask.settle() => answer,
             };
@@ -273,7 +348,14 @@ async fn round(
             // answering a terminal refusal just past the bound is not asked
             // forever; a late success is not adopted (its drop deletes it).
             if answer.is_refusal() {
-                return refused(slot, answer.take(), hold);
+                let _guard = tokio::select! {
+                    () = slot.shutdown.cancelled() => return Step::Stop,
+                    guard = slot.reopen_lock.lock() => guard,
+                };
+                if slot.current.load().generation() != generation {
+                    return Step::Stop;
+                }
+                return refused(slot, answer.take(), hold, requested);
             }
             return Step::Backoff(hold);
         }
@@ -282,13 +364,25 @@ async fn round(
     let hold = answer.hold();
     let result = match answer.take() {
         Ok(result) => result,
-        refusal @ Err(_) => return refused(slot, refusal, hold),
+        refusal @ Err(_) => return refused(slot, refusal, hold, requested),
     };
     let covered = accepted_push_scopes(&result);
-    let settled: &[CursorScope] = if batch.owed { &scopes } else { &[] };
-    let recorded =
-        slot.subscriptions
-            .record_readmitted(result.handle().cloned(), covered.clone(), settled);
+    let suppressed: Vec<_> = suppressed_scopes(&scopes, &result).cloned().collect();
+    let retry = scopes
+        .iter()
+        .any(|scope| !covered.contains(scope) && !suppressed.contains(scope));
+    let recorded = slot.subscriptions.record_readmitted(
+        result.handle().cloned(),
+        covered.clone(),
+        &suppressed,
+    );
+    if recorded {
+        slot.subscriptions.note_push_refusals(
+            requested
+                .into_iter()
+                .filter(|(scope, _)| suppressed.contains(scope)),
+        );
+    }
     if result.handle().is_some() {
         // Registered, or about to be owned by the compensating delete below.
         slot.subscriptions.settle(1);
@@ -342,5 +436,11 @@ async fn round(
         }
         return Step::Stop;
     }
-    if recorded { Step::Done } else { Step::Stop }
+    if !recorded {
+        Step::Stop
+    } else if retry {
+        Step::Backoff(hold)
+    } else {
+        Step::Done
+    }
 }

@@ -3373,6 +3373,158 @@ fn asks_of(asks: &common::PushAsks, label: &str) -> Vec<Vec<CursorScope>> {
         .collect()
 }
 
+/// A cursorless intent cannot claim the healthy folder's slot during reopen.
+#[tokio::test(start_paused = true)]
+async fn a_cursorless_push_intent_waits_for_live_establishment() {
+    let asks = common::PushAsks::default();
+    let mut old = push_capable("old");
+    old.lanes.push.push_subscribe = Some(common::scripted_push_subscribe(
+        "old",
+        vec![NEVER_COVERED],
+        false,
+        &asks,
+    ));
+    let mut next = push_capable("next");
+    next.scopes = vec![NEVER_COVERED, SCOPE];
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    next.defer_establishment_hook = Some({
+        let ready = Arc::clone(&ready);
+        Arc::new(move |scope| scope == &NEVER_COVERED && !ready.load(Ordering::SeqCst))
+    });
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(old),
+        Arc::clone(&next),
+    ])))
+    .await;
+    fixture
+        .engine
+        .subscribe_push(&fixture.id, &[NEVER_COVERED, SCOPE])
+        .await
+        .expect("record intent");
+    fixture.engine.reattach(&fixture.id).await.expect("reopen");
+    assert!(fixture.slot.cursors.snapshot(&NEVER_COVERED).is_none());
+    assert_eq!(
+        next.push_log.subscribed(),
+        vec![("next".into(), vec![SCOPE])]
+    );
+
+    ready.store(true, Ordering::SeqCst);
+    let writer = fixture.writer();
+    let epoch = fixture.slot.cursors.lifecycle_epoch(&NEVER_COVERED);
+    let _ = establish_if_absent(&fixture.ctx(&writer), NEVER_COVERED, epoch).await;
+    assert!(fixture.slot.cursors.snapshot(&NEVER_COVERED).is_some());
+    settle(|| {
+        fixture
+            .slot
+            .subscriptions
+            .snapshot()
+            .iter()
+            .any(|row| row.scopes == vec![NEVER_COVERED])
+    })
+    .await;
+    assert_eq!(
+        next.push_log.subscribed(),
+        vec![
+            ("next".into(), vec![SCOPE]),
+            ("next".into(), vec![NEVER_COVERED]),
+        ]
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// An unsupported folder stays polled until its cursor incarnation changes.
+#[tokio::test(start_paused = true)]
+async fn a_definitive_push_refusal_expires_when_the_folder_returns() {
+    let asks = common::PushAsks::default();
+    let mut account = push_capable("steady");
+    let refusing = common::scripted_push_subscribe("steady", vec![SCOPE], false, &asks);
+    let accepting = common::scripted_push_subscribe("steady", vec![], false, &asks);
+    let refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    account.lanes.push.push_subscribe = Some({
+        let refused = Arc::clone(&refused);
+        Arc::new(move |scopes| {
+            if refused.load(Ordering::SeqCst) {
+                refusing(scopes)
+            } else {
+                accepting(scopes)
+            }
+        })
+    });
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::new(
+        account,
+    )])))
+    .await;
+    fixture
+        .engine
+        .subscribe_push(&fixture.id, &[SCOPE])
+        .await
+        .expect("record intent");
+    step(60).await;
+    assert_eq!(asks_of(&asks, "steady"), vec![vec![SCOPE]]);
+
+    fixture.slot.cursors.delete(&SCOPE);
+    refused.store(false, Ordering::SeqCst);
+    let writer = fixture.writer();
+    let epoch = fixture.slot.cursors.lifecycle_epoch(&SCOPE);
+    let _ = establish_if_absent(&fixture.ctx(&writer), SCOPE, epoch).await;
+    settle(|| !fixture.slot.subscriptions.is_empty()).await;
+    assert_eq!(asks_of(&asks, "steady"), vec![vec![SCOPE], vec![SCOPE]]);
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
+/// A hintless transport failure on RETRY keeps the folder eligible.
+#[tokio::test(start_paused = true)]
+async fn a_hintless_push_failure_is_retried_in_the_same_account_generation() {
+    let asks = common::PushAsks::default();
+    let offline = common::scripted_push_subscribe("next", vec![NEVER_COVERED], true, &asks);
+    let online = common::scripted_push_subscribe("next", vec![], false, &asks);
+    let mut next = push_capable("next");
+    next.scopes = vec![SCOPE, NEVER_COVERED];
+    let archive_attempts = AtomicUsize::new(0);
+    next.lanes.push.push_subscribe = Some(Arc::new(move |scopes| {
+        if scopes == [NEVER_COVERED] && archive_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            offline(scopes)
+        } else {
+            online(scopes)
+        }
+    }));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        push_scripted("old", vec![NEVER_COVERED], &asks),
+        Arc::new(next),
+    ])))
+    .await;
+    fixture
+        .engine
+        .subscribe_push(&fixture.id, &[SCOPE, NEVER_COVERED])
+        .await
+        .expect("intent");
+    fixture.engine.reattach(&fixture.id).await.expect("reopen");
+    let generation = fixture.slot.current.load().generation();
+    assert_eq!(
+        asks_of(&asks, "next"),
+        vec![vec![SCOPE], vec![NEVER_COVERED]]
+    );
+    step(29).await;
+    assert_eq!(asks_of(&asks, "next").len(), 2, "respect the backoff");
+    step(2).await;
+    settle(|| {
+        fixture
+            .slot
+            .subscriptions
+            .snapshot()
+            .iter()
+            .any(|row| row.scopes == vec![NEVER_COVERED])
+    })
+    .await;
+    assert_eq!(
+        asks_of(&asks, "next"),
+        vec![vec![SCOPE], vec![NEVER_COVERED], vec![NEVER_COVERED]]
+    );
+    assert_eq!(fixture.slot.current.load().generation(), generation);
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
 /// A push fault on the recreate ask that outlives a restart's earlier
 /// attempts does not pause the account: the final attempt commits with push
 /// polled, warns `PushDegraded` once the cutover committed, and owes the

@@ -838,15 +838,24 @@ async fn reattach_phased(
         // intent, so an abort leaves it as it was. Intent survives a
         // replacement with no push lanes too; it is simply not asked there.
         //
-        // Never widened: the asks only ever name intent scopes the
-        // replacement discovered, so a vanished scope is not replaced by
-        // every discovered one. A discovered scope this attempt skipped or
-        // left cursorless is still asked: a quarantine does not outlive its
-        // account instance (discovery re-enables the scope by design), and a
-        // cursorless scope may later be established by a path that never
-        // calls `push_restore_scope`, so withdrawing it here could lose its
-        // push for good, where asking costs only provider resources while
-        // hints for a cursorless scope are discarded.
+        // A cursorless folder cannot use a push slot. Keep its intent for
+        // later establishment so a sibling already syncing gets the slot now.
+        let push_ready: HashSet<_> = staged
+            .all_scopes()
+            .into_iter()
+            .filter(|scope| {
+                !selection_resets.contains_key(scope)
+                    && !barred_unlisted(scope)
+                    && !ctx.pending_deletions.pending(scope)
+                    && if carried.contains(scope) {
+                        ctx.cursors.snapshot(scope).is_some()
+                    } else {
+                        established_at.get(scope).is_none_or(|epoch| {
+                            ctx.cursors.lifecycle_epoch(scope) == *epoch
+                        })
+                    }
+            })
+            .collect();
         let previous_subscriptions = ctx.subscriptions.snapshot();
         let next_has_push = !bifrost_types::effective_push_lanes(next.as_ref()).is_empty();
         // What the recreate ask named, and what it could not restore under
@@ -866,12 +875,17 @@ async fn reattach_phased(
         let mut owed_not_before: Option<tokio::time::Instant> = None;
         let mut retry_held: Option<(Vec<CursorScope>, tokio::time::Instant)> = None;
         if next_has_push {
-            let (recreate, retry) = push_asks(
+            let (prior, mut retry) = push_asks(
                 &previous_subscriptions,
                 &ctx.subscriptions.owed(),
                 &ctx.subscriptions.intent(),
                 &discovered_set,
             );
+            // Retain the order of old coverage even if some folders have to
+            // establish later. A cursorless folder does not gate ready ones.
+            let (recreate, deferred_coverage): (Vec<_>, Vec<_>) =
+                prior.into_iter().partition(|scope| push_ready.contains(scope));
+            retry.retain(|scope| push_ready.contains(scope));
             // RECREATE: the coverage the user had, in the order the old rows
             // held it, so a bounded provider budget keeps admitting the scopes
             // that held it. A whole-request fault here aborts and retries the
@@ -1114,8 +1128,7 @@ async fn reattach_phased(
                             account = ?&ctx.account_id,
                             stall = ?stall,
                             "push request for scopes without prior coverage was not answered \
-                             or not sent during reopen; they stay polled and are asked again on the next \
-                             reopen"
+                             or not sent during reopen; retaining polling coverage pending re-admission"
                         );
                     }
                     AskOutcome::Answered(Ok(()), _) => {}
@@ -1125,20 +1138,24 @@ async fn reattach_phased(
                         // hold must not become the repair-local deadline a
                         // later abort of this attempt would wait. A refusal
                         // naming a server wait is re-asked once it ends.
-                        if let Some(hold) = hold.filter(|hold| *hold > tokio::time::Instant::now())
-                        {
+                        if let Some(hold) = hold.filter(|hold| *hold > tokio::time::Instant::now()) {
                             retry_held = Some((retry.clone(), hold));
+                        } else if super::readmit::definitive(&error) {
+                            guard.push_refused.extend(retry.iter().cloned());
+                        } else {
+                            retry_held = Some((retry.clone(), super::readmit::backoff_deadline()));
                         }
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
                             error = %error,
                             "push request for scopes without prior coverage failed during \
-                             reopen; they stay polled and are asked again on the next reopen"
+                             reopen; retaining polling coverage"
                         );
                     }
                 }
             }
+            newly_owed.extend(deferred_coverage);
         }
 
         // Persist the freshly created cursors while the old account and its
@@ -1777,6 +1794,11 @@ async fn reattach_phased(
                 .replace(installed_subscriptions, &asked, &newly_owed)
             {
                 Ok(()) => {
+                    ctx.subscriptions.note_push_refusals(
+                        guard.push_refused.iter().filter_map(|scope| {
+                            Some((scope.clone(), ctx.cursors.push_incarnation(scope)?))
+                        }),
+                    );
                     drop(guard.disarm());
                     // Armed here, as the registry accepts the debt and before
                     // any await of the cutover tail, so a public reattach
@@ -2141,7 +2163,7 @@ pub(in crate::engine) fn accepted_push_scopes(
 }
 
 /// Split the consumer's push intent into a reopen's two asks, each limited to
-/// scopes the replacement discovered. RECREATE is every scope a `desired` row
+/// scopes eligible in the replacement. RECREATE is every scope a `desired` row
 /// holds as accepted, in row order (first occurrence), the
 /// coverage the user had; an orphan's scopes are not coverage, and a `desired`
 /// row stays one whatever its teardown state, since an earlier aborted
@@ -2240,6 +2262,9 @@ async fn ask_replacement(
             let result = answer.take();
             AskOutcome::Answered(
                 result.map(|result| {
+                    guard
+                        .push_refused
+                        .extend(super::readmit::suppressed_scopes(scopes, &result).cloned());
                     if let Some(handle) = result.handle().cloned() {
                         guard.adopt(RegisteredSubscription {
                             handle,

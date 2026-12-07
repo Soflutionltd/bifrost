@@ -2307,6 +2307,10 @@ impl SyncEngine {
             account_id,
             bifrost_types::ThrottleWork::PushRegistration(scopes),
         );
+        let requested: Vec<_> = scopes
+            .iter()
+            .filter_map(|scope| Some((scope.clone(), slot.cursors.push_incarnation(scope)?)))
+            .collect();
         let mut ask = match reattach::ask::PushAsk::spawn_unless_held(
             &ask_ctx,
             Arc::clone(account.account()),
@@ -2375,6 +2379,17 @@ impl SyncEngine {
         let recorded = slot
             .subscriptions
             .record(scopes, result.handle().cloned(), covered.clone());
+        if recorded {
+            let refused: HashSet<_> =
+                reattach::readmit::suppressed_scopes(scopes, &result).collect();
+            slot.subscriptions.note_push_refusals(
+                requested
+                    .into_iter()
+                    .filter(|(scope, _)| refused.contains(scope)),
+            );
+            reattach::readmit::arm(slot, account.generation(), Vec::new());
+            slot.cursors.wake_push_eligibility();
+        }
         if result.handle().is_some() {
             // Registered, or about to be owned by the compensating delete's
             // task, which settles its own record: either way the ask's unit

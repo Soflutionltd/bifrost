@@ -176,6 +176,7 @@ pub(in crate::engine) struct ReattachGuard {
     /// after a later attempt has inserted.
     pub(super) attempt: crate::engine::ReattachAttempt,
     pub(super) live: Vec<RegisteredSubscription>,
+    pub(super) push_refused: Vec<CursorScope>,
     close_owed: Option<Arc<dyn Account>>,
     pub(super) rollback_owed: bool,
     pub(super) commit_owed: bool,
@@ -232,6 +233,7 @@ impl ReattachGuard {
             trace: bifrost_types::TraceContext::current(),
             span: tracing::Span::current(),
             live: Vec::new(),
+            push_refused: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
             deferred_start: None,

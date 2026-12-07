@@ -194,6 +194,7 @@ pub struct CursorRegistry {
     registry_generation: AtomicU64,
     /// Woken when a continuation certificate is recorded.
     continuation: tokio::sync::Notify,
+    push_eligibility: tokio::sync::watch::Sender<()>,
 }
 
 pub struct ScopeDriveGuard {
@@ -447,7 +448,8 @@ impl CursorRegistry {
         );
         guard.model.record(&cursor.scope);
         guard.reach.record(&cursor.scope);
-        if !guard.cursors.contains_key(&cursor.scope) {
+        let newly_live = !guard.cursors.contains_key(&cursor.scope);
+        if newly_live {
             let incarnation =
                 ScopeIncarnation(self.next_incarnation.fetch_add(1, Ordering::Relaxed));
             guard.incarnations.insert(cursor.scope.clone(), incarnation);
@@ -470,6 +472,26 @@ impl CursorRegistry {
             guard.lost_continuity.remove(&cursor.scope);
         }
         guard.cursors.insert(cursor.scope.clone(), entry);
+        if newly_live {
+            // A folder that starts syncing should regain live updates.
+            self.wake_push_eligibility();
+        }
+    }
+
+    pub(crate) fn wake_push_eligibility(&self) {
+        self.push_eligibility.send_replace(());
+    }
+
+    pub(crate) fn watch_push_eligibility(&self) -> tokio::sync::watch::Receiver<()> {
+        self.push_eligibility.subscribe()
+    }
+
+    pub(crate) fn push_incarnation(&self, scope: &CursorScope) -> Option<ScopeIncarnation> {
+        let state = self.state.read().expect("poisoned");
+        if state.parked.contains_key(scope) {
+            return None;
+        }
+        state.incarnations.get(scope).copied()
     }
 
     /// Record the scopes an account's discovery advertised as shapes of the

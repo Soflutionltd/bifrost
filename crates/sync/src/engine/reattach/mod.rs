@@ -9,7 +9,7 @@ use super::*;
 
 pub(super) mod ask;
 mod guard;
-mod readmit;
+pub(super) mod readmit;
 mod transaction;
 
 #[cfg(test)]

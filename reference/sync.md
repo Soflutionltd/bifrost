@@ -4170,8 +4170,11 @@ lanes are empty when `PushCapability::None` disables push or `push_lanes()`
 declares no lanes. Polling remains active: a user must not receive a live
 subscription handle that replacement would silently discard for lack of push
 coverage.
-Reopen reads intent and never writes it; both its asks name only intent scopes
-the replacement discovered, so nothing is widened. It first asks for the scopes
+Reopen reads intent and never writes it. Its asks name only intent scopes
+with a current or staged live cursor in the replacement discovery. A
+cursorless scope retains its intent and any prior coverage priority. Users
+expect a folder that already syncs to get a bounded push slot while another
+folder is still establishing. The reopen first asks for the scopes
 `desired` rows hold as accepted, in row order, so a bounded provider budget
 keeps admitting the coverage the user had; an `Err` there aborts and retries
 the reopen, including one attributed to a single scope, since attribution is
@@ -4216,7 +4219,8 @@ and `a_held_old_delete_is_carried_without_spending_repair_allowance`.
 
 The reopen then asks, best effort, for the rest of the intent: an `Err` there
 is logged, never fails the reopen, and the scopes stay polled and are asked
-again on the next reopen, or once its hold ends when it named one.
+again after a transient fault or hold. Definitive refusals wait for a new
+cursor incarnation or reopen.
 
 Push re-admission (`engine/reattach/readmit.rs`). A reopen that commits with
 coverage owed, or with its RETRY ask stalled (withheld, busy, unanswered),
@@ -4242,16 +4246,24 @@ coverage goes first and alone. An answer registers its handle and settles the
 owed scopes asked, accepted or refused, as a reopen's answered RECREATE does;
 it writes no intent. `Held` waits the remainder; a busy slot, an unanswered ask
 or a retryable fault backs off (30 s doubling to 30 min, never earlier than a
-hold the answer named); a
-terminal fault leaves that batch's scopes to the next reopen and moves to the
-next batch; a directive, a newer generation or detach ends the task. An enterprise
-user whose live updates paused behind a server's "not now" expects them back
-once the wait is over, without a reconnect. Not re-admitted between reopens: a
-scope cursorless when the task runs, a scope refused with no hold, and a scope
-that returns to discovery during a steady attachment. Graph returns a handle-less `Ok` when
-standing per-scope refusals leave nothing subscribed. A whole-request fault
-can return `Err`. Scopes that previously had no push must not cost the
-account its reopen.
+hold the answer named). A
+definitive refusal without a pending hold leaves the affected scopes polling
+for the current cursor incarnation. An enterprise user whose live updates
+paused behind a server's "not now" expects them back once the wait is over.
+An unsupported folder stays polled without repeated requests for the same
+view. Re-establishment after removal or a new account generation clears the
+effect of the old refusal. An explicit subscribe can still ask the provider. An uncertain per-scope
+outcome also suppresses automatic replay because the provider may already
+have added coverage.
+
+The re-admission worker is also armed on the first successful consumer ask,
+including a handle-less answer. It watches the cursor registry's signal for
+an absent-to-live install from any establishment path. It re-reads intent and
+coverage under the reopen lock, including scopes that first gain a cursor or
+return during a steady attachment. It preserves owed coverage priority and
+backs off on a hintless transient refusal. Graph's handle-less `Ok` can
+carry standing per-scope refusals. Scopes that previously had no push must
+not cost the account its reopen.
 Neither ask starts once detach has sealed the slot, and neither holds the
 reopen lock past the close budget; see "Engine push asks" below.
 

@@ -1,7 +1,9 @@
 //! Subscription handles owned by one account attachment.
 
 use bifrost_types::{CursorScope, SubscriptionHandle};
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
+
+use crate::cursor::ScopeIncarnation;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -250,6 +252,8 @@ struct Inner {
     rows: Vec<RegisteredSubscription>,
     intent: Vec<CursorScope>,
     owed: Vec<CursorScope>,
+    refused: HashMap<CursorScope, ScopeIncarnation>,
+    readmit_generation: Option<crate::types::AccountGeneration>,
 }
 
 impl Default for SubscriptionRegistry {
@@ -351,6 +355,7 @@ impl SubscriptionRegistry {
             return false;
         }
         for scope in requested {
+            inner.refused.remove(scope);
             if !inner.intent.contains(scope) {
                 inner.intent.push(scope.clone());
             }
@@ -369,10 +374,9 @@ impl SubscriptionRegistry {
 
     /// Record an engine re-admission ask that answered: register `handle`,
     /// when the provider issued one, with its `accepted` scopes, and settle
-    /// exactly the owed scopes `settled` names, accepted or refused, as a
-    /// reopen's answered recreate ask does in [`replace`](Self::replace): a
-    /// refused one returns to ordinary intent for the next reopen's best-effort
-    /// ask. Writes no intent: the engine re-asks only what the consumer
+    /// the owed scopes accepted or definitively refused. Transient failures
+    /// retain their prior coverage priority. Writes no intent: the engine
+    /// re-asks only what the consumer
     /// already wants. Refuses, writing nothing, once detach sealed the
     /// registry.
     #[must_use]
@@ -397,6 +401,31 @@ impl SubscriptionRegistry {
             });
         }
         true
+    }
+
+    pub(crate) fn arm_readmission(&self, generation: crate::types::AccountGeneration) -> bool {
+        let mut inner = self.lock();
+        if self.shutdown.is_cancelled() || inner.readmit_generation == Some(generation) {
+            return false;
+        }
+        inner.readmit_generation = Some(generation);
+        true
+    }
+
+    /// Standing refusals leave the folder polling for this cursor incarnation.
+    /// A rediscovered folder gets a fresh chance at live updates.
+    pub(crate) fn note_push_refusals(
+        &self,
+        refused: impl IntoIterator<Item = (CursorScope, ScopeIncarnation)>,
+    ) {
+        let mut inner = self.lock();
+        if !self.shutdown.is_cancelled() {
+            inner.refused.extend(refused);
+        }
+    }
+
+    pub(crate) fn push_refused(&self, scope: &CursorScope, incarnation: ScopeIncarnation) -> bool {
+        self.lock().refused.get(scope) == Some(&incarnation)
     }
 
     /// Intent scopes with no live provider coverage: no `desired` row that
@@ -441,6 +470,7 @@ impl SubscriptionRegistry {
         let mut inner = self.lock();
         inner.intent.clear();
         inner.owed.clear();
+        inner.refused.clear();
         std::mem::take(&mut inner.rows)
             .into_iter()
             .filter(|record| !record.torn_down())
@@ -622,9 +652,9 @@ impl SubscriptionRegistry {
 
     /// Install a committed reopen's rows and settle the coverage debt in the
     /// same critical section. `asked` is the scopes the reopen's recreate ask
-    /// named, `newly_owed` the ones it could not restore (empty unless that
-    /// ask failed and the reopen committed anyway). Debt the reopen did not
-    /// ask about (the scope was not discovered, or the replacement has no push)
+    /// named, `newly_owed` the ones it could not restore or had to defer
+    /// until cursor establishment. Debt the reopen did not ask about
+    /// (the scope was not discovered, or the replacement has no push)
     /// or still could not restore keeps its place; an asked scope is settled by
     /// any answer, accepted or refused, and returns to ordinary intent; scopes
     /// owed for the first time follow in ask order; and a scope an installed
@@ -671,6 +701,7 @@ impl SubscriptionRegistry {
             }
         }
         inner.owed = owed;
+        inner.refused.clear();
         inner.rows = replacement;
         Ok(())
     }
