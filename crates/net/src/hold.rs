@@ -70,6 +70,23 @@ impl SharedHold {
     }
 }
 
+/// The hold settings a gated download applies
+/// (`AccountNet::download_stream_gated`). Narrow on purpose: a download
+/// keeps its own `Range`, status and claim rules, so a caller can add a hold
+/// gate and a header-time error observer and nothing else.
+#[derive(Clone, Default)]
+pub struct DownloadGate {
+    /// Refuse (or, with `absorb_short_holds`, sleep through) this key's hold.
+    pub hold_key: Option<crate::HoldKey>,
+    /// See `RequestBuilder::absorb_short_holds`; ignored without `hold_key`.
+    pub absorb_short_holds: bool,
+    /// See `RequestBuilder::observe_error_status`.
+    pub on_error_status: Option<ErrorStatusObserver>,
+}
+
+/// A header-time error observer (`RequestBuilder::observe_error_status`).
+pub type ErrorStatusObserver = Arc<dyn Fn(&crate::FinalResponse) + Send + Sync>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

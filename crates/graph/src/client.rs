@@ -100,8 +100,25 @@ impl MicrosoftCloud {
 /// Resource ownership is declared by the caller, including continuation walks.
 pub(crate) enum Resource {
     Outlook,
-    Batch(Vec<GraphClient>),
+    /// A `$batch` envelope whose every leg addresses one mailbox. A mixed
+    /// envelope is unrepresentable: `account::batch::submit` partitions a
+    /// chunk by owner before anything is sent, so each envelope is gated on
+    /// its one mailbox's hold like any Outlook request.
+    Batch {
+        owner: BatchOwner,
+        legs: usize,
+    },
     Unmetered,
+}
+
+/// One mailbox's identity, frozen once for a `$batch` partition so the
+/// grouping, the concurrency claim, the hold gate, per-item hold publication
+/// and per-item throttle attribution all name the same mailbox even if the
+/// primary address is learned while the envelope is in flight.
+#[derive(Clone)]
+pub(crate) struct BatchOwner {
+    pub(crate) budget: bifrost_types::ThrottleBudget,
+    concurrency_key: bifrost_net::LimitKey,
 }
 
 // pub: GraphAccountFactory consumers need a constructible Graph client handle.
@@ -717,10 +734,8 @@ impl GraphClient {
             Resource::Outlook => {
                 groups.insert(self.concurrency_key(net), 1);
             }
-            Resource::Batch(clients) => {
-                for client in clients {
-                    *groups.entry(client.concurrency_key(net)).or_default() += 1;
-                }
+            Resource::Batch { owner, legs } => {
+                groups.insert(owner.concurrency_key.clone(), *legs);
             }
             Resource::Unmetered => {}
         }
@@ -735,22 +750,26 @@ impl GraphClient {
             .collect()
     }
 
+    /// Freeze this client's mailbox identity for a `$batch` partition.
+    pub(crate) fn batch_owner(&self) -> BatchOwner {
+        if let Ok(net) = self.attached_net() {
+            self.fix_primary_account(&net.account().0);
+        }
+        let identity = self.mailbox_identity();
+        BatchOwner {
+            budget: identity.budget,
+            concurrency_key: identity.concurrency_key,
+        }
+    }
+
     /// The mailbox whose net hold gates this request: the client's own for an
-    /// Outlook request, the one shared owner of a single-mailbox batch.
-    ///
-    /// A batch mixing mailboxes is not gated. Withholding the whole envelope
-    /// for one mailbox's hold would fail the legs of healthy mailboxes with
-    /// it; the mixed batch still publishes holds from its per-item 429s
-    /// (`account::batch::submit`), so it protects its siblings without
-    /// being paced by them.
+    /// Outlook request, the frozen owner of a `$batch` partition. Every
+    /// envelope has one owner (see `Resource::Batch`), so every metered
+    /// request is gated.
     fn gate_budget(&self, resource: &Resource) -> Option<bifrost_types::ThrottleBudget> {
         match resource {
             Resource::Outlook => Some(self.mailbox_budget()),
-            Resource::Batch(clients) => {
-                let mut budgets = clients.iter().map(GraphClient::mailbox_budget);
-                let first = budgets.next()?;
-                budgets.all(|budget| budget == first).then_some(first)
-            }
+            Resource::Batch { owner, .. } => Some(owner.budget.clone()),
             Resource::Unmetered => None,
         }
     }
@@ -763,10 +782,11 @@ impl GraphClient {
         Ok(self.attached_net()?.shared_hold(budget.as_str()))
     }
 
-    /// Outer batch failures have no single owning mailbox; subresponses
-    /// are stamped by their per-item classifiers instead. The one exception
-    /// is a local hold refusal of a single-mailbox batch: the refusal names
-    /// the mailbox whose hold withheld it, so it carries that budget.
+    /// Outer batch failures stay unattributed: Microsoft throttles at several
+    /// scopes, so an outer 429 does not prove the partition's mailbox was the
+    /// one refused; subresponses are stamped by their per-item classifiers
+    /// instead. The one exception is a local hold refusal: it names the
+    /// mailbox whose hold withheld the envelope, so it carries that budget.
     ///
     /// `gate` is the budget the request was gated on, snapshotted before
     /// dispatch, so the stamp names the hold that was enforced even if the
@@ -782,7 +802,7 @@ impl GraphClient {
         // without holding unrelated work as if a mailbox quota were exhausted.
         let budget = match resource {
             Resource::Outlook => gate.cloned().unwrap_or_else(|| self.mailbox_budget()),
-            Resource::Batch(_)
+            Resource::Batch { .. }
                 if matches!(
                     &error,
                     GraphError::Net(bifrost_net::Error::LocalHold { .. })
@@ -1293,7 +1313,9 @@ impl GraphClient {
             builder = builder.hold_gate(budget.as_str()).absorb_short_holds();
             if matches!(resource, Resource::Outlook) {
                 let hold = account_net.shared_hold(budget.as_str());
-                builder = builder.observe_errors(move |response| {
+                // At header receipt, so the hold is in force while the
+                // 429's diagnostic body is still arriving.
+                builder = builder.observe_error_status(move |response| {
                     record_throttle_hold(&hold, response.status.as_u16(), response.retry_after);
                 });
             }
@@ -1458,13 +1480,32 @@ impl GraphClient {
         #[cfg(test)]
         self.record_download(url, range);
         let account_net = self.attached_net()?;
-        // Downloads stay ungated: a streamed body holds its permit until
-        // drained or dropped, and Graph has no admission deadline. Gating
-        // risks an indefinite local stall where a 429 would be recoverable.
+        // Downloads take no mailbox concurrency claim: a streamed body holds
+        // its permit until drained or dropped, and Graph has no admission
+        // deadline, so a claim risks an indefinite local stall where a 429
+        // would be recoverable. They do honour and publish the mailbox hold,
+        // which takes no permit: an Outlook user opening an attachment in a
+        // throttled mailbox waits out a short hold or is told to retry,
+        // rather than spending another request inside the server's wait,
+        // and a download 429 holds its siblings like any Outlook 429.
+        let gate = self.gate_budget(&resource);
+        let mut options = bifrost_net::DownloadGate::default();
+        if let Some(budget) = gate.as_ref() {
+            options.hold_key = Some(budget.as_str().into());
+            options.absorb_short_holds = true;
+            if matches!(resource, Resource::Outlook) {
+                let hold = account_net.shared_hold(budget.as_str());
+                options.on_error_status = Some(Arc::new(move |response| {
+                    record_throttle_hold(&hold, response.status.as_u16(), response.retry_after);
+                }));
+            }
+        }
         account_net
-            .download_stream(url, range)
+            .download_stream_gated(url, range, options)
             .await
-            .map_err(|error| self.with_mailbox_context(&resource, None, GraphError::Net(error)))
+            .map_err(|error| {
+                self.with_mailbox_context(&resource, gate.as_ref(), GraphError::Net(error))
+            })
     }
 
     /// The transport a wire call should use: the scripted one under test

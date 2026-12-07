@@ -2193,7 +2193,7 @@ An Outlook user expects a vanished collection to stop retrying after rediscovery
 just as a vanished message does. A resumed changes poll instead retains usable
 routing in its saved cursor; it does not consult the discovery map and lets live
 EWS errors decide whether the folder is gone. Both
-arms land in one `Batch`, so the consumer still sees exactly one outcome per pulled id. `hydrated_from_ews_item` projects into the SAME
+arms land in one `Batch`, so the consumer still sees exactly one outcome per pulled id of a completed chunk; a chunk interrupted by a stream-ending envelope failure flushes its earned outcomes and leaves the rest unresolved (see "Envelope failures per partition"). `hydrated_from_ews_item` projects into the SAME
 `HydratedObject` shape the REST arm returns: `Metadata` (the identical
 inventory-entry projection) for the body-bearing projections, `FlagsOnly` for
 `FlagsOnly` (version `Unavailable`: the caller-versioned flag door refuses
@@ -3723,11 +3723,42 @@ the engine then records ALONE.
   the primary fallback, including injected `AccountNet` clients after retagging;
   retagging changes transport accounting without splitting mailbox identity.
 - **Batch admission.** Each subrequest carries its owning client, resolved
-  from the same object routing as its URL. The outer POST merges owners by
-  final concurrency key and adds one weighted claim per merged group,
-  `min(subrequest_count, MAILBOX_CONCURRENCY)` (4). Three primary plus two
-  shared subrequests claim 3 and 2; six for one mailbox claim 4. Aliases are
-  merged before capping.
+  from the same object routing as its URL (`MailboxRouter::batch_owners`).
+  `batch::submit` freezes each owner's identity once (`batch_owner`: throttle
+  budget and concurrency key) and partitions the chunk by budget, so every
+  `$batch` envelope addresses one mailbox (`Resource::Batch { owner, legs }`;
+  a mixed envelope is unrepresentable). Legs keep their submitted numeric ids,
+  so correlation is unchanged; each partition's answers are filtered to its
+  own legs (first answer wins) before they are merged or publish a hold.
+  Each envelope claims `min(legs, MAILBOX_CONCURRENCY)` (4) on its mailbox.
+  Three primary plus two shared subrequests go out as two envelopes claiming
+  3 and 2; six for one mailbox claim 4. Aliases of one mailbox share a budget
+  and so one envelope. Partitions run concurrently and are yielded as each
+  completes, never short-circuited (`submit`); the mutation stream releases
+  each partition's verdicts before awaiting the next, the other front ends
+  collect them (`submit_all`). Legs carry no `dependsOn`, so the split
+  reorders nothing a caller relies on; the cost is one POST per extra mailbox
+  in a mixed chunk.
+- **Envelope failures per partition.** A partition whose envelope fails
+  (`Partition::result` is `Err`) covers exactly its legs, which are never
+  swept as unanswered. The error is classified at envelope scope and then
+  attributed to each leg (`batch::scope_envelope_error`), so an outer 404 is
+  never read as the message's absence. Mutations file each leg with
+  `ItemOutcome::from_submission_error`. Reactions do the same: a proven-unsent
+  refusal (a mailbox hold) is a failed read, an envelope that may have
+  reached the server leaves the observation uncertain. PIM writes return the
+  chunk's `Err` when one failure covers the whole chunk (the shape a
+  single-mailbox chunk always had), and otherwise file the failed
+  partitions' legs in `BatchProgress::failed` beside the other partitions'
+  commits. Hydration files a `LocalHold` partition's legs in the failed lane
+  and keeps streaming, so an Outlook user whose shared mailbox is throttled
+  still sees the rest; any other envelope failure is an account-wide barrier
+  that ends the stream, after the chunk's earned outcomes (EWS, routing,
+  answered and held partitions) are flushed in a non-final `Batch` with no
+  checkpoint. The barrier partition's ids stay unresolved; with several
+  barriers the most severe `RecoveryClass` terminates (first in leg order on
+  a tie) and the others are filed per item. Per-item throttle errors stamp
+  the partition's frozen budget, the one its hold used.
 - **Batch width.** Every front end that chunks a `$batch` takes its envelope
   width from `account::batch::width`: the caller's ceiling (at most 20) for
   `WorkClass::Interactive` work, and at most `BACKGROUND_WIDTH` (3) ids for
@@ -3744,28 +3775,31 @@ the engine then records ALONE.
 - **Mailbox holds.** A 429 with a `Retry-After` on one mailbox is that
   mailbox's wait for every request to it, so Graph publishes it as a
   bifrost-net shared hold keyed by the mailbox's throttle budget string,
-  whoever retries: the `execute_wire` error observer records it for an
-  Outlook request (including a 429 net then absorbs), and `batch::submit`
-  records each accepted per-item 429 on the mailbox that owned the leg,
-  correlated by the same first-answer rule as the outcome lanes and with
-  owners snapshotted before dispatch. A hintless 429 publishes nothing. Every
-  Outlook request and every single-mailbox batch gates on its mailbox's hold
+  whoever retries: the header-time error observer (`observe_error_status`)
+  records it for an Outlook request or download (including a 429 net then
+  absorbs) before net drains the diagnostic body, so no sibling dispatches
+  while a slow 429 body arrives, and `batch::submit` records each accepted
+  per-item 429 on its partition's frozen mailbox. A hintless 429 publishes
+  nothing. Every Outlook request, Outlook download and batch envelope gates
+  on its mailbox's hold
   with `absorb_short_holds`: a hold within `max_absorbed_wait` is slept, so a
   user opening a message during a sibling's brief throttle sees a delay rather
   than an error, and a longer one refuses with `LocalHold` before dispatch,
   stamped with that mailbox's budget (operation-only engine pacing, see
   `reference/net.md`). A hold recorded while a request already waits in
-  rate admission or token lookup refuses rather than sleeps. A batch mixing
-  mailboxes is not gated, since withholding it would fail healthy mailboxes'
-  legs with the held one's: it contributes holds without honouring them. A
-  batch's outer 429 has no mailbox attribution and publishes nothing.
-  Downloads (`download_stream`) neither honour nor publish holds, and the
-  observer runs after net's diagnostic body drain, so a sibling can dispatch
-  while a 429's body is still arriving.
+  rate admission or token lookup refuses rather than sleeps. A chunk mixing
+  mailboxes is partitioned (Batch admission above), so a held mailbox
+  withholds only its own legs and the healthy mailboxes' legs are sent. A
+  batch's outer 429 publishes nothing: Microsoft throttles at several scopes,
+  so it does not prove the partition's mailbox was the one refused. Residual:
+  net acquires a request's concurrency claim before its first hold check, so
+  a batch envelope can queue for (or sleep holding) mailbox capacity before
+  a known hold refuses it; it never dispatches into the hold.
 - **Ungated streams and Exchange surfaces.** Downloads add no Outlook claim:
   a streamed body holds its permit until drained or dropped, and Graph has
-  no admission deadline, so gating risks an indefinite local stall where a
-  429 would be recoverable. Outlook downloads retain mailbox throttle
+  no admission deadline, so a claim risks an indefinite local stall where a
+  429 would be recoverable. The hold gate above takes no permit, so Outlook
+  downloads honour and publish holds (`AccountNet::download_stream_gated`). Outlook downloads retain mailbox throttle
   attribution; OneDrive downloads are Unmetered. Downloads can therefore
   cause concurrency 429s on buffered work even when its local claims fit.
   EWS and Autodiscover are ungated. EWS throttling is per calling user under

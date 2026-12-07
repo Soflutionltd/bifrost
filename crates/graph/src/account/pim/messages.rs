@@ -867,16 +867,23 @@ pub(super) async fn submit_write_batch_with_targets(
     absent: crate::account::batch::AbsentMeans,
     operation: AccountOperation,
 ) -> Result<BatchProgress, AccountError> {
-    let resource = account
+    let owners = account
         .mailboxes
-        .batch_resource(targets)
+        .batch_owners(targets)
         .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))?;
-    submit_write_batch_resource(account, resource, requests, targets, absent, operation).await
+    submit_write_batch_resource(account, owners, requests, targets, absent, operation).await
 }
 
+/// One chunk of writes, `owners[i]` routing `requests[i]`. The chunk goes out
+/// one envelope per mailbox (`batch::submit`). An envelope failure covering
+/// the whole chunk is the chunk's `Err`, as one request's failure always was;
+/// a failure of some partitions only files each of their legs in
+/// `BatchProgress::failed` beside the other partitions' commits, with the
+/// lane its transmission evidence earns (a mailbox hold refusal is
+/// `NotApplied`, an envelope that may have landed `Uncertain`).
 async fn submit_write_batch_resource(
     account: &GraphAccount,
-    resource: Resource,
+    owners: Vec<crate::client::GraphClient>,
     requests: Vec<BatchRequestItem>,
     targets: &[ObjectId],
     absent: crate::account::batch::AbsentMeans,
@@ -903,13 +910,36 @@ async fn submit_write_batch_resource(
     let expected_ids: Vec<String> = requests.iter().map(|r| r.id.clone()).collect();
     let mut seen_ids = std::collections::HashSet::new();
     let mut progress = BatchProgress::default();
-    let response: BatchResponse = super::super::batch::submit(
-        account.mailboxes.primary(),
-        resource,
-        &BatchRequest { requests },
-    )
-    .await
-    .map_err(|e| into_account_error(e, ctx.clone()))?;
+    let leg_count = requests.len();
+    let request = BatchRequest { requests };
+    let partitions =
+        super::super::batch::submit_all(account.mailboxes.primary(), &owners, &request).await;
+    let budgets: std::collections::HashMap<usize, bifrost_types::ThrottleBudget> = partitions
+        .iter()
+        .flat_map(super::super::batch::Partition::budgets)
+        .collect();
+    let (answers, mut refused) = super::super::batch::split(partitions);
+    if let [(legs, _)] = refused.as_slice()
+        && legs.len() == leg_count
+    {
+        let (_, error) = refused.remove(0);
+        return Err(into_account_error(error, ctx.clone()));
+    }
+    for (legs, error) in refused {
+        let error = into_account_error(error, ctx.clone());
+        for leg in legs {
+            let scoped = match targets.get(leg) {
+                Some(id) => super::super::batch::scope_envelope_error(&error, id),
+                None => error.clone(),
+            };
+            progress
+                .failed
+                .push((leg, Application::from_leaf(&scoped), scoped));
+            // Settled: neither correlated nor swept as unanswered.
+            seen_ids.insert(leg.to_string());
+        }
+    }
+    let response = BatchResponse { responses: answers };
     // The loop DRAINS every subresponse rather than stopping at the first bad
     // item. `$batch` response order is Graph's, not the caller's: stopping
     // early once left the etag of a message that demonstrably WAS destroyed
@@ -985,9 +1015,8 @@ async fn submit_write_batch_resource(
             bifrost_types::SubmissionIndex(index),
             operation,
             scope,
-            target
-                .as_ref()
-                .and_then(|id| account.mailboxes.budget_for_object(id)),
+            // The partition's frozen budget, the one its hold used.
+            budgets.get(&index).cloned(),
         );
         match outcome {
             bifrost_types::ItemOutcome::Succeeded(success) => {
@@ -1321,7 +1350,7 @@ mod replay_tests {
                 .insert("m1".into(), GraphETag::from_odata_annotation("old"));
             let progress = submit_write_batch_resource(
                 &account,
-                Resource::Outlook,
+                vec![account.mailboxes.primary().clone()],
                 vec![BatchRequestItem {
                     id: "0".into(),
                     method: "PATCH".into(),

@@ -14,8 +14,10 @@
 //! - a non-2xx item goes to `failed`, as does a public-folder id this
 //!   Graph-only surface has no transport for (locally, per item - never as
 //!   a top-level rejection that would discard the rest of the batch);
-//! - a chunk that never returned, or an item the `$batch` envelope did not
-//!   answer, goes to `uncertain`.
+//! - an item the `$batch` envelope did not answer, or an envelope that may
+//!   have reached the server and never returned, goes to `uncertain`;
+//! - an envelope proven unsent (a mailbox hold refusing it locally, say)
+//!   goes to `failed`, per item, like any other refusal.
 //!
 //! A `failed` or `uncertain` item MUST NOT be reported as an empty state:
 //! collapsing the lanes would let a transient Graph error wipe the
@@ -134,33 +136,52 @@ pub(crate) async fn message_reactions(
             .iter()
             .map(super::batch::subrequest_replayable)
             .collect();
-        match super::batch::submit(
-            account.mailboxes.primary(),
-            account
-                .mailboxes
-                .batch_resource(&chunk)
-                .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))?,
-            &BatchRequest { requests },
-        )
-        .await
-        {
-            Ok(response) => classify_chunk(
-                &chunk,
-                response.responses,
-                operation,
-                &mut builder,
-                &replayable,
-            ),
-            Err(e) => {
-                // The whole chunk never returned: every item's fate is
-                // unknown. Uncertain, never an empty succeeded state.
-                let ctx = GraphErrorContext::graph(operation);
-                let error = into_account_error(e, ctx);
+        // `partition_routable` above already refused every unconfigured
+        // owner, so this cannot fail; were it to, the chunk's ids are filed
+        // per item rather than discarding earlier chunks' outcomes.
+        let owners = match account.mailboxes.batch_owners(&chunk) {
+            Ok(owners) => owners,
+            Err(error) => {
+                let error = into_account_error(error, GraphErrorContext::graph(operation));
                 for id in &chunk {
-                    builder.push_uncertain(id.clone(), error.clone());
+                    builder.push_failed(id.clone(), error.clone());
                 }
+                continue;
+            }
+        };
+        let request = BatchRequest { requests };
+        let partitions =
+            super::batch::submit_all(account.mailboxes.primary(), &owners, &request).await;
+        let (answers, refused) = super::batch::split(partitions);
+        let mut refused_legs = HashSet::new();
+        for (legs, error) in refused {
+            // A partition that never returned: each leg's lane follows the
+            // transmission evidence. A local hold refusal (or anything else
+            // proven unsent) is a failed read; an envelope that may have
+            // reached the server leaves the observation unresolved. Neither
+            // is an empty succeeded state.
+            let error = into_account_error(error, GraphErrorContext::graph(operation));
+            for leg in legs {
+                let id = chunk[leg].clone();
+                let scoped = super::batch::scope_envelope_error(&error, &id);
+                if bifrost_types::Application::from_leaf(&scoped)
+                    == bifrost_types::Application::Uncertain
+                {
+                    builder.push_uncertain(id, scoped);
+                } else {
+                    builder.push_failed(id, scoped);
+                }
+                refused_legs.insert(leg);
             }
         }
+        classify_answered(
+            &chunk,
+            answers,
+            operation,
+            &mut builder,
+            &replayable,
+            &refused_legs,
+        );
     }
 
     finalize_reactions(builder, &expected, operation)
@@ -206,6 +227,7 @@ fn partition_supported_ids(ids: Vec<ObjectId>) -> (Vec<ObjectId>, Vec<ObjectId>)
 /// Split out of the transport loop so the lane rules are unit-pinnable:
 /// 2xx -> succeeded (parsed state), non-2xx -> failed (classified error),
 /// unanswered id -> uncertain.
+#[cfg(test)]
 fn classify_chunk(
     chunk: &[ObjectId],
     responses: Vec<BatchResponseItem>,
@@ -213,8 +235,32 @@ fn classify_chunk(
     builder: &mut BatchOutcomeBuilder<MessageReactionState, ObjectId>,
     replayable: &[bool],
 ) {
-    let mut answered: HashSet<usize> = HashSet::new();
-    for (index, item) in super::batch_routing::resolve_answers(0..chunk.len(), responses) {
+    classify_answered(
+        chunk,
+        responses,
+        operation,
+        builder,
+        replayable,
+        &HashSet::new(),
+    );
+}
+
+/// `classify_chunk` for a chunk some of whose partitions failed whole:
+/// their legs (`refused`) already hold an outcome, so they are neither
+/// correlated nor swept as unanswered.
+fn classify_answered(
+    chunk: &[ObjectId],
+    responses: Vec<BatchResponseItem>,
+    operation: AccountOperation,
+    builder: &mut BatchOutcomeBuilder<MessageReactionState, ObjectId>,
+    replayable: &[bool],
+    refused: &HashSet<usize>,
+) {
+    let mut answered: HashSet<usize> = refused.clone();
+    for (index, item) in super::batch_routing::resolve_answers(
+        (0..chunk.len()).filter(|index| !refused.contains(index)),
+        responses,
+    ) {
         answered.insert(index);
         let message_id = &chunk[index];
         if (200..300).contains(&item.status) {

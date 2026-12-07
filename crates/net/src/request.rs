@@ -361,6 +361,7 @@ struct RequestBuilderInner {
     hold_gate: Option<crate::HoldKey>,
     absorb_short_holds: bool,
     error_observer: Option<ErrorObserver>,
+    error_status_observer: Option<ErrorObserver>,
     redirect_guard: Option<RedirectGuard>,
     hop_policy: Option<Arc<dyn crate::HopPolicy>>,
     /// The request URL is itself a credential: every error this request
@@ -477,6 +478,21 @@ impl RequestBuilder {
         self
     }
 
+    /// Observe every status >= 400 that `observe_errors` would see, but at
+    /// header receipt, before the diagnostic body is drained: the evidence
+    /// carries status, headers and the receipt-anchored `Retry-After`, and an
+    /// empty body. A caller that publishes a hold from a 429 uses this so a
+    /// sibling cannot dispatch while the 429's body is still arriving. Fires
+    /// once per such response, including one net then retries.
+    #[must_use]
+    pub fn observe_error_status(
+        mut self,
+        observer: impl Fn(&FinalResponse) + Send + Sync + 'static,
+    ) -> Self {
+        self.inner.error_status_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Return these statuses with their full body and exchange evidence before
     /// status retries, authentication recovery or redirect following. The caller
     /// owns their interpretation, including an explicitly selected 401 or 3xx.
@@ -545,6 +561,7 @@ impl RequestBuilder {
                 hold_gate: None,
                 absorb_short_holds: false,
                 error_observer: None,
+                error_status_observer: None,
                 redirect_guard: None,
                 hop_policy: None,
                 credential_url: false,
@@ -1297,6 +1314,7 @@ async fn exchange(
         hold_gate,
         absorb_short_holds,
         error_observer,
+        error_status_observer,
         redirect_guard,
         hop_policy,
         // Applied by `send` and `send_streaming` around this function.
@@ -1738,6 +1756,11 @@ async fn exchange(
             }
 
             if status.as_u16() >= 400 && !statuses_as_data.contains(&status) {
+                // Before the drain, so a hold the observer publishes is in
+                // force while a slow diagnostic body is still arriving.
+                if let Some(observer) = error_status_observer.as_ref() {
+                    observer(&*receipt);
+                }
                 read_capped_response_body(
                     response,
                     receipt,

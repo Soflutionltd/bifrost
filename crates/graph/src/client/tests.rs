@@ -682,7 +682,7 @@ async fn mixed_owner_hydration_claims_both_mailbox_limits() {
     use bifrost_types::{Account, ObjectId, Projection};
     use futures::StreamExt;
     let primary = GraphClient::new("token");
-    primary.script_aux_pending(1);
+    primary.script_aux_pending(2);
     let shared = primary.for_shared_mailbox("shared@contoso.com");
     let net = primary.attached_net().expect("net");
     let limit = net.shared_concurrency_limit(primary.concurrency_key(&net), 4);
@@ -705,22 +705,31 @@ async fn mixed_owner_hydration_claims_both_mailbox_limits() {
     let mut next = Box::pin(stream.next());
     drive_pending(next.as_mut()).await;
     assert_eq!((limit.in_flight(), other.in_flight()), (2, 1));
+    // One envelope per mailbox.
     let requests = primary.take_rest_requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].url.ends_with("/$batch"));
-    let body = requests[0].body.as_ref().expect("batch body");
-    let urls: Vec<_> = body["requests"]
-        .as_array()
-        .expect("items")
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == "POST" && request.url.ends_with("/$batch"))
+    );
+    let urls: Vec<_> = requests
         .iter()
-        .map(|item| {
-            item["url"]
-                .as_str()
-                .expect("url")
-                .split('?')
-                .next()
-                .expect("path")
+        .flat_map(|request| {
+            request.body.as_ref().expect("batch body")["requests"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| {
+                    item["url"]
+                        .as_str()
+                        .expect("url")
+                        .split('?')
+                        .next()
+                        .expect("path")
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     assert_eq!(
@@ -783,7 +792,7 @@ async fn shared_mailbox_hydration_uses_its_limit_while_pending() {
 #[tokio::test]
 async fn batches_claim_capped_weights_after_merging_mailbox_aliases() {
     let primary = GraphClient::new("token");
-    primary.script_aux_pending(3);
+    primary.script_aux_pending(4);
     primary.set_primary_address(Some("me@contoso.com".into()));
     let shared = primary.for_shared_mailbox("shared@contoso.com");
     let alias = primary.for_shared_mailbox("ME@CONTOSO.COM");
@@ -842,27 +851,29 @@ async fn batches_claim_capped_weights_after_merging_mailbox_aliases() {
                 })
                 .collect(),
         };
-        let mut request = Box::pin(primary.post_batch(
-            Resource::Batch(clients),
-            &batch,
-            bifrost_net::ReplayPolicy::Never,
+        let mut request = Box::pin(crate::account::batch::submit_all(
+            &primary, &clients, &batch,
         ));
         drive_pending(request.as_mut()).await;
         assert_eq!((limit.in_flight(), other.in_flight()), expected);
-        let recorded = primary.take_rest_requests();
-        assert_eq!(recorded.len(), 1);
-        let body = recorded[0].body.as_ref().expect("batch body");
-        let urls: Vec<_> = body["requests"]
-            .as_array()
-            .expect("batch items")
+        // One envelope per mailbox, its legs keeping their submitted ids.
+        let urls: Vec<String> = primary
+            .take_rest_requests()
             .iter()
-            .map(|item| item["url"].as_str().expect("subrequest url"))
+            .flat_map(|recorded| {
+                recorded.body.as_ref().expect("batch body")["requests"]
+                    .as_array()
+                    .expect("batch items")
+                    .iter()
+                    .map(|item| item["url"].as_str().expect("subrequest url").to_owned())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert_eq!(urls, expected_urls);
         drop(request);
         assert_eq!((limit.in_flight(), other.in_flight()), (0, 0));
     }
-    assert_eq!(primary.wire_attempts(), 3);
+    assert_eq!(primary.wire_attempts(), 4);
 }
 
 #[tokio::test]
@@ -1391,13 +1402,23 @@ async fn a_batch_item_429_holds_only_its_own_mailbox() {
     use reqwest::StatusCode;
     let primary = GraphClient::new("token");
     let shared = primary.for_shared_mailbox("shared@contoso.com");
-    primary.script_rest([ScriptedRestResponse::json(
-        StatusCode::OK,
-        serde_json::json!({"responses": [
-            {"id": "0", "status": 200, "body": {}},
-            {"id": "1", "status": 429, "headers": {"Retry-After": "60"}},
-        ]}),
-    )]);
+    // One envelope per mailbox; each answers its own leg, and the primary's
+    // envelope also claims the shared leg's id, which must be ignored.
+    primary.script_rest([
+        ScriptedRestResponse::json(
+            StatusCode::OK,
+            serde_json::json!({"responses": [
+                {"id": "1", "status": 429, "headers": {"Retry-After": "60"}},
+                {"id": "0", "status": 200, "body": {}},
+            ]}),
+        ),
+        ScriptedRestResponse::json(
+            StatusCode::OK,
+            serde_json::json!({"responses": [
+                {"id": "1", "status": 429, "headers": {"Retry-After": "60"}},
+            ]}),
+        ),
+    ]);
     let request = crate::types::BatchRequest {
         requests: ["/me/messages/a", "/users/shared%40contoso.com/messages/b"]
             .into_iter()
@@ -1411,13 +1432,11 @@ async fn a_batch_item_429_holds_only_its_own_mailbox() {
             })
             .collect(),
     };
-    crate::account::batch::submit(
-        &primary,
-        Resource::Batch(vec![primary.clone(), shared.clone()]),
-        &request,
-    )
-    .await
-    .expect("envelope answered");
+    let partitions =
+        crate::account::batch::submit_all(&primary, &[primary.clone(), shared.clone()], &request)
+            .await;
+    assert_eq!(partitions.len(), 2, "one envelope per mailbox");
+    assert!(partitions.iter().all(|partition| partition.result.is_ok()));
     let held = |client: &GraphClient| {
         primary
             .mailbox_hold(&client.mailbox_budget())
@@ -1445,4 +1464,109 @@ async fn background_batches_leave_the_interactive_slot_free() {
         assert_eq!(narrowed, BACKGROUND_WIDTH);
         assert!(narrowed < MAILBOX_CONCURRENCY);
     }
+}
+
+/// Record a long hold on `client`'s mailbox.
+fn hold_mailbox(client: &GraphClient, seconds: u64) {
+    let now = tokio::time::Instant::now();
+    client
+        .mailbox_hold(&client.mailbox_budget())
+        .expect("attached")
+        .record(
+            bifrost_net::HoldDeadline::from_instant(
+                now + std::time::Duration::from_secs(seconds),
+                std::time::SystemTime::now(),
+                now,
+            ),
+            bifrost_net::HoldKind::RateLimited,
+        );
+}
+
+/// A chunk mixing mailboxes, one of them under a long hold, sends the
+/// healthy mailbox's legs and refuses only the held mailbox's partition,
+/// locally and proven unsent.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_held_mailbox_withholds_only_its_own_partition() {
+    use reqwest::StatusCode;
+    let primary = GraphClient::new("token");
+    let shared = primary.for_shared_mailbox("shared@contoso.com");
+    primary.script_rest([ScriptedRestResponse::json(
+        StatusCode::OK,
+        serde_json::json!({"responses": [{"id": "0", "status": 200, "body": {}}]}),
+    )]);
+    hold_mailbox(&shared, 60);
+    let request = crate::types::BatchRequest {
+        requests: ["/me/messages/a", "/users/shared%40contoso.com/messages/b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, url)| crate::types::BatchRequestItem {
+                id: index.to_string(),
+                method: "GET".into(),
+                url: url.into(),
+                body: None,
+                headers: None,
+            })
+            .collect(),
+    };
+    let partitions =
+        crate::account::batch::submit_all(&primary, &[primary.clone(), shared.clone()], &request)
+            .await;
+    assert_eq!(
+        primary.wire_attempts(),
+        1,
+        "only the healthy mailbox dispatched"
+    );
+    let [healthy, held] = partitions.as_slice() else {
+        panic!("one partition per mailbox");
+    };
+    assert_eq!(healthy.legs, [0]);
+    assert_eq!(healthy.result.as_ref().expect("answered").len(), 1);
+    assert_eq!(held.legs, [1]);
+    assert_eq!(held.budget, shared.mailbox_budget());
+    let error = held.result.as_ref().expect_err("refused");
+    assert!(crate::account::batch::is_local_hold(error), "{error:?}");
+}
+
+/// A download 429 holds its mailbox for the server's wait, and a later
+/// download to that mailbox is refused locally with no wire attempt.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_download_publishes_and_honours_the_mailbox_hold() {
+    let client = GraphClient::new("token");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("Retry-After", "60".parse().expect("header"));
+    client.script_wire(
+        [bifrost_net::test_support::Canned::Response {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            body: Bytes::new(),
+        }],
+        bifrost_net::RetryPolicy::disabled(),
+    );
+    let url = client.api_url("/me/messages/m/$value").expect("url");
+    assert!(
+        client
+            .download_stream(Resource::Outlook, &url, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .mailbox_hold(&client.mailbox_budget())
+            .expect("attached")
+            .current()
+            .is_some(),
+        "the download 429 published the hold"
+    );
+    match client.download_stream(Resource::Outlook, &url, None).await {
+        Err(GraphError::MailboxContext { budget, source }) => {
+            assert_eq!(budget, client.mailbox_budget());
+            assert!(matches!(
+                *source,
+                GraphError::Net(bifrost_net::Error::LocalHold { .. })
+            ));
+        }
+        Err(other) => panic!("a held download is refused locally: {other:?}"),
+        Ok(_) => panic!("a held download is refused locally"),
+    }
+    assert_eq!(client.wire_attempts(), 1);
 }

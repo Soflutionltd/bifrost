@@ -768,6 +768,21 @@ impl AccountNet {
         url: &str,
         range: Option<ByteRange>,
     ) -> Result<ByteStream, Error> {
+        self.download_stream_gated(url, range, crate::DownloadGate::default())
+            .await
+    }
+
+    /// `download_stream` under a shared hold: the GET honours `gate`'s hold
+    /// key (see `RequestBuilder::hold_gate` / `absorb_short_holds`) and runs
+    /// its header-time error observer (`observe_error_status`). The range
+    /// contract, the zero-length short circuit and the absence of any
+    /// concurrency claim are unchanged; the gate takes no permit.
+    pub async fn download_stream_gated(
+        &self,
+        url: &str,
+        range: Option<ByteRange>,
+        gate: crate::DownloadGate,
+    ) -> Result<ByteStream, Error> {
         // Short-circuit zero-length: no network round-trip, empty
         // stream. Avoids the degenerate `bytes=N-N` encoding (one
         // byte) and the RFC-9110-invalid `bytes=N-(N-1)` form.
@@ -790,6 +805,20 @@ impl AccountNet {
         let mut builder = self.get(url);
         if let Some(ref r) = want_range {
             builder = builder.header(RANGE.as_str(), r);
+        }
+        let crate::DownloadGate {
+            hold_key,
+            absorb_short_holds,
+            on_error_status,
+        } = gate;
+        if let Some(key) = hold_key {
+            builder = builder.hold_gate(key);
+            if absorb_short_holds {
+                builder = builder.absorb_short_holds();
+            }
+        }
+        if let Some(observer) = on_error_status {
+            builder = builder.observe_error_status(move |response| observer(response));
         }
 
         let InternalStreaming {

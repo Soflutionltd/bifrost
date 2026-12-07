@@ -1,6 +1,6 @@
 //! Mailbox routing, budgets and the per-mailbox Trash cache.
 use super::{foreign, scope};
-use crate::client::{GraphClient, Resource};
+use crate::client::GraphClient;
 use bifrost_types::{CursorScope, ObjectId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,20 +110,18 @@ impl MailboxRouter {
         self.budget_for_owner(parsed.owner())
     }
 
-    /// Keep one owner per subrequest; the REST funnel merges final keys
-    /// before applying the per-mailbox batch weight.
-    pub(crate) fn batch_resource(
+    /// One owning client per subrequest, in order; `batch::submit`
+    /// partitions the chunk by their mailboxes.
+    pub(crate) fn batch_owners(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Resource, crate::error::GraphError> {
-        let clients = ids
-            .iter()
+    ) -> Result<Vec<GraphClient>, crate::error::GraphError> {
+        ids.iter()
             .map(|id| {
                 let parsed = foreign::parse_message_id(id);
                 self.client_for_owner(parsed.owner()).cloned()
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Resource::Batch(clients))
+            .collect()
     }
 
     /// The mailbox budget a drive of `scope` is charged to. Use the same

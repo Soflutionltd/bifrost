@@ -330,6 +330,15 @@ attempt-evidence envelope. It does not change
 success or pass-through streaming responses. Protocol crates can keep a
 request's gate, observer, cost and concurrency attribution on one API surface.
 
+`RequestBuilder::observe_error_status(callback)` sees the same responses at
+header receipt, before the diagnostic drain: status, headers and the
+receipt-anchored `Retry-After`, with an empty body. A caller publishing a hold
+from a 429 uses it so a sibling cannot dispatch while a slow 429 body is still
+arriving. `AccountNet::download_stream_gated(url, range, DownloadGate)` is
+`download_stream` with a hold gate (optionally absorbing short holds) and this
+header-time observer; range validation, the zero-length short circuit and the
+absence of a concurrency claim are unchanged.
+
 `RequestBuilder::observe_errors(callback)` observes responses with status
 >= 400 that remain transport errors, before authentication recovery or retry\ndecisions. Selected statuses-as-data bypass this observer. It receives a
 `FinalResponse` containing the existing capped diagnostic prefix, including

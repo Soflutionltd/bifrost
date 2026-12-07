@@ -96,7 +96,7 @@ pub use error::{
     Error, FinalResponse, MalformedRedirectKind, RangeFailureKind, RetryStopReason, STATUS_BODY_CAP,
 };
 pub use exchange::RequestDeadline;
-pub use hold::{Held, HoldDeadline, HoldKind, SharedHold};
+pub use hold::{DownloadGate, ErrorStatusObserver, Held, HoldDeadline, HoldKind, SharedHold};
 pub use http::Method;
 pub use net::{
     AccountNet, AccountSpec, Net, ResponseHeadersTimeout, SessionRequestBuilder, SessionUrl,

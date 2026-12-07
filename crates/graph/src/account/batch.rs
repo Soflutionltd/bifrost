@@ -11,7 +11,7 @@ use reqwest::{Method, header::HeaderMap};
 
 use crate::client::{GraphClient, Resource};
 use crate::error::GraphError;
-use crate::types::{BatchRequest, BatchRequestItem, BatchResponse, BatchResponseItem};
+use crate::types::{BatchRequest, BatchRequestItem, BatchResponseItem};
 
 pub(crate) const LIMIT: usize = 20;
 
@@ -79,50 +79,193 @@ pub(crate) fn subrequest_replayable(item: &BatchRequestItem) -> bool {
     BatchLeg::decode(item).is_some_and(|leg| leg.replayable())
 }
 
+/// The answer to one single-mailbox partition of a submitted chunk.
+pub(crate) struct Partition {
+    /// The legs this partition carried, as positions in the submitted
+    /// request list (which every caller numbers `0..n`, so a position is
+    /// also the leg's request id).
+    pub(crate) legs: Vec<usize>,
+    /// The partition's frozen mailbox budget, the one its hold gate and its
+    /// per-item hold publication used; per-item throttle errors stamp it too.
+    pub(crate) budget: bifrost_types::ThrottleBudget,
+    /// The envelope's answers, filtered to this partition's own legs with
+    /// the first answer per leg kept, or the envelope's failure. A failure
+    /// covers every leg in `legs` and nothing else; such a leg is never
+    /// "unanswered".
+    pub(crate) result: Result<Vec<BatchResponseItem>, GraphError>,
+}
+
+impl Partition {
+    /// The partition's budget for each of its legs.
+    pub(crate) fn budgets(&self) -> impl Iterator<Item = (usize, bifrost_types::ThrottleBudget)> {
+        self.legs.iter().map(|leg| (*leg, self.budget.clone()))
+    }
+}
+
+/// Submit a chunk's legs, one `$batch` envelope per owning mailbox.
+///
+/// `owners[i]` is the client routing `request.requests[i]`. Legs are split
+/// by the owner's frozen mailbox identity (`GraphClient::batch_owner`) and
+/// each partition goes out as its own envelope, gated on that one mailbox's
+/// hold by net like any Outlook request: a short hold is slept, a long one
+/// refuses that partition locally (`Error::LocalHold`, proven unsent) and
+/// nothing else. An Outlook user whose shared mailbox is throttled still
+/// gets their own mailbox's items, and the throttled mailbox is not sent
+/// another request inside the server's stated wait. Legs are independent
+/// (no `dependsOn`), so splitting them reorders nothing a caller relies on.
+///
+/// Partitions run concurrently and are yielded as each completes, never
+/// short-circuited: a write front end releases a committed partition's
+/// verdicts before it waits on the next, so dropping the stream cannot lose
+/// a decided outcome. Every partition is yielded exactly once.
+///
 /// An envelope can be replayed only when every leg can be replayed. In
 /// particular a conditional PATCH must reconcile after uncertain submission.
 /// Outlook users expect a retry never to overwrite their intervening edit.
 ///
 /// Every per-item 429 with a `Retry-After` in the answer is published as a
-/// net hold on the mailbox that owned the leg, so sibling requests to that
-/// mailbox wait out the server's stated wait instead of dispatching into it.
-/// Owners come from the `Resource::Batch` client list, which every caller
-/// builds from the same id list as the requests, in the same order.
-pub(crate) async fn submit(
+/// net hold on the partition's mailbox, so sibling requests to that mailbox
+/// wait out the server's stated wait instead of dispatching into it.
+pub(crate) fn submit<'a>(
+    client: &'a GraphClient,
+    owners: &[GraphClient],
+    request: &'a BatchRequest,
+) -> impl futures::Stream<Item = Partition> + 'a {
+    use futures::StreamExt;
+    debug_assert_eq!(owners.len(), request.requests.len(), "one owner per leg");
+    debug_assert!(
+        request
+            .requests
+            .iter()
+            .enumerate()
+            .all(|(index, leg)| leg.id == index.to_string()),
+        "batch leg ids are their positions",
+    );
+    let mut groups: Vec<(crate::client::BatchOwner, Vec<usize>)> = Vec::new();
+    for (index, owner) in owners.iter().enumerate() {
+        let owner = owner.batch_owner();
+        match groups
+            .iter_mut()
+            .find(|(existing, _)| existing.budget == owner.budget)
+        {
+            Some((_, legs)) => legs.push(index),
+            None => groups.push((owner, vec![index])),
+        }
+    }
+    if WorkClass::current() != WorkClass::Interactive {
+        debug_assert!(
+            groups
+                .iter()
+                .all(|(_, legs)| legs.len() <= BACKGROUND_WIDTH),
+            "a background batch leg count above the mailbox reserve",
+        );
+    }
+    groups
+        .into_iter()
+        .map(|(owner, legs)| submit_partition(client, owner, legs, request))
+        .collect::<futures::stream::FuturesUnordered<_>>()
+        .boxed()
+}
+
+async fn submit_partition(
     client: &GraphClient,
-    resource: Resource,
+    owner: crate::client::BatchOwner,
+    legs: Vec<usize>,
     request: &BatchRequest,
-) -> Result<BatchResponse, GraphError> {
-    let replay = if request.requests.iter().all(subrequest_replayable) {
+) -> Partition {
+    let envelope = BatchRequest {
+        requests: legs
+            .iter()
+            .map(|leg| request.requests[*leg].clone())
+            .collect(),
+    };
+    let replay = if envelope.requests.iter().all(subrequest_replayable) {
         ReplayPolicy::Idempotent
     } else {
         ReplayPolicy::Never
     };
-    // Snapshotted before dispatch, so a primary address learned meanwhile
-    // cannot move the hold onto a different key than the leg's.
-    let owners: std::collections::HashMap<usize, bifrost_types::ThrottleBudget> = match &resource {
-        Resource::Batch(clients) => {
-            debug_assert_eq!(clients.len(), request.requests.len(), "one owner per leg");
-            if WorkClass::current() != WorkClass::Interactive {
-                debug_assert!(
-                    owner_counts(clients)
-                        .into_values()
-                        .all(|count| count <= BACKGROUND_WIDTH),
-                    "a background batch leg count above the mailbox reserve",
-                );
-            }
-            request
-                .requests
-                .iter()
-                .zip(clients)
-                .filter_map(|(leg, owner)| Some((leg.id.parse().ok()?, owner.mailbox_budget())))
-                .collect()
-        }
-        Resource::Outlook | Resource::Unmetered => Default::default(),
+    let budget = owner.budget.clone();
+    let resource = Resource::Batch {
+        owner,
+        legs: legs.len(),
     };
-    let response = client.post_batch(resource, request, replay).await?;
-    publish_item_holds(client, &owners, &response);
-    Ok(response)
+    let result = client
+        .post_batch(resource, &envelope, replay)
+        .await
+        .map(|response| {
+            // An answer naming another partition's leg, or a repeat, has no
+            // effect anywhere: not on that leg, not on its hold.
+            let answers: Vec<BatchResponseItem> =
+                super::batch_routing::resolve_answers(legs.iter().copied(), response.responses)
+                    .into_iter()
+                    .map(|(_, item)| item)
+                    .collect();
+            publish_item_holds(client, &budget, &answers);
+            answers
+        });
+    Partition {
+        legs,
+        budget,
+        result,
+    }
+}
+
+/// Collect every partition of a chunk (for front ends with no release point
+/// between partitions).
+pub(crate) async fn submit_all(
+    client: &GraphClient,
+    owners: &[GraphClient],
+    request: &BatchRequest,
+) -> Vec<Partition> {
+    use futures::StreamExt;
+    let mut partitions: Vec<Partition> = submit(client, owners, request).collect().await;
+    // Completion order is the network's; a stable order keeps per-leg
+    // outcomes and the choice of a terminal error reproducible.
+    partitions.sort_by_key(|partition| partition.legs.first().copied());
+    partitions
+}
+
+/// Whether an envelope failed because its mailbox's hold refused it locally:
+/// proven unsent, and confined to that one mailbox.
+pub(crate) fn is_local_hold(error: &GraphError) -> bool {
+    match error {
+        GraphError::Net(bifrost_net::Error::LocalHold { .. }) => true,
+        GraphError::MailboxContext { source, .. } => is_local_hold(source),
+        _ => false,
+    }
+}
+
+/// Attribute an envelope failure, classified at envelope scope, to one leg.
+/// Classifying at message scope would let an outer `$batch` 404 read as that
+/// message's absence; only a correlated item answer is item evidence.
+pub(crate) fn scope_envelope_error(
+    error: &bifrost_types::AccountError,
+    id: &bifrost_types::ObjectId,
+) -> bifrost_types::AccountError {
+    error
+        .clone()
+        .into_builder()
+        .scope(bifrost_types::ErrorScope::Message {
+            id: id.0.clone().into(),
+        })
+        .try_build()
+        .expect("valid account error classification")
+}
+
+/// The merged answers of every partition that was answered, and the legs of
+/// every partition whose envelope failed, with its error.
+pub(crate) type SplitAnswers = (Vec<BatchResponseItem>, Vec<(Vec<usize>, GraphError)>);
+
+pub(crate) fn split(partitions: Vec<Partition>) -> SplitAnswers {
+    let mut answers = Vec::new();
+    let mut refused = Vec::new();
+    for partition in partitions {
+        match partition.result {
+            Ok(items) => answers.extend(items),
+            Err(error) => refused.push((partition.legs, error)),
+        }
+    }
+    (answers, refused)
 }
 
 /// The widest background envelope: one under the mailbox's concurrency, the
@@ -149,35 +292,15 @@ pub(crate) fn width(ceiling: usize) -> usize {
     }
 }
 
-fn owner_counts(clients: &[GraphClient]) -> std::collections::HashMap<String, usize> {
-    let mut counts = std::collections::HashMap::new();
-    for owner in clients {
-        *counts
-            .entry(owner.mailbox_budget().as_str().to_owned())
-            .or_default() += 1;
-    }
-    counts
-}
-
-/// Publish each accepted per-item 429 on its leg's mailbox hold, correlated
-/// by the same first-answer rule the outcome lanes apply.
+/// Publish each accepted per-item 429 on the partition's mailbox hold. The
+/// answers are already the partition's own, first answer per leg, so they
+/// are exactly the answers the outcome lanes will see.
 fn publish_item_holds(
     client: &GraphClient,
-    owners: &std::collections::HashMap<usize, bifrost_types::ThrottleBudget>,
-    response: &BatchResponse,
+    budget: &bifrost_types::ThrottleBudget,
+    answers: &[BatchResponseItem],
 ) {
-    if owners.is_empty() {
-        return;
-    }
-    for (index, item) in
-        super::batch_routing::accepted_answers(owners.keys().copied(), &response.responses)
-    {
-        if item.status != 429 {
-            continue;
-        }
-        let Some(budget) = owners.get(&index) else {
-            continue;
-        };
+    for item in answers.iter().filter(|item| item.status == 429) {
         let (_, _, retry_after) = response_parts(item);
         if let Ok(hold) = client.mailbox_hold(budget) {
             crate::client::record_throttle_hold(&hold, item.status, retry_after);

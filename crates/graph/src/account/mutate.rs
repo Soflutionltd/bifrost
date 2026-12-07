@@ -610,47 +610,70 @@ fn chunk_events<'a>(
         if let Some(event) = release(&mut pending, &tally, &unsupported) {
             yield event;
         }
-        let response = match account.mailboxes.batch_resource(&request_ids) {
-            Ok(resource) => {
-                super::batch::submit(
-                    account.mailboxes.primary(),
-                    resource,
-                    &BatchRequest { requests },
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        match response {
-            Ok(response) => {
-                // Cache and outcome lanes must consume the same validated responses.
-                let resolved = resolve_batch_responses(&request_ids, response.responses);
-                // Synchronous, so the cache consequence is recorded before
-                // any verdict is released and no suspension point separates
-                // the decoded envelope from its release.
-                update_etag_cache_from_responses(account, &request_ids, &resolved, kind);
+        let request = BatchRequest { requests };
+        match account.mailboxes.batch_owners(&request_ids) {
+            Ok(owners) => {
                 let operation = operation_for_kind(kind);
-                let budget_for = |id: &ObjectId| account.mailboxes.budget_for_object(id);
-                let answered: HashSet<usize> = resolved.iter().map(|(index, _)| *index).collect();
-                // Every final answer and every omitted leg go out together,
-                // before the first source-absence probe: two releases with
-                // nothing between them would still be two drop points.
+                // Partitions are handled as each completes: a committed
+                // partition's verdicts are released before the next wait, so
+                // a dropped stream cannot lose them.
+                let mut partitions =
+                    super::batch::submit(account.mailboxes.primary(), &owners, &request);
                 let mut probes = Vec::new();
-                for (index, item) in resolved {
-                    if probes_move_source(operation, &item) {
-                        probes.push((index, item));
-                    } else {
-                        pending.push(response_outcome(
-                            &request_ids[index], item, kind, &budget_for, false,
-                        ));
+                while let Some(partition) = partitions.next().await {
+                    let budget = partition.budget.clone();
+                    let legs = partition.legs.clone();
+                    let answers = match partition.result {
+                        Ok(answers) => answers,
+                        Err(error) => {
+                            let ids: Vec<ObjectId> =
+                                legs.iter().map(|leg| request_ids[*leg].clone()).collect();
+                            append_batch_failure(&ids, kind, error, &mut pending);
+                            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                                yield event;
+                            }
+                            continue;
+                        }
+                    };
+                    // Cache and outcome lanes must consume the same validated responses.
+                    let resolved = super::batch_routing::resolve_answers(
+                        legs.iter().copied(),
+                        answers,
+                    );
+                    // Synchronous, so the cache consequence is recorded before
+                    // any verdict is released and no suspension point separates
+                    // the decoded envelope from its release.
+                    update_etag_cache_from_responses(account, &request_ids, &resolved, kind);
+                    // The partition's frozen budget, the one its hold used.
+                    let budget_for = |_: &ObjectId| Some(budget.clone());
+                    let answered: HashSet<usize> =
+                        resolved.iter().map(|(index, _)| *index).collect();
+                    for (index, item) in resolved {
+                        if probes_move_source(operation, &item) {
+                            probes.push((index, item, budget.clone()));
+                        } else {
+                            pending.push(response_outcome(
+                                &request_ids[index], item, kind, &budget_for, false,
+                            ));
+                        }
+                    }
+                    // Only this partition's legs can be unanswered here.
+                    let settled: HashSet<usize> = (0..request_ids.len())
+                        .filter(|index| !legs.contains(index) || answered.contains(index))
+                        .collect();
+                    pending.extend(unanswered_outcomes(&request_ids, &settled, kind, &replayable));
+                    if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                        yield event;
                     }
                 }
-                pending.extend(unanswered_outcomes(&request_ids, &answered, kind, &replayable));
-                for (index, item) in probes {
+                // Every final answer and every omitted leg went out above,
+                // before the first source-absence probe.
+                for (index, item, budget) in probes {
                     if let Some(event) = release(&mut pending, &tally, &unsupported) {
                         yield event;
                     }
                     let id = &request_ids[index];
+                    let budget_for = |_: &ObjectId| Some(budget.clone());
                     let absent = confirm_move_source_absence(account, id, operation, &item).await;
                     pending.push(response_outcome(id, item, kind, &budget_for, absent));
                 }
@@ -679,14 +702,7 @@ fn append_batch_failure(
 ) {
     let error = into_account_error(error, GraphErrorContext::graph(operation_for_kind(kind)));
     for id in ids {
-        let scoped = error
-            .clone()
-            .into_builder()
-            .scope(ErrorScope::Message {
-                id: id.0.clone().into(),
-            })
-            .try_build()
-            .expect("valid account error classification");
+        let scoped = super::batch::scope_envelope_error(&error, id);
         let item = id.clone();
         outcomes.push(ItemOutcome::from_submission_error(item, scoped));
     }
@@ -702,7 +718,9 @@ fn append_batch_failure(
 /// malformed input: a `412` followed by a duplicate `200` for the same
 /// request left an etag installed while the accepted outcome was a
 /// concurrency conflict, so the retry re-sent against a version the caller
-/// had already been told was stale.
+/// had already been told was stale. The chunk stream applies the same rule
+/// per partition (`batch_routing::resolve_answers` over the partition's legs).
+#[cfg(test)]
 fn resolve_batch_responses(
     request_ids: &[ObjectId],
     responses: Vec<crate::types::BatchResponseItem>,

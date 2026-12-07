@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::etag::GraphETag;
-use crate::types::{BatchRequest, BatchRequestItem, BatchResponse, MESSAGE_SELECT};
+use crate::types::{BatchRequest, BatchRequestItem, MESSAGE_SELECT};
 
 use super::GraphAccount;
 use super::blob::blob_handle_from_graph_attachment;
@@ -45,15 +45,12 @@ pub(crate) fn get_stream(
             chunk.push(id);
             if chunk.len() >= max_items {
                 if let Some(ready) = pending.take() {
-                    match fetch_batch(&account, &ready, projection, false).await {
-                        Ok(batch_events) => for event in batch_events { yield event; },
-                        Err(error) => {
-                            let ctx = GraphErrorContext::graph(AccountOperation::Hydrate)
-                                .with_scope(ErrorScope::Account);
-                            yield SyncEvent::Terminated(into_account_error(error, ctx));
-                            yield SyncEvent::Done(None);
-                            return;
-                        }
+                    let fetched = fetch_batch(&account, &ready, projection, false).await;
+                    for event in fetched.events { yield event; }
+                    if let Some(error) = fetched.terminal {
+                        yield SyncEvent::Terminated(error);
+                        yield SyncEvent::Done(None);
+                        return;
                     }
                 }
                 pending = Some(std::mem::replace(&mut chunk, Vec::with_capacity(max_items)));
@@ -63,29 +60,20 @@ pub(crate) fn get_stream(
         // Flush the held-back full chunk (non-final iff a trailing
         // partial chunk follows) then the trailing partial chunk.
         let trailing_nonempty = !chunk.is_empty();
+        let mut last = Vec::new();
         if let Some(ready) = pending.take() {
-            match fetch_batch(&account, &ready, projection, !trailing_nonempty).await {
-                Ok(batch_events) => for event in batch_events { yield event; },
-                Err(error) => {
-                    let ctx = GraphErrorContext::graph(AccountOperation::Hydrate)
-                        .with_scope(ErrorScope::Account);
-                    yield SyncEvent::Terminated(into_account_error(error, ctx));
-                    yield SyncEvent::Done(None);
-                    return;
-                }
-            }
+            last.push((ready, !trailing_nonempty));
         }
-
         if trailing_nonempty {
-            match fetch_batch(&account, &chunk, projection, true).await {
-                Ok(batch_events) => for event in batch_events { yield event; },
-                Err(error) => {
-                    let ctx = GraphErrorContext::graph(AccountOperation::Hydrate)
-                        .with_scope(ErrorScope::Account);
-                    yield SyncEvent::Terminated(into_account_error(error, ctx));
-                    yield SyncEvent::Done(None);
-                    return;
-                }
+            last.push((std::mem::take(&mut chunk), true));
+        }
+        for (ready, is_final) in last {
+            let fetched = fetch_batch(&account, &ready, projection, is_final).await;
+            for event in fetched.events { yield event; }
+            if let Some(error) = fetched.terminal {
+                yield SyncEvent::Terminated(error);
+                yield SyncEvent::Done(None);
+                return;
             }
         }
 
@@ -352,15 +340,59 @@ pub(crate) fn ews_complete_flags(
 /// Acknowledged, classified `RecoveryClass`). Locally-invalid items (no body
 /// where one is required) also emit `Failed` rather than poisoning the rest
 /// of the batch.
+///
+/// A `$batch` partition refused by its mailbox's hold (`LocalHold`, proven
+/// unsent) files each of its ids in the failed lane and the stream goes on:
+/// an Outlook user whose shared mailbox is throttled still sees the rest. Any
+/// other envelope failure ends the stream (`terminal`), as an account-wide
+/// barrier the stream owner must see; the chunk's outcomes already earned
+/// (EWS, routing, answered partitions, held legs) are flushed first in a
+/// non-final `Batch` with no checkpoint, and the failed partition's ids are
+/// left unresolved. With several such failures the most severe recovery
+/// class is the terminal one and the others are filed per item.
 async fn fetch_batch(
     account: &GraphAccount,
     ids: &[ObjectId],
     projection: Projection,
     is_final: bool,
-) -> Result<Vec<SyncEvent<ItemOutcome<HydratedObject>>>, crate::error::GraphError> {
+) -> FetchedChunk {
     if ids.is_empty() {
-        return Ok(Vec::new());
+        return FetchedChunk {
+            events: Vec::new(),
+            terminal: None,
+        };
     }
+    let ChunkOutcomes {
+        outcomes,
+        bytes_in,
+        terminal,
+    } = fetch_chunk(account, ids, projection).await;
+    let mut events = Vec::new();
+    if terminal.is_none() {
+        events.push(hydration_batch(outcomes, is_final, bytes_in));
+    } else if !outcomes.is_empty() {
+        events.push(hydration_batch(outcomes, false, bytes_in));
+    }
+    FetchedChunk { events, terminal }
+}
+
+/// One chunk's events, and the error that ends the stream after them.
+struct FetchedChunk {
+    events: Vec<SyncEvent<ItemOutcome<HydratedObject>>>,
+    terminal: Option<bifrost_types::AccountError>,
+}
+
+struct ChunkOutcomes {
+    outcomes: Vec<ItemOutcome<HydratedObject>>,
+    bytes_in: u64,
+    terminal: Option<bifrost_types::AccountError>,
+}
+
+async fn fetch_chunk(
+    account: &GraphAccount,
+    ids: &[ObjectId],
+    projection: Projection,
+) -> ChunkOutcomes {
     // One hydration chunk is one logical batch. Both its Graph REST and
     // buffered EWS responses enroll in this accumulator.
     let (metered, tally) = account.metered();
@@ -408,7 +440,11 @@ async fn fetch_batch(
     if rest_ids.is_empty() {
         // Nothing left to ask Graph. An empty `requests` array is a 400,
         // and every id already holds an outcome.
-        return Ok(vec![hydration_batch(outcomes, is_final, tally.take())]);
+        return ChunkOutcomes {
+            outcomes,
+            bytes_in: tally.take(),
+            terminal: None,
+        };
     }
     // The subrequest index is assigned AFTER the routing split, so it
     // indexes `rest_ids` and `reconcile_hydration_responses` can project
@@ -429,19 +465,66 @@ async fn fetch_batch(
         .map(super::batch::subrequest_replayable)
         .collect();
     let request = BatchRequest { requests };
-    let response: BatchResponse = super::batch::submit(
-        account.mailboxes.primary(),
-        account.mailboxes.batch_resource(&rest_ids)?,
-        &request,
-    )
-    .await?;
-    let etags = reconcile_hydration_responses(
+    let envelope_error = |error| {
+        into_account_error(
+            error,
+            GraphErrorContext::graph(AccountOperation::Hydrate).with_scope(ErrorScope::Account),
+        )
+    };
+    let owners = match account.mailboxes.batch_owners(&rest_ids) {
+        Ok(owners) => owners,
+        // Unreachable after `partition_routable`, which refused every
+        // unconfigured owner; kept as a barrier rather than a panic.
+        Err(error) => {
+            return ChunkOutcomes {
+                outcomes,
+                bytes_in: tally.take(),
+                terminal: Some(envelope_error(error)),
+            };
+        }
+    };
+    let partitions = super::batch::submit_all(account.mailboxes.primary(), &owners, &request).await;
+    let budgets: std::collections::HashMap<usize, bifrost_types::ThrottleBudget> = partitions
+        .iter()
+        .flat_map(super::batch::Partition::budgets)
+        .collect();
+    let (answers, refused) = super::batch::split(partitions);
+    let mut settled = HashSet::new();
+    let mut barriers: Vec<(Vec<usize>, bifrost_types::AccountError)> = Vec::new();
+    for (legs, error) in refused {
+        let held = super::batch::is_local_hold(&error);
+        let error = envelope_error(error);
+        if held {
+            file_envelope_failure(&rest_ids, &legs, &error, &mut outcomes);
+            settled.extend(legs);
+        } else {
+            barriers.push((legs, error));
+        }
+    }
+    // The most severe barrier ends the stream (first in leg order on a
+    // tie); any other is filed on its own legs so its advice is not lost.
+    let headline = barriers
+        .iter()
+        .enumerate()
+        .max_by_key(|(index, (_, error))| (error.recovery().severity(), std::cmp::Reverse(*index)))
+        .map(|(index, _)| index);
+    let mut terminal = None;
+    for (index, (legs, error)) in barriers.into_iter().enumerate() {
+        settled.extend(legs.iter().copied());
+        if Some(index) == headline {
+            terminal = Some(error);
+        } else {
+            file_envelope_failure(&rest_ids, &legs, &error, &mut outcomes);
+        }
+    }
+    let etags = reconcile_partitioned_responses(
         &rest_ids,
-        response.responses,
+        answers,
         projection,
         &mut outcomes,
-        &|id| account.mailboxes.budget_for_object(id),
+        &|index| budgets.get(&index).cloned(),
         &replayable,
+        &settled,
     );
 
     {
@@ -456,7 +539,26 @@ async fn fetch_batch(
         }
     }
 
-    Ok(vec![hydration_batch(outcomes, is_final, tally.take())])
+    ChunkOutcomes {
+        outcomes,
+        bytes_in: tally.take(),
+        terminal,
+    }
+}
+
+/// File one failed partition's legs: a read applies nothing, so every leg
+/// is a failed observation carrying the envelope's error.
+fn file_envelope_failure(
+    rest_ids: &[ObjectId],
+    legs: &[usize],
+    error: &bifrost_types::AccountError,
+    outcomes: &mut Vec<ItemOutcome<HydratedObject>>,
+) {
+    for leg in legs {
+        let id = rest_ids[*leg].clone();
+        let scoped = super::batch::scope_envelope_error(error, &id);
+        outcomes.push(ItemOutcome::Failed(BatchFailure::new(id, scoped)));
+    }
 }
 
 /// Wrap one chunk's accumulated outcomes in the `Batch` envelope, tagging
@@ -498,21 +600,47 @@ fn hydration_batch(
 ///   not a terminal contract violation. Hydration is idempotent, so the
 ///   consumer re-reads; a terminal class would drop the id permanently for
 ///   a condition the next GET usually clears.
+#[cfg(test)]
 fn reconcile_hydration_responses(
     ids: &[ObjectId],
     responses: Vec<crate::types::BatchResponseItem>,
     projection: Projection,
     outcomes: &mut Vec<ItemOutcome<HydratedObject>>,
-    // The mailbox budget each id's sub-request was charged to
-    // (`GraphAccount::budget_for_object`), stamped on a throttled item. The
-    // outer `$batch` mixes mailboxes; each sub-request does not.
-    budget_for: &dyn Fn(&ObjectId) -> Option<bifrost_types::ThrottleBudget>,
+    budget_for: &dyn Fn(usize) -> Option<bifrost_types::ThrottleBudget>,
     replayable: &[bool],
 ) -> Vec<(String, GraphETag)> {
-    let mut etags = Vec::new();
-    let mut seen_indices = HashSet::new();
+    reconcile_partitioned_responses(
+        ids,
+        responses,
+        projection,
+        outcomes,
+        budget_for,
+        replayable,
+        &HashSet::new(),
+    )
+}
 
-    for (index, item) in super::batch_routing::resolve_answers(0..ids.len(), responses) {
+fn reconcile_partitioned_responses(
+    ids: &[ObjectId],
+    responses: Vec<crate::types::BatchResponseItem>,
+    projection: Projection,
+    outcomes: &mut Vec<ItemOutcome<HydratedObject>>,
+    // The mailbox budget each leg's partition was gated on (by position in
+    // `ids`), stamped on a throttled item: the same frozen identity its hold
+    // was published under.
+    budget_for: &dyn Fn(usize) -> Option<bifrost_types::ThrottleBudget>,
+    replayable: &[bool],
+    // Legs whose partition failed whole: already filed, or left unresolved
+    // behind a stream termination. Neither correlated nor swept.
+    settled: &HashSet<usize>,
+) -> Vec<(String, GraphETag)> {
+    let mut etags = Vec::new();
+    let mut seen_indices = settled.clone();
+
+    for (index, item) in super::batch_routing::resolve_answers(
+        (0..ids.len()).filter(|index| !settled.contains(index)),
+        responses,
+    ) {
         seen_indices.insert(index);
         let id = ids[index].clone();
         let batch_id = id.clone();
@@ -527,7 +655,7 @@ fn reconcile_hydration_responses(
                     id: (id.0.clone()).into(),
                 },
             );
-            ctx.budget = budget_for(&id);
+            ctx.budget = budget_for(index);
             let error = super::graph_error::batch_status_error(
                 item.status,
                 headers,
@@ -1193,6 +1321,87 @@ mod tests {
             Some(&ErrorScope::Message {
                 id: (id.0.clone()).into()
             })
+        );
+    }
+
+    /// A chunk whose shared mailbox is under a long hold: the held
+    /// mailbox's ids fail locally in the failed lane, the primary's id is
+    /// still sent and answered, and the stream does not terminate.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_held_mailbox_fails_its_own_ids_and_the_stream_goes_on() {
+        let client = GraphClient::new("token");
+        client.script_rest([crate::client::ScriptedRestResponse::json(
+            StatusCode::OK,
+            serde_json::json!({"responses": [
+                {"id": "0", "status": 200, "body": {"id": "AAMkprimary"}}
+            ]}),
+        )]);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &["shared@contoso.com".to_string()],
+        );
+        let shared = account
+            .mailboxes
+            .shared_client("shared@contoso.com")
+            .expect("configured")
+            .clone();
+        let now = tokio::time::Instant::now();
+        shared
+            .mailbox_hold(&shared.mailbox_budget())
+            .expect("attached")
+            .record(
+                bifrost_net::HoldDeadline::from_instant(
+                    now + std::time::Duration::from_secs(60),
+                    std::time::SystemTime::now(),
+                    now,
+                ),
+                bifrost_net::HoldKind::RateLimited,
+            );
+        let scope = CursorScope::FolderType {
+            folder: super::super::foreign::encode_foreign("shared@contoso.com", "AAMkfolder"),
+            ty: ObjectType::Email,
+        };
+        let held_id = super::super::foreign::encode_message_id(&scope, "AAMkshared");
+        let ids = vec![ObjectId("AAMkprimary".to_string()), held_id.clone()];
+        let events: Vec<_> = get_stream(
+            account,
+            Box::pin(futures::stream::iter(ids)),
+            Projection::Metadata,
+        )
+        .collect()
+        .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SyncEvent::Terminated(_))),
+            "a mailbox hold does not end the stream"
+        );
+        let items: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SyncEvent::Batch(batch) => Some(batch.items.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(items.len(), 2, "one outcome per id");
+        let held = items
+            .iter()
+            .find_map(|item| match item {
+                ItemOutcome::Failed(failure) if failure.item == held_id => Some(failure),
+                _ => None,
+            })
+            .expect("the held id is a failed read");
+        assert!(held.error.chain().iter().any(|cause| matches!(
+            cause,
+            bifrost_types::Cause::Attempt(attempt)
+                if attempt.transmission_state == bifrost_types::TransmissionState::Unsent
+        )));
+        assert_eq!(
+            client.wire_attempts(),
+            1,
+            "only the primary envelope was sent"
         );
     }
 

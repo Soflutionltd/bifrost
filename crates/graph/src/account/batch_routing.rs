@@ -81,20 +81,6 @@ pub(crate) fn resolve_answers(
         .collect()
 }
 
-/// The answers `resolve_answers` accepts, borrowed and in the same order,
-/// for an observer that must see exactly the answers the outcome lanes will
-/// (the per-item hold publication in `batch::submit`).
-pub(crate) fn accepted_answers(
-    submitted: impl IntoIterator<Item = usize>,
-    responses: &[crate::types::BatchResponseItem],
-) -> Vec<(usize, &crate::types::BatchResponseItem)> {
-    let mut pending: std::collections::HashSet<usize> = submitted.into_iter().collect();
-    responses
-        .iter()
-        .filter_map(|item| accept_answer(&mut pending, item).map(|index| (index, item)))
-        .collect()
-}
-
 /// The one correlation rule: a numeric id naming a still-unanswered
 /// submitted index is accepted, and only once.
 fn accept_answer(
