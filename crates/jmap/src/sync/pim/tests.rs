@@ -210,6 +210,15 @@ impl crate::test_wire::ServerDouble for OmittingSetTransport {
             });
             return Ok(bytes::Bytes::from(response.to_string()));
         }
+        if method == "EmailSubmission/get" {
+            // A cancel's held-Email read: refused, so the cancel goes on
+            // as the plain withdrawal this double answers.
+            let response = serde_json::json!({
+                "sessionState": "session-1",
+                "methodResponses": [["error", {"type": "forbidden"}, call[2].clone()]]
+            });
+            return Ok(bytes::Bytes::from(response.to_string()));
+        }
         assert!(method.ends_with("/set"), "unexpected {method}");
         let mut answer =
             serde_json::json!({"accountId": "primary", "oldState": "s1", "newState": "s2"});
@@ -3262,6 +3271,12 @@ struct SendTransport {
     stagings: Vec<&'static str>,
     /// Whether a submission names those staging Emails.
     staging_sent: bool,
+    /// Serve every Email read asking for `messageId` as a verified held
+    /// Email (`held_send`) with this Message-ID, in Drafts.
+    held_message_id: Option<&'static str>,
+    /// The `undoStatus` of every submission naming a held Email, answered
+    /// to a single-status `EmailSubmission/query` (the sweep's reads).
+    held_statuses: Vec<&'static str>,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -3317,6 +3332,8 @@ impl SendTransport {
             created_ids_reply: None,
             stagings: Vec::new(),
             staging_sent: false,
+            held_message_id: None,
+            held_statuses: Vec::new(),
         }
     }
 
@@ -3539,6 +3556,19 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     "total": self.stagings.len()
                 }),
                 "EmailSubmission/query"
+                    if args["filter"]["conditions"][1]["undoStatus"].is_string() =>
+                {
+                    let status = &args["filter"]["conditions"][1]["undoStatus"];
+                    let found = self.held_statuses.iter().any(|held| status == held);
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "queryState": "submission-query",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "ids": if found { vec!["held-submission"] } else { Vec::new() }
+                    })
+                }
+                "EmailSubmission/query"
                     if self.stagings.iter().any(|id| {
                         args["filter"]["conditions"][0]["emailIds"][0] == serde_json::json!(id)
                     }) =>
@@ -3632,6 +3662,21 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                         })
                                     {
                                         email["keywords"] = keywords.clone();
+                                    }
+                                    if let Some(message_id) = self.held_message_id
+                                        && args["properties"].as_array().is_some_and(|names| {
+                                            names.iter().any(|name| name == "messageId")
+                                        })
+                                    {
+                                        let [hold, digest] = super::held_send::hold_keywords(
+                                            message_id,
+                                            &crate::mailbox::MailboxId::new("drafts"),
+                                        );
+                                        email["keywords"] = serde_json::json!({
+                                            hold.as_str(): true, digest.as_str(): true
+                                        });
+                                        email["mailboxIds"] = serde_json::json!({"drafts": true});
+                                        email["messageId"] = serde_json::json!([message_id]);
                                     }
                                     email
                                 })
@@ -6636,11 +6681,57 @@ async fn scheduled_send_omits_server_owned_undo_status() {
     assert_eq!(submissions.len(), 1);
     let create = &submissions[0]["create"][SUBMISSION_CREATE_ID];
     assert!(create.get("undoStatus").is_none());
-    assert_eq!(
-        submissions[0]["onSuccessDestroyEmail"],
-        serde_json::json!([format!("#{SUBMISSION_CREATE_ID}")])
-    );
     assert!(create["envelope"]["mailFrom"]["parameters"]["holduntil"].is_string());
+}
+
+/// A scheduled send that declines its Sent copy keeps its Email, held, so
+/// the schedule can still be moved: created without `$draft`, carrying the
+/// hold keyword and the digest of the Message-ID minted for it and its
+/// Drafts mailbox, and submitted with no `onSuccess*` action at all.
+#[tokio::test]
+async fn a_scheduled_send_without_a_sent_copy_holds_its_email() {
+    let transport = SendTransport::new(false, false, false, false);
+    let mut request = basic_send_request();
+    request.save_to_sent = Some(false);
+    request.scheduled = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
+    let receipt = send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        usize::MAX,
+        None,
+        request,
+    )
+    .await
+    .expect("scheduled send was committed");
+    assert!(matches!(
+        receipt.sent_copy,
+        bifrost_types::SentCopy::NotRequested
+    ));
+    assert!(receipt.staging.is_none());
+
+    let submissions = transport.calls("EmailSubmission/set");
+    assert_eq!(submissions.len(), 1);
+    assert!(submissions[0].get("onSuccessDestroyEmail").is_none());
+    assert!(submissions[0].get("onSuccessUpdateEmail").is_none());
+
+    let create = transport.calls("Email/set")[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let message_id = create["messageId"][0]
+        .as_str()
+        .expect("a minted Message-ID");
+    let [hold, digest] =
+        super::held_send::hold_keywords(message_id, &crate::mailbox::MailboxId::new("drafts"));
+    assert_eq!(
+        create["keywords"],
+        serde_json::json!({hold.as_str(): true, digest.as_str(): true})
+    );
+    assert_eq!(create["mailboxIds"], serde_json::json!({"drafts": true}));
 }
 
 /// An acknowledged scheduled send whose submission answer names no id is a
@@ -7187,6 +7278,166 @@ async fn a_schedule_without_its_email_is_cancel_only_not_gone() {
         vec!["EmailSubmission/get", "Email/get"]
     );
     assert!(transport.calls("EmailSubmission/set").is_empty());
+}
+
+fn held_restore_patch(transport: &SendTransport) -> serde_json::Value {
+    let updates = transport.calls("Email/set");
+    assert_eq!(updates.len(), 1, "one restore");
+    // Guarded by the read that verified the hold.
+    assert_eq!(updates[0]["ifInState"], "email-state");
+    updates[0]["update"]["email-old"].clone()
+}
+
+/// Cancelling a held schedule withdraws it under the EmailSubmission state
+/// its own read saw it pending at, then returns the Email to Drafts as a
+/// draft: `$draft` on, both hold keywords off.
+#[tokio::test]
+async fn cancelling_a_held_schedule_returns_its_email_to_drafts() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    cancel_scheduled_send(
+        send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the schedule was cancelled");
+    assert_eq!(
+        transport.method_sequence(),
+        vec![
+            "EmailSubmission/get",
+            "Email/get",
+            "EmailSubmission/set",
+            "Email/get",
+            "Email/set"
+        ]
+    );
+    let cancel = &transport.calls("EmailSubmission/set")[0];
+    assert_eq!(cancel["ifInState"], "submission-state");
+    assert_eq!(cancel["update"]["old-submission"]["undoStatus"], "canceled");
+    let [hold, digest] = super::held_send::hold_keywords(
+        "held@example.test",
+        &crate::mailbox::MailboxId::new("drafts"),
+    );
+    let patch = held_restore_patch(&transport);
+    assert_eq!(patch["keywords/$draft"], true);
+    for keyword in [hold, digest] {
+        let path = format!("keywords/{}", keyword.as_str());
+        assert!(
+            patch.get(&path).is_some_and(serde_json::Value::is_null),
+            "{path}: {patch}"
+        );
+    }
+}
+
+/// A schedule whose Email is not held keeps today's cancel exactly: one
+/// unguarded withdrawal, and nothing written to the Email.
+#[tokio::test]
+async fn cancelling_a_schedule_that_is_not_held_touches_no_email() {
+    let transport = SendTransport::new(false, false, false, false);
+    cancel_scheduled_send(
+        send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the schedule was cancelled");
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 1);
+    assert!(sets[0]["ifInState"].is_null());
+    assert!(transport.calls("Email/set").is_empty());
+}
+
+/// A held schedule moves like any other: the same Email is resubmitted at
+/// the new time and stays held.
+#[tokio::test]
+async fn a_held_schedule_is_rescheduled_and_stays_held() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    assert_eq!(
+        reschedule_against(&transport).await.expect("rescheduled"),
+        bifrost_types::ScheduledSendHandle(pq("new-submission"))
+    );
+    assert_eq!(
+        transport.calls("EmailSubmission/set")[1]["create"][SUBMISSION_CREATE_ID]["emailId"],
+        "email-old"
+    );
+    assert!(transport.calls("Email/set").is_empty());
+}
+
+/// A reschedule whose own cancel landed and whose replacement was refused
+/// returns the held Email to Drafts; the error still records the withdrawn
+/// schedule. One that found a rival submission restores nothing.
+#[tokio::test]
+async fn a_held_reschedule_refused_after_its_cancel_returns_the_email_to_drafts() {
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("the replacement was refused");
+    assert_eq!(
+        error.partial_commit().unwrap().steps()[0].effect(),
+        Some(StepEffect::Cancelled)
+    );
+    assert_eq!(held_restore_patch(&transport)["keywords/$draft"], true);
+
+    let mut rival = SendTransport::new(false, false, false, false);
+    rival.held_message_id = Some("held@example.test");
+    rival.submission_query_ids = vec!["rival-submission"];
+    reschedule_against(&rival)
+        .await
+        .expect_err("another submission holds the Email");
+    assert!(rival.calls("Email/set").is_empty());
+}
+
+/// The sweep removes a held Email only once a final submission names it and
+/// no pending one does, under the state of the read that verified the hold;
+/// a pending, canceled-only or unsubmitted held Email is left alone.
+#[tokio::test]
+async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
+    for (statuses, destroyed) in [
+        (vec!["final"], true),
+        (vec!["final", "pending"], false),
+        (vec!["pending"], false),
+        (vec!["canceled"], false),
+        (vec![], false),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport.stagings = vec!["email-old"];
+        transport.held_statuses = statuses.clone();
+        super::held_send::sweep(
+            &send_account(transport.clone())
+                .view::<crate::core::capability::Submission>()
+                .unwrap(),
+        )
+        .await;
+        let sets = transport.calls("Email/set");
+        assert_eq!(!sets.is_empty(), destroyed, "{statuses:?}");
+        if destroyed {
+            assert_eq!(sets[0]["destroy"], serde_json::json!(["email-old"]));
+            assert_eq!(sets[0]["ifInState"], "email-state");
+            assert_eq!(
+                transport.calls("Email/query")[0]["filter"],
+                serde_json::json!({"hasKeyword": super::held_send::HOLD_KEYWORD})
+            );
+        }
+    }
+
+    // An Email carrying the hold keyword that does not verify is never
+    // destroyed, whatever its submissions say.
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.stagings = vec!["email-old"];
+    transport.held_statuses = vec!["final"];
+    super::held_send::sweep(
+        &send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+    )
+    .await;
+    assert!(transport.calls("Email/set").is_empty());
 }
 
 /// A preflight read wrote nothing, so an unusable answer to it retries

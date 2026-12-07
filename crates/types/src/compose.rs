@@ -135,8 +135,9 @@ pub struct ScheduledSend {
     pub handle: ScheduledSendHandle,
     /// The message the provider reports the send was made from. It is the
     /// provider's reference, not a promise the message can be opened: it may
-    /// name a message since destroyed (a JMAP schedule queued with no Sent
-    /// copy) or one this account cannot read. `None` when the provider names
+    /// name a message since destroyed (by another client, or a JMAP schedule
+    /// queued with no Sent copy before such schedules kept their message) or
+    /// one this account cannot read. `None` when the provider names
     /// none.
     pub message: Option<ObjectId>,
     /// When the send is due, at the precision the provider reports (whole
@@ -313,14 +314,14 @@ pub struct SendRequest {
     /// absolute wall-clock instant; the provider boundary validates it
     /// is in the future and within the provider's max-delay window.
     ///
-    /// Known before queueing: on JMAP, `Some(t)` together with
-    /// `save_to_sent = Some(false)` queues a send that can be cancelled but
-    /// not rescheduled. The server removes the message once it accepts the
-    /// submission, and a JMAP server keeps no other copy to resubmit at a
-    /// new time, so `reschedule_send` refuses it `Unsupported(RescheduleSend)`
-    /// while it still goes out as scheduled. A caller that wants to offer
-    /// "move send time" keeps the Sent copy. (If the removal itself was
-    /// refused or not confirmed, the receipt's `staging` says so.)
+    /// On JMAP, `Some(t)` together with `save_to_sent = Some(false)` keeps
+    /// the message on the server, held in Drafts as a non-draft, until the
+    /// send resolves, so the schedule can be cancelled and rescheduled like
+    /// any other. A cancel returns it to Drafts as an editable draft; once
+    /// the send is seen to have gone out (`scheduled_sends_list` checks), it
+    /// is removed, so no Sent copy remains. A schedule whose message another
+    /// client removed is still cancellable but not reschedulable
+    /// (`Unsupported(RescheduleSend)`).
     pub scheduled: Option<std::time::SystemTime>,
     /// Send-as / send-on-behalf-of a shared or delegate mailbox.
     /// `None` is an ordinary personal send. See `SendAs`.

@@ -1,0 +1,327 @@
+//! The held Email of a scheduled send that declined its Sent copy.
+//!
+//! RFC 8621 s7.5 runs `onSuccessDestroyEmail` when the submission is
+//! created, not when the message leaves, so a scheduled send that destroyed
+//! its Email on acceptance has nothing left to resubmit and cannot be moved.
+//! An Outlook user expects to move a scheduled send's time whether or not
+//! they keep a Sent copy, so `send_message` instead creates the Email HELD:
+//! in Drafts, without `$draft` (no door offers it for editing or sending),
+//! carrying two bifrost keywords, and submits it with no `onSuccess*` action.
+//! The schedule's Email therefore survives until the send resolves, and a
+//! reschedule resubmits it like any other.
+//!
+//! The keywords: [`HOLD_KEYWORD`], fixed, so a sweep can find held Emails
+//! (`hasKeyword` matches one exact keyword); and a digest keyword binding the
+//! hold to the Email's own Message-ID and the Drafts mailbox it was created
+//! in ([`digest_keyword`]). Only an Email whose CURRENT single Message-ID and
+//! single mailbox reproduce its digest is treated as held: a hold keyword
+//! copied onto another Email by a generic flag write, or a held Email moved
+//! or filed elsewhere, no longer verifies, and nothing here touches it.
+//!
+//! Who may change a held Email:
+//!
+//! - **Restore to a draft** ([`restore`]): only a caller that withdrew the
+//!   schedule itself, under `ifInState` with an EmailSubmission state at
+//!   which its own read saw the submission pending. A rival withdrawal (a
+//!   second cancel or reschedule) then loses with `stateMismatch`, so at most
+//!   one caller owns the Email afterwards, and a stale answer for an
+//!   already-canceled row is never authority to restore over a replacement.
+//!   The cancel door restores after its owning cancel (Outlook returns a
+//!   cancelled scheduled message to Drafts); a reschedule restores only after
+//!   its owning cancel when every replacement create it dispatched is proven
+//!   not applied. The restore re-reads the Email, requires it still verified
+//!   held, and patches `$draft` on and both keywords off under that read's
+//!   exact Email state.
+//! - **Destroy once sent** ([`sweep`]): the declined copy is honoured once a
+//!   FINAL submission names the Email and no pending one does (final checked
+//!   first, so a pending rival appearing between the reads is still seen),
+//!   by a guarded destroy of a fresh, verified read. Best effort: it runs
+//!   with `scheduled_sends_list`, and its failures never affect the listing.
+//!
+//! Accepted limits. A canceled-only or unsubmitted held Email (a crash
+//! between an owning cancel and its restore, an unconfirmed initial create,
+//! a schedule cancelled by another client) is left held: the same observable
+//! state can be a reschedule between its cancel and its replacement, which a
+//! destroy or restore would break. A server that purges a final submission
+//! before a sweep sees it, or keeps one `pending` past recall, leaves the
+//! Email held in Drafts. A non-bifrost client submitting the Email between
+//! the last submission read and the guarded Email write is not fenced (base
+//! JMAP has no guard spanning both types), as `staged_send` documents for
+//! its staging Email. Generic flag, move and destroy doors do not yet
+//! protect held Emails: stripping the hold degrades to an Email bifrost no
+//! longer cleans up, and destroying it mid-reschedule strands the schedule,
+//! as destroying a filed schedule's Sent copy already does.
+
+use super::{MailAccount, SubmissionAccount};
+use crate::core::id::ObjectState;
+use crate::email::keyword::Keyword;
+use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
+use crate::mailbox::MailboxId;
+use crate::sync::mail_set::{Guard, execute};
+
+/// The fixed keyword every held Email carries.
+pub(super) const HOLD_KEYWORD: &str = "$bifrost-held";
+
+/// The prefix of the digest keyword binding a hold to its Email.
+const DIGEST_PREFIX: &str = "$bifrost-hold-";
+
+/// Held Emails one sweep visits. A larger backlog is finished by later
+/// sweeps, since each one removes what it settles.
+const SWEEP_LIMIT: usize = 64;
+
+/// The digest keyword: lowercase hex SHA-256 of the Message-ID (as written,
+/// case kept), a NUL, and the native id of the holding mailbox. Lowercase
+/// because RFC 8621 keywords are case-insensitive and servers return them
+/// lowercased.
+fn digest_keyword(message_id: &str, mailbox: &MailboxId) -> Keyword {
+    use sha2::Digest;
+    use std::fmt::Write;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(message_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(mailbox.as_str().as_bytes());
+    let mut keyword = String::with_capacity(DIGEST_PREFIX.len() + 64);
+    keyword.push_str(DIGEST_PREFIX);
+    for byte in hasher.finalize() {
+        let _ = write!(keyword, "{byte:02x}");
+    }
+    Keyword::parse(&keyword).expect("a prefix and lowercase hex form a valid keyword")
+}
+
+fn hold_keyword() -> Keyword {
+    Keyword::parse(HOLD_KEYWORD).expect("valid hold keyword")
+}
+
+/// The keywords a held Email is created with.
+pub(super) fn hold_keywords(message_id: &str, mailbox: &MailboxId) -> [Keyword; 2] {
+    [hold_keyword(), digest_keyword(message_id, mailbox)]
+}
+
+/// The properties a hold is verified from.
+fn hold_properties() -> [Property; 4] {
+    [
+        Property::Id,
+        Property::Keywords,
+        Property::MailboxIds,
+        Property::MessageId,
+    ]
+}
+
+/// The digest keyword the Email's current Message-ID and mailbox reproduce,
+/// when it is verified held: the hold keyword present, `$draft` absent,
+/// exactly one mailbox, exactly one Message-ID, and the digest matching.
+fn verified_digest(email: &Email) -> Option<Keyword> {
+    let has = |wanted: &str| {
+        email
+            .keywords()
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(wanted))
+    };
+    if !has(HOLD_KEYWORD) || has(DRAFT_KEYWORD) {
+        return None;
+    }
+    let mailboxes = email.mailbox_ids();
+    let [mailbox] = mailboxes[..] else {
+        return None;
+    };
+    let [message_id] = email.message_id()? else {
+        return None;
+    };
+    let digest = digest_keyword(message_id, mailbox);
+    has(digest.as_str()).then_some(digest)
+}
+
+/// What a read established about an Email's hold.
+pub(super) enum Hold {
+    /// Verified held, at this Email state, with its digest keyword.
+    Held {
+        state: ObjectState<Email>,
+        digest: Keyword,
+    },
+    /// The Email exists and is not verified held.
+    NotHeld,
+    /// The Email is gone.
+    Gone,
+}
+
+/// Read `id` and verify its hold.
+pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, crate::Error> {
+    let response = mail
+        .call(
+            EmailGet::new()
+                .ids([id.clone()])
+                .properties(hold_properties()),
+        )
+        .await?;
+    let state = response.state().clone();
+    match response.answer(id, |email| email.id() == Some(id)) {
+        crate::core::answer::IdAnswer::NotFound(_) => Ok(Hold::Gone),
+        answer => {
+            let email = answer.into_result(id.as_str(), response.answer_context)?;
+            Ok(match verified_digest(email) {
+                Some(digest) => Hold::Held { state, digest },
+                None => Hold::NotHeld,
+            })
+        }
+    }
+}
+
+/// Return a held Email to an ordinary draft. Call only with the authority
+/// the module doc names: after this caller's own owning withdrawal, with no
+/// replacement of its own that may still commit. `true` when the Email is a
+/// draft in Drafts again; `false` when it was gone or no longer verified
+/// held (nothing written), or the read or guarded patch failed (it may still
+/// be held). Both callers already report the withdrawal itself, so neither
+/// turns a failed restore into an error.
+pub(super) async fn restore(mail: &MailAccount, id: &EmailId) -> bool {
+    let Ok(Hold::Held { state, digest }) = read_hold(mail, id).await else {
+        return false;
+    };
+    let draft = Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword");
+    let hold = hold_keyword();
+    let patched = execute(mail, Guard::Exact(&state), || {
+        let mut set = EmailSet::new();
+        set.update(id.clone())
+            .keyword(&draft, true)
+            .keyword(&hold, false)
+            .keyword(&digest, false);
+        Ok(set)
+    })
+    .await;
+    patched
+        .and_then(|mut response| response.updated(id).map(drop))
+        .is_ok()
+}
+
+/// Destroy every held Email of `owner` whose send went out, best effort.
+pub(super) async fn sweep(owner: &SubmissionAccount) {
+    let Ok(mail) = owner.view::<crate::core::capability::Mail>() else {
+        return;
+    };
+    let Ok(found) = mail
+        .call(
+            crate::email::EmailQuery::new()
+                .filter(crate::email::query::Filter::has_keyword(hold_keyword()))
+                .limit(SWEEP_LIMIT),
+        )
+        .await
+    else {
+        return;
+    };
+    for id in found.into_ids() {
+        let _ = settle(owner, &mail, &id).await;
+    }
+}
+
+/// Destroy one held Email when a final submission names it and no pending
+/// one does. `Ok(false)` is "left alone".
+async fn settle(
+    owner: &SubmissionAccount,
+    mail: &MailAccount,
+    id: &EmailId,
+) -> Result<bool, crate::Error> {
+    use crate::email_submission::UndoStatus;
+    if !named_by(owner, id, UndoStatus::Final).await? {
+        return Ok(false);
+    }
+    if named_by(owner, id, UndoStatus::Pending).await? {
+        return Ok(false);
+    }
+    let Hold::Held { state, .. } = read_hold(mail, id).await? else {
+        return Ok(false);
+    };
+    let mut response = execute(mail, Guard::Exact(&state), || {
+        Ok(EmailSet::new().destroy([id.clone()]))
+    })
+    .await?;
+    response.destroyed(id)?;
+    Ok(true)
+}
+
+/// Whether a submission in `status` names `id`. An empty answer proves
+/// absence only as the complete first page; anything else fails closed,
+/// which for both callers means "leave the Email alone".
+async fn named_by(
+    owner: &SubmissionAccount,
+    id: &EmailId,
+    status: crate::email_submission::UndoStatus,
+) -> Result<bool, crate::Error> {
+    use crate::email_submission::query::Filter;
+    let found = owner
+        .call(
+            crate::email_submission::EmailSubmissionQuery::new()
+                .filter(crate::core::query::Filter::and([
+                    crate::core::query::Filter::from(Filter::email_ids([id.clone()])),
+                    crate::core::query::Filter::from(Filter::undo_status(status)),
+                ]))
+                .limit(1),
+        )
+        .await?;
+    if !found.ids().is_empty() {
+        return Ok(true);
+    }
+    if found.position() != 0 || found.limit() == Some(0) {
+        return Err(crate::Error::MissingResponseField(
+            "an EmailSubmission/query page that can prove no submission names the Email",
+        ));
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn email(value: serde_json::Value) -> Email {
+        serde_json::from_value(value).expect("email row")
+    }
+
+    fn held_row(message_id: &str, mailbox: &str) -> serde_json::Value {
+        let [hold, digest] = hold_keywords(message_id, &MailboxId::new(mailbox));
+        serde_json::json!({
+            "id": "e1",
+            "keywords": {hold.as_str(): true, digest.as_str(): true, "$seen": true},
+            "mailboxIds": {mailbox: true},
+            "messageId": [message_id],
+        })
+    }
+
+    #[test]
+    fn only_an_email_reproducing_its_digest_is_held() {
+        assert!(verified_digest(&email(held_row("m@example.test", "drafts"))).is_some());
+
+        // Moved: another mailbox no longer reproduces the digest.
+        let mut moved = held_row("m@example.test", "drafts");
+        moved["mailboxIds"] = serde_json::json!({"sent": true});
+        assert!(verified_digest(&email(moved)).is_none());
+        // Filed into a second mailbox.
+        let mut filed = held_row("m@example.test", "drafts");
+        filed["mailboxIds"] = serde_json::json!({"drafts": true, "sent": true});
+        assert!(verified_digest(&email(filed)).is_none());
+        // The keywords copied onto another message.
+        let mut copied = held_row("m@example.test", "drafts");
+        copied["messageId"] = serde_json::json!(["other@example.test"]);
+        assert!(verified_digest(&email(copied)).is_none());
+        // A draft again.
+        let mut draft = held_row("m@example.test", "drafts");
+        draft["keywords"]["$draft"] = serde_json::json!(true);
+        assert!(verified_digest(&email(draft)).is_none());
+        // The fixed keyword stripped.
+        let mut stripped = held_row("m@example.test", "drafts");
+        stripped["keywords"]
+            .as_object_mut()
+            .unwrap()
+            .remove(HOLD_KEYWORD);
+        assert!(verified_digest(&email(stripped)).is_none());
+    }
+
+    #[test]
+    fn the_digest_keyword_is_lowercase_and_keeps_message_id_case() {
+        let mailbox = MailboxId::new("drafts");
+        let lower = digest_keyword("a@example.test", &mailbox);
+        let upper = digest_keyword("A@example.test", &mailbox);
+        assert_ne!(lower.as_str(), upper.as_str());
+        assert_eq!(lower.as_str(), lower.as_str().to_ascii_lowercase());
+        assert!(lower.as_str().len() <= 255);
+    }
+}

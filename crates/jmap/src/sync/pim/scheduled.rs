@@ -1,5 +1,8 @@
 //! `scheduled_sends_list`: the pending `EmailSubmission`s of every owner.
 //!
+//! A readable owner is also swept for held Emails whose send went out
+//! (`held_send`); the sweep's own failures never touch the listing.
+//!
 //! Each owner's queue is read as one pinned walk: `EmailSubmission/query`
 //! filtered to `undoStatus: pending`, paged until the server's own `total`
 //! (or an empty page) ends it under an unmoved `queryState`, then the rows
@@ -47,7 +50,13 @@ pub(crate) fn scheduled_sends_list(
         let total = owners.len();
         for owner in owners {
             match owner_pending(&owner).await {
-                Ok(mut pending) => items.append(&mut pending),
+                Ok(mut pending) => {
+                    items.append(&mut pending);
+                    // The owner's queue was just read, so this is when sends that
+                    // declined their Sent copy are seen to have gone out: their
+                    // held Emails are removed here, best effort (`held_send`).
+                    super::held_send::sweep(&owner).await;
+                }
                 Err(error) => {
                     first_error.get_or_insert_with(|| error.clone());
                     skipped.push(SkippedScope {

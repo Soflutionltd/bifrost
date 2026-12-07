@@ -548,6 +548,32 @@ fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
     create
 }
 
+/// The reads a cancel makes on an owner serving Mail before it withdraws:
+/// the pending row, then whether its Email is held. `m1` is not held, so the
+/// cancel that follows is the ordinary unguarded one.
+fn cancel_reads(account: &'static str) -> Vec<Step> {
+    vec![
+        ok(
+            "EmailSubmission/get",
+            account,
+            json!({"list": [{"id": "sub-1", "emailId": "m1", "undoStatus": "pending"}],
+                   "notFound": []}),
+        ),
+        ok(
+            "Email/get",
+            account,
+            json!({"list": [email_row("m1")], "notFound": []}),
+        ),
+    ]
+}
+
+/// [`cancel_reads`] followed by `last`.
+fn cancel_plan(account: &'static str, last: Step) -> Vec<Step> {
+    let mut plan = cancel_reads(account);
+    plan.push(last);
+    plan
+}
+
 fn check_cancels(report: &mut Report, flag: &str, seen: &[Seen]) {
     report.check(
         flag,
@@ -957,7 +983,10 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         format!("the submission must hold until {at_wire}: {submission}"),
     );
 
-    wire.arm(vec![forbidden("EmailSubmission/set", PRIMARY)]);
+    wire.arm(cancel_plan(
+        PRIMARY,
+        forbidden("EmailSubmission/set", PRIMARY),
+    ));
     let seen = report.judge(
         "scheduled_send (cancel)",
         wire,
@@ -1700,7 +1729,10 @@ fn plain_send() -> SendRequest {
 async fn handles_route_to_their_owner_and_unqualified_ones_are_refused() {
     let Opened { account, wire, .. } = open(Families::ALL).await;
     let mut report = Report::default();
-    wire.arm(vec![forbidden("EmailSubmission/set", SHARED)]);
+    wire.arm(cancel_plan(
+        SHARED,
+        forbidden("EmailSubmission/set", SHARED),
+    ));
     let seen = report.judge(
         "cancel (share-owned handle)",
         &wire,
@@ -1712,7 +1744,8 @@ async fn handles_route_to_their_owner_and_unqualified_ones_are_refused() {
     );
     check_cancels(&mut report, "cancel (share-owned handle)", &seen);
     // An owner serving Submission without Mail is still reachable for the
-    // handles it minted: cancelling needs only the EmailSubmission.
+    // handles it minted: cancelling needs only the EmailSubmission (with no
+    // Mail there is no held Email to read for).
     wire.arm(vec![forbidden("EmailSubmission/set", SENDER)]);
     let seen = report.judge(
         "cancel (Submission-only owner)",
@@ -1795,11 +1828,14 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     // A send queued before the window closed is still cancellable: cancel
     // needs only the owner's Submission, never a window.
-    wire.arm(vec![ok(
-        "EmailSubmission/set",
+    wire.arm(cancel_plan(
         PRIMARY,
-        json!({"oldState": "s0", "newState": "s1", "updated": {"sub-1": null}}),
-    )]);
+        ok(
+            "EmailSubmission/set",
+            PRIMARY,
+            json!({"oldState": "s0", "newState": "s1", "updated": {"sub-1": null}}),
+        ),
+    ));
     account
         .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
             crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
@@ -1808,7 +1844,7 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
         .expect("cancel does not depend on the scheduling window");
     let (seen, problems) = wire.take();
     assert!(
-        seen.len() == 1 && problems.is_empty(),
+        seen.len() == 3 && problems.is_empty(),
         "{seen:?} {problems:?}"
     );
     // Reschedule is bounded by the owner's own window, which is closed.
