@@ -2507,7 +2507,7 @@ All paginated Account surfaces use the shared opaque `PageCursor` type.
 `account/page_cursor.rs` owns the one envelope,
 `google-page-3:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}`
 (lengths in bytes): the stable AccountOperation ledger tag, the minting
-account's owner, the walk criteria (empty on surfaces that bind none) and
+account's owner, the walk criteria every surface defines (below) and
 Google's token. Each Google token is returned only inside its surface's
 envelope; thread/message search, contact list/search, directory search and
 calendar range/search reject one another's cursors. The owner-less
@@ -2517,7 +2517,8 @@ operation and its Gmail, GooglePeople or GoogleCalendar protocol. Every
 surface validates the envelope (version, tag, owner, criteria) once, before
 any I/O: before the contact and directory warmups and before the
 cross-calendar search enumerates calendars. The cross-calendar position inside
-it is parsed after that enumeration.
+it is parsed before that enumeration too; only resolving its calendar id
+against the enumerated list waits for it.
 An enterprise Outlook user expects stale results to reload that caller-owned
 walk without resetting account sync state.
 
@@ -2546,10 +2547,36 @@ with a different `q`, and an enterprise user who changes a query expects fresh
 results. The binding is the emitted `q`, not the structured request, so two
 requests compiling to the same `q` continue each other; `limit` is not bound.
 
-Cross-calendar search carries its calendar-id/provider-token position as the
-token of an EventSearch envelope with empty criteria; disappearance of its
-calendar remains a state-refresh conflict. The per-calendar fetch returns
-Google's raw next token, and only the account boundary mints a cursor.
+Every other surface binds its walk the same way, as a JSON array, and a
+mismatch is `invalid_page_cursor` before any request. An enterprise Outlook
+user who edits a search, switches folder or flips a filter expects fresh
+results from the first row, not the tail of the previous walk.
+
+- Event search binds `[calendar id or null, query, include_cancelled]`. Null
+  is the cross-calendar walk, so a single-calendar token is never parsed as a
+  cross-calendar position and a position is never sent to Google as a
+  `pageToken`. The literal calendar id is bound (`primary` and the concrete
+  id are separate walks: the id names the returned events). Page size is not
+  bound.
+- Cross-calendar search carries its calendar-id/provider-token position as
+  the token of that envelope; disappearance of its calendar remains a
+  state-refresh conflict. The per-calendar fetch returns Google's raw next
+  token, and only the account boundary mints a cursor.
+- Contact list binds `["connections", group or null]`, or `["otherContacts"]`
+  for the synthetic other-contacts book, so neither endpoint receives the
+  other's token. The group filter runs after Google's page, so a cursor
+  carried to another group would skip that group's members on the pages
+  already walked. No book and `google:contacts` select the same rows and
+  share a walk.
+- Contact search binds `[query, group or null]`; the address book is
+  validated before the cursor, so an unsupported id is never read as "no
+  group". Page size is not bound.
+- Directory search binds `[query, pageSize]`, the exact wire page size. The
+  query picks `listDirectoryPeople` (empty) or `searchDirectoryPeople`, and
+  Google requires every parameter of a continuation to match the call that
+  issued its token, so a changed size is a restart signal rather than a 400
+  mid-scroll. The size is the caller's limit capped at the endpoint maximum
+  (1000 list, 500 search), so limits capping to the same size share a walk.
 
 HTTP resource fallback uses only the operation resource hint or typed scope.
 Scopeless filter and directory errors do not invent a Message subject on 403

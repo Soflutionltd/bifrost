@@ -782,19 +782,38 @@ pub(crate) fn rsvp_if_version(
     })
 }
 
+/// The walk an event search cursor is bound to: the calendar (null for the
+/// cross-calendar walk, so a position from one mode is never fed to the
+/// other), the query text and whether cancelled events are included. An
+/// Outlook user who edits the search box or flips "show cancelled" expects
+/// fresh results, not the tail of the previous search. The literal calendar
+/// id is bound, not its resolved identity: it names the returned events, so
+/// `primary` and the concrete id are separate walks. The page size is not
+/// bound, as on every other surface.
+fn event_search_criteria(request: &EventSearchRequest) -> String {
+    json!([
+        request.calendar_id.as_ref().map(|id| id.0.as_str()),
+        request.query,
+        request.include_cancelled,
+    ])
+    .to_string()
+}
+
 pub(crate) fn search(
     client: Arc<GmailClient>,
     owner: PageOwner,
     request: EventSearchRequest,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        // Owner and surface are checked before the calendar enumeration, so
-        // a foreign cursor costs no request.
+        let criteria = event_search_criteria(&request);
+        // Owner, surface, walk and the cross-calendar position are all
+        // checked before the calendar enumeration, so a foreign or malformed
+        // cursor costs no request.
         let position = super::page_cursor::decode(
             request.page_cursor.as_ref(),
             &owner,
             AccountOperation::EventSearch,
-            "",
+            &criteria,
         )?;
         if let Some(calendar_id) = request.calendar_id {
             let (mut page, next_token) = search_one_calendar(
@@ -807,17 +826,18 @@ pub(crate) fn search(
             )
             .await?;
             page.next_cursor = next_token.map(|token| {
-                super::page_cursor::encode(&owner, AccountOperation::EventSearch, "", &token)
+                super::page_cursor::encode(&owner, AccountOperation::EventSearch, &criteria, &token)
             });
             return Ok(page);
         }
 
+        let position = parse_cross_calendar_position(position)?;
         let calendars = calendars_list(Arc::clone(&client)).await?;
         let calendar_ids = calendars
             .into_iter()
             .map(|calendar| calendar.id.0)
             .collect::<Vec<_>>();
-        let (mut index, mut page_token) = decode_cross_calendar_cursor(position, &calendar_ids)?;
+        let (mut index, mut page_token) = resolve_cross_calendar_position(position, &calendar_ids)?;
         let limit = request
             .limit
             .and_then(|limit| usize::try_from(limit).ok())
@@ -834,7 +854,12 @@ pub(crate) fn search(
                 return Ok(Page {
                     truncated: false,
                     items,
-                    next_cursor: Some(encode_cross_calendar_cursor(&owner, calendar_id, "")),
+                    next_cursor: Some(encode_cross_calendar_cursor(
+                        &owner,
+                        &criteria,
+                        calendar_id,
+                        "",
+                    )),
                     estimated_total: None,
                     failed_ids,
                     skipped_scopes: Vec::new(),
@@ -875,6 +900,7 @@ pub(crate) fn search(
                     items,
                     next_cursor: Some(encode_cross_calendar_cursor(
                         &owner,
+                        &criteria,
                         calendar_id,
                         &next_token,
                     )),
@@ -888,9 +914,9 @@ pub(crate) fn search(
                 return Ok(Page {
                     truncated: false,
                     items,
-                    next_cursor: calendar_ids
-                        .get(index)
-                        .map(|calendar_id| encode_cross_calendar_cursor(&owner, calendar_id, "")),
+                    next_cursor: calendar_ids.get(index).map(|calendar_id| {
+                        encode_cross_calendar_cursor(&owner, &criteria, calendar_id, "")
+                    }),
                     estimated_total: None,
                     failed_ids,
                     skipped_scopes: Vec::new(),
@@ -1010,6 +1036,7 @@ struct CalendarSearchKey {
 
 fn encode_cross_calendar_cursor(
     owner: &PageOwner,
+    criteria: &str,
     calendar_id: &str,
     page_token: &str,
 ) -> bifrost_types::PageCursor {
@@ -1020,26 +1047,37 @@ fn encode_cross_calendar_cursor(
     super::page_cursor::encode(
         owner,
         AccountOperation::EventSearch,
-        "",
+        criteria,
         &serde_json::to_string(&key).expect("string-only cursor serialization"),
     )
 }
 
-/// `position` is the payload of an owner-checked EventSearch cursor.
-fn decode_cross_calendar_cursor(
+/// `position` is the payload of an owner- and walk-checked EventSearch
+/// cursor. Parsed before the calendar enumeration, so a malformed position
+/// costs no request.
+fn parse_cross_calendar_position(
     position: Option<String>,
+) -> Result<Option<CalendarSearchKey>, AccountError> {
+    position
+        .map(|cursor| {
+            serde_json::from_str::<CalendarSearchKey>(&cursor).map_err(|_| {
+                AccountError::invalid_page_cursor(
+                    AccountOperation::EventSearch,
+                    bifrost_types::Protocol::GoogleCalendar,
+                    "invalid cross-calendar search cursor; restart the search",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn resolve_cross_calendar_position(
+    position: Option<CalendarSearchKey>,
     calendar_ids: &[String],
 ) -> Result<(usize, Option<String>), AccountError> {
-    let Some(cursor) = position else {
+    let Some(key) = position else {
         return Ok((0, None));
     };
-    let key = serde_json::from_str::<CalendarSearchKey>(&cursor).map_err(|_| {
-        AccountError::invalid_page_cursor(
-            AccountOperation::EventSearch,
-            bifrost_types::Protocol::GoogleCalendar,
-            "invalid cross-calendar search cursor; restart the search",
-        )
-    })?;
     let CalendarSearchKey {
         calendar_id,
         page_token,
@@ -2027,20 +2065,14 @@ mod tests {
         );
         let calendars = vec!["calendar\npart".to_string()];
         assert_eq!(
-            decode_cross_calendar_cursor(
+            resolve_cross_calendar_position(
                 cross_position(&calendars[0], "opaque\ntoken"),
                 &calendars
             )
             .unwrap(),
             (0, Some("opaque\ntoken".to_string()))
         );
-        assert!(
-            decode_cross_calendar_cursor(
-                Some("primary\nold-token".to_string()),
-                &["primary".to_string()]
-            )
-            .is_err()
-        );
+        assert!(parse_cross_calendar_position(Some("primary\nold-token".to_string())).is_err());
     }
 
     #[test]
@@ -2085,7 +2117,7 @@ mod tests {
         // A cursor this crate minted, naming a calendar removed between pages:
         // state that moved, so a conflict whose refresh is restarting the
         // search - neither the caller's fault nor the provider's.
-        let stale = decode_cross_calendar_cursor(cross_position("primary", "token"), &[])
+        let stale = resolve_cross_calendar_position(cross_position("primary", "token"), &[])
             .expect_err("a cursor naming an unlisted calendar is refused");
         assert_eq!(
             *stale.kind(),
@@ -3207,20 +3239,10 @@ mod tests {
             json!({"items": [{"id": "primary"}, {"id": "work"}]}),
         )]);
         let other = PageOwner::for_test("other-owner");
-        let single = super::super::page_cursor::encode(
-            &test_owner(),
-            AccountOperation::EventSearch,
-            "",
-            "token",
-        );
-        let cross = encode_cross_calendar_cursor(&test_owner(), "work", "token");
-        for (calendar_id, cursor) in [
-            (Some(CalendarId("primary".to_string())), single),
-            (None, cross),
-        ] {
+        for calendar_id in [Some(CalendarId("primary".to_string())), None] {
             let mut request = EventSearchRequest::new("planning");
             request.calendar_id = calendar_id;
-            request.page_cursor = Some(cursor);
+            request.page_cursor = Some(search_cursor(&request, "work", "token"));
             let error = search(Arc::clone(&client), other.clone(), request)
                 .await
                 .expect_err("foreign cursor");
@@ -3236,6 +3258,100 @@ mod tests {
         assert!(script.requests().is_empty());
     }
 
+    /// A cursor minted by this account for one search, in either mode.
+    fn search_cursor(
+        request: &EventSearchRequest,
+        calendar_id: &str,
+        token: &str,
+    ) -> bifrost_types::PageCursor {
+        let criteria = event_search_criteria(request);
+        if request.calendar_id.is_some() {
+            super::super::page_cursor::encode(
+                &test_owner(),
+                AccountOperation::EventSearch,
+                &criteria,
+                token,
+            )
+        } else {
+            encode_cross_calendar_cursor(&test_owner(), &criteria, calendar_id, token)
+        }
+    }
+
+    /// A search cursor continues only the walk that minted it: another
+    /// query, the other mode, another calendar or a flipped
+    /// `include_cancelled` is a restart signal raised before the calendar
+    /// enumeration or any search request, so a cross-calendar position never
+    /// reaches Google as a `pageToken` and a single-calendar token is never
+    /// parsed as a position. The page size is not part of the walk. A
+    /// malformed cross-calendar position is refused before I/O too.
+    #[tokio::test]
+    async fn search_cursors_are_bound_to_their_walk_before_io() {
+        let (client, script) = scripted_client(Vec::new());
+        let primary = Some(CalendarId("primary".to_string()));
+        let request = |query: &str, calendar_id: Option<CalendarId>, cancelled: bool| {
+            let mut request = EventSearchRequest::new(query);
+            request.calendar_id = calendar_id;
+            request.include_cancelled = cancelled;
+            request
+        };
+        let walks = [
+            request("planning", primary.clone(), false),
+            request("planning", None, false),
+            request("planning", Some(CalendarId("work".to_string())), false),
+            request("planning 2", primary.clone(), false),
+            request("planning", primary.clone(), true),
+            request("planning", None, true),
+            request("planning 2", None, false),
+        ];
+        for (m, minted) in walks.iter().enumerate() {
+            let cursor = search_cursor(minted, "work", "token");
+            for (u, used) in walks.iter().enumerate() {
+                if m == u {
+                    continue;
+                }
+                let mut used = used.clone();
+                used.page_cursor = Some(cursor.clone());
+                let error = search(Arc::clone(&client), test_owner(), used)
+                    .await
+                    .expect_err("another walk");
+                assert!(error.chain().iter().any(|cause| matches!(
+                    cause,
+                    Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                        field: Some("page_cursor"),
+                        ..
+                    })
+                )));
+            }
+        }
+        let mut cross = request("planning", None, false);
+        cross.page_cursor = Some(super::super::page_cursor::encode(
+            &test_owner(),
+            AccountOperation::EventSearch,
+            &event_search_criteria(&cross),
+            "not-a-position",
+        ));
+        search(Arc::clone(&client), test_owner(), cross)
+            .await
+            .expect_err("malformed position");
+        assert!(script.requests().is_empty());
+
+        // The same walk at another page size resumes.
+        let (client, script) =
+            scripted_client(vec![canned_json(StatusCode::OK, json!({"items": []}))]);
+        let mut resumed = walks[0].clone();
+        resumed.page_cursor = Some(search_cursor(&walks[0], "work", "token"));
+        resumed.limit = Some(7);
+        search(client, test_owner(), resumed)
+            .await
+            .expect("same walk resumes");
+        assert!(
+            script.requests()[0]
+                .url
+                .query()
+                .is_some_and(|query| query.contains("pageToken=token"))
+        );
+    }
+
     #[test]
     fn event_status_absent_is_confirmed_and_unrecognized_is_unknown() {
         assert_eq!(event_status(None), EventStatus::Confirmed);
@@ -3248,7 +3364,7 @@ mod tests {
     fn cross_calendar_search_cursor_round_trips_calendar_and_token() {
         let calendars = vec!["primary".to_string(), "work".to_string()];
         let (index, token) =
-            decode_cross_calendar_cursor(cross_position("work", "next-token"), &calendars)
+            resolve_cross_calendar_position(cross_position("work", "next-token"), &calendars)
                 .expect("cursor");
 
         assert_eq!(index, 1);
@@ -3259,7 +3375,8 @@ mod tests {
     fn cross_calendar_search_cursor_can_resume_at_calendar_boundary() {
         let calendars = vec!["primary".to_string(), "work".to_string()];
         let (index, token) =
-            decode_cross_calendar_cursor(cross_position("work", ""), &calendars).expect("cursor");
+            resolve_cross_calendar_position(cross_position("work", ""), &calendars)
+                .expect("cursor");
 
         assert_eq!(index, 1);
         assert_eq!(token, None);
@@ -3270,15 +3387,16 @@ mod tests {
     }
 
     /// The position a cross-calendar cursor carries, through the real codec.
-    fn cross_position(calendar_id: &str, token: &str) -> Option<String> {
-        let cursor = encode_cross_calendar_cursor(&test_owner(), calendar_id, token);
-        super::super::page_cursor::decode(
+    fn cross_position(calendar_id: &str, token: &str) -> Option<CalendarSearchKey> {
+        let cursor = encode_cross_calendar_cursor(&test_owner(), "walk", calendar_id, token);
+        let position = super::super::page_cursor::decode(
             Some(&cursor),
             &test_owner(),
             AccountOperation::EventSearch,
-            "",
+            "walk",
         )
-        .expect("own cursor")
+        .expect("own cursor");
+        parse_cross_calendar_position(position).expect("own position")
     }
 
     #[tokio::test]

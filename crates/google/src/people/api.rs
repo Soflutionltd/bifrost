@@ -123,13 +123,22 @@ pub(crate) fn directory_search_warmup_url(people_base: &str) -> String {
     )
 }
 
+/// The `pageSize` a directory request sends: the caller's limit capped at
+/// the endpoint's documented maximum, 1000 for `listDirectoryPeople` (empty
+/// query) and 500 for `searchDirectoryPeople`. Google requires every
+/// parameter of a continuation to match the call that issued its page
+/// token, so this exact value is also part of the cursor's walk.
+pub(crate) fn directory_page_size(query: &str, limit: Option<u32>) -> u32 {
+    let cap = if query.is_empty() { 1000 } else { 500 };
+    limit.unwrap_or(cap).min(cap)
+}
+
 pub(crate) fn directory_search_url(
     people_base: &str,
     query: &str,
-    limit: Option<u32>,
+    page_size: u32,
     page_token: Option<&str>,
 ) -> String {
-    let page_size = limit.unwrap_or(1000).min(1000);
     let mut url = if query.is_empty() {
         format!(
             "{people_base}/people:listDirectoryPeople?readMask={}&sources={DIRECTORY_SOURCES}&pageSize={page_size}",
@@ -286,7 +295,12 @@ mod url_tests {
 
     #[test]
     fn directory_search_empty_query_lists_directory_people() {
-        let url = directory_search_url("https://people.mock.test/v1", "", Some(2000), None);
+        let url = directory_search_url(
+            "https://people.mock.test/v1",
+            "",
+            directory_page_size("", Some(2000)),
+            None,
+        );
 
         assert!(url.starts_with("https://people.mock.test/v1/people:listDirectoryPeople"));
         assert!(url.contains("people:listDirectoryPeople"));
@@ -301,9 +315,11 @@ mod url_tests {
         let url = directory_search_url(
             "https://people.mock.test/v1",
             "Ada Lovelace",
-            None,
+            directory_page_size("Ada Lovelace", None),
             Some("tok"),
         );
+        // searchDirectoryPeople documents a 500 maximum.
+        assert!(url.contains("pageSize=500"));
 
         assert!(url.starts_with("https://people.mock.test/v1/people:searchDirectoryPeople"));
         assert!(url.contains("people:searchDirectoryPeople"));

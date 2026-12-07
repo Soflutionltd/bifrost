@@ -4,7 +4,7 @@
 //! `google-page-3:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}`,
 //! lengths in bytes. `tag` is the AccountOperation ledger tag, `owner` the
 //! [`PageOwner`] of the account that minted it, and `criteria` the walk the
-//! token belongs to (empty for surfaces that bind no walk yet). Earlier
+//! token belongs to, which each surface defines beside its request. Earlier
 //! layouts carried no owner and are refused.
 
 use super::mailbox::MailboxAddress;
@@ -64,7 +64,7 @@ fn invalid(operation: AccountOperation, detail: &'static str) -> AccountError {
 }
 
 /// A cursor for `token`, minted by `owner` for `operation` and the walk
-/// `criteria` (empty where the surface binds none).
+/// `criteria`.
 pub(crate) fn encode(
     owner: &PageOwner,
     operation: AccountOperation,

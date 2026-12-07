@@ -21,8 +21,9 @@ use serde_json::{Map, Value};
 use crate::client::GmailClient;
 use crate::people::api::{
     PERSON_FIELDS, caller_input_error, contact_groups_url, delete_contact_photo_url,
-    directory_search_url, directory_search_warmup_url, encode_resource_name_path, search_url,
-    search_warmup_url, update_contact_photo_request, update_contact_photo_url,
+    directory_page_size, directory_search_url, directory_search_warmup_url,
+    encode_resource_name_path, search_url, search_warmup_url, update_contact_photo_request,
+    update_contact_photo_url,
 };
 use crate::people::types::*;
 
@@ -40,6 +41,9 @@ const OTHER_CONTACTS_BOOK_ID: &str = "google:other-contacts";
 /// addresses / organizations / photos / biographies / memberships).
 const OTHER_CONTACTS_READ_MASK: &str = "names,emailAddresses,phoneNumbers,metadata";
 const MAX_ADDRESS_BOOK_PAGES: usize = 10_000;
+/// Page-cursor criteria of the `otherContacts` walk, distinct from every
+/// connections walk (`["connections", group]`).
+const OTHER_CONTACTS_WALK: &str = "[\"otherContacts\"]";
 
 pub(crate) fn address_books_list(
     client: Arc<GmailClient>,
@@ -144,11 +148,18 @@ pub(crate) fn list(
         }
         validate_address_book(address_book.as_ref(), AccountOperation::ContactsList)?;
         let group_filter = contact_group_filter(address_book.as_ref());
+        // The walk is the connections corpus and the group the page is
+        // filtered to. The filter runs after Google's page, so a cursor
+        // carried to another group would skip that group's members on the
+        // pages already walked; an Outlook user who switches folders expects
+        // the new folder from its first row. No group and `google:contacts`
+        // select the same rows, so they share a walk.
+        let criteria = serde_json::json!(["connections", group_filter]).to_string();
         let page_token = super::page_cursor::decode(
             page_cursor.as_ref(),
             &owner,
             AccountOperation::ContactsList,
-            "",
+            &criteria,
         )?;
         let mut url = format!(
             "{}/people/me/connections?personFields={}&pageSize=1000",
@@ -166,6 +177,7 @@ pub(crate) fn list(
             .map_err(|error| collection_error(error, AccountOperation::ContactsList))?;
         Ok(page_from_people(
             &owner,
+            &criteria,
             response.connections.unwrap_or_default(),
             response.next_page_token,
             group_filter,
@@ -184,11 +196,13 @@ async fn list_other_contacts(
     owner: &PageOwner,
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> Result<Page<ContactCard>, AccountError> {
+    // Its own walk: a connections token is never sent to this endpoint.
+    let criteria = OTHER_CONTACTS_WALK;
     let page_token = super::page_cursor::decode(
         page_cursor.as_ref(),
         owner,
         AccountOperation::ContactsList,
-        "",
+        criteria,
     )?;
     let mut url = format!(
         "{}/otherContacts?readMask={}&pageSize=1000",
@@ -206,6 +220,7 @@ async fn list_other_contacts(
         .map_err(|error| collection_error(error, AccountOperation::ContactsList))?;
     Ok(page_from_people(
         owner,
+        criteria,
         response.other_contacts.unwrap_or_default(),
         response.next_page_token,
         None,
@@ -480,16 +495,23 @@ pub(crate) fn search(
     request: ContactSearchRequest,
 ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
     Box::pin(async move {
-        // Checked before the warmup, so a foreign cursor costs no request.
+        // The book is validated first (no I/O either way), so an
+        // unsupported id is never read as "no group" by the cursor check.
+        validate_address_book(
+            request.address_book_id.as_ref(),
+            AccountOperation::ContactSearch,
+        )?;
+        let group_filter = contact_group_filter(request.address_book_id.as_ref());
+        // The walk is the query text and the post-page group filter: an
+        // Outlook user who edits the search or switches folders expects a
+        // fresh result list. The page size is not bound. Checked before the
+        // warmup, so a foreign cursor costs no request.
+        let criteria = serde_json::json!([request.query, group_filter]).to_string();
         let page_token = super::page_cursor::decode(
             request.page_cursor.as_ref(),
             &owner,
             AccountOperation::ContactSearch,
-            "",
-        )?;
-        validate_address_book(
-            request.address_book_id.as_ref(),
-            AccountOperation::ContactSearch,
+            &criteria,
         )?;
         if let Err(error) = client
             .people()
@@ -509,7 +531,6 @@ pub(crate) fn search(
             .get(&url)
             .await
             .map_err(|error| collection_error(error, AccountOperation::ContactSearch))?;
-        let group_filter = contact_group_filter(request.address_book_id.as_ref());
         let items = response
             .results
             .unwrap_or_default()
@@ -521,7 +542,12 @@ pub(crate) fn search(
             truncated: false,
             items,
             next_cursor: response.next_page_token.map(|token| {
-                super::page_cursor::encode(&owner, AccountOperation::ContactSearch, "", &token)
+                super::page_cursor::encode(
+                    &owner,
+                    AccountOperation::ContactSearch,
+                    &criteria,
+                    &token,
+                )
             }),
             estimated_total: None,
             failed_ids: Vec::new(),
@@ -547,12 +573,20 @@ pub(crate) fn directory_search(
     page_cursor: Option<bifrost_types::PageCursor>,
 ) -> AccountFuture<Result<Page<DirectoryCard>, AccountError>> {
     Box::pin(async move {
-        // Checked before the warmup, so a foreign cursor costs no request.
+        // The walk is the query (which also picks the list or the search
+        // endpoint) and the exact `pageSize` sent: Google requires every
+        // parameter of a continuation to match the call that issued the
+        // token, so a changed limit is a restart signal here rather than a
+        // provider 400 mid-scroll. Limits that cap to the same wire size
+        // share a walk. Checked before the warmup, so a foreign cursor costs
+        // no request.
+        let page_size = directory_page_size(&query, limit);
+        let criteria = serde_json::json!([query, page_size]).to_string();
         let page_token = super::page_cursor::decode(
             page_cursor.as_ref(),
             &owner,
             AccountOperation::DirectorySearch,
-            "",
+            &criteria,
         )?;
         if !query.is_empty() {
             // A transient cache-priming failure can defer to the real query.
@@ -570,7 +604,12 @@ pub(crate) fn directory_search(
                 // Transient: ignore and proceed to the real query.
             }
         }
-        let url = directory_search_url(client.people_base(), &query, limit, page_token.as_deref());
+        let url = directory_search_url(
+            client.people_base(),
+            &query,
+            page_size,
+            page_token.as_deref(),
+        );
         let response: DirectoryPeopleResponse = client
             .people()
             .get(&url)
@@ -586,7 +625,12 @@ pub(crate) fn directory_search(
             truncated: false,
             items,
             next_cursor: response.next_page_token.map(|token| {
-                super::page_cursor::encode(&owner, AccountOperation::DirectorySearch, "", &token)
+                super::page_cursor::encode(
+                    &owner,
+                    AccountOperation::DirectorySearch,
+                    &criteria,
+                    &token,
+                )
             }),
             estimated_total: None,
             failed_ids: Vec::new(),
@@ -757,6 +801,7 @@ fn validate_address_book(
 
 fn page_from_people(
     owner: &PageOwner,
+    criteria: &str,
     people: Vec<Person>,
     next_page_token: Option<String>,
     group_filter: Option<&str>,
@@ -770,7 +815,7 @@ fn page_from_people(
             .map(|person| contact_from_person(person, corpus))
             .collect(),
         next_cursor: next_page_token.map(|token| {
-            super::page_cursor::encode(owner, AccountOperation::ContactsList, "", &token)
+            super::page_cursor::encode(owner, AccountOperation::ContactsList, criteria, &token)
         }),
         estimated_total: None,
         failed_ids: Vec::new(),
@@ -2302,6 +2347,7 @@ mod tests {
         let owner = super::super::page_cursor::PageOwner::for_test("owner");
         let page = page_from_people(
             &owner,
+            OTHER_CONTACTS_WALK,
             response.other_contacts.unwrap_or_default(),
             response.next_page_token,
             None,
@@ -2313,7 +2359,7 @@ mod tests {
                 page.next_cursor.as_ref(),
                 &owner,
                 AccountOperation::ContactsList,
-                ""
+                OTHER_CONTACTS_WALK
             )
             .unwrap()
             .as_deref(),
@@ -2449,6 +2495,118 @@ mod tests {
         .expect_err("foreign directory cursor");
         assert_refused(error, AccountOperation::DirectorySearch);
         assert!(script.requests().is_empty());
+    }
+
+    fn is_cursor_refusal(error: &AccountError) -> bool {
+        error.chain().iter().any(|cause| {
+            matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Every People cursor continues only the walk that minted it: the
+    /// connections corpus and its group, the other-contacts corpus, the
+    /// contact search's query and group, and the directory's query and wire
+    /// page size. Another walk is refused before any request; the same walk
+    /// (an equivalent book, a limit capping to the same wire size) resumes.
+    #[tokio::test]
+    async fn people_cursors_are_bound_to_their_walk_before_io() {
+        const BODY: &[u8] = br#"{"connections":[],"otherContacts":[],"results":[],"people":[],"nextPageToken":"next"}"#;
+        let ok = || Canned::Response {
+            status: StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(BODY),
+        };
+        let (client, script) = scripted_client_steps((0..32).map(|_| ok()).collect());
+        let book = |id: &str| Some(AddressBookId(id.to_string()));
+        let list_cursor = |book: Option<AddressBookId>| {
+            let client = Arc::clone(&client);
+            async move {
+                list(client, owner(), book, None)
+                    .await
+                    .unwrap()
+                    .next_cursor
+                    .unwrap()
+            }
+        };
+        let main = list_cursor(None).await;
+        let friends = list_cursor(book("contactGroups/friends")).await;
+        let other = list_cursor(book(OTHER_CONTACTS_BOOK_ID)).await;
+        for (cursor, used) in [
+            (&main, book("contactGroups/friends")),
+            (&main, book(OTHER_CONTACTS_BOOK_ID)),
+            (&friends, None),
+            (&friends, book("contactGroups/coworkers")),
+            (&other, None),
+            (&other, book("contactGroups/friends")),
+        ] {
+            let sent = script.requests().len();
+            let error = list(Arc::clone(&client), owner(), used, Some(cursor.clone()))
+                .await
+                .expect_err("another list walk");
+            assert!(is_cursor_refusal(&error));
+            assert_eq!(script.requests().len(), sent);
+        }
+        list(
+            Arc::clone(&client),
+            owner(),
+            book(CONTACTS_BOOK_ID),
+            Some(main.clone()),
+        )
+        .await
+        .expect("google:contacts is the unfiltered walk");
+
+        let search_request = |query: &str, book: Option<AddressBookId>| {
+            let mut request = ContactSearchRequest::new(query);
+            request.address_book_id = book;
+            request
+        };
+        let found = search(Arc::clone(&client), owner(), search_request("Ada", None))
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        for used in [
+            search_request("Bob", None),
+            search_request("Ada", book("contactGroups/friends")),
+        ] {
+            let mut used = used;
+            used.page_cursor = Some(found.clone());
+            let sent = script.requests().len();
+            let error = search(Arc::clone(&client), owner(), used)
+                .await
+                .expect_err("another contact search");
+            assert!(is_cursor_refusal(&error));
+            assert_eq!(script.requests().len(), sent);
+        }
+
+        let directory = directory_search(Arc::clone(&client), owner(), "Ada".into(), None, None)
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        for (query, limit) in [("Bob", None), ("", None), ("Ada", Some(10))] {
+            let sent = script.requests().len();
+            let error = directory_search(
+                Arc::clone(&client),
+                owner(),
+                query.into(),
+                limit,
+                Some(directory.clone()),
+            )
+            .await
+            .expect_err("another directory walk");
+            assert!(is_cursor_refusal(&error));
+            assert_eq!(script.requests().len(), sent);
+        }
+        directory_search(client, owner(), "Ada".into(), Some(900), Some(directory))
+            .await
+            .expect("a limit capping to the same page size resumes");
     }
 
     #[tokio::test]
