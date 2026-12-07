@@ -2103,7 +2103,8 @@ fn create_payload_stamps_jscalendar_types() {
             status: RsvpStatus::NeedsAction,
         }],
         recurrence: EventRecurrence {
-            rrule: Some("FREQ=WEEKLY;BYDAY=MO".to_string()),
+            // 2026-06-02 is a Tuesday: the rule must generate the start.
+            rrule: Some("FREQ=WEEKLY;BYDAY=TU".to_string()),
             rdate: Vec::new(),
             exdate: Vec::new(),
             recurrence_id: None,
@@ -2346,6 +2347,105 @@ fn recurrence_rule_normalizes_until_to_event_local_datetime() {
     )
     .expect("date until");
     assert_eq!(date_only["until"].as_str(), Some("2026-01-01T00:00:00"));
+}
+
+/// A UTC cutoff in the Oslo fall-back hour: the first pass has a label that
+/// reads back to it, the second pass has none (its label would resolve an
+/// hour early and cut the meetings between), so it is refused.
+#[test]
+fn a_utc_until_in_the_second_pass_of_a_fold_is_refused() {
+    let start = EventTime::from_observed(
+        "2026-01-01T09:00:00+01:00".to_string(),
+        Some("Europe/Oslo".to_string()),
+    );
+    let first =
+        jmap_recurrence_rule_from_rrule("FREQ=HOURLY;UNTIL=20261025T003000Z", Some(&start), false)
+            .expect("first pass");
+    assert_eq!(first["until"].as_str(), Some("2026-10-25T02:30:00"));
+    assert!(
+        jmap_recurrence_rule_from_rrule("FREQ=HOURLY;UNTIL=20261025T013000Z", Some(&start), false)
+            .is_none()
+    );
+}
+
+/// A written rule must generate the series start the server will hold: on
+/// create against the written start, on update against the patch start or
+/// the stored one.
+#[test]
+fn a_rule_that_does_not_generate_the_start_is_refused() {
+    let operation = AccountOperation::EventUpdate;
+    // 2026-06-01 is a Monday.
+    let stored = jmap_event(json!({
+        "start": "2026-06-01T09:00:00", "duration": "PT1H", "timeZone": "Europe/Oslo"
+    }));
+    let encode = |edit: RecurrenceEdit| {
+        let patch = EventPatch {
+            recurrence: Some(edit),
+            ..Default::default()
+        };
+        jmap_patch_from_event_patch(
+            &patch,
+            &event_context_from_patch(&patch, Some(&stored)),
+            operation,
+        )
+    };
+    let set = |rrule: &str| {
+        RecurrenceEdit::Set(EventRecurrence {
+            rrule: Some(rrule.into()),
+            ..EventRecurrence::default()
+        })
+    };
+    let rule = |rrule: &str| RecurrenceEdit::Rule(rrule.parse().expect("rule"));
+    for edit in [set("FREQ=WEEKLY;BYDAY=TU"), rule("FREQ=WEEKLY;BYDAY=TU")] {
+        let error = encode(edit).expect_err("Tuesday rule over a Monday start");
+        assert!(matches!(error.kind(), AccountErrorKind::Request(_)));
+    }
+    for edit in [set("FREQ=WEEKLY;BYDAY=MO"), rule("FREQ=WEEKLY;BYDAY=MO,TU")] {
+        encode(edit).expect("the start is an occurrence");
+    }
+    // A start moved onto the pattern with the rule passes.
+    let patch = EventPatch {
+        start: Some(time("2026-06-02T09:00:00")),
+        end: Some(time("2026-06-02T10:00:00")),
+        recurrence: Some(set("FREQ=WEEKLY;BYDAY=TU")),
+        ..Default::default()
+    };
+    jmap_patch_from_event_patch(
+        &patch,
+        &event_context_from_patch(&patch, Some(&stored)),
+        operation,
+    )
+    .expect("moved onto the pattern");
+}
+
+/// An all-day toggle keeps the labels kept data names, so it passes the
+/// move guard, unless a kept rule that read before would no longer read.
+#[test]
+fn an_all_day_toggle_is_refused_only_when_a_kept_rule_stops_reading() {
+    let operation = AccountOperation::EventUpdate;
+    let gate = |stored: &JmapCalendarEvent| {
+        let patch = EventPatch {
+            is_all_day: Some(true),
+            ..Default::default()
+        };
+        let encoded = jmap_patch_from_event_patch(
+            &patch,
+            &event_context_from_patch(&patch, Some(stored)),
+            operation,
+        )?;
+        refuse_rekeyed_overrides(&encoded, None, None, stored, operation)
+    };
+    let series = |until: &str| {
+        stored_event(json!({
+            "id": "e1",
+            "start": "2026-06-01T00:00:00",
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "until": until}],
+            "excludedDates": { "2026-06-03T00:00:00": true }
+        }))
+    };
+    gate(&series("2026-07-01T00:00:00")).expect("a midnight cutoff and key keep their labels");
+    let error = gate(&series("2026-07-01T09:00:00")).expect_err("the cutoff has no all-day form");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
 }
 
 #[test]
@@ -3348,8 +3448,9 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
             title: None,
             description: None,
             location: None,
-            start: time("2026-06-02T12:00:00Z"),
-            end: time("2026-06-02T13:00:00Z"),
+            // On the rule's hour, so only the unmappable part refuses it.
+            start: time("2026-06-02T09:00:00Z"),
+            end: time("2026-06-02T10:00:00Z"),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -4344,6 +4445,52 @@ async fn partial_recurrence_updates_pin_the_snapshot_and_keep_native_dates() {
     }
 }
 
+/// A fetched split-off row (native id, stored `recurrenceId`) has no
+/// schedule of its own: every recurrence edit is refused after the read,
+/// before any write, scoped to the row; a malformed key counts too.
+#[tokio::test]
+async fn every_recurrence_edit_on_a_split_off_row_is_refused_before_write() {
+    for recurrence_id in [json!("2026-06-01T09:00:00"), json!("not a key")] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new());
+        transport.event_properties = serde_json::from_value(json!({
+            "recurrenceId": recurrence_id,
+            "timeZone": "Europe/Oslo"
+        }))
+        .expect("properties");
+        for edit in [
+            RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=DAILY".into()),
+                ..EventRecurrence::default()
+            }),
+            RecurrenceEdit::Clear,
+            partial_rule(),
+            partial_end("20260703"),
+        ] {
+            let error = update(
+                transport.account(),
+                EventId("one".into()),
+                EventPatch {
+                    recurrence: Some(edit),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("split-off recurrence edit");
+            assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+            assert!(matches!(
+                error.scope(),
+                Some(bifrost_types::ErrorScope::Event { .. })
+            ));
+        }
+        assert!(
+            transport
+                .calls()
+                .iter()
+                .all(|(method, _)| method == "CalendarEvent/get")
+        );
+    }
+}
+
 #[test]
 fn partial_recurrence_refuses_unsafe_snapshots_and_clock_edits() {
     let operation = AccountOperation::EventUpdate;
@@ -4368,7 +4515,6 @@ fn partial_recurrence_refuses_unsafe_snapshots_and_clock_edits() {
         ("excludedRecurrenceRules", json!({})),
         ("recurrenceOverrides", json!([])),
         ("excludedDates", json!([])),
-        ("recurrenceId", json!("2026-06-01T09:00:00")),
     ] {
         for edit in [partial_rule(), partial_end("20260703")] {
             let mut stored = json!({"recurrenceRules": [daily]});

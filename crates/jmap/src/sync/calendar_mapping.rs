@@ -1049,6 +1049,14 @@ pub(super) fn jmap_patch_from_event_patch(
             attendees,
         ));
     }
+    if let Some(rule) = rule {
+        let wire_start = out
+            .properties
+            .get("start")
+            .or_else(|| context.current.and_then(|event| event.property("start")))
+            .and_then(Value::as_str);
+        refuse_unsynchronized_rule(rule, wire_start, context.is_all_day, operation)?;
+    }
     if let Some(recurrence) = recurrence {
         match encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)? {
             Some(rule) => {
@@ -1142,9 +1150,10 @@ fn validate_partial_recurrence<'a>(
     let property = |name| stored.property(name).filter(|value| !value.is_null());
     let unsupported_shape =
         || unsupported(operation, "JMAP event contains unmodelled recurrence data");
-    if property("recurrenceId").is_some()
-        || property("excludedRecurrenceRules")
-            .is_some_and(|value| value.as_array().is_none_or(|rules| !rules.is_empty()))
+    // A split-off row (`recurrenceId`) is refused for every recurrence edit
+    // in `update`, before this runs.
+    if property("excludedRecurrenceRules")
+        .is_some_and(|value| value.as_array().is_none_or(|rules| !rules.is_empty()))
     {
         return Err(unsupported_shape());
     }
@@ -1372,6 +1381,14 @@ pub(super) fn write_event_create(
     let rule = parsed_rule(Some(&event.recurrence), operation)?;
     let written = start_on_written_clock(&event.start, rule.as_ref(), None, operation)?;
     let (start, zone) = jmap_time_from_shared(&written, event.is_all_day(), operation)?;
+    if let Some(rule) = &rule {
+        refuse_unsynchronized_rule(
+            rule,
+            Some(&start.to_string()),
+            event.is_all_day(),
+            operation,
+        )?;
+    }
     target.start(start);
     target.time_zone(zone);
     target.duration(duration_on_written_clock(
@@ -1540,6 +1557,34 @@ fn parsed_rule(
             .parsed_rule()
             .map_err(|error| malformed_time(operation, "recurrence.rrule", error.to_string()))
     })
+}
+
+/// Refuse a written rule whose pattern does not generate the series start
+/// the server will hold (`wire_start`, the JSCalendar `start` label on the
+/// series clock). RFC 8984 s4.3.3.1 would add that start as an extra
+/// occurrence, but the shared projection is RRULE plus DTSTART, which RFC
+/// 5545 leaves undefined for such a pair and Graph expands without the
+/// start: an Outlook user who asks for every Tuesday from a Monday start
+/// does not expect a Monday meeting, and would get one here. A stored
+/// series of that shape still reads; only a write that sends the rule is
+/// refused, and a pattern the predicate cannot judge passes.
+fn refuse_unsynchronized_rule(
+    rule: &bifrost_types::calendar::RecurrenceRule,
+    wire_start: Option<&str>,
+    is_all_day: bool,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let Some(start) = wire_start.and_then(|start| start.parse::<LocalDateTime>().ok()) else {
+        return Ok(());
+    };
+    if rule.admits_start(start.civil(), is_all_day) == Some(false) {
+        return Err(malformed_time(
+            operation,
+            "recurrence.rrule",
+            "the recurrence rule does not generate the series start; move the start onto the pattern".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the default wire clock preserves the caller's rule.
@@ -1838,9 +1883,17 @@ pub(super) fn jmap_until_from_ical(
             .ok()?;
             let datetime = date.to_datetime(time);
             if utc {
+                // The wire `until` is a wall label the server resolves
+                // compatibly (a fold takes the earlier pass). An instant in
+                // the second pass of a fall-back hour has no label naming it:
+                // its wall clock would resolve an hour early and cut the
+                // meetings between, which an Outlook user set the cutoff to
+                // keep. `None` refuses it; a first-pass instant reads back
+                // exactly and is written.
                 let timezone = TimeZone::get(wire_time_zone(start?)?).ok()?;
                 let instant = Offset::UTC.to_timestamp(datetime).ok()?;
-                Some(timezone.to_datetime(instant).to_string())
+                let label = timezone.to_datetime(instant);
+                (timezone.to_timestamp(label).ok()? == instant).then(|| label.to_string())
             } else {
                 start.filter(|start| wire_time_zone(start).is_none())?;
                 Some(datetime.to_string())
@@ -2614,7 +2667,8 @@ fn start_clock_moves(start: &EventTime) -> bool {
 /// `null` clears it. A start that lands on the stored pair passes however
 /// the caller spelled it (`09:00+01:00` annotated `Etc/UTC` over a stored
 /// `08:00 Etc/UTC` start changes nothing), and so does a `showWithoutTime`
-/// toggle that leaves the start alone.
+/// toggle that leaves the start alone, unless a kept rule that read before
+/// it would no longer read after it.
 ///
 /// Keys the write supplies are on the clock of the start the caller spelled
 /// (the shared rule) and are rekeyed onto the written clock
@@ -2670,6 +2724,38 @@ pub(super) fn refuse_rekeyed_overrides(
     }
     let stored_start = stored.property("start").filter(|value| !value.is_null());
     let stored_zone = stored.property("timeZone").filter(|value| !value.is_null());
+    // An all-day toggle is no move: `showWithoutTime` is display only (RFC
+    // 8984 s4.2.4), and kept override keys and `until` keep naming the
+    // labels they name (a midnight key reads as a date on an all-day
+    // series and as a date-time otherwise, as the occurrences it matches
+    // do). What it can break is the read of a kept rule: a non-midnight
+    // `until` has no all-day form. A rule that read before the toggle and
+    // would not after is refused, since an Outlook user would see the
+    // series' schedule vanish from view.
+    let all_day = |value: Option<&Value>| value.and_then(Value::as_bool).unwrap_or(false);
+    let stored_mode = all_day(stored.property("showWithoutTime"));
+    let mode = all_day(effective("showWithoutTime"));
+    if supplied.is_none()
+        && mode != stored_mode
+        && let Some(rules) = stored_rules(stored, "recurrenceRules")
+    {
+        fn text(value: Option<&Value>) -> &str {
+            value.and_then(Value::as_str).unwrap_or_default()
+        }
+        let reads = |start, mode, zone| {
+            rules
+                .iter()
+                .all(|rule| rrule_from_jmap_recurrence_rule(rule, start, mode, zone).is_ok())
+        };
+        if reads(text(stored_start), stored_mode, zone(stored_zone))
+            && !reads(text(effective("start")), mode, zone(effective("timeZone")))
+        {
+            return Err(unsupported(
+                operation,
+                "JMAP cannot change the all-day mode of this series while it keeps a recurrence cutoff with no form in the new mode; send the recurrence with the change",
+            ));
+        }
+    }
     let moved = wall(effective("start")) != wall(stored_start)
         || zone(effective("timeZone")) != zone(stored_zone);
     if !moved {

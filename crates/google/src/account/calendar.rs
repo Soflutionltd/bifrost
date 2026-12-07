@@ -523,6 +523,20 @@ fn prepare_snapshot_patch(
             .map(event_time)
             .unwrap_or_else(unknown_event_time)
     };
+    // Judged against this snapshot, so a move re-runs it at the destination.
+    let written_rule = match patch.rule_edit() {
+        Some(rule) => Some(rule.clone()),
+        None => patch
+            .recurrence_write()
+            .map(EventRecurrence::parsed_rule)
+            .transpose()
+            .map_err(|error| caller_input_error(AccountOperation::EventUpdate, error.to_string()))?
+            .flatten(),
+    };
+    if let Some(rule) = &written_rule {
+        let start = patch.start.clone().unwrap_or_else(stored_start);
+        refuse_unsynchronized_rule(rule, &start, AccountOperation::EventUpdate)?;
+    }
     if let Some(rule) = patch.rule_edit() {
         let lines = recurrence::StoredLines::parse(current.recurrence.as_deref())
             .map_err(unsupported_event_update)?;
@@ -1616,6 +1630,13 @@ fn event_from_google(
 }
 
 fn google_event_from_create(event: &EventCreate) -> Result<GoogleEventPatch, AccountError> {
+    if let Some(rule) = event
+        .recurrence
+        .parsed_rule()
+        .map_err(|error| caller_input_error(AccountOperation::EventCreate, error.to_string()))?
+    {
+        refuse_unsynchronized_rule(&rule, &event.start, AccountOperation::EventCreate)?;
+    }
     Ok(GoogleEventPatch {
         summary: event.title.clone().map(Some),
         description: event.description.clone().map(Some),
@@ -2217,6 +2238,35 @@ fn recurrence_lines(
         );
     }
     Ok((!lines.is_empty()).then_some(lines))
+}
+
+/// Refuse a written rule whose pattern does not generate `start`, the series
+/// start Google will hold. Google expands such a pair with the start as an
+/// extra occurrence, RFC 5545 leaves it undefined and Graph drops the start:
+/// an Outlook user who asks for every Tuesday from a Monday start does not
+/// expect a Monday meeting. A pattern the shared predicate cannot judge, or
+/// a start whose wall clock on the series zone is unknown, passes.
+fn refuse_unsynchronized_rule(
+    rule: &bifrost_types::calendar::RecurrenceRule,
+    start: &EventTime,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    // Google expands on the start's `timeZone` clock; an explicit offset
+    // there is converted into it (whichever pass of a fold it names).
+    let zone = start.timezone().filter(|name| !name.is_empty());
+    let wall = match (start.instant(), zone) {
+        (Some(at), Some(name)) => jiff::tz::TimeZone::get(name)
+            .ok()
+            .map(|zone| zone.to_datetime(at)),
+        _ => start.local_datetime(),
+    };
+    if wall.and_then(|wall| rule.admits_start(wall, start.is_all_day())) == Some(false) {
+        return Err(caller_input_error(
+            operation,
+            "recurrence.rrule: the recurrence rule does not generate the series start; move the start onto the pattern".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a recurrence write needs to know the series clock: it carries
@@ -5589,6 +5639,63 @@ mod tests {
             .await
             .expect("the master's rule is written");
         assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A written rule must generate the series start Google holds: the
+    /// stored start when the patch moves none (judged on the snapshot, before
+    /// any write), the created start on create.
+    #[tokio::test]
+    async fn a_rule_that_does_not_generate_the_start_is_refused() {
+        let tuesday = || "FREQ=WEEKLY;BYDAY=TU".parse().expect("rule");
+        // 2026-06-01 is a Monday on the Oslo clock, a Sunday in UTC.
+        let snapshot = || {
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "start": {
+                    "dateTime": "2026-06-01T00:30:00+02:00", "timeZone": "Europe/Oslo"
+                }}),
+            )
+        };
+        for edit in [
+            RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY;BYDAY=TU".to_string()),
+                ..EventRecurrence::default()
+            }),
+            RecurrenceEdit::Rule(tuesday()),
+        ] {
+            let (client, script) = scripted_client(vec![snapshot()]);
+            let patch = EventPatch {
+                recurrence: Some(edit),
+                ..EventPatch::default()
+            };
+            let error = update(client, EventId(join_event_id("primary", "series")), patch)
+                .await
+                .expect_err("a Tuesday rule over a Monday start");
+            assert!(matches!(error.kind(), AccountErrorKind::Request(_)));
+            assert_eq!(script.requests().len(), 1, "only the snapshot read");
+        }
+        let (client, script) =
+            scripted_client(vec![snapshot(), canned_json(StatusCode::OK, json!({}))]);
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Rule(
+                "FREQ=WEEKLY;BYDAY=MO".parse().expect("rule"),
+            )),
+            ..EventPatch::default()
+        };
+        update(client, EventId(join_event_id("primary", "series")), patch)
+            .await
+            .expect("Monday on the series clock");
+        assert_eq!(script.requests().len(), 2);
+
+        let mut event = create_with("2026-06-01T09:00:00+02:00", "2026-06-01T10:00:00+02:00");
+        event.recurrence = EventRecurrence {
+            rrule: Some("FREQ=WEEKLY;BYDAY=TU".to_string()),
+            ..EventRecurrence::default()
+        };
+        assert!(matches!(
+            google_event_from_create(&event).expect_err("create").kind(),
+            AccountErrorKind::Request(_)
+        ));
     }
 
     /// A recurrence copied from an incomplete read is refused before any

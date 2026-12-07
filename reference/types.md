@@ -1261,6 +1261,15 @@ and optional ordinal. RFC 7529 scale/skip and leap-month syntax and opaque
 X- parts are retained, leaving scale support to providers. The parser preserves
 original text and part order. DTSTART-dependent constraints, such as matching
 UNTIL's value shape and timezone to the event start, remain at the event adapter.
+The one DTSTART question the type answers is pattern membership:
+`RecurrenceRule::admits_start(wall, date_only)` says whether the start (its
+wall clock on the series clock) is an occurrence of the rule's pattern,
+`None` where it cannot judge (`BYSETPOS`, `BYWEEKNO`, `RSCALE`, `SKIP`,
+extensions, time parts on a date-only start, `BYSECOND=60`). RFC 5545 s3.8.5.3
+leaves an unsynchronized pair undefined, RFC 8984 adds the start as an extra
+occurrence and Graph keeps only the pattern, so the JMAP and Google writers
+refuse a written rule that is proven not to generate the start, as
+`Request(Malformed)`.
 
 `EventRecurrence::rrule` deliberately retains observed text, including malformed
 server text. Replacing the observation with an infallibly valid value would

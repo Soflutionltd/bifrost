@@ -2458,6 +2458,15 @@ Calendar create and recurrence patch rendering call `EventRecurrence::parsed_rul
 before writing RRULE text. A malformed rule is a local malformed-request refusal;
 an omitted patch still leaves recurrence alone, and `RecurrenceEdit::Clear`
 still clears it. Users expect invalid meeting rules to fail before a write.
+A written rule (create, `Set` or `Rule`) whose pattern does not generate the
+series start Google will hold is the same malformed-request refusal
+(`RecurrenceRule::admits_start` against the start's wall clock on its
+`timeZone`; the patch start, else the snapshot's, judged in
+`prepare_snapshot_patch` so a move re-judges it at the destination). Google
+would add the start as an extra occurrence; an Outlook user asking for every
+Tuesday from a Monday start does not expect a Monday meeting. An
+unjudgeable pattern, or a start whose zone the tz database does not know,
+passes.
 
 The `recurrence[]` array is read by `account/calendar/recurrence.rs`, which
 tokenises the lines and resolves TZIDs through the bundled tzdb; the RDATE and

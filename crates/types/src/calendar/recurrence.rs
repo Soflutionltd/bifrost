@@ -135,6 +135,87 @@ impl RecurrenceRule {
         }
         spelled.month() == written.month() && spelled.day() <= 28 && written.day() <= 28
     }
+
+    /// Whether a series starting at `start` (its wall clock on the series
+    /// clock; `date_only` for an all-day start) is an occurrence of this
+    /// rule's pattern: `Some(true)` synchronized, `Some(false)` proven not,
+    /// `None` when this predicate cannot judge.
+    ///
+    /// RFC 5545 section 3.8.5.3 leaves the set of an RRULE whose DTSTART it
+    /// does not generate undefined; RFC 8984 adds the start as an extra
+    /// occurrence, Graph keeps only the pattern. Writers refuse a proven
+    /// mismatch (see `reference/types.md`, "Recurrence syntax and
+    /// observations").
+    ///
+    /// The start is period zero of its own rule, so `INTERVAL`, `COUNT` and
+    /// `UNTIL` do not bear on it, and every remaining part is a constraint
+    /// the start must meet on its own: `BYMONTH`, `BYMONTHDAY` (negative
+    /// from the month end), `BYYEARDAY`, `BYDAY` (an ordinal counts within
+    /// the month for `MONTHLY` or a `YEARLY` rule with `BYMONTH`, within the
+    /// year otherwise) and the time parts. Unjudged: `BYSETPOS` (the period's
+    /// candidates inherit DTSTART fields and zone resolution this civil
+    /// predicate does not model), `BYWEEKNO`, `RSCALE`, `SKIP`, extensions, a
+    /// time part beside a date-only start and a `BYSECOND` naming 60.
+    #[must_use]
+    pub fn admits_start(&self, start: jiff::civil::DateTime, date_only: bool) -> Option<bool> {
+        fn listed(value: &str, matches: impl Fn(i32) -> bool) -> Option<bool> {
+            let mut any = false;
+            for item in value.split(',') {
+                any |= matches(item.parse::<i32>().ok()?);
+            }
+            Some(any)
+        }
+        let frequency = self.value("FREQ")?.to_ascii_uppercase();
+        let date = start.date();
+        let month_scoped = frequency == "MONTHLY" || self.value("BYMONTH").is_some();
+        let mut fits = true;
+        for (key, value) in &self.parts {
+            fits &= match key.as_str() {
+                "FREQ" | "INTERVAL" | "COUNT" | "UNTIL" | "WKST" => true,
+                "BYMONTH" => listed(value, |month| month == i32::from(date.month()))?,
+                "BYMONTHDAY" => {
+                    let day = i32::from(date.day());
+                    let last = i32::from(date.days_in_month());
+                    listed(value, |n| n == day || n == day - last - 1)?
+                }
+                "BYYEARDAY" => {
+                    let day = i32::from(date.day_of_year());
+                    let last = i32::from(date.days_in_year());
+                    listed(value, |n| n == day || n == day - last - 1)?
+                }
+                "BYDAY" => {
+                    let (index, length) = if month_scoped {
+                        (i32::from(date.day()), i32::from(date.days_in_month()))
+                    } else {
+                        (
+                            i32::from(date.day_of_year()),
+                            i32::from(date.days_in_year()),
+                        )
+                    };
+                    let forward = (index - 1) / 7 + 1;
+                    let backward = -((length - index) / 7 + 1);
+                    self.days.iter().any(|day| {
+                        day.weekday == date.weekday()
+                            && day.ordinal.is_none_or(|nth| {
+                                let nth = i32::from(nth);
+                                nth == forward || nth == backward
+                            })
+                    })
+                }
+                "BYHOUR" | "BYMINUTE" | "BYSECOND" if date_only => return None,
+                "BYHOUR" => listed(value, |hour| hour == i32::from(start.hour()))?,
+                "BYMINUTE" => listed(value, |minute| minute == i32::from(start.minute()))?,
+                "BYSECOND" => {
+                    if value.split(',').any(|second| second == "60") {
+                        return None;
+                    }
+                    listed(value, |second| second == i32::from(start.second()))?
+                }
+                _ => return None,
+            };
+        }
+        Some(fits)
+    }
 }
 
 /// The RFC 5545 spelling of an `UNTIL` value (`20260520`,
@@ -492,6 +573,49 @@ impl FromStr for RecurrenceRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_fits_a_rule_only_when_its_pattern_generates_it() {
+        let fit = |rule: &str, start: &str, date_only| {
+            rule.parse::<RecurrenceRule>()
+                .unwrap()
+                .admits_start(start.parse().unwrap(), date_only)
+        };
+        // 2026-06-01 is a Monday, the first of its month, day 152.
+        let monday = "2026-06-01T09:00:00";
+        for (rule, expected) in [
+            ("FREQ=WEEKLY", Some(true)),
+            ("FREQ=WEEKLY;INTERVAL=2;COUNT=3;BYDAY=MO,WE", Some(true)),
+            ("FREQ=WEEKLY;BYDAY=TU", Some(false)),
+            ("FREQ=MONTHLY;BYDAY=1MO", Some(true)),
+            ("FREQ=MONTHLY;BYDAY=-5MO", Some(true)),
+            ("FREQ=MONTHLY;BYDAY=2MO", Some(false)),
+            ("FREQ=MONTHLY;BYMONTHDAY=1", Some(true)),
+            ("FREQ=MONTHLY;BYMONTHDAY=-30", Some(true)),
+            ("FREQ=MONTHLY;BYMONTHDAY=-1", Some(false)),
+            ("FREQ=YEARLY;BYMONTH=6;BYDAY=1MO", Some(true)),
+            ("FREQ=YEARLY;BYDAY=22MO", Some(true)),
+            ("FREQ=YEARLY;BYDAY=1MO", Some(false)),
+            ("FREQ=YEARLY;BYMONTH=7", Some(false)),
+            ("FREQ=YEARLY;BYYEARDAY=152", Some(true)),
+            ("FREQ=DAILY;BYHOUR=9;BYMINUTE=0", Some(true)),
+            ("FREQ=DAILY;BYHOUR=10", Some(false)),
+            ("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1", None),
+            ("FREQ=YEARLY;BYWEEKNO=23", None),
+            ("FREQ=DAILY;BYSECOND=0,60", None),
+            ("FREQ=DAILY;X-NAME=1", None),
+        ] {
+            assert_eq!(fit(rule, monday, false), expected, "{rule}");
+        }
+        assert_eq!(
+            fit("FREQ=DAILY;BYHOUR=0", "2026-06-01T00:00:00", true),
+            None
+        );
+        assert_eq!(
+            fit("FREQ=WEEKLY;BYDAY=MO", "2026-06-01T00:00:00", true),
+            Some(true)
+        );
+    }
 
     #[test]
     fn a_recurrence_end_exists_only_where_the_grammar_holds_it() {

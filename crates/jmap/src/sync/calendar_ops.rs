@@ -348,6 +348,30 @@ pub(crate) fn update(
             Some((_, read_state)) if !read_state.is_empty() => Some(read_state.clone()),
             _ => expected,
         };
+        // A stored row with a `recurrenceId` (even an unreadable one) is one
+        // occurrence split off a series whose base is not in this account
+        // (draft-26 s1.4.1), typically a single meeting the user was invited
+        // to. It has no schedule of its own to edit: a rule on it would make
+        // an instance recur, and `Clear` would write nulls over null fields
+        // and report a one-off while the row stays part of the series. An
+        // Outlook user cannot change the repeat pattern of one occurrence
+        // either, so every recurrence edit is refused, scoped to the row;
+        // other edits, delete and RSVP of the row stay available.
+        if patch.changes_recurrence()
+            && let Some((raw, _)) = &current
+            && raw
+                .property("recurrenceId")
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(super::error::unsupported_error(
+                operation,
+                Some(bifrost_types::ErrorScope::Event {
+                    id: EventId(calendars.qualify(id.as_str())),
+                }),
+                bifrost_types::UnsupportedReason::OperationUnavailable,
+                "this JMAP event is a single occurrence of a series held elsewhere; its repeat pattern cannot be changed here",
+            ));
+        }
         if patch.recurrence_write().is_some()
             && let Some((raw, _)) = &current
             && stored_keys_unreadable(raw)
