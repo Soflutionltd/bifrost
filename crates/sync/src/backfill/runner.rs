@@ -990,8 +990,8 @@ mod tests {
             bandwidth,
             Arc::clone(&coverage),
         );
-        let (tx, _rx) = tokio::sync::broadcast::channel(8);
-        let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(8));
+        let _rx = delivery.observe();
         let mut receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
         let publisher = crate::delivery::PagePublisher::new(
             Arc::clone(&delivery),
@@ -1072,9 +1072,10 @@ mod tests {
             bandwidth,
             Arc::clone(&coverage),
         );
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let mut rx = delivery.observe();
         let publisher = crate::delivery::PagePublisher::new(
-            Arc::new(crate::delivery::ChangeDelivery::new(tx)),
+            delivery,
             control,
             crate::engine::writer::WriterHandle::closed(),
             tokio_util::sync::CancellationToken::new(),

@@ -58,7 +58,8 @@ async fn cancelled_partition(with_lane: bool) {
     let (bandwidth, b) = tokio::sync::watch::channel(None);
     std::mem::forget((view, p, b));
     let control = SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
-    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(16));
+    let _rx = delivery.observe();
     let (writer_tx, writer_task) = bifrost_sync::engine::writer::WriterHandle::spawn(
         bifrost_types::AccountId("stalled-partition".into()),
         Arc::new(bifrost_sync::InMemoryCheckpointStore::new()),
@@ -66,12 +67,7 @@ async fn cancelled_partition(with_lane: bool) {
         4,
     );
     writer_task.abort();
-    let publisher = PagePublisher::new(
-        Arc::new(ChangeDelivery::new(tx)),
-        control.clone(),
-        writer_tx,
-        shutdown.clone(),
-    );
+    let publisher = PagePublisher::new(delivery, control.clone(), writer_tx, shutdown.clone());
     let scheduler = Scheduler::new(
         SchedulerConfig::default(),
         BudgetGate::new(ConcurrencyBudget {

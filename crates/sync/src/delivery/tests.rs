@@ -154,15 +154,16 @@ struct Delivery {
     delivery: Arc<ChangeDelivery>,
     coverage: Arc<crate::cursor::PendingCoverage>,
     control: crate::control::SyncControl,
-    _sentinel: broadcast::Receiver<MultiplexerEvent>,
+    _sentinel: ChangesReceiver,
 }
 
 fn delivery_harness(capacity: usize) -> Delivery {
-    let (tx, sentinel) = broadcast::channel(capacity);
+    let delivery = Arc::new(ChangeDelivery::with_capacities(capacity, capacity));
+    let sentinel = delivery.observe();
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let control = lag_test_control_over(Arc::clone(&coverage));
     Delivery {
-        delivery: Arc::new(ChangeDelivery::with_numbered_capacity(tx, capacity)),
+        delivery,
         coverage,
         control,
         _sentinel: sentinel,
@@ -448,8 +449,7 @@ async fn a_control_over_another_ledger_is_refused_before_binding() {
     let a = Arc::new(crate::cursor::PendingCoverage::new());
     let b = Arc::new(crate::cursor::PendingCoverage::new());
     let control_a = lag_test_control_over(Arc::clone(&a));
-    let (tx, _sentinel) = broadcast::channel(4);
-    let gate = Arc::new(ChangeDelivery::new(tx));
+    let gate = Arc::new(ChangeDelivery::with_ring_capacity(4));
 
     let mut refused = gate.subscribe(Some(control_a.clone()), Arc::clone(&b));
     assert!(refused.subscription.is_none());
@@ -464,8 +464,7 @@ async fn a_control_over_another_ledger_is_refused_before_binding() {
     let matched = gate.subscribe(Some(control_a), Arc::clone(&a));
     assert!(matched.subscription.is_some());
 
-    let (tx2, _sentinel2) = broadcast::channel(4);
-    let other_gate = Arc::new(ChangeDelivery::new(tx2));
+    let other_gate = Arc::new(ChangeDelivery::with_ring_capacity(4));
     assert!(other_gate.subscribe(None, b).subscription.is_some());
 }
 
@@ -698,8 +697,7 @@ fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
     );
     assert_eq!(h.coverage.pending_checkpoints(), 1);
 
-    let (g_tx, _g_sentinel) = broadcast::channel(4);
-    let g = Arc::new(ChangeDelivery::new(g_tx));
+    let g = Arc::new(ChangeDelivery::with_ring_capacity(4));
     let on_g = PagePublisher::new(
         Arc::clone(&g),
         h.control.clone(),
@@ -759,8 +757,7 @@ fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
         before
     );
 
-    let (tx, _sentinel) = broadcast::channel(4);
-    let second = Arc::new(ChangeDelivery::new(tx));
+    let second = Arc::new(ChangeDelivery::with_ring_capacity(4));
     assert!(
         second
             .subscribe(None, Arc::clone(&h.coverage))
@@ -1377,12 +1374,15 @@ async fn a_receiver_drop_sweep_wakes_a_boundary_waiter() {
 
 #[tokio::test]
 async fn changes_receiver_surfaces_broadcast_lag_as_lag_warning() {
-    let (tx, sentinel) = broadcast::channel(1);
-    let delivery = ChangeDelivery::new(tx.clone());
+    let delivery = ChangeDelivery::with_ring_capacity(1);
+    let sentinel = delivery.observe();
     let mut receiver = delivery.observe();
-    tx.send(warning_event("overwritten"))
-        .expect("receivers live");
-    tx.send(warning_event("retained")).expect("receivers live");
+    for text in ["overwritten", "retained"] {
+        assert_eq!(
+            delivery.publish_unacked(warning_event(text)),
+            UnackedPublication::Published(2)
+        );
+    }
 
     let lag = receiver.recv().await.expect("lag becomes an event");
     assert!(matches!(
@@ -1573,8 +1573,7 @@ fn a_superseded_change_inventory_page_is_still_sent() {
 
 #[tokio::test]
 async fn numbered_queue_fanout_follows_the_slowest_reader() {
-    let (tx, _) = broadcast::channel(1);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let mut fast = delivery.subscribe(None, Arc::clone(&coverage));
     let mut observer = delivery.observe();
@@ -1625,8 +1624,7 @@ async fn numbered_queue_fanout_follows_the_slowest_reader() {
 async fn numbered_queue_keeps_a_lead_and_done_in_one_slot() {
     use crate::cursor::lineage::{LineageGate, LineageId, ScopeLineage};
 
-    let (tx, _) = broadcast::channel(1);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let mut reader = delivery.subscribe(None, Arc::clone(&coverage));
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
@@ -1689,8 +1687,7 @@ async fn a_termination_reaches_a_numbered_reader_whose_advisory_allowance_is_spe
         AccountErrorBuilder, AccountOperation, AttemptCause, Cause, PrimaryCause, ServerCause,
         TransmissionState,
     };
-    let (tx, _) = broadcast::channel(1);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 1));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let mut reader = delivery.subscribe(None, coverage);
     // One unread warning spends the whole advisory allowance.
@@ -1760,8 +1757,7 @@ async fn send_live(
 /// no live receiver can ever hold the deletion, so the scope owes a sweep.
 #[tokio::test]
 async fn a_live_batch_lost_with_its_departing_receiver_raises_a_delivery_gap() {
-    let (tx, _) = broadcast::channel(8);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
     let departing = delivery.subscribe(None, Arc::clone(&coverage));
@@ -1781,8 +1777,7 @@ async fn a_live_batch_lost_with_its_departing_receiver_raises_a_delivery_gap() {
 /// An overlapping successor that was live at the send still holds it.
 #[tokio::test]
 async fn a_departure_leaving_an_eligible_reader_raises_no_delivery_gap() {
-    let (tx, _) = broadcast::channel(8);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
     let departing = delivery.subscribe(None, Arc::clone(&coverage));
@@ -1796,8 +1791,7 @@ async fn a_departure_leaving_an_eligible_reader_raises_no_delivery_gap() {
 /// at once; a departure during teardown raises none.
 #[tokio::test]
 async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
-    let (tx, _) = broadcast::channel(8);
-    let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(tx, 8));
+    let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
     drop(delivery.subscribe(None, Arc::clone(&coverage)));

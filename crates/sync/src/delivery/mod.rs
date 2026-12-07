@@ -221,11 +221,14 @@ impl Drop for ChangesReceiver {
 ///
 /// The raw broadcast sender is deliberately not exposed (no `sender()` accessor,
 /// no `changes_tx` on the handle): a raw send bypasses the numbered-receiver
-/// delivery guarantee and checkpoint registration. [`Self::new`] still takes
-/// the sender from its caller, though, so the guards hold only if the caller
-/// keeps no clone of it to send on; the engine's attach keeps only the
-/// channel's sentinel receiver. Consumers subscribe through
-/// [`ChangeDelivery::observe`]; engine code publishes through `PagePublisher`
+/// delivery guarantee and checkpoint registration. [`Self::with_ring_capacity`]
+/// and [`Self::with_capacities`] build the channel inside the gate, so no raw
+/// sender exists to bypass it. The older [`Self::new`] and
+/// [`Self::with_numbered_capacity`] still take the sender from their caller,
+/// and through them the guards hold only if the caller keeps no clone to send
+/// on; the engine's attach keeps only the channel's sentinel receiver. They
+/// remain until their last callers move to the owning constructors. Consumers
+/// subscribe through [`ChangeDelivery::observe`]; engine code publishes through `PagePublisher`
 /// or [`Self::publish_unacked`].
 #[derive(Debug)]
 pub struct ChangeDelivery {
@@ -951,7 +954,37 @@ pub enum UnackedPublication {
 }
 
 impl ChangeDelivery {
+    /// Build a gate that owns its observer broadcast ring of `ring` events,
+    /// with the default numbered capacity. No raw sender exists outside the
+    /// gate, so every send passes its guards. A caller that needs the ring to
+    /// stay open while no consumer subscribes keeps a receiver from
+    /// [`Self::observe`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ring` is zero or exceeds the broadcast channel's limit.
+    #[must_use]
+    pub fn with_ring_capacity(ring: usize) -> Self {
+        Self::with_capacities(ring, crate::MultiplexerConfig::default().changes_capacity)
+    }
+
+    /// Build a gate that owns its observer ring of `ring` events and a
+    /// lossless numbered queue of exactly `numbered` publication units. The
+    /// engine passes its configured `changes_capacity` to both.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either capacity is zero, if `ring` exceeds the broadcast
+    /// channel's limit, or if `numbered` exceeds Tokio's semaphore limit.
+    #[must_use]
+    pub fn with_capacities(ring: usize, numbered: usize) -> Self {
+        let (tx, _) = broadcast::channel(ring);
+        Self::with_numbered_capacity(tx, numbered)
+    }
+
     /// Use the default numbered capacity with the supplied observer sender.
+    /// Transitional: a caller-held clone of `tx` bypasses every send guard;
+    /// prefer [`Self::with_ring_capacity`].
     #[must_use]
     pub fn new(tx: broadcast::Sender<MultiplexerEvent>) -> Self {
         Self::with_numbered_capacity(tx, crate::MultiplexerConfig::default().changes_capacity)
@@ -959,6 +992,7 @@ impl ChangeDelivery {
 
     /// Use a lossless numbered queue of exactly `capacity` publication units.
     /// An announcement and the terminal event it precedes share one unit.
+    /// Transitional like [`Self::new`]; prefer [`Self::with_capacities`].
     ///
     /// # Panics
     ///

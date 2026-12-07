@@ -18,7 +18,7 @@ use bifrost_types::{
     Account, AccountErrorBuilder, AccountId, CursorScope, FolderId, PrimaryCause, RetryHint,
     ServerCause, SyncEvent,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use common::{StubAccount, cursor_for};
@@ -74,7 +74,10 @@ async fn sweep(parked: bool) -> Vec<CursorScope> {
     let (bandwidth, _bandwidth_rx) = tokio::sync::watch::channel(None);
     let account_id = AccountId("reconcile-sweep".into());
     let control = SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
-    let (changes_tx, _changes_rx) = broadcast::channel(64);
+    let delivery = Arc::new(bifrost_sync::delivery::ChangeDelivery::with_ring_capacity(
+        64,
+    ));
+    let _changes_rx = delivery.observe();
     let (reopen_tx, _reopen_rx) = mpsc::channel::<bifrost_sync::ReopenRequest>(8);
     let gate = BudgetGate::new(ConcurrencyBudget::default());
     gate.register(account_id.clone());
@@ -87,7 +90,7 @@ async fn sweep(parked: bool) -> Vec<CursorScope> {
             bifrost_sync::Incarnation::initial_generation(),
         ))),
         cursors,
-        delivery: Arc::new(bifrost_sync::delivery::ChangeDelivery::new(changes_tx)),
+        delivery,
         boundary: boundary_view,
         shutdown: CancellationToken::new(),
         control,
@@ -244,7 +247,6 @@ impl Harness {
         let (bandwidth, _) = tokio::sync::watch::channel(None);
         let account_id = AccountId("work-retention".into());
         let control = SyncControl::new(account_id.clone(), boundary.clone(), priority, bandwidth);
-        let (tx, _) = broadcast::channel(8);
         let (reopen_tx, reopen) = mpsc::channel(8);
         let gate = BudgetGate::new(ConcurrencyBudget::default());
         gate.register(account_id.clone());
@@ -254,7 +256,9 @@ impl Harness {
             account_id,
             account: Arc::clone(&account),
             cursors,
-            delivery: Arc::new(bifrost_sync::delivery::ChangeDelivery::new(tx)),
+            delivery: Arc::new(bifrost_sync::delivery::ChangeDelivery::with_ring_capacity(
+                8,
+            )),
             boundary: view,
             shutdown: shutdown.clone(),
             control,

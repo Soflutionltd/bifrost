@@ -409,7 +409,7 @@ mod tests {
         bound: Harness,
         control: SyncControl,
         delivery: Arc<crate::delivery::ChangeDelivery>,
-        rx: std::sync::Mutex<tokio::sync::broadcast::Receiver<crate::delivery::MultiplexerEvent>>,
+        rx: std::sync::Mutex<crate::delivery::ChangesReceiver>,
     }
 
     fn marker_harness(capacity: usize) -> MarkerHarness {
@@ -427,7 +427,8 @@ mod tests {
             account.clone(),
             control.clone(),
         );
-        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+        let rx = delivery.observe();
         MarkerHarness {
             bound: Harness {
                 coverage,
@@ -437,7 +438,7 @@ mod tests {
                 scheduler,
             },
             control,
-            delivery: Arc::new(crate::delivery::ChangeDelivery::new(tx)),
+            delivery,
             rx: std::sync::Mutex::new(rx),
         }
     }

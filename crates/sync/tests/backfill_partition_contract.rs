@@ -84,8 +84,8 @@ async fn run(
             .expect("one partition")
     }));
     let account: Arc<dyn Account> = Arc::new(stub);
-    let (tx, _rx) = tokio::sync::broadcast::channel(16);
-    let delivery = ChangeDelivery::new(tx);
+    let delivery = ChangeDelivery::with_ring_capacity(16);
+    let _rx = delivery.observe();
     let publisher = publisher(delivery);
     let live = LiveSupersedes::new();
     BackfillRunner::run_partition(
@@ -123,8 +123,8 @@ async fn run_observed(
             .expect("one partition")
     }));
     let account: Arc<dyn Account> = Arc::new(stub);
-    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
-    let delivery = ChangeDelivery::new(tx.clone());
+    let delivery = ChangeDelivery::with_ring_capacity(16);
+    let mut rx = delivery.observe();
     let publisher = publisher(delivery);
     let live = LiveSupersedes::new();
     let outcome = BackfillRunner::run_partition(
@@ -268,8 +268,8 @@ async fn last_claim_proves(done: InventoryCompletion) -> bool {
             .expect("one partition")
     }));
     let account: Arc<dyn Account> = Arc::new(stub);
-    let (tx, _rx) = tokio::sync::broadcast::channel(16);
-    let delivery = Arc::new(ChangeDelivery::new(tx));
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(16));
+    let _rx = delivery.observe();
     let (boundary, _view) = bifrost_sync::Boundary::new();
     let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _b) = tokio::sync::watch::channel(None);

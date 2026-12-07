@@ -3052,8 +3052,8 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
 
     // Now published to a numbered receiver, which the writer does in the
     // same turn that parks the proof.
-    let (changes_tx, _sentinel) = tokio::sync::broadcast::channel(16);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let _sentinel = delivery.observe();
     let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
     apply_repair(
         &tx,

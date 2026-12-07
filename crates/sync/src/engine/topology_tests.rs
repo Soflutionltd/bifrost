@@ -314,8 +314,8 @@ async fn an_unresolved_verdict_after_a_reconciled_one_reissues_on_departure() {
 #[test]
 fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
     use crate::delivery::VerdictWrite;
-    let (tx, _ring) = tokio::sync::broadcast::channel(16);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let _ring = delivery.observe();
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
     delivery.install_topology(bifrost_types::TopologyEvidence::default());
     delivery.set_topology_demand(Some(uuid::Uuid::new_v4()));
