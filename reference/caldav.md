@@ -646,15 +646,31 @@ its scope and action.
   check is against the body the writer fetched, and both write paths replace
   only that body: in place under its validator, and after a cross-calendar
   MOVE only when the destination reads back byte-identical to it.
-  Scalar patches splice around the stored lines and keep them. Because those
-  lines and the overrides are read on the master's `DTSTART` clock and in its
-  date-or-time mode, a start or all-day edit that changes either is refused as
+  Scalar patches splice around the stored lines and keep them. Those lines,
+  the overrides and a rule `UNTIL` are values written for the master's
+  `DTSTART`, so a start or all-day edit that moves it at all - to another
+  clock or mode, or to another time on the same clock - is refused as
   `UnrepresentableRecurrence` while the resource keeps an override, or keeps
-  RDATE / EXDATE lines the patch does not replace: every kept value would
-  change meaning (a `09:00Z` exclusion names 11:00 once the series is on Oslo
-  time, so the cancelled meeting comes back; an override could land on no key
-  or another one, and a held id would select a different VEVENT). An edit on
-  the same clock and mode passes.
+  RDATE / EXDATE lines or an `RRULE` with `UNTIL` the patch does not replace
+  (`master_unmoved`, `keeps_recurrence_values`, `keeps_rule_until`). A
+  `09:00Z` exclusion names 11:00 once the series is on Oslo time, and names no
+  meeting once the series moves to `10:00Z`, so the cancelled meeting comes
+  back; an override could land on no key or another one, and a held id would
+  select a different VEVENT; a `09:00Z` cutoff drops a moved last meeting.
+  Shifting kept values by the move's delta was rejected as a guess: an
+  Outlook user moving a series expects its exceptions to stay on the meetings
+  they were made on, which only the caller can say, so the caller restates
+  the recurrence with the move (the JMAP crate rules the same); a resource
+  with override VEVENTs refuses a recurrence replacement as
+  `RecurrenceOverride`, so such a series cannot be moved by a patch at all.
+  `UNTIL` is checked because it is an inclusive cutoff written for the old
+  start. A start that lands where it stood, the same wall clock on the same
+  clock and mode at the same resolved instant however spelled, passes this
+  guard (the bound checks still apply). The rule is deliberately coarse: a
+  weekly series advanced by exactly a week, an RDATE that still adds its own
+  meeting, or a bare-`Z` start restated under a named `Etc/UTC`, is refused
+  too, since proving a kept value still does its job needs an expansion (or
+  a zone equivalence) the writer does not do.
   The `RRULE` text is written as given and cannot be rekeyed like the date
   lines, so beside a zoneless offset start written in UTC a rule not proven to
   expand alike there (`rule_survives_rekey`, `reference/types.md`) is refused

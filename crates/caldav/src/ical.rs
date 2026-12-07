@@ -689,7 +689,22 @@ pub(crate) fn patch_to_ical(
     // id no longer selects; a timed identifier never matches a date slot.
     // Rewriting them is a recurrence replacement this patch does not carry,
     // so such an edit is refused while any of them is kept, rather than
-    // written. An edit on the same clock and mode reads every one the same.
+    // written. A move on the same clock is refused too: the kept values still
+    // name the old time, so a 09:00 exclusion on a series moved to 10:00 names
+    // no meeting and the cancelled one comes back, and a 09:00 override is
+    // orphaned. Shifting them by the move's delta would be a guess (keys are
+    // not all occurrence-aligned, and override ids are held by consumers); an
+    // Outlook user moving a series expects its exceptions to stay on the
+    // meetings they were made on, which only the caller can say, so the
+    // caller restates the recurrence with the move, as on JMAP (a resource
+    // with override VEVENTs refuses a recurrence replacement outright, so
+    // such a series cannot be moved through a patch at all). A kept rule
+    // `UNTIL` is an inclusive cutoff written for the old start, so a later
+    // start can drop the last meeting. Only a start that lands where it
+    // stood, however spelled, passes this guard. This deliberately refuses some harmless
+    // moves too (a weekly series advanced by exactly a week, an RDATE that
+    // still adds its own meeting): proving a kept value still does its job
+    // needs an expansion this writer does not do.
     // A kept RRULE is the same text on whatever clock the new `DTSTART` is
     // written on. Moving the start to a zoneless offset start makes the series
     // the caller's on that offset, written in UTC (`wire_clock`), and the rule
@@ -727,8 +742,8 @@ pub(crate) fn patch_to_ical(
     }
     if start_written {
         let after = parse_vevents(&body).map_err(|_| PatchError::NoSpliceableVevent)?;
-        if master_clock(&after, &zones) != master_clock(&blocks, &zones)
-            && keeps_recurrence_values(&after, patch)
+        if !master_unmoved(&blocks, &after, &zones)
+            && (keeps_recurrence_values(&after, patch) || keeps_rule_until(&after, patch))
         {
             return Err(PatchError::UnrepresentableRecurrence);
         }
@@ -979,12 +994,54 @@ fn calendar_child_line(body: &str) -> Option<usize> {
     None
 }
 
-/// The resource master's series clock and all-day mode, `None` without a
-/// master.
-fn master_clock(blocks: &[VeventBlock], zones: &vtimezone::Zones) -> Option<(SeriesClock, bool)> {
-    let master = blocks.iter().find(|block| !is_override_block(block))?;
-    let start = block_start(master, zones);
-    Some((series_clock(&start, zones), start.is_all_day()))
+/// Whether the master's start in `after` stands where it stood in `before`:
+/// the same reading of its `DTSTART`, or the same wall clock on the same
+/// series clock in the same date-or-time mode at the same resolved instant
+/// (a tolerated `TZID=...:...Z` line reads its wall clock at another
+/// instant), however it is spelled. A named `Etc/UTC` and a bare `Z` are
+/// different clocks here, so restating one as the other is refused over kept
+/// values: the resource's own definition of the name could differ. A start
+/// whose wall clock cannot be read is never proven unmoved unless it reads
+/// identically, and a resource with no master in either body has no series
+/// to move.
+fn master_unmoved(before: &[VeventBlock], after: &[VeventBlock], zones: &vtimezone::Zones) -> bool {
+    let master = |blocks: &[VeventBlock]| {
+        blocks
+            .iter()
+            .find(|block| !is_override_block(block))
+            .map(|block| block_start(block, zones))
+    };
+    match (master(before), master(after)) {
+        (None, None) => true,
+        (Some(old), Some(new)) => {
+            old == new
+                || (old.is_all_day() == new.is_all_day()
+                    && old.local_datetime().is_some()
+                    && old.local_datetime() == new.local_datetime()
+                    && old.resolved_instant() == new.resolved_instant()
+                    && series_clock(&old, zones).same_clock(&series_clock(&new, zones)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the master keeps an `RRULE` with an `UNTIL` the patch does not
+/// restate. The cutoff is a value written for the old start: a weekly 09:00Z
+/// series moved to 10:00Z under `UNTIL=...T090000Z` silently loses its last
+/// meeting.
+fn keeps_rule_until(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
+    patch.recurrence.is_none()
+        && blocks
+            .iter()
+            .filter(|block| !is_override_block(block))
+            .flat_map(|block| &block.props)
+            .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
+            .any(|prop| {
+                prop.value.split(';').any(|part| {
+                    part.split_once('=')
+                        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("UNTIL"))
+                })
+            })
 }
 
 /// `time` named by the TZID its stored line spells, when its own label is
@@ -3834,10 +3891,14 @@ mod tests {
                     "2026-07-01T10:00:00".to_string(),
                     Some("America/New_York".to_string()),
                 )),
+                // A move over kept RDATE values is refused unless the
+                // recurrence is restated with it.
+                recurrence: Some(stored.recurrence.clone()),
                 ..EventPatch::default()
             },
         )
         .expect("start moved");
+        assert!(body.contains("2176"), "{body}");
         assert!(body.contains("TZID:America/New_York\r\n"), "{body}");
     }
 
@@ -4613,16 +4674,27 @@ mod tests {
             patch_to_ical(&master, &onto("America/New_York")),
             Err(PatchError::UnrepresentableRecurrence)
         );
-        // Moving the series within its own clock keeps every key.
+        // Moving the series within its own clock leaves the override on the
+        // old time, naming no occurrence: refused too.
         let utc = EventPatch {
             start: Some(EventTime::parse("2026-10-18T02:30:00Z", None).unwrap()),
             ..EventPatch::default()
         };
-        assert!(patch_to_ical(&master, &utc).is_ok());
+        assert_eq!(
+            patch_to_ical(&master, &utc),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // A start landing where it stood passes.
+        let same = EventPatch {
+            start: Some(EventTime::parse("2026-10-18T01:30:00Z", None).unwrap()),
+            ..EventPatch::default()
+        };
+        assert!(patch_to_ical(&master, &same).is_ok());
 
         // A retained UTC exclusion would name another slot on any other clock
         // (09:00Z is 11:00 in Oslo), so a clock change that keeps it is
-        // refused; a move on the same clock keeps it meaning what it did.
+        // refused; so is a move on the same clock, which leaves it on the old
+        // time and brings the cancelled meeting back.
         let excluded = parse_event(
             "/cal/two.ics".to_string(),
             CalendarId("/cal/".to_string()),
@@ -4638,9 +4710,62 @@ mod tests {
             patch_to_ical(&excluded, &onto("America/New_York")),
             Err(PatchError::UnrepresentableRecurrence)
         );
-        assert!(patch_to_ical(&excluded, &utc).is_ok());
+        assert_eq!(
+            patch_to_ical(&excluded, &utc),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        assert!(patch_to_ical(&excluded, &same).is_ok());
+        // A kept rule cutoff was written for the old start as well: a 02:30Z
+        // move past an UNTIL of 01:30Z would drop the last meeting.
+        let until = parse_event(
+            "/cal/three.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART:20261018T013000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20261101T013000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(
+            patch_to_ical(&until, &utc),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        assert!(patch_to_ical(&until, &same).is_ok());
+        // A tolerated legacy start that spells a UTC instant under a TZID
+        // (09:00Z) rewritten as 09:00 Oslo wall time keeps the wall clock but
+        // moves the meeting an hour: refused.
+        let legacy = parse_event(
+            "/cal/five.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u5\r\nDTSTART;TZID=Europe/Oslo:20260105T090000Z\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20260112T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let oslo_nine = EventPatch {
+            start: Some(
+                EventTime::parse("2026-01-05T08:00:00Z", Some("Europe/Oslo".into())).unwrap(),
+            ),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            patch_to_ical(&legacy, &oslo_nine),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // A series with nothing kept on the old time moves freely.
+        let plain = parse_event(
+            "/cal/four.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u4\r\nDTSTART:20261018T013000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(patch_to_ical(&plain, &utc).is_ok());
         // A recurrence replacement in the same patch rewrites the lines on
-        // the new clock, so it passes.
+        // the new clock, so it passes, on the same clock as on another.
+        let restated = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY".to_string()),
+                ..EventRecurrence::default()
+            }),
+            ..utc.clone()
+        };
+        assert!(patch_to_ical(&excluded, &restated).is_ok());
+        assert!(patch_to_ical(&until, &restated).is_ok());
         let rewritten = EventPatch {
             recurrence: Some(EventRecurrence {
                 rrule: Some("FREQ=WEEKLY".to_string()),
