@@ -1152,8 +1152,9 @@ spawned task behind a shared completion; later callers await that same result.
 
 Buffered request counts reach the client through `ReqwestTransport::api_request_measured` and `ReqwestTransport::download_measured`, which report bifrost-net's request-local counter across retries, redirects and 401 recovery rather than the decoded body length. The incremental `ReqwestTransport::download_stream` door reports its request-local counter as body chunks are polled. The sync blob and raw-message facades choose the 512 MiB ceiling and take the tally once per emitted chunk batch; for raw reads, the preceding `Email/get` bytes are attributed to the first chunk or, for an empty body, its empty final batch. They retain one prior chunk while polling its successor for final-boundary lookahead. A transfer error terminates without `Done`, so the consumer discards any incomplete prefix. Uploads stay unmetered: the tally is inbound-only, and an upload's inbound leg is the small JSON acknowledgement already counted by the API door.
 
-A guarded bulk batch meters all eligibility reads, the set and any conflict
-retry. Blob streams account complete chunks as they are yielded and leave a
+Guarded bulk work meters eligibility reads, the set and any conflict retry.
+Each emitted verdict batch takes the bytes accumulated since the previous
+batch. Blob streams account complete chunks as they are yielded and leave a
 failed tail out of batch accounting.
 
 Reopen is engine-delegated: on drop or `close()`, the engine calls `JmapAccountFactory::open` again. `close()` cancels the shutdown token (ending any push session, which observes it at every await, and in-flight streams) and disables push. The disable is bounded by `ReconnectPolicy::connect_timeout`: a WebSocket sink write parks indefinitely on a half-open socket, and teardown blocking there would block the engine's reopen on a connection that is already gone. An unsubscribe that times out is not a close failure (the server drops the subscription with the connection). There is no reader task to join: the engine drains its push sessions before it closes a replaced account, and a session that outlives the drain bound is dropped. The `closed` flag makes a repeated `close()` a no-op and refuses a later push subscribe with `AccountClosed`; other provider methods do not read it, while the outer factory-returned gate refuses new work after close. Cancellation safety relies on the shared `CancellationToken` plus `tokio::select!`; no `Account` method holds non-cancel-safe state across an await.
@@ -1410,7 +1411,10 @@ Two shapes decide which event a change is, and both are about what the CONSUMER 
 
 ### Mutation pipeline
 
-`bulk_set_flags`, `bulk_move`, and `bulk_destroy` share a `mutation_stream` engine. Targets batch at `max_objects_in_set` clamped to `[1, 500]`. Unversioned narrow keyword patches that do not add `$draft` omit `ifInState`. Whole-keyword replacement, additions of `$draft`, moves and destroys use the exact state of their eligibility reads and retry once after `stateMismatch` (see "Generic mail mutation eligibility"). Other call errors can terminate the stream with `SyncEvent::Terminated(AccountError)`. `set_flags` admits only the four modeled `FlagOp` variants after account validation, and the lower patch builder returns an error for any variant that reaches its fallback. A terminal batch error first emits any locally rejected outcomes already decided for that batch or pending routes, then emits `Terminated`; buffered wire-bound targets remain unprocessed.
+`bulk_set_flags`, `bulk_move`, and `bulk_destroy` share a `mutation_stream` engine. Targets batch at `max_objects_in_set` clamped to `[1, 500]`. Unversioned narrow keyword patches that do not add `$draft` omit `ifInState`. Whole-keyword replacement, additions of `$draft`, moves and destroys use the exact state of their eligibility reads and retry once after `stateMismatch` (see "Generic mail mutation eligibility"). Other call errors can terminate the stream with `SyncEvent::Terminated(AccountError)`. `set_flags` admits only the four modeled `FlagOp` variants after account validation, and the lower patch builder returns an error for any variant that reaches its fallback. Local routing outcomes and final eligibility refusals or skips are emitted
+before the next request. Set outcomes are emitted as soon as the response is
+classified. An unversioned conflict retry rebuilds eligibility for the
+targets still awaiting a verdict.
 
 An empty additive/subtractive flag operation is a caller error, not a no-op.
 `FlagOp::validate_for_account` runs before any routing or batching and rejects
@@ -1449,8 +1453,22 @@ a route in place rather than removing it, so the owner list holds one entry
 per account rather than one per input target. A partial batch is flushed once
 `batch_size` further targets have gone to other owners, so a quiet share's
 short batch cannot be held to end-of-input by a busy one; the wait is capped
-at the same input volume a full batch already accepts. A route holding only
-locally-rejected targets emits them without probing Email state.
+at the same input volume a full batch already accepts. Destination
+rejections advance the input count and leave directly without occupying
+a route buffer.
+
+The account registers each bulk stop with its close gate. Close fences those
+submissions synchronously, and a stopped stream wakes from input and from
+any HTTP admission wait before its first wire attempt. Each HTTP attempt
+checks admission at net's dispatch boundary, including Email/get, scheduled
+submission checks and their fallback reads, and Email/set. Each eligibility
+result authorizes only local selection under its exact state. The write
+requires its own admission. Requests already admitted may settle, with each
+settled verdict available to the caller during drain. Targets still buffered
+by route or by the versioned ready chunks, and eligible targets whose write
+was stopped before dispatch, yield `StoppedBeforeDispatch`. An Outlook user
+detaching an account expects completed edits to remain visible and queued
+edits to stay unsent.
 
 No idempotency key reaches the account or the wire, so replay safety stays `None` (read-back observes current state; eligible targets may reassert within bounds). Per-id outcomes flow from `SetResponse::updated`/`destroyed`; an id the server names in neither the success nor error collection becomes `Protocol(PartialResponse)` with `Attempt(Acknowledged)`, so unguarded idempotent flag work retries, guarded flag work reconciles with CheckTarget only, and possibly-applied moves/destroys reconcile rather than being fabricated as `NotFound`. `SetResponse::created`/`updated`/`destroyed`, and the create maps of `Email/import`, `*/copy` and `Blob/upload`, report an omission as `Error::IdUnanswered`, as do omitted parse and blob-copy answers; `IdNotFound` is reserved for explicit misses: an omitted create may have landed, so it is never the terminal `MissingField` of a create that came back without its id. That second case - a success-map entry whose id is absent or empty - never yields an id: no create returns an empty `ServerFilterId`, `ContainerId`, `EventId`, `ContactId`, `EmailId`/`DraftHandle` or submission id. The standalone draft, mailbox, filter, event and contact creates report it through `error::created_or_unidentified` as an acknowledged success, `Created` without an id, whose `CreatedWithoutIdentity` warning carries the `Protocol(MissingField)` leaf with `Attempt(Acknowledged)` evidence: the object exists, and an enterprise user whose save worked expects "saved", not a failure that invites saving it twice. The send doors, whose operation did not complete, return that same leaf (`error::require_created_id`) inside their committed-unidentified partial-commit record. Every direct single-id reader and the shared mail-set classifier translate the request-stamped answer through the ordinary account error boundary. No caller supplies a substitute method name or guessed guard. Guarded unanswered writes narrow idempotency; unguarded writes retain the operation's recovery advice. Send cleanup reports an unanswered destroy as `CompensationOutcome::Unconfirmed`. A `stateMismatch` surviving retry emits `Failed(ConcurrencyConflict)`; real per-id set errors map through the mail-set classifier `classify_set_response`. Empty additive/subtractive flag operations, wholly empty patches, and patches naming the same flag in both sets are rejected up front as `Terminated(Request(Malformed))` rather than transmitting empty patches. `bulk_move` accepts only `MembershipScope::Mailbox`.
 

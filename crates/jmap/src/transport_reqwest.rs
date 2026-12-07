@@ -227,7 +227,16 @@ impl ReqwestTransport {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<Bytes, TransportError> {
         Ok(self
-            .send_measured(method, url, body, content_type, total_timeout, None, replay)
+            .send_measured(
+                method,
+                url,
+                body,
+                content_type,
+                total_timeout,
+                None,
+                replay,
+                None,
+            )
             .await?
             .0)
     }
@@ -246,9 +255,10 @@ impl ReqwestTransport {
         total_timeout: Option<Duration>,
         limit: Option<ConcurrencyLimit>,
         replay: bifrost_net::ReplayPolicy,
+        guard: Option<crate::core::request::DispatchGuard>,
     ) -> Result<(Bytes, u64), TransportError> {
-        let response = self
-            .send_once(
+        let mut request = self
+            .build_request(
                 method,
                 url,
                 body,
@@ -258,6 +268,10 @@ impl ReqwestTransport {
                 replay,
             )
             .await?;
+        if let Some(guard) = guard {
+            request = request.dispatch_guard(guard);
+        }
+        let response = request.send().await.map_err(transport_error_from_net)?;
         let bytes_in = response.bytes_in();
         Ok((
             Self::handle_response(response.status, response.body)?,
@@ -304,32 +318,6 @@ impl ReqwestTransport {
         Ok(request.replay(replay))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_once(
-        &self,
-        method: HttpMethod,
-        url: &str,
-        body: Option<Bytes>,
-        content_type: Option<&str>,
-        total_timeout: Option<Duration>,
-        limit: Option<ConcurrencyLimit>,
-        replay: bifrost_net::ReplayPolicy,
-    ) -> Result<bifrost_net::Response, TransportError> {
-        self.build_request(
-            method,
-            url,
-            body,
-            content_type,
-            total_timeout,
-            limit,
-            replay,
-        )
-        .await?
-        .send()
-        .await
-        .map_err(transport_error_from_net)
-    }
-
     fn handle_response(
         status: reqwest::StatusCode,
         body: bytes::Bytes,
@@ -359,7 +347,7 @@ impl ReqwestTransport {
         body: Vec<u8>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<bytes::Bytes, TransportError> {
-        Ok(self.api_request_measured(url, body, replay).await?.0)
+        Ok(self.api_request_measured(url, body, replay, None).await?.0)
     }
 
     pub(crate) async fn api_request_measured(
@@ -367,6 +355,7 @@ impl ReqwestTransport {
         url: &str,
         body: Vec<u8>,
         replay: bifrost_net::ReplayPolicy,
+        guard: Option<crate::core::request::DispatchGuard>,
     ) -> Result<(bytes::Bytes, u64), TransportError> {
         self.send_measured(
             HttpMethod::Post,
@@ -376,6 +365,7 @@ impl ReqwestTransport {
             Some(self.timeout),
             self.api_limit(),
             replay,
+            guard,
         )
         .await
     }
@@ -421,6 +411,7 @@ impl ReqwestTransport {
                 None,
                 self.upload_limit(),
                 bifrost_net::ReplayPolicy::Never,
+                None,
             )
             .await?
             .0)

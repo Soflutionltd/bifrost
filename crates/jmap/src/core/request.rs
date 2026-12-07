@@ -94,6 +94,8 @@ impl Serialize for RawMethodCall {
     }
 }
 
+pub(crate) type DispatchGuard = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// A JMAP request batch.
 pub(crate) struct Request<'x, C: Capability = Core> {
     client: &'x Client,
@@ -327,6 +329,11 @@ impl<'x, C: Capability> Request<'x, C> {
     /// Send the request and get the full response.
     pub(crate) async fn send(self) -> crate::Result<Response> {
         self.client.send_request(&self).await
+    }
+
+    #[cfg(feature = "sync")]
+    pub(crate) async fn send_guarded(self, guard: DispatchGuard) -> crate::Result<Response> {
+        self.client.send_request_guarded(&self, Some(guard)).await
     }
 
     /// Send the request and extract the response for the given handle.

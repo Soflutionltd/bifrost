@@ -375,19 +375,18 @@ pub(super) async fn apply_eligible(
     ids: &[EmailId],
     op: AccountOperation,
     trash: Option<&MailboxId>,
-    make_set: impl Fn(&[(EmailId, &[Keyword])]) -> EmailSet,
+    make_set: impl Fn(&[(EmailId, &[Keyword])]) -> EmailSet + Send + Sync,
 ) -> SetProgress {
     let size = crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
     let mut progress = SetProgress::default().with_owner(mail.id_str());
     for chunk in ids.chunks(size) {
-        let write = mail_set::write_eligible(mail, chunk, op, None, trash, |targets| {
-            Ok(make_set(targets))
-        })
-        .await;
+        let write =
+            mail_set::write_eligible(mail, chunk, op, trash, |targets| Ok(make_set(targets))).await;
         let mut submitted = Vec::new();
         for (id, decision) in write.targets {
             match decision {
                 Eligibility::Skip => {}
+                Eligibility::Stopped => unreachable!("single writes have no bulk stop"),
                 Eligibility::Ready(_) => submitted.push(id),
                 Eligibility::Refused(error) => progress.failed.push(FailedSet {
                     ids: vec![id],

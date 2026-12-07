@@ -205,3 +205,23 @@ held batch delivered; Graph and JMAP stub transport: no request after stop).
   EWS item writes, a healthy partition alongside a held sibling, and verdict
   preservation when stop prevents a source-absence probe. The Graph
   reference records the contract. No open design decision was handed back.
+
+### Link 5 implementation
+
+- JMAP registers bulk stops against close and checks each HTTP attempt at
+  net's dispatch boundary, after transport admission. Stop wakes requests
+  that have yet to dispatch. An admitted attempt retains its response and
+  transmission evidence.
+- Both route buffers and versioned ready chunks answer targets taken but
+  never dispatched with `StoppedBeforeDispatch`. Email/get, the pending
+  submission queries and their fallback reads, and Email/set each use the
+  same fence. An eligibility read cannot admit the write.
+- Local routing failures and final eligibility verdicts are published
+  before another request. Conflict retries rebuild eligibility for the
+  remaining targets. Hermetic transcripts cover stop during input and
+  transport admission, between eligibility and a write, and between
+  groups. All five stop regressions fail with the fences disabled.
+  The JMAP reference records the contract. No open design decision was
+  handed back.
+- JMAP passed 5503 tests across seven sweeps. The full workspace check
+  reached Clippy and reported only concurrent IMAP and sync failures.

@@ -2916,6 +2916,10 @@ mod tests {
                     crate::sync::state_cache::seeded(std::collections::HashMap::new()),
                 )),
                 targets,
+                crate::sync::mail_set::BulkDispatch::new(
+                    bifrost_types::BulkStop::default(),
+                    Arc::default(),
+                ),
                 op.clone(),
             );
             let events: Vec<_> = stream.collect().await;
@@ -2970,12 +2974,20 @@ mod tests {
                 states,
             )),
             targets,
+            crate::sync::mail_set::BulkDispatch::new(
+                bifrost_types::BulkStop::default(),
+                Arc::default(),
+            ),
             FlagOp::Add(bifrost_types::FlagSet::from(["$seen".to_string()])),
         );
 
         match stream.next().await {
             Some(bifrost_types::SyncEvent::Batch(batch)) => match &batch.items[..] {
-                [bifrost_types::ItemOutcome::Succeeded(success)] => {
+                [
+                    bifrost_types::BulkMutationOutcome::Outcome(
+                        bifrost_types::ItemOutcome::Succeeded(success),
+                    ),
+                ] => {
                     assert_eq!(success.item.0, foreign_id.0);
                 }
                 other => panic!("expected a successful foreign mutation, got {other:?}"),
@@ -3106,6 +3118,10 @@ mod tests {
                 states,
             )),
             targets,
+            crate::sync::mail_set::BulkDispatch::new(
+                bifrost_types::BulkStop::default(),
+                Arc::default(),
+            ),
             MembershipScope::Mailbox(bifrost_types::MailboxId(
                 foreign::encode_foreign("primary", "inbox").0,
             )),
@@ -3113,7 +3129,11 @@ mod tests {
 
         match stream.next().await {
             Some(bifrost_types::SyncEvent::Batch(batch)) => match &batch.items[..] {
-                [bifrost_types::ItemOutcome::Succeeded(success)] => {
+                [
+                    bifrost_types::BulkMutationOutcome::Outcome(
+                        bifrost_types::ItemOutcome::Succeeded(success),
+                    ),
+                ] => {
                     assert_eq!(success.item.0, foreign::encode_object("primary", "m1"));
                 }
                 other => panic!("expected the primary move to apply, got {other:?}"),
@@ -3124,7 +3144,11 @@ mod tests {
         // expressible sibling is not taken down with it.
         match stream.next().await {
             Some(bifrost_types::SyncEvent::Batch(batch)) => match &batch.items[..] {
-                [bifrost_types::ItemOutcome::Failed(failure)] => {
+                [
+                    bifrost_types::BulkMutationOutcome::Outcome(
+                        bifrost_types::ItemOutcome::Failed(failure),
+                    ),
+                ] => {
                     assert_eq!(failure.item.0, foreign_id.0);
                     assert_eq!(
                         failure.error.kind(),
@@ -3191,12 +3215,20 @@ mod tests {
                 states,
             )),
             targets,
+            crate::sync::mail_set::BulkDispatch::new(
+                bifrost_types::BulkStop::default(),
+                Arc::default(),
+            ),
             MembershipScope::Mailbox(bifrost_types::MailboxId(destination.0)),
         );
 
         match stream.next().await {
             Some(bifrost_types::SyncEvent::Batch(batch)) => match &batch.items[..] {
-                [bifrost_types::ItemOutcome::Succeeded(success)] => {
+                [
+                    bifrost_types::BulkMutationOutcome::Outcome(
+                        bifrost_types::ItemOutcome::Succeeded(success),
+                    ),
+                ] => {
                     assert_eq!(success.item.0, foreign_id.0);
                 }
                 other => panic!("expected the foreign move to apply, got {other:?}"),
@@ -3284,6 +3316,10 @@ mod tests {
                 states,
             )),
             targets,
+            crate::sync::mail_set::BulkDispatch::new(
+                bifrost_types::BulkStop::default(),
+                Arc::default(),
+            ),
             FlagOp::Add(bifrost_types::FlagSet::from(["$seen".to_string()])),
         );
         while let Some(event) = stream.next().await {

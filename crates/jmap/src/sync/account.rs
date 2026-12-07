@@ -82,6 +82,7 @@ pub(crate) struct JmapAccount {
     pub(crate) subscriptions: Arc<push::PushSubscriptions>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) closed: Arc<AtomicBool>,
+    bulk_gate: Arc<bifrost_types::BulkAdmissionGate>,
     /// Shared teardown result. The first polled `close()` starts one
     /// background teardown; later callers join that same completion.
     pub(crate) close_completion: Arc<std::sync::OnceLock<CloseCompletion>>,
@@ -196,6 +197,7 @@ impl JmapAccount {
             subscriptions: Arc::new(push::PushSubscriptions::new()),
             shutdown,
             closed: Arc::new(AtomicBool::new(false)),
+            bulk_gate: Arc::default(),
             close_completion: Arc::new(std::sync::OnceLock::new()),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
             held_sweep_positions: Arc::default(),
@@ -1030,27 +1032,29 @@ impl Account for JmapAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::set_flags(
+        mutation::set_flags(
             Arc::clone(&self.registry),
             targets,
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
             op,
-        ))
+        )
     }
 
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
+        mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
             mutation::MutationKind::Flags(op),
-        ))
+        )
     }
 
     fn bulk_move_if_version(
@@ -1060,6 +1064,7 @@ impl Account for JmapAccount {
         destination: MembershipScope,
     ) -> bifrost_types::BulkMutationStream {
         let MembershipScope::Mailbox(mailbox) = destination else {
+            self.bulk_gate.register(&stop);
             return bifrost_types::mutation::versioned_mail_stream(targets, stop, |target, _| {
                 bifrost_types::mutation::refused_mail_target(
                     target.id,
@@ -1067,23 +1072,25 @@ impl Account for JmapAccount {
                 )
             });
         };
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
+        mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
             mutation::MutationKind::Move(crate::mailbox::MailboxId::new(mailbox.0)),
-        ))
+        )
     }
 
     fn bulk_destroy_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
+        mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
             mutation::MutationKind::Destroy,
-        ))
+        )
     }
 
     fn bulk_move_from_if_version(
@@ -1099,25 +1106,27 @@ impl Account for JmapAccount {
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::move_to(
+        mutation::move_to(
             Arc::clone(&self.registry),
             targets,
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
             destination,
-        ))
+        )
     }
 
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::destroy(
+        mutation::destroy(
             Arc::clone(&self.registry),
             targets,
-        ))
+            super::mail_set::BulkDispatch::new(stop, Arc::clone(&self.bulk_gate)),
+        )
     }
 
     fn add_to_container(
@@ -2081,6 +2090,7 @@ impl Account for JmapAccount {
     }
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
+        self.bulk_gate.close();
         let closed = Arc::clone(&self.closed);
         let close_completion = Arc::clone(&self.close_completion);
         let client = self.client.clone();

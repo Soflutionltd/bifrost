@@ -3,23 +3,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bifrost_types::{
-    AccountOperation, AccountStream, Batch, BatchFailure, BatchSuccess, ErrorScope, FlagOp,
-    ItemOutcome, MembershipScope, MutationSuccess, ObjectId, PageBoundary, SyncEvent,
+    AccountOperation, AccountStream, Batch, BatchFailure, BatchSuccess, BulkMutationOutcome,
+    BulkMutationStream, ErrorScope, FlagOp, ItemOutcome, MembershipScope, MutationSuccess,
+    ObjectId, PageBoundary, SyncEvent,
 };
 use futures::StreamExt;
 
 use crate::email::{EmailId, EmailPatch, EmailSet};
 use crate::mailbox::MailboxId;
 
-use super::mail_set::classify_set_response;
+use super::mail_set::{BulkDispatch, Eligibility, EligibilityEvent, classify_set_response};
 
 type MailAccount = super::registry::Slot;
 
 pub(crate) fn set_flags(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     targets: AccountStream<ObjectId>,
+    bulk: BulkDispatch,
     op: FlagOp,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
     if let Err(error) = op.validate_for_account(bifrost_types::Protocol::Jmap) {
         return Box::pin(futures::stream::once(async move {
             SyncEvent::Terminated(error)
@@ -36,7 +38,7 @@ pub(crate) fn set_flags(
     // mutation reaches the routing match below.
     match &op {
         FlagOp::Add(_) | FlagOp::Remove(_) | FlagOp::Set(_) | FlagOp::Patch { .. } => {
-            mutation_stream(foreign_mail, targets, MutationKind::Flags(op))
+            mutation_stream(foreign_mail, targets, bulk, MutationKind::Flags(op))
         }
         _ => Box::pin(async_stream::stream! {
             yield super::error::terminated_unsupported(
@@ -52,8 +54,9 @@ pub(crate) fn set_flags(
 pub(crate) fn move_to(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     targets: AccountStream<ObjectId>,
+    bulk: BulkDispatch,
     destination: MembershipScope,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
     let kind = match destination {
         MembershipScope::Mailbox(mailbox) => MutationKind::Move(MailboxId::new(mailbox.0)),
         _ => {
@@ -67,14 +70,15 @@ pub(crate) fn move_to(
             });
         }
     };
-    mutation_stream(foreign_mail, targets, kind)
+    mutation_stream(foreign_mail, targets, bulk, kind)
 }
 
 pub(crate) fn destroy(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     targets: AccountStream<ObjectId>,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    mutation_stream(foreign_mail, targets, MutationKind::Destroy)
+    bulk: BulkDispatch,
+) -> BulkMutationStream {
+    mutation_stream(foreign_mail, targets, bulk, MutationKind::Destroy)
 }
 
 // RFC 8620 Section 5.3 requires a mismatching ifInState to reject the
@@ -98,8 +102,9 @@ pub(super) fn caller_state<'a>(
 pub(super) fn versioned_stream(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     targets: AccountStream<bifrost_types::MailMutationTarget>,
+    bulk: BulkDispatch,
     kind: MutationKind,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
     let mail = foreign_mail.primary.clone();
     let limits = mail.limits;
 
@@ -110,8 +115,12 @@ pub(super) fn versioned_stream(
         // within the advertised object limit, without advancing caller tokens.
         // ready_chunks flushes when input is pending, so a live producer does
         // not have to fill the limit before seeing a result.
-        let mut chunks = targets.ready_chunks(super::capabilities::set_batch_size(limits.max_objects_in_set.get()));
+        let mut chunks = std::pin::pin!(targets.take_until(bulk.stop.stopped()).ready_chunks(super::capabilities::set_batch_size(limits.max_objects_in_set.get())));
         while let Some(chunk) = chunks.next().await {
+            if bulk.stop.is_stopped() {
+                yield local_batch(chunk.into_iter().map(|target| BulkMutationOutcome::StoppedBeforeDispatch(target.id)).collect());
+                break;
+            }
             let mut groups: Vec<(String, Option<String>, Vec<ObjectId>)> = Vec::new();
             let mut rejected = Vec::new();
             for target in chunk {
@@ -153,25 +162,24 @@ pub(super) fn versioned_stream(
                 }
             }
             if !rejected.is_empty() {
-                yield SyncEvent::Batch(Batch {
-                    items: rejected,
-                    page_boundary: PageBoundary::Page,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: None,
-                });
+                yield local_batch(rejected.into_iter().map(BulkMutationOutcome::Outcome).collect());
             }
-            for (account_id, expected, mut ids) in groups {
+            let mut groups = groups.into_iter();
+            while let Some((account_id, expected, ids)) = groups.next() {
                 let owner = foreign_mail.slot_by_id(&crate::core::id::AccountId::new(&account_id)).expect("buffered account is registered");
-                match apply_batch_with_version(owner, &kind, &mut ids, expected.as_deref()).await {
-                    Ok(Some(batch)) => yield SyncEvent::Batch(batch),
-                    Ok(None) => {},
-                    Err(error) => {
-                        yield super::error::terminated(super::error::into_account_error(
-                            error, super::error::JmapErrorContext::new(operation_for_kind(&kind)),
-                        ));
+                let mut events = apply_batch_stream(owner, &kind, ids, expected.as_deref(), &bulk);
+                while let Some(event) = events.next().await {
+                    if matches!(event, SyncEvent::Terminated(_)) {
+                        if bulk.stop.is_stopped() {
+                            let stopped = groups.flat_map(|(_, _, ids)| ids).map(BulkMutationOutcome::StoppedBeforeDispatch).collect::<Vec<_>>();
+                            if !stopped.is_empty() {
+                                yield local_batch(stopped);
+                            }
+                        }
+                        yield event;
                         return;
                     }
+                    yield event;
                 }
             }
         }
@@ -205,33 +213,14 @@ fn operation_for_kind(kind: &MutationKind) -> AccountOperation {
 struct PendingRoute {
     /// Targets bound for this account's `Email/set`, in arrival order.
     items: Vec<ObjectId>,
-    /// Outcomes already decided locally (a destination this account cannot
-    /// express). They ride out in the same batch as the wire results so the
-    /// caller still sees exactly one outcome per input target.
-    rejected: Vec<ItemOutcome<MutationSuccess>>,
     /// Input position of the most recent target routed here.
     last_touch: usize,
 }
 
-impl PendingRoute {
-    fn pending(&self) -> usize {
-        self.items.len() + self.rejected.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pending() == 0
-    }
-}
-
 /// Per-owner batching for one bulk mutation stream.
 ///
-/// This stays mutation-specific. Its `last_touch` is an input-count fairness
-/// bound, and each owner carries both wire targets and locally rejected
-/// outcomes. Hydration has no rejection lane and must wake on elapsed
-/// `BatchingPolicy.max_wait` while its input is pending; sharing would turn
-/// this helper into a timer-driven generic queue and change mutation's
-/// batching semantics. Keep the hydration timer local until the policy is
-/// carried through both account paths.
+/// The fairness bound counts incoming targets. Hydration needs its own
+/// elapsed-time batching policy while input is pending.
 ///
 /// Two properties the flat `HashMap` + `Vec<String>` it replaced did not
 /// have, both of which only bite on multi-account (shared-mailbox) input:
@@ -265,40 +254,32 @@ impl RouteBuffers {
     /// Record one routed target and report the owners due for flush now:
     /// this owner if its batch just filled, plus any owner sitting on a
     /// partial batch that has gone `batch_size` inputs without being fed.
-    fn push(
-        &mut self,
-        account_id: String,
-        target: ObjectId,
-        rejection: Option<ItemOutcome<MutationSuccess>>,
-    ) -> Vec<String> {
-        self.seen += 1;
-        let seen = self.seen;
-        let batch_size = self.batch_size;
+    fn push(&mut self, account_id: String, target: ObjectId) -> Vec<String> {
         let order = &mut self.order;
         let route = self.pending.entry(account_id.clone()).or_insert_with(|| {
             order.push(account_id.clone());
             PendingRoute::default()
         });
-        route.last_touch = seen;
-        match rejection {
-            Some(outcome) => route.rejected.push(outcome),
-            None => route.items.push(target),
-        }
-        let full = route.pending() >= batch_size;
+        route.last_touch = self.seen + 1;
+        route.items.push(target);
+        let full = route.items.len() >= self.batch_size;
+        self.advance(full.then_some(account_id))
+    }
 
+    fn advance(&mut self, full: Option<String>) -> Vec<String> {
+        self.seen += 1;
         let mut due: Vec<String> = self
             .order
             .iter()
             .filter(|owner| {
                 self.pending.get(*owner).is_some_and(|route| {
-                    !route.is_empty() && seen.saturating_sub(route.last_touch) >= batch_size
+                    !route.items.is_empty()
+                        && self.seen.saturating_sub(route.last_touch) >= self.batch_size
                 })
             })
             .cloned()
             .collect();
-        if full {
-            due.push(account_id);
-        }
+        due.extend(full);
         due
     }
 
@@ -310,114 +291,98 @@ impl RouteBuffers {
 
     /// Take one owner's pending work, leaving its route in place so the
     /// owner is never re-registered in `order`.
-    fn drain(
-        &mut self,
-        account_id: &str,
-    ) -> Option<(Vec<ObjectId>, Vec<ItemOutcome<MutationSuccess>>)> {
-        let route = self.pending.get_mut(account_id)?;
-        if route.is_empty() {
-            return None;
-        }
-        Some((
-            std::mem::take(&mut route.items),
-            std::mem::take(&mut route.rejected),
-        ))
+    fn drain(&mut self, account_id: &str) -> Vec<ObjectId> {
+        self.pending
+            .get_mut(account_id)
+            .map_or_else(Vec::new, |route| std::mem::take(&mut route.items))
     }
 
-    /// Return every locally decided outcome still buffered, preserving the
-    /// order in which its owner first appeared. A terminal wire failure must
-    /// not erase decisions that needed no wire response.
-    fn drain_rejections(&mut self) -> Vec<ItemOutcome<MutationSuccess>> {
-        let mut rejected = Vec::new();
-        for owner in &self.order {
-            if let Some(route) = self.pending.get_mut(owner) {
-                rejected.append(&mut route.rejected);
-            }
-        }
-        rejected
+    fn stopped(&mut self) -> Vec<BulkMutationOutcome> {
+        self.order
+            .iter()
+            .flat_map(|owner| {
+                std::mem::take(&mut self.pending.get_mut(owner).expect("registered owner").items)
+            })
+            .map(BulkMutationOutcome::StoppedBeforeDispatch)
+            .collect()
     }
+}
+
+fn local_batch(items: Vec<BulkMutationOutcome>) -> SyncEvent<BulkMutationOutcome> {
+    batch_event(items, std::time::Duration::ZERO, 0)
+}
+
+fn batch_event(
+    items: Vec<BulkMutationOutcome>,
+    server_latency: std::time::Duration,
+    bytes_in: u64,
+) -> SyncEvent<BulkMutationOutcome> {
+    SyncEvent::Batch(Batch {
+        items,
+        page_boundary: PageBoundary::Page,
+        server_latency,
+        bytes_in,
+        checkpoint: None,
+    })
 }
 
 fn mutation_stream(
     foreign_mail: Arc<crate::sync::registry::Registry>,
     mut targets: AccountStream<ObjectId>,
+    bulk: BulkDispatch,
     kind: MutationKind,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    let mail = foreign_mail.primary.clone();
-    let limits = mail.limits;
+) -> BulkMutationStream {
+    let limits = foreign_mail.primary.limits;
 
     Box::pin(async_stream::stream! {
         let batch_size = super::capabilities::set_batch_size(limits.max_objects_in_set.get());
         let mut buffers = RouteBuffers::new(batch_size);
 
         loop {
-            let (due, at_end) = match targets.next().await {
-                Some(target) => match foreign_mail.object(&target.0).map(|slot| slot.id_str().to_owned()) {
-                    Some(account_id) => {
-                        let rejection = destination_rejection(&kind, &target);
-                        (buffers.push(account_id, target, rejection), false)
+            let target = tokio::select! {
+                biased;
+                () = bulk.stop.stopped() => None,
+                target = targets.next() => target,
+            };
+            let at_end = target.is_none();
+            let due = if let Some(target) = target {
+                if bulk.stop.is_stopped() {
+                    yield local_batch(vec![BulkMutationOutcome::StoppedBeforeDispatch(target)]);
+                    buffers.remaining()
+                } else if let Some(slot) = foreign_mail.object(&target.0) {
+                    if let Some(outcome) = destination_rejection(&kind, &target) {
+                        yield local_batch(vec![BulkMutationOutcome::Outcome(outcome)]);
+                        buffers.advance(None)
+                    } else {
+                        buffers.push(slot.id_str().to_owned(), target)
                     }
-                    None => {
-                        // No account to batch it with: the local refusal
-                        // leaves at once, ahead of any wire batch.
-                        yield SyncEvent::Batch(Batch {
-                            items: vec![departed_outcome(&kind, target)],
-                            page_boundary: PageBoundary::Page,
-                            server_latency: std::time::Duration::ZERO,
-                            bytes_in: 0,
-                            checkpoint: None,
-                        });
-                        (Vec::new(), false)
-                    }
-                },
-                None => (buffers.remaining(), true),
+                } else {
+                    yield local_batch(vec![BulkMutationOutcome::Outcome(departed_outcome(&kind, target))]);
+                    Vec::new()
+                }
+            } else {
+                buffers.remaining()
             };
 
             for account_id in due {
-                let Some((mut batch, rejected)) = buffers.drain(&account_id) else {
+                let ids = buffers.drain(&account_id);
+                if ids.is_empty() {
                     continue;
-                };
-                let routed_mail = foreign_mail.slot_by_id(&crate::core::id::AccountId::new(&account_id)).expect("buffered account is registered");
-                let started = Instant::now();
-                match apply_batch(routed_mail, &kind, &mut batch)
-                .await
-                {
-                    Ok(Some(mut out)) => {
-                        out.items.extend(rejected);
-                        yield SyncEvent::Batch(out);
-                    }
-                    Ok(None) => {
-                        if !rejected.is_empty() {
-                            yield SyncEvent::Batch(Batch {
-                                items: rejected,
-                                page_boundary: PageBoundary::Page,
-                                server_latency: started.elapsed(),
-                                // Locally rejected before any wire call:
-                                // `apply_batch` returned `None` precisely
-                                // because it had nothing to send.
-                                bytes_in: 0,
-                                checkpoint: None,
-                            });
+                }
+                let owner = foreign_mail.slot_by_id(&crate::core::id::AccountId::new(&account_id)).expect("buffered account is registered");
+                let mut events = apply_batch_stream(owner, &kind, ids, None, &bulk);
+                while let Some(event) = events.next().await {
+                    if matches!(event, SyncEvent::Terminated(_)) {
+                        if bulk.stop.is_stopped() {
+                            let stopped = buffers.stopped();
+                            if !stopped.is_empty() {
+                                yield local_batch(stopped);
+                            }
                         }
-                    }
-                    Err(err) => {
-                        let mut rejected = rejected;
-                        rejected.extend(buffers.drain_rejections());
-                        if !rejected.is_empty() {
-                            yield SyncEvent::Batch(Batch {
-                                items: rejected,
-                                page_boundary: PageBoundary::Page,
-                                server_latency: started.elapsed(),
-                                bytes_in: 0,
-                                checkpoint: None,
-                            });
-                        }
-                        yield super::error::terminated_from_jmap(
-                            err,
-                            super::error::JmapErrorContext::new(operation_for_kind(&kind)),
-                        );
+                        yield event;
                         return;
                     }
+                    yield event;
                 }
             }
 
@@ -494,202 +459,127 @@ fn destination_rejection(
     )))
 }
 
-async fn apply_batch(
-    mail: &MailAccount,
-    kind: &MutationKind,
-    batch: &mut Vec<ObjectId>,
-) -> crate::Result<Option<Batch<ItemOutcome<MutationSuccess>>>> {
-    apply_batch_with_version(mail, kind, batch, None).await
-}
+type BatchStream<'a> =
+    std::pin::Pin<Box<dyn futures::Stream<Item = SyncEvent<BulkMutationOutcome>> + Send + 'a>>;
 
-async fn apply_batch_with_version(
-    mail: &MailAccount,
-    kind: &MutationKind,
-    batch: &mut Vec<ObjectId>,
-    expected: Option<&str>,
-) -> crate::Result<Option<Batch<ItemOutcome<MutationSuccess>>>> {
-    let started = Instant::now();
-    let ids = std::mem::take(batch);
-    if ids.is_empty() {
-        // A route can hold only locally-rejected targets. Probing Email
-        // state for it would spend a round trip to send nothing.
-        return Ok(None);
-    }
-    // Count all eligibility reads and guarded attempts in the batch cost.
-    let (mail, tally) = mail.metered();
-    let mail = &mail;
-    let expected = expected.map(crate::core::id::ObjectState::<crate::email::Email>::new);
-    if reads_eligibility(kind) {
-        let wire_ids: Vec<_> = ids
-            .iter()
-            .map(|id| wire_email_id(id, mail.id_str()))
-            .collect();
-        let operation = operation_for_kind(kind);
-        let mut write = super::mail_set::write_eligible(
-            mail,
-            &wire_ids,
-            operation,
-            expected.as_ref(),
-            None,
-            |ready| build_eligible_email_set(kind, ready, mail.id_str()),
-        )
-        .await;
-        let (mut response, call_error) = match write.response.take() {
-            Some(Ok(response)) => (Some(response), None),
-            Some(Err(error)) => {
-                if !super::error::is_state_mismatch(&error)
-                    && write.targets.iter().all(|(_, eligibility)| {
-                        matches!(eligibility, super::mail_set::Eligibility::Ready(_))
-                    })
-                {
-                    return Err(error);
-                }
-                (
-                    None,
-                    Some(super::error::into_account_error(
-                        error,
-                        super::error::JmapErrorContext::new(operation),
-                    )),
-                )
-            }
-            None => (None, None),
-        };
-        let items = ids
-            .into_iter()
-            .zip(write.targets)
-            .map(|(id, (wire_id, eligibility))| {
-                use super::mail_set::Eligibility;
-                match eligibility {
-                    Eligibility::Skip => {
-                        ItemOutcome::Succeeded(BatchSuccess::new(id, MutationSuccess::Skipped))
-                    }
-                    Eligibility::Refused(error) => {
-                        ItemOutcome::Failed(BatchFailure::new(id, error))
-                    }
-                    Eligibility::Ready(_) => {
-                        if let Some(error) = &call_error {
-                            let error = error
-                                .clone()
-                                .into_builder()
-                                .scope(super::mail_set::message_scope(mail, &wire_id))
-                                .try_build()
-                                .expect("valid message-scoped conflict");
-                            return ItemOutcome::Failed(BatchFailure::new(id, error));
-                        }
-                        let response = response.as_mut().expect("ready target was sent");
-                        let raw = if matches!(kind, MutationKind::Destroy) {
-                            response.destroyed(&wire_id)
-                        } else {
-                            response.updated(&wire_id).map(|_| ())
-                        };
-                        classify_set_response(raw, id, operation)
-                    }
-                }
-            })
-            .collect();
-        return Ok(Some(Batch {
-            items,
-            page_boundary: PageBoundary::Page,
-            server_latency: started.elapsed(),
-            bytes_in: tally.take(),
-            checkpoint: None,
-        }));
-    }
-    let guard = match expected.as_ref() {
-        Some(state) => super::mail_set::Guard::Exact(state),
-        None => super::mail_set::Guard::Unconditional,
-    };
-    let guarded = guard.is_guarded();
-    let mut response = match super::mail_set::execute(mail, guard, || {
-        build_email_set(None, &ids, kind, mail.id_str())
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(error) if guarded && super::error::is_state_mismatch(&error) => {
-            return Ok(Some(state_mismatch_failed_batch(
-                error,
-                kind,
-                ids,
-                started,
-                tally.take(),
-            )));
-        }
-        Err(error) => return Err(error),
-    };
-
-    let operation = operation_for_kind(kind);
-    let mut results = Vec::with_capacity(ids.len());
-    for id in ids {
-        let email_id = EmailId::new(mail.wire(&id.0));
-        let raw = match kind {
-            MutationKind::Destroy => response.destroyed(&email_id),
-            MutationKind::Flags(_) | MutationKind::Move(_) => {
-                response.updated(&email_id).map(|_| ())
-            }
-        };
-        results.push(classify_set_response(raw, id, operation));
-    }
-
-    Ok(Some(Batch {
-        items: results,
-        page_boundary: PageBoundary::Page,
-        server_latency: started.elapsed(),
-        bytes_in: tally.take(),
-        checkpoint: None,
-    }))
-}
-
-/// Build a per-item `Failed(ConcurrencyConflict)` batch for every id in
-/// `ids` from a surviving method-level `stateMismatch`. Each id gets its
-/// own `AccountError` (scoped to that message) routed through
-/// `into_account_error`, which classifies the `stateMismatch` as
-/// `ConcurrencyConflict -> Retry::AfterStateRefresh`. This keeps the bulk
-/// stream alive: a method-level conflict is per-item recoverable, not a
-/// whole-stream terminator.
-fn state_mismatch_failed_batch(
-    err: crate::Error,
-    kind: &MutationKind,
+fn apply_batch_stream<'a>(
+    mail: &'a MailAccount,
+    kind: &'a MutationKind,
     ids: Vec<ObjectId>,
-    started: Instant,
-    bytes_in: u64,
-) -> Batch<ItemOutcome<MutationSuccess>> {
-    let operation = operation_for_kind(kind);
-    let mut results = Vec::with_capacity(ids.len());
-    let mut err = Some(err);
-    for id in ids {
-        // `into_account_error` consumes the error; clone the typed
-        // method error per id so every lane entry carries a full,
-        // correctly-scoped `ConcurrencyConflict` classification.
-        let item_err = match err.take() {
-            Some(e) => e,
-            None => crate::Error::Method(state_mismatch_method_error()),
+    expected: Option<&'a str>,
+    bulk: &'a BulkDispatch,
+) -> BatchStream<'a> {
+    Box::pin(async_stream::stream! {
+        if bulk.stop.is_stopped() {
+            yield local_batch(ids.into_iter().map(BulkMutationOutcome::StoppedBeforeDispatch).collect());
+            return;
+        }
+        let mut started = Instant::now();
+        let (mail, tally) = mail.metered();
+        let mail = &mail;
+        let operation = operation_for_kind(kind);
+        let expected = expected.map(crate::core::id::ObjectState::<crate::email::Email>::new);
+        let wire_ids: Vec<_> = ids.iter().map(|id| wire_email_id(id, mail.id_str())).collect();
+        if reads_eligibility(kind) {
+            let mut writes = super::mail_set::eligible_writes(
+                mail, &wire_ids, operation, expected.as_ref(), None, Some(bulk),
+                |ready| build_eligible_email_set(kind, ready, mail.id_str()),
+            );
+            let mut published = false;
+            while let Some(event) = writes.next().await {
+                let items = match event {
+                    EligibilityEvent::Retry => unreachable!("bulk publishes final decisions across retries"),
+                    EligibilityEvent::Decided(index, decision) => {
+                        let id = ids[index].clone();
+                        let outcome = match decision {
+                            Eligibility::Skip => BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(
+                                BatchSuccess::new(id, MutationSuccess::Skipped),
+                            )),
+                            Eligibility::Refused(error) => BulkMutationOutcome::Outcome(
+                                ItemOutcome::Failed(BatchFailure::new(id, error)),
+                            ),
+                            Eligibility::Stopped => BulkMutationOutcome::StoppedBeforeDispatch(id),
+                            Eligibility::Ready(_) => unreachable!("ready targets await a write"),
+                        };
+                        vec![outcome]
+                    }
+                    EligibilityEvent::Written(indices, response) => match *response {
+                        Ok(mut response) => indices.into_iter().map(|index| {
+                            let raw = set_answer(&mut response, kind, &wire_ids[index]);
+                            BulkMutationOutcome::Outcome(classify_set_response(raw, ids[index].clone(), operation))
+                        }).collect(),
+                        Err(error) => {
+                            if !published && !super::error::is_state_mismatch(&error) {
+                                yield super::error::terminated_from_jmap(
+                                    error, super::error::JmapErrorContext::new(operation),
+                                );
+                                return;
+                            }
+                            let error = super::error::into_account_error(
+                                error, super::error::JmapErrorContext::new(operation),
+                            );
+                            indices.into_iter().map(|index| {
+                                scoped_write_failure(error.clone(), ids[index].clone())
+                            }).collect()
+                        }
+                    },
+                };
+                published = true;
+                yield batch_event(items, started.elapsed(), tally.take());
+                started = Instant::now();
+            }
+            return;
+        }
+
+        let guard = match expected.as_ref() {
+            Some(state) => super::mail_set::Guard::Exact(state),
+            None => super::mail_set::Guard::Unconditional,
         };
-        let account_error = super::error::into_account_error(
-            item_err,
-            super::error::JmapErrorContext::new(operation).with_scope(ErrorScope::Message {
-                id: (id.0.clone()).into(),
-            }),
-        );
-        results.push(ItemOutcome::Failed(BatchFailure::new(
-            id.clone(),
-            account_error,
-        )));
-    }
-    Batch {
-        items: results,
-        page_boundary: PageBoundary::Page,
-        server_latency: started.elapsed(),
-        bytes_in,
-        checkpoint: None,
+        let response = super::mail_set::execute_guarded(mail, guard, Some(bulk), || {
+            build_email_set(None, &ids, kind, mail.id_str())
+        }).await;
+        let items = match response {
+            Some(Ok(mut response)) => ids.into_iter().zip(wire_ids).map(|(id, wire_id)| {
+                let raw = set_answer(&mut response, kind, &wire_id);
+                BulkMutationOutcome::Outcome(classify_set_response(raw, id, operation))
+            }).collect(),
+            Some(Err(error)) if guard.is_guarded() && super::error::is_state_mismatch(&error) => {
+                let error = super::error::into_account_error(
+                    error, super::error::JmapErrorContext::new(operation),
+                );
+                ids.into_iter().map(|id| scoped_write_failure(error.clone(), id)).collect()
+            }
+            Some(Err(error)) => {
+                yield super::error::terminated_from_jmap(
+                    error, super::error::JmapErrorContext::new(operation),
+                );
+                return;
+            }
+            None => ids.into_iter().map(BulkMutationOutcome::StoppedBeforeDispatch).collect(),
+        };
+        yield batch_event(items, started.elapsed(), tally.take());
+    })
+}
+
+fn set_answer(
+    response: &mut crate::core::set::SetResponse<crate::email::Email>,
+    kind: &MutationKind,
+    id: &EmailId,
+) -> crate::Result<()> {
+    if matches!(kind, MutationKind::Destroy) {
+        response.destroyed(id)
+    } else {
+        response.updated(id).map(|_| ())
     }
 }
 
-/// A synthetic `stateMismatch` method error for the second-and-later ids
-/// in a conflicted batch (the wire error is consumed by the first id).
-fn state_mismatch_method_error() -> crate::core::error::MethodError {
-    serde_json::from_str(r#"{"type":"stateMismatch"}"#)
-        .expect("stateMismatch is a valid MethodError shape")
+fn scoped_write_failure(error: bifrost_types::AccountError, id: ObjectId) -> BulkMutationOutcome {
+    let error = error
+        .into_builder()
+        .scope(ErrorScope::Message { id: id.clone() })
+        .try_build()
+        .expect("valid message-scoped write failure");
+    BulkMutationOutcome::Outcome(ItemOutcome::Failed(BatchFailure::new(id, error)))
 }
 
 fn build_email_set(
@@ -806,9 +696,53 @@ fn apply_flags(
 
 #[cfg(test)]
 mod tests {
+    fn test_bulk() -> BulkDispatch {
+        BulkDispatch::new(bifrost_types::BulkStop::default(), Arc::default())
+    }
+
+    async fn apply_batch(
+        mail: &MailAccount,
+        kind: &MutationKind,
+        ids: Vec<ObjectId>,
+    ) -> Result<Batch<ItemOutcome<MutationSuccess>>, bifrost_types::AccountError> {
+        apply_batch_with_version(mail, kind, ids, None).await
+    }
+
+    async fn apply_batch_with_version(
+        mail: &MailAccount,
+        kind: &MutationKind,
+        ids: Vec<ObjectId>,
+        expected: Option<&str>,
+    ) -> Result<Batch<ItemOutcome<MutationSuccess>>, bifrost_types::AccountError> {
+        let bulk = test_bulk();
+        let mut stream = apply_batch_stream(mail, kind, ids, expected, &bulk);
+        let mut all = Batch {
+            items: Vec::new(),
+            page_boundary: PageBoundary::Page,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        };
+        while let Some(event) = stream.next().await {
+            match event {
+                SyncEvent::Batch(batch) => {
+                    all.bytes_in += batch.bytes_in;
+                    all.items
+                        .extend(batch.items.into_iter().map(|outcome| match outcome {
+                            BulkMutationOutcome::Outcome(item) => item,
+                            other => panic!("unexpected {other:?}"),
+                        }));
+                }
+                SyncEvent::Terminated(error) => return Err(error),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        Ok(all)
+    }
+
     use super::*;
     use crate::sync::capabilities::ObjectLimits;
-    use bifrost_types::{AccountErrorKind, RecoveryClass, RetryDisposition};
+    use bifrost_types::{AccountErrorKind, RecoveryClass};
     use futures::StreamExt;
     use std::sync::Mutex as StdMutex;
 
@@ -1107,6 +1041,33 @@ mod tests {
         assert!(matches!(sibling.output, MutationSuccess::Applied));
     }
 
+    fn assert_bulk_held_and_applied(
+        events: &[SyncEvent<BulkMutationOutcome>],
+        operation: AccountOperation,
+    ) {
+        let [
+            SyncEvent::Batch(first),
+            SyncEvent::Batch(second),
+            SyncEvent::Done(None),
+        ] = events
+        else {
+            panic!("{events:?}");
+        };
+        let [BulkMutationOutcome::Outcome(ItemOutcome::Failed(held))] = first.items.as_slice()
+        else {
+            panic!("{first:?}");
+        };
+        let [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(sibling))] =
+            second.items.as_slice()
+        else {
+            panic!("{second:?}");
+        };
+        assert_eq!(held.error.kind(), &AccountErrorKind::Unsupported(operation));
+        assert_eq!(held.item, ObjectId(pq("held")));
+        assert_eq!(sibling.item, ObjectId(pq("sibling")));
+        assert!(matches!(sibling.output, MutationSuccess::Applied));
+    }
+
     async fn check_held_bulk(kind: MutationKind, versioned: bool) {
         let transport = HeldMutationTransport::default();
         let registry = held_registry(transport.clone());
@@ -1124,13 +1085,19 @@ mod tests {
                         )),
                     }
                 }))),
+                test_bulk(),
                 kind.clone(),
             )
         } else {
-            mutation_stream(registry, Box::pin(futures::stream::iter(ids)), kind.clone())
+            mutation_stream(
+                registry,
+                Box::pin(futures::stream::iter(ids)),
+                test_bulk(),
+                kind.clone(),
+            )
         };
         let events = stream.collect::<Vec<_>>().await;
-        assert_held_and_applied(&events, operation_for_kind(&kind));
+        assert_bulk_held_and_applied(&events, operation_for_kind(&kind));
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -1193,11 +1160,12 @@ mod tests {
             Box::pin(futures::stream::iter(
                 ["held", "sibling"].map(|id| ObjectId(pq(id))),
             )),
+            test_bulk(),
             MutationKind::Destroy,
         )
         .collect::<Vec<_>>()
         .await;
-        assert_held_and_applied(&events, AccountOperation::BulkDestroy);
+        assert_bulk_held_and_applied(&events, AccountOperation::BulkDestroy);
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 4);
         assert_eq!(
@@ -1207,6 +1175,199 @@ mod tests {
         assert_eq!(calls[2][0], "Email/get");
         assert_eq!(calls[3][1]["ifInState"], "fresh");
         assert_eq!(calls[3][1]["destroy"], serde_json::json!(["sibling"]));
+    }
+
+    #[tokio::test]
+    async fn bulk_stop_flushes_a_route_waiting_on_input_without_dispatching() {
+        let transport = HeldMutationTransport::default();
+        let bulk = test_bulk();
+        let stop = bulk.stop.clone();
+        let id = ObjectId(pq("sibling"));
+        let input = futures::stream::iter([id.clone()]).chain(futures::stream::pending());
+        let mut stream = mutation_stream(
+            held_registry(transport.clone()),
+            Box::pin(input),
+            bulk,
+            MutationKind::Destroy,
+        );
+        assert!(futures::poll!(stream.next()).is_pending());
+        stop.stop();
+        let std::task::Poll::Ready(Some(event)) = futures::poll!(stream.next()) else {
+            panic!("stop must wake the buffered route");
+        };
+        let mut events = vec![event];
+        events.extend(stream.collect::<Vec<_>>().await);
+        assert_stopped_bulk(&events, &id);
+        assert!(transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bulk_stop_fences_a_partial_ready_chunk() {
+        let transport = HeldMutationTransport::default();
+        let bulk = test_bulk();
+        let stop = bulk.stop.clone();
+        let id = ObjectId(pq("sibling"));
+        let input = futures::stream::iter([bifrost_types::MailMutationTarget {
+            id: id.clone(),
+            expected_version: None,
+        }])
+        .chain(futures::stream::poll_fn(move |_| {
+            stop.stop();
+            std::task::Poll::Pending
+        }));
+        let events = versioned_stream(
+            held_registry(transport.clone()),
+            Box::pin(input),
+            bulk,
+            MutationKind::Destroy,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_stopped_bulk(&events, &id);
+        assert!(transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bulk_stop_after_a_decided_eligibility_verdict_blocks_the_write() {
+        let transport = HeldMutationTransport::default();
+        let bulk = test_bulk();
+        let stop = bulk.stop.clone();
+        let mut stream = mutation_stream(
+            held_registry(transport.clone()),
+            Box::pin(futures::stream::iter(
+                ["held", "sibling"].map(|id| ObjectId(pq(id))),
+            )),
+            bulk,
+            MutationKind::Destroy,
+        );
+        let Some(SyncEvent::Batch(batch)) = stream.next().await else {
+            panic!("expected the held target's refusal");
+        };
+        assert!(matches!(batch.items.as_slice(),
+            [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))]
+                if failure.item == ObjectId(pq("held"))));
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        stop.stop();
+        let events = stream.collect::<Vec<_>>().await;
+        assert_stopped_bulk(&events, &ObjectId(pq("sibling")));
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_close_fences_another_group_after_a_committed_verdict() {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let (primary, foreign) = mutation_accounts(SuccessfulSetTransport {
+            requests: Arc::clone(&calls),
+        });
+        let registry = Arc::new(crate::sync::registry::Registry::from_test_states(
+            primary,
+            foreign,
+            ObjectLimits {
+                max_objects_in_get: std::num::NonZeroUsize::new(10).unwrap(),
+                max_objects_in_set: std::num::NonZeroUsize::new(10).unwrap(),
+            },
+            crate::sync::state_cache::seeded(HashMap::new()),
+        ));
+        let sibling = ObjectId(super::super::foreign::encode_object("shared", "m2"));
+        let input =
+            [ObjectId(pq("m1")), sibling.clone()].map(|id| bifrost_types::MailMutationTarget {
+                id,
+                expected_version: None,
+            });
+        let gate = Arc::new(bifrost_types::BulkAdmissionGate::new());
+        let mut stream = versioned_stream(
+            registry,
+            Box::pin(futures::stream::iter(input)),
+            BulkDispatch::new(bifrost_types::BulkStop::default(), Arc::clone(&gate)),
+            MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
+        );
+        let Some(SyncEvent::Batch(batch)) = stream.next().await else {
+            panic!("expected the first group's committed verdict");
+        };
+        assert!(matches!(batch.items.as_slice(),
+            [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))]
+                if success.item == ObjectId(pq("m1")) && matches!(success.output, MutationSuccess::Applied)));
+        gate.close();
+        let events = stream.collect::<Vec<_>>().await;
+        assert_stopped_bulk(&events, &sibling);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_close_keeps_the_inflight_reply_and_releases_a_transport_waiter() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = crate::test_wire::async_server({
+            let release = Arc::clone(&release);
+            move |request| {
+                let release = Arc::clone(&release);
+                async move {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+                    assert_eq!(body["methodCalls"][0][0], "Email/set");
+                    assert!(body["methodCalls"][0][1]["update"]["m2"].is_null());
+                    release.notified().await;
+                    crate::test_wire::ok(bytes::Bytes::from_static(
+                        br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"initial","newState":"next","updated":{"m1":null}},"s0"]]}"#,
+                    ))
+                }
+            }
+        });
+        let transport = crate::test_wire::transport(&server);
+        let (primary, foreign) = mutation_accounts(transport);
+        primary.client().transport().set_api_concurrency(1);
+        let registry = Arc::new(crate::sync::registry::Registry::from_test_states(
+            primary,
+            foreign,
+            ObjectLimits {
+                max_objects_in_get: std::num::NonZeroUsize::MIN,
+                max_objects_in_set: std::num::NonZeroUsize::MIN,
+            },
+            crate::sync::state_cache::seeded(HashMap::new()),
+        ));
+        let gate = Arc::new(bifrost_types::BulkAdmissionGate::new());
+        let submit = |id| {
+            mutation_stream(
+                Arc::clone(&registry),
+                Box::pin(futures::stream::iter([ObjectId(pq(id))])),
+                BulkDispatch::new(bifrost_types::BulkStop::default(), Arc::clone(&gate)),
+                MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
+            )
+        };
+        let mut active = submit("m1");
+        let mut waiting = submit("m2");
+        assert!(futures::poll!(active.next()).is_pending());
+        assert_eq!(server.requests().len(), 1);
+        assert!(futures::poll!(waiting.next()).is_pending());
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "the second request is waiting for capacity"
+        );
+
+        gate.close();
+        let std::task::Poll::Ready(Some(event)) = futures::poll!(waiting.next()) else {
+            panic!("close must release the request waiting for transport");
+        };
+        let mut events = vec![event];
+        events.extend(waiting.collect::<Vec<_>>().await);
+        assert_stopped_bulk(&events, &ObjectId(pq("m2")));
+        release.notify_one();
+        let events = active.collect::<Vec<_>>().await;
+        assert!(
+            matches!(events.as_slice(), [SyncEvent::Batch(batch), SyncEvent::Done(None)]
+            if matches!(batch.items.as_slice(), [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))]
+                if success.item == ObjectId(pq("m1")) && matches!(success.output, MutationSuccess::Applied)))
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    fn assert_stopped_bulk(events: &[SyncEvent<BulkMutationOutcome>], id: &ObjectId) {
+        assert!(
+            matches!(events,
+            [SyncEvent::Batch(batch), SyncEvent::Done(None)]
+            if matches!(batch.items.as_slice(), [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == id)),
+            "{events:?}"
+        );
     }
 
     fn submission_lookup_reply(total: usize, list: serde_json::Value, vanished: bool) -> String {
@@ -1296,8 +1457,8 @@ mod tests {
                 .collect(),
         );
         let (mail, _) = mutation_accounts_with_submission(transport, true);
-        let mut ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
-        let outcome = apply_batch(&mail, &kind, &mut ids).await.unwrap().unwrap();
+        let ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
+        let outcome = apply_batch(&mail, &kind, ids).await.unwrap();
         if flags {
             assert!(outcome.items.iter().all(|item| matches!(item,
                 ItemOutcome::Succeeded(success) if matches!(success.output, MutationSuccess::Applied))));
@@ -1435,10 +1596,9 @@ mod tests {
                 .collect(),
         );
         let (mail, _) = mutation_accounts_with_submission(transport, true);
-        let mut ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
-        let outcome = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+        let ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
+        let outcome = apply_batch(&mail, &MutationKind::Destroy, ids)
             .await
-            .unwrap()
             .unwrap();
         assert_held_and_applied(
             &[SyncEvent::Batch(outcome), SyncEvent::Done(None)],
@@ -1492,12 +1652,11 @@ mod tests {
             canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"read","newState":"next","destroyed":["ready"]},"s0"]]}"#),
         ]);
         let (mail, _) = mutation_accounts(transport);
-        let mut ids = ["unreadable", "silent", "gone", "ready"]
+        let ids = ["unreadable", "silent", "gone", "ready"]
             .map(|id| ObjectId(pq(id)))
             .to_vec();
-        let result = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+        let result = apply_batch(&mail, &MutationKind::Destroy, ids)
             .await
-            .unwrap()
             .unwrap();
         let [
             ItemOutcome::Failed(unreadable),
@@ -1546,10 +1705,9 @@ mod tests {
         );
         let (mut mail, _) = mutation_accounts(transport);
         mail.limits.max_objects_in_get = std::num::NonZeroUsize::MIN;
-        let mut ids = ["m1", "m2"].map(|id| ObjectId(pq(id))).to_vec();
-        let result = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+        let ids = ["m1", "m2"].map(|id| ObjectId(pq(id))).to_vec();
+        let result = apply_batch(&mail, &MutationKind::Destroy, ids)
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(result.items.len(), 2);
         for item in result.items {
@@ -1673,6 +1831,7 @@ mod tests {
                         id: ObjectId(id),
                         expected_version: Some(version),
                     }])),
+                    test_bulk(),
                     kind.clone(),
                 )
                 .collect::<Vec<_>>()
@@ -1680,7 +1839,9 @@ mod tests {
                 let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
                     panic!("{events:?}");
                 };
-                let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+                let [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))] =
+                    batch.items.as_slice()
+                else {
                     panic!("{batch:?}");
                 };
                 assert_eq!(
@@ -1725,25 +1886,32 @@ mod tests {
                             )),
                         }
                     }))),
+                    test_bulk(),
                     kind.clone(),
                 )
                 .collect::<Vec<_>>()
                 .await;
-                let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
-                    panic!("{events:?}");
-                };
-                assert_eq!(batch.items.len(), 2);
-                for item in &batch.items {
-                    if accept {
-                        assert!(matches!(item, ItemOutcome::Succeeded(_)));
-                    } else {
-                        let ItemOutcome::Failed(failure) = item else {
-                            panic!("{item:?}")
-                        };
-                        assert_eq!(
-                            *failure.error.kind(),
-                            bifrost_types::AccountErrorKind::ConcurrencyConflict
-                        );
+                assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
+                let items = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SyncEvent::Batch(batch) => Some(&batch.items),
+                        SyncEvent::Done(_) => None,
+                        other => panic!("{other:?}"),
+                    })
+                    .flatten()
+                    .collect::<Vec<_>>();
+                assert_eq!(items.len(), 2);
+                for item in items {
+                    match item {
+                        BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(_)) if accept => {}
+                        BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure)) if !accept => {
+                            assert_eq!(
+                                *failure.error.kind(),
+                                AccountErrorKind::ConcurrencyConflict
+                            );
+                        }
+                        other => panic!("{other:?}"),
                     }
                 }
                 let calls = requests.lock().unwrap();
@@ -1798,6 +1966,7 @@ mod tests {
                         "caller-old",
                     )),
                 }])),
+                test_bulk(),
                 kind,
             )
             .collect::<Vec<_>>()
@@ -1805,7 +1974,9 @@ mod tests {
             let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
                 panic!("{events:?}");
             };
-            let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+            let [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))] =
+                batch.items.as_slice()
+            else {
                 panic!("{batch:?}");
             };
             assert_eq!(
@@ -1844,6 +2015,7 @@ mod tests {
                 states,
             )),
             input,
+            test_bulk(),
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
         )
         .collect::<Vec<_>>()
@@ -1897,6 +2069,7 @@ mod tests {
                     crate::sync::state_cache::seeded(HashMap::new()),
                 )),
                 input,
+                test_bulk(),
                 op,
             )
             .collect::<Vec<_>>()
@@ -1940,6 +2113,7 @@ mod tests {
                     crate::sync::state_cache::seeded(HashMap::new()),
                 )),
                 input,
+                test_bulk(),
                 kind,
             )
             .collect::<Vec<_>>()
@@ -1954,7 +2128,7 @@ mod tests {
                 .collect();
             assert_eq!(outcomes.len(), 2, "{events:?}");
             for outcome in outcomes {
-                let ItemOutcome::Failed(failure) = outcome else {
+                let BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure)) = outcome else {
                     panic!("an unroutable target is refused, never skipped: {outcome:?}");
                 };
                 assert_eq!(
@@ -1989,6 +2163,7 @@ mod tests {
                 id: ObjectId(pq("m1")),
                 expected_version: None,
             }])),
+            test_bulk(),
             MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
         )
         .collect::<Vec<_>>()
@@ -1998,7 +2173,7 @@ mod tests {
         };
         assert!(matches!(
             batch.items.as_slice(),
-            [ItemOutcome::Succeeded(_)]
+            [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(_))]
         ));
         let calls = requests.lock().unwrap();
         assert_eq!(
@@ -2116,36 +2291,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn surviving_state_mismatch_routes_to_per_item_failed_concurrency_conflict() {
-        // A second method-level `stateMismatch` must NOT terminate the
-        // bulk stream; every id is emitted on the per-item `Failed` lane
-        // classified `ConcurrencyConflict -> Retry::AfterStateRefresh`.
-        let err = crate::Error::Method(state_mismatch_method_error());
-        let ids = vec![ObjectId("m1".into()), ObjectId("m2".into())];
-        let batch =
-            state_mismatch_failed_batch(err, &MutationKind::Destroy, ids, Instant::now(), 0);
-
-        assert_eq!(batch.items.len(), 2);
-        for (idx, item) in batch.items.iter().enumerate() {
-            match item {
-                ItemOutcome::Failed(failure) => {
-                    assert_eq!(failure.error.kind(), &AccountErrorKind::ConcurrencyConflict);
-                    match failure.error.recovery() {
-                        RecoveryClass::Retry(advice) => {
-                            assert_eq!(advice.disposition, RetryDisposition::AfterStateRefresh);
-                        }
-                        other => panic!("expected Retry::AfterStateRefresh, got {other:?}"),
-                    }
-                    // Each lane entry is scoped to its own message id.
-                    let expected = if idx == 0 { "m1" } else { "m2" };
-                    assert_eq!(failure.item.0, expected);
-                }
-                other => panic!("expected Failed, got {other:?}"),
-            }
-        }
-    }
-
     /// Route membership is per OWNER, not per input target. Draining used
     /// to remove the map entry, so the next target for the same owner
     /// re-registered it and appended another `String`; at
@@ -2155,9 +2300,9 @@ mod tests {
     fn a_repeatedly_drained_route_is_registered_exactly_once() {
         let mut buffers = RouteBuffers::new(1);
         for n in 0..64 {
-            let due = buffers.push("acct-9".to_string(), ObjectId(format!("m{n}")), None);
+            let due = buffers.push("acct-9".to_string(), ObjectId(format!("m{n}")));
             assert_eq!(due, vec!["acct-9".to_string()]);
-            assert!(buffers.drain("acct-9").is_some());
+            assert!(!buffers.drain("acct-9").is_empty());
         }
         assert_eq!(buffers.remaining(), vec!["acct-9".to_string()]);
     }
@@ -2171,13 +2316,13 @@ mod tests {
         let mut buffers = RouteBuffers::new(4);
         assert!(
             buffers
-                .push("quiet".to_string(), ObjectId("q1".to_string()), None)
+                .push("quiet".to_string(), ObjectId("q1".to_string()))
                 .is_empty()
         );
         for n in 0..3 {
             assert!(
                 buffers
-                    .push("busy".to_string(), ObjectId(format!("b{n}")), None)
+                    .push("busy".to_string(), ObjectId(format!("b{n}")))
                     .is_empty(),
                 "nothing is due while both routes are short and freshly fed"
             );
@@ -2185,12 +2330,21 @@ mod tests {
 
         // The fourth `busy` target both fills that route and ages `quiet`
         // by a full batch worth of input.
-        let due = buffers.push("busy".to_string(), ObjectId("b3".to_string()), None);
+        let due = buffers.push("busy".to_string(), ObjectId("b3".to_string()));
         assert_eq!(due, vec!["quiet".to_string(), "busy".to_string()]);
-        assert_eq!(
-            buffers.drain("quiet").expect("quiet route").0,
-            vec![ObjectId("q1".to_string())]
+        assert_eq!(buffers.drain("quiet"), vec![ObjectId("q1".to_string())]);
+    }
+
+    #[test]
+    fn a_short_route_ages_while_other_targets_are_rejected() {
+        let mut buffers = RouteBuffers::new(2);
+        assert!(
+            buffers
+                .push("owner".to_owned(), ObjectId("m1".to_owned()))
+                .is_empty()
         );
+        assert!(buffers.advance(None).is_empty());
+        assert_eq!(buffers.advance(None), vec!["owner".to_owned()]);
     }
 
     /// An emptied route is never re-flushed by the idle sweep, and the
@@ -2198,38 +2352,11 @@ mod tests {
     #[test]
     fn an_emptied_route_is_not_flushed_again() {
         let mut buffers = RouteBuffers::new(1);
-        buffers.push("acct-9".to_string(), ObjectId("m1".to_string()), None);
-        assert!(buffers.drain("acct-9").is_some());
-        let due = buffers.push("primary".to_string(), ObjectId("m2".to_string()), None);
+        buffers.push("acct-9".to_string(), ObjectId("m1".to_string()));
+        assert!(!buffers.drain("acct-9").is_empty());
+        let due = buffers.push("primary".to_string(), ObjectId("m2".to_string()));
         assert_eq!(due, vec!["primary".to_string()]);
-        assert!(buffers.drain("acct-9").is_none());
-    }
-
-    /// A locally-rejected target still occupies a slot in its owner's
-    /// batch, so a stream of nothing but rejections cannot accumulate
-    /// without bound waiting for a wire flush that never comes.
-    #[test]
-    fn a_rejected_target_counts_toward_its_owners_batch() {
-        let rejected = ItemOutcome::Failed(BatchFailure::new(
-            bifrost_types::ObjectId("m1".to_string()),
-            super::super::error::cross_account_destination(
-                AccountOperation::BulkMove,
-                "m1",
-                None,
-                "acct-9\u{1f}mbx",
-                Some("acct-9"),
-            ),
-        ));
-        let mut buffers = RouteBuffers::new(1);
-        let due = buffers.push(
-            "primary".to_string(),
-            ObjectId("m1".to_string()),
-            Some(rejected),
-        );
-        assert_eq!(due, vec!["primary".to_string()]);
-        let (wire, rejected) = buffers.drain("primary").expect("primary route");
-        assert!(wire.is_empty(), "a rejected target never reaches the wire");
-        assert_eq!(rejected.len(), 1);
+        assert!(buffers.drain("acct-9").is_empty());
     }
 
     #[tokio::test]
@@ -2258,6 +2385,7 @@ mod tests {
                 states,
             )),
             input,
+            test_bulk(),
             MutationKind::Move(MailboxId::new(pq("primary-inbox"))),
         )
         .collect::<Vec<_>>()
@@ -2268,47 +2396,11 @@ mod tests {
             panic!("locally decided outcomes precede stream termination");
         };
         assert_eq!(batch.items.len(), 1);
-        let ItemOutcome::Failed(failure) = &batch.items[0] else {
+        let BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure)) = &batch.items[0] else {
             panic!("the cross-account destination is a local failure");
         };
         assert_eq!(failure.item.0.as_str(), foreign_id.0.as_str());
         assert!(matches!(&events[1], SyncEvent::Terminated(_)));
-    }
-
-    #[test]
-    fn draining_rejections_preserves_owner_order_and_wire_targets() {
-        let mut buffers = RouteBuffers::new(10);
-        let destination = MutationKind::Move(MailboxId::new(pq("primary-inbox")));
-        for (owner, native) in [("z-owner", "m1"), ("a-owner", "m2"), ("z-owner", "m3")] {
-            let target = ObjectId(super::super::foreign::encode_object(owner, native));
-            let rejection = destination_rejection(&destination, &target);
-            assert!(rejection.is_some());
-            buffers.push(owner.to_string(), target, rejection);
-        }
-        let wire = ObjectId("wire-target".to_string());
-        buffers.push("z-owner".to_string(), wire.clone(), None);
-
-        let rejected = buffers.drain_rejections();
-        let ids: Vec<&str> = rejected
-            .iter()
-            .map(|outcome| {
-                let ItemOutcome::Failed(failure) = outcome else {
-                    panic!("expected local rejection");
-                };
-                failure.item.0.as_str()
-            })
-            .collect();
-        let expected = [
-            super::super::foreign::encode_object("z-owner", "m1"),
-            super::super::foreign::encode_object("z-owner", "m3"),
-            super::super::foreign::encode_object("a-owner", "m2"),
-        ];
-        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
-        assert!(buffers.drain_rejections().is_empty());
-        let (items, rejected) = buffers.drain("z-owner").expect("wire target remains");
-        assert_eq!(items, vec![wire]);
-        assert!(rejected.is_empty());
-        assert!(buffers.drain("a-owner").is_none());
     }
 
     /// The owner comparison behind the wire-level rejection, enumerated.
@@ -2431,15 +2523,12 @@ mod tests {
             let result = apply_batch_with_version(
                 &mail,
                 &MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
-                &mut vec![ObjectId("m1".into())],
+                vec![ObjectId("m1".into())],
                 Some("caller-old"),
             )
             .await;
             if ambiguous {
-                let error = super::super::error::into_account_error(
-                    result.err().unwrap(),
-                    super::super::error::JmapErrorContext::new(AccountOperation::UpdateFlags),
-                );
+                let error = result.err().unwrap();
                 assert_eq!(
                     error.kind(),
                     &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::PartialResponse)
@@ -2449,10 +2538,16 @@ mod tests {
                 );
                 assert_eq!(script.remaining(), 1);
             } else {
-                let batch = result.unwrap().unwrap();
-                assert!(
-                    matches!(&batch.items[0], ItemOutcome::Failed(f) if f.error.kind() == &AccountErrorKind::ConcurrencyConflict)
-                );
+                let batch = result.unwrap();
+                let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+                    panic!("{batch:?}");
+                };
+                assert_eq!(failure.error.kind(), &AccountErrorKind::ConcurrencyConflict);
+                assert!(matches!(
+                    failure.error.recovery(),
+                    RecoveryClass::Retry(advice)
+                        if advice.disposition == bifrost_types::RetryDisposition::AfterStateRefresh
+                ));
             }
             assert_eq!(script.requests().len(), 1);
             let requests = script.requests();
@@ -2469,11 +2564,10 @@ mod tests {
         let batch = apply_batch_with_version(
             &mail,
             &MutationKind::Flags(FlagOp::Add(flags(&["$seen"]))),
-            &mut vec![ObjectId("m1".into())],
+            vec![ObjectId("m1".into())],
             Some("caller-old"),
         )
         .await
-        .unwrap()
         .unwrap();
         assert!(
             matches!(&batch.items[0], ItemOutcome::Failed(f) if matches!(f.error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget]))

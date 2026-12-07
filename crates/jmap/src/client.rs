@@ -1526,6 +1526,14 @@ impl Client {
         &self,
         request: &request::Request<'_, C>,
     ) -> crate::Result<response::Response> {
+        self.send_request_guarded(request, None).await
+    }
+
+    pub(crate) async fn send_request_guarded<C: crate::core::capability::Capability>(
+        &self,
+        request: &request::Request<'_, C>,
+        guard: Option<request::DispatchGuard>,
+    ) -> crate::Result<response::Response> {
         let body = serde_json::to_vec(request).map_err(crate::Error::RequestEncode)?;
         // Enforce the advertised bound before transport, using the same session
         // snapshot that supplied the request's API URL and call limit.
@@ -1548,6 +1556,7 @@ impl Client {
                 request.session_state().api_url(),
                 body,
                 request.replay_policy(),
+                guard,
             )
             .await
             .map_err(crate::Error::from)?;
