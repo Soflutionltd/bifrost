@@ -26,7 +26,13 @@ async fn call_on_slot<T>(
     async {
         let result = interactive(|| call(incarnation)).await;
         if let Some(error) = result.as_ref().err().cloned() {
-            dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
+            dispatch_direct_error(
+                &slot.reopen_tx,
+                &slot.shutdown,
+                &slot.cursors,
+                generation,
+                &error,
+            );
         }
         result.map_err(Error::Account)
     }
@@ -156,13 +162,20 @@ impl SyncEngine {
             if let Some(slot) = slot.upgrade() {
                 match &event {
                     SyncEvent::Terminated(error) => {
-                        dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, error);
+                        dispatch_direct_error(
+                            &slot.reopen_tx,
+                            &slot.shutdown,
+                            &slot.cursors,
+                            generation,
+                            error,
+                        );
                     }
                     SyncEvent::Batch(batch) => {
                         for error in batch.items.iter().filter_map(item_error) {
                             dispatch_direct_error(
                                 &slot.reopen_tx,
                                 &slot.shutdown,
+                                &slot.cursors,
                                 generation,
                                 error,
                             );
@@ -461,7 +474,13 @@ impl SyncEngine {
             async move {
                 let result = future.await;
                 if let (Some(error), Some(slot)) = (result.as_ref().err(), slot.upgrade()) {
-                    dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, error);
+                    dispatch_direct_error(
+                        &slot.reopen_tx,
+                        &slot.shutdown,
+                        &slot.cursors,
+                        generation,
+                        error,
+                    );
                 }
                 result
             }
@@ -1401,6 +1420,7 @@ impl SyncEngine {
 fn dispatch_direct_error(
     requests: &mpsc::Sender<SupervisorRequest>,
     shutdown: &CancellationToken,
+    cursors: &crate::cursor::CursorRegistry,
     generation: crate::types::AccountGeneration,
     error: &AccountError,
 ) {
@@ -1408,10 +1428,11 @@ fn dispatch_direct_error(
         let request = ReopenRequest::Recovery {
             scope: Some(scope.clone()),
             error: error.clone(),
-            stamp: Stamp::Incarnation(generation),
+            stamp: Stamp::at_receipt(generation, cursors, Some(scope), error),
         };
         if !shutdown.is_cancelled() {
             // Opening mail must return its error even when recovery is busy.
+            // A folder that restarted while this advice queued keeps its cursor.
             // Advice is best-effort: the sync lane observes the same stale
             // scope and requests recovery if this bounded channel is full.
             let _ = requests.try_send(request.into());
@@ -1424,7 +1445,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn direct_restart_advice_carries_the_failing_incarnation() {
+    async fn restored_scope_direct_restart_advice_carries_the_cursor_seen_on_receipt() {
         let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
         let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
             bifrost_types::StateCause::CursorInvalid {
@@ -1436,7 +1457,12 @@ mod tests {
         let generation = crate::types::Incarnation::initial_generation();
         let (tx, mut rx) = mpsc::channel(1);
         let shutdown = CancellationToken::new();
-        dispatch_direct_error(&tx, &shutdown, generation, &error);
+        let cursors = crate::cursor::CursorRegistry::new();
+        assert!(cursors.put(crate::test_common::cursor_for(&scope, b"old")));
+        let received = Stamp::at_receipt(generation, &cursors, Some(&scope), &error);
+        dispatch_direct_error(&tx, &shutdown, &cursors, generation, &error);
+        cursors.delete(&scope);
+        assert!(cursors.put(crate::test_common::cursor_for(&scope, b"new")));
         let request = rx.try_recv().expect("immediate scope recovery");
         let SupervisorRequest::Worker(ReopenRequest::Recovery {
             scope: found,
@@ -1446,11 +1472,16 @@ mod tests {
         else {
             panic!("scope recovery request");
         };
-        assert_eq!(found, Some(scope));
-        assert_eq!(stamp, Stamp::Incarnation(generation));
+        assert_eq!(found.as_ref(), Some(&scope));
+        assert!(matches!(stamp, Stamp::Scope { .. }));
+        assert_eq!(stamp, received);
+        assert_ne!(
+            stamp,
+            Stamp::at_receipt(generation, &cursors, Some(&scope), &error)
+        );
         assert_eq!(found_error.recovery(), error.recovery());
         shutdown.cancel();
-        dispatch_direct_error(&tx, &shutdown, generation, &error);
+        dispatch_direct_error(&tx, &shutdown, &cursors, generation, &error);
         assert!(rx.try_recv().is_err(), "detach cancels advice delivery");
     }
 
@@ -1469,7 +1500,8 @@ mod tests {
         tx.try_send(ReopenRequest::ScopeCreated { scope }.into())
             .expect("fill channel");
         let shutdown = CancellationToken::new();
-        dispatch_direct_error(&tx, &shutdown, generation, &error);
+        let cursors = crate::cursor::CursorRegistry::new();
+        dispatch_direct_error(&tx, &shutdown, &cursors, generation, &error);
         assert!(matches!(
             rx.try_recv(),
             Ok(SupervisorRequest::Worker(

@@ -2552,8 +2552,9 @@ inventory. It is unsafe to replay the old UID, which may name another message
 in the new generation: consumers retry with refreshed identities, and search
 callers restart paging. Bulk mutation campaigns forward the directive and count
 the target as blocked by the engine rather than terminal. Direct engine PIM and
-hydration passthroughs return the advice to their caller; they do not dispatch
-recovery or automatically replay the call. When a composed PIM call fails on a
+hydration passthroughs return the advice to their caller and queue best-effort
+scope recovery against the cursor seen when the error arrived. The caller
+can retry with refreshed identities. When a composed PIM call fails on a
 stale leg after a sibling committed (a thread copy spanning two generations),
 the operation recovery stays a reconcile with `ObserveOnly`, because the shared
 partial-commit projection never lets a directive head an operation whose
@@ -2588,8 +2589,10 @@ version's folder.
 from lane assignment and from every `NOTIFY SET` list but leaves it in its
 handles, so admission keeps its IDLE slot reserved; `push_restore_scope`
 returns it to push without evicting a folder admitted meanwhile, and clears
-its own exclusion. Each withdraw or restore bumps a transition counter
-separate from the subscription version: a SELECT or NOTIFY refusal whose
+its own exclusion even when the folder was never withdrawn. An Outlook user
+expects push to resume when a folder restart installs a fresh cursor before
+the earlier refusal can be applied. Each withdraw or restore bumps a
+transition counter separate from the subscription version: a SELECT or NOTIFY refusal whose
 attempt read the assignment before a transition neither excludes nor reports
 `UnitFailed` (which would re-quarantine a freshly restored cursor), and only
 re-chooses; sibling exclusions survive. Each NOTIFY round is stamped when its

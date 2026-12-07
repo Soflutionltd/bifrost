@@ -951,6 +951,18 @@ impl CursorRegistry {
             .is_some_and(|(current, token)| owner == current && !token.is_cancelled())
     }
 
+    /// Cursor identity and delete/replace fence from the same registry read.
+    pub(crate) fn scope_registration(
+        &self,
+        scope: &CursorScope,
+    ) -> (Option<ScopeIncarnation>, ScopeDriveGeneration) {
+        let state = self.state.read().expect("poisoned");
+        (
+            state.incarnations.get(scope).copied(),
+            self.drive_generation_locked(&state, scope).scope,
+        )
+    }
+
     /// Current fence pair for a scope.
     #[must_use]
     pub fn drive_generation(&self, scope: &CursorScope) -> DriveGeneration {

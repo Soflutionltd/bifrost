@@ -1,6 +1,7 @@
 //! The account's serial recovery and scope-lifecycle supervisor.
 
 use super::*;
+use futures::FutureExt as _;
 
 /// What a public worker (the multiplexer, its lifecycle observer, the push
 /// reconciler, the consumer push sink) asks of the account's reopen
@@ -97,15 +98,20 @@ pub enum Stamp {
     /// directive dispatched pairs the new epoch with the retiring cursor and
     /// passes.
     ///
-    /// A push lane and a bulk campaign stamp this too, sampled when the
-    /// verdict reaches the engine ([`Self::at_receipt`]) with no `drive`:
-    /// they never drove the cursor, so the sample bounds only the window
-    /// from receipt to dispatch, not the provider's own.
+    /// A scoped verdict from outside a cursor drive samples the current
+    /// incarnation on receipt ([`Self::at_receipt`]) with no `drive`. The
+    /// sample bounds the window from receipt to dispatch.
     Scope {
         generation: crate::types::AccountGeneration,
         incarnation: crate::cursor::ScopeIncarnation,
         epoch: crate::cursor::LifecycleEpoch,
         drive: Option<crate::cursor::DriveGeneration>,
+    },
+    /// A scoped verdict received while its target was cursorless.
+    VacantScope {
+        generation: crate::types::AccountGeneration,
+        epoch: crate::cursor::LifecycleEpoch,
+        fence: crate::cursor::ScopeDriveGeneration,
     },
     /// Names no incarnation; acts on whichever is current when the listener
     /// reaches it. The engine leaves only a consumer-injected
@@ -118,7 +124,9 @@ pub enum Stamp {
 impl Stamp {
     fn expected_generation(self) -> Option<crate::types::AccountGeneration> {
         match self {
-            Self::Incarnation(generation) | Self::Scope { generation, .. } => Some(generation),
+            Self::Incarnation(generation)
+            | Self::Scope { generation, .. }
+            | Self::VacantScope { generation, .. } => Some(generation),
             Self::Unattributed => None,
         }
     }
@@ -151,9 +159,8 @@ impl Stamp {
     /// The stamp for a verdict on account `generation` that reaches the
     /// engine from an operation that did not drive the scope it names (a push
     /// lane's unit refusal, a bulk campaign's classified outcome): request
-    /// `scope` and the directive's target agree and the scope has a
-    /// registered cursor, [`Self::Scope`] sampled now, else
-    /// [`Self::Incarnation`].
+    /// `scope` and the directive's target agree, sample the registration or
+    /// vacancy now. Other verdicts carry only [`Self::Incarnation`].
     ///
     /// An enterprise Outlook user whose shared folder came back expects it
     /// to keep syncing: a `DisableScope` queued before a re-establishment
@@ -174,17 +181,58 @@ impl Stamp {
             _ => None,
         };
         match (scope, target) {
-            (Some(scope), Some(target)) if *scope == target => scope_identity(cursors, scope)
-                .map_or(Self::Incarnation(generation), |(epoch, incarnation)| {
-                    Self::Scope {
-                        generation,
-                        incarnation,
-                        epoch,
-                        drive: None,
-                    }
-                }),
+            (Some(scope), Some(target)) if *scope == target => {
+                Self::for_scope(generation, cursors, scope, cursors.lifecycle_epoch(scope))
+            }
             _ => Self::Incarnation(generation),
         }
+    }
+
+    pub(super) fn for_scope(
+        generation: crate::types::AccountGeneration,
+        cursors: &crate::cursor::CursorRegistry,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) -> Self {
+        let (incarnation, fence) = cursors.scope_registration(scope);
+        match incarnation {
+            Some(incarnation) => Self::Scope {
+                generation,
+                incarnation,
+                epoch,
+                drive: None,
+            },
+            None => Self::VacantScope {
+                generation,
+                epoch,
+                fence,
+            },
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        recovery: &mut super::recovery::RecoveryContext<'_>,
+        scope: Option<&CursorScope>,
+    ) {
+        use super::recovery::ScopePresence;
+        recovery.expected_generation = self.expected_generation();
+        let Some(scope) = scope else { return };
+        let (epoch, presence) = match self {
+            Self::Scope {
+                incarnation,
+                epoch,
+                drive,
+                ..
+            } => {
+                recovery.failed_drive = drive;
+                (epoch, ScopePresence::Registered(incarnation))
+            }
+            Self::VacantScope { epoch, fence, .. } => (epoch, ScopePresence::Vacant(fence)),
+            _ => return,
+        };
+        recovery.attributed = Some((scope.clone(), epoch));
+        recovery.scope_presence = Some(presence);
     }
 }
 
@@ -205,16 +253,11 @@ pub(crate) fn scope_identity(
 }
 
 /// The registry incarnation `scope` holds now, `None` when it has no cursor.
-/// A linear scan of the published enumeration: it runs once per failed drive
-/// or stamped dispatch, never on a hot path.
 pub(crate) fn current_scope_incarnation(
     cursors: &crate::cursor::CursorRegistry,
     scope: &CursorScope,
 ) -> Option<crate::cursor::ScopeIncarnation> {
-    cursors
-        .all_scope_incarnations()
-        .into_iter()
-        .find_map(|(registered, incarnation)| (&registered == scope).then_some(incarnation))
+    cursors.scope_registration(scope).0
 }
 
 /// One item on the account's reopen queue: a public worker's request, or one
@@ -443,7 +486,7 @@ pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<S
                     &mut reopen_rx,
                     &mut queued,
                     || reopen_ctx.deferred_schema_reset.completed(),
-                    revalidate_discovery(&reopen_ctx, runnable),
+                    revalidate_discovery(&reopen_ctx, runnable).boxed(),
                 )
                 .await;
                 continue;
@@ -472,7 +515,7 @@ pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<S
             &mut reopen_rx,
             &mut queued,
             || reopen_ctx.deferred_schema_reset.completed(),
-            dispatch(&reopen_ctx, req, observed),
+            dispatch(&reopen_ctx, req, observed).boxed(),
         )
         .await;
     }
@@ -482,6 +525,8 @@ pub(super) async fn run(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<S
 /// commit before re-establishment finishes: a new failure after that boundary
 /// must get its own reset, as users expect a refreshed folder to recover too.
 /// Staging is bounded by the channel capacity and preserves FIFO order.
+/// The listener boxes actions here so its task type need not expand their
+/// reopen and re-establishment state machines.
 async fn receive_during_dispatch(
     requests: &mut mpsc::Receiver<SupervisorRequest>,
     queued: &mut std::collections::VecDeque<(SupervisorRequest, ResetCount)>,
@@ -514,26 +559,7 @@ async fn recover(
 ) {
     let writer = ctx.writer();
     let mut recovery = ctx.recovery(&writer);
-    recovery.expected_generation = stamp.expected_generation();
-    // A scope stamp attributes the request's scope: the producer builds one
-    // only when that scope is the directive's target and the scope it drove.
-    // The dispatch then checks the typed target against it.
-    if let (
-        Stamp::Scope {
-            incarnation,
-            epoch,
-            drive,
-            ..
-        },
-        Some(scope),
-    ) = (stamp, scope.as_ref())
-    {
-        recovery.attributed = Some((scope.clone(), epoch));
-        recovery.failed_drive = drive;
-        recovery.scope_presence = Some(crate::engine::recovery::ScopePresence::Registered(
-            incarnation,
-        ));
-    }
+    stamp.apply(&mut recovery, scope.as_ref());
     recovery.observed_schema_reset = Some(observed);
     let followup = handle_account_error(&recovery, scope, error).await;
     ctx.park_followup(followup);

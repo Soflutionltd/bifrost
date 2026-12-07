@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use crate::engine_errors::mutation_outcome_contract_failure;
 use crate::error::Error;
+#[cfg(test)]
+use bifrost_types::CursorScope;
 use bifrost_types::{
-    Account, AccountError, AccountId, CursorScope, EngineDirective, ItemOutcome, MembershipScope,
+    Account, AccountError, AccountId, EngineDirective, ItemOutcome, MembershipScope,
     MutationSuccess, ReconcileAction, RetryAdvice,
 };
 
@@ -33,7 +35,7 @@ pub(crate) struct Campaign {
     ever_unanswered: HashSet<bifrost_types::ObjectId>,
     partial_commit_observations: Vec<super::PartialCommitObservation>,
     dedupe_count: u64,
-    forwarded_directives: HashSet<bifrost_types::EngineDirectiveIdentity>,
+    forwarded_directives: HashMap<bifrost_types::EngineDirectiveIdentity, Option<crate::Stamp>>,
     first_error: Option<Error>,
     caller_conflict: Option<Error>,
     /// The first directive that stopped writes, including for other cohorts.
@@ -62,7 +64,11 @@ pub(crate) struct Submission {
     reconcile_at: tokio::time::Instant,
     stream_termination_advice: Option<RetryAdvice>,
     item_retry_advice: Option<RetryAdvice>,
-    directives: Vec<(Option<CursorScope>, AccountError)>,
+    directives: Vec<crate::ReopenRequest>,
+    attribution: Option<(
+        crate::types::AccountGeneration,
+        Arc<crate::cursor::CursorRegistry>,
+    )>,
     terminated: bool,
 }
 
@@ -77,7 +83,39 @@ impl Submission {
             stream_termination_advice: None,
             item_retry_advice: None,
             directives: Vec::new(),
+            attribution: None,
             terminated: false,
+        }
+    }
+    pub(crate) fn attribute_to(
+        &mut self,
+        generation: crate::types::AccountGeneration,
+        cursors: Arc<crate::cursor::CursorRegistry>,
+    ) {
+        self.attribution = Some((generation, cursors));
+    }
+
+    fn record_directive(
+        &mut self,
+        forwarded: &mut HashMap<bifrost_types::EngineDirectiveIdentity, Option<crate::Stamp>>,
+        directive: &EngineDirective,
+        error: AccountError,
+    ) {
+        let scope = directive.target_scope();
+        // The action can keep streaming after this verdict. A folder
+        // restored during that time must not inherit the refusal.
+        let stamp = self.attribution.as_ref().map_or(
+            crate::Stamp::Unattributed,
+            |(generation, cursors)| {
+                crate::Stamp::at_receipt(*generation, cursors, scope.as_ref(), &error)
+            },
+        );
+        if should_forward_engine_recovery(forwarded, directive, stamp) {
+            self.directives.push(crate::ReopenRequest::Recovery {
+                scope,
+                error,
+                stamp,
+            });
         }
     }
 }
@@ -134,7 +172,7 @@ impl Campaign {
             ever_unanswered: HashSet::new(),
             partial_commit_observations: Vec::new(),
             dedupe_count: 0,
-            forwarded_directives: HashSet::new(),
+            forwarded_directives: HashMap::new(),
             first_error: None,
             caller_conflict: None,
             engine_block: None,
@@ -234,15 +272,23 @@ impl Campaign {
         reassertion: &bifrost_types::MutationReassertion,
         throttles: &crate::throttle::ThrottleBucket,
         account_id: &AccountId,
-    ) -> Vec<(Option<CursorScope>, AccountError)> {
+    ) -> Vec<crate::ReopenRequest> {
         let mut directives = Vec::new();
         if let Some(report) = report {
-            for error in report.engine_failures {
+            for (error, stamp) in report.engine_failures {
                 self.engine_block.get_or_insert_with(|| error.clone());
                 if let bifrost_types::RecoveryClass::Engine(directive) = error.recovery()
-                    && should_forward_engine_recovery(&mut self.forwarded_directives, directive)
+                    && should_forward_engine_recovery(
+                        &mut self.forwarded_directives,
+                        directive,
+                        stamp,
+                    )
                 {
-                    directives.push((directive.target_scope(), error));
+                    directives.push(crate::ReopenRequest::Recovery {
+                        scope: directive.target_scope(),
+                        error,
+                        stamp,
+                    });
                 }
             }
             if let Some(error) = report.termination {
@@ -586,11 +632,7 @@ impl Campaign {
             &mut submission.item_retry_advice,
         ) {
             self.engine_block.get_or_insert_with(|| error.clone());
-            if should_forward_engine_recovery(&mut self.forwarded_directives, &directive) {
-                submission
-                    .directives
-                    .push((directive.target_scope(), error));
-            }
+            submission.record_directive(&mut self.forwarded_directives, &directive, error);
         }
         if let Some(error) = error {
             if matches!(
@@ -785,11 +827,11 @@ impl Campaign {
             }
             RecoveryPlan::Engine(directive) => {
                 self.engine_block.get_or_insert_with(|| original.clone());
-                if should_forward_engine_recovery(&mut self.forwarded_directives, &directive) {
-                    submission
-                        .directives
-                        .push((directive.target_scope(), original.clone()));
-                }
+                submission.record_directive(
+                    &mut self.forwarded_directives,
+                    &directive,
+                    original.clone(),
+                );
                 for id in &submission.targets {
                     if matches!(
                         self.outcomes.get(id),
@@ -814,7 +856,7 @@ impl Campaign {
         index: usize,
         submission: Submission,
         shutting_down: bool,
-    ) -> Vec<(Option<CursorScope>, AccountError)> {
+    ) -> Vec<crate::ReopenRequest> {
         // A target a round left unanswered may have landed; no later answer
         // settles that earlier attempt.
         self.ever_unanswered.extend(
@@ -1508,15 +1550,18 @@ pub(crate) fn classify_item_outcome(
     }
 }
 
-/// Return whether this campaign has not yet forwarded this exact directive.
-/// A per-item engine failure can name the same directive hundreds of times;
-/// the reopen listener needs one request per distinct directive, not one per
-/// failed object - and not one per campaign either.
+/// Collapse repeated verdicts about the same cursor. A verdict about a
+/// restored folder must still reach recovery if the old one was declined.
 pub(crate) fn should_forward_engine_recovery(
-    forwarded: &mut HashSet<bifrost_types::EngineDirectiveIdentity>,
+    forwarded: &mut HashMap<bifrost_types::EngineDirectiveIdentity, Option<crate::Stamp>>,
     directive: &EngineDirective,
+    stamp: crate::Stamp,
 ) -> bool {
-    forwarded.insert(directive.identity())
+    let attribution = match stamp {
+        crate::Stamp::Scope { .. } | crate::Stamp::VacantScope { .. } => Some(stamp),
+        _ => None,
+    };
+    forwarded.insert(directive.identity(), attribution) != Some(attribution)
 }
 
 /// What the campaign knows about a target's handoff to the provider.
@@ -2145,6 +2190,71 @@ mod campaign_tests {
             ReadbackOrigin::Reassertable
         );
     }
+    #[test]
+    fn restored_scope_campaign_classifies_each_refusal_against_the_cursor_seen_then() {
+        use bifrost_types::{BatchFailure, FolderId, PrimaryCause, ProtocolKind, StateCause};
+        let account_id = AccountId("verdicts".into());
+        let vendor = super::super::IdempotencyVendor::with_run_id(
+            bifrost_types::RunId("verdicts".into()),
+            Box::new(|_| String::new()),
+        );
+        let mut targets = ["first", "second", "duplicate"]
+            .map(|id| ObjectId(id.into()))
+            .to_vec();
+        let mut campaign = Campaign::new(
+            targets.clone().into(),
+            BulkPipelineOp::Destroy,
+            &crate::test_common::StubAccount::new(Vec::new()),
+            &account_id,
+            &vendor,
+            ProtocolKind::Imap,
+            &crate::types::EngineConfig::default(),
+        );
+        let mut submission = campaign
+            .begin_submission(0, &mut targets, &Default::default())
+            .unwrap();
+        let cursors = Arc::new(crate::cursor::CursorRegistry::new());
+        let generation = crate::types::Incarnation::initial_generation();
+        submission.attribute_to(generation, Arc::clone(&cursors));
+        let scope = CursorScope::Folder(FolderId("restored".into()));
+        let error = bifrost_types::AccountErrorBuilder::new(PrimaryCause::State(
+            StateCause::ScopeRevoked {
+                scope: scope.clone(),
+            },
+        ))
+        .try_build()
+        .unwrap();
+        let throttles = crate::throttle::ThrottleBucket::new();
+        let mut expected = Vec::new();
+        for (index, id) in (0_u8..).zip(targets) {
+            if index < 2 {
+                cursors.delete(&scope);
+                assert!(cursors.put(crate::test_common::cursor_for(&scope, &[index])));
+                expected.push(crate::Stamp::at_receipt(
+                    generation,
+                    &cursors,
+                    Some(&scope),
+                    &error,
+                ));
+            }
+            assert!(campaign.record_item(
+                ItemOutcome::Failed(BatchFailure::new(id, error.clone())),
+                &mut submission,
+                &throttles,
+                &account_id,
+            ));
+        }
+        let stamps: Vec<_> = campaign
+            .finish_submission(0, submission, false)
+            .into_iter()
+            .map(|request| match request {
+                crate::ReopenRequest::Recovery { stamp, .. } => stamp,
+                _ => panic!("expected a recovery request"),
+            })
+            .collect();
+        assert_eq!(stamps, expected);
+    }
+
     #[test]
     fn campaign_report_preserves_distinct_terminal_and_engine_errors() {
         use crate::mutation::TargetOutcome;

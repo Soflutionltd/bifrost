@@ -196,7 +196,7 @@ pub(super) fn deletion_pending(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
 
 /// Take `scope`'s establishment owner, preempting a deferred-attach walk as
 /// every recovery path under the reopen lock does; `None` on shutdown.
-async fn scope_owner(
+pub(super) async fn scope_owner(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -423,10 +423,9 @@ pub(super) fn repair_epoch(
 }
 
 /// Whether the request's attribution of `scope` no longer holds: its epoch
-/// moved, or a stamped drive's cursor incarnation is no longer the registered
-/// one. Rechecked where a repair is about to delete or condemn, since a
-/// provider deletion retires a scope outside the reopen lock the dispatch
-/// check ran under.
+/// moved, or its observed cursor incarnation or vacancy no longer holds.
+/// Rechecked where a repair is about to delete or condemn, since provider
+/// deletion can retire a scope outside the reopen lock.
 pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -> bool {
     let Some((attributed, epoch)) = &ctx.attributed else {
         return false;

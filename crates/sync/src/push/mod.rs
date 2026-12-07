@@ -50,11 +50,12 @@ pub struct SinkTarget {
 }
 
 /// What the sink needs to judge an attributed push: the attachment the
-/// target was registered for and the slot's installed incarnation, whose
-/// generation is the cutover half of a current [`crate::TopologyRevision`].
+/// target was registered for, the slot's installed incarnation and the
+/// cursor registry where scoped verdicts take their receipt stamps.
 #[derive(Clone)]
 pub(crate) struct SinkIdentity {
     pub(crate) attachment: u64,
+    pub(crate) cursors: Arc<crate::cursor::CursorRegistry>,
     pub(crate) current: Arc<arc_swap::ArcSwap<crate::types::Incarnation>>,
 }
 
@@ -173,7 +174,24 @@ impl InvalidationSink for InvalidationSinkInner {
                 let Registered { target, identity } = entry.value();
                 match attribute(identity, revision) {
                     Attribution::Current(generation) => {
-                        route_watch_event(target, &account, event, Stamp::Incarnation(generation))
+                        let stamp = match &event {
+                            WatchEvent::Terminated(error) => {
+                                let scope = match error.recovery() {
+                                    bifrost_types::RecoveryClass::Engine(directive) => {
+                                        directive.target_scope()
+                                    }
+                                    _ => None,
+                                };
+                                Stamp::at_receipt(
+                                    generation,
+                                    &identity.cursors,
+                                    scope.as_ref(),
+                                    error,
+                                )
+                            }
+                            _ => Stamp::Incarnation(generation),
+                        };
+                        route_watch_event(target, &account, event, stamp)
                     }
                     // A superseded watch's invalidation still reports a real
                     // change on this account: a user must not miss mail
@@ -274,8 +292,8 @@ pub(crate) fn route_watch_event(
                 // is current when the listener reaches it, and sampling the
                 // current generation here would label an event that may
                 // predate a reattach with the replacement's identity.
-                // `push_attributed` stamps the incarnation the consumer's own
-                // revision names, never one sampled for it.
+                // `push_attributed` binds the account to the consumer's revision
+                // and samples its scoped verdicts on receipt.
                 return match target.reopen_tx.try_send(ReopenRequest::Recovery {
                     scope: directive.target_scope(),
                     error,
@@ -376,6 +394,7 @@ mod tests {
             Arc::new(crate::test_common::StubAccount::new(Vec::new()));
         let identity = SinkIdentity {
             attachment: revision.attachment(),
+            cursors: Arc::new(crate::cursor::CursorRegistry::new()),
             current: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::types::Incarnation::new(
                     stub,
@@ -638,6 +657,44 @@ mod tests {
         .try_build()
         .expect("throttle")
     }
+    #[test]
+    fn restored_scope_attributed_consumer_push_captures_a_scoped_verdict_on_receipt() {
+        let (sink, account, _, _boundary, mut reopen, _, identity, revision) = setup_attributed();
+        let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+        let error = AccountErrorBuilder::new(PrimaryCause::State(StateCause::ScopeRevoked {
+            scope: scope.clone(),
+        }))
+        .try_build()
+        .unwrap();
+        assert!(
+            identity
+                .cursors
+                .put(crate::test_common::cursor_for(&scope, b"old"))
+        );
+        let received = Stamp::at_receipt(
+            revision.generation(),
+            &identity.cursors,
+            Some(&scope),
+            &error,
+        );
+        assert!(matches!(
+            sink.push_attributed(account, revision, WatchEvent::Terminated(error.clone())),
+            SinkPush::Accepted
+        ));
+        identity.cursors.delete(&scope);
+        assert!(
+            identity
+                .cursors
+                .put(crate::test_common::cursor_for(&scope, b"new"))
+        );
+        assert!(matches!(
+            reopen.try_recv(),
+            Ok(ReopenRequest::Recovery { scope: Some(found), stamp: stamp @ Stamp::Scope { .. }, .. })
+                if found == scope && stamp == received
+                    && stamp != Stamp::at_receipt(revision.generation(), &identity.cursors, Some(&scope), &error)
+        ));
+    }
+
     /// A current revision stamps the engine directive with the incarnation
     /// it names, before and after a cutover, so the recovery listener can
     /// decline it if a reattach commits before it is dispatched.

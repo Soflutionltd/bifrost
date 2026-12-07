@@ -210,9 +210,9 @@ impl AccountSlot {
     /// `walked_generation` is the generation of the incarnation the walk ran
     /// against: every engine-directive arm declines the request as stale,
     /// under the reopen lock and before any effect, once that incarnation has
-    /// been replaced. `attributed` names the scope lifecycle the failure is
-    /// about; see [`RecoveryContext::attributed`]. The schema-reset count and the scope fence are the
-    /// ones the walk was admitted under, not ones sampled now: a sibling walk
+    /// been replaced. `attributed` includes the walk's scope identity,
+    /// sampled before releasing its establishment owner. The schema-reset
+    /// count and the scope fence are the ones the walk acted under: a sibling walk
     /// can have cleared the account, or a repair superseded this scope, while
     /// this walk waited on its provider, and its failure must not be read as
     /// an observation of the newer state.
@@ -228,10 +228,11 @@ impl AccountSlot {
         &self,
         error: AccountError,
         walked_generation: crate::types::AccountGeneration,
-        attributed: (CursorScope, crate::cursor::LifecycleEpoch),
+        attributed: (CursorScope, crate::cursor::LifecycleEpoch, Stamp),
         fence: crate::cursor::ScopeFence,
         observed_schema_reset: super::recovery::ResetCount,
     ) {
+        let (scope, epoch, stamp) = attributed;
         // A scoped directive naming another scope is not the walk's to act on:
         // its epoch says nothing about that scope, which may be quarantined or
         // deleted, so the directive is dropped. It does say the walk failed,
@@ -243,17 +244,16 @@ impl AccountSlot {
         if let crate::recovery::RecoveryPlan::Engine(directive) =
             crate::recovery::plan_recovery(error.clone())
             && let Some(target) = directive.target_scope()
-            && target != attributed.0
+            && target != scope
         {
             tracing::warn!(
                 target: "bifrost.sync.recovery",
                 account = ?&self.account_id,
-                scope = ?attributed.0,
+                scope = ?scope,
                 directive = ?directive,
                 "deferred walk failed with a directive naming another scope; \
                  dropping it and handing the walked scope on"
             );
-            let (scope, epoch) = attributed;
             let request = SupervisorRequest::SupersededWalk {
                 scope,
                 epoch,
@@ -270,16 +270,21 @@ impl AccountSlot {
         {
             let writer = self.writer();
             let mut recovery = self.recovery(&writer);
-            recovery.expected_generation = Some(walked_generation);
-            recovery.attributed = Some(attributed.clone());
+            stamp.apply(&mut recovery, Some(&scope));
             recovery.attributed_fence = Some(fence);
             recovery.observed_schema_reset = Some(observed_schema_reset);
             recovery.superseded = Some(&superseded);
-            let followup = handle_account_error(&recovery, Some(attributed.0.clone()), error).await;
+            // Erase the nested repair future before it becomes part of the
+            // inventory task's type. Recovery can run another establishment.
+            let followup = futures::FutureExt::boxed(handle_account_error(
+                &recovery,
+                Some(scope.clone()),
+                error,
+            ))
+            .await;
             self.park_followup(followup);
         }
         if superseded.load(std::sync::atomic::Ordering::Relaxed) {
-            let (scope, epoch) = attributed;
             let request = SupervisorRequest::SupersededWalk {
                 scope,
                 epoch,

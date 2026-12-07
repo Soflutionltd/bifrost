@@ -796,9 +796,9 @@ pub trait Account: Send + Sync {
         let _ = scope;
     }
 
-    /// Undo [`push_withdraw_scope`](Self::push_withdraw_scope): `bifrost-sync`
-    /// installed a live cursor for `scope` again on this account instance. A
-    /// no-op for a scope that is not withdrawn.
+    /// Bifrost-sync installed a fresh live cursor for `scope` on this account
+    /// instance. Restore eligibility after [`push_withdraw_scope`](Self::push_withdraw_scope)
+    /// and clear any push exclusion based on the previous cursor's verdicts.
     #[admission(exempt)]
     fn push_restore_scope(&self, scope: &CursorScope) {
         let _ = scope;

@@ -17,7 +17,7 @@ use super::{ImapAccount, account_error_with, folder_scope};
 struct PushScopes {
     by_handle: HashMap<String, HashSet<CursorScope>>,
     version: u64,
-    exclusions: HashMap<String, u64>,
+    exclusions: HashMap<String, AssignmentStamp>,
     /// Folders bifrost-sync quarantined (`push_withdraw_scope`), by account
     /// id. They leave lane assignment and the `NOTIFY SET` list but stay in
     /// `by_handle`, so admission keeps their slot reserved: a restore then
@@ -53,7 +53,11 @@ impl PushScopes {
         let mut folders = subscribed_idle_folders(&self.by_handle);
         folders.retain(|folder| {
             let id = folder.account_id();
-            !self.withdrawn.contains(&id) && self.exclusions.get(&id) != Some(&self.version)
+            !self.withdrawn.contains(&id)
+                && !self
+                    .exclusions
+                    .get(&id)
+                    .is_some_and(|stamp| stamp.version == self.version)
         });
         folders
     }
@@ -394,7 +398,7 @@ fn exclude(
         .expect("push scopes lock poisoned");
     let current = scopes.stamp() == stamp;
     if current {
-        scopes.exclusions.insert(folder.account_id(), stamp.version);
+        scopes.exclusions.insert(folder.account_id(), stamp);
     }
     drop(scopes);
     account.push.bump_generation();
@@ -420,7 +424,9 @@ fn still_excluded(
         .lock()
         .expect("push scopes lock poisoned");
     let id = folder.account_id();
-    scopes.exclusions.get(&id) == Some(&stamp.version) && !scopes.withdrawn.contains(&id)
+    scopes.version == stamp.version
+        && scopes.exclusions.get(&id) == Some(&stamp)
+        && !scopes.withdrawn.contains(&id)
 }
 
 /// See [`bifrost_types::Account::push_withdraw_scope`]. Only folder scopes
@@ -444,8 +450,8 @@ pub(crate) fn push_withdraw_scope(account: &ImapAccount, scope: &CursorScope) {
 
 /// See [`bifrost_types::Account::push_restore_scope`]. The folder's own
 /// exclusion goes too: a restore means bifrost-sync installed a live cursor
-/// for it again, so an exclusion from the refusal that quarantined it no
-/// longer describes the folder.
+/// for it again. Outlook users expect push to return after a restart, including
+/// when the old refusal was queued and never got to quarantine the folder.
 pub(crate) fn push_restore_scope(account: &ImapAccount, scope: &CursorScope) {
     let CursorScope::Folder(folder) = scope else {
         return;
@@ -455,13 +461,15 @@ pub(crate) fn push_restore_scope(account: &ImapAccount, scope: &CursorScope) {
         .scopes
         .lock()
         .expect("push scopes lock poisoned");
-    if !scopes.withdrawn.remove(&folder.0) {
-        return;
-    }
-    scopes.exclusions.remove(&folder.0);
+    let withdrawn = scopes.withdrawn.remove(&folder.0);
+    let excluded = scopes.exclusions.remove(&folder.0).is_some();
+    // Fence a refusal whose assignment predates the restored cursor, even
+    // if that refusal has not yet made it into the exclusions map.
     scopes.transitions = scopes.transitions.wrapping_add(1);
     drop(scopes);
-    account.push.bump_generation();
+    if withdrawn || excluded {
+        account.push.bump_generation();
+    }
 }
 
 fn select_excludes(error: &AccountError, folder: &crate::types::MailboxName) -> bool {
@@ -772,7 +780,9 @@ fn choose_assignment(
         .lock()
         .expect("push scopes lock poisoned");
     let version = scopes.version;
-    scopes.exclusions.retain(|_, v| *v == version);
+    scopes
+        .exclusions
+        .retain(|_, stamp| stamp.version == version);
     if scopes.by_handle.is_empty() {
         return None;
     }
@@ -1512,6 +1522,24 @@ mod assignment_tests {
         account.push_restore_scope(&scope);
         assert!(choose_assignment(&account, 0).is_some());
     }
+    #[tokio::test]
+    async fn restored_scope_restart_readmits_an_excluded_folder_without_a_withdrawal() {
+        let (account, _peer) = account().await;
+        let (folder, before_restart) = choose_assignment(&account, 0).unwrap();
+        let scope = folder_scope(&folder);
+        assert!(exclude(&account, &folder, before_restart));
+        assert!(choose_assignment(&account, 0).is_none());
+
+        account.push_restore_scope(&scope);
+        let (_, after_restart) = choose_assignment(&account, 0).expect("restored to push");
+        assert_eq!(before_restart.version, after_restart.version);
+        assert!(!exclude(&account, &folder, before_restart));
+
+        assert!(exclude(&account, &folder, after_restart));
+        assert!(!still_excluded(&account, &folder, before_restart));
+        assert!(still_excluded(&account, &folder, after_restart));
+    }
+
     /// A batched NOTIFY refusal is reported only while its exclusion still
     /// stands: a quarantine (withdraw) or a quarantine and restore landing
     /// after the batch was validated drops its later refusals.

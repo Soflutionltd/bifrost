@@ -131,9 +131,9 @@ pub trait InvalidationSink: Send + Sync + 'static {
     /// wake a full reconcile: they report real changes on the same account
     /// and a user must not miss mail because the subscription that saw it
     /// predates a reconnect. A current revision routes as [`Self::push`],
-    /// except that an engine directive is stamped with the revision's
-    /// incarnation, so a reattach that commits before the recovery listener
-    /// reaches it gets it declined.
+    /// except that an engine directive carries the revision's incarnation.
+    /// A scoped directive also carries the scope's identity at ingress, so
+    /// queued recovery leaves a cursor restored since ingress alone.
     fn push_attributed(
         &self,
         account: AccountId,

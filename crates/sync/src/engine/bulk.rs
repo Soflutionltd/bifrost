@@ -359,21 +359,8 @@ impl SyncEngine {
                 activity,
                 permit: admission,
             } = admitted;
-            // Every directive this action raises is stamped with the incarnation
-            // it ran against, so one queued past a reattach is declined rather
-            // than restarting, resetting or disabling the replacement.
-            //
-            // A scope identity is sampled only when the directive is forwarded
-            // (`Stamp::at_receipt`), never at admission: an action runs on
-            // object ids, and the scope a directive names comes from
-            // classifying the outcome afterwards, so the campaign never drove
-            // that scope's cursor. A registry snapshot taken at admission
-            // would manufacture the link: a quarantine restored after
-            // admission but before the provider reached the folder would be
-            // stamped with the old cursor, and a revocation the provider
-            // observed against the restored one would be declined. The
-            // forward-time sample fences only a restore after the forward; one
-            // between the provider's verdict and the forward still takes it.
+            // Account provenance comes from admission. Scope provenance
+            // comes from each verdict as the provider stream yields it.
             let incarnation = account.generation();
             if !campaign.declaration_matches(
                 index,
@@ -394,7 +381,14 @@ impl SyncEngine {
                 use crate::mutation::readback::run_object_readback;
                 let target = campaign.readback_target();
                 let record = |error: &AccountError| {
+                    let scope = match error.recovery() {
+                        bifrost_types::RecoveryClass::Engine(directive) => directive.target_scope(),
+                        _ => None,
+                    };
+                    let stamp =
+                        Stamp::at_receipt(incarnation, &slot.cursors, scope.as_ref(), error);
                     crate::recovery::observe_failure_throttles(&slot.throttles, account_id, error);
+                    stamp
                 };
                 let (result, shutting_down) = tokio::select! {
                     () = slot.shutdown.cancelled() => (None, true),
@@ -414,7 +408,7 @@ impl SyncEngine {
                 );
                 drop(activity);
                 drop(admission);
-                if !forwarder.forward(&slot, directives, incarnation) {
+                if !forwarder.forward(&slot, directives) {
                     campaign.fail(Error::ShuttingDown);
                     break;
                 }
@@ -429,6 +423,7 @@ impl SyncEngine {
                 drop(admission);
                 continue;
             };
+            submission.attribute_to(incarnation, Arc::clone(&slot.cursors));
             let guarded = remaining
                 .iter()
                 .any(|id| campaign.expected_version(id).is_some());
@@ -533,7 +528,7 @@ impl SyncEngine {
             drop(stream);
             drop(activity);
             drop(admission);
-            if !forwarder.forward(&slot, directives, incarnation) {
+            if !forwarder.forward(&slot, directives) {
                 campaign.fail(Error::ShuttingDown);
                 break;
             }
@@ -579,23 +574,12 @@ struct DirectiveForwarder {
 impl DirectiveForwarder {
     /// Returns `false` once the engine is shutting down or the listener is
     /// gone, so the campaign stops as a shutdown would.
-    fn forward(
-        &mut self,
-        slot: &AccountSlot,
-        directives: Vec<(Option<CursorScope>, AccountError)>,
-        generation: crate::types::AccountGeneration,
-    ) -> bool {
+    fn forward(&mut self, slot: &AccountSlot, directives: Vec<ReopenRequest>) -> bool {
         if slot.shutdown.is_cancelled() {
             return false;
         }
-        for (scope, error) in directives {
-            let stamp = Stamp::at_receipt(generation, &slot.cursors, scope.as_ref(), &error);
-            let request: SupervisorRequest = ReopenRequest::Recovery {
-                scope,
-                error,
-                stamp,
-            }
-            .into();
+        for directive in directives {
+            let request: SupervisorRequest = directive.into();
             let request = match &self.spilled {
                 Some(spilled) => match spilled.send(request) {
                     Ok(()) => continue,
@@ -732,20 +716,17 @@ mod tests {
             .expect("attach");
         let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
         let attached = slot.current.load().generation();
-        let request = |stamp| -> SupervisorRequest {
-            ReopenRequest::Recovery {
-                scope: None,
-                error: restart_error(),
-                stamp,
-            }
-            .into()
+        let request = |stamp| ReopenRequest::Recovery {
+            scope: None,
+            error: restart_error(),
+            stamp,
         };
         slot.control
             .engine_pause(crate::PauseReason::OperatorOverrideRequired);
         turns().await;
         // The listener takes this restart and parks waiting for `Run`.
         slot.reopen_tx
-            .send(request(Stamp::Incarnation(attached)))
+            .send(request(Stamp::Incarnation(attached)).into())
             .await
             .expect("listener alive");
         turns().await;
@@ -755,7 +736,7 @@ mod tests {
         for _ in 0..64 {
             match slot
                 .reopen_tx
-                .try_send(request(Stamp::Incarnation(attached)))
+                .try_send(request(Stamp::Incarnation(attached)).into())
             {
                 Ok(()) => turns().await,
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -768,7 +749,10 @@ mod tests {
         assert!(saturated, "the channel never filled");
 
         let mut forwarder = DirectiveForwarder::default();
-        assert!(forwarder.forward(&slot, vec![(None, restart_error())], attached.successor(),));
+        assert!(forwarder.forward(
+            &slot,
+            vec![request(Stamp::Incarnation(attached.successor()))]
+        ));
         assert!(forwarder.spilled.is_some(), "a full channel spills");
         assert_eq!(first.closed.load(std::sync::atomic::Ordering::SeqCst), 0);
 

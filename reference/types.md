@@ -83,6 +83,11 @@ connections and workers. It does not delete durable server-side push
 subscriptions unless the provider documents that it does (Graph deletes its
 webhook rows); explicit teardown uses `push_unsubscribe`.
 
+`Account::push_restore_scope` tells the provider that a fresh live cursor
+was installed. It restores withdrawn coverage and lets the provider clear
+push exclusions tied to the prior cursor. Users expect push to resume when
+a folder comes back after a restart.
+
 Providers can expose future-only advisory scope wake hints through
 `Account::scope_wakes`. Subscribing is local and does no provider I/O.
 Hints ask a consumer to bring forward a scope's next sync attempt. They

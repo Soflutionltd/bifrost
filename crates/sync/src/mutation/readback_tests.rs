@@ -16,7 +16,7 @@ use bifrost_types::{AddressBook, AddressBookId};
 use bifrost_types::{Calendar, CalendarEvent};
 use bytes::Bytes;
 struct ScriptAccount {
-    events: std::sync::Mutex<Option<Vec<SyncEvent<ItemOutcome<HydratedObject>>>>>,
+    events: std::sync::Mutex<Option<AccountStream<SyncEvent<ItemOutcome<HydratedObject>>>>>,
 }
 #[allow(unused_variables)]
 impl Account for ScriptAccount {
@@ -78,7 +78,7 @@ impl Account for ScriptAccount {
         ids: AccountStream<ObjectId>,
         projection: Projection,
     ) -> AccountStream<SyncEvent<ItemOutcome<HydratedObject>>> {
-        Box::pin(stream::iter(self.events.lock().unwrap().take().unwrap()))
+        self.events.lock().unwrap().take().unwrap()
     }
 
     fn changes_stream(&self, _cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
@@ -477,13 +477,13 @@ fn success(id: &str, output_id: &str, flags: &[&str]) -> ItemOutcome<HydratedObj
 }
 fn scripted(items: Vec<ItemOutcome<HydratedObject>>) -> ScriptAccount {
     ScriptAccount {
-        events: std::sync::Mutex::new(Some(vec![SyncEvent::Batch(Batch {
+        events: std::sync::Mutex::new(Some(Box::pin(stream::iter([SyncEvent::Batch(Batch {
             items,
             page_boundary: PageBoundary::Final,
             server_latency: std::time::Duration::ZERO,
             bytes_in: 0,
             checkpoint: None,
-        })])),
+        })])))),
     }
 }
 async fn observe_items(items: Vec<ItemOutcome<HydratedObject>>, ids: &[&str]) -> ReadbackReport {
@@ -586,6 +586,66 @@ async fn a_per_item_engine_failure_is_reported_not_absorbed() {
     assert_eq!(
         report.objects[&ObjectId("a".into())],
         ObjectReadback::Unresolved
+    );
+}
+
+#[tokio::test]
+async fn restored_scope_readback_keeps_the_stamp_from_each_provider_verdict() {
+    use futures::StreamExt as _;
+    let scope = CursorScope::Folder(bifrost_types::FolderId("restored".into()));
+    let error = AccountErrorBuilder::new(PrimaryCause::State(
+        bifrost_types::StateCause::ScopeRevoked {
+            scope: scope.clone(),
+        },
+    ))
+    .try_build()
+    .unwrap();
+    let cursors = std::sync::Arc::new(crate::cursor::CursorRegistry::new());
+    assert!(cursors.put(crate::test_common::cursor_for(&scope, b"old")));
+    let generation = crate::types::Incarnation::initial_generation();
+    let stamp =
+        |error: &AccountError| crate::Stamp::at_receipt(generation, &cursors, Some(&scope), error);
+    let old = stamp(&error);
+    let event = |id: &str| {
+        SyncEvent::Batch(Batch {
+            items: vec![ItemOutcome::Failed(bifrost_types::BatchFailure::new(
+                ObjectId(id.into()),
+                error.clone(),
+            ))],
+            page_boundary: PageBoundary::Final,
+            server_latency: std::time::Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        })
+    };
+    let restored = std::sync::Arc::clone(&cursors);
+    let restored_scope = scope.clone();
+    let second = event("second");
+    let account = ScriptAccount {
+        events: std::sync::Mutex::new(Some(Box::pin(stream::iter([event("first")]).chain(
+            stream::once(async move {
+                restored.delete(&restored_scope);
+                assert!(restored.put(crate::test_common::cursor_for(&restored_scope, b"new")));
+                second
+            }),
+        )))),
+    };
+    let report = run_object_readback(
+        &account,
+        vec![ObjectId("first".into()), ObjectId("second".into())],
+        ReadbackTarget::Destroy,
+        Some(&stamp),
+    )
+    .await;
+    let current = stamp(&error);
+    assert_ne!(old, current);
+    assert_eq!(
+        report
+            .engine_failures
+            .into_iter()
+            .map(|(_, stamp)| stamp)
+            .collect::<Vec<_>>(),
+        vec![old, current]
     );
 }
 

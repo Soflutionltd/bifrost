@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::{
-    Account, FlagOp, HydratedObject, HydratedObjectKind, ItemOutcome, MembershipScope, ObjectId,
-    Projection, SyncEvent,
+    Account, FlagOp, HydratedObjectKind, ItemOutcome, MembershipScope, ObjectId, Projection,
+    SyncEvent,
 };
 use futures::stream::{self, StreamExt};
 
@@ -46,21 +46,12 @@ pub async fn run_readback_guard(
 /// is right for the ACCOUNTING - but a hydration that failed on a 429 carries
 /// a provider throttle deadline, and absorbing it silently hid that deadline
 /// from every other lane and every sibling account. The engine's campaign
-/// passes a sink that records it in the shared throttle bucket; the published
-/// guards pass none, keeping their behaviour exactly as documented.
-/// Stream-level terminations need no sink: they are returned to the caller as
-/// `Error::Account`, which records them itself.
-pub(crate) type ReadbackErrorSink<'a> = Option<&'a (dyn Fn(&bifrost_types::AccountError) + Sync)>;
-
-fn observe(sink: ReadbackErrorSink<'_>, item: &ItemOutcome<HydratedObject>) {
-    if let Some(sink) = sink {
-        match item {
-            ItemOutcome::Failed(failure) => sink(&failure.error),
-            ItemOutcome::Uncertain(uncertain) => sink(&uncertain.error),
-            ItemOutcome::Succeeded(_) => {}
-        }
-    }
-}
+/// passes a sink that records it in the shared throttle bucket and stamps a
+/// scoped verdict as it arrives. The published guards pass none.
+/// The report returns stream-level terminations separately for the caller
+/// to handle.
+pub(crate) type ReadbackErrorSink<'a> =
+    Option<&'a (dyn Fn(&bifrost_types::AccountError) -> crate::Stamp + Sync)>;
 
 /// A stream termination remains the guard's error. Otherwise each requested
 /// id gets a row, including ids omitted by the provider.
@@ -173,7 +164,7 @@ pub(crate) struct ReadbackReport {
     pub(crate) objects: HashMap<ObjectId, ObjectReadback>,
     /// Per-item hydration failures whose recovery is `Engine(_)`, including
     /// failures for ids that were never requested.
-    pub(crate) engine_failures: Vec<bifrost_types::AccountError>,
+    pub(crate) engine_failures: Vec<(bifrost_types::AccountError, crate::Stamp)>,
     /// A stream-level termination, returned as before.
     pub(crate) termination: Option<Error>,
 }
@@ -206,16 +197,16 @@ pub(crate) async fn run_object_readback(
                 for item in batch.items {
                     // Even an unrequested failure can carry account-wide engine
                     // evidence or a shared throttle; report it before identity checks.
-                    observe(sink, &item);
                     let error = match &item {
                         ItemOutcome::Failed(f) => Some(&f.error),
                         ItemOutcome::Uncertain(u) => Some(&u.error),
                         ItemOutcome::Succeeded(_) => None,
                     };
-                    if let Some(error) = error
-                        && matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(_))
-                    {
-                        report.engine_failures.push(error.clone());
+                    if let Some(error) = error {
+                        let stamp = sink.map_or(crate::Stamp::Unattributed, |record| record(error));
+                        if matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(_)) {
+                            report.engine_failures.push((error.clone(), stamp));
+                        }
                     }
                     let (id, observation) = match item {
                         ItemOutcome::Succeeded(success) => {

@@ -76,27 +76,28 @@ pub(crate) struct RecoveryContext<'a> {
 /// scope's establishment owner before a repair deletes or condemns anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScopePresence {
-    /// The cursor incarnation the failed operation drove (a poll or
-    /// push-reconcile drive stamped [`crate::Stamp::Scope`]). The request is
-    /// declined unless the registry still holds exactly this incarnation, so a
-    /// directive about a cursor since deleted and re-established, or
-    /// restarted, cannot restart or quarantine its replacement.
+    /// The cursor incarnation the operation drove or sampled on receipt.
+    /// Recovery requires that incarnation to remain registered so a fresh
+    /// cursor keeps syncing after its predecessor was restarted.
     Registered(crate::cursor::ScopeIncarnation),
     /// No cursor. Only the strategy-downgrade tail builds this, for a scope it
     /// found cursorless when it retook the lock: a cursor installed after
     /// that (a deferred walk holding the scope's owner, say) is someone
     /// else's fresh work, which the tail must neither reset nor condemn.
-    /// Engine-internal: no producer stamps a cursorless identity.
     Absent,
+    /// Vacancy observed before a scoped verdict was queued. The fence also
+    /// rejects an install followed by a restart that left the scope vacant.
+    Vacant(crate::cursor::ScopeDriveGeneration),
 }
 
 impl ScopePresence {
     /// Whether the registry no longer holds what this expects for `scope`.
     pub(super) fn lost(self, cursors: &crate::cursor::CursorRegistry, scope: &CursorScope) -> bool {
-        let current = crate::engine::supervisor::current_scope_incarnation(cursors, scope);
+        let (current, fence) = cursors.scope_registration(scope);
         match self {
             Self::Registered(incarnation) => current != Some(incarnation),
             Self::Absent => current.is_some(),
+            Self::Vacant(observed) => current.is_some() || fence != observed,
         }
     }
 }

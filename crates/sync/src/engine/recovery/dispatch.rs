@@ -366,7 +366,15 @@ async fn handle_engine_directive(
             engine_pause(ctx, PauseReason::OperatorOverrideRequired);
         }
         EngineDirective::DisableScope(directive_scope) => {
-            disable_scope(ctx, directive_scope, error.clone()).await;
+            // A deferred inventory install is serialized by the scope owner,
+            // independently of the reopen lock. Validate again after acquiring
+            // it so a folder restored while we waited keeps its new cursor.
+            let Some(_owner) = super::scoped::scope_owner(ctx, &directive_scope).await else {
+                return RecoveryFollowUp::None;
+            };
+            if !stale_attribution(ctx, &EngineDirective::DisableScope(directive_scope.clone())) {
+                disable_scope(ctx, directive_scope, error).await;
+            }
         }
         // EngineDirective is #[non_exhaustive] from bifrost-types; new
         // variants land here unhandled and require explicit dispatch
@@ -546,10 +554,10 @@ pub(in crate::engine) fn stale_generation(ctx: &RecoveryContext<'_>) -> bool {
 }
 
 /// True when this request is attributed to a scope lifecycle (a deferred
-/// inventory walk's failure carries the scope it walked and the epoch it was
-/// recorded at; a stamped drive also the registry incarnation it drove) that
-/// has ended or whose cursor has been replaced, or when its scoped directive
-/// targets another scope. Called under the reopen lock, before any effect. A walk that crossed
+/// inventory walk carries its epoch and either a registered cursor identity
+/// or a vacancy fence) that has ended or whose cursor has been replaced,
+/// or when its scoped directive targets another scope. Called under the
+/// reopen lock, before any effect. A walk that crossed
 /// a provider deletion or a quarantine reports about the retired lifecycle: it
 /// must not restart, disable or schema-clear on its behalf, and in particular
 /// must not establish a quarantined scope again. The walk's epoch describes

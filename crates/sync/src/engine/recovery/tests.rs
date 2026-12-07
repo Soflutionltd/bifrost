@@ -845,6 +845,7 @@ async fn a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_sc
     assert!(harness.slot.cursors.snapshot(&orphan).is_none());
     let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
     let generation = harness.slot.current.load().generation();
+    let stamp = crate::Stamp::for_scope(generation, &harness.slot.cursors, &orphan, epoch);
     let walk_fence = harness.slot.coverage.scope_fence(&orphan);
     let observed = harness.slot.deferred_schema_reset.completed();
     // The sibling's clear, run in the gap.
@@ -867,7 +868,7 @@ async fn a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_sc
         .recover_walk(
             error,
             generation,
-            (orphan.clone(), epoch),
+            (orphan.clone(), epoch, stamp),
             walk_fence,
             observed,
         )
@@ -904,6 +905,7 @@ async fn a_walk_failing_with_a_directive_for_another_scope_resumes_its_own() {
     assert!(harness.slot.cursors.snapshot(&orphan).is_none());
     let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
     let generation = harness.slot.current.load().generation();
+    let stamp = crate::Stamp::for_scope(generation, &harness.slot.cursors, &orphan, epoch);
     let walk_fence = harness.slot.coverage.scope_fence(&orphan);
     let observed = harness.slot.deferred_schema_reset.completed();
     let other_epoch = harness.slot.cursors.lifecycle_epoch(&other);
@@ -915,7 +917,7 @@ async fn a_walk_failing_with_a_directive_for_another_scope_resumes_its_own() {
                 bifrost_types::AccountOperation::EstablishCursor,
             ),
             generation,
-            (orphan.clone(), epoch),
+            (orphan.clone(), epoch, stamp),
             walk_fence,
             observed,
         )
@@ -984,6 +986,7 @@ async fn a_walk_restart_that_exhausts_its_budget_keeps_the_scope_for_resume() {
     step(1).await;
     let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
     let generation = harness.slot.current.load().generation();
+    let stamp = crate::Stamp::for_scope(generation, &harness.slot.cursors, &orphan, epoch);
     let walk_fence = harness.slot.coverage.scope_fence(&orphan);
     let observed = harness.slot.deferred_schema_reset.completed();
     let restart = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
@@ -996,7 +999,7 @@ async fn a_walk_restart_that_exhausts_its_budget_keeps_the_scope_for_resume() {
         .recover_walk(
             restart,
             generation,
-            (orphan.clone(), epoch),
+            (orphan.clone(), epoch, stamp),
             walk_fence,
             observed,
         )

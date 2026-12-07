@@ -194,17 +194,70 @@ async fn a_queued_receipt_stamped_quarantine_spares_a_cursor_restored_since() {
     engine.detach(&id).await.expect("detach");
 }
 
-/// A receipt stamp names a scope only when the request scope is the
-/// directive's target and has a registered cursor.
+#[tokio::test]
+async fn restored_scope_walk_quarantine_rechecks_vacancy_under_the_establishment_owner() {
+    let scope = folder("restored");
+    let account = Arc::new(common::StubAccount::new(vec![]));
+    let (engine, slot, id) = attach(
+        "walk-recovery-owner",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let generation = slot.current.load().generation();
+    let epoch = slot.cursors.lifecycle_epoch(&scope);
+    let fence = slot.coverage.scope_fence(&scope);
+    for park_after_restore in [false, true] {
+        slot.cursors.delete(&scope);
+        let stamp = Stamp::for_scope(generation, &slot.cursors, &scope, epoch);
+        let owner = slot
+            .coverage
+            .establishment_owner(&scope)
+            .acquire_preempting()
+            .await;
+        let mut recover = std::pin::pin!(slot.recover_walk(
+            revoked(&scope),
+            generation,
+            (scope.clone(), epoch, stamp),
+            fence,
+            slot.deferred_schema_reset.completed(),
+        ));
+        assert!(futures::poll!(&mut recover).is_pending());
+        let restored = common::cursor_for(&scope, b"restored");
+        assert!(slot.cursors.put(restored.clone()));
+        if park_after_restore {
+            slot.cursors.delete(&scope);
+        }
+        drop(owner);
+        recover.await;
+        assert_eq!(slot.cursors.lifecycle_epoch(&scope), epoch);
+        assert_eq!(
+            slot.cursors.snapshot(&scope),
+            (!park_after_restore).then_some(restored)
+        );
+    }
+    let current = Stamp::for_scope(generation, &slot.cursors, &scope, epoch);
+    slot.recover_walk(
+        revoked(&scope),
+        generation,
+        (scope.clone(), epoch, current),
+        fence,
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert_ne!(slot.cursors.lifecycle_epoch(&scope), epoch);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// Receipt stamps require an exact target even when the scope is vacant.
 #[test]
-fn a_receipt_stamp_names_only_a_registered_target() {
+fn a_receipt_stamp_names_only_the_directive_target() {
     let generation = crate::types::AccountGeneration::for_test(3);
     let cursors = crate::cursor::CursorRegistry::new();
     let scope = folder("unregistered");
-    assert_eq!(
+    assert!(matches!(
         Stamp::at_receipt(generation, &cursors, Some(&scope), &revoked(&scope)),
-        Stamp::Incarnation(generation)
-    );
+        Stamp::VacantScope { .. }
+    ));
     assert_eq!(
         Stamp::at_receipt(
             generation,

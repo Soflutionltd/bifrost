@@ -1357,6 +1357,7 @@ impl SyncEngine {
             account_id.clone(),
             sink_target,
             crate::push::SinkIdentity {
+                cursors: Arc::clone(&cursors),
                 attachment: first_revision.attachment(),
                 current: Arc::clone(&current),
             },
@@ -1920,7 +1921,7 @@ async fn walk_deferred_item(
         // The account resets completed when the walk was admitted: what its
         // failure is an observation of.
         let mut observed_reset: super::recovery::ResetCount;
-        let outcome = loop {
+        let (outcome, stamp) = loop {
             if !control.wait_until_running(&shutdown).await {
                 return Step::Finished;
             }
@@ -2128,6 +2129,10 @@ async fn walk_deferred_item(
                     true,
                 );
             }
+            // Attribute the walk under its establishment owner. A healthy
+            // folder installed after its verdict keeps syncing, even if a
+            // later restart removes that cursor before recovery dispatch.
+            let stamp = Stamp::for_scope(walked_generation, &cursors, &scope, inventory.epoch);
             // The pre-walk fence check again, now that every wait above - a
             // pause, a throttle, admission - is behind us. A reset can commit
             // inside any of them (a schema reset parked under a pause runs the
@@ -2140,7 +2145,7 @@ async fn walk_deferred_item(
             // must not be sent while holding it.
             if coverage.scope_fence(&scope) != inventory.fence {
                 drop(admitted);
-                break Ok(crate::multiplexer::FusionOutcome::Invalidated);
+                break (Ok(crate::multiplexer::FusionOutcome::Invalidated), stamp);
             }
             // A restart condemned this scope's row and its purge has not
             // committed: a `Resume` item holds a cursor of that row, and a
@@ -2149,7 +2154,7 @@ async fn walk_deferred_item(
             // the scope's establishment owner, after every wait.
             if ctx.deferred_repairs.owes_purge(&scope, inventory.epoch) {
                 drop(admitted);
-                break Ok(crate::multiplexer::FusionOutcome::Invalidated);
+                break (Ok(crate::multiplexer::FusionOutcome::Invalidated), stamp);
             }
             if acc.defer_establishment(&scope) {
                 return requeue(
@@ -2233,7 +2238,7 @@ async fn walk_deferred_item(
                     reread,
                 );
             }
-            break result;
+            break (result, stamp);
         };
         // A sibling walk's recovery, or any other reset or repair, can have
         // superseded this scope while the walk ran. Its outcome is then an
@@ -2398,7 +2403,7 @@ async fn walk_deferred_item(
                         ctx.recover_walk(
                             error,
                             walked_generation,
-                            (scope, inventory.epoch),
+                            (scope, inventory.epoch, stamp),
                             inventory.fence,
                             observed_reset,
                         )
@@ -2426,7 +2431,7 @@ async fn walk_deferred_item(
                         bifrost_types::AccountOperation::EstablishCursor,
                     ),
                     walked_generation,
-                    (scope, inventory.epoch),
+                    (scope, inventory.epoch, stamp),
                     inventory.fence,
                     observed_reset,
                 )

@@ -4,6 +4,7 @@ use super::{
     Arc, ChangeCursor, DynCheckpointStore, WriterHandle, WriterRequest, ack_writer, mpsc, oneshot,
     take_ack_writer,
 };
+use crate::Stamp;
 use crate::cursor::store::CheckpointStore;
 use crate::mutation::campaign::{
     MutationBucket, classify_item_outcome, queue_unresolved_for_retry,
@@ -3958,22 +3959,25 @@ fn per_item_engine_failure_returns_the_directive_for_forwarding() {
 fn per_item_engine_recovery_forwards_once_per_distinct_directive() {
     let inbox = CursorScope::Folder(FolderId("INBOX".into()));
     let archive = CursorScope::Folder(FolderId("Archive".into()));
-    let mut forwarded = std::collections::HashSet::new();
+    let mut forwarded = std::collections::HashMap::new();
 
     assert!(should_forward_engine_recovery(
         &mut forwarded,
-        &EngineDirective::RestartScope(inbox.clone())
+        &EngineDirective::RestartScope(inbox.clone()),
+        Stamp::Unattributed,
     ));
     assert!(
         !should_forward_engine_recovery(
             &mut forwarded,
-            &EngineDirective::RestartScope(inbox.clone())
+            &EngineDirective::RestartScope(inbox.clone()),
+            Stamp::Unattributed,
         ),
         "every failed object naming one directive shares one reopen request"
     );
     assert!(should_forward_engine_recovery(
         &mut forwarded,
-        &EngineDirective::RestartScope(archive)
+        &EngineDirective::RestartScope(archive),
+        Stamp::Unattributed,
     ));
 }
 
@@ -3986,7 +3990,7 @@ fn per_item_engine_recovery_forwards_once_per_distinct_directive() {
 #[test]
 fn mixed_batch_directives_are_not_suppressed_by_a_shared_target() {
     let inbox = CursorScope::Folder(FolderId("INBOX".into()));
-    let mut forwarded = std::collections::HashSet::new();
+    let mut forwarded = std::collections::HashMap::new();
 
     for directive in [
         EngineDirective::RestartAccount,
@@ -3999,7 +4003,7 @@ fn mixed_batch_directives_are_not_suppressed_by_a_shared_target() {
         EngineDirective::DisableScope(inbox.clone()),
     ] {
         assert!(
-            should_forward_engine_recovery(&mut forwarded, &directive),
+            should_forward_engine_recovery(&mut forwarded, &directive, Stamp::Unattributed),
             "{directive:?} must reach the reopen listener on its own"
         );
         assert!(
