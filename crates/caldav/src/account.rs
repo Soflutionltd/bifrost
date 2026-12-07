@@ -689,6 +689,17 @@ impl Account for CalDavAccount {
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
         Box::pin(async move {
+            // A create copied from a read marked `incomplete` would write a
+            // series on a schedule the original may not have (or, empty, a
+            // one-off of a series): refused before any I/O, whatever it
+            // carries. An Outlook user copying a meeting series expects the
+            // copy to repeat as the original does or to be told it cannot.
+            if event.recurrence.incomplete {
+                return Err(patch_error(
+                    AccountOperation::EventCreate,
+                    PatchError::PartialRecurrenceInput,
+                ));
+            }
             let calendar_url = Self::calendar_url(
                 &client,
                 default_calendar_url.as_deref(),
@@ -1231,7 +1242,7 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
                 .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
                 .text(DiagnosticText::support_only(
                     "CalDAV event recurrence was copied from an incomplete read; \
-                     replacing the series from it would drop the dates the read lost",
+                     writing a series from it would drop what the read lost",
                 ))
                 .try_build()
                 .expect("valid partial recurrence refusal");

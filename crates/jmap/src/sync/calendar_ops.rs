@@ -236,6 +236,19 @@ pub(crate) fn create(
     event: EventCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
     Box::pin(async move {
+        // A create copied from a read marked `incomplete` is refused before
+        // any I/O whatever it carries: its schedule is what the read could
+        // carry, and an empty marked value (a keyless occurrence, a series
+        // whose only override key was dropped) cannot be told from a series.
+        // An Outlook user copying a meeting series expects the copy to repeat
+        // as the original does or to be told it cannot, never a copy on a
+        // different schedule or a silent one-off.
+        if event.recurrence.incomplete {
+            return Err(unsupported(
+                AccountOperation::EventCreate,
+                "this JMAP recurrence was copied from an incomplete read; creating a series from it would drop what the read lost",
+            ));
+        }
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
         let mut set = CalendarEventSet::new();
         let create_id = set.create_item(jmap_create_from_event(
@@ -284,7 +297,7 @@ pub(crate) fn update(
         {
             return Err(unsupported(
                 operation,
-                "this JMAP recurrence was copied from an incomplete read; replacing the series from it would drop the dates the read lost",
+                "this JMAP recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
             ));
         }
         let expected = super::mutation::caller_state(

@@ -655,7 +655,12 @@ its scope and action.
   write. No echo is inferred from equal projections, since two resources can
   project the same partial recurrence over different hidden dates. A caller
   changing the schedule sends a recurrence it built; one changing anything
-  else leaves the recurrence out. A create is not checked yet.
+  else leaves the recurrence out. `event_create` refuses a recurrence marked
+  `incomplete` the same way before any I/O, even one with no rule and no
+  dates (`reference/types.md`, "Recurrence on create"). The reader also marks
+  the recurrence `incomplete` when the VEVENT carries a second `RRULE` or any
+  `EXRULE`: the one rule shown is then not the series' schedule, so a copy of
+  it is refused as write input rather than written as the series.
   Scalar patches splice around the stored lines and keep them. Those lines,
   the overrides and a rule `UNTIL` are values written for the master's
   `DTSTART`, so a start or all-day edit that moves it at all - to another

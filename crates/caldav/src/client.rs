@@ -1267,6 +1267,76 @@ mod tests {
         );
     }
 
+    /// A create whose recurrence was read `incomplete` is refused before any
+    /// request, even with no rule and no dates (a keyless occurrence and an
+    /// unreadable series read alike), and without the mark it is sent.
+    #[tokio::test]
+    async fn a_create_copied_from_an_incomplete_read_is_refused_before_any_request() {
+        use bifrost_types::account::Account as _;
+
+        for recurrence in [
+            bifrost_types::EventRecurrence {
+                rrule: Some("FREQ=DAILY".to_string()),
+                incomplete: true,
+                ..bifrost_types::EventRecurrence::default()
+            },
+            bifrost_types::EventRecurrence {
+                incomplete: true,
+                ..bifrost_types::EventRecurrence::default()
+            },
+        ] {
+            let script = dav_script([dav_dropped_after_send()]);
+            let client = Arc::new(CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = crate::account::CalDavAccount::for_tests(
+                client,
+                "https://dav.example.test/cal/work/",
+            );
+            let create = |recurrence| bifrost_types::EventCreate {
+                calendar_id: bifrost_types::CalendarId(
+                    "https://dav.example.test/cal/work/".to_string(),
+                ),
+                title: Some("one".to_string()),
+                description: None,
+                location: None,
+                start: bifrost_types::EventTime::from_observed(
+                    "2026-06-02T09:00:00Z".to_string(),
+                    None,
+                ),
+                end: bifrost_types::EventTime::from_observed(
+                    "2026-06-02T10:00:00Z".to_string(),
+                    None,
+                ),
+                status: bifrost_types::EventStatus::Confirmed,
+                availability: bifrost_types::EventAvailability::Busy,
+                visibility: bifrost_types::EventVisibility::Default,
+                organizer: None,
+                attendees: Vec::new(),
+                recurrence,
+            };
+            let error = account
+                .event_create(create(recurrence.clone()))
+                .await
+                .expect_err("a marked create must be refused");
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventCreate),
+                "{error:?}"
+            );
+            assert!(transcripts(&script).is_empty(), "{recurrence:?}");
+
+            // Unmarked, the same create reaches the wire (the script drops it).
+            let unmarked = bifrost_types::EventRecurrence {
+                incomplete: false,
+                ..recurrence
+            };
+            let _ = account.event_create(create(unmarked)).await;
+            assert_eq!(transcripts(&script).len(), 1);
+        }
+    }
+
     /// The `MOVE` leg of a relocate must not be replayed either.
     ///
     /// Twin of `bifrost-carddav`'s

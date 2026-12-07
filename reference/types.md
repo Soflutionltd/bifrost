@@ -1287,12 +1287,37 @@ presence checks (is anything changing, which snapshot to read, whether a move
 carries content) see the real change, and reads the recurrence only through
 `EventPatch::recurrence_write`, which yields `None` for no edit and an empty
 recurrence for `Clear`; inside a provider an empty recurrence therefore means
-"clear". A `Set` carrying a rule or dates is a schedule write even when copied
-from an `incomplete` read: providers keep their own guards for that (Graph's
-echo and range-edit matching, the Google, CalDAV and JMAP snapshot refusals),
-and `Clear` stays subject to the refusals a provider makes where removing the
+"clear". A `Set` carrying a rule or dates is a schedule write, and every
+provider reads `incomplete` on it: one marked `incomplete` is refused
+`Unsupported` before any I/O on Google, CalDAV and JMAP, and on Graph unless
+it matches the stored series as an echo or an end-only range edit. Its rule
+and date lists are what a read could carry, not what the series holds, so
+replaying it onto that series after a repair, or onto another series, would
+drop what the read lost. Providers keep their snapshot refusals besides (the
+body or object written over may itself hold what the model cannot carry), and
+`Clear` stays subject to the refusals a provider makes where removing the
 rule would lose data it holds. An editor should leave `recurrence` out when
 the user did not touch the schedule.
+
+**Recurrence on create.** Every provider refuses an `EventCreate` whose
+recurrence is marked `incomplete` `Unsupported` before any I/O, even one with
+no rule and no dates: an empty marked value is what a keyless occurrence, a
+Graph series whose pattern could not be read, and a JMAP series whose only
+override key was dropped all deliver, and create has no stored schedule to
+keep. An Outlook user copying a meeting series expects the copy to repeat as
+the original does or to be told it cannot, never a copy on a different
+schedule or a silent one-off. A caller copying one occurrence as a standalone
+event sends a fresh recurrence. Accepted limit: an unmarked recurrence is what
+the read reports it carried, not a whole-series clone. Edited occurrences
+(CalDAV override VEVENTs, JMAP patched overrides) are not in the create
+payload, and a reader loss the provider does not report is not caught.
+
+`incomplete` means the shown schedule may not be the series' real one: a date
+dropped or aliased, a rule not read exactly (Graph's inexact or unknown
+pattern), or a rule line the model has no room for. Google and CalDAV mark a
+second RRULE and an EXRULE so; JMAP refuses the whole row on several
+`recurrenceRules` or any `excludedRecurrenceRules`, and Graph holds one
+pattern per series.
 
 **Recurrence date keys.** `EventRecurrence::rdate`, `exdate` and
 `recurrence_id` are typed keys (`OccurrenceKey`: a date, or a wall clock;

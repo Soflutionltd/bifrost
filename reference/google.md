@@ -2503,7 +2503,9 @@ whose input is marked `incomplete` (copied from a read that lost dates or
 lines, or aliased keys) is refused `Unsupported` before any request: replayed
 after the series was repaired, or onto another series, it would rewrite the
 array without what the read lost. A caller changing the schedule sends a
-recurrence it built. A rule or a clear on a snapshot that names a series
+recurrence it built. `create` refuses a recurrence marked `incomplete` the
+same way before any request, even one with no rule and no dates
+(`reference/types.md`, "Recurrence on create"). A rule or a clear on a snapshot that names a series
 (`recurringEventId` or `originalStartTime`) is `Unsupported` too, checked
 before the move and on its destination: the schedule belongs to the series,
 and an Outlook user editing one meeting expects only that meeting touched. The

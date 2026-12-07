@@ -3098,6 +3098,29 @@ async fn an_incomplete_recurrence_write_is_refused_before_io() {
     assert!(!transport.calls().is_empty());
 }
 
+/// A create copied from a read marked `incomplete` is refused before any
+/// I/O, with a rule or with nothing at all.
+#[tokio::test]
+async fn an_incomplete_recurrence_create_is_refused_before_io() {
+    for rrule in [Some("FREQ=DAILY".to_string()), None] {
+        let transport = ScriptedQueryTransport::new(Vec::new());
+        let mut event = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
+        event.recurrence = EventRecurrence {
+            rrule,
+            incomplete: true,
+            ..EventRecurrence::default()
+        };
+        let error = create(transport.account(), event)
+            .await
+            .expect_err("partial copy refused");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+        );
+        assert!(transport.calls().is_empty());
+    }
+}
+
 fn jmap_event(properties: Value) -> JmapCalendarEvent {
     JmapCalendarEvent {
         properties: serde_json::from_value(properties).expect("event"),

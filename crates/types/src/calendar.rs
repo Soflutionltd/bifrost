@@ -608,15 +608,27 @@ pub struct EventRecurrence {
     pub rdate: Vec<RecurrenceDate>,
     pub exdate: Vec<OccurrenceKey>,
     pub recurrence_id: Option<OccurrenceKey>,
-    /// The provider read recurrence dates it could not represent: a value was
-    /// dropped (malformed, an unresolvable zone, the second pass of a
-    /// fall-back hour), or two explicit keys name one instant; or this row is
-    /// an occurrence whose original start has no key on its series' clock, so
+    /// The schedule shown here may not be the series' real one: the provider
+    /// read recurrence data it could not represent. Causes include a date
+    /// value dropped (malformed, an unresolvable zone, the second pass of a
+    /// fall-back hour), two explicit keys naming one instant, a rule the
+    /// provider could not read or could not read exactly, a rule line the
+    /// shared model has no room for (a second RRULE, an EXRULE), or an
+    /// occurrence whose original start has no key on its series' clock, so
     /// `recurrence_id` is absent though the row belongs to a series. The
-    /// recurrence data is then partial, and the source (`raw_ical` where the
-    /// provider has one) is authoritative. Ignored on writes: a recurrence
-    /// with no rule and no dates is no edit whatever this says (see
-    /// [`RecurrenceEdit`]).
+    /// source (`raw_ical` where the provider has one) is authoritative.
+    ///
+    /// On writes it is read, not ignored. A schedule copied from such a read
+    /// is what the read could carry, not what the series holds, so writing it
+    /// would silently drop what was lost: an [`EventCreate`] whose recurrence
+    /// is marked is refused `Unsupported` before any I/O, whatever it carries
+    /// (an empty marked value cannot tell a keyless occurrence from an
+    /// unreadable series), and a [`RecurrenceEdit::Set`] carrying a rule or
+    /// dates is refused the same way unless the provider proves it an echo or
+    /// end-only range edit of what it stores (Graph). A `Set` with no rule and
+    /// no dates stays no edit whatever this says. A caller copying one
+    /// occurrence as a standalone event, or writing a schedule the user
+    /// built, sends a fresh recurrence, which is not marked.
     pub incomplete: bool,
 }
 
@@ -735,6 +747,12 @@ pub struct EventCreate {
     pub visibility: EventVisibility,
     pub organizer: Option<EventOrganizer>,
     pub attendees: Vec<EventAttendee>,
+    /// Refused `Unsupported` before any I/O when marked
+    /// [`incomplete`](EventRecurrence::incomplete), even with no rule and no
+    /// dates: an Outlook user copying a meeting series expects the copy to
+    /// repeat as the original does or to be told it cannot, never a copy on a
+    /// different schedule or a silent one-off. `recurrence_id` is never
+    /// written.
     pub recurrence: EventRecurrence,
 }
 
@@ -782,8 +800,9 @@ pub struct EventPatch {
 /// neither cleared nor refused, so [`Set`](Self::Set) of such a value is no
 /// edit at all. A `Set` carrying a rule or dates is a schedule write, which a
 /// provider may still refuse (or, for Graph, recognise as an echo of what it
-/// holds); an editor should leave `recurrence` out when the user did not
-/// touch the schedule.
+/// holds); one marked [`incomplete`](EventRecurrence::incomplete) is refused
+/// unless so recognised. An editor should leave `recurrence` out when the user
+/// did not touch the schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecurrenceEdit {

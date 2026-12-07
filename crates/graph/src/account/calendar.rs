@@ -228,6 +228,20 @@ pub(crate) async fn create(
     event: EventCreate,
 ) -> Result<bifrost_types::Created<EventId>, AccountError> {
     public::reject_calendar(&event.calendar_id, AccountOperation::EventCreate)?;
+    // A create copied from a read marked `incomplete` has no stored series to
+    // be an echo of, so it is refused whatever it carries: an inexact or
+    // unreadable pattern would be created as a different schedule or, empty,
+    // as a one-off of a series. An Outlook user copying a meeting series
+    // expects the copy to repeat as the original does or to be told it
+    // cannot. A caller copying one occurrence sends a fresh recurrence.
+    if event.recurrence.incomplete {
+        return Err(unsupported_error(
+            AccountOperation::EventCreate,
+            "Graph recurrence copied from an incomplete read cannot be created as a series; \
+             a create needs a complete recurrence"
+                .to_string(),
+        ));
+    }
     reject_create_organizer(&event)?;
     reject_unwritable_status(event.status, AccountOperation::EventCreate)?;
     reject_unusable_write_times(
@@ -5403,6 +5417,32 @@ mod tests {
             bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventCreate)
         ));
         assert!(script.requests().is_empty());
+    }
+
+    /// A create copied from a read marked `incomplete` is refused before any
+    /// request, with a rule or with nothing at all (Graph delivers an
+    /// unreadable pattern as an empty marked series).
+    #[tokio::test]
+    async fn create_copied_from_an_incomplete_read_is_refused_before_any_request() {
+        for rrule in [Some("FREQ=DAILY".to_string()), None] {
+            let (account, script) = scripted_search_account_pages(Vec::new());
+            let mut event = create_with_times("2026-06-02T12:00:00", "2026-06-02T13:00:00");
+            event.recurrence = bifrost_types::EventRecurrence {
+                rrule,
+                incomplete: true,
+                ..bifrost_types::EventRecurrence::default()
+            };
+
+            let error = create(account, event)
+                .await
+                .expect_err("a marked create is refused");
+
+            assert!(matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+            ));
+            assert!(script.requests().is_empty());
+        }
     }
 
     /// The empty-start refusal runs before the fetch and before the

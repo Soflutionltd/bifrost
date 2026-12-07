@@ -347,9 +347,16 @@ fn project_event(
             .iter()
             .chain(&exdate_keys),
     );
+    // The shared model holds one rule and no exclusion rule. A second RRULE
+    // (RFC 5545 leaves the set several make undefined, but other clients
+    // still write them) or an EXRULE (deprecated, still met) means the rule
+    // shown is not the series' whole schedule, so the read is marked and a
+    // copy of it is refused as write input rather than written as the series.
+    let unshown_rule =
+        props.all_with_name("RRULE").len() > 1 || !props.all_with_name("EXRULE").is_empty();
     let recurrence = EventRecurrence {
         rrule: props.first("RRULE").map(ToString::to_string),
-        incomplete: rdate.lost || exdate.lost || aliased,
+        incomplete: rdate.lost || exdate.lost || aliased || unshown_rule,
         rdate: rdate.values,
         exdate: exdate_keys,
         recurrence_id,
@@ -536,7 +543,8 @@ pub(crate) enum PatchError {
     /// `WriteError`): a request fault, `Request(Malformed)`.
     Write(WriteError),
     /// The recurrence to write was copied from a read marked `incomplete`
-    /// (see `refuse_partial_recurrence`). `Unsupported`, like the two
+    /// (see `refuse_partial_recurrence`; `event_create` refuses a marked
+    /// create the same way). `Unsupported`, like the two
     /// recurrence refusals above, but about the input rather than the
     /// resource written over.
     PartialRecurrenceInput,
@@ -4606,6 +4614,32 @@ mod tests {
         )
         .expect("scalar patch");
         assert!(renamed.contains("EXDATE;TZID=Office:20260603T090000"));
+    }
+
+    /// A rule line the shared model has no room for (a second RRULE, an
+    /// EXRULE) marks the read incomplete: the one rule shown is not the
+    /// series' schedule, so a copy of it must not be written as one.
+    #[test]
+    fn a_rule_line_the_model_cannot_hold_marks_the_read_incomplete() {
+        let read = |extra: &str| {
+            parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                     DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n{extra}\
+                     END:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+            .recurrence
+        };
+        assert!(!read("").incomplete);
+        for extra in ["RRULE:FREQ=WEEKLY\r\n", "EXRULE:FREQ=WEEKLY;BYDAY=MO\r\n"] {
+            let recurrence = read(extra);
+            assert_eq!(recurrence.rrule.as_deref(), Some("FREQ=DAILY"), "{extra:?}");
+            assert!(recurrence.incomplete, "{extra:?}");
+        }
     }
 
     /// A schedule copied from a partial read is refused on the input, not

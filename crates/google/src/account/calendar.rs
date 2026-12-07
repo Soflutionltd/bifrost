@@ -222,6 +222,7 @@ pub(crate) fn create(
     event: EventCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
     Box::pin(async move {
+        refuse_partial_create(&event)?;
         reject_create_organizer(&event)?;
         reject_unusable_write_times(
             AccountOperation::EventCreate,
@@ -505,6 +506,27 @@ fn refuse_partial_recurrence(patch: &EventPatch) -> Result<(), AccountError> {
             crate::error::Error::unsupported_with(
                 operation,
                 "Google event recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
+            ),
+            GmailErrorContext::calendar_collection(operation),
+        ));
+    }
+    Ok(())
+}
+
+/// A create whose recurrence is marked `incomplete` is refused `Unsupported`
+/// before any I/O, even one with no rule and no dates: a keyless occurrence
+/// and a series whose schedule could not be read look alike, and create has
+/// no stored schedule to keep. An Outlook user copying a meeting series
+/// expects the copy to repeat as the original does or to be told it cannot,
+/// never a copy on a different schedule or a silent one-off. A caller copying
+/// one occurrence as its own event sends a fresh recurrence.
+fn refuse_partial_create(event: &EventCreate) -> Result<(), AccountError> {
+    if event.recurrence.incomplete {
+        let operation = AccountOperation::EventCreate;
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                operation,
+                "Google event recurrence was copied from an incomplete read; creating a series from it would drop what the read lost",
             ),
             GmailErrorContext::calendar_collection(operation),
         ));
@@ -5224,6 +5246,31 @@ mod tests {
             AccountErrorKind::Unsupported(AccountOperation::EventCreate)
         ));
         assert!(script.requests().is_empty());
+    }
+
+    /// A create copied from a read marked `incomplete` is refused before any
+    /// request, with a rule or with nothing at all.
+    #[tokio::test]
+    async fn create_copied_from_an_incomplete_read_is_refused_before_any_request() {
+        for rrule in [Some("FREQ=DAILY".to_string()), None] {
+            let (client, script) = scripted_client(Vec::new());
+            let mut event = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
+            event.recurrence = EventRecurrence {
+                rrule,
+                incomplete: true,
+                ..EventRecurrence::default()
+            };
+
+            let error = create(client, event)
+                .await
+                .expect_err("a marked create is refused");
+
+            assert!(matches!(
+                error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+            ));
+            assert!(script.requests().is_empty());
+        }
     }
 
     /// A consumer echoing the whole event sends its unchanged start back with

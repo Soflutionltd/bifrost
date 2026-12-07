@@ -850,7 +850,10 @@ marked `incomplete` (an inexact pattern read) is honoured as the echo or range
 edit it is against the stored series; one that would replace the series is
 `Unsupported`, since it would write the lossy shown rule over whatever series
 the patch lands on, and a caller replacing the pattern sends a recurrence it
-built. An empty attendee list in a patch is sent as `[]` and
+built. A create has no stored series to echo, so `create` refuses a
+recurrence marked `incomplete` `Unsupported` before any request, even one
+with no rule (an unreadable pattern would otherwise be created as a
+one-off; `reference/types.md`, "Recurrence on create"). An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
 -> Windows table, refused pre-payload by what the refusal is about: a
 slash-shaped (IANA) id missing from the table may be a real zone this crate
