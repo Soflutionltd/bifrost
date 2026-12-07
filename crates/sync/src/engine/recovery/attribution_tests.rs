@@ -550,3 +550,43 @@ async fn a_restart_waiting_for_its_owner_spares_a_replaced_cursor() {
     assert_eq!(slot.coverage.scope_fence(&scope), coverage_fence);
     engine.detach(&id).await.expect("detach");
 }
+
+/// A walk's verdict loses its authority under the scope's owner when the
+/// coverage fence it walked under moved, even with the scope still vacant at
+/// the same drive generation (a lineage begin), and the loss for the fence
+/// alone hands the scope on through the producer's `superseded` flag, as
+/// dispatch's `stale_attribution` does.
+///
+/// Ablation: without the fence comparison in `attribution_lost` the moved
+/// fence is not seen and the old verdict would condemn or reset the new
+/// lineage.
+#[tokio::test]
+async fn a_walk_verdict_loses_authority_under_the_owner_when_its_fence_moved() {
+    let scope = folder("relineaged");
+    let account = Arc::new(common::StubAccount::new(vec![]));
+    let (engine, slot, id) = attach(
+        "walk-fence-owner-recheck",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let generation = slot.current.load().generation();
+    let epoch = slot.cursors.lifecycle_epoch(&scope);
+    let stamp = Stamp::for_scope(generation, &slot.cursors, &scope, epoch);
+    let fence = slot.coverage.scope_fence(&scope);
+    let superseded = std::sync::atomic::AtomicBool::new(false);
+    let writer = slot.writer();
+    let mut ctx = slot.recovery(&writer);
+    stamp.apply(&mut ctx, Some(&scope));
+    ctx.attributed_fence = Some(fence);
+    ctx.superseded = Some(&superseded);
+    assert!(!scoped::attribution_lost(&ctx, &scope));
+    assert!(!superseded.load(Ordering::Relaxed));
+    let drive = slot.cursors.drive_generation(&scope);
+    slot.coverage.raise_scope_fence(&scope);
+    assert_eq!(slot.cursors.drive_generation(&scope), drive);
+    assert!(slot.cursors.snapshot(&scope).is_none());
+    assert!(scoped::attribution_lost(&ctx, &scope));
+    assert!(superseded.load(Ordering::Relaxed));
+    drop(ctx);
+    engine.detach(&id).await.expect("detach");
+}

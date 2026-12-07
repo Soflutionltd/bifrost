@@ -426,15 +426,36 @@ pub(super) fn repair_epoch(
 /// moved, or its observed cursor incarnation or vacancy no longer holds.
 /// Rechecked where a repair is about to delete or condemn, since provider
 /// deletion can retire a scope outside the reopen lock.
+///
+/// A deferred walk's verdict also carries the coverage fence it walked under
+/// (`attributed_fence`), which dispatch checks in [`stale_attribution`]. It is
+/// checked again here, under the owner: a lineage begin can move the fence
+/// while the scope stays vacant at the same drive generation, and a verdict
+/// about the superseded lineage must not condemn or reset the new one. As at
+/// dispatch, a loss for the fence alone raises the producer's `superseded`
+/// flag so the walk hands the still-cursorless scope on rather than leaving
+/// it with no wakeup.
 pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -> bool {
     let Some((attributed, epoch)) = &ctx.attributed else {
         return false;
     };
-    attributed == scope
-        && (ctx.cursors.lifecycle_epoch(scope) != *epoch
-            || ctx
-                .scope_presence
-                .is_some_and(|presence| presence.lost(&ctx.cursors, scope)))
+    if attributed != scope {
+        return false;
+    }
+    if ctx.cursors.lifecycle_epoch(scope) != *epoch
+        || ctx
+            .scope_presence
+            .is_some_and(|presence| presence.lost(&ctx.cursors, scope))
+    {
+        return true;
+    }
+    let superseded = ctx
+        .attributed_fence
+        .is_some_and(|fence| ctx.coverage.scope_fence(scope) != fence);
+    if superseded && let Some(flag) = ctx.superseded {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    superseded
 }
 
 /// Record a declined restart's condemnation of `scope`'s row at `epoch`
@@ -454,11 +475,19 @@ pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
 /// scope is registered and costs at most one spare reset if the scope becomes
 /// cursorless again at this epoch, never a resume of a condemned row. A
 /// restart whose scope was installed before this decision is not parked, and
-/// that install may descend from the condemned row. Neither the purge record
-/// nor the scope fence can tell: an equal fence admits a fresh `Ready`
-/// install, and a legacy row's non-deleting lineage bootstrap moves the fence
-/// while keeping the very row. Acting on it needs explicit lineage
-/// provenance carried from the walk's verdict to the install.
+/// not run either: a scope-attributed verdict carries the vacancy it was
+/// raised against, and every path (dispatch's `stale_attribution`, this
+/// function, `restart_scope_admitted`) declines it once a cursor holds the
+/// scope. Ruled by the yardstick: an enterprise user whose folder started
+/// syncing again expects it to keep syncing, not to be emptied by a verdict
+/// about the walk that preceded it. The install could in principle descend
+/// from the rejected row (it won before the purge record existed, and an
+/// equal fence or a non-deleting lineage bootstrap cannot prove otherwise),
+/// but no path is known that installs a row a walk's verdict still needs
+/// reset; a provider rejection of the position reproduces on the registered
+/// cursor's poll, which raises its own, registered-attributed restart.
+/// Re-raise only with such a descendant demonstrated; lineage provenance
+/// carried from fusion and the registry to this decision is the fix then.
 ///
 /// `Condemn::Directive` with the account running makes the condemnation
 /// durable before parking: under the owner and an activity guard (so a pause

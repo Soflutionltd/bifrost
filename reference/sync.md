@@ -1641,6 +1641,14 @@ is stopped before installing, and a walk taking the owner afterwards finds the
 record. A record left by a walk that installed first is inert while the scope
 is registered and is discharged by its next committed restart. Pinned by
 `a_declined_restart_condemns_only_under_the_establishment_owner`.
+A scope-attributed restart whose scope gained a cursor before the decision
+is declined on every path, admitted or declined alike: the verdict's vacancy
+stamp, and for a deferred walk the coverage fence it walked under, are checked
+at dispatch and again under the owner. An enterprise user whose folder started
+syncing again expects it to keep syncing; a provider rejection of a position
+the new cursor carried forward reproduces on its own poll, which raises its
+own restart. A fence-only loss hands the walk's scope on as a superseded walk.
+Pinned by `a_walk_verdict_loses_authority_under_the_owner_when_its_fence_moved`.
 
 Once recovery classifies a restart, it revokes publication authority and
 registers a change-lane retirement before awaiting the store. The writer

@@ -565,6 +565,15 @@ impl Writer {
     /// drain flushes it), so the next attachment re-establishes the scope. The
     /// cost of a store that refuses writes is a re-establishment, never a
     /// resumed cursor whose confirmation never became durable.
+    ///
+    /// Accepted limit: a quarantine (`DisableScope`) registers no change-lane
+    /// retirement at ingress, so one landing while this write is inside the
+    /// store does not fence it; a process exit before the quarantine's queued
+    /// reset is durable leaves the pardoned row unmarked. That row is what a
+    /// surviving quarantine row already is: rediscovery may re-enable the
+    /// scope and resume it (`reference/sync.md`, quarantine). Closing it would need
+    /// retirement ordered durably against in-store writes, which the ingress
+    /// has no point for (see `SyncControl::reserve_retirement`).
     async fn pardon_rows(
         &mut self,
         attempt: crate::engine::ReattachAttempt,
