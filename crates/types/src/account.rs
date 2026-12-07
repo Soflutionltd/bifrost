@@ -362,10 +362,12 @@ pub trait Account: Send + Sync {
     #[admission(ScopeLifecycle)]
     fn scope_lifecycle_stream(&self) -> AccountStream<ScopeLifecycleEvent>;
 
-    /// Initial cursor establishment. The engine calls this exactly
-    /// once per `(account, scope)` pair before its first
-    /// `changes_stream(cursor)` call. See `CursorEstablishment` for
-    /// the two outcomes.
+    /// Establish a cursor for a scope that needs one before streaming changes.
+    /// The engine may call this again for the same account and scope, such as
+    /// when reattaching a cursorless scope, retrying establishment, or restarting
+    /// the scope. Providers must support repeated calls. A provider may use
+    /// state captured at account open as the delta origin when it is still
+    /// usable. See `CursorEstablishment` for the two outcomes.
     #[admission(EstablishCursor)]
     fn establish_initial_cursor(
         &self,

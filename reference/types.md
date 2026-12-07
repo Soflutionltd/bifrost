@@ -448,7 +448,11 @@ backfill deliberately share their outer storage layout and version axis.
 version before a protocol decoder reads bytes. `CursorDecodeFault::builder`
 owns the recovery policy described in `reference/error-model.md`; providers
 supply only fault identity, operation, scope and diagnostic decoration.
-`CursorEstablishment` is either `Ready(ChangeCursor)` or
+The engine calls `Account::establish_initial_cursor` when a scope needs a
+cursor before streaming changes. Providers must support repeated calls for the
+same account and scope, including cursorless reattach, establishment retries
+and scoped restarts. Usable state captured at account open can serve as the
+delta origin. `CursorEstablishment` is either `Ready(ChangeCursor)` or
 `EstablishViaInventory`. In the latter case the terminal inventory
 `Done` event carries the new change checkpoint.
 
