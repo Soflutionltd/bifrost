@@ -14,7 +14,8 @@ use std::sync::Arc;
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AddressBook, AddressBookId, ContactCard,
     ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactProvenance, ContactSearchRequest, DirectoryCard, Page, ProtocolKind,
+    ContactPhone, ContactProvenance, ContactSearchRequest, ContactUpdated, DirectoryCard, Page,
+    ProtocolKind,
 };
 use serde_json::{Map, Value};
 
@@ -286,7 +287,7 @@ pub(crate) fn update(
     client: Arc<GmailClient>,
     contact: ContactId,
     patch: ContactPatch,
-) -> AccountFuture<Result<(), AccountError>> {
+) -> AccountFuture<Result<ContactUpdated, AccountError>> {
     Box::pin(async move {
         // People carries an opaque source token in JSON, not an If-Match
         // header. Preserve it verbatim rather than applying HTTP quoting.
@@ -320,6 +321,9 @@ pub(crate) fn update(
         }
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
         let fields_updated = !update_fields.is_empty();
+        // Nothing but the fields leg can rename the contact; a photo-only
+        // update leaves the id the caller named.
+        let mut identity = Identity::Known(contact.clone());
         if !update_fields.is_empty() {
             // updateContact requires source metadata and compares the CONTACT
             // source etag. The docs do not say which source to choose when
@@ -366,25 +370,90 @@ pub(crate) fn update(
                 bifrost_net::url::encode_query_value(&update_fields),
                 bifrost_net::url::encode_query_value(PERSON_FIELDS)
             );
-            let _: Person = client
+            let answer: Person = client
                 .people()
                 .patch(&url, &person, bifrost_net::ReplayPolicy::Never)
                 .await
                 .map_err(|error| {
                     contact_error(error, AccountOperation::ContactUpdate, contact.0.clone())
                 })?;
+            // People documents that an edit linking the contact to a profile
+            // (a verified email or phone) can change its resourceName, so the
+            // answer's name, not the one the request addressed, is the
+            // contact's id now: what the call reports, and what the photo leg
+            // below targets. An Outlook user keeps working with the contact
+            // they edited, so the new id is reported rather than left for
+            // sync to surface as a destroy plus a create.
+            identity = match answer.resource_name.filter(|name| !name.is_empty()) {
+                Some(name) => Identity::Known(ContactId(name)),
+                None => Identity::Unknown(contact_error(
+                    crate::Error::missing_field("resourceName", UPDATED_WITHOUT_NAME),
+                    AccountOperation::ContactUpdate,
+                    contact.0.clone(),
+                )),
+            };
         }
-        if let Some(photo) = patch.photo
-            && let Err(error) = update_contact_photo(&client, &contact, photo).await
-        {
+        let Some(photo) = patch.photo else {
+            return Ok(match identity {
+                Identity::Known(id) => ContactUpdated::identified(id),
+                Identity::Unknown(evidence) => ContactUpdated::unidentified_because(
+                    bifrost_types::DiagnosticText::support_only(UPDATED_WITHOUT_NAME),
+                    Some(evidence),
+                ),
+            });
+        };
+        let target = match identity {
+            Identity::Known(id) => id,
+            // The fields landed but the answer does not say which contact
+            // holds them now: the photo has no established target, so it is
+            // not sent, and the stored fields are reported for reconciliation.
+            Identity::Unknown(evidence) => {
+                return Err(unaddressable_photo_error(evidence, &contact));
+            }
+        };
+        if let Err(error) = update_contact_photo(&client, &target, photo).await {
             return Err(if fields_updated {
-                fields_then_photo_error(error, &contact)
+                fields_then_photo_error(error, &target, target != contact)
             } else {
                 error
             });
         }
-        Ok(())
+        Ok(ContactUpdated::identified(target))
     })
+}
+
+const UPDATED_WITHOUT_NAME: &str =
+    "Google updated the contact but its answer names no resourceName";
+
+/// The contact's identity after the fields leg.
+enum Identity {
+    Known(ContactId),
+    /// The fields leg landed but its answer named no usable resourceName:
+    /// the evidence leaf that says so.
+    Unknown(AccountError),
+}
+
+/// A photo that could not be sent because the fields leg before it landed
+/// without naming the contact afterwards. The fields leg is committed and
+/// `Blocking`: its result may live under another resourceName, so replaying
+/// the original request could address the wrong contact or none.
+fn unaddressable_photo_error(evidence: AccountError, contact: &ContactId) -> AccountError {
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+    record.committed(
+        StepEffect::Updated,
+        StepTargets::at_least(vec![TargetRef::new(
+            TargetRole::Subject,
+            ErrorScope::Contact {
+                id: contact.clone(),
+            },
+        )]),
+        StepReplay::Blocking,
+    );
+    evidence
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+        .expect("valid contact fields record")
 }
 
 async fn update_contact_photo(
@@ -431,7 +500,14 @@ async fn update_contact_photo(
 /// values, and versioned photo patches are refused before any I/O. The photo
 /// leaf keeps its classification and transmission evidence, so `recovery()`
 /// equals the photo leg's recovery.
-fn fields_then_photo_error(error: AccountError, contact: &ContactId) -> AccountError {
+/// The photo leg failed after the fields leg landed. Both legs name the
+/// contact's id after the fields leg. When that leg renamed the contact,
+/// its replay is `Blocking`: the original request addresses the old name.
+fn fields_then_photo_error(
+    error: AccountError,
+    contact: &ContactId,
+    renamed: bool,
+) -> AccountError {
     let targets = StepTargets::complete(vec![TargetRef::new(
         TargetRole::Subject,
         ErrorScope::Contact {
@@ -444,7 +520,15 @@ fn fields_then_photo_error(error: AccountError, contact: &ContactId) -> AccountE
         StepReplay::Repeatable,
         Application::from_leaf(&error),
     ));
-    record.committed(StepEffect::Updated, targets, StepReplay::Repeatable);
+    record.committed(
+        StepEffect::Updated,
+        targets,
+        if renamed {
+            StepReplay::Blocking
+        } else {
+            StepReplay::Repeatable
+        },
+    );
     error
         .into_builder()
         .partial_commit(record)
@@ -1444,7 +1528,7 @@ mod tests {
                 },
             ]);
 
-            update(
+            let _ = update(
                 client,
                 ContactId("people/c1".into()),
                 ContactPatch {
@@ -1716,6 +1800,97 @@ mod tests {
         assert_eq!(requests[0].method, reqwest::Method::GET);
         assert_eq!(requests[1].method, reqwest::Method::PATCH);
         assert!(requests[2].url.path().ends_with(":updateContactPhoto"));
+    }
+
+    fn ok_json(body: &'static [u8]) -> Canned {
+        Canned::Response {
+            status: StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(body),
+        }
+    }
+
+    const SOURCED_PERSON: &[u8] = br#"{"resourceName":"people/c1","etag":"etag-1","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"source-1"}]}}"#;
+
+    fn name_and_photo_patch() -> ContactPatch {
+        ContactPatch {
+            display_name: Some(Some("Ada Lovelace".to_string())),
+            photo: Some(Some(bifrost_types::ContactPhoto {
+                data: vec![1, 2, 3],
+                media_type: Some("image/png".to_string()),
+            })),
+            ..ContactPatch::default()
+        }
+    }
+
+    /// People may rename a contact on a field edit: the answered
+    /// resourceName is reported, and the photo leg targets it.
+    #[tokio::test]
+    async fn contact_update_reports_and_follows_a_renamed_resource() {
+        let (client, script) = scripted_client_steps(vec![
+            ok_json(SOURCED_PERSON),
+            ok_json(br#"{"resourceName":"people/c9","etag":"etag-2"}"#),
+            ok_json(br#"{"person":{"resourceName":"people/c9"}}"#),
+        ]);
+
+        let updated = update(
+            client,
+            ContactId("people/c1".to_string()),
+            name_and_photo_patch(),
+        )
+        .await
+        .expect("fields and photo stored");
+
+        assert_eq!(updated.id(), Some(&ContactId("people/c9".to_string())));
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[2]
+                .url
+                .path()
+                .ends_with("/people/c9:updateContactPhoto")
+        );
+    }
+
+    /// A field edit answered without a usable resourceName is stored with an
+    /// unknown id; a photo that would follow is not sent to a guessed name.
+    #[tokio::test]
+    async fn contact_update_answered_without_a_name_is_unidentified() {
+        let (client, _script) = scripted_client_steps(vec![
+            ok_json(SOURCED_PERSON),
+            ok_json(br#"{"etag":"etag-2"}"#),
+        ]);
+        let updated = update(
+            client,
+            ContactId("people/c1".to_string()),
+            ContactPatch {
+                display_name: Some(Some("Ada Lovelace".to_string())),
+                ..ContactPatch::default()
+            },
+        )
+        .await
+        .expect("fields stored");
+        assert!(updated.id().is_none());
+        assert_eq!(
+            updated.warnings()[0].kind,
+            bifrost_types::WarningKind::UpdatedWithoutIdentity
+        );
+
+        let (client, script) = scripted_client_steps(vec![
+            ok_json(SOURCED_PERSON),
+            ok_json(br#"{"etag":"etag-2"}"#),
+        ]);
+        let error = update(
+            client,
+            ContactId("people/c1".to_string()),
+            name_and_photo_patch(),
+        )
+        .await
+        .expect_err("the photo has no established target");
+        let record = error.partial_commit().expect("the fields landed");
+        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Updated));
+        assert_eq!(record.steps()[0].replay(), StepReplay::Blocking);
+        assert_eq!(script.requests().len(), 2, "no photo request");
     }
 
     #[test]

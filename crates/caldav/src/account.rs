@@ -33,7 +33,8 @@ use crate::client::{
 };
 use crate::ical::{
     EventProjectionError, PatchError, ReplyError, WriteError, create_to_ical, event_from_ical,
-    events_from_ical, new_uid, patch_to_ical, rsvp_patch, rsvp_reply_ical, split_event_id,
+    events_from_ical, new_uid, patch_to_ical, refuse_partial_recurrence, rsvp_patch,
+    rsvp_reply_ical, split_event_id,
 };
 use crate::parse::CalendarCollection;
 use crate::{CalDavConfig, CalDavCredentials};
@@ -262,6 +263,9 @@ impl CalDavAccount {
             || format!("{}.{}", new_uid(), CalDavDialect::FILE_EXTENSION),
         )
         .await
+        // `event_update` has no door for the moved event's new URL yet; the
+        // consumer learns it through sync. `contact_update` reports its twin.
+        .map(|_moved| ())
     }
 
     async fn fetch_event_from_url(
@@ -534,7 +538,7 @@ impl Account for CalDavAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         Kernel::unsupported_future(AccountOperation::ContactUpdate)
     }
 
@@ -737,6 +741,10 @@ impl Account for CalDavAccount {
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
         Box::pin(async move {
+            // Before the fetch and the MOVE: a schedule copied from a partial
+            // read is refused whatever the resource now holds.
+            refuse_partial_recurrence(&patch)
+                .map_err(|error| patch_error(AccountOperation::EventUpdate, error))?;
             let expected_etag = patch
                 .expected_version
                 .as_ref()
@@ -1216,6 +1224,17 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
                 .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
                 .try_build()
                 .expect("valid recurrence representation refusal");
+        }
+        PatchError::PartialRecurrenceInput => {
+            return unsupported_error(operation)
+                .into_builder()
+                .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)
+                .text(DiagnosticText::support_only(
+                    "CalDAV event recurrence was copied from an incomplete read; \
+                     replacing the series from it would drop the dates the read lost",
+                ))
+                .try_build()
+                .expect("valid partial recurrence refusal");
         }
         PatchError::Write(error) => return write_error(operation, error),
         PatchError::NoSpliceableVevent => {
@@ -3343,6 +3362,7 @@ mod tests {
         for cause in [
             PatchError::RecurrenceOverride,
             PatchError::UnrepresentableRecurrence,
+            PatchError::PartialRecurrenceInput,
         ] {
             let refused = patch_error(AccountOperation::EventUpdate, cause);
             assert_eq!(

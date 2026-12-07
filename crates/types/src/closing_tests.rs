@@ -251,7 +251,7 @@ impl Account for Stub {
         ) -> crate::Page<crate::ContactCard>;
         contact_get(_c: crate::ContactId) -> crate::ContactCard;
         contact_create(_c: crate::ContactCreate) -> crate::Created<crate::ContactId>;
-        contact_update(_c: crate::ContactId, _p: crate::ContactPatch) -> ();
+        contact_update(_c: crate::ContactId, _p: crate::ContactPatch) -> crate::ContactUpdated;
         contact_delete(_c: crate::ContactId) -> ();
         contact_search(_r: crate::ContactSearchRequest) -> crate::Page<crate::ContactCard>;
         directory_search(

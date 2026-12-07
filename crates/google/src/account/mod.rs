@@ -1203,7 +1203,7 @@ impl Account for GoogleAccount {
         &self,
         contact: ContactId,
         patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         shutdown_future_with_policy(
             self.shutdown.clone(),
             AccountOperation::ContactUpdate,

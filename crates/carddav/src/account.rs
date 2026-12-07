@@ -335,7 +335,7 @@ impl CardDavAccount {
         source: RelocationSource<'_>,
         target_addressbook: &str,
         content: Option<String>,
-    ) -> Result<(), RelocateFailure> {
+    ) -> Result<String, RelocateFailure> {
         client
             .refuse_directory_access(source.url, AccountOperation::ContactUpdate)
             .map_err(RelocateFailure::Before)?;
@@ -752,7 +752,7 @@ impl Account for CardDavAccount {
         &self,
         contact: ContactId,
         patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         let client = Arc::clone(&self.client);
         let default_addressbook_url = self.default_addressbook_url.clone();
         Box::pin(async move {
@@ -839,7 +839,10 @@ impl Account for CardDavAccount {
                         AccountOperation::ContactUpdate,
                     )
                     .await
-                    .map(|_| ());
+                    // An in-place edit moves nothing: the id the caller named
+                    // is the key it already holds, and still addresses the
+                    // contact.
+                    .map(|_| bifrost_types::ContactUpdated::identified(contact));
             };
             // A content patch riding along with the move needs a write of its
             // own; a move-only patch does not, and must not be charged a
@@ -854,8 +857,13 @@ impl Account for CardDavAccount {
                     .cloned(),
                 data: &raw.data,
             };
+            // The contact id is the resource URL, so a move gives it a new
+            // one. An Outlook user who moves a contact keeps working with it,
+            // so the call reports where it landed instead of leaving the new
+            // id to surface through sync as a destroy plus a create.
             Self::relocate_contact(&client, source, &target_addressbook, content)
                 .await
+                .map(|moved| bifrost_types::ContactUpdated::identified(ContactId(moved)))
                 .map_err(|failure| Kernel::relocation_error(failure, &url))
         })
     }

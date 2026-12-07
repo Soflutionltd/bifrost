@@ -505,7 +505,12 @@ async fn directory_every_write_door_refuses_before_any_request_and_respects_boun
         let deleted = account
             .contact_delete(ContactId(format!("{gateway}one.vcf")))
             .await;
-        for error in [created.map(|_| ()), updated, moved, deleted] {
+        for error in [
+            created.map(|_| ()),
+            updated.map(|_| ()),
+            moved.map(|_| ()),
+            deleted,
+        ] {
             assert!(matches!(
                 error.expect_err("read-only gateway").kind(),
                 AccountErrorKind::Unsupported(_)

@@ -402,7 +402,7 @@ impl Account for CalendarAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         self.inner.contact_update(_contact, _patch)
     }
     fn contact_delete(&self, _contact: ContactId) -> AccountFuture<Result<(), AccountError>> {

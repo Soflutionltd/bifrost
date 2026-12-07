@@ -1564,7 +1564,7 @@ impl Account for ImapAccount {
         &self,
         contact: ContactId,
         patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         if let Some(contacts) = &self.contacts {
             return contacts.contact_update(contact, patch);
         }

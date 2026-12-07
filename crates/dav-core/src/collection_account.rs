@@ -580,6 +580,11 @@ impl<D: Dialect> DavCollectionAccount<D> {
     /// change. A move-only patch is a bare MOVE with no condition: a move that
     /// carries someone else's concurrent edit with it still does exactly what
     /// the user asked.
+    ///
+    /// Returns the URL the resource lives at afterwards, which is its new id:
+    /// the effective URL of the last successful write (the content PUT, or
+    /// the fallback's copy PUT), else the `Destination` the answered MOVE
+    /// hop carried.
     pub async fn relocate(
         dispatch: &crate::DavDispatch,
         source: RelocationSource<'_>,
@@ -587,7 +592,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
         content: Option<String>,
         operation: AccountOperation,
         fallback_name: impl FnOnce() -> String,
-    ) -> Result<(), RelocateFailure> {
+    ) -> Result<String, RelocateFailure> {
         let destination =
             crate::append_path(target, &resource_file_name(source.url, fallback_name));
         let client = crate::collection::DavCollectionClient::<D>::new(dispatch);
@@ -602,7 +607,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
             .map_err(RelocateFailure::Before)?;
         if let Some(destination) = moved {
             let Some(body) = content else {
-                return Ok(());
+                return Ok(destination);
             };
             let failed = |destination: String| {
                 move |error| RelocateFailure::MovedThenPut { destination, error }
@@ -625,32 +630,36 @@ impl<D: Dialect> DavCollectionAccount<D> {
             // A weak or absent validator on the read-back keeps `If-Match: *`,
             // the accepted loss of every weak-validator update: the window
             // between this read and the write stays open on such servers.
+            // The content write's effective URL is where the resource lives
+            // once it succeeds; until then the MOVE's destination is the
+            // committed target a failure reports.
             return client
-                .put(
+                .put_at(
                     &served.uri,
                     body,
                     PutCondition::from_etag(served.etag.as_deref()),
                     operation,
                 )
                 .await
-                .map(|_| ())
+                .map(|(written, _)| written)
                 .map_err(failed(destination));
         }
         // Copy before delete: a failed cleanup leaves the user's resource
         // readable twice, the recoverable direction of a non-atomic move. A
         // move-only patch copies the body as read, not a re-serialisation.
         let copy = content.unwrap_or_else(|| source.data.to_owned());
-        client
-            .put(&destination, copy, PutCondition::IfNoneMatch, operation)
+        let (destination, _) = client
+            .put_at(&destination, copy, PutCondition::IfNoneMatch, operation)
             .await
             .map_err(RelocateFailure::Before)?;
         Self::clean_up_source(&client, &source, operation)
             .await
             .map_err(|error| RelocateFailure::CopiedThenDelete {
-                destination,
+                destination: destination.clone(),
                 source: source.url.to_owned(),
                 error,
-            })
+            })?;
+        Ok(destination)
     }
 
     /// The fallback's cleanup: delete the source only while it still holds the

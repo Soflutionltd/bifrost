@@ -646,6 +646,16 @@ its scope and action.
   check is against the body the writer fetched, and both write paths replace
   only that body: in place under its validator, and after a cross-calendar
   MOVE only when the destination reads back byte-identical to it.
+  The input is checked too, before any I/O: a recurrence to write that is
+  itself marked `incomplete` (copied from a partial read) is refused
+  `Unsupported` (`DataRepresentation`, `refuse_partial_recurrence`) whatever
+  the resource now holds. Replayed onto the same series after its dates were
+  repaired, or onto another series, the resource guard would pass and the
+  copy would delete the dates the read lost; Google and JMAP refuse the same
+  write. No echo is inferred from equal projections, since two resources can
+  project the same partial recurrence over different hidden dates. A caller
+  changing the schedule sends a recurrence it built; one changing anything
+  else leaves the recurrence out. A create is not checked yet.
   Scalar patches splice around the stored lines and keep them. Those lines,
   the overrides and a rule `UNTIL` are values written for the master's
   `DTSTART`, so a start or all-day edit that moves it at all - to another
@@ -688,7 +698,15 @@ its scope and action.
   definition no reader can place; an Outlook user copying the meeting
   expects it at the same times on the same days. A tz-database name the
   resource redefines, and a custom zone that changes offset, keep their
-  label. The REPORT lane's range
+  label: the tz-database name means what an Outlook user reads in it. A
+  create reads such a name by the tz database, and a copied bound still
+  carries the instant the resource gave it, so a copy whose bound the tz
+  database would move (`Etc/GMT-1` redefined as `+0200`) is refused
+  `ZONE_DEFINITION`. A copied series anchored where both definitions agree
+  (a January start under a single-offset `Europe/Oslo` block) is written
+  under the tz database's rules, and its summer occurrences move: the create
+  has the name, not the source's definition, so it cannot tell that copy from
+  a genuine Oslo series. The REPORT lane's range
   guard judges the labelled form (`restore_resource_local_labels`), so it
   still defers to the server's match. A patch judges echoes and kept-start recurrence against the stored
   `DTSTART` line, not this projection, so a same-instant UTC restatement is
@@ -1236,12 +1254,13 @@ Supported calendar primitives:
   patch as a content change. Deriving it from the patch also means a field added
   to `EventPatch` is covered automatically.
 
-  **The event id changes, and `event_update` cannot report it.** A CalDAV
+  **The event id changes, and `event_update` does not report it yet.** A CalDAV
   `EventId` IS the resource URL, and the trait method returns `()`. The consumer
-  learns the new id through sync, as a destroy plus a create. This matches
-  `bifrost-google`, whose `events.move` inside `event_update` has the same
-  property for the same reason; reporting it would reshape a published
-  signature. Weak ETags retain their `W/` marker for
+  learns the new id through sync, as a destroy plus a create. `bifrost-google`'s
+  `events.move` inside `event_update` has the same property. Reshaping the
+  signature is not the obstacle (breaking the published API is allowed pre-1.0);
+  the event door has simply not been given `contact_update`'s treatment, though
+  the shared `relocate` already returns the URL the resource landed at. Weak ETags retain their `W/` marker for
   snapshot comparison but deliberately make the PUT unconditional because
   If-Match requires strong comparison (RFC 7232), so a weak validator has
   no conforming conditional form. Against a server that only ever emits

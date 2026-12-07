@@ -1386,7 +1386,7 @@ impl Account for GraphAccount {
         &self,
         contact: ContactId,
         patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         let account = self.clone();
         Box::pin(async move { contacts::update(account, contact, patch).await })
     }

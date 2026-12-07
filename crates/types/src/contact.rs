@@ -234,8 +234,8 @@ pub struct ContactPatch {
     /// reports, so an edit that is not a move leaves this `None`. A provider
     /// that cannot perform the move must
     /// refuse it with `Unsupported`, never acknowledge it. A move may change
-    /// the contact's id, which reaches the consumer through sync rather than
-    /// the update call.
+    /// the contact's id; the update call returns the new one in
+    /// [`crate::ContactUpdated`].
     pub address_book_id: Option<AddressBookId>,
     pub display_name: Option<Option<String>>,
     pub emails: Option<Vec<ContactEmail>>,

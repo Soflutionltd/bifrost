@@ -381,6 +381,21 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         condition: PutCondition,
         operation: AccountOperation,
     ) -> Result<Option<String>, AccountError> {
+        self.put_at(url, body, condition, operation)
+            .await
+            .map(|(_, etag)| etag)
+    }
+
+    /// [`Self::put`], also returning the URL the write landed at: the
+    /// effective request URI after any redirects, which is where the
+    /// resource now lives when a server relocated the request.
+    pub async fn put_at(
+        &self,
+        url: &str,
+        body: String,
+        condition: PutCondition,
+        operation: AccountOperation,
+    ) -> Result<(String, Option<String>), AccountError> {
         let mut request = self
             .dispatch
             .request(Method::PUT, url)
@@ -393,12 +408,16 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         let crate::Evidenced {
             response,
             earlier_may_have_committed,
+            ..
         } = self
             .dispatch
             .send_evidenced_request(request, operation)
             .await?;
         if response.status.is_success() {
-            Ok(response_etag(&response.headers))
+            Ok((
+                response.url.as_str().to_owned(),
+                response_etag(&response.headers),
+            ))
         } else if matches!(condition, PutCondition::IfExists)
             && response.status == StatusCode::PRECONDITION_FAILED
             && !earlier_may_have_committed
@@ -462,6 +481,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         let crate::Evidenced {
             response,
             earlier_may_have_committed,
+            ..
         } = self
             .dispatch
             .send_evidenced_request(request, operation)

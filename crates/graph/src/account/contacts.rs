@@ -3,8 +3,8 @@ mod public;
 use bifrost_types::{
     AccountError, AccountOperation, AddressBook, AddressBookId, ContactAddress, ContactCard,
     ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactPhoto, ContactProvenance, ContactSearchRequest, DirectoryCard, Page,
-    ProtocolKind,
+    ContactPhone, ContactPhoto, ContactProvenance, ContactSearchRequest, ContactUpdated,
+    DirectoryCard, Page, ProtocolKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -306,7 +306,7 @@ pub(crate) async fn update(
     account: GraphAccount,
     contact: ContactId,
     patch: ContactPatch,
-) -> Result<(), AccountError> {
+) -> Result<ContactUpdated, AccountError> {
     if super::foreign::parse_public_address_book(&contact.0).is_some()
         || patch
             .address_book_id
@@ -356,8 +356,10 @@ pub(crate) async fn update(
         && !body_changes_content(&body)
     {
         // A photo-only edit: no field PATCH, so no read etag that would guard
-        // nothing. The PUT targets the contact identity the caller named.
-        return put_photo(&account, &contact, photo.clone()).await;
+        // nothing. The PUT targets the contact identity the caller named,
+        // and a photo never changes it.
+        put_photo(&account, &contact, photo.clone()).await?;
+        return Ok(ContactUpdated::identified(contact));
     }
     let etag = match caller_etag {
         Some(etag) => Some(etag),
@@ -367,7 +369,7 @@ pub(crate) async fn update(
     upload_photo_after(
         &account,
         Applied {
-            id: contact,
+            id: AppliedId::Known(contact),
             moved_from: None,
             fields: true,
         },
@@ -395,9 +397,32 @@ fn body_changes_content(body: &GraphContactPatchBody) -> bool {
 /// after any move, the identity it was moved from, and whether the field
 /// PATCH landed.
 struct Applied {
-    id: ContactId,
+    id: AppliedId,
     moved_from: Option<ContactId>,
     fields: bool,
+}
+
+/// The contact's identity after the committed legs.
+enum AppliedId {
+    Known(ContactId),
+    /// The move committed but its answer named no usable id: the evidence
+    /// leaf that says so. Only a move with nothing left to send ends here; a
+    /// leg that still needs the id is refused as a partial commit instead.
+    Unknown(AccountError),
+}
+
+impl Applied {
+    fn into_updated(self) -> ContactUpdated {
+        match self.id {
+            AppliedId::Known(id) => ContactUpdated::identified(id),
+            AppliedId::Unknown(evidence) => ContactUpdated::unidentified_because(
+                bifrost_types::DiagnosticText::support_only(
+                    "Graph moved the contact but did not name it afterwards",
+                ),
+                Some(evidence),
+            ),
+        }
+    }
 }
 
 /// Graph's documented photo upload: `PUT .../contacts/{id}/photo/$value`
@@ -443,12 +468,17 @@ async fn upload_photo_after(
     account: &GraphAccount,
     applied: Applied,
     photo: Option<Vec<u8>>,
-) -> Result<(), AccountError> {
+) -> Result<ContactUpdated, AccountError> {
     let Some(photo) = photo else {
-        return Ok(());
+        return Ok(applied.into_updated());
     };
-    put_photo(account, &applied.id, photo)
+    let AppliedId::Known(id) = &applied.id else {
+        unreachable!("move_contact refuses an unidentified move while a photo follows")
+    };
+    let id = id.clone();
+    put_photo(account, &id, photo)
         .await
+        .map(|()| ContactUpdated::identified(id.clone()))
         .map_err(|error| {
             if applied.moved_from.is_none() && !applied.fields {
                 return error;
@@ -456,9 +486,7 @@ async fn upload_photo_after(
             let subject = || {
                 bifrost_types::StepTargets::complete(vec![bifrost_types::TargetRef::new(
                     bifrost_types::TargetRole::Subject,
-                    bifrost_types::ErrorScope::Contact {
-                        id: applied.id.clone(),
-                    },
+                    bifrost_types::ErrorScope::Contact { id: id.clone() },
                 )])
             };
             let mut record =
@@ -478,9 +506,7 @@ async fn upload_photo_after(
                         ),
                         bifrost_types::TargetRef::new(
                             bifrost_types::TargetRole::Destination,
-                            bifrost_types::ErrorScope::Contact {
-                                id: applied.id.clone(),
-                            },
+                            bifrost_types::ErrorScope::Contact { id: id.clone() },
                         ),
                     ]),
                     bifrost_types::StepReplay::Blocking,
@@ -619,11 +645,13 @@ struct GraphParentOnly {
 ///   committed move, like a CardDAV MOVE followed by a failed PUT. The edit
 ///   leg is `Blocking`: it may have consumed the etag it was guarded by.
 ///
-/// `contact_update` returns `()`: the moved contact's id, which Graph may
-/// change, reaches the consumer through sync, as CardDAV moves do. This
-/// function returns what committed, so the caller's photo leg (when
-/// `photo_follows`) can address the final identity and report the legs
-/// before it. A photo needs the answered id but not its etag.
+/// This function returns what committed, including the contact's id after
+/// the move (Graph may change it), which `contact_update` hands the consumer
+/// in `ContactUpdated` and the caller's photo leg (when `photo_follows`)
+/// addresses, reporting the legs before it on failure. A photo needs the
+/// answered id but not its etag. A move-only answer with no usable id is an
+/// unidentified success, except where the source read already showed the
+/// contact in the destination and the input id still names it.
 async fn move_contact(
     account: GraphAccount,
     contact: ContactId,
@@ -673,7 +701,7 @@ async fn move_contact(
             };
             patch_fields(&account, &contact, body, Some(&etag)).await?;
             return Ok(Applied {
-                id: contact,
+                id: AppliedId::Known(contact),
                 moved_from: None,
                 fields: true,
             });
@@ -684,7 +712,7 @@ async fn move_contact(
         // 412 rather than a "done" it never guarded.
         if caller_etag.is_none() {
             return Ok(Applied {
-                id: contact,
+                id: AppliedId::Known(contact),
                 moved_from: None,
                 fields: false,
             });
@@ -788,8 +816,32 @@ async fn move_contact(
         }
     }
     if !has_fields && !photo_follows {
+        // The answer's id is the contact's id now. Without a usable one, the
+        // input still names it only when the source read already showed it in
+        // the destination (the guarded same-folder PATCH, which moves
+        // nothing); after a real move Graph may have changed the id, so the
+        // input is no answer. An Outlook user sees the move done either way:
+        // the update is an unidentified success, never a failure that invites
+        // moving it again.
+        let id = new_id
+            .clone()
+            .or_else(|| (source_parent == destination_id).then(|| contact.clone()));
+        let Some(id) = id else {
+            let evidence = graph_error::protocol_violation(
+                bifrost_types::ProtocolErrorKind::MissingField,
+                operation,
+                Some(scope()),
+                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+                "Graph contact move answer carries no usable id",
+            );
+            return Ok(Applied {
+                id: AppliedId::Unknown(evidence),
+                moved_from: Some(contact.clone()),
+                fields: false,
+            });
+        };
         return Ok(Applied {
-            id: new_id.clone().unwrap_or_else(|| contact.clone()),
+            id: AppliedId::Known(id),
             moved_from: Some(contact.clone()),
             fields: false,
         });
@@ -844,7 +896,7 @@ async fn move_contact(
     };
     let Some(new_etag) = new_etag.filter(|_| has_fields) else {
         return Ok(Applied {
-            id: new_id,
+            id: AppliedId::Known(new_id),
             moved_from: Some(contact),
             fields: false,
         });
@@ -874,7 +926,7 @@ async fn move_contact(
                 .expect("valid contact move record")
         })?;
     Ok(Applied {
-        id: new_id,
+        id: AppliedId::Known(new_id),
         moved_from: Some(contact),
         fields: true,
     })
@@ -2708,7 +2760,7 @@ mod tests {
                     bifrost_types::AccountErrorKind::ConcurrencyConflict
                 );
             } else {
-                result.expect("an absent version keeps ordinary writes working");
+                let _ = result.expect("an absent version keeps ordinary writes working");
             }
             let requests = client.take_rest_requests();
             assert_eq!(requests.len(), if expected.is_some() { 1 } else { 2 });
@@ -3042,7 +3094,7 @@ mod tests {
             reqwest::StatusCode::OK,
         )]);
 
-        update(account, ContactId("contact-1".into()), jpeg_patch())
+        let _ = update(account, ContactId("contact-1".into()), jpeg_patch())
             .await
             .expect("photo uploaded");
 
@@ -3383,7 +3435,7 @@ mod tests {
             ..move_patch(None)
         };
 
-        update(account, ContactId("contact-1".into()), patch)
+        let _ = update(account, ContactId("contact-1".into()), patch)
             .await
             .expect("moved and uploaded");
 
@@ -3399,10 +3451,15 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([source_read("folder-1"), move_answer("folder-2")]);
 
-        update(account, ContactId("contact-1".into()), move_patch(None))
+        let updated = update(account, ContactId("contact-1".into()), move_patch(None))
             .await
             .expect("verified move");
 
+        assert_eq!(
+            updated.id(),
+            Some(&ContactId("contact-2".into())),
+            "the call reports the id Graph answered for the moved contact"
+        );
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].method, "GET");
@@ -3433,7 +3490,7 @@ mod tests {
             ..move_patch(Some("Ada"))
         };
 
-        update(account, ContactId("contact-1".into()), patch)
+        let _ = update(account, ContactId("contact-1".into()), patch)
             .await
             .expect("moved and saved");
 
@@ -3563,7 +3620,7 @@ mod tests {
                     bifrost_types::AccountErrorKind::ConcurrencyConflict
                 );
             } else {
-                result.expect("unchanged and already there");
+                let _ = result.expect("unchanged and already there");
             }
             let requests = client.take_rest_requests();
             assert_eq!(requests.len(), 2);
@@ -3598,6 +3655,64 @@ mod tests {
             Some(bifrost_types::StepEffect::Moved)
         );
         assert_eq!(client.wire_attempts(), 2, "no field PATCH");
+    }
+
+    /// A move-only patch whose verified answer names no usable id is a
+    /// stored update with an unknown id: the move landed and must not be
+    /// repeated, and the old id is never reported as the moved contact's.
+    #[tokio::test]
+    async fn contact_move_only_answer_without_a_usable_id_is_an_unidentified_success() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-1"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": 7, "@odata.etag": "W/\"moved\"", "parentFolderId": "folder-2"}),
+            ),
+        ]);
+
+        let updated = update(account, ContactId("contact-1".into()), move_patch(None))
+            .await
+            .expect("the move committed");
+
+        assert!(updated.id().is_none(), "no guessed id after a real move");
+        assert_eq!(
+            updated.warnings()[0].kind,
+            bifrost_types::WarningKind::UpdatedWithoutIdentity
+        );
+        assert!(
+            updated.warnings()[0].error.is_some(),
+            "carries the evidence"
+        );
+    }
+
+    /// A guarded same-folder request moves nothing, so an answer without a
+    /// usable id still leaves the caller's id naming the contact.
+    #[tokio::test]
+    async fn contact_same_folder_guarded_answer_without_an_id_keeps_the_input_id() {
+        let (client, account) = test_account();
+        client.script_rest([
+            source_read("folder-2"),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"@odata.etag": "W/\"same\"", "parentFolderId": "folder-2"}),
+            ),
+        ]);
+        let patch = ContactPatch {
+            expected_version: Some(bifrost_types::ServerVersion::etag(
+                bifrost_types::Protocol::Graph,
+                bifrost_types::ObjectType::Contact,
+                "W/\"read\"",
+            )),
+            ..move_patch(None)
+        };
+
+        let updated = update(account, ContactId("contact-1".into()), patch)
+            .await
+            .expect("already there");
+
+        assert_eq!(updated.id(), Some(&ContactId("contact-1".into())));
+        assert!(updated.warnings().is_empty());
     }
 
     /// A field leg rejected after a committed move reports the move.
@@ -3640,13 +3755,14 @@ mod tests {
             crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
         ]);
 
-        update(
+        let updated = update(
             account,
             ContactId("contact-1".into()),
             move_patch(Some("Ada")),
         )
         .await
         .expect("same-folder edit");
+        assert_eq!(updated.id(), Some(&ContactId("contact-1".into())));
 
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 2);
@@ -3676,7 +3792,7 @@ mod tests {
             move_answer("default-real"),
         ]);
 
-        update(
+        let _ = update(
             account,
             ContactId("contact-1".into()),
             ContactPatch {
@@ -3761,7 +3877,7 @@ mod tests {
             GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
         let contact = ContactId("contact-1".to_string());
 
-        update(
+        let _ = update(
             account.clone(),
             contact.clone(),
             ContactPatch {

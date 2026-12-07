@@ -373,7 +373,7 @@ impl Account for ScriptAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         unreachable!("unexpected account door")
     }
     fn contact_delete(&self, _contact: ContactId) -> AccountFuture<Result<(), AccountError>> {

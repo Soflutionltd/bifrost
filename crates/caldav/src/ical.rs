@@ -535,6 +535,37 @@ pub(crate) enum PatchError {
     /// A value the patch would write cannot be put on the wire (see
     /// `WriteError`): a request fault, `Request(Malformed)`.
     Write(WriteError),
+    /// The recurrence to write was copied from a read marked `incomplete`
+    /// (see `refuse_partial_recurrence`). `Unsupported`, like the two
+    /// recurrence refusals above, but about the input rather than the
+    /// resource written over.
+    PartialRecurrenceInput,
+}
+
+/// A recurrence write marked `incomplete` is refused before any I/O. Its
+/// RRULE and RDATE / EXDATE lists are what a read could carry, not what the
+/// series holds, and a replacement writes the master's whole recurrence from
+/// them. The resource guard in `patch_to_ical` inspects the body being written
+/// over, which may be complete: the copy replayed onto that series after its
+/// dates were repaired, or onto another series, would delete the dates the
+/// read lost, and an Outlook user would see cancelled meetings come back.
+/// Google and JMAP refuse the same write. A caller changing the schedule sends
+/// a recurrence it built, which is not marked incomplete; a caller changing
+/// anything else leaves the recurrence out. A copied read with no rule and no
+/// dates is no edit (`EventPatch::recurrence_write`) and never reaches here,
+/// and `RecurrenceEdit::Clear` is never incomplete.
+///
+/// No echo is inferred, unlike Graph: two resources can project the same
+/// incomplete recurrence over different hidden dates, so equal projections do
+/// not prove the caller asked for the schedule already stored.
+pub(crate) fn refuse_partial_recurrence(patch: &EventPatch) -> Result<(), PatchError> {
+    if patch
+        .recurrence_write()
+        .is_some_and(|recurrence| recurrence.incomplete)
+    {
+        return Err(PatchError::PartialRecurrenceInput);
+    }
+    Ok(())
 }
 
 impl From<WriteError> for PatchError {
@@ -1229,8 +1260,15 @@ fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
 ///
 /// A tz-database name keeps its label even when the resource redefines it
 /// (`Etc/GMT-1`, or a single-offset `Europe/Oslo` block): the name has a
-/// meaning beyond the resource, and which of the two a copy follows is not
-/// settled here. A custom zone that changes offset keeps its label too: one
+/// meaning beyond the resource, the one an Outlook user reads in it. A create
+/// reads such a name by the tz database (`create_to_ical`), and a copied bound
+/// still carries the instant the resource gave it, so a copy whose bound the
+/// tz database would move is refused `ZONE_DEFINITION` rather than written.
+/// Agreement at the bounds proves nothing about later occurrences: a series
+/// anchored where both definitions agree is written under the tz database's
+/// rules, and an occurrence where the resource's definition differs moves.
+/// The create has only the name, not the source's definition, so it cannot
+/// tell that copy from a genuine one. A custom zone that changes offset keeps its label too: one
 /// offset would move half its occurrences.
 ///
 /// The time-range REPORT lane's guard judges the labelled form
@@ -4568,6 +4606,104 @@ mod tests {
         )
         .expect("scalar patch");
         assert!(renamed.contains("EXDATE;TZID=Office:20260603T090000"));
+    }
+
+    /// A schedule copied from a partial read is refused on the input, not
+    /// only on the resource: replayed onto the same series after its dates
+    /// were repaired, the resource guard passes and the replacement would
+    /// delete the EXDATE the read lost.
+    #[test]
+    fn a_recurrence_copied_from_a_partial_read_is_refused_over_a_repaired_resource() {
+        let partial = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+             EXDATE;TZID=Office:20260603T090000\r\n\
+             EXDATE:20260605T090000Z\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(partial.recurrence.incomplete);
+        let repaired = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+             EXDATE:20260603T060000Z\r\n\
+             EXDATE:20260605T090000Z\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert!(!repaired.recurrence.incomplete);
+
+        let replay = EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(partial.recurrence.clone())),
+            ..EventPatch::default()
+        };
+        // The resource guard alone would write the partial dates.
+        let written = patch_to_ical(&repaired, &replay).expect("resource guard passes");
+        assert!(!written.contains("20260603T060000Z"), "{written}");
+        assert_eq!(
+            refuse_partial_recurrence(&replay),
+            Err(PatchError::PartialRecurrenceInput)
+        );
+
+        // A recurrence the caller built, a clear, a copied empty schedule and
+        // a patch leaving recurrence alone all pass.
+        for allowed in [
+            Some(RecurrenceEdit::Set(EventRecurrence {
+                incomplete: false,
+                ..partial.recurrence.clone()
+            })),
+            Some(RecurrenceEdit::Clear),
+            Some(RecurrenceEdit::Set(EventRecurrence {
+                incomplete: true,
+                ..EventRecurrence::default()
+            })),
+            None,
+        ] {
+            let patch = EventPatch {
+                recurrence: allowed,
+                ..EventPatch::default()
+            };
+            assert_eq!(refuse_partial_recurrence(&patch), Ok(()));
+        }
+    }
+
+    /// A create reads a tz-database name by the tz database. A bound copied
+    /// from a resource that redefines the name keeps the resource's instant,
+    /// so a create that would move it is refused rather than written.
+    #[test]
+    fn a_copied_bound_under_a_redefined_tz_database_name_is_refused_on_create() {
+        let stored = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Etc/GMT-1\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Etc/GMT-1:20260601T090000\r\nDTEND;TZID=Etc/GMT-1:20260601T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(stored.start.timezone(), Some("Etc/GMT-1"));
+        assert_eq!(
+            stored.start.resolved_instant(),
+            Some("2026-06-01T07:00:00Z".parse().unwrap())
+        );
+        let copy = EventCreate {
+            start: stored.start.clone(),
+            end: stored.end.clone().unwrap(),
+            ..writable_create()
+        };
+        let refused = super::create_to_ical(&copy, "u2").expect_err("instant moves");
+        assert_eq!(refused.field, "start");
+        assert_eq!(refused.reason, ZONE_DEFINITION);
+
+        // The label alone means the tz database's zone.
+        let relabelled = EventCreate {
+            start: stored.start.clone().without_resolution(),
+            end: stored.end.clone().unwrap().without_resolution(),
+            ..writable_create()
+        };
+        let body = super::create_to_ical(&relabelled, "u3").expect("label only");
+        assert!(body.contains("TZOFFSETTO:+0100"), "{body}");
     }
 
     /// A parameter the projection does not keep - an `X-` one, a second

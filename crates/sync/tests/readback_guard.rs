@@ -958,7 +958,7 @@ impl Account for FlagsAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::ContactUpdate)) })
     }
 
@@ -2971,7 +2971,7 @@ impl Account for ReassertAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         self.inner.contact_update(_contact, _patch)
     }
     fn contact_delete(&self, _contact: ContactId) -> AccountFuture<Result<(), AccountError>> {

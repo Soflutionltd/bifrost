@@ -927,8 +927,19 @@ IMAP ManageSieve produces both; JMAP's filter create also produces
 stored the edit, and its warnings (the same `FilterActivationIncomplete` and
 `ServerAdvisory` kinds, in the order they happened) say what did not go to
 plan after that. They are advisory, never an instruction to repeat the edit.
-IMAP ManageSieve is the producer; JMAP and Graph return it empty. Other update
-doors return nothing until one has an advisory to carry.
+IMAP ManageSieve is the producer; JMAP and Graph return it empty.
+
+`updated.rs` also exports `ContactUpdated`, the success of `contact_update`:
+the edit was stored, and `id() -> Option<&ContactId>` is the contact's id
+afterwards, which a provider may have changed (a Graph or CardDAV move, a
+Google People profile link). The consumer adopts it before addressing the
+contact again. It addresses the contact through the account but is not
+promised byte-equal to a later sync key (a DAV href may be spelled
+differently), as with `Created`. Private fields keep the invariant that an
+unidentified update carries a `WarningKind::UpdatedWithoutIdentity` warning:
+the server stored the edit without naming the contact afterwards, which is
+still a success, never an instruction to repeat it. Other update doors return
+nothing until one has an advisory or an identity to carry.
 
 ## Partial write effects
 

@@ -943,7 +943,7 @@ mod tests {
                     bifrost_types::AccountErrorKind::ConcurrencyConflict
                 );
             } else {
-                result.expect("an absent version keeps ordinary writes working");
+                let _ = result.expect("an absent version keeps ordinary writes working");
             }
             let requests = transcripts(&script);
             assert_eq!(requests.len(), 2);
@@ -2161,10 +2161,15 @@ mod tests {
             client,
             "https://dav.example.test/books/work/",
         );
-        account
+        let moved = account
             .contact_update(contact(), patch_to("https://dav.example.test/books/home/"))
             .await
             .expect("a move between address books is performed");
+        assert_eq!(
+            moved.id().map(|id| id.0.as_str()),
+            Some("https://dav.example.test/books/home/one.vcf"),
+            "the call reports the moved contact's new resource URL"
+        );
         let requests = transcripts(&script);
         assert_eq!(
             requests.len(),
@@ -2209,10 +2214,11 @@ mod tests {
             client,
             "https://dav.example.test/books/work/",
         );
-        account
+        let updated = account
             .contact_update(contact(), patch_to("https://dav.example.test/books/work/"))
             .await
             .expect("restating the current address book is not a move");
+        assert_eq!(updated.id(), Some(&contact()));
         let methods = transcripts(&script)
             .into_iter()
             .map(|request| request.method.as_str().to_string())

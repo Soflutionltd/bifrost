@@ -1,4 +1,5 @@
 use futures::{FutureExt as _, StreamExt as _};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +88,7 @@ pub(crate) struct JmapAccount {
     // Mailbox observations are not mutation guards. Only the lifecycle walk
     // owns sidebar progress; a local write must never fast-forward it.
     pub(crate) lifecycle_topology: Arc<Mutex<discover::LifecycleTopology>>,
+    held_sweep_positions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl JmapAccount {
@@ -110,6 +112,7 @@ impl JmapAccount {
             closed: Arc::new(AtomicBool::new(false)),
             close_completion: Arc::new(std::sync::OnceLock::new()),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
+            held_sweep_positions: Arc::default(),
         }
     }
 
@@ -1388,7 +1391,10 @@ impl Account for JmapAccount {
         // Every owner a handle could route to, by the same rule: a send
         // queued from a shared account's draft, or under a primary that has
         // since changed, is listed with the handle that reaches it.
-        pim::scheduled_sends_list(self.submission_owners())
+        pim::scheduled_sends_list(
+            self.submission_owners(),
+            Arc::clone(&self.held_sweep_positions),
+        )
     }
 
     fn search(
@@ -1610,7 +1616,7 @@ impl Account for JmapAccount {
         &self,
         contact: ContactId,
         mut patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         let operation = AccountOperation::ContactUpdate;
         let family = self.contacts_family();
         if family.is_empty() {
@@ -1631,7 +1637,17 @@ impl Account for JmapAccount {
             family.route(&contact.0, Operand::Contact, operation)
         })();
         match routed {
-            Ok((route, native)) => contacts::update(route, ContactId(native), patch),
+            // A JMAP ContactCard keeps its id across a move (the move rewrites
+            // `addressBookIds`), so the public id the caller passed, with its
+            // shared-account qualification, is the id afterwards.
+            Ok((route, native)) => {
+                let update = contacts::update(route, ContactId(native), patch);
+                Box::pin(async move {
+                    update
+                        .await
+                        .map(|()| bifrost_types::ContactUpdated::identified(contact))
+                })
+            }
             Err(error) => refused(error),
         }
     }

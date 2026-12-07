@@ -1547,13 +1547,15 @@ pub trait Account: Send + Sync {
         contact: ContactCreate,
     ) -> AccountFuture<Result<crate::Created<ContactId>, AccountError>>;
 
-    /// Partially update one contact card.
+    /// Partially update one contact card. A stored update returns the
+    /// contact's id afterwards, which a move or a provider-side relink can
+    /// change; see [`crate::ContactUpdated`].
     #[admission(ContactUpdate)]
     fn contact_update(
         &self,
         contact: ContactId,
         patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>>;
+    ) -> AccountFuture<Result<crate::ContactUpdated, AccountError>>;
 
     /// Delete one contact card.
     #[admission(ContactDelete)]

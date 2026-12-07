@@ -153,6 +153,12 @@ pub enum WarningKind {
     /// is absent or empty). The object exists; this call cannot address it.
     /// Explains every [`crate::Created`] without an id.
     CreatedWithoutIdentity,
+    /// An update was stored, but the server's answer did not name the object
+    /// afterwards, and the update is one that can change the id (a move, a
+    /// profile link). The edit landed and must not be repeated; this call
+    /// cannot address the object, and sync settles its identity. Explains
+    /// every [`crate::ContactUpdated`] without an id.
+    UpdatedWithoutIdentity,
     /// A filter was saved, but the request to make it the active one did not
     /// complete: the server refused it, or its answer never confirmed it. The
     /// filter exists; its activation state is not established either way (a

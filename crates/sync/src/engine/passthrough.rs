@@ -1052,7 +1052,7 @@ impl SyncEngine {
         account_id: &AccountId,
         contact: bifrost_types::ContactId,
         patch: bifrost_types::ContactPatch,
-    ) -> Result<(), Error> {
+    ) -> Result<bifrost_types::ContactUpdated, Error> {
         self.direct_call(account_id, "contact_update", |account| {
             account.contact_update(contact, patch)
         })

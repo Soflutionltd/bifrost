@@ -516,7 +516,7 @@ impl Account for RecorderAccount {
         &self,
         _contact: ContactId,
         _patch: ContactPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::ContactUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::ContactUpdate)) })
     }
 

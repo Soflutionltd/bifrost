@@ -469,8 +469,16 @@ Supported contact primitives:
   and credential-gated `Destination` rules, the typed partial-commit
   record on a failed cleanup leg, why a move-only patch issues no content
   write, and why edits riding a move, and the fallback's source delete, apply
-  only over the exact body that was read. The contact id is the resource URL and `contact_update` returns `()`,
-  so the new id reaches the consumer through sync rather than the call.
+  only over the exact body that was read. The contact id is the resource URL, so
+  a move gives the contact a new id, and `contact_update` returns it in
+  `ContactUpdated`: an Outlook user who moves a contact keeps working with it,
+  rather than waiting for sync to surface a destroy plus a create. The id is
+  the URL the resource was last written at (`DavCollectionAccount::relocate`):
+  the effective URL of the content PUT or the fallback's copy PUT, else the
+  `Destination` the answered MOVE hop carried, as rewritten across redirects.
+  An in-place update returns the id the caller passed. The id addresses the
+  contact; a later sync may spell its href differently, as with
+  `contact_create`.
 
   This crate refused the relocation until dav-B11 and, unlike its CalDAV twin,
   never pinned the refusal - so the behaviour change broke no test here. Both

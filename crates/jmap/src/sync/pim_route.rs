@@ -594,7 +594,8 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .await,
+                .await
+                .map(|_| ()),
             // A contact id that names no account is not the user's own.
             account
                 .contact_get(ContactId("c1".into()))

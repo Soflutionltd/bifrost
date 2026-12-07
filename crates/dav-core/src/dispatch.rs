@@ -556,6 +556,7 @@ impl DavDispatch {
             dispatch: self.clone(),
             operation,
             effective_url: std::sync::Mutex::new(target.clone()),
+            sent_destination: std::sync::Mutex::new(None),
         });
         let mut builder = self
             .net
@@ -620,7 +621,16 @@ impl DavDispatch {
             .lock()
             .expect("DAV effective URL lock")
             .clone());
+        let sent_destination = policy
+            .sent_destination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.wire_outcome(&effective_request, operation, outcome)
+            .map(|mut evidenced| {
+                evidenced.sent_destination = sent_destination;
+                evidenced
+            })
             .map_err(|error| {
                 if !request.replayable() {
                     return error
@@ -684,6 +694,7 @@ impl DavDispatch {
                         url: url.clone(),
                     },
                     earlier_may_have_committed,
+                    sent_destination: None,
                 })
             }
             Err(error) => {
@@ -926,7 +937,11 @@ impl DavDispatch {
                 .map_err(|error| local_error(operation, error.to_string(), self.protocol))?;
             request = request.header(reqwest::header::IF_MATCH, value);
         }
-        let response = self.send_raw_request(request, operation).await?;
+        let Evidenced {
+            response,
+            sent_destination,
+            ..
+        } = self.send_evidenced_request(request, operation).await?;
         // RFC 4918 section 9.9.4: a 207 reports a MOVE that failed for some
         // member, and a server may answer one even for a single resource. An
         // Outlook user whose move the server refused expects the item where it
@@ -944,14 +959,16 @@ impl DavDispatch {
             ));
         }
         if response.status.is_success() {
-            let served = response.url.as_str();
-            let moved_to = if served == from {
-                to.to_owned()
-            } else {
-                Url::parse(served)
-                    .ok()
-                    .and_then(|next| rebase_destination(from, &next, to))
-                    .unwrap_or_else(|| to.to_owned())
+            // The Destination the answered hop carried is where the resource
+            // went. Reconstructing it from the first and final URLs is wrong
+            // across several redirects, since each hop rebases the previous
+            // hop's Destination, not the original one.
+            let Some(moved_to) = sent_destination else {
+                return Err(local_error(
+                    operation,
+                    "DAV MOVE succeeded without a recorded Destination",
+                    self.protocol,
+                ));
             };
             return Ok(Some(moved_to));
         }
@@ -980,6 +997,8 @@ struct DavHopPolicy {
     dispatch: DavDispatch,
     operation: AccountOperation,
     effective_url: std::sync::Mutex<crate::DavHref>,
+    /// The `Destination` header of the last hop sent, if it carried one.
+    sent_destination: std::sync::Mutex<Option<String>>,
 }
 
 impl DavHopPolicy {
@@ -1092,6 +1111,16 @@ impl HopPolicy for DavHopPolicy {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             crate::DavHref::from_url(url.clone()).map_err(|detail| self.local(detail))?;
+        // The Destination this hop carries, recorded with its URL once both
+        // guards passed: on a successful answer it is where the resource
+        // went, whatever hop-by-hop rebasing produced it.
+        *self
+            .sent_destination
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+            .get(DESTINATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         Ok(())
     }
 }
@@ -1173,6 +1202,9 @@ pub struct Evidenced {
     pub response: DavResponse,
     /// An attempt before the final answer may have committed the request.
     pub earlier_may_have_committed: bool,
+    /// The `Destination` header the final hop carried (MOVE, COPY), as
+    /// rewritten for that hop after any redirects.
+    pub sent_destination: Option<String>,
 }
 
 /// The one reading of "an earlier attempt may have committed": replay every
@@ -2402,6 +2434,32 @@ mod tests {
             assert_eq!(sent[0].body, "calendar bytes");
             assert_eq!(sent[1].body, sent[0].body);
         }
+    }
+
+    /// After several redirects, `move_resource` reports the Destination the
+    /// answered hop carried. Each hop rebases the previous hop's Destination,
+    /// so the first and last URLs alone reconstruct a different path.
+    #[tokio::test]
+    async fn a_move_through_two_redirects_reports_the_destination_it_sent() {
+        let script = dav_script([
+            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/x/card.vcf"),
+            dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/p/q/r/card.vcf"),
+            answer(StatusCode::CREATED),
+        ]);
+        let dispatch = scripted_dispatch(scripted_dav_net(&script));
+        let moved = dispatch
+            .move_resource(
+                &format!("{BASE}/a/b/c/card.vcf"),
+                &format!("{BASE}/a/d/card.vcf"),
+                None,
+                AccountOperation::ContactUpdate,
+            )
+            .await
+            .expect("moved")
+            .expect("MOVE is supported");
+        let sent = transcripts(&script);
+        assert_eq!(sent.len(), 3);
+        assert_eq!(moved, sent[2].headers[DESTINATION]);
     }
 
     #[tokio::test]
