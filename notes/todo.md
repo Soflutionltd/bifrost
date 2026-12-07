@@ -382,9 +382,10 @@ by the yardstick, then build.
   never sweep (it needs an installed cursor): it retries `NotReady` every 2 s
   and holds any account demand, until the scope returns or a topology
   absence resolves it. The deleted-folder case under an account demand is
-  the DEMANDHOLD chain (`notes/DEMANDHOLD-design.md`). Ruled to stay owed: a
-  deleted folder's gap with no account demand (no marker exists to commit
-  the removal) and a quarantined folder's (a quarantine proves no absence).
+  closed by the topology cut (`reference/sync.md`, "Topology markers"). Ruled
+  to stay owed: a deleted folder's gap with no account demand (no marker
+  exists to commit the removal) and a quarantined folder's (a quarantine
+  proves no absence).
   Residue: the flat 2 s `NotReady` retry; a scope-keyed backoff must not
   delay a healthy replacement whose view moved mid-attempt (park on a
   missing cursor and wake on installation, or reset the backoff on a new
@@ -402,23 +403,49 @@ by the yardstick, then build.
   batch. Documented as a limit in `reference/sync.md` ("Live delivery
   gaps"). (LIVEGAP spar 01a250e0-3d4f-7820-9fc2-7a790799fd32.)
 
-- **A provider-deleted folder holds the account rebaseline demand until the
-  next cutover.** Discovery lists A and B, the consumer answers
-  `Reconciled`, the provider deletes B before its sweep: B's child and the
-  installed discovery stay, so the parent waits for the next attach or
-  cutover. A deletion alone cannot resolve B (it delivers no removal to the
-  projection); the fix is an in-place topology cut with a fresh marker,
-  designed as a chain in `notes/DEMANDHOLD-design.md` (link 2 needs
-  `engine/reattach/`). (CONSUMERSIG link 4c cold review
-  01a24ed8-128d-7303-8688-6f67b40a93a3.)
+- **A cutover omitting a folder bars nothing.** The cutover purges the
+  omitted folder with `reset_scope_for_disable` (backfill completion kept)
+  and computes no absences, so a later creation establishes and publishes
+  into a key the consumer ignores after the marker made it absent, and can
+  reuse the completion marker. Needs `engine/reattach/`: compute absences at
+  the cutover install and retire both lanes, as the in-place topology cut
+  does. (DEMANDHOLD link 2 spar 01a251de-edc1-75c0-b3ad-d44dd2a01485.)
 
-- **A JMAP reattach probes each cursorless scope's state serially under the
-  reopen lock.** Walks already defer past the cutover (`WalkPolicy::
-  DeferToCutover`, then the ranked concurrent worker), and IMAP and Gmail
-  answer `establish_initial_cursor` locally, but a fresh JMAP establishment
-  issues one state request per scope, so an account with many shared
-  accounts adds serial round trips to a reopen. Reconnect latency, not a
-  walk. (BACKFILLORDER spar, filed.)
+- **A cutover admits a staged cursor for an `Unclassified` scope a cut
+  barred.** `replace_topology_committing` installs it, so the bar stays while
+  the scope drives. Same owner as the entry above (`engine/reattach/`).
+  (DEMANDHOLD link 2 spar.)
+
+- **A cutover's tokenless incomplete End can go out after its marker.** It is
+  sent outside the registry cut; harmless (the consumer already discarded the
+  stage at the marker) but unpinned by any test. (DEMANDHOLD link 2 spar.)
+
+- **The topology cut's bar enforcement and rebaseline page refusal are
+  unpinned.** Dropping `publication_barred` from
+  `AccountSlot::establishment_blocked`, or the `rebaseline_attempt_open`
+  check in `admit_rebaseline_page`, fails no test (bite check at DEMANDHOLD
+  link 3). Needs a supervisor-level test with a stub account whose discovery
+  changes between reads (`StubAccount::topology` is static today) and a
+  direct page-after-void test.
+
+- **CalDAV and CardDAV establishments cost one network snapshot per scope,
+  serially, in attach and under the reopen lock in a reattach.**
+  `dav-core::collection_account` `Kernel::establish` awaits a collection
+  snapshot per scope, and the engine's reattach loop and attach's
+  `establish_one` loop await `establish_initial_cursor` one scope at a time.
+  JMAP no longer pays this (its open-time seeds answer the first
+  establishment), so the residue is DAV reconnect latency with many
+  collections. The fix is either provider-side (reuse the discovery-time
+  snapshot as JMAP does) or an engine coordinator that settles
+  establishments concurrently under the shared pacing budget. (JMAPPROBE
+  spar, filed.)
+
+- **`Account::establish_initial_cursor`'s doc says the engine calls it
+  "exactly once per `(account, scope)` pair"** (`crates/types/src/account.rs`),
+  but every reattach calls it again for each cursorless scope (twice under
+  the reattach retry), and every scoped restart calls it. Providers
+  (JMAP's one-shot open seeds among them) rely on repeat calls; the doc
+  should say so. (JMAPPROBE scout, filed.)
 
 - **Scope re-establishment's membership refresh pairs its fence by a lock,
   not by its signature.** `engine/recovery/scoped.rs` loads its account
@@ -596,59 +623,60 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **JMAP `refuse_occurrence_write` passes a split-off event for `Set` and
-  `Clear`.** A fetched row with a native id and a stored `recurrenceId` is
-  refused for the `Rule` and `End` edits but not for the whole-schedule ones.
+- **Graph and CalDAV accept a written rule that does not generate the series
+  start.** JMAP and Google now refuse it as `Request(Malformed)` via
+  `RecurrenceRule::admits_start` (create, `Set`, `Rule`; see
+  `reference/types.md`). Graph (its pattern drops the start) and CalDAV
+  (splices RRULE beside DTSTART) still take a Tuesday rule over a Monday
+  start.
 
-- **JMAP `jmap_until_from_ical` maps a UTC `UNTIL` in a fall-back fold to the
-  first pass.** The cutoff then cuts a meeting it includes. Affects `Set`
-  today.
+- **A start move under a kept rule is not checked for pattern fit.** Every
+  provider: a patch moving the start with no recurrence edit keeps the stored
+  rule, so moving a `BYDAY=MO` series to a Tuesday leaves an unsynchronized
+  pair. Google would need a snapshot read for plain start moves.
 
-- **A replacement rule that does not match an unchanged DTSTART is accepted
-  on every provider.** A Tuesday rule over a Monday start is taken for `Set`
-  as for `Rule`; RFC 5545 leaves that set undefined.
+- **JMAP restated keys are not checked against an all-day toggle.** A `Set`
+  restating timed override keys while toggling `is_all_day` passes
+  `refuse_rekeyed_overrides` (restated data is exempt), and
+  `overrides_on_written_clock` takes no resulting-mode argument.
 
-- **JMAP `refuse_rekeyed_overrides` ignores a `showWithoutTime`-only change at
-  midnight.** The change re-reads kept override keys timed versus date-only;
-  it matters for moves that carry no `Set`.
+- **Google `Set`/create write UNTIL verbatim.** Only `Rule` and `End` run
+  `until_on_clock`; a `Set` UNTIL whose value type does not match the start,
+  or that falls before the start, is not judged.
 
-- **CalDAV keeps a stored EXRULE across recurrence writes.** The stored-body
-  guard in `crates/caldav/src/ical.rs` `patch_to_ical` refuses a second RRULE
-  but not an EXRULE, and the splice replaces only RRULE, RDATE, EXDATE and
-  RECURRENCE-ID, so a fresh complete `Set` inherits the old exclusion rule,
-  `Clear` leaves it attached, and a kept-recurrence start move does not
-  consider it. Likely fix: refuse those writes as `UnrepresentableRecurrence`
-  when the master carries an EXRULE.
+- **CalDAV decodes parameter carets twice.** caldata's tokenizer already
+  undoes RFC 6868 caret escapes in parameter values, and
+  `crates/caldav/src/ical.rs` `Prop::text_param` runs `unescape_param` again,
+  so a wire `TZID=Site^^n` (literal `Site^n`) reads as a name with a newline
+  and can miss the resource's own VTIMEZONE; the fixed-zone collision scan
+  shares the assumption. Read the tokenizer's decoded value instead and check
+  what the writer's `escape_param` round-trip then needs.
 
-- **CalDAV date lines with discarded parameters are not marked
-  `incomplete`.** The date reader (`crates/caldav/src/ical/recurrence_dates.rs`)
-  reads an EXDATE or RDATE with a repeated `TZID` by one of its values and
-  records the rest as `dropped` without setting `lost`, so with conflicting
-  zones the projection may name other occurrences while the read is unmarked,
-  and a copy (now refused only when marked) writes that interpretation. Google
-  marks the same shape incomplete.
+- **A Graph all-day copy with a recurrence echo still writes the projected
+  dates.** `drop_unwritable_echoes` leaves copied all-day bounds off only
+  without a recurrence write, and `without_recurrence_echo` strips only an
+  empty `Set`, so a title edit from a full read of an all-day series (both
+  bounds copied, the shown rule sent back as a non-empty `Set`) sends the
+  UTC-projected dates and can move the series a day while the rule resolves
+  as an echo. The own-clock read `civil_all_day_bounds` makes for a mixed
+  pair could supply the civil dates, or the echo could be resolved before
+  the drop decision.
 
-- **A Graph all-day patch mixing a copied bound with an edit writes the
-  projected date.** Graph `update` reads under the UTC `Prefer`, so an
-  all-day start shown as June 1 may be June 2 civil (a calendar in UTC+14).
-  An editor copying that start and extending the end sends both, the copied
-  start as June 1 midnight, moving the event a day under a valid `If-Match`.
-  Copies alone are now left off the wire (`drop_unwritable_echoes`); the
-  mixed case needs the untouched bound's civil date from a reliable source
-  (a read under the calendar's zone) or refusal.
+- **A Graph one-bound all-day edit is refused though its other bound can now
+  be read.** `graph_event_from_patch` refuses one all-day bound because the
+  untouched bound's zone and civil date are unknown; `civil_all_day_bounds`
+  now establishes both by a read on the event's own clock, so a start-only
+  or end-only all-day edit could be written as a pair instead of refused.
 
-- **A representable Graph timed copy restates its zone.** A one-off read on
-  the UTC clock and written back whole sends `timeZone: UTC` and `isAllDay`
-  beside the same instants, so a title edit from a full copy rewrites the
-  event's stored zone. Leaving every copied bound off the wire (not only
-  those a wall clock cannot carry) is the candidate; it needs the mixed
-  copied-plus-edited pair settled with it.
-
-- **A Graph event delete with no change key is unconditional.**
-  `delete_if_version` with no caller version reads the event and sends a
-  plain DELETE when the read carried no version, the same shape the update
-  path now refuses for schedule edits. Whether a delete should refuse or
-  proceed (an Outlook user deleting expects it gone) was not decided.
+- **Graph event and contact deletes treat change keys and absence unlike each
+  other.** The event delete now refuses a change key that is not a usable
+  entity tag and proceeds without one; the contact delete
+  (`crates/graph/src/account/contacts.rs` `delete_if_version`, via
+  `read_card`) still wraps any key, empty or quote-holding, into `If-Match`.
+  The event delete also maps a 404 on either leg with no `NotFound(Event)`
+  scope, where the contact delete scopes it so the consumer can infer
+  absence (an Outlook user deleting a meeting removed elsewhere expects it
+  gone).
 
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
