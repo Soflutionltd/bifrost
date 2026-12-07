@@ -313,6 +313,11 @@ pub(in crate::engine) async fn ready_lineage(
     match writer.load_lineage(scope.clone()).await? {
         Some(lineage) if lineage.generation == generation => Ok(ReadyLineage::Adopted),
         Some(_) => Ok(ReadyLineage::Condemned),
+        // A reattach's bounded handle may abandon its reply, and a begin it
+        // abandoned would move the fence under the scope's next owner (see
+        // `WriterHandle::bounded`). The bootstrap waits for the live resume
+        // the cutover stages for a deferred scope.
+        None if writer.is_bounded() => Ok(ReadyLineage::Deferred),
         None => match writer
             .begin_lineage(
                 scope.clone(),
@@ -371,15 +376,17 @@ pub(in crate::engine) async fn ready_lineage(
 /// fence is not that evidence, since the reset raises it before its store
 /// write and it is adopted whether or not the write succeeded.
 ///
-/// Every writer request here is awaited with no time bound, although callers
-/// hold the reopen lock. A reply timeout would not stop the request, which the
-/// writer still runs, and none of these requests has a contract for landing
-/// after its caller gave up; a stalled store already stops the account's
-/// durable sync, and detach is bounded without these waits. What the stall does
-/// hold is listed in `reference/sync.md` (the attempt itself and writer-free
-/// lifecycle work behind the listener); freeing that needs settlement moved
-/// off the reopen lock, not a timeout. The provider decision below is the one
-/// wait here that is bounded, by `reopen_step_timeout`.
+/// On a reattach (`reattach_attempt` set) `writer` is the attempt's bounded
+/// handle (`WriterHandle::bounded`): every request here is then one whose late
+/// landing the attempt's abort settles, the owner wait is bounded too, and
+/// neither a lineage begin nor a classified restart runs, since each moves a
+/// fence an abandoned caller would never adopt; both are staged as deferrals
+/// for the live resume after the cutover. For every other caller the writer
+/// requests are awaited with no time bound although it holds the reopen lock:
+/// a reply timeout would not stop the request, and a live repair's writes
+/// (a stamped persist, a restart, a lineage begin) have no contract for
+/// landing after their caller gave up. The provider decision below is bounded
+/// for every caller, by `reopen_step_timeout`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn run_establish(
     account_id: &AccountId,
@@ -399,12 +406,17 @@ pub(in crate::engine) async fn run_establish(
     lifecycle: crate::cursor::LifecycleEpoch,
     purge: &mut PurgeEvidence,
     walks: WalkPolicy,
+    mut failed_scope: Option<&mut Option<crate::Stamp>>,
 ) -> Result<Established, Error> {
     let owned_scope = scope.clone();
     let lineage_of = move |coverage: &PendingCoverage| match coverage.lineage(&owned_scope) {
         Some(crate::cursor::lineage::LineageGate::Present(lineage)) => Some(lineage.id),
         _ => None,
     };
+    if let Some(failed_scope) = failed_scope.as_deref_mut() {
+        *failed_scope = None;
+    }
+    let mut held_owner = None;
     let result = async {
         let _activity = control.begin_activity().ok_or(Error::Paused)?;
         // The scope's establishment owner, taken before the store read and
@@ -413,10 +425,14 @@ pub(in crate::engine) async fn run_establish(
         // Every caller is a recovery path under the reopen lock, so it
         // preempts a deferred-attach walk rather than waiting it out.
         let owner = coverage.establishment_owner(&scope);
-        let owner = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return Err(Error::ShuttingDown),
-            owner = owner.acquire_preempting() => owner,
+        let owner = if reattach_attempt.is_some() {
+            crate::engine::reattach::acquire_owner_bounded(ctx, owner).await?
+        } else {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Err(Error::ShuttingDown),
+                owner = owner.acquire_preempting() => owner,
+            }
         };
         // The previous holder may have reset, deleted or re-established the
         // scope while this waited.
@@ -428,6 +444,7 @@ pub(in crate::engine) async fn run_establish(
         {
             return Err(Error::Superseded);
         }
+        held_owner = Some(owner);
         // Only a reattach passes an attempt. Its resume read claims a still
         // provisional row through the writer. An ordinary read (the live
         // scope's recovery) is shown a still-provisional row as absent and
@@ -610,7 +627,7 @@ pub(in crate::engine) async fn run_establish(
             return Ok(Established {
                 insert_generation: None,
                 lineage: None,
-                owner,
+                owner: held_owner.take().expect("establishment owns the scope"),
                 deferred: true,
             });
         }
@@ -623,6 +640,15 @@ pub(in crate::engine) async fn run_establish(
                 {
                     ReadyLineage::Adopted => {}
                     ReadyLineage::Deferred => {
+                        *purge = purge.deferred();
+                        return Err(Error::LaneRetirementPending);
+                    }
+                    // A reattach never condemns pre-cutover: its restart
+                    // moves the fence and its replies are bounded (see
+                    // `WriterHandle::bounded`). Staged like a deferral, the
+                    // live resume after the cutover reads the row again and
+                    // condemns it under its own owner and retirement.
+                    ReadyLineage::Condemned if reattach_attempt.is_some() => {
                         *purge = purge.deferred();
                         return Err(Error::LaneRetirementPending);
                     }
@@ -713,7 +739,7 @@ pub(in crate::engine) async fn run_establish(
                     insert_generation: (!persist_ready && origin == EstablishOrigin::CreatedFresh)
                         .then_some(lane.generation),
                     lineage: lineage_of(&coverage),
-                    owner,
+                    owner: held_owner.take().expect("establishment owns the scope"),
                     deferred: false,
                 });
             }
@@ -776,7 +802,7 @@ pub(in crate::engine) async fn run_establish(
             | crate::multiplexer::FusionOutcome::NoCursor => Ok(Established {
                 insert_generation: None,
                 lineage: lineage_of(&coverage),
-                owner,
+                owner: held_owner.take().expect("establishment owns the scope"),
                 deferred: false,
             }),
             crate::multiplexer::FusionOutcome::Invalidated => Err(Error::Superseded),
@@ -824,6 +850,22 @@ pub(in crate::engine) async fn run_establish(
     }
     .await;
     if let Err(Error::Account(error) | Error::EstablishCursorTerminated(error)) = &result {
+        if let Some(failed_scope) = failed_scope
+            && held_owner.is_some()
+            && matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::Engine(
+                    bifrost_types::EngineDirective::DisableScope(target)
+                ) if *target == scope
+            )
+        {
+            *failed_scope = Some(crate::Stamp::for_scope(
+                ctx.current.load().generation(),
+                &cursors,
+                &scope,
+                lifecycle,
+            ));
+        }
         pacing.observe(ctx, error);
     }
     result

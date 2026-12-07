@@ -17,6 +17,26 @@ pub struct WriterHandle {
     /// The attachment's live cursor registry, handed to the paired writer
     /// task as its lifecycle-epoch source (see `Self::with_registry`).
     registry: Option<Arc<crate::cursor::CursorRegistry>>,
+    /// Set only on the clone [`Self::bounded`] makes for a reattach's
+    /// pre-cutover exchanges; `None` waits for every reply.
+    bound: Option<ReplyBound>,
+}
+
+/// The per-exchange bound of a [`WriterHandle::bounded`] clone and the trip
+/// shared by its clones: once one exchange overran, every later one on the
+/// same handle fails at once, without being enqueued.
+#[derive(Debug, Clone)]
+struct ReplyBound {
+    wait: std::time::Duration,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The error an overrun (or tripped) bounded exchange answers.
+pub(crate) fn writer_stall_error() -> Error {
+    Error::CheckpointStore(
+        "the account writer did not answer a reopen's request within the reopen step budget"
+            .to_owned(),
+    )
 }
 
 /// A dropped reattach's settlement (its `ReattachAbort`, or its
@@ -212,16 +232,86 @@ impl WriterHandle {
         (handle, task)
     }
 
-    async fn request<T>(
+    async fn request<T: Send>(
         &self,
         make: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> WriterRequest,
     ) -> Result<Result<T, Error>, Error> {
         let (done, recv) = oneshot::channel();
-        self.tx
-            .send(make(done))
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)
+        let request = make(done);
+        self.within(Box::pin(async {
+            self.tx
+                .send(request)
+                .await
+                .map_err(|_| Error::ShuttingDown)?;
+            recv.await.map_err(|_| Error::ShuttingDown)
+        }))
+        .await
+    }
+
+    /// A clone whose every exchange - queue admission, a claiming read's
+    /// verdict flush, and the reply - is bounded by `wait`, for a reattach's
+    /// pre-cutover requests under the reopen lock. An enterprise user whose
+    /// checkpoint store hangs mid-reconnect expects a retry and then an
+    /// error, not a frozen account, so an overrun answers
+    /// [`writer_stall_error`] and trips the clone: every later exchange on it
+    /// fails at once without being enqueued, so one stall costs the attempt
+    /// one budget rather than one per scope.
+    ///
+    /// An abandoned request still runs. That is safe only for requests whose
+    /// late landing the attempt's abort settles or that need no settlement:
+    /// the claiming read, lineage loads, the attempt-scoped demand, confirm
+    /// and selection staging, and `prepare_topology` (its listing memory is
+    /// what any aborted attempt leaves, and a late transition begin is
+    /// refused once the attempt's guard ended it). The abort is ordered
+    /// after an admitted request, since the writer serves its channel before
+    /// posted verdicts. A request that moves a scope fence (a lineage begin,
+    /// a classified restart) must never go through this handle: a fence the
+    /// abandoned caller never adopted would supersede the scope's next
+    /// owner. `run_establish` defers both on a reattach.
+    pub(crate) fn bounded(&self, wait: std::time::Duration) -> Self {
+        let mut bounded = self.clone();
+        bounded.bound = Some(ReplyBound {
+            wait,
+            stalled: Arc::default(),
+        });
+        bounded
+    }
+
+    /// Whether this is a [`Self::bounded`] clone.
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.bound.is_some()
+    }
+
+    /// Whether an exchange on this [`Self::bounded`] clone overran.
+    pub(crate) fn stalled(&self) -> bool {
+        self.bound
+            .as_ref()
+            .is_some_and(|bound| bound.stalled.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Boxed and type-erased, so the request futures built on it stay shallow
+    /// enough for the engine's deepest spawned workers to prove `Send`.
+    async fn within<'a, T>(
+        &'a self,
+        exchange: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, Error>> + Send + 'a>,
+        >,
+    ) -> Result<T, Error> {
+        let Some(bound) = &self.bound else {
+            return exchange.await;
+        };
+        if bound.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(writer_stall_error());
+        }
+        match tokio::time::timeout(bound.wait, exchange).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                bound
+                    .stalled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(writer_stall_error())
+            }
+        }
     }
 
     pub(crate) async fn record_barrier(
@@ -416,6 +506,7 @@ impl WriterHandle {
             verdicts: Arc::default(),
             coverage: None,
             registry: None,
+            bound: None,
         }
     }
 
@@ -456,18 +547,14 @@ impl WriterHandle {
         reason: crate::RebaselineReason,
         attempt: Option<crate::engine::ReattachAttempt>,
     ) -> Result<(), Error> {
-        let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::EnsureRebaselineDemand {
-                scope,
-                fence,
-                reason,
-                attempt,
-                done,
-            })
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)?
+        self.request(|done| WriterRequest::EnsureRebaselineDemand {
+            scope,
+            fence,
+            reason,
+            attempt,
+            done,
+        })
+        .await?
     }
 
     pub(crate) async fn prepare_selection_resets(
@@ -478,16 +565,12 @@ impl WriterHandle {
         if scopes.is_empty() {
             return Ok(());
         }
-        let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::PrepareSelectionResets {
-                attempt,
-                scopes,
-                done,
-            })
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)?
+        self.request(|done| WriterRequest::PrepareSelectionResets {
+            attempt,
+            scopes,
+            done,
+        })
+        .await?
     }
 
     pub(crate) async fn prepare_topology(
@@ -613,20 +696,24 @@ impl WriterHandle {
         scope: CursorScope,
         claim_for: Option<super::ReattachClaim>,
     ) -> Result<crate::ChangeLaneRead, super::ChangeRead> {
-        if claim_for.is_some() {
-            self.verdicts.flush(&self.tx).await;
-        }
         let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::GetChangeCursorClassified {
-                scope,
-                claim_for,
-                done,
-            })
-            .await
-            .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?;
-        recv.await
-            .map_err(|_| super::ChangeRead::Failed(Error::ShuttingDown))?
+        let request = WriterRequest::GetChangeCursorClassified {
+            scope,
+            claim_for,
+            done,
+        };
+        self.within(Box::pin(async {
+            if claim_for.is_some() {
+                self.verdicts.flush(&self.tx).await;
+            }
+            self.tx
+                .send(request)
+                .await
+                .map_err(|_| Error::ShuttingDown)?;
+            recv.await.map_err(|_| Error::ShuttingDown)
+        }))
+        .await
+        .map_err(super::ChangeRead::Failed)?
     }
 
     /// [`Self::persist_established_at`], unstamped.
@@ -776,6 +863,10 @@ impl WriterHandle {
     }
 
     async fn reset_scope(&self, scope: CursorScope, kind: ScopeReset) -> Result<(), Error> {
+        debug_assert!(
+            !self.is_bounded(),
+            "a scope reset moves a fence; see `bounded`"
+        );
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::ResetScope { scope, kind, done })
@@ -879,12 +970,8 @@ impl WriterHandle {
         &self,
         scope: CursorScope,
     ) -> Result<Option<crate::cursor::ScopeLineage>, Error> {
-        let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::LoadLineage { scope, done })
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)?
+        self.request(|done| WriterRequest::LoadLineage { scope, done })
+            .await?
     }
 
     /// Begin a new lineage of `scope` at `generation`, owned by a walk whose
@@ -898,6 +985,10 @@ impl WriterHandle {
         expected_fence: crate::cursor::ScopeFence,
         authority: Option<LineageAuthority>,
     ) -> Result<LineageStarted, BeginFailure> {
+        debug_assert!(
+            !self.is_bounded(),
+            "a lineage begin moves a fence; see `bounded`"
+        );
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::BeginLineage {
@@ -941,15 +1032,19 @@ impl WriterHandle {
         scope: CursorScope,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::ReattachConfirm {
-                attempt,
-                scope,
-                done,
-            })
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)
+        let request = WriterRequest::ReattachConfirm {
+            attempt,
+            scope,
+            done,
+        };
+        self.within(Box::pin(async {
+            self.tx
+                .send(request)
+                .await
+                .map_err(|_| Error::ShuttingDown)?;
+            recv.await.map_err(|_| Error::ShuttingDown)
+        }))
+        .await
     }
 }
 

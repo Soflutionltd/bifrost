@@ -754,32 +754,38 @@ the scope's establishment owner. It compares its drive fence and consumes the
 entry in one registry write. If a replacement wins, the provider's verdict
 belongs to the old cursor. The engine tries the replacement and acts on any
 verdict raised by that drive.
-The registry has no per-scope incarnation accessor, so the lookup scans
-`all_scope_incarnations` once per failed drive or stamped dispatch. Limit: a
-provider deletion whose epoch bump precedes the drive's sample, but whose
-registry delete has not landed when the directive dispatches, pairs the new
-epoch with the retiring cursor and passes. Pinned by
+The registry reads the registration and its scope drive counter in one
+lookup. Provider deletion advances the lifecycle epoch before retiring the
+registry entry, so a drive that samples in that interval can pair the new
+epoch with the retiring cursor. See
 `a_queued_quarantine_spares_a_cursor_restored_since_its_drive` and
 `a_drive_stamps_scope_identity_only_for_the_scope_it_drove`.
 
-A push lane's unit refusal and a bulk campaign's classified directive did not
-drive the cursor they name, so they stamp `Stamp::Scope` with no drive,
-sampled when the verdict reaches the engine (`Stamp::at_receipt`: the push
-supervisor on receipt, a campaign when it forwards an action's directives),
-and only when the request scope is the directive's target and has a
-registered cursor; otherwise the account generation. That fences a restore
-between receipt and dispatch: an enterprise Outlook user whose shared folder
-came back expects it to keep syncing, and declining is safe because the
-restored cursor's own poll re-raises a revocation that still holds. It cannot
-fence a restore between the provider's observation and receipt: a campaign's
-window runs to the end of its action, and IMAP's push lane closes its own side
-by rechecking each batched NOTIFY refusal's exclusion before yielding it (see
-`reference/imap.md`, push lifecycle). The deferred inventory worker carries
-scope and epoch only, and direct-call advice and the consumer's
-`push_attributed` stamp the account generation, so a stale `DisableScope` from
-a deferred walk can still quarantine a cursor installed since at the same
-epoch. Pinned by `a_queued_receipt_stamped_quarantine_spares_a_cursor_restored_since`
-and `a_receipt_stamp_names_only_a_registered_target`.
+`Stamp::at_receipt` samples scoped verdicts as the engine receives them.
+Push lanes without a provider observation sample on receipt, campaigns
+sample each classified submission or read-back verdict, direct calls sample
+their restart advice, and attributed consumer pushes sample at ingress.
+A scoped verdict carries the current
+cursor incarnation or, for a vacant scope, the current scope drive counter.
+The counter distinguishes uninterrupted vacancy from an install followed by
+a reset that left the scope vacant again. Account-wide verdicts retain their
+account stamp. Receipt attribution fences later engine work. IMAP also
+checks its assignment when accepting or yielding a scoped push refusal.
+The IMAP refusal carries the engine's scope identity from before SELECT or
+NOTIFY, so a restore between provider yield and engine receipt still fences
+the refusal (see `reference/imap.md`, push lifecycle).
+
+Deferred inventory and inline scope repair sample the same identity before
+releasing the scope's establishment owner, using the walk's original
+lifecycle epoch. Quarantine checks the attribution again after acquiring that
+owner because a deferred install can commit while the reopen lock is held.
+An Outlook user whose shared folder came back expects it to keep syncing.
+Its own poll reports any revocation that persists, and a fresh cursor from
+an inline scope repair rejoins IMAP push even when the earlier refusal had
+only excluded the folder locally.
+Campaign handoff still waits for the action to release its admission
+guards. Repeated verdicts about one cursor coalesce, while a verdict about
+a fresh cursor is eligible for handoff.
 
 Cursor and membership topology live under one registry state lock, so
 reattach replaces both atomically. The same replacement increments a
@@ -992,8 +998,8 @@ close budget, so an attempt that reaches provisional insertion under a stalled
 checkpoint store can be abandoned before cutover: it returns
 `Error::CheckpointStore`, the old generation stays installed, and the reopen
 lock is freed for work that needs no writer (`subscribe_push`,
-`unsubscribe_push`). It is no end-to-end deadline for a reattach: the waits
-before insertion are not bounded. The inserts share one deadline and an insert that
+`unsubscribe_push`). The waits before insertion are bounded too, by the next
+paragraph's rule. The inserts share one deadline and an insert that
 does not answer fails the attempt with `Error::CheckpointStore`; an abandoned
 insert either never reached the writer's queue or sits ahead of the abort,
 which deletes it. A rollback or commit that does not answer is posted
@@ -1007,14 +1013,44 @@ bound covers only its handoff to the writer (queue admission, else the
 mailbox), with ordering against a later claiming read; it does not wait for
 the commit to land.
 
+A reattach's writer exchanges before the cutover (`prepare_topology`, the
+requests `run_establish` makes for it, `prepare_selection_resets`) go through
+a bounded clone of the writer handle (`WriterHandle::bounded`), and its waits
+for a scope's establishment owner are bounded alike (a preempted holder parked
+on the writer does not observe preemption). Each exchange, queue admission and
+reply, gets `reopen_step_timeout`; the first overrun trips the clone, every
+later exchange on it fails at once without being enqueued, and the attempt
+fails with a retryable `Error::CheckpointStore`: a public `reattach` returns
+it, and `restart_account` spends an attempt and backs off, pausing with
+operator attention once its budget is spent. An enterprise user whose store
+hangs mid-reconnect expects a retry and then an error, not a frozen account.
+This is sound only because every request on that path has a settlement for
+landing after its caller gave up: the writer serves its channel before posted
+verdicts, so the attempt's abort lands after any request already admitted
+and deletes what the attempt staged (claimed rows, attempt-scoped demands,
+confirms and selection staging); a late `prepare_topology` leaves only the
+listing memory any aborted attempt leaves, and its transition begin is refused
+once the attempt's guard ended the transition; the claiming read and lineage
+loads settle only state the writer owns. A request that moves a scope fence
+would have no such settlement, since a fence the abandoned caller never
+adopted would supersede the scope's next owner, so a reattach makes none: a
+stored cursor needing a lineage bootstrap, or of a condemned lineage, is
+staged as a deferral, and the live resume after the cutover bootstraps or
+condemns it under its own owner. Pinned by
+`a_stalled_store_before_staging_fails_the_reattach_instead_of_freezing_it`.
+Scheduler admission is not bounded: the permit pool is shared with healthy
+long walks, so a deadline there would fail reattaches under a healthy store.
+
 Every other writer wait made under the reopen lock is deliberately awaited
 inline under the current settlement contracts: `run_establish`'s requests
-(shared with the scoped repairs and discovery revalidation), the scoped
+for the scoped repairs and discovery revalidation, the scoped
 repairs' own reads and resets, schema recovery's account reset,
 `handle_deletion`'s two-lane reset, and the cutover's topology and
 vanished-scope requests. A timeout on the reply would not stop the request: the
-writer still runs it, so each mutating request would need a contract for
-landing after its caller gave up, and the store calls themselves get no
+writer still runs it, so each of these live mutating requests would need a
+contract for landing after its caller gave up (a scoped repair's retry carries
+its walk fence across attempts, so a lineage begin it abandoned would leave
+the scope to no owner), and the store calls themselves get no
 timeout at all, because an abandoned `apply_transition` that lands after a
 newer write rewinds the row (only `invalidate_scope` gives up inside its own
 attempt). A single writer serves the account, so a stalled store already stops
@@ -1029,10 +1065,12 @@ a cutover the old account's retirement (refused-install unwind, push drain,
 close) runs right after the bounded commit handoff, ahead of activation and the
 vanished-scope requests, so a stalled store does not keep the old connection
 alive. What a stalled inline wait still holds up, and what a redesign of
-settlement would have to free, is the reattach or repair itself (a pre-cutover
-request such as `prepare_topology` parks the whole attempt under the lock), and
-writer-free lifecycle work queued behind the listener's current dispatch (a
-registered retirement's local `handle_deletion` work).
+settlement would have to free, is a scoped or schema repair, a committed
+reattach's post-cutover tail, and writer-free lifecycle work queued behind the
+listener's current dispatch (a registered retirement's local
+`handle_deletion` work); a stalled pre-cutover reattach now ends, but a
+`restart_account` dispatch still holds the listener through its whole retry
+budget before it pauses.
 
 The provider steps a reopen waits on under the lock are bounded, each by its own
 `reopen_step_timeout` (default two minutes): the replacement's
@@ -3862,11 +3900,12 @@ slot's installed incarnation when attach publishes the slot (not before, so a
 failed attach leaves no entry), and judges a push with one load of the
 incarnation, never taking the view lock (a provider callback inside
 `set_viewed_scopes` may push). A current revision routes as `push`, except
-that an engine directive is stamped `Stamp::Incarnation` with the revision's
-generation, so a reattach that commits before the listener reaches it gets
-the request declined. A revision of an earlier cutover of this attachment
-returns `SinkPush::Superseded` for `Terminated`, `Disconnected` and `Warning`
-(no directive, no throttle, no banner about a retired watch), while
+that an engine directive carries the revision's generation and a scoped
+directive also carries the scope identity sampled at ingress. A reattach or
+scope restart that wins before dispatch leaves the new cursor alone. A
+revision of an earlier cutover of this attachment returns `SinkPush::Superseded`
+for `Terminated`, `Disconnected` and `Warning` (no directive, no throttle, no
+banner about a retired watch), while
 `Invalidated` and `Reconnected` still wake a full reconcile: an enterprise
 user must not miss mail because the subscription that saw it predates a
 reconnect, and the retired watch's narrow hint may name a reused scope.
@@ -5151,7 +5190,10 @@ pause, or consult or record engine throttle holds. A rate-limit error
 returned by a direct call therefore does not install a hold for engine
 polling. These calls use the live protocol client and its own transport
 controls; those controls do not provide engine admission or coordinate
-the engine's throttle state.
+the engine's throttle state. A directly returned `RestartScope` also queues
+best-effort recovery against the scope observed on receipt. The caller
+still receives its original error, and a cursor replaced before dispatch
+keeps its own position.
 
 Alongside the read-only hydration cluster, the engine forwards sibling
 **direct passthrough** clusters that resolve through the same
@@ -7924,7 +7966,11 @@ because the in-memory store keys on it.
 ## Read-back guard
 
 The campaign's internal read-back report preserves requested ids and partial
-progress through a stream termination. The public flag, move, and destroy
+progress through a stream termination. A termination carrying engine recovery
+is stamped as it arrives and forwarded with item directives after admission
+is released. A user whose mailbox became stale during verification gets
+scope recovery even if the provider never reported an individual verdict.
+The public flag, move, and destroy
 read-back guards return a stream termination as an error. A successful guard
 returns one `MutationTargetReport` per distinct requested id in first-occurrence
 order. Satisfied, unsatisfied and unresolved observations yield `Skipped`,

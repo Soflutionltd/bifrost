@@ -314,10 +314,12 @@ async fn a_failed_rediscovery_retries_without_undoing_a_quarantine_since() {
     engine.detach(&id).await.expect("detach");
 }
 
-/// An in-memory store whose checkpoint writes park while `stall` is set.
+/// An in-memory store whose checkpoint writes park while `stall` is set, and
+/// whose ledger writes park while `stall_ledger` is.
 struct StallingStore {
     inner: Arc<crate::cursor::InMemoryCheckpointStore>,
     stall: Arc<AtomicBool>,
+    stall_ledger: Arc<AtomicBool>,
     release: Arc<tokio::sync::Notify>,
 }
 
@@ -371,7 +373,12 @@ impl crate::cursor::CheckpointStore for StallingStore {
         fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
-        self.inner.put_ledger(account, fence, ledger)
+        Box::pin(async move {
+            if self.stall_ledger.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.put_ledger(account, fence, ledger).await
+        })
     }
 
     fn get_ledger<'a>(
@@ -407,6 +414,7 @@ async fn a_stalled_store_bounds_a_reattach_insert_and_its_rollback() {
     let engine = SyncEngine::builder(Arc::new(StallingStore {
         inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
         stall: Arc::clone(&stall),
+        stall_ledger: Arc::new(AtomicBool::new(false)),
         release: Arc::clone(&release),
     }))
     .build()
@@ -441,6 +449,60 @@ async fn a_stalled_store_bounds_a_reattach_insert_and_its_rollback() {
     );
 
     stall.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    engine.detach(&id).await.expect("detach");
+}
+
+/// A checkpoint store whose ledger writes stop answering before a reattach's
+/// cutover does not freeze the account: the bounded pre-cutover exchange gives
+/// up at the reopen step budget, the reattach fails with a store error, the
+/// old account stays installed, and the reopen lock is free again.
+///
+/// Ablation: with the bounded handle awaiting its exchange unbounded, the
+/// reattach never returns.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_store_before_staging_fails_the_reattach_instead_of_freezing_it() {
+    let fresh = folder("fresh");
+    let stall_ledger = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let engine = SyncEngine::builder(Arc::new(StallingStore {
+        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+        stall: Arc::new(AtomicBool::new(false)),
+        stall_ledger: Arc::clone(&stall_ledger),
+        release: Arc::clone(&release),
+    }))
+    .build()
+    .expect("engine");
+    let id = AccountId("stalled-before-staging".into());
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![
+                Arc::new(common::StubAccount::new(vec![])),
+                Arc::new(common::StubAccount::new(vec![fresh.clone()])),
+            ])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let installed = slot.current.load().generation();
+    stall_ledger.store(true, Ordering::SeqCst);
+
+    let outcome = tokio::time::timeout(slot.reopen_step_wait * 3, engine.reattach(&id))
+        .await
+        .expect("a stalled store must not freeze the reattach");
+    assert!(
+        matches!(outcome, Err(Error::CheckpointStore(_))),
+        "the stalled exchange fails the attempt: {outcome:?}"
+    );
+    assert_eq!(slot.current.load().generation(), installed);
+    assert!(slot.cursors.snapshot(&fresh).is_none());
+    assert!(
+        slot.reopen_lock.try_lock().is_ok(),
+        "the reopen lock is free once the reattach returned"
+    );
+
+    stall_ledger.store(false, Ordering::SeqCst);
     release.notify_waiters();
     engine.detach(&id).await.expect("detach");
 }

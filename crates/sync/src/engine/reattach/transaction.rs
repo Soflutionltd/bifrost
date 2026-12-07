@@ -286,6 +286,25 @@ pub(in crate::engine) struct ReattachFailure {
     pub(in crate::engine) phase: Option<AbortPhase>,
 }
 
+/// A reattach's wait for a scope's establishment owner, bounded by the reopen
+/// step budget. Preemption cancels the holder's walk, but a holder parked on
+/// the account writer (a deferred-attach worker's ledger read) does not
+/// observe it, so under a stalled checkpoint store this wait is the writer's
+/// stall reached by another route: it fails the attempt with the same
+/// retryable store error the attempt's bounded writer handle answers.
+pub(in crate::engine) async fn acquire_owner_bounded(
+    ctx: &RecoveryContext<'_>,
+    owner: Arc<crate::cursor::lineage::EstablishmentOwner>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, Error> {
+    tokio::select! {
+        biased;
+        () = ctx.shutdown.cancelled() => Err(Error::ShuttingDown),
+        owner = tokio::time::timeout(ctx.reopen_step_wait, owner.acquire_preempting()) => {
+            owner.map_err(|_| crate::engine::writer::writer_stall_error())
+        }
+    }
+}
+
 /// [`reattach_watching`], returning the failed step with the error so a
 /// restart latches both from the same abort.
 pub(in crate::engine) async fn reattach_phased(
@@ -341,6 +360,15 @@ pub(in crate::engine) async fn reattach_phased(
             }),
         }
         .inspect_err(|_| *phase = Some(AbortPhase::Discovery))?;
+        // Every writer exchange before the cutover goes through this bounded
+        // handle, and every owner wait is bounded alike
+        // (`acquire_owner_bounded`): under a stalled checkpoint store the
+        // attempt fails with a retryable store error, the abort settles what
+        // it staged, and the old generation stays installed. An enterprise
+        // user whose store hangs mid-reconnect expects a retry and then an
+        // error, not a frozen account. Only requests with a settlement for a
+        // late landing go through it; see `WriterHandle::bounded`.
+        let writer = ctx.writer.bounded(ctx.reopen_step_wait);
         // From here every topology acknowledgement is stale until this
         // attempt commits (the cutover installs the new discovery) or ends
         // (the guard reissues the old one). Opened in a writer turn, so an
@@ -352,7 +380,7 @@ pub(in crate::engine) async fn reattach_phased(
             delivery: Arc::clone(&ctx.delivery),
             id: transition,
         };
-        ctx.writer
+        writer
             .prepare_topology(Some(transition), &evidence)
             .await?;
         let staged = Arc::new(CursorRegistry::new());
@@ -441,11 +469,7 @@ pub(in crate::engine) async fn reattach_phased(
                 // inventory worker until the topology is installed. If it
                 // finished first, carry its cursor through the swap.
                 let owner = ctx.coverage.establishment_owner(scope);
-                let owner = tokio::select! {
-                    biased;
-                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-                    owner = owner.acquire_preempting() => owner,
-                };
+                let owner = acquire_owner_bounded(ctx, owner).await?;
                 if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
                     staged.put_registered(existing);
                     carried.insert(scope.clone());
@@ -458,11 +482,7 @@ pub(in crate::engine) async fn reattach_phased(
             // as this replacement's resume position. Stage the restart instead.
             if ctx.deferred_repairs.owes_purge(scope, epoch) {
                 let owner = ctx.coverage.establishment_owner(scope);
-                let owner = tokio::select! {
-                    biased;
-                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-                    owner = owner.acquire_preempting() => owner,
-                };
+                let owner = acquire_owner_bounded(ctx, owner).await?;
                 if ctx.cursors.lifecycle_epoch(scope) == epoch {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
                 }
@@ -512,7 +532,7 @@ pub(in crate::engine) async fn reattach_phased(
                     next.as_ref(),
                     scope.clone(),
                     Arc::clone(&staged),
-                    ctx.writer,
+                    &writer,
                     Arc::clone(&ctx.delivery),
                     &admitted,
                     Arc::clone(&ctx.coverage),
@@ -528,6 +548,7 @@ pub(in crate::engine) async fn reattach_phased(
                     epoch,
                     &mut purge,
                     crate::engine::establish::WalkPolicy::DeferToCutover,
+                    None,
                 )
                 .await;
                 if !matches!(result, Err(Error::Superseded))
@@ -580,6 +601,13 @@ pub(in crate::engine) async fn reattach_phased(
                 // wake's clear takes the other's park.
                 PurgeEvidence::Unreadable => result = Err(Error::InventoryUndelivered),
             }
+            // A writer exchange overran its bound: the store is stalled, and
+            // the whole attempt fails with the store error rather than
+            // staging this scope (a stall can surface as purge evidence) and
+            // waiting out the bound again on every later scope.
+            if writer.stalled() {
+                return Err(crate::engine::writer::writer_stall_error());
+            }
             // A walk that reached no reader, or whose row awaits its purge, is
             // not a failed replacement: stage its obligation with the scope's
             // owner, as a capacity miss is staged. Failing the attempt would
@@ -588,11 +616,7 @@ pub(in crate::engine) async fn reattach_phased(
             // yet, and skipping it would leave the scope with no owner.
             if matches!(result, Err(Error::InventoryUndelivered)) {
                 let owner = ctx.coverage.establishment_owner(scope);
-                let owner = tokio::select! {
-                    biased;
-                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-                    owner = owner.acquire_preempting() => owner,
-                };
+                let owner = acquire_owner_bounded(ctx, owner).await?;
                 if ctx.cursors.lifecycle_epoch(scope) != epoch {
                     continue;
                 }
@@ -683,11 +707,7 @@ pub(in crate::engine) async fn reattach_phased(
             }
             if carried.contains(scope) && !carried_with_owner.contains(scope) {
                 let owner = ctx.coverage.establishment_owner(scope);
-                selection_owners.push(tokio::select! {
-                    biased;
-                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-                    owner = owner.acquire_preempting() => owner,
-                });
+                selection_owners.push(acquire_owner_bounded(ctx, owner).await?);
             }
             let fence = ctx.coverage.scope_fence(scope);
             let epoch = ctx.cursors.lifecycle_epoch(scope);
@@ -699,7 +719,7 @@ pub(in crate::engine) async fn reattach_phased(
         if !reset_fences.is_empty() {
             guard.rollback_owed = true;
         }
-        ctx.writer
+        writer
             .prepare_selection_resets(guard.attempt, reset_fences)
             .await?;
 

@@ -28,6 +28,7 @@ pub(crate) use fenced::{FencedStore, WriterStore};
 pub(crate) use handle::WeakWriter;
 pub use handle::WriterHandle;
 pub(crate) use handle::WriterInbox;
+pub(crate) use handle::writer_stall_error;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
     AckRequest, BeginFailure, ChangeRead, DiscardReply, EstablishedStamp, LineageAuthority,

@@ -29,6 +29,6 @@ use guard::{
     unwind_replacement_subscriptions,
 };
 pub(super) use transaction::{
-    ReplacementOpen, Restarted, accepted_push_scopes, open_replacement, reattach_account,
-    restart_account, restart_account_watching,
+    ReplacementOpen, Restarted, accepted_push_scopes, acquire_owner_bounded, open_replacement,
+    reattach_account, restart_account, restart_account_watching,
 };
