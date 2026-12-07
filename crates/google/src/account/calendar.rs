@@ -278,6 +278,7 @@ pub(crate) fn update(
     // a copied recurrence that writes no schedule is no change.
     let patch = patch.without_recurrence_echo();
     Box::pin(async move {
+        refuse_partial_recurrence(&patch)?;
         let expected = patch
             .expected_version
             .as_ref()
@@ -483,6 +484,33 @@ pub(crate) fn update(
     })
 }
 
+/// A recurrence write marked `incomplete` is refused `Unsupported` before any
+/// I/O. Its RDATE and EXDATE lists are what a read could carry, not what the
+/// series holds, and a replacement writes the whole `recurrence[]` array from
+/// them: replayed onto the series after its dates were repaired, or onto
+/// another series, it would delete the dates the read lost, and an Outlook
+/// user would see cancelled meetings come back. The snapshot guard in
+/// `write_snapshot` cannot see this, since the snapshot it reads may be
+/// complete. A caller changing the schedule sends a recurrence it built,
+/// which is not marked incomplete. A copied read with no rule and no dates is
+/// no edit and never reaches here.
+fn refuse_partial_recurrence(patch: &EventPatch) -> Result<(), AccountError> {
+    if patch
+        .recurrence_write()
+        .is_some_and(|recurrence| recurrence.incomplete)
+    {
+        let operation = AccountOperation::EventUpdate;
+        return Err(error::into_account_error(
+            crate::error::Error::unsupported_with(
+                operation,
+                "Google event recurrence was copied from an incomplete read; replacing the series from it would drop the dates the read lost",
+            ),
+            GmailErrorContext::calendar_collection(operation),
+        ));
+    }
+    Ok(())
+}
+
 /// What an update checks against the stored event before it writes.
 #[derive(Clone, Copy)]
 struct SnapshotChecks<'a> {
@@ -594,6 +622,19 @@ fn write_snapshot(
                 ));
             }
         }
+    }
+    // The repeat schedule belongs to the series. An Outlook user editing one
+    // meeting expects only that meeting touched, so a rule or a clear sent on
+    // an instance is refused rather than written as a schedule on it. Judged
+    // on the snapshot, which names its series; the instance id's shape is not
+    // a contract. Checked before the move and again on its destination, like
+    // the rest of this function.
+    if checks.recurrence
+        && (current.recurring_event_id.is_some() || current.original_start_time.is_some())
+    {
+        return Err(unsupported(
+            "Google event is one instance of a series: its recurrence belongs to the series; write the series instead",
+        ));
     }
     if checks.recurrence && {
         let stored = current
@@ -5217,6 +5258,81 @@ mod tests {
         assert_eq!(body["start"]["dateTime"], json!("2026-06-02T12:00:00Z"));
         assert!(body.get("end").is_none());
         assert!(body.get("endTimeUnspecified").is_none());
+    }
+
+    /// A rule or a clear sent on an instance is refused on the snapshot that
+    /// names its series, before any write; the same rule on the master is
+    /// written.
+    #[tokio::test]
+    async fn update_refuses_a_recurrence_write_on_an_instance() {
+        let rule = || EventRecurrence {
+            rrule: Some("FREQ=DAILY".to_string()),
+            ..EventRecurrence::default()
+        };
+        for (snapshot, edit) in [
+            (
+                json!({"etag": "\"v1\"", "recurringEventId": "series",
+                    "start": {"dateTime": "2026-06-02T11:00:00Z"}}),
+                RecurrenceEdit::Set(rule()),
+            ),
+            (
+                json!({"etag": "\"v1\"", "originalStartTime": {"dateTime": "2026-06-02T11:00:00Z"},
+                    "start": {"dateTime": "2026-06-02T11:00:00Z"}}),
+                RecurrenceEdit::Clear,
+            ),
+        ] {
+            let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, snapshot)]);
+            let patch = EventPatch {
+                recurrence: Some(edit),
+                ..EventPatch::default()
+            };
+            let error = update(client, EventId(join_event_id("primary", "series_x")), patch)
+                .await
+                .expect_err("an instance's schedule is the series'");
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+            assert_eq!(script.requests().len(), 1, "only the snapshot read");
+        }
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "start": {"dateTime": "2026-06-02T11:00:00Z"}}),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(rule())),
+            ..EventPatch::default()
+        };
+        update(client, EventId(join_event_id("primary", "series")), patch)
+            .await
+            .expect("the master's rule is written");
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A recurrence copied from an incomplete read is refused before any
+    /// request: its dates are what the read kept, not what the series holds.
+    #[tokio::test]
+    async fn update_refuses_an_incomplete_recurrence_before_any_request() {
+        let (client, script) = scripted_client(Vec::new());
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=DAILY".to_string()),
+                incomplete: true,
+                ..EventRecurrence::default()
+            })),
+            ..EventPatch::default()
+        };
+        let error = update(client, EventId(join_event_id("primary", "series")), patch)
+            .await
+            .expect_err("a partial copy is no schedule to write");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert!(script.requests().is_empty());
     }
 
     /// Fails if `reject_unusable_write_times` is removed from `create`: the

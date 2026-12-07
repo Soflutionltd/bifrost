@@ -44,6 +44,8 @@ pub(crate) struct GoogleEvent {
     pub(crate) attendees: Option<Vec<GoogleAttendee>>,
     pub(crate) recurrence: Option<Vec<String>>,
     pub(crate) original_start_time: Option<GoogleEventTime>,
+    /// The series an instance belongs to; absent on a one-off and a master.
+    pub(crate) recurring_event_id: Option<String>,
     pub(crate) transparency: Option<String>,
     pub(crate) html_link: Option<String>,
 }

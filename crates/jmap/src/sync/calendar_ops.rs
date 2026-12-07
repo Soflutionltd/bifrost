@@ -271,6 +271,22 @@ pub(crate) fn update(
     Box::pin(async move {
         let operation = AccountOperation::EventUpdate;
         refuse_occurrence_write(&calendars, &event, operation)?;
+        // A recurrence marked `incomplete` lists the dates a read could
+        // carry, not the ones the series holds, and this write replaces the
+        // series' dates from it. Replayed after the stored keys were repaired,
+        // or onto another series, it would delete the ones the read lost, so
+        // it is refused before any I/O; the `stored_keys_unreadable` guard
+        // below sees only the state being written over, which may be whole. A
+        // caller changing the schedule sends a recurrence it built.
+        if patch
+            .recurrence_write()
+            .is_some_and(|recurrence| recurrence.incomplete)
+        {
+            return Err(unsupported(
+                operation,
+                "this JMAP recurrence was copied from an incomplete read; replacing the series from it would drop the dates the read lost",
+            ));
+        }
         let expected = super::mutation::caller_state(
             patch.expected_version.as_ref(),
             operation,

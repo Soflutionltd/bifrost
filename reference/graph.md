@@ -759,7 +759,17 @@ different day than the local one Graph wants and an empty `startDate` is never
 sent. A patch that moves `start` on a recurring event without restating the
 recurrence re-sends the event's own recurrence with the range start moved along;
 the moved start is read by the same rule as an anchor, so one that does not
-begin with a date is `Request(Malformed)` naming `start`. On an event that
+begin with a date is `Request(Malformed)` naming `start`. A patch `start` equal
+to the start the read projection shows for the fetched row (`EventTime`
+equality: value, zone and attached instant, so a start restated in another
+zone is a move even at the same instant), sent in the stored all-day mode, is a
+copied read and moves nothing: the range is not re-dated, a restated rule is
+matched as a startless one is (so a full read copy is an echo), and a
+replacement anchors on the stored start, the copied start anchoring only where
+a startless patch would be refused for want of one. An Outlook user editing a
+series' title from a full copy expects its schedule kept, and re-dating would
+discard a range Graph holds earlier than the first meeting, shifting the
+interval phase or a `COUNT` origin. On an event that
 already recurs, a patch `start` (with or without a restated rule) is dated in
 the series zone - the range's `recurrenceTimeZone`, else the event's
 `originalStartTimeZone` - not in its own: a start read back under the UTC
@@ -832,7 +842,15 @@ unchecked.
 `RecurrenceEdit::Set` carrying no rule and no dates, as a series whose pattern
 could not be read is delivered, is a copied read and leaves the series alone
 (`reference/types.md`, "Recurrence patches"), so a title edit never turns
-such a meeting into a one-off. An empty attendee list in a patch is sent as `[]` and
+such a meeting into a one-off. A rule or a `Clear` on a row the fetch
+classifies as an occurrence or exception (`type`, else `originalStart`) is
+`Unsupported` before the write: the schedule belongs to the master, and an
+Outlook user editing one meeting expects only that meeting touched. A `Set`
+marked `incomplete` (an inexact pattern read) is honoured as the echo or range
+edit it is against the stored series; one that would replace the series is
+`Unsupported`, since it would write the lossy shown rule over whatever series
+the patch lands on, and a caller replacing the pattern sends a recurrence it
+built. An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
 -> Windows table, refused pre-payload by what the refusal is about: a
 slash-shaped (IANA) id missing from the table may be a real zone this crate

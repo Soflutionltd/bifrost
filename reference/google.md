@@ -2476,7 +2476,16 @@ and refuses the patch as `Unsupported` when the projection did not carry every
 line whole: a dropped RDATE/EXDATE value, a second RRULE, an EXRULE, a line of
 any other name or one that does not tokenise. An Outlook-style user who only
 changed the repeat rule must not see a cancelled meeting come back; scalar
-edits stay available. The PATCH carries the etag of the snapshot that passed
+edits stay available. That check sees only the snapshot, so a recurrence write
+whose input is marked `incomplete` (copied from a read that lost dates or
+aliased keys) is refused `Unsupported` before any request: replayed after the
+series was repaired, or onto another series, it would rewrite the array
+without the dates the read lost. A caller changing the schedule sends a
+recurrence it built. A rule or a clear on a snapshot that names a series
+(`recurringEventId` or `originalStartTime`) is `Unsupported` too, checked
+before the move and on its destination: the schedule belongs to the series,
+and an Outlook user editing one meeting expects only that meeting touched. The
+PATCH carries the etag of the snapshot that passed
 as `If-Match`, so a change landing after the read is a conflict. A caller
 `expected_version` the read already proves stale is a `ConcurrencyConflict`
 before any write is sent. A parameter on the RRULE, or a parameter with no

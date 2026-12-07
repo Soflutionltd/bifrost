@@ -3056,6 +3056,48 @@ async fn writes_to_an_occurrence_id_are_refused_before_io() {
     assert!(transport.calls().is_empty());
 }
 
+/// A recurrence copied from an incomplete read carries only the dates the
+/// read could keep; replaying it would rewrite the series without the rest,
+/// so it is refused before the snapshot read. The same schedule built whole
+/// goes on to the read.
+#[tokio::test]
+async fn an_incomplete_recurrence_write_is_refused_before_io() {
+    let transport = ScriptedQueryTransport::new(Vec::new());
+    let recurrence = |incomplete| EventRecurrence {
+        rrule: Some("FREQ=DAILY".to_string()),
+        exdate: vec![okey("2026-06-04T12:00:00")],
+        incomplete,
+        ..EventRecurrence::default()
+    };
+    let error = update(
+        transport.account(),
+        EventId("e1".into()),
+        EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(recurrence(true))),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("partial copy refused");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+    );
+    assert!(transport.calls().is_empty());
+    // Whole, the same write goes on to the snapshot read; its outcome is not
+    // what this pins.
+    let _ = update(
+        transport.account(),
+        EventId("e1".into()),
+        EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(recurrence(false))),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!transport.calls().is_empty());
+}
+
 fn jmap_event(properties: Value) -> JmapCalendarEvent {
     JmapCalendarEvent {
         properties: serde_json::from_value(properties).expect("event"),
