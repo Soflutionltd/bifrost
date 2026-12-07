@@ -24,6 +24,9 @@ pub(crate) fn search(
             .gate(AccountOperation::Search, Protocol::Imap)?;
         let plan = search_plan(&account.dav_scopes, &request, AccountOperation::Search)?;
         let mut pager = SearchPager::new(&request, plan.folder.as_ref(), AccountOperation::Search)?;
+        if let Some(page) = pager.declined() {
+            return Ok(page);
+        }
         pager.include_discovery_skips(&account.discovery_skips, plan.folder.as_ref());
         let folders =
             search_folders(&account, plan.folder.as_ref(), AccountOperation::Search).await?;
@@ -143,6 +146,9 @@ pub(crate) fn search_messages(
             plan.folder.as_ref(),
             AccountOperation::SearchMessages,
         )?;
+        if let Some(page) = pager.declined() {
+            return Ok(page);
+        }
         pager.include_discovery_skips(&account.discovery_skips, plan.folder.as_ref());
         let folders = search_folders(
             &account,
@@ -1025,12 +1031,7 @@ impl<T> SearchPager<T> {
                 "IMAP page cursor names a folder outside the search restriction",
             ));
         }
-        // A zero-item page has no last item to mint a position from: reusing
-        // the incoming cursor would loop, and advancing would skip.
         let limit = request.limit.unwrap_or(500);
-        if limit == 0 {
-            return Err(pim_malformed(op, "IMAP search page limit must be nonzero"));
-        }
         Ok(Self {
             resume,
             limit: usize::try_from(limit).unwrap_or(usize::MAX),
@@ -1040,6 +1041,21 @@ impl<T> SearchPager<T> {
             skipped_scopes,
             runtime_skips,
         })
+    }
+
+    /// The page a zero limit answers, or `None` to search. A zero limit ends
+    /// the walk with the empty terminal page once the local checks (search
+    /// plan, cursor binding, folder restriction) have run and before any
+    /// connection is checked out: the caller asked for no mail, so none is
+    /// searched. It cannot go through `finish`, which would report an
+    /// `estimated_total` of zero for a search that never ran, and it mints no
+    /// cursor because a zero-item page has no last item to mint one from.
+    /// Live state (the cursor folder's UIDVALIDITY) is not consulted, so the
+    /// page makes no claim about whether the cursor would still resume. Same
+    /// rule on every provider's search surfaces (reference/types.md,
+    /// "Paginated results").
+    fn declined(&self) -> Option<Page<T>> {
+        (self.limit == 0).then(|| Page::single(Vec::new(), Vec::new(), Vec::new()))
     }
 
     // Every page must disclose incomplete mail coverage, even when the gap

@@ -983,6 +983,13 @@ impl Account for CalDavAccount {
                 &criteria,
                 AccountOperation::EventSearch,
             )?;
+            // A zero limit: the empty terminal page after the cursor checks
+            // and before any request, as on every search surface
+            // (reference/types.md, "Paginated results"). Nothing is searched,
+            // so the page carries no total and no discovery failures.
+            if request.limit == Some(0) {
+                return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+            }
             let needle = request.query.to_lowercase();
             // Same bounded default as `events_in_range`.
             let page_size = request.limit.map_or(EVENT_PAGE_SIZE, |value| {

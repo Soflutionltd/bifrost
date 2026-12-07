@@ -252,7 +252,8 @@ pub struct SearchRequest {
     /// that disallow that escape via `provider_query`.
     pub filter: Option<SearchFilter>,
     /// Max items per page. `None` lets the protocol pick its
-    /// default page size.
+    /// default page size. `Some(0)` ends the walk with an empty terminal
+    /// page after the local request and cursor checks, without searching.
     pub limit: Option<u32>,
     /// Opaque cursor returned by a prior call's `Page::next_cursor`.
     /// `None` starts a fresh search.

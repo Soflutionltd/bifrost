@@ -671,15 +671,21 @@ without clearing durable account state.
   directory search binds the query and wire page size. A cursor mismatch
   returns `invalid_page_cursor` before any I/O.
 
-On Google search surfaces (Gmail threads and messages, contacts, directory
-and events), a zero limit ends the walk with an empty terminal page after
-cursor validation and before any request. With a zero limit, directory
-search accepts a cursor for the same query and any valid wire page size for
-that query. CalDAV event search and CardDAV contact search also return an
-empty terminal page at zero, after fetching candidate hrefs. Google Calendar
-range reads and IMAP mail searches refuse a zero limit as
-`Request(Malformed)`. Graph floors the search page limit to 1, though the
-calendar event listing path can still send an initial `$top=0`.
+A zero `limit` on any search surface (mail thread and message search,
+contact search, directory search and event search, public folders included)
+means "stop here without searching", on every provider: the call ends the
+walk with the empty terminal page (no items, no cursor, no
+`estimated_total`, empty failure lanes) after every LOCAL check has run -
+capability gates, cursor decoding and its binding to the walk, filter
+compilation, routing snapshots - and before any request. Live state is not
+consulted (an IMAP folder's UIDVALIDITY, a JMAP `queryState`), so a
+zero-limit page makes no claim that its cursor would still resume. A caller
+asking for no results gets none: flooring to one served a row it declined,
+and refusing turned a harmless request into a client bug. Google directory
+search accepts a zero-limit cursor for the same query and any valid wire
+page size for that query. Range reads are not search surfaces: Google
+Calendar range reads refuse a zero limit as `Request(Malformed)`, since an
+empty final range page is coverage evidence.
 
 `Page<T>` (`page.rs`) is the envelope `search`, `search_messages`, and the
 other paged list surfaces return: `items`, an opaque protocol-owned

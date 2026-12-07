@@ -830,6 +830,15 @@ async fn search_locally(
             (first, 0)
         }
     };
+    // A zero limit ends the walk with the empty terminal page once every local
+    // check has run (cursor binding, link admission, URL build) and before any
+    // request: the caller asked for no events, so none are fetched or served.
+    // Live state is not consulted, so a zero-limit call makes no claim about
+    // whether the cursor would still resume. Same rule on every provider's
+    // search surfaces (reference/types.md, "Paginated results").
+    if request.limit == Some(0) {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
     let needle = request.query.to_ascii_lowercase();
     let include_cancelled = request.include_cancelled;
     let limit = request
@@ -917,7 +926,10 @@ async fn search_with_graph_api(
     walk: SearchWalk,
     from: u32,
 ) -> Result<Page<CalendarEvent>, AccountError> {
-    let size = request.limit.unwrap_or(250).clamp(1, 250);
+    if request.limit == Some(0) {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
+    let size = request.limit.unwrap_or(250).min(250);
     let body = GraphSearchRequest {
         requests: vec![GraphSearchEntityRequest {
             entity_types: vec!["event"],
@@ -974,7 +986,24 @@ async fn search_with_graph_api(
             .filter(|event| event.status != EventStatus::Cancelled)
             .collect()
     };
-    let next_cursor = if more_results && raw_len > 0 {
+    // A page with no raw hits that still claims more results cannot advance:
+    // re-sending this `from` would loop and guessing a larger one could skip
+    // unseen hits. Microsoft documents `moreResultsAvailable` as the paging
+    // signal, so this is the provider breaking its contract. It fails the call
+    // rather than ending the walk as exhausted (or merely `truncated`, which
+    // the engine's page-loss warning does not read): an Outlook user should see
+    // "search could not finish", never an ordinary "no more results". Earlier
+    // pages the consumer already holds stay valid. A page whose raw hits all
+    // filter away (cancelled or resource-less) still advances below.
+    if more_results && raw_len == 0 {
+        return Err(into_error(
+            crate::error::GraphError::ContractViolation {
+                message: "Graph event search returned no hits but claimed more results".to_string(),
+            },
+            AccountOperation::EventSearch,
+        ));
+    }
+    let next_cursor = if more_results {
         // An offset past u32 cannot be sent; a saturated one would replay
         // this page forever, so the walk ends as this crate's limit.
         let next = u32::try_from(raw_len)
@@ -4938,6 +4967,56 @@ mod tests {
             )),
             "{error:?}"
         );
+    }
+
+    /// A page with no raw hits that still claims more results cannot advance,
+    /// so it fails as the provider's contract breach instead of reading as
+    /// the end of the results.
+    #[tokio::test]
+    async fn search_api_page_without_hits_claiming_more_is_a_contract_violation() {
+        let (account, _script) = scripted_search_account(json!({
+            "value": [{
+                "hitsContainers": [{ "hits": [], "moreResultsAvailable": true }]
+            }]
+        }));
+
+        let error = search(account, EventSearchRequest::new("planning"))
+            .await
+            .expect_err("a stalled continuation is not exhaustion");
+
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ContractViolation
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A zero limit is answered on both lanes after the cursor checks and
+    /// before any request.
+    #[tokio::test]
+    async fn a_zero_limit_event_search_sends_nothing_on_either_lane() {
+        for calendar in [None, Some(CalendarId("work".to_string()))] {
+            let (account, script) = scripted_search_account_pages(Vec::new());
+            let mut request = EventSearchRequest::new("planning");
+            request.calendar_id = calendar.clone();
+            request.limit = Some(0);
+
+            let page = search(account.clone(), request.clone())
+                .await
+                .expect("a zero limit is answered");
+
+            assert!(page.items.is_empty(), "{calendar:?}");
+            assert_eq!(page.next_cursor, None, "{calendar:?}");
+            assert!(script.requests().is_empty(), "{calendar:?}");
+
+            request.page_cursor = Some(b"garbage".to_vec().into());
+            let error = search(account, request)
+                .await
+                .expect_err("the cursor is still checked");
+            assert_restart_paging(&error);
+        }
     }
 
     /// A hit the server returned without a resource still occupies an offset

@@ -528,6 +528,10 @@ Supported contact primitives:
   clamped up to one (which served a contact the caller asked not to receive)
   or emitted as an empty page naming its own watermark again (which loops a
   cursor-following consumer forever). The CalDAV twin pins the same rule.
+  Contact search answers a zero `limit` after the cursor checks and before
+  any request, so that page carries no `estimated_total` and no discovery
+  failures: nothing was searched (the cross-provider rule in
+  `reference/types.md`, "Paginated results").
 
   **An OMITTED `limit` defaults to `CONTACT_PAGE_SIZE` (250).**
   `contact_search` with `limit: None` serves at most 250 candidates and carries

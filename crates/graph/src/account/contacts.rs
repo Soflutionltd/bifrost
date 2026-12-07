@@ -1060,6 +1060,12 @@ pub(crate) async fn search(
             (first, 0)
         }
     };
+    // A zero limit: the empty terminal page after the cursor checks and
+    // before any request, as on every search surface (reference/types.md,
+    // "Paginated results").
+    if request.limit == Some(0) {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
     let needle = request.query.to_ascii_lowercase();
     let mut items = Vec::new();
     let mut walk = crate::paging::PageWalk::new("contact search");
@@ -1173,6 +1179,12 @@ pub(crate) async fn directory_search(
             (first, 0, mode)
         }
     };
+    // A zero limit: the empty terminal page after the cursor checks and
+    // before any request, as on every search surface (reference/types.md,
+    // "Paginated results").
+    if limit == Some(0) {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
     let mut initial = !resumed;
     let mut items = Vec::new();
     let mut walk = crate::paging::PageWalk::new("directory search");
@@ -1654,10 +1666,9 @@ fn is_exact_email_query(query: &str) -> bool {
     !query.is_empty() && query.contains('@') && !query.chars().any(char::is_whitespace)
 }
 
-/// Resolve the Graph `$top` page size from a caller `limit`. Floors at 1
-/// (a `limit=Some(0)` would otherwise request `$top=0` and fetch nothing)
-/// and caps at the provider ceiling. The local truncation cap floors
-/// separately on the consuming side.
+/// Resolve the Graph `$top` page size from a caller `limit`, capped at the
+/// provider ceiling. Both callers answer a zero limit before any request, so
+/// the floor at 1 only keeps this function total: `$top=0` is never sent.
 fn top_for_limit(limit: Option<u32>, ceiling: u32) -> u32 {
     limit.unwrap_or(250).clamp(1, ceiling)
 }
@@ -2458,7 +2469,8 @@ mod tests {
 
     #[test]
     fn top_for_limit_floors_zero_to_one() {
-        // limit=Some(0) must not produce $top=0 (which fetches nothing).
+        // limit=Some(0) must not produce $top=0, even though both callers
+        // answer a zero limit before building a URL.
         assert_eq!(top_for_limit(Some(0), 250), 1);
         assert_eq!(top_for_limit(Some(10), 250), 10);
         assert_eq!(top_for_limit(Some(9999), 250), 250);

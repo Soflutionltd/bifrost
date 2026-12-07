@@ -107,7 +107,7 @@ pub(super) async fn search(
         folder,
         request.page_cursor.clone(),
         Some(&request.query),
-        request.limit.unwrap_or(250).max(1) as usize,
+        request.limit.unwrap_or(250) as usize,
         AccountOperation::ContactSearch,
     )
     .await
@@ -144,6 +144,12 @@ async fn page(
     let headers = routing(account, folder, operation).await?;
     let client = super::super::public_folder::ews_client(account)
         .map_err(|error| ews_error(error, operation))?;
+    // A zero search limit: the empty terminal page after the local checks
+    // (cursor, routing snapshot) and before any EWS request, as on every
+    // search surface (reference/types.md, "Paginated results").
+    if limit == 0 {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
     let xml = client
         .execute(
             &ews::contacts::find_body(folder, offset, query),

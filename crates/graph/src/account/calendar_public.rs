@@ -461,7 +461,13 @@ pub(super) async fn search(
     };
     let headers = routing(account, folder, op).await?;
     let client = super::super::public_folder::ews_client(account).map_err(map)?;
-    let limit = request.limit.unwrap_or(CAP).clamp(1, CAP) as usize;
+    // Zero limit: the empty terminal page after the local checks (cursor,
+    // routing snapshot) and before any EWS request, as on every search
+    // surface (reference/types.md, "Paginated results").
+    if request.limit == Some(0) {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+    }
+    let limit = request.limit.unwrap_or(CAP).min(CAP) as usize;
     let needle = request.query.to_ascii_lowercase();
     let mut items = Vec::new();
     let mut failed_ids = Vec::new();

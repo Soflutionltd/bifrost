@@ -345,6 +345,9 @@ pub(super) async fn search_email_ids(
     op: AccountOperation,
 ) -> Result<Page<EmailId>, AccountError> {
     let cursor = decode_position(request.page_cursor.as_deref(), owner, op)?;
+    let declined = request.limit == Some(0);
+    // The floor only keeps the built query well formed: a zero limit is
+    // answered below, before the query is sent.
     let limit = request.limit.unwrap_or(50).max(1);
     // Inspect the same session snapshot that will carry the request.
     let mut envelope = mail.build();
@@ -364,6 +367,15 @@ pub(super) async fn search_email_ids(
     let criteria = search_criteria(&query_request);
     if let Some(minted) = cursor.criteria.as_deref() {
         crate::sync::page_cursor::check_search_criteria(minted, &criteria, op)?;
+    }
+    // A zero limit ends the walk with the empty terminal page once the
+    // cursor and filter checks above have run and before any request: the
+    // caller asked for no mail, so none is searched. The pinned `queryState`
+    // is not compared, so the page makes no claim about whether the cursor
+    // would still resume. Same rule on every provider's search surfaces
+    // (reference/types.md, "Paginated results").
+    if declined {
+        return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
     }
     let query = envelope.call(query_request).map_err(to_acct_err(op))?;
     let response = envelope

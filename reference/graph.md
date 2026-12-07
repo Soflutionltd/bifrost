@@ -896,7 +896,15 @@ lane's position, and a Search API position is served only where a first page
 would take the Search API (unscoped, non-blank, default mailbox). An Outlook
 user who edits the search box or switches calendar expects the list to reload
 from the top, not to skip the new query's first hits or show another
-calendar's events. The page size is not bound. Contact search uses exact email
+calendar's events. The page size is not bound. A Search API page with no raw
+hits that still reports `moreResultsAvailable` cannot advance (re-sending the
+offset loops, guessing a larger one skips), so it fails the call as
+`Protocol(ContractViolation)` rather than ending the walk as exhausted: an
+Outlook user should see that the search could not finish, not an ordinary
+end of results, and pages already returned stay valid. A zero `limit` on
+every Graph search surface (mail, contacts, directory, events, public
+folders) is the empty terminal page after the local checks and before any
+request (`reference/types.md`, "Paginated results"). Contact search uses exact email
 `$filter` for email-shaped queries, else local. `ContactEmail.kind` maps
 to and from Graph `emailAddress.name`, which is a DISPLAY NAME, not a type
 label - Graph's contact schema has no per-address type. The round trip is

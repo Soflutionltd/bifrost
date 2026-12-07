@@ -593,13 +593,6 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **A zero search `limit` means different things per provider.** Google
-  search surfaces, Gmail and CalDAV/CardDAV answer a zero `limit` with an
-  empty terminal page and no request (Google's `page_cursor::
-  empty_terminal_page`); Graph floors it to 1 and IMAP refuses it. Pick one
-  meaning for the shared door and apply it on Graph and IMAP. (GOOGLEWALK2
-  implementer.)
-
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
   still lists a fusion baseline whose `Done` acknowledgement never landed as
@@ -859,13 +852,11 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-- **A Graph event Search API page with no hits but `moreResultsAvailable`
-  ends the walk as if exhausted.** `search_with_graph_api` in
-  `crates/graph/src/account/calendar.rs` mints a next cursor only when the
-  page held at least one wire hit, so a server claiming more results while
-  returning none reads as a complete result list, with no signal. Decide
-  whether that is a provider contract violation or a retry. Found by the
-  spar on event-search cursor binding.
+- **`Page::truncated` does not reach the engine's page-loss warning.**
+  `announce_page_loss` in `crates/sync/src/engine/passthrough.rs` warns only
+  on `failed_ids` or `skipped_scopes`, so a terminal page a provider marked
+  `truncated` (Graph mail search at the 1,000-result ceiling) reads through
+  the engine as an ordinary end of results. Found by the zero-limit spar.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the

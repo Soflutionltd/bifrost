@@ -925,11 +925,16 @@ impl Account for CardDavAccount {
             let criteria = contact_search_criteria(&page_owner, &addressbook, &request.query);
             let watermark =
                 Kernel::decode_page_cursor(request.page_cursor.clone(), &criteria, operation)?;
+            // A zero limit is honored as an empty terminal page, not clamped
+            // up to one (clamping silently served a contact the caller had
+            // asked not to receive). It is answered here, after the cursor
+            // checks and before any request, as on every search surface
+            // (reference/types.md, "Paginated results"): nothing is searched,
+            // so the page carries no total and no discovery failures.
+            if request.limit == Some(0) {
+                return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+            }
             let needle = request.query.to_lowercase();
-            // A zero limit is honored as an empty exhausted page, not clamped
-            // up to one. Clamping silently served a contact the caller had
-            // asked not to receive; the shared watermark slicer is what makes
-            // the zero case terminate instead of pointing at itself.
             //
             // An EXPLICIT limit too large for a `usize` (reachable only where
             // `usize` is narrower than `u32`) saturates to `usize::MAX`, which

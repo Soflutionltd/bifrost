@@ -182,6 +182,9 @@ fn search_page(
         restriction.as_ref(),
         AccountOperation::SearchMessages,
     )?;
+    if let Some(page) = pager.declined() {
+        return Ok(page);
+    }
     let names = folders
         .iter()
         .map(|(name, _, _)| MailboxName::new(*name).unwrap())
@@ -281,7 +284,7 @@ fn a_changed_uidvalidity_in_the_cursor_folder_voids_the_walk() {
 }
 
 #[test]
-fn a_search_page_refuses_cursors_and_limits_it_cannot_honour() {
+fn a_search_page_refuses_cursors_it_cannot_honour() {
     let malformed = AccountErrorKind::Request(RequestErrorKind::Malformed);
     let is_page_cursor_fault = |err: &AccountError| {
         matches!(
@@ -299,18 +302,34 @@ fn a_search_page_refuses_cursors_and_limits_it_cannot_honour() {
         assert_eq!(*err.kind(), malformed, "{cursor}");
         assert!(is_page_cursor_fault(&err), "{cursor}");
     }
-    let err = search_page(&[], None, 0, None).expect_err("a zero limit");
-    assert_eq!(*err.kind(), malformed);
-    assert!(
-        !is_page_cursor_fault(&err),
-        "a zero limit is not a cursor fault"
-    );
-
     let first = search_page(&[("A", 1, &[1, 2])], Some("A"), 1, None).expect("first page");
     let err = search_page(&[("B", 1, &[1, 2])], Some("B"), 1, first.next_cursor)
         .expect_err("a cursor from another folder restriction");
     assert_eq!(*err.kind(), malformed);
     assert!(is_page_cursor_fault(&err));
+}
+
+#[test]
+fn a_zero_limit_ends_the_walk_after_the_cursor_checks_without_searching() {
+    let folders: &[(&str, u32, &[u32])] = &[("A", 1, &[1, 2])];
+    let page = search_page(folders, None, 0, None).expect("a zero limit is answered");
+    assert!(page.items.is_empty());
+    assert_eq!(page.next_cursor, None, "nothing to mint a position from");
+    assert_eq!(
+        page.estimated_total, None,
+        "a search that never ran claims no total"
+    );
+
+    // The local cursor checks still run first.
+    let err = search_page(folders, None, 0, Some(b"garbage".to_vec().into()))
+        .expect_err("a cursor this crate did not mint");
+    assert_eq!(
+        *err.kind(),
+        AccountErrorKind::Request(RequestErrorKind::Malformed)
+    );
+    let first = search_page(folders, Some("A"), 1, None).expect("first page");
+    search_page(&[("B", 1, &[1])], Some("B"), 0, first.next_cursor)
+        .expect_err("a cursor from another folder restriction");
 }
 
 #[test]

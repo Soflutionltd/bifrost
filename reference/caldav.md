@@ -909,7 +909,10 @@ Supported calendar primitives:
   principal for its lifetime (the `TokenSource` contract). A
   `limit` of zero is an exhausted page - no items and no continuation -
   rather than an empty page that names its own watermark again and loops a
-  cursor-following consumer forever.
+  cursor-following consumer forever. Event search answers a zero `limit`
+  after the cursor checks and before any request, so that page carries no
+  `estimated_total` and no discovery failures: nothing was searched (the
+  cross-provider rule in `reference/types.md`, "Paginated results").
 
   **An OMITTED `limit` means `EVENT_PAGE_SIZE` (250) candidate resources, on both
   paging lanes.** `events_in_range` and `event_search` map `limit: None` to that

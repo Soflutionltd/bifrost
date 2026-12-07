@@ -413,6 +413,14 @@ pub(super) async fn search_message_rows(
                 )?)
                 .map_err(|error| into_account_error(error, ctx.clone()))?,
         };
+        // A zero limit: the empty terminal page once every local check has
+        // run (cursor binding, mailbox plan, link admission, filter compile)
+        // and before any request, as on every search surface
+        // (reference/types.md, "Paginated results"). Only the first iteration
+        // can get here with it: a later one follows a request.
+        if request.limit == Some(0) {
+            return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+        }
         let result: Result<ODataCollection<Value>, _> = client.get(Resource::Outlook, &url).await;
         match result {
             Ok(page) => break (client, page, plan),

@@ -329,6 +329,12 @@ pub(crate) fn search(
             &criteria,
             AccountOperation::ContactSearch,
         )?;
+        // A zero limit: the empty terminal page after the cursor checks and
+        // before any request (the pinned `queryState` is not compared), as on
+        // every search surface (reference/types.md, "Paginated results").
+        if request.limit == Some(0) {
+            return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
+        }
         let limit = request
             .limit
             .and_then(|limit| usize::try_from(limit).ok())
