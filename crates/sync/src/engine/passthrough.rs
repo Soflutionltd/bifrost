@@ -1138,7 +1138,7 @@ impl SyncEngine {
         account_id: &AccountId,
         event: bifrost_types::EventId,
         patch: bifrost_types::EventPatch,
-    ) -> Result<(), Error> {
+    ) -> Result<bifrost_types::EventUpdated, Error> {
         self.direct_call(account_id, "event_update", |account| {
             account.event_update(event, patch)
         })

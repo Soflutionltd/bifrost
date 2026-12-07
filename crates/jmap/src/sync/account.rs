@@ -1893,7 +1893,7 @@ impl Account for JmapAccount {
         &self,
         event: EventId,
         mut patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         let operation = AccountOperation::EventUpdate;
         let family = self.calendars_family();
         if family.is_empty() {
@@ -1914,7 +1914,11 @@ impl Account for JmapAccount {
             family.route(&event.0, Operand::Event, operation)
         })();
         match routed {
-            Ok((route, native)) => calendar_ops::update(route, EventId(native), patch),
+            Ok((route, native)) => Box::pin(async move {
+                let id = EventId(route.qualify(&native));
+                calendar_ops::update(route, EventId(native), patch).await?;
+                Ok(bifrost_types::EventUpdated::identified(id))
+            }),
             Err(error) => refused(error),
         }
     }

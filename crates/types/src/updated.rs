@@ -1,6 +1,6 @@
 //! The success of an update the server stored.
 
-use crate::{AccountError, ContactId, DiagnosticText, Warning, WarningKind};
+use crate::{AccountError, ContactId, DiagnosticText, EventId, Warning, WarningKind};
 
 /// What `filter_update` returns.
 ///
@@ -13,7 +13,8 @@ use crate::{AccountError, ContactId, DiagnosticText, Warning, WarningKind};
 /// the update.
 ///
 /// `contact_update` returns [`ContactUpdated`], which also carries the
-/// contact's identity after the update. Update doors that return nothing
+/// contact's identity after the update. [`EventUpdated`] does the same for
+/// `event_update`. Update doors that return nothing
 /// adopt this type once they have an advisory to carry.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -122,6 +123,74 @@ impl ContactUpdated {
     /// The id and the warnings.
     #[must_use]
     pub fn into_parts(self) -> (Option<ContactId>, Vec<Warning>) {
+        (self.id, self.warnings)
+    }
+}
+
+/// What `event_update` returns: a successful update and the event's id afterwards.
+///
+/// An enterprise Outlook user expects to keep working with a moved event
+/// immediately. A CalDAV relocation can change the resource URL and a Google
+/// Calendar move changes the calendar portion of the id. Callers adopt the
+/// returned id before addressing the event again. That id works through this
+/// account, though a later sync may spell it differently (for example, a DAV
+/// listing can spell the resource href differently).
+///
+/// If the server acknowledges the update without supplying an identity that
+/// the provider needs to address the event, the update still succeeded. Sync
+/// settles the identity. The outcome always carries a
+/// [`WarningKind::UpdatedWithoutIdentity`] warning when the id is unknown.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[must_use]
+pub struct EventUpdated {
+    id: Option<EventId>,
+    warnings: Vec<Warning>,
+}
+
+impl EventUpdated {
+    /// A stored update whose event is known by `id` afterwards.
+    pub fn identified(id: EventId) -> Self {
+        Self {
+            id: Some(id),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// A stored update after which the event's id is unknown, explained by
+    /// a [`WarningKind::UpdatedWithoutIdentity`] warning carrying `message`,
+    /// and `evidence` (the provider's contract-violation leaf) when the
+    /// answer broke the provider's contract.
+    pub fn unidentified_because(message: DiagnosticText, evidence: Option<AccountError>) -> Self {
+        let mut warning = Warning::new(WarningKind::UpdatedWithoutIdentity, message);
+        warning.error = evidence;
+        Self {
+            id: None,
+            warnings: vec![warning],
+        }
+    }
+
+    /// Attach an advisory warning.
+    pub fn with_warning(mut self, warning: Warning) -> Self {
+        self.warnings.push(warning);
+        self
+    }
+
+    /// The event's id after the update, when it is known.
+    #[must_use]
+    pub fn id(&self) -> Option<&EventId> {
+        self.id.as_ref()
+    }
+
+    /// Advisory warnings, in the order they were attached.
+    #[must_use]
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// The id and the warnings.
+    #[must_use]
+    pub fn into_parts(self) -> (Option<EventId>, Vec<Warning>) {
         (self.id, self.warnings)
     }
 }

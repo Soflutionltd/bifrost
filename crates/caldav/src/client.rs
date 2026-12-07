@@ -929,7 +929,7 @@ mod tests {
                     bifrost_types::AccountErrorKind::ConcurrencyConflict
                 );
             } else {
-                result.expect("an absent version keeps ordinary writes working");
+                let _ = result.expect("an absent version keeps ordinary writes working");
             }
             let requests = transcripts(&script);
             assert_eq!(requests.len(), 2);
@@ -1647,7 +1647,7 @@ mod tests {
             status,
             headers: HeaderMap::new(),
             body: body.to_string(),
-            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/")
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/calendar/series.ics")
                 .expect("test DAV URL"),
         };
         let second = bifrost_types::EventId(
@@ -1678,10 +1678,11 @@ mod tests {
             title: Some(Some("Edited".to_string())),
             ..Default::default()
         };
-        account
+        let updated = account
             .event_update(second.clone(), patch)
             .await
             .expect("an override is updated in place");
+        assert_eq!(updated.id(), Some(&second));
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[2].method.as_str(), "PUT");
@@ -1918,7 +1919,7 @@ mod tests {
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/calendar/");
 
-        account
+        let _ = account
             .event_update(
                 bifrost_types::EventId(url.to_string()),
                 bifrost_types::EventPatch {
@@ -1979,7 +1980,7 @@ mod tests {
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/calendar/");
 
-        account
+        let _ = account
             .event_update(
                 bifrost_types::EventId(url.to_string()),
                 bifrost_types::EventPatch {
@@ -2344,6 +2345,7 @@ mod tests {
                 retitle_into_personal(),
             )
             .await
+            .map(|_| ())
     }
 
     /// A move with edits never overwrites a concurrent edit: the MOVE is
@@ -2536,10 +2538,16 @@ mod tests {
         ));
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/cal/work/");
-        account
+        let updated = account
             .event_update(event(), patch_to("https://dav.example.test/cal/personal/"))
             .await
             .expect("a move between calendars is performed");
+        assert_eq!(
+            updated.id(),
+            Some(&bifrost_types::EventId(
+                "https://dav.example.test/cal/personal/one.ics".into()
+            ))
+        );
         let requests = transcripts(&script);
         assert_eq!(
             requests.len(),
@@ -2583,8 +2591,7 @@ mod tests {
                 status: StatusCode::NO_CONTENT,
                 headers: HeaderMap::new(),
                 body: String::new(),
-                url: bifrost_dav_core::DavHref::parse("https://dav.example.test/")
-                    .expect("test DAV URL"),
+                url: bifrost_dav_core::DavHref::parse(&event().0).expect("test DAV URL"),
             },
         ]);
         let client = Arc::new(CalDavClient::with_account_net(
@@ -2593,10 +2600,11 @@ mod tests {
         ));
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/cal/work/");
-        account
+        let updated = account
             .event_update(event(), patch_to("https://dav.example.test/cal/work/"))
             .await
             .expect("restating the current calendar is not a move");
+        assert_eq!(updated.id(), Some(&event()));
         assert_eq!(
             transcripts(&script).len(),
             2,

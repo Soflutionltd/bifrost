@@ -2455,6 +2455,16 @@ Payload versions use `PayloadVersion`; change and backfill outer versions use
 `TraitEnvelopeVersion`. These are separate types with explicit numeric access
 for storage; existing wire values are unchanged.
 
+## Calendar event update identity
+
+`event_update` returns `EventUpdated`. After `events.move`, the destination
+calendar and the response's native event id form the id for both the pending
+PATCH and the successful result. An Outlook user can keep working with the
+event at its new address immediately. An acknowledged move without a usable
+id is a success with `UpdatedWithoutIdentity` when the move finishes the
+request. When fields still need writing, the move is reported as a blocking
+partial commit and no PATCH is sent without a known destination id.
+
 ## Calendar recurrence writes and no-op mail mutations
 
 Calendar create and recurrence patch rendering call `EventRecurrence::parsed_rule`

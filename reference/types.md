@@ -942,8 +942,15 @@ promised byte-equal to a later sync key (a DAV href may be spelled
 differently), as with `Created`. Private fields keep the invariant that an
 unidentified update carries a `WarningKind::UpdatedWithoutIdentity` warning:
 the server stored the edit without naming the contact afterwards, which is
-still a success, never an instruction to repeat it. Other update doors return
-nothing until one has an advisory or an identity to carry.
+still a success, never an instruction to repeat it.
+
+`event_update` returns `EventUpdated` with the same contract. Its
+`id() -> Option<&EventId>` gives the id that addresses the event after the
+update, including a new URL after a CalDAV move or a new composite id after a
+Google Calendar move. An Outlook user can keep working with the event
+immediately. A completed update without a usable id carries
+`UpdatedWithoutIdentity` and leaves identity discovery to sync. The engine
+passes the id and warnings through unchanged.
 
 ## Partial write effects
 

@@ -1147,7 +1147,7 @@ impl Account for CardDavAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         Kernel::unsupported_future(AccountOperation::EventUpdate)
     }
 

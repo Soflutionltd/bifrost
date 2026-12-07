@@ -157,7 +157,7 @@ pub enum WarningKind {
     /// afterwards, and the update is one that can change the id (a move, a
     /// profile link). The edit landed and must not be repeated; this call
     /// cannot address the object, and sync settles its identity. Explains
-    /// every [`crate::ContactUpdated`] without an id.
+    /// every [`crate::ContactUpdated`] and [`crate::EventUpdated`] without an id.
     UpdatedWithoutIdentity,
     /// A filter was saved, but the request to make it the active one did not
     /// complete: the server refused it, or its answer never confirmed it. The

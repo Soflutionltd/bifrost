@@ -267,7 +267,7 @@ impl CalDavAccount {
         source: RelocationSource<'_>,
         target_calendar: &str,
         content: Option<String>,
-    ) -> Result<(), RelocateFailure> {
+    ) -> Result<String, RelocateFailure> {
         Kernel::relocate(
             client.collection_dispatch(),
             source,
@@ -277,9 +277,6 @@ impl CalDavAccount {
             || format!("{}.{}", new_uid(), CalDavDialect::FILE_EXTENSION),
         )
         .await
-        // `event_update` has no door for the moved event's new URL yet; the
-        // consumer learns it through sync. `contact_update` reports its twin.
-        .map(|_moved| ())
     }
 
     async fn fetch_event_from_url(
@@ -768,7 +765,7 @@ impl Account for CalDavAccount {
         &self,
         event: EventId,
         patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         // Before the relocation content test and the splice read it: a copied
         // recurrence that writes no schedule is no change.
         let patch = patch.without_recurrence_echo();
@@ -826,8 +823,11 @@ impl Account for CalDavAccount {
             let body = patch_to_ical(&current, &patch)
                 .map_err(|error| patch_error(AccountOperation::EventUpdate, error))?;
             let Some(target_calendar) = relocation else {
-                client
-                    .put_event(
+                let (written, _) =
+                    bifrost_dav_core::collection::DavCollectionClient::<CalDavDialect>::new(
+                        client.collection_dispatch(),
+                    )
+                    .put_at(
                         &url,
                         body,
                         expected_etag.map_or_else(
@@ -844,7 +844,13 @@ impl Account for CalDavAccount {
                         AccountOperation::EventUpdate,
                     )
                     .await?;
-                return Ok(());
+                // Keep the selected occurrence addressable even if the
+                // server redirected the resource write.
+                let id = match instance {
+                    Some(instance) => EventId(format!("{written}#{instance}")),
+                    None => EventId(written),
+                };
+                return Ok(bifrost_types::EventUpdated::identified(id));
             };
             // A content patch riding along with the move needs a write of its
             // own; a move-only patch does not, and must not be charged a
@@ -862,8 +868,11 @@ impl Account for CalDavAccount {
                     .as_deref()
                     .expect("event_from_ical always keeps the body it projected"),
             };
+            // A user moving a meeting expects to keep working with it.
+            // Return the URL DAV actually wrote, including any redirects.
             Self::relocate_event(&client, source, &target_calendar, content)
                 .await
+                .map(|url| bifrost_types::EventUpdated::identified(EventId(url)))
                 .map_err(|failure| Kernel::relocation_error(failure, &url))
         })
     }
@@ -2123,7 +2132,7 @@ mod tests {
             );
             let account =
                 CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
-            account
+            let _ = account
                 .event_update(
                     EventId(url.into()),
                     EventPatch {

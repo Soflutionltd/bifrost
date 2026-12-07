@@ -1035,7 +1035,7 @@ impl Account for FlagsAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::EventUpdate)) })
     }
 
@@ -3026,7 +3026,7 @@ impl Account for ReassertAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         self.inner.event_update(_event, _patch)
     }
     fn event_delete(&self, _event: EventId) -> AccountFuture<Result<(), AccountError>> {

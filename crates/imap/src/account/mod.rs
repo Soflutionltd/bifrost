@@ -1681,7 +1681,7 @@ impl Account for ImapAccount {
         &self,
         event: EventId,
         patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         if let Some(calendars) = &self.calendars {
             return calendars.event_update(event, patch);
         }

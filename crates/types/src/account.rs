@@ -1672,13 +1672,15 @@ pub trait Account: Send + Sync {
         event: EventCreate,
     ) -> AccountFuture<Result<crate::Created<EventId>, AccountError>>;
 
-    /// Partially update one event.
+    /// Partially update one event. Adopt the id returned by
+    /// [`crate::EventUpdated`] before addressing the event again. A stored
+    /// update with no usable id is still a success with a warning.
     #[admission(EventUpdate)]
     fn event_update(
         &self,
         event: EventId,
         patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>>;
+    ) -> AccountFuture<Result<crate::EventUpdated, AccountError>>;
 
     /// Delete one event.
     #[admission(EventDelete)]

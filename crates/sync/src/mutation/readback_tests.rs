@@ -428,7 +428,7 @@ impl Account for ScriptAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         unreachable!("unexpected account door")
     }
     fn event_delete(&self, _event: EventId) -> AccountFuture<Result<(), AccountError>> {

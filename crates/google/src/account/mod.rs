@@ -1316,7 +1316,7 @@ impl Account for GoogleAccount {
         &self,
         event: EventId,
         patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         shutdown_future_with_policy(
             self.shutdown.clone(),
             AccountOperation::EventUpdate,
@@ -2335,6 +2335,7 @@ mod replay_policy_tests {
                     },
                 )
                 .await
+                .map(|_| ())
             };
             let error = result.unwrap_err();
             assert_eq!(

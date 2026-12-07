@@ -468,6 +468,7 @@ pub struct StubAccount {
     pub versioned_flags_seen: Arc<Mutex<Vec<bifrost_types::MailMutationTarget>>>,
     /// Every value handed to `set_priority`, in order.
     pub priorities_set: Mutex<Vec<Priority>>,
+    pub caps_set: Mutex<Vec<Option<bifrost_types::BandwidthCap>>>,
     /// Scopes yielded by `discover_cursor_scopes`.
     pub scopes: Vec<CursorScope>,
     /// How `establish_initial_cursor` answers. Default: `Ready` with a fresh
@@ -827,6 +828,7 @@ impl StubAccount {
             bulk_flags_script: Mutex::new(None),
             versioned_flags_seen: Arc::new(Mutex::new(Vec::new())),
             priorities_set: Mutex::new(Vec::new()),
+            caps_set: Mutex::new(Vec::new()),
             partition_hook: None,
             inventory_hook: None,
             resume_inventory: false,
@@ -971,7 +973,9 @@ impl Account for StubAccount {
             .push(priority);
     }
 
-    fn set_bandwidth_cap(&self, _bps: Option<bifrost_types::BandwidthCap>) {}
+    fn set_bandwidth_cap(&self, bps: Option<bifrost_types::BandwidthCap>) {
+        self.caps_set.lock().expect("bandwidth caps").push(bps);
+    }
 
     fn throttle_keys(
         &self,
@@ -2026,7 +2030,7 @@ impl Account for StubAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::EventUpdate)) })
     }
 

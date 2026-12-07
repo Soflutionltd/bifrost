@@ -274,7 +274,7 @@ pub(crate) fn update(
     client: Arc<GmailClient>,
     event: EventId,
     patch: EventPatch,
-) -> AccountFuture<Result<(), AccountError>> {
+) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
     // Before the versioned no-field check and the snapshot planning read it:
     // a copied recurrence that writes no schedule is no change.
     let patch = patch.without_recurrence_echo();
@@ -293,7 +293,7 @@ pub(crate) fn update(
                     .map(str::to_owned)
             })
             .transpose()?;
-        let (mut calendar_id, native_event_id) =
+        let (mut calendar_id, mut native_event_id) =
             split_event_id(&event.0, AccountOperation::EventUpdate)?;
         if expected.is_some()
             && (patch
@@ -357,22 +357,58 @@ pub(crate) fn update(
         if let Some(target_calendar) = patch.calendar_id.as_ref()
             && target_calendar.0 != calendar_id
         {
-            let destination: GoogleEvent = client
+            let response = client
                 .calendar()
-                .post(
+                .execute(
                     &event_move_url(
                         client.calendar_base(),
                         &calendar_id,
                         &native_event_id,
                         &target_calendar.0,
                     ),
-                    &json!({}),
+                    reqwest::Method::POST,
+                    Some(&json!({})),
                     bifrost_net::ReplayPolicy::Never,
                 )
                 .await
                 .map_err(|error| {
                     event_error(error, AccountOperation::EventUpdate, event.0.clone())
                 })?;
+            let acknowledged = response.status().is_success();
+            let destination = crate::client::parse_json_response::<serde_json::Value>(
+                response,
+                crate::quota::ApiSurface::Calendar,
+            )
+            .await
+            .and_then(|answer| {
+                let id = answer
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| crate::Error::missing_field("id", MOVED_WITHOUT_ID))?;
+                Ok((id.to_owned(), answer))
+            })
+            .map_err(|error| event_error(error, AccountOperation::EventUpdate, event.0.clone()));
+            // Outlook users expect a moved event to remain addressable. Use
+            // the server's destination id for both the follow-up and the result.
+            // Acknowledging a move without naming it still saves a move-only
+            // edit. A pending PATCH has no safe target in that case.
+            let (destination_id, destination) = match destination {
+                Ok(destination) => destination,
+                Err(error) if acknowledged => {
+                    if !needs_snapshot
+                        && google_patch.as_ref().is_none_or(GoogleEventPatch::is_empty)
+                    {
+                        return Ok(bifrost_types::EventUpdated::unidentified_because(
+                            bifrost_types::DiagnosticText::support_only(MOVED_WITHOUT_ID),
+                            Some(error),
+                        ));
+                    }
+                    return Err(unaddressable_moved_event(error, &event));
+                }
+                Err(error) => return Err(error),
+            };
+            native_event_id = destination_id;
             calendar_id = target_calendar.0.clone();
             moved = true;
             // The move response is the destination resource, and the version
@@ -387,6 +423,18 @@ pub(crate) fn update(
                         EventId(join_event_id(&calendar_id, &native_event_id)),
                     )
                 };
+                let destination = serde_json::from_value(destination)
+                    .map_err(|source| crate::Error::JsonDecode {
+                        service: crate::quota::ApiSurface::Calendar,
+                        source,
+                    })
+                    .map_err(|error| {
+                        moved_error(event_error(
+                            error,
+                            AccountOperation::EventUpdate,
+                            join_event_id(&calendar_id, &native_event_id),
+                        ))
+                    })?;
                 if_match = Some(
                     prepare_snapshot_patch(
                         &destination,
@@ -404,8 +452,13 @@ pub(crate) fn update(
         // A patch whose only fields have no Google wire form (an `is_all_day`
         // equal to the stored mode, an echoed empty `end`) is satisfied by the
         // checks above: an empty PATCH would only bump the etag.
+        let target_event_id = EventId(if moved {
+            join_event_id(&calendar_id, &native_event_id)
+        } else {
+            event.0.clone()
+        });
         if google_patch.as_ref().is_none_or(GoogleEventPatch::is_empty) {
-            return Ok(());
+            return Ok(bifrost_types::EventUpdated::identified(target_event_id));
         }
         let url = event_url(client.calendar_base(), &calendar_id, &native_event_id);
         // After a move the event lives under the destination calendar, so
@@ -413,7 +466,6 @@ pub(crate) fn update(
         // Scope the patch failure to where the event actually is - a
         // reconcile directive that names the source calendar sends the
         // consumer to look at a resource that is no longer there.
-        let target_event_id = join_event_id(&calendar_id, &native_event_id);
         let google_patch = google_patch.expect("a field patch was prepared before the move");
         let response = client
             .calendar()
@@ -427,11 +479,8 @@ pub(crate) fn update(
             .await;
         let result = match response {
             Ok(response) => {
-                crate::client::parse_json_response::<GoogleEvent>(
-                    response,
-                    crate::quota::ApiSurface::Calendar,
-                )
-                .await
+                crate::client::check_response_status(response, crate::quota::ApiSurface::Calendar)
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -439,15 +488,15 @@ pub(crate) fn update(
             let error = event_error(
                 error,
                 AccountOperation::EventUpdate,
-                target_event_id.clone(),
+                join_event_id(&calendar_id, &native_event_id),
             );
             if moved {
-                moved_event_patch_error(error, &event, EventId(target_event_id))
+                moved_event_patch_error(error, &event, target_event_id.clone())
             } else {
                 error
             }
         })?;
-        Ok(())
+        Ok(bifrost_types::EventUpdated::identified(target_event_id))
     })
 }
 
@@ -2126,6 +2175,25 @@ fn unknown_event_time() -> EventTime {
     EventTime::from_observed(String::new(), None)
 }
 
+const MOVED_WITHOUT_ID: &str = "Google Calendar acknowledged the move without a usable event id";
+
+fn unaddressable_moved_event(evidence: AccountError, source: &EventId) -> AccountError {
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+    record.committed(
+        StepEffect::Moved,
+        StepTargets::at_least(vec![TargetRef::new(
+            TargetRole::Source,
+            ErrorScope::Event { id: source.clone() },
+        )]),
+        StepReplay::Blocking,
+    );
+    evidence
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+        .expect("valid unidentified calendar move record")
+}
+
 /// A PATCH failed after the move committed. The PATCH leaf keeps its own
 /// classification (`leg_recovery`), re-addressed at the destination event;
 /// the committed move is `Blocking` because replaying the public update
@@ -2871,6 +2939,7 @@ mod tests {
                     },
                 )
                 .await
+                .map(|_| ())
             }
             .unwrap_err();
             assert_eq!(
@@ -2895,7 +2964,7 @@ mod tests {
                     .await
                     .unwrap();
             } else {
-                update(
+                let _ = update(
                     client,
                     EventId(join_event_id("primary", "e1")),
                     EventPatch {
@@ -2974,7 +3043,7 @@ mod tests {
         ]);
         let mut patch = recurrence_patch(Some("\"v1\""), None);
         patch.recurrence = Some(RecurrenceEdit::Rule("FREQ=DAILY;COUNT=3".parse().unwrap()));
-        update(client, EventId(join_event_id("primary", "e1")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "e1")), patch)
             .await
             .unwrap();
         let requests = script.requests();
@@ -3003,7 +3072,7 @@ mod tests {
             canned_json(
                 StatusCode::OK,
                 json!({
-                    "etag": "\"destination\"",
+                    "id": "e1", "etag": "\"destination\"",
                     "start": {"dateTime": "2026-06-02T09:00:00+02:00", "timeZone": "Europe/Oslo"},
                     "recurrence": [
                         "rrule;X-ORIGIN=\"sync:copy\":FREQ=WEEKLY;COUNT=7;BYDAY=TU",
@@ -3020,7 +3089,7 @@ mod tests {
         patch.recurrence = Some(RecurrenceEdit::End(
             bifrost_types::calendar::RecurrenceEnd::until(cutoff.until().unwrap()).unwrap(),
         ));
-        update(client, EventId(join_event_id("primary", "e1")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "e1")), patch)
             .await
             .unwrap();
         let requests = script.requests();
@@ -3120,7 +3189,7 @@ mod tests {
             canned_json(StatusCode::OK, json!({})),
         ]);
         let zone = Some("Europe/Oslo".to_owned());
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             EventPatch {
@@ -3214,7 +3283,7 @@ mod tests {
             ),
             canned_json(StatusCode::OK, json!({})),
         ]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             recurrence_patch(None, None),
@@ -3250,7 +3319,7 @@ mod tests {
         recurrence.exdate = vec![OccurrenceKey::DateTime(
             "2026-06-09T09:00:00".parse().unwrap(),
         )];
-        update(client, EventId(join_event_id("primary", "e1")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "e1")), patch)
             .await
             .unwrap();
         let requests = script.requests();
@@ -3301,7 +3370,7 @@ mod tests {
             canned_json(
                 StatusCode::OK,
                 json!({
-                    "etag": "\"moved\"",
+                    "id": "e1", "etag": "\"moved\"",
                     "start": {"dateTime": "2026-06-02T09:00:00-04:00", "timeZone": "America/New_York"},
                     "recurrence": ["RRULE:FREQ=WEEKLY"],
                 }),
@@ -3315,7 +3384,7 @@ mod tests {
         recurrence.exdate = vec![OccurrenceKey::DateTime(
             "2026-06-09T09:00:00".parse().unwrap(),
         )];
-        update(client, EventId(join_event_id("primary", "e1")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "e1")), patch)
             .await
             .unwrap();
         let requests = script.requests();
@@ -3339,11 +3408,11 @@ mod tests {
             ),
             canned_json(
                 StatusCode::OK,
-                json!({"etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
+                json!({"id": "e1", "etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY"]}),
             ),
             canned_json(StatusCode::OK, json!({})),
         ]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             recurrence_patch(None, Some("other")),
@@ -3363,7 +3432,7 @@ mod tests {
             ),
             canned_json(
                 StatusCode::OK,
-                json!({"etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY", "EXRULE:FREQ=DAILY"]}),
+                json!({"id": "e1", "etag": "\"moved\"", "recurrence": ["RRULE:FREQ=WEEKLY", "EXRULE:FREQ=DAILY"]}),
             ),
         ]);
         let error = update(
@@ -4620,6 +4689,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_update_uses_the_native_id_returned_by_the_move() {
+        for with_edit in [false, true] {
+            let mut steps = vec![canned_json(StatusCode::OK, json!({"id": "renamed"}))];
+            if with_edit {
+                steps.push(canned_json(StatusCode::OK, json!({})));
+            }
+            let (client, script) = scripted_client(steps);
+            let updated = update(
+                client,
+                EventId(join_event_id("source", "original")),
+                EventPatch {
+                    calendar_id: Some(CalendarId("destination".into())),
+                    title: with_edit.then(|| Some("New title".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("event updated");
+            assert_eq!(
+                updated.id(),
+                Some(&EventId(join_event_id("destination", "renamed")))
+            );
+            let requests = script.requests();
+            assert_eq!(requests.len(), if with_edit { 2 } else { 1 });
+            if with_edit {
+                assert_eq!(requests[1].method, reqwest::Method::PATCH);
+                assert!(
+                    requests[1]
+                        .url
+                        .as_str()
+                        .ends_with("/calendars/destination/events/renamed")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn event_update_acknowledges_an_unidentified_move_without_guessing_a_patch_target() {
+        for with_edit in [false, true] {
+            let (client, script) =
+                scripted_client(vec![canned_json(StatusCode::OK, json!({"id": 42}))]);
+            let outcome = update(
+                client,
+                EventId(join_event_id("source", "original")),
+                EventPatch {
+                    calendar_id: Some(CalendarId("destination".into())),
+                    title: with_edit.then(|| Some("New title".into())),
+                    ..Default::default()
+                },
+            )
+            .await;
+            if with_edit {
+                let error = outcome.expect_err("the field edit could not be sent");
+                let record = error.partial_commit().expect("the move committed");
+                assert_eq!(record.steps()[0].effect(), Some(StepEffect::Moved));
+                assert_eq!(record.steps()[0].replay(), StepReplay::Blocking);
+            } else {
+                let updated = outcome.expect("the move committed");
+                assert!(updated.id().is_none());
+                assert_eq!(
+                    updated.warnings()[0].kind,
+                    bifrost_types::WarningKind::UpdatedWithoutIdentity
+                );
+            }
+            assert_eq!(script.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_patch_after_move_keeps_its_classification_and_records_the_move() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -4791,7 +4929,7 @@ mod tests {
         assert_eq!(id.0, join_event_id("destination", "event-1"));
         // Follow the public continuation with the ORIGINAL patch, including
         // calendar_id. This must send only PATCH, never another events.move.
-        update(client, EventId(id.0.clone()), patch)
+        let _ = update(client, EventId(id.0.clone()), patch)
             .await
             .expect("destination continuation succeeds");
         let requests = script.requests();
@@ -5497,7 +5635,7 @@ mod tests {
             canned_json(StatusCode::OK, stored_event(json!({"date": "2026-06-02"}))),
             canned_json(StatusCode::OK, json!({})),
         ]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             EventPatch {
@@ -5566,7 +5704,7 @@ mod tests {
             let requests = script.requests();
             assert_eq!(requests[0].method, reqwest::Method::GET);
             if accepted {
-                result.expect("ordered or indeterminate bounds are writable");
+                let _ = result.expect("ordered or indeterminate bounds are writable");
                 assert_eq!(requests.len(), 2);
                 assert_eq!(requests[1].method, reqwest::Method::PATCH);
                 assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
@@ -5619,7 +5757,7 @@ mod tests {
             StatusCode::OK,
             stored_event(json!({"date": "2026-06-02"})),
         )]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             EventPatch {
@@ -5756,7 +5894,7 @@ mod tests {
             ..EventPatch::default()
         };
 
-        update(client, EventId(join_event_id("primary", "event-1")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "event-1")), patch)
             .await
             .expect("an echoed start with an empty end is written");
 
@@ -5815,7 +5953,7 @@ mod tests {
             recurrence: Some(RecurrenceEdit::Set(rule())),
             ..EventPatch::default()
         };
-        update(client, EventId(join_event_id("primary", "series")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "series")), patch)
             .await
             .expect("the master's rule is written");
         assert_eq!(script.requests().len(), 2);
@@ -5862,7 +6000,7 @@ mod tests {
             )),
             ..EventPatch::default()
         };
-        update(client, EventId(join_event_id("primary", "series")), patch)
+        let _ = update(client, EventId(join_event_id("primary", "series")), patch)
             .await
             .expect("Monday on the series clock");
         assert_eq!(script.requests().len(), 2);
@@ -5921,7 +6059,7 @@ mod tests {
 
         let (client, script) =
             scripted_client(vec![snapshot(), canned_json(StatusCode::OK, json!({}))]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "series")),
             moved("2026-06-08"),
@@ -5997,7 +6135,7 @@ mod tests {
             snapshot("EXDATE;TZID=Europe/Oslo:20260603T090000"),
             canned_json(StatusCode::OK, json!({})),
         ]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "series")),
             at("2026-06-01T07:00:00Z", "2026-06-01T08:00:00Z"),
@@ -6016,7 +6154,7 @@ mod tests {
             }),
         );
         let (client, script) = scripted_client(vec![bare, canned_json(StatusCode::OK, json!({}))]);
-        update(client, EventId(join_event_id("primary", "series")), moved())
+        let _ = update(client, EventId(join_event_id("primary", "series")), moved())
             .await
             .expect("nothing keyed on the old clock");
         assert_eq!(script.requests().len(), 2);
@@ -6247,7 +6385,7 @@ mod tests {
         assert_eq!(read.end, None);
 
         let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, json!({}))]);
-        update(
+        let _ = update(
             client,
             EventId(join_event_id("primary", "e1")),
             EventPatch {

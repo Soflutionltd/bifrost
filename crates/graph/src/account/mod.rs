@@ -1474,9 +1474,14 @@ impl Account for GraphAccount {
         &self,
         event: EventId,
         patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         let account = self.clone();
-        Box::pin(async move { calendar::update(account, event, patch).await })
+        Box::pin(async move {
+            // Graph updates keep the event in its existing calendar, so
+            // callers can continue working with the same id.
+            calendar::update(account, event.clone(), patch).await?;
+            Ok(bifrost_types::EventUpdated::identified(event))
+        })
     }
 
     fn event_delete(&self, event: EventId) -> AccountFuture<Result<(), AccountError>> {

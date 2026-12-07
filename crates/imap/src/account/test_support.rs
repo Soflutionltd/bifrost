@@ -676,7 +676,7 @@ impl Account for StubAccount {
         &self,
         _event: EventId,
         _patch: EventPatch,
-    ) -> AccountFuture<Result<(), AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
         Box::pin(async { Err(unsupported(AccountOperation::EventUpdate)) })
     }
 

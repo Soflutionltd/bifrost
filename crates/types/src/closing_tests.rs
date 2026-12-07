@@ -268,7 +268,7 @@ impl Account for Stub {
         events_in_range(_r: crate::EventRange) -> crate::Page<crate::CalendarEvent>;
         event_get(_e: crate::EventId) -> crate::CalendarEvent;
         event_create(_e: crate::EventCreate) -> crate::Created<crate::EventId>;
-        event_update(_e: crate::EventId, _p: crate::EventPatch) -> ();
+        event_update(_e: crate::EventId, _p: crate::EventPatch) -> crate::EventUpdated;
         event_delete(_e: crate::EventId) -> ();
         event_rsvp(_e: crate::EventId, _s: crate::RsvpStatus) -> ();
         event_search(_r: crate::EventSearchRequest) -> crate::Page<crate::CalendarEvent>;

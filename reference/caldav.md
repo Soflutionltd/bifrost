@@ -1307,13 +1307,12 @@ Supported calendar primitives:
   patch as a content change. Deriving it from the patch also means a field added
   to `EventPatch` is covered automatically.
 
-  **The event id changes, and `event_update` does not report it yet.** A CalDAV
-  `EventId` IS the resource URL, and the trait method returns `()`. The consumer
-  learns the new id through sync, as a destroy plus a create. `bifrost-google`'s
-  `events.move` inside `event_update` has the same property. Reshaping the
-  signature is not the obstacle (breaking the published API is allowed pre-1.0);
-  the event door has simply not been given `contact_update`'s treatment, though
-  the shared `relocate` already returns the URL the resource landed at. Weak ETags retain their `W/` marker for
+  `event_update` returns `EventUpdated` with the resource URL where the write
+  landed. For a move this is the URL reported by the relocation helper. An
+  Outlook user who moves a meeting can keep working with it immediately. An
+  in-place occurrence edit keeps its recurrence key on the returned URL.
+
+  Weak ETags retain their `W/` marker for
   snapshot comparison but deliberately make the PUT unconditional because
   If-Match requires strong comparison (RFC 7232), so a weak validator has
   no conforming conditional form. Against a server that only ever emits
