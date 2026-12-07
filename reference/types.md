@@ -1196,7 +1196,12 @@ Preserve existing bytes and append new tags. Cursor changes update the shared
 outer envelope version and migration window. Ledger vocabulary changes retain
 historical decode gates and advance `wire::ledger::VOCABULARY_VERSION` beyond
 the current enclosing sync ledger version; sync asserts that its version is at
-least that value. Engine-owned ledger layout and migrations remain in sync.
+least that value. A tag is gated at the first version that could WRITE it,
+which can predate the vocabulary version that advertises it:
+`AccountOperation::ScheduledSendsList` (tag 83) shipped ungated while sync was
+at ledger version 23 and is advertised by vocabulary version 28, so it decodes
+from 23 (`SCHEDULED_SENDS_LIST_OPERATION_VERSION`). Operation tags below 83
+decode at every version. Engine-owned ledger layout and migrations remain in sync.
 `wire::Reader` and the length-prefixed primitives compose these codecs without
 a dependency on the engine. `wire::DecodeError` distinguishes incompatible
 schemas from malformed bytes; sync maps those to its existing schema recovery

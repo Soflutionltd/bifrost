@@ -16,7 +16,18 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 19;
+pub const VOCABULARY_VERSION: u32 = 28;
+
+/// First ledger version that may carry `AccountOperation::ScheduledSendsList`
+/// (operation tag 83).
+///
+/// The tag shipped without a vocabulary bump, while the sync ledger was at
+/// version 23, and the public ledger API could already encode an error naming
+/// it from then on. The floor is therefore 23, not the version that finally
+/// advertised it (28): a floor of 28 would make a legitimately written
+/// version-23..27 row read as corrupt, and attach clears a corrupt ledger
+/// together with every checkpoint of the account.
+pub const SCHEDULED_SENDS_LIST_OPERATION_VERSION: u32 = 23;
 
 /// First ledger version that knows `TransportErrorKind::ProxyAuthentication`
 /// (transport subtag 3).
@@ -393,7 +404,7 @@ pub fn decode_error_kind(reader: &mut Reader<'_>) -> Result<AccountErrorKind, Er
             other => return Err(unknown_tag("request error kind", other)),
         }),
         7 => AccountErrorKind::NotFound(decode_resource(reader.u8()?, reader.version)?),
-        8 => AccountErrorKind::Unsupported(decode_operation(reader.u8()?)?),
+        8 => AccountErrorKind::Unsupported(decode_operation(reader.u8()?, reader.version)?),
         9 => AccountErrorKind::Protocol(match reader.u8()? {
             0 => ProtocolErrorKind::ParseFailed,
             1 => ProtocolErrorKind::MissingField,
@@ -743,12 +754,20 @@ pub fn encode_operation(operation: AccountOperation) -> u8 {
     operation.ledger_tag()
 }
 
-/// Decode an operation tag in the ledger vocabulary.
-pub fn decode_operation(tag: u8) -> Result<AccountOperation, Error> {
-    OPERATIONS
+/// Decode an operation tag in the ledger vocabulary, under the enclosing
+/// ledger version. Tags below 83 have always decoded ungated; a later tag
+/// is refused below its first writable version.
+pub fn decode_operation(tag: u8, version: u32) -> Result<AccountOperation, Error> {
+    let operation = OPERATIONS
         .get(tag as usize)
         .copied()
-        .ok_or_else(|| unknown_tag("account operation", tag))
+        .ok_or_else(|| unknown_tag("account operation", tag))?;
+    if operation == AccountOperation::ScheduledSendsList
+        && version < SCHEDULED_SENDS_LIST_OPERATION_VERSION
+    {
+        return Err(unknown_tag("account operation", tag));
+    }
+    Ok(operation)
 }
 
 fn unknown_tag(what: &str, tag: u8) -> Error {
@@ -874,12 +893,36 @@ mod tests {
             let tag = super::encode_operation(*operation);
             assert_eq!(usize::from(tag), index, "table order defines the tag");
             assert_eq!(
-                super::decode_operation(tag).expect("known tag"),
+                super::decode_operation(tag, super::VOCABULARY_VERSION).expect("known tag"),
                 *operation,
                 "the two directions must agree"
             );
         }
         let past_end = u8::try_from(super::OPERATIONS.len()).expect("table fits a u8 tag");
-        assert!(super::decode_operation(past_end).is_err());
+        assert!(super::decode_operation(past_end, super::VOCABULARY_VERSION).is_err());
+    }
+
+    /// The scheduled-send listing tag was writable from ledger version 23,
+    /// before the vocabulary advertised it, so a row of that era must still
+    /// read; one older than the tag must not.
+    #[test]
+    fn scheduled_sends_list_operation_decodes_from_version_23() {
+        let op = crate::AccountOperation::ScheduledSendsList;
+        let floor = super::SCHEDULED_SENDS_LIST_OPERATION_VERSION;
+        assert_eq!(floor, 23);
+        let tag = super::encode_operation(op);
+        assert_eq!(super::decode_operation(tag, floor).unwrap(), op);
+        assert!(super::decode_operation(tag, floor - 1).is_err());
+        let kind = crate::AccountErrorKind::Unsupported(op);
+        let mut bytes = Vec::new();
+        super::encode_error_kind(&mut bytes, &kind);
+        assert_eq!(
+            super::decode_error_kind(&mut super::Reader::new(&bytes, floor)).unwrap(),
+            kind
+        );
+        assert!(super::decode_error_kind(&mut super::Reader::new(&bytes, floor - 1)).is_err());
+        // The tag below it is ungated at every version.
+        let expunge = super::encode_operation(crate::AccountOperation::Expunge);
+        assert!(super::decode_operation(expunge, 0).is_ok());
     }
 }

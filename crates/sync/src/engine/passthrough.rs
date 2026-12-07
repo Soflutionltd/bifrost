@@ -208,16 +208,26 @@ impl SyncEngine {
         }
         let mut parts = Vec::new();
         let mut actions = Vec::new();
-        if !page.skipped_scopes.is_empty() || !page.failed_ids.is_empty() {
+        // Worded for any forwarded read, not only a search: a scheduled-send
+        // listing can fail partway through an owner it did query, and a
+        // skipped scope says nothing about whether it held any items.
+        if !page.skipped_scopes.is_empty() {
             parts.push(format!(
-                "{} unsearched scope(s), {} resource(s) the provider could not return",
-                page.skipped_scopes.len(),
-                page.failed_ids.len(),
+                "could not fully read {} scope(s)",
+                page.skipped_scopes.len()
             ));
             actions.push(
-                "inspect Page::skipped_scopes and Page::failed_ids; results from a \
-                 skipped scope are missing, not absent",
+                "check Page::skipped_scopes for the affected scopes and their errors; \
+                 keep previously known items for those scopes until a complete read \
+                 confirms their absence",
             );
+        }
+        if !page.failed_ids.is_empty() {
+            parts.push(format!(
+                "{} resource(s) the provider could not return",
+                page.failed_ids.len()
+            ));
+            actions.push("check Page::failed_ids for the resources that could not be returned");
         }
         if page.truncated {
             parts.push("a result limit was reached, so there may be more matches".to_owned());
@@ -770,10 +780,12 @@ impl SyncEngine {
     // matching `Account` method, invents no new semantics, and bails
     // `AccountNotAttached` up front. The forwarded `Account` future is
     // `'static` and captures its own `Arc` clones, so it outlives the
-    // short-lived handle resolved per call. Capability gating
-    // (`scheduled_send`, `send_as`) stays in the protocol crate exactly
-    // as the direct call would; a consumer reads `account_capabilities`
-    // below to decide whether to dispatch before paying the round trip.
+    // short-lived handle resolved per call. Capability refusals
+    // (`scheduled_send` on `SendRequest::scheduled`, `send_as`) stay in the protocol crate exactly as the direct
+    // call would; a consumer reads `account_capabilities` below to decide
+    // whether to dispatch before paying the round trip. The doors over a
+    // send already queued (cancel, reschedule, the listing) map to no flag:
+    // they answer for the account that queued the send.
 
     /// Send an RFC 5322 message. Forwards to [`Account::send_message`].
     pub async fn send_message(
@@ -849,8 +861,8 @@ impl SyncEngine {
     }
 
     /// Cancel a previously scheduled send. Forwards to
-    /// [`Account::cancel_scheduled_send`]; gated by
-    /// `capabilities().pim_methods.scheduled_send` at the protocol layer.
+    /// [`Account::cancel_scheduled_send`]. Not gated by
+    /// `capabilities().pim_methods.scheduled_send`.
     pub async fn cancel_scheduled_send(
         &self,
         account_id: &AccountId,
@@ -871,6 +883,26 @@ impl SyncEngine {
     ) -> Result<bifrost_types::ScheduledSendHandle, Error> {
         self.direct_call(account_id, |account| {
             account.reschedule_send(handle, scheduled)
+        })
+        .await
+    }
+
+    /// List the sends the account still holds queued, with the handles
+    /// [`Self::cancel_scheduled_send`] and [`Self::reschedule_send`] accept.
+    /// Forwards to [`Account::scheduled_sends_list`]; a provider with no
+    /// listing answers `Unsupported(ScheduledSendsList)`.
+    ///
+    /// A page with a skipped owner (a shared mailbox whose queue could not
+    /// be read) warns on the change stream like every forwarded page: an
+    /// Outlook user looking at the outbox expects to be told it is partial,
+    /// and the consumer keeps the sends it knew for that owner rather than
+    /// clearing them.
+    pub async fn scheduled_sends_list(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<bifrost_types::Page<bifrost_types::ScheduledSend>, Error> {
+        self.direct_page(account_id, "scheduled_sends_list", |account| {
+            account.scheduled_sends_list()
         })
         .await
     }

@@ -153,7 +153,10 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 25 adds rebaseline demands before optional reasons.
 // Version 26 adds the staged rebaseline undo table after repaired children.
 // Version 27 adds the DeliveryGap rebaseline reason tag (6).
-pub const LEDGER_ENVELOPE_VERSION: u32 = 27;
+// Version 28 adopts shared vocabulary version 28, which advertises the
+// ScheduledSendsList operation tag (83). No layout change. The tag was already
+// writable from version 23 and decodes from there.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 28;
 /// First ledger version whose rebaseline demands may carry reason tag 6.
 const DELIVERY_GAP_REASON_VERSION: u32 = 27;
 const STAGED_REBASELINES_VERSION: u32 = 26;
@@ -1210,7 +1213,7 @@ fn decode_error(reader: &mut Reader<'_>) -> Result<ErrorDigest, Error> {
     };
     let operation = match reader.u8()? {
         0 => None,
-        1 => Some(decode_operation(reader.u8()?)?),
+        1 => Some(decode_operation(reader.u8()?, reader.version())?),
         other => {
             return Err(Error::Other(format!(
                 "ledger envelope: unknown operation tag {other}"
@@ -2125,6 +2128,27 @@ mod tests {
             super::encode_error(&mut encoded, &digest);
             assert_eq!(encoded, bytes);
         }
+    }
+
+    // Operation tag 83 (ScheduledSendsList) was writable through the public
+    // ledger API from version 23, before the vocabulary advertised it at 28.
+    // A digest of that era naming it in both the Unsupported kind and the
+    // operation field must still read: refusing it would make attach clear
+    // the account's ledger and checkpoints as corrupt.
+    #[test]
+    fn scheduled_sends_list_digest_reads_from_version_23() {
+        let bytes = [8, 83, 0, 1, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let op = bifrost_types::AccountOperation::ScheduledSendsList;
+        for version in 23..=LEDGER_ENVELOPE_VERSION {
+            let mut reader = super::Reader::new(&bytes, version);
+            let digest = super::decode_error(&mut reader).expect("digest of the tag's era");
+            assert_eq!(digest.kind, AccountErrorKind::Unsupported(op));
+            assert_eq!(digest.operation, Some(op));
+            let mut encoded = Vec::new();
+            super::encode_error(&mut encoded, &digest);
+            assert_eq!(encoded, bytes);
+        }
+        assert!(super::decode_error(&mut super::Reader::new(&bytes, 22)).is_err());
     }
 
     #[test]

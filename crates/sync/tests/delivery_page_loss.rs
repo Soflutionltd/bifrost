@@ -137,7 +137,7 @@ async fn a_truncated_page_with_a_continuation_warns_once() {
     let text = &warning.message.value;
     assert!(text.contains("result limit"), "{text}");
     assert!(
-        !text.contains("unsearched"),
+        !text.contains("scope(s)") && !text.contains("resource(s)"),
         "a truncation-only page names no empty lanes: {text}"
     );
     let action = &warning.next_action.as_ref().expect("next action").value;
@@ -245,6 +245,85 @@ async fn a_page_from_a_detached_attachment_does_not_warn_on_its_replacement() {
             "the replacement attachment reported a page it never served: {event:?}"
         );
     }
+    engine.detach(&account_id).await.expect("detach succeeds");
+}
+
+/// The scheduled-send listing reaches the consumer through the engine, and
+/// an owner whose queue could not be read both rides out in the page and
+/// warns once: an Outlook user expects to be told the outbox view is partial.
+#[tokio::test]
+async fn the_scheduled_sends_listing_is_forwarded_and_a_skipped_owner_warns() {
+    let account_id = AccountId("scheduled-list".to_owned());
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("default engine config is valid");
+    let mut account = common::StubAccount::new(vec![CursorScope::Account]);
+    account.lanes.pages.scheduled_sends_list = Some(Arc::new(|| {
+        Box::pin(async {
+            Ok(bifrost_types::Page {
+                items: vec![bifrost_types::ScheduledSend::new(
+                    bifrost_types::ScheduledSendHandle("s1".to_owned()),
+                    None,
+                    None,
+                )],
+                next_cursor: None,
+                estimated_total: None,
+                failed_ids: Vec::new(),
+                skipped_scopes: vec![bifrost_types::SkippedScope {
+                    scope: bifrost_types::ErrorScope::Owner {
+                        id: bifrost_types::PrincipalId("shared".to_owned()),
+                    },
+                    error: bifrost_types::AccountError::unsupported(
+                        bifrost_types::AccountOperation::ScheduledSendsList,
+                        bifrost_types::Protocol::Jmap,
+                    ),
+                }],
+                truncated: false,
+            })
+        })
+    }));
+    let factory: Arc<dyn AccountFactory> =
+        Arc::new(common::StubFactory::queue(vec![Arc::new(account)]));
+    engine
+        .attach(account_id.clone(), factory)
+        .await
+        .expect("attach succeeds");
+    let mut events = engine
+        .account_changes_stream(&account_id)
+        .expect("attached account has a change stream");
+
+    let page = engine
+        .scheduled_sends_list(&account_id)
+        .await
+        .expect("a partial listing is still a successful call");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].handle.0, "s1");
+    assert_eq!(page.skipped_scopes.len(), 1);
+
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SyncEvent::Warning(warning) = event.event.as_ref()
+            && let bifrost_types::WarningKind::Engine(
+                notice @ bifrost_types::EngineNotice::IncompletePage { .. },
+            ) = &warning.kind
+        {
+            notices.push((notice.clone(), warning.message.value.clone()));
+        }
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].0,
+        bifrost_types::EngineNotice::IncompletePage {
+            skipped_scopes: 1,
+            failed_ids: 0,
+            truncated: false,
+        }
+    );
+    assert!(
+        notices[0].1.contains("scheduled_sends_list"),
+        "{}",
+        notices[0].1
+    );
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 

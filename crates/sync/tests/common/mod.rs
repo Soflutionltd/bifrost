@@ -413,7 +413,14 @@ pub struct PushRegistrationLane {
 #[derive(Default)]
 pub struct PageLane {
     pub contacts_list: Option<ContactsListHook>,
+    pub scheduled_sends_list: Option<ScheduledSendsListHook>,
 }
+
+pub type ScheduledSendsListHook = Arc<
+    dyn Fn() -> AccountFuture<Result<Page<bifrost_types::ScheduledSend>, AccountError>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Default)]
 pub struct MutationLane {
@@ -1740,6 +1747,19 @@ impl Account for StubAccount {
         _scheduled: std::time::SystemTime,
     ) -> AccountFuture<Result<bifrost_types::ScheduledSendHandle, AccountError>> {
         Box::pin(async { Err(unsupported(bifrost_types::AccountOperation::RescheduleSend)) })
+    }
+
+    fn scheduled_sends_list(
+        &self,
+    ) -> AccountFuture<Result<Page<bifrost_types::ScheduledSend>, AccountError>> {
+        if let Some(hook) = &self.lanes.pages.scheduled_sends_list {
+            return hook();
+        }
+        Box::pin(async {
+            Err(unsupported(
+                bifrost_types::AccountOperation::ScheduledSendsList,
+            ))
+        })
     }
 
     fn search(

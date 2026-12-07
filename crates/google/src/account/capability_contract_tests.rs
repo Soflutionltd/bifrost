@@ -395,9 +395,11 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         AccountOperation::DraftSend,
         account.draft_send(DraftHandle("d1".to_string()), None, None, None)
     );
-    // `scheduled_send` gates two primitives outright (it also gates
-    // `SendRequest::scheduled`, which is a request-field rejection this file
-    // does not model).
+    // `scheduled_send` gates only `SendRequest::scheduled`, a request-field
+    // rejection this file does not model. Cancel and reschedule map to no
+    // flag; this provider has no queued send it can act on, so it refuses
+    // them `Unsupported` while its flag is false, which is what lets
+    // `refuses!` pin them here.
     refuses!(
         caps,
         scheduled_send,
