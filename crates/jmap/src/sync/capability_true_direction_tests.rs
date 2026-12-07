@@ -68,6 +68,8 @@ const MAX_DELAYED_SEND: u64 = 30 * 24 * 3600;
 enum Reply {
     /// A method response with these arguments (`accountId` is filled in).
     Ok(Value),
+    /// Read back the intent written on the Inbox Email before withdrawal.
+    CancelIntentReadback,
     /// The milestone: a method-level `forbidden`, or an HTTP 403 at a blob
     /// door.
     Forbidden,
@@ -174,7 +176,14 @@ impl Wire {
             return open_answer(door);
         };
         match plan.pop_front() {
-            Some(step) if step.door == door && step.account == account => step.reply,
+            Some(step) if step.door == door && step.account == account => match step.reply {
+                Reply::CancelIntentReadback => {
+                    let mut row = email_row("m1");
+                    row["keywords"] = json!(cancel_intent_keywords(&state.seen));
+                    Reply::Ok(json!({"list": [row], "notFound": [], "state": "e1"}))
+                }
+                reply => reply,
+            },
             Some(step) => {
                 let problem = format!(
                     "expected {} on {}, got {door} on {account}: {args}",
@@ -213,6 +222,7 @@ fn method_response(name: &str, account: &str, call_id: &Value, reply: Reply) -> 
             json!([name, args, call_id])
         }
         Reply::Forbidden => json!(["error", {"type": "forbidden"}, call_id]),
+        Reply::CancelIntentReadback => unreachable!("resolved by the scripted wire"),
     }
 }
 
@@ -334,6 +344,7 @@ async fn open(families: Families) -> Opened {
             return match server_wire.next("upload", account, json!(body), number) {
                 Reply::Ok(args) => crate::test_wire::ok_json(&args),
                 Reply::Forbidden => crate::test_wire::status(403),
+                Reply::CancelIntentReadback => unreachable!("resolved by the scripted wire"),
             };
         }
         if request.method == reqwest::Method::GET
@@ -343,6 +354,7 @@ async fn open(families: Families) -> Opened {
             return match server_wire.next("download", &account, json!(path), number) {
                 Reply::Ok(args) => crate::test_wire::ok(args.to_string()),
                 Reply::Forbidden => crate::test_wire::status(403),
+                Reply::CancelIntentReadback => unreachable!("resolved by the scripted wire"),
             };
         }
         if !crate::test_wire::is_api(request) || path != "/jmap/api" {
@@ -548,10 +560,9 @@ fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
     create
 }
 
-/// The reads a cancel makes on an owner serving Mail before it withdraws:
-/// the pending row, then whether its Email is held. `m1` is not held, so the
-/// guarded cancel that follows carries no restore patch.
-fn cancel_reads(account: &'static str) -> Vec<Step> {
+/// A Mail owner records the cancel intent under the Email state before
+/// withdrawing the submission under its own state.
+fn cancel_plan(account: &'static str, withdrawal: Step) -> Vec<Step> {
     vec![
         ok(
             "EmailSubmission/get",
@@ -562,16 +573,47 @@ fn cancel_reads(account: &'static str) -> Vec<Step> {
         ok(
             "Email/get",
             account,
-            json!({"list": [email_row("m1")], "notFound": []}),
+            json!({"list": [email_row("m1")], "notFound": [], "state": "e0"}),
         ),
+        ok(
+            "Email/set",
+            account,
+            json!({"oldState": "e0", "newState": "e1", "updated": {"m1": null}}),
+        ),
+        withdrawal,
     ]
 }
 
-/// [`cancel_reads`] followed by `last`.
-fn cancel_plan(account: &'static str, last: Step) -> Vec<Step> {
-    let mut plan = cancel_reads(account);
-    plan.push(last);
-    plan
+fn cancel_intent_keywords(seen: &[Seen]) -> std::collections::BTreeMap<&str, &Value> {
+    seen.iter()
+        .find(|call| call.door == "Email/set")
+        .and_then(|call| call.args["update"]["m1"].as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| Some((key.strip_prefix("keywords/")?, value)))
+        .collect()
+}
+
+fn check_filed_cancel(report: &mut Report, flag: &str, seen: &[Seen]) {
+    check_cancels(report, flag, seen);
+    let intent = cancel_intent_keywords(seen);
+    report.check(
+        flag,
+        seen.get(2).zip(seen.get(3)).is_some_and(|(claim, cancel)| {
+            claim.args["ifInState"] == "e0"
+                && claim.args["update"]["m1"]
+                    .as_object()
+                    .is_some_and(|patch| patch.len() == 2)
+                && claim.request < cancel.request
+                && cancel.args["ifInState"] == "EmailSubmission/get-state"
+                && cancel.args.get("onSuccessUpdateEmail").is_none()
+        }) && intent.len() == 2
+            && intent.get("$bifrost-rescheduling") == Some(&&json!(true))
+            && intent.iter().any(|(key, value)| {
+                key.starts_with("$bifrost-cancelling-") && **value == json!(true)
+            }),
+        format!("must persist the exact-state cancel intent before guarded withdrawal: {seen:?}"),
+    );
 }
 
 fn check_cancels(report: &mut Report, flag: &str, seen: &[Seen]) {
@@ -1017,7 +1059,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             ))
             .await,
     );
-    check_cancels(report, "scheduled_send (cancel)", &seen);
+    check_filed_cancel(report, "scheduled_send (cancel)", &seen);
 
     // Reschedule reads the submission it replaces, confirms its Email,
     // claims the (not held) Email, then cancels it. The refused cancel
@@ -1773,7 +1815,7 @@ async fn handles_route_to_their_owner_and_unqualified_ones_are_refused() {
             ))
             .await,
     );
-    check_cancels(&mut report, "cancel (share-owned handle)", &seen);
+    check_filed_cancel(&mut report, "cancel (share-owned handle)", &seen);
     // An owner serving Submission without Mail is still reachable for the
     // handles it minted: cancelling needs only the EmailSubmission (with no
     // Mail there is no held Email to read for).
@@ -1859,9 +1901,8 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     // A send queued before the window closed is still cancellable: cancel
     // needs only the owner's Submission, never a window.
-    // A confirmed withdrawal of a schedule that is not held then reads the
-    // role mailboxes and the Email to return it to Drafts; `m1` sits in
-    // Inbox, so it keeps its place and nothing is written.
+    // After withdrawal, read back the intent. An Email in Inbox keeps its
+    // placement while the intent is cleared under the fresh Email state.
     let mut plan = cancel_plan(
         PRIMARY,
         ok(
@@ -1872,24 +1913,43 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     );
     plan.extend([
         mailboxes(PRIMARY),
+        Step {
+            door: "Email/get",
+            account: PRIMARY,
+            reply: Reply::CancelIntentReadback,
+        },
         ok(
-            "Email/get",
+            "Email/set",
             PRIMARY,
-            json!({"list": [email_row("m1")], "notFound": []}),
+            json!({"oldState": "e1", "newState": "e2", "updated": {"m1": null}}),
         ),
     ]);
     wire.arm(plan);
-    account
+    let receipt = account
         .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
             crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
         ))
         .await
         .expect("cancel does not depend on the scheduling window");
+    assert_eq!(
+        receipt,
+        bifrost_types::CancelSendReceipt::Withdrawn(bifrost_types::DraftRestoration::NotAttempted)
+    );
     let (seen, problems) = wire.take();
     assert!(
-        seen.len() == 5 && problems.is_empty(),
+        seen.len() == 7 && problems.is_empty(),
         "{seen:?} {problems:?}"
     );
+    let mut report = Report::default();
+    check_filed_cancel(&mut report, "cancel (zero delay window)", &seen);
+    report.finish();
+    let cleanup = &seen[6];
+    assert_eq!(cleanup.args["ifInState"], "e1");
+    let expected_patch: serde_json::Map<String, Value> = cancel_intent_keywords(&seen)
+        .keys()
+        .map(|keyword| (format!("keywords/{keyword}"), Value::Null))
+        .collect();
+    assert_eq!(cleanup.args["update"]["m1"], Value::Object(expected_patch));
     // Reschedule is bounded by the owner's own window, which is closed.
     wire.arm(Vec::new());
     let error = account
