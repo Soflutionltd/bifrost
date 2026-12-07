@@ -468,7 +468,7 @@ its scope and action.
   instant the written DTSTART resolves to; with a start whose instant is not
   known here (floating, unknown zone) it stays refused as a repeated hour
   (`a_second_pass_end_is_written_as_an_exact_duration`). Ordering: two wall
-  clocks under the same TZID are ordered by wall clock, as the server reads
+  clocks under the same TZID are ordered by wall clock on a patch, as the server reads
   them through the resource's VTIMEZONE (a pair across a spring-forward gap the
   resource's zone lacks stays valid), unless one carries the second pass; any
   other pair is ordered by instant, so an explicit-instant start pairs with a
@@ -558,7 +558,13 @@ its scope and action.
   expand alike there (`rule_survives_rekey`, `reference/types.md`) is refused
   `Unsupported`; so is a start-only patch that moves such a start off its
   stored clock while keeping an `RRULE` not proven alike (an echo of the stored
-  start, however spelled, is no move).
+  start, however spelled, is no move). A recurrence patch that does not
+  rewrite `DTSTART` writes on the clock of the stored line it keeps: a legacy
+  `DTSTART:20260601T003000+0100` keeps the rule on +01:00, where it is checked
+  and expands as written, and its RDATE / EXDATE values are written as the
+  UTC instants they name (no RFC 5545 spelling exists for a zoneless non-UTC
+  offset; a reader matching by instant, as this crate's does, gets the same
+  occurrences back).
   `RECURRENCE-ID` is read with its `TZID` and `VALUE` onto the master's clock
   (see the recurrence-qualified ids above) and never written by this writer: a
   create mints a fresh UID, so a supplied `recurrence_id` would name a slot of
@@ -637,17 +643,8 @@ its scope and action.
   before tokenization. The CN read path is a pure RFC 6868 decode, which is
   what keeps a literal backslash from being eaten. The cost is that a
   display name that genuinely contains `\,` is read as Exchange's escaping;
-  the two are indistinguishable on the wire. VTIMEZONE
-  generation emits a single STANDARD
-  block carrying the real UTC offset for the event's instant (the TZID is
-  resolved against the jiff tzdb after Windows/Exchange-alias folding, and
-  the offset is resolved from the DTSTART wall-clock with the same
-  fold-picks-earlier / gap-takes-post-gap-offset discipline as
-  ratatoskr's resolver), not the old `+0000` stub. A single block is
-  approximate for a recurring event crossing a DST boundary (off by the DST
-  delta on the far side) but strictly correct for the master instant. An
-  unknown / unparseable zone omits the offset sub-block rather than asserting
-  a misleading `+0000`.
+  the two are indistinguishable on the wire. VTIMEZONE generation carries
+  the zone's tzdb transitions (see `event_create` below).
 - `capabilities.rs` - calendar-only `AccountCapabilities`. Mutation
   reassertion is `MutationReassertion::NONE`: the account has no mail bulk
   doors.
@@ -900,13 +897,30 @@ Supported calendar primitives:
   TRANSP from shared availability, CLASS from shared visibility when
   present, ORGANIZER from the shared organizer field, and VTIMEZONE
   components for TZID-bearing start/end times. Each generated VTIMEZONE
-  carries the real UTC offset for the event's instant in a single STANDARD
-  block (resolved via jiff's bundled tzdb), not full timezone transition-rule
-  definitions; an unknown zone emits the bare VTIMEZONE with no offset block.
+  (`vtimezone_component`, the builder the range query's `CALDAV:timezone`
+  uses too) carries the zone's real transitions from jiff's bundled tzdb, so
+  a server that trusts the supplied component reads every occurrence of a
+  series on the offset its date has (an Oslo weekly 09:00 stays 09:00 across
+  DST, as an Outlook user expects). Coverage: from two days before the
+  earliest date the event writes (start, end, RDATE / EXDATE values and
+  period ends; the margin puts a gap or fold transition at that date inside)
+  to two days after the latest of those and the rule's `UNTIL`, and at least
+  ten years past the start, since a patch keeps the component a later drag
+  or "make it weekly" edit relies on; a rule with `COUNT` or no end reaches a
+  hundred years past the start. Past the coverage a server trusting the
+  component reads the last offset in it: the accepted residue, since jiff
+  gives transitions, not a recurring observance rule. Blocks are discrete
+  onsets grouped by offset pair and the tzdb's DST flag, offsets carry
+  seconds when they have them, and the component keeps the TZID the DTSTART
+  spells (a Windows name resolves through the alias table). An unknown zone
+  emits the bare VTIMEZONE with no observance: asserting an offset for it
+  would invent one. Because the written definition is the tzdb's, a create
+  orders a same-TZID pair by instant (`validate_created_pair`: Oslo 02:45 ->
+  03:15 on the spring-forward day is refused, since the server reads 02:45 as
+  03:45), and under an unknown TZID by the wall clocks it emits.
   A TZID-bearing time whose value is an explicit instant (`...Z` or a numeric
   offset alike) renders as that instant's wall clock in the named zone,
-  projected through the tzdb, and the VTIMEZONE anchor follows the same
-  projection: the value's own clock under the zone label would move the
+  projected through the tzdb: the value's own clock under the zone label would move the
   meeting by the difference between the two offsets. A repeated wall clock
   resolves to its earlier instant (RFC 5545 section 3.3.5), so an instant in
   the second pass of a fall-back hour is refused as `Unsupported`
@@ -914,9 +928,7 @@ Supported calendar primitives:
   UTC, which would drop the zone the series recurs in. An unknown zone keeps
   the value's own wall clock (for `Z`, the UTC one), as the JMAP writer does:
   a compatibility choice, not instant-preserving, since a server resolving the
-  name through a definition of its own reads that clock in its offset. Under
-  the single-offset VTIMEZONE approximation above, a server honouring a stale
-  embedded offset over the TZID name can still disagree with the projection.
+  name through a definition of its own reads that clock in its offset.
   The UID is the bare UUID, with `.ics` only in the resource path. CardDAV
   uses the same separation for new contacts; existing contact UIDs retain
   their original spelling so edits and moves preserve identity for peers.

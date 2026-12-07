@@ -14,7 +14,7 @@ use bifrost_types::{
     EventTime, EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
 use caldata::{ContentLineParser, LineReader};
-use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, civil};
 use uuid::Uuid;
 
@@ -323,7 +323,7 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     push_start(&mut vevent, &start)?;
     push_end_after(&mut vevent, &start, &end)?;
     if !end.is_unspecified() {
-        validate_pair(&start, &end).map_err(|_| WriteError {
+        validate_created_pair(&start, &end).map_err(|_| WriteError {
             field: "end",
             reason: "must follow start in the same time domain",
         })?;
@@ -557,7 +557,18 @@ pub(crate) fn patch_to_ical(
         replace_names.push("CLASS");
     }
     if patch.recurrence.is_some() {
-        push_recurrence(&mut replacements, &merged.recurrence, &merged.start)?;
+        // The recurrence lines are written on the clock of the `DTSTART` the
+        // body will carry. A patch that does not rewrite it keeps the stored
+        // line, so its clock is the stored start's: a legacy
+        // `DTSTART:20260601T003000+0100` stays on +01:00, and checking the
+        // rule against the UTC clock this writer would put a NEW start on
+        // refused a `BYDAY=MO` rule that expands exactly as written.
+        let wire = if replace_names.contains(&"DTSTART") {
+            wire_clock(&merged.start)
+        } else {
+            master_series.clone()
+        };
+        push_recurrence_on(&mut replacements, &merged.recurrence, &merged.start, &wire)?;
         replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
     }
     if patch.attendees.is_some() {
@@ -1546,9 +1557,7 @@ fn ical_time_from_event_time(time: &EventTime, field: &'static str) -> Result<St
 /// bound that carries the second pass of a fall-back hour, whose wall clock
 /// alone would read as earlier than it is. Any other pair (an explicit instant
 /// beside a zoned clock, two different zones) is ordered by instant, the only
-/// common basis. A create orders same-TZID clocks the same way: the VTIMEZONE
-/// it writes carries one fixed offset, so the server reads both bounds in it
-/// and their wall-clock order is the order it sees.
+/// common basis. A create does not use this rule: see `validate_created_pair`.
 fn validate_pair(start: &EventTime, end: &EventTime) -> Result<(), bifrost_types::EventTimeError> {
     let wall_pair = matches!(
         (start.kind(), end.kind()),
@@ -1566,6 +1575,36 @@ fn validate_pair(start: &EventTime, end: &EventTime) -> Result<(), bifrost_types
             .validate_end(&end.clone().without_resolution())
     } else {
         start.validate_end(end)
+    }
+}
+
+/// The ordering check of a create, on the values the server will decode from
+/// the body this crate writes. Under a TZID the tz database knows, the
+/// VTIMEZONE written beside the bounds carries that zone's transitions, so the
+/// server reads each bound as its tz-database instant and the pair is ordered
+/// by instant: a 02:45 -> 03:15 Oslo meeting on the spring-forward day starts
+/// at 03:45 summer time and is refused, where wall-clock order would pass it.
+/// Under an unknown TZID the server supplies its own rules, so the only order
+/// known is that of the wall clocks the writer emits, which for an explicit
+/// instant is its own clock label, not the instant. Any other pair is
+/// `validate_pair`'s.
+fn validate_created_pair(start: &EventTime, end: &EventTime) -> Result<(), ()> {
+    let shared_zone = start
+        .timezone()
+        .filter(|zone| !zone.is_empty() && end.timezone() == Some(*zone));
+    match shared_zone {
+        Some(zone) if !start.is_all_day() && !end.is_all_day() => {
+            if known_zone(Some(zone)).is_some() {
+                start.validate_end(end).map_err(|_| ())
+            } else {
+                match (event_naive_local(start), event_naive_local(end)) {
+                    (Some(from), Some(to)) if to >= from => Ok(()),
+                    (Some(_), Some(_)) => Err(()),
+                    _ => validate_pair(start, end).map_err(|_| ()),
+                }
+            }
+        }
+        _ => validate_pair(start, end).map_err(|_| ()),
     }
 }
 
@@ -1792,53 +1831,205 @@ fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), W
             tzids.push((*tzid).to_string());
         }
     }
+    let (floor, ceiling) = vtimezone_coverage(event);
     for tzid in tzids {
-        // Anchor the offset at whichever event time carries this zone (start
-        // preferred), so the emitted VTIMEZONE matches the instant the server
-        // will resolve the DTSTART/DTEND against.
-        let anchor = [&event.start, &event.end]
-            .into_iter()
-            .find(|time| time.timezone() == Some(tzid.as_str()))
-            .and_then(event_naive_local);
-
-        // Resolve the real UTC offset for the event's instant. `canonical_tzid`
-        // folds Windows/Exchange names ("W. Europe Standard Time") to IANA so
-        // the name resolves against the tzdb. An unknown zone, or a value we
-        // cannot parse to a naive wall-clock, falls through to `None`.
-        let offset = tzid_offset_for_naive(&tzid, anchor);
-
-        lines.push("BEGIN:VTIMEZONE".to_string());
-        lines.push(format!("TZID:{}", text_value("vtimezone tzid", &tzid)?));
-        // A single STANDARD block carrying the correct offset for the event's
-        // instant. This is approximate for a recurring event that spans a DST
-        // transition (off by the DST delta on the far side of the transition),
-        // but strictly better than the previous fixed `+0000` UTC stub, which
-        // made servers that trust the supplied VTIMEZONE read an Oslo
-        // wall-clock time as UTC and shift the event by the real offset
-        // (1-2h). Full STANDARD/DAYLIGHT transition rules are not generated;
-        // most servers re-resolve the TZID by name regardless. That limit was
-        // accepted when the offset had to be resolved by hand-walking chrono's
-        // `LocalResult`; jiff exposes zone transitions directly, so emitting
-        // real transition rules is now substantially cheaper than it was. It
-        // is still not obviously worth it - a server that ignores the supplied
-        // component gains nothing - so this is a standing re-evaluation, not
-        // scheduled work, and the accepted limit is documented in
-        // `reference/caldav.md` under "Account behavior" / `event_create`. An
-        // unknown /
-        // unparseable zone omits the offset sub-block rather than emit a
-        // misleading `+0000`: the bare VTIMEZONE still names the TZID for
-        // servers that resolve it themselves, and we avoid asserting a wrong
-        // offset.
-        if let Some(offset) = offset {
-            lines.push("BEGIN:STANDARD".to_string());
-            lines.push("DTSTART:19700101T000000".to_string());
-            lines.push(format!("TZOFFSETFROM:{offset}"));
-            lines.push(format!("TZOFFSETTO:{offset}"));
-            lines.push("END:STANDARD".to_string());
+        let text = text_value("vtimezone tzid", &tzid)?;
+        // The zone's real transitions from the tz database, the rules every
+        // bifrost reader resolves the TZID by, so a server that trusts the
+        // supplied component reads every occurrence of a series on the offset
+        // its date has: an Oslo weekly meeting at 09:00 stays at 09:00 across
+        // DST. `canonical_tzid` folds Windows/Exchange names to IANA for the
+        // lookup; the component keeps the name the DTSTART spells. A zone the
+        // tz database does not know gets a bare VTIMEZONE: asserting an offset
+        // for it would be inventing one, and the bare component still names
+        // the TZID for a server that resolves it itself.
+        match known_zone(Some(&tzid)) {
+            Some(zone) => lines.extend(vtimezone_component(&text, &zone, floor, ceiling)),
+            None => lines.extend([
+                "BEGIN:VTIMEZONE".to_string(),
+                format!("TZID:{text}"),
+                "END:VTIMEZONE".to_string(),
+            ]),
         }
-        lines.push("END:VTIMEZONE".to_string());
     }
     Ok(())
+}
+
+/// Margin around every civil date an event names when bounding the
+/// transitions its VTIMEZONE carries: wider than any offset, so a value in a
+/// gap or fold has the transition that shapes it inside the definition.
+const VTIMEZONE_MARGIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(48);
+/// How far past its start a created event's VTIMEZONE reaches at least: a
+/// one-off or bounded series is still edited later (dragged to July, made
+/// weekly), and a patch keeps the component the create wrote.
+const VTIMEZONE_CUSHION: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 366 * 10);
+/// How far past its start an open-ended or `COUNT` series' VTIMEZONE reaches.
+/// Past it a server that trusts the component reads the last offset in it,
+/// the recorded approximation: jiff gives the transitions, not a recurring
+/// rule a VTIMEZONE observance could carry instead.
+const VTIMEZONE_OPEN_SERIES: jiff::SignedDuration =
+    jiff::SignedDuration::from_hours(24 * 366 * 100);
+
+/// The instants a created event's VTIMEZONE must cover: from before the
+/// earliest civil date it writes (start, end, RDATE / EXDATE values and
+/// period ends) to after the latest of those, its rule's `UNTIL`, and the
+/// cushion past its start.
+fn vtimezone_coverage(event: &EventCreate) -> (Timestamp, Timestamp) {
+    let mut dates: Vec<civil::Date> = Vec::new();
+    for time in [&event.start, &event.end] {
+        if let Some(wall) = event_naive_local(time) {
+            dates.push(wall.date());
+        }
+    }
+    // A key or value form this writer does not know has no date to cover;
+    // the cushion past the start still applies.
+    let key_date = |key: &OccurrenceKey| match key {
+        OccurrenceKey::Date(date) => Some(*date),
+        OccurrenceKey::DateTime(wall) => Some(wall.date()),
+        _ => None,
+    };
+    for value in &event.recurrence.rdate {
+        match value {
+            RecurrenceDate::Occurrence(key) => dates.extend(key_date(key)),
+            RecurrenceDate::Period(period) => {
+                dates.push(period.start.date());
+                let end = match period.end {
+                    shared_dates::PeriodEnd::At(end) => Some(end.date()),
+                    shared_dates::PeriodEnd::Duration(duration) => {
+                        let days = duration
+                            .days
+                            .saturating_add(duration.exact.as_secs().abs() / 86_400)
+                            .saturating_add(1);
+                        period
+                            .start
+                            .date()
+                            .checked_add(jiff::Span::new().days(days.min(3_000_000)))
+                            .ok()
+                    }
+                    _ => None,
+                };
+                dates.extend(end);
+            }
+            _ => {}
+        }
+    }
+    dates.extend(event.recurrence.exdate.iter().filter_map(key_date));
+    let rule = event.recurrence.parsed_rule().ok().flatten();
+    let mut open_series = false;
+    if let Some(rule) = &rule {
+        match rule.until().and_then(until_date) {
+            Some(until) => dates.push(until),
+            None => open_series = true,
+        }
+    }
+    let at_midnight = |date: civil::Date| {
+        Offset::UTC
+            .to_timestamp(date.to_datetime(civil::Time::midnight()))
+            .ok()
+    };
+    let earliest = dates.iter().min().copied().and_then(at_midnight);
+    let latest = dates.iter().max().copied().and_then(at_midnight);
+    let start = event_naive_local(&event.start)
+        .and_then(|wall| at_midnight(wall.date()))
+        .or(earliest)
+        .unwrap_or(Timestamp::UNIX_EPOCH);
+    let floor = earliest
+        .unwrap_or(start)
+        .checked_sub(VTIMEZONE_MARGIN)
+        .unwrap_or(Timestamp::MIN);
+    let reach = if open_series {
+        VTIMEZONE_OPEN_SERIES
+    } else {
+        VTIMEZONE_CUSHION
+    };
+    let cushioned = start.checked_add(reach).unwrap_or(Timestamp::MAX);
+    let explicit = latest
+        .unwrap_or(start)
+        .checked_add(VTIMEZONE_MARGIN)
+        .unwrap_or(Timestamp::MAX);
+    (floor, cushioned.max(explicit))
+}
+
+/// The date an `UNTIL` falls on, `None` for a form this writer does not know
+/// (the series is then covered as open-ended).
+fn until_date(until: bifrost_types::calendar::RecurrenceUntil) -> Option<civil::Date> {
+    match until {
+        bifrost_types::calendar::RecurrenceUntil::DateTime { date, .. }
+        | bifrost_types::calendar::RecurrenceUntil::Date(date) => Some(date),
+        _ => None,
+    }
+}
+
+/// One VTIMEZONE for `zone`, its TZID spelled `tzid` (already escaped as
+/// TEXT), holding the offset in force at `floor` and every transition in
+/// `(floor, until]`. Transitions are discrete observances (RFC 5545 section
+/// 3.6.5): one block per offset pair and kind, its first onset as `DTSTART`
+/// and the rest as one `RDATE`, each onset on the wall clock before it. The
+/// kind is the zone's own DST flag after the transition, so a negative DST or
+/// a political offset change is labelled as the tz database labels it.
+fn vtimezone_component(
+    tzid: &str,
+    zone: &TimeZone,
+    floor: Timestamp,
+    until: Timestamp,
+) -> Vec<String> {
+    let kind = |at: Timestamp| {
+        if zone.to_offset_info(at).dst().is_dst() {
+            "DAYLIGHT"
+        } else {
+            "STANDARD"
+        }
+    };
+    let base = zone.to_offset(floor);
+    let mut lines = vec![
+        "BEGIN:VTIMEZONE".to_string(),
+        format!("TZID:{tzid}"),
+        // The offset in force at the floor, from before any value the
+        // definition is asked about.
+        format!("BEGIN:{}", kind(floor)),
+        "DTSTART:16010101T000000".to_string(),
+        format!("TZOFFSETFROM:{}", format_utc_offset(base)),
+        format!("TZOFFSETTO:{}", format_utc_offset(base)),
+        format!("END:{}", kind(floor)),
+    ];
+    type Observance<'a> = (Offset, Offset, &'a str);
+    let mut groups: Vec<(Observance<'_>, Vec<civil::DateTime>)> = Vec::new();
+    for at in zone
+        .following(floor)
+        .map(|transition| transition.timestamp())
+        .filter(|at| *at > floor)
+        .take_while(|at| *at <= until)
+    {
+        let before = zone.to_offset(
+            at.checked_sub(jiff::SignedDuration::from_nanos(1))
+                .unwrap_or(at),
+        );
+        let after = zone.to_offset(at);
+        // A change of abbreviation or DST flag alone moves no wall clock.
+        if before == after {
+            continue;
+        }
+        let key = (before, after, kind(at));
+        let local = before.to_datetime(at);
+        match groups.iter_mut().find(|(group, _)| *group == key) {
+            Some((_, locals)) => locals.push(local),
+            None => groups.push((key, vec![local])),
+        }
+    }
+    let stamp = |local: &civil::DateTime| local.strftime("%Y%m%dT%H%M%S").to_string();
+    for ((from, to, block), locals) in groups {
+        lines.push(format!("BEGIN:{block}"));
+        lines.push(format!("DTSTART:{}", stamp(&locals[0])));
+        if locals.len() > 1 {
+            let rest: Vec<String> = locals[1..].iter().map(stamp).collect();
+            lines.push(format!("RDATE:{}", rest.join(",")));
+        }
+        lines.push(format!("TZOFFSETFROM:{}", format_utc_offset(from)));
+        lines.push(format!("TZOFFSETTO:{}", format_utc_offset(to)));
+        lines.push(format!("END:{block}"));
+    }
+    lines.push("END:VTIMEZONE".to_string());
+    lines
 }
 
 /// The `CALDAV:timezone` text of a range read (RFC 4791 sections 7.3 and
@@ -1852,57 +2043,23 @@ fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), W
 /// the server misjudge an occurrence the viewer sees. The caller passes the
 /// window end plus a margin; a master later than that cannot shape an
 /// occurrence in the window short of an RDATE before its own DTSTART.
-/// Transitions are discrete observances, one block per offset pair with the
-/// rest of its onsets as RDATEs, each onset on the clock before it (RFC 5545
-/// section 3.6.5).
+/// The component is `vtimezone_component`, the one create writes too.
 pub(crate) fn viewer_timezone_calendar(
     zone: &bifrost_types::calendar::ViewerZone,
     until: Timestamp,
 ) -> String {
-    let tz = zone.time_zone();
-    let onsets: Vec<_> = zone.transitions(Timestamp::MIN, until).collect();
-    let base = match onsets.first() {
-        Some(first) => first.before,
-        None => tz.to_offset(until),
-    };
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
         "VERSION:2.0".to_string(),
         "PRODID:-//folknor//bifrost//EN".to_string(),
-        "BEGIN:VTIMEZONE".to_string(),
-        format!("TZID:{}", zone.name()),
-        // The offset in force before the first recorded transition.
-        "BEGIN:STANDARD".to_string(),
-        "DTSTART:16010101T000000".to_string(),
-        format!("TZOFFSETFROM:{}", format_utc_offset(base)),
-        format!("TZOFFSETTO:{}", format_utc_offset(base)),
-        "END:STANDARD".to_string(),
     ];
-    let mut groups: Vec<((Offset, Offset), Vec<civil::DateTime>)> = Vec::new();
-    for onset in onsets {
-        let local = onset.before.to_datetime(onset.at);
-        let key = (onset.before, onset.after);
-        match groups.iter_mut().find(|(group, _)| *group == key) {
-            Some((_, locals)) => locals.push(local),
-            None => groups.push((key, vec![local])),
-        }
-    }
-    let stamp = |local: &civil::DateTime| local.strftime("%Y%m%dT%H%M%S").to_string();
-    for ((from, to), locals) in groups {
-        // Only the offsets decide a server's reading; the block name is the
-        // conventional one for a forward or backward change.
-        let block = if to > from { "DAYLIGHT" } else { "STANDARD" };
-        lines.push(format!("BEGIN:{block}"));
-        lines.push(format!("DTSTART:{}", stamp(&locals[0])));
-        if locals.len() > 1 {
-            let rest: Vec<String> = locals[1..].iter().map(stamp).collect();
-            lines.push(format!("RDATE:{}", rest.join(",")));
-        }
-        lines.push(format!("TZOFFSETFROM:{}", format_utc_offset(from)));
-        lines.push(format!("TZOFFSETTO:{}", format_utc_offset(to)));
-        lines.push(format!("END:{block}"));
-    }
-    lines.extend(["END:VTIMEZONE".to_string(), "END:VCALENDAR".to_string()]);
+    lines.extend(vtimezone_component(
+        zone.name(),
+        zone.time_zone(),
+        Timestamp::MIN,
+        until,
+    ));
+    lines.push("END:VCALENDAR".to_string());
     fold_ical_lines(lines)
 }
 
@@ -1937,33 +2094,19 @@ fn instant_wall(time: &EventTime, instant: Timestamp) -> civil::DateTime {
     )
 }
 
-/// Resolve the iCalendar UTC-offset string (`+HHMM` / `-HHMM`) for `tzid` at
-/// the given wall-clock instant, or `None` if the zone is unknown.
-///
-/// Ambiguity discipline mirrors ratatoskr's `resolve_local_to_timestamp`:
-/// an unambiguous wall clock is used directly; a fall-back fold picks the
-/// earlier instant (matches Outlook/Google/Apple); a spring-forward gap uses
-/// the post-gap offset.
-fn tzid_offset_for_naive(tzid: &str, naive: Option<civil::DateTime>) -> Option<String> {
-    let tz = TimeZone::get(&canonical_tzid(tzid)).ok()?;
-    // With no usable anchor, fall back to the Unix epoch so we still emit the
-    // zone's standard-time offset rather than nothing.
-    let naive = naive.unwrap_or_else(|| Offset::UTC.to_datetime(Timestamp::UNIX_EPOCH));
-
-    let offset = match tz.to_ambiguous_timestamp(naive).offset() {
-        AmbiguousOffset::Unambiguous { offset } => offset,
-        AmbiguousOffset::Fold { before, .. } => before,
-        AmbiguousOffset::Gap { after, .. } => after,
-    };
-    Some(format_utc_offset(offset))
-}
-
-/// Format an offset as the iCalendar UTC-offset form `+HHMM` / `-HHMM`.
+/// Format an offset as the iCalendar UTC-offset form `+HHMM` / `-HHMM`, with
+/// seconds (`+HHMMSS`, RFC 5545 section 3.3.14) when it has them: a
+/// historical local mean time dropped to the minute would put that onset at
+/// the wrong instant.
 fn format_utc_offset(offset: Offset) -> String {
     let total = offset.seconds();
     let sign = if total < 0 { '-' } else { '+' };
     let abs = total.abs();
-    format!("{sign}{:02}{:02}", abs / 3600, (abs % 3600) / 60)
+    let hhmm = format!("{sign}{:02}{:02}", abs / 3600, (abs % 3600) / 60);
+    match abs % 60 {
+        0 => hhmm,
+        seconds => format!("{hhmm}{seconds:02}"),
+    }
 }
 
 /// Write `DTSTART`. An empty start is refused: `DTSTART:` is invalid
@@ -2027,25 +2170,39 @@ fn push_time(
     Ok(())
 }
 
-/// The recurrence lines for an event whose start is `start`. The shared keys
-/// are on the clock `start` names (`series_clock`) and are written on the
-/// clock its `DTSTART` is written in (`wire_clock`), with the `TZID`, `Z` or
-/// `VALUE=DATE` that clock needs. The rule text cannot be rekeyed, so a rule
-/// not proven to expand alike on the written clock is refused.
+/// The recurrence lines beside a `DTSTART` this write puts on the wire for
+/// `start` (see `push_recurrence_on`).
 fn push_recurrence(
     lines: &mut Vec<String>,
     recurrence: &EventRecurrence,
     start: &EventTime,
 ) -> Result<(), WriteError> {
+    push_recurrence_on(lines, recurrence, start, &wire_clock(start))
+}
+
+/// The recurrence lines for an event whose start is `start`. The shared keys
+/// are on the clock `start` names (`series_clock`) and are written on `wire`,
+/// the clock of the `DTSTART` the body carries (`wire_clock` of a start this
+/// write puts there, the stored start's own clock when it is kept), with the
+/// `TZID`, `Z` or `VALUE=DATE` that clock needs. A kept zoneless offset start
+/// has no RFC 5545 spelling for its dates, so they are written as UTC
+/// instants (`spelled_clock`), which name the same occurrences. The rule text
+/// cannot be rekeyed, so a rule not proven to expand alike on `wire` is
+/// refused.
+fn push_recurrence_on(
+    lines: &mut Vec<String>,
+    recurrence: &EventRecurrence,
+    start: &EventTime,
+    wire: &SeriesClock,
+) -> Result<(), WriteError> {
     let keys = series_clock(start);
-    let wire = wire_clock(start);
     if let Some(rrule) = &recurrence.rrule {
         let parsed = recurrence.parsed_rule().map_err(|_| WriteError {
             field: "recurrence rrule",
             reason: "is not a valid recurrence rule",
         })?;
         if let Some(parsed) = parsed
-            && !shared_dates::rule_survives_rekey(&parsed, start, &keys, &wire)
+            && !shared_dates::rule_survives_rekey(&parsed, start, &keys, wire)
         {
             return Err(WriteError {
                 field: "recurrence rrule",
@@ -2059,7 +2216,7 @@ fn push_recurrence(
         &recurrence.rdate,
         recurrence_dates::DateProperty::Rdate,
         &keys,
-        &wire,
+        wire,
     )?;
     let exdate = recurrence
         .exdate
@@ -2072,7 +2229,7 @@ fn push_recurrence(
         &exdate,
         recurrence_dates::DateProperty::Exdate,
         &keys,
-        &wire,
+        wire,
     )?;
     // `recurrence_id` is read-side identity and never written. Both callers
     // write a series, not an exception of one: a create mints a fresh UID, so
@@ -2532,6 +2689,25 @@ mod tests {
         };
         assert!(validate_pair(&oslo("2026-03-29T02:45:00"), &oslo("2026-03-29T03:15:00")).is_ok());
         assert!(validate_pair(&oslo("2026-03-29T03:15:00"), &oslo("2026-03-29T02:45:00")).is_err());
+        // A create writes the tz-database VTIMEZONE beside the pair, so the
+        // server reads 02:45 as 03:45 summer time: ordered by instant, the
+        // same pair is refused and its reverse is a valid half hour.
+        let created = |start: &str, end: &str| {
+            super::create_to_ical(&zoned_create(start, end, "Europe/Oslo"), "u1")
+        };
+        assert!(created("2026-03-29T02:45:00", "2026-03-29T03:15:00").is_err());
+        assert!(created("2026-03-29T03:15:00", "2026-03-29T02:45:00").is_ok());
+        // Under an unknown zone the emitted wall clocks are all that is known:
+        // these instants are in order, the labels written are not.
+        let unknown = super::create_to_ical(
+            &zoned_create(
+                "2026-06-02T10:00:00+02:00",
+                "2026-06-02T09:30:00+00:00",
+                "Nowhere/Unknown",
+            ),
+            "u1",
+        );
+        assert!(unknown.is_err());
         // Turned into a date, the same start would keep an hour DURATION no
         // date start can carry: refused, as before.
         assert!(
@@ -3384,6 +3560,34 @@ mod tests {
         );
     }
 
+    /// A recurrence-only patch keeps a stored legacy offset `DTSTART`, so the
+    /// rule is checked on that start's +01:00 clock, where `BYDAY=MO` expands
+    /// as written, and the dates are written as the instants they name.
+    #[test]
+    fn a_recurrence_only_patch_writes_on_the_kept_start_clock() {
+        let legacy = parse_event(
+            "/cal/three.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART:20260601T003000+0100\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let patch = EventPatch {
+            recurrence: Some(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY;BYDAY=MO;COUNT=4".to_string()),
+                exdate: vec![key("2026-06-08T00:30:00")],
+                ..EventRecurrence::default()
+            }),
+            ..EventPatch::default()
+        };
+        let body = patch_to_ical(&legacy, &patch).expect("the rule expands on the kept clock");
+        assert!(body.contains("DTSTART:20260601T003000+0100\r\n"), "{body}");
+        assert!(
+            body.contains("RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\r\n"),
+            "{body}"
+        );
+        assert!(body.contains("EXDATE:20260607T233000Z\r\n"), "{body}");
+    }
+
     #[test]
     fn valarm_projects_relative_and_absolute_reminders() {
         let event = parse_event(
@@ -3679,25 +3883,112 @@ mod tests {
         assert!(!body.contains("BEGIN:STANDARD"));
     }
 
+    /// The offset in force at `at` by the observances of the one VTIMEZONE in
+    /// `body`, read the way a server that trusts the component reads it: the
+    /// latest onset at or before `at`, each onset's local time on the offset
+    /// before it.
+    fn embedded_offset(body: &str, at: Timestamp) -> Option<i32> {
+        let unfolded = body.replace("\r\n ", "");
+        let parse_offset = |text: &str| -> i32 {
+            let sign = if text.starts_with('-') { -1 } else { 1 };
+            let digits = &text[1..];
+            let field = |range: std::ops::Range<usize>| {
+                digits
+                    .get(range)
+                    .map_or(0, |part| part.parse::<i32>().unwrap())
+            };
+            sign * (field(0..2) * 3600 + field(2..4) * 60 + field(4..6))
+        };
+        let mut best: Option<(Timestamp, i32)> = None;
+        let mut onsets: Vec<String> = Vec::new();
+        let mut from = 0;
+        for line in unfolded.split("\r\n") {
+            if let Some(value) = line.strip_prefix("DTSTART:") {
+                onsets = vec![value.to_string()];
+            } else if let Some(values) = line.strip_prefix("RDATE:") {
+                onsets.extend(values.split(',').map(str::to_string));
+            } else if let Some(value) = line.strip_prefix("TZOFFSETFROM:") {
+                from = parse_offset(value);
+            } else if let Some(value) = line.strip_prefix("TZOFFSETTO:") {
+                let to = parse_offset(value);
+                for onset in &onsets {
+                    let local: civil::DateTime =
+                        civil::DateTime::strptime("%Y%m%dT%H%M%S", onset).unwrap();
+                    let instant = Offset::from_seconds(from)
+                        .unwrap()
+                        .to_timestamp(local)
+                        .unwrap();
+                    if instant <= at && best.is_none_or(|(seen, _)| instant >= seen) {
+                        best = Some((instant, to));
+                    }
+                }
+            }
+        }
+        best.map(|(_, offset)| offset)
+    }
+
+    /// The written VTIMEZONE carries the zone's transitions, so a server that
+    /// trusts it reads a weekly Oslo series on the offset each date has, not
+    /// the start's offset all year; the component keeps the TZID the DTSTART
+    /// spells (here a Windows name the tz database knows by alias).
     #[test]
-    fn tzid_offset_resolves_known_zone_and_instant() {
-        let summer = civil::date(2026, 6, 2).at(12, 0, 0, 0);
-        let winter = civil::date(2026, 1, 15).at(12, 0, 0, 0);
+    fn the_written_vtimezone_carries_the_zones_transitions() {
+        let mut event = zoned_create(
+            "2026-01-15T09:00:00",
+            "2026-01-15T10:00:00",
+            "W. Europe Standard Time",
+        );
+        event.recurrence.rrule = Some("FREQ=WEEKLY".to_string());
+        let body = create_to_ical(&event, "uid-1");
+        assert!(body.contains("TZID:W. Europe Standard Time\r\n"));
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
         assert_eq!(
-            tzid_offset_for_naive("Europe/Oslo", Some(summer)).as_deref(),
-            Some("+0200")
+            embedded_offset(&body, at("2026-01-15T08:00:00Z")),
+            Some(3600)
         );
         assert_eq!(
-            tzid_offset_for_naive("Europe/Oslo", Some(winter)).as_deref(),
-            Some("+0100")
+            embedded_offset(&body, at("2026-07-16T07:00:00Z")),
+            Some(7200)
         );
-        // Windows/Exchange alias folds to IANA before parsing.
+        // An open-ended series is covered far past the ten-year cushion.
         assert_eq!(
-            tzid_offset_for_naive("W. Europe Standard Time", Some(summer)).as_deref(),
-            Some("+0200")
+            embedded_offset(&body, at("2090-07-13T07:00:00Z")),
+            Some(7200)
         );
-        // Unknown zone yields no offset (graceful fallback, not +0000).
-        assert_eq!(tzid_offset_for_naive("Custom/Bogus", Some(summer)), None);
+        assert_eq!(
+            embedded_offset(&body, at("2090-12-14T08:00:00Z")),
+            Some(3600)
+        );
+
+        // A one-off still covers the years it may be dragged into.
+        let one_off = create_to_ical(
+            &zoned_create("2026-01-15T09:00:00", "2026-01-15T10:00:00", "Europe/Oslo"),
+            "uid-1",
+        );
+        assert_eq!(
+            embedded_offset(&one_off, at("2030-07-15T07:00:00Z")),
+            Some(7200)
+        );
+    }
+
+    /// An offset with seconds keeps them, and a block is labelled by the
+    /// zone's own DST flag; the coverage starts shortly before the event, so
+    /// its first summer onset is the one after it.
+    #[test]
+    fn utc_offsets_keep_their_seconds() {
+        assert_eq!(
+            format_utc_offset(Offset::from_seconds(3600).unwrap()),
+            "+0100"
+        );
+        assert_eq!(
+            format_utc_offset(Offset::from_seconds(-(17 * 60 + 30)).unwrap()),
+            "-001730"
+        );
+        let body = create_to_ical(
+            &zoned_create("2026-01-15T09:00:00", "2026-01-15T10:00:00", "Europe/Oslo"),
+            "uid-1",
+        );
+        assert!(body.contains("BEGIN:DAYLIGHT\r\nDTSTART:20260329T020000"));
     }
 
     #[test]
