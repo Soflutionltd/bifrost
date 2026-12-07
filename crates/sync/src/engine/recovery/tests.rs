@@ -491,6 +491,192 @@ async fn a_schema_clear_absorbs_a_parked_restart() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A parked scope wake that reaches the listener while an account clear is
+/// still pending yields to it: the scope is not established from its old row
+/// ahead of the clear, its obligation stays parked behind a fresh wake, and
+/// the clear takes it and establishes the folder once.
+///
+/// Ablation: claiming and establishing in the `ParkedRepair` arm as before
+/// registers the scope at the direct dispatch.
+#[tokio::test(start_paused = true)]
+async fn a_parked_scope_wake_yields_to_a_pending_schema_clear() {
+    let waiting = folder("waiting");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&waiting).is_none());
+    let epoch = harness.slot.cursors.lifecycle_epoch(&waiting);
+    let generation = harness.slot.current.load().generation();
+    let slot = &harness.slot;
+    slot.deferred_repairs.park_until_run(
+        waiting.clone(),
+        epoch,
+        generation,
+        ScopeRepair::Resume,
+        slot,
+    );
+    slot.deferred_schema_reset.park(
+        HashMap::new(),
+        generation,
+        false,
+        slot.control.clone(),
+        slot.shutdown.clone(),
+        slot.reopen_tx.clone(),
+    );
+    let revision = slot
+        .deferred_repairs
+        .parked_revision(&waiting)
+        .expect("parked");
+    // The scope's wake dispatched ahead of the clear's.
+    crate::engine::supervisor::dispatch(
+        slot,
+        SupervisorRequest::ParkedRepair {
+            scope: waiting.clone(),
+            revision,
+        },
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(
+        slot.cursors.snapshot(&waiting).is_none(),
+        "the scope must not be established ahead of the pending clear"
+    );
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&waiting),
+        Some(ScopeRepair::Resume)
+    );
+    assert_ne!(
+        slot.deferred_repairs.parked_revision(&waiting),
+        Some(revision)
+    );
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        slot.cursors.snapshot(&waiting).is_some(),
+        "the clear owes the scope"
+    );
+    assert_eq!(slot.deferred_repairs.parked_repair(&waiting), None);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A cursorless scope's establishment whose provider hold outlasts the
+/// recovery wait allowance is parked until the hold ends, then established,
+/// rather than left with no wakeup.
+///
+/// Ablation: returning after the warning, as before, leaves nothing parked.
+#[tokio::test(start_paused = true)]
+async fn a_wait_allowance_spent_on_a_hold_parks_the_scope_until_it_ends() {
+    let held = folder("held");
+    let mut account = inventory_account(vec![]);
+    let key = bifrost_types::ThrottleKey::Budget(bifrost_types::ThrottleBudget::new("held"));
+    account.scope_keys = Some({
+        let key = key.clone();
+        Arc::new(move |_| vec![key.clone()])
+    });
+    let account = Arc::new(account);
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&held).is_none());
+    let walks = account.inventory_calls.load(Ordering::SeqCst);
+    let epoch = harness.slot.cursors.lifecycle_epoch(&held);
+    let fence = harness.slot.coverage.scope_fence(&held);
+    harness
+        .slot
+        .throttles
+        .record(key, tokio::time::Instant::now() + Duration::from_secs(600));
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        scoped::re_establish_scope_with_backoff(
+            &ctx,
+            held.clone(),
+            &ctx.control,
+            fence,
+            scoped::Continuation::restart(epoch, true),
+        )
+        .await;
+    }
+    assert_eq!(account.inventory_calls.load(Ordering::SeqCst), walks);
+    assert!(harness.slot.cursors.snapshot(&held).is_none());
+    assert_eq!(
+        harness.slot.deferred_repairs.parked_repair(&held),
+        Some(ScopeRepair::Resume)
+    );
+    // Not before the observed hold ends.
+    step(200).await;
+    assert!(harness.slot.cursors.snapshot(&held).is_none());
+    for _ in 0..4 {
+        step(60).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&held).is_some(),
+        "the folder fills in once the hold lifts"
+    );
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A hold park meeting an unserved `Restart` already parked at its epoch keeps
+/// the restart (its condemnation stands) but moves its wake behind the hold:
+/// the restart purges before it paces, so an early wake would empty the
+/// folder and then stall on the hold.
+///
+/// Ablation: keeping the pending restart's 30-second capacity wake as it was
+/// establishes the scope before the hold ends.
+#[tokio::test(start_paused = true)]
+async fn a_hold_park_moves_a_pending_restart_behind_the_hold() {
+    let held = folder("held");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    let slot = &harness.slot;
+    let epoch = slot.cursors.lifecycle_epoch(&held);
+    let generation = slot.current.load().generation();
+    slot.deferred_repairs.park_capacity(
+        held.clone(),
+        epoch,
+        generation,
+        ScopeRepair::Restart,
+        slot,
+    );
+    slot.deferred_repairs.park_hold(
+        held.clone(),
+        epoch,
+        generation,
+        ScopeRepair::Resume,
+        tokio::time::Instant::now() + Duration::from_secs(300),
+        slot,
+    );
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&held),
+        Some(ScopeRepair::Restart)
+    );
+    for _ in 0..4 {
+        step(60).await;
+    }
+    assert!(
+        slot.cursors.snapshot(&held).is_none(),
+        "no wake before the hold ends"
+    );
+    for _ in 0..3 {
+        step(60).await;
+    }
+    assert!(slot.cursors.snapshot(&held).is_some());
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
 /// A deferred walk drops its scope's owner before its recovery takes the
 /// reopen lock. A sibling's schema clear landing in that gap raises the fence
 /// without owing the cursorless scope (neither registered nor parked), and the

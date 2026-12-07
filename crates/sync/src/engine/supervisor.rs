@@ -553,6 +553,27 @@ pub(super) async fn dispatch(
         }
         SupervisorRequest::ParkedRepair { scope, revision } => {
             let _guard = reopen_ctx.reopen_lock.lock().await;
+            // Yield to an account clear still pending for this incarnation
+            // (parked during the pause both wakes waited out). Establishing
+            // first would serve the old row until the clear re-walks the
+            // folder. The entry stays in the scope table behind a fresh
+            // `Run` wake rather than joining the clear's owed map, so it
+            // keeps its own incarnation binding: the clear takes it when it
+            // runs, and a clear observation a reattach discards leaves it
+            // exactly as it was. The re-armed wake queues behind the reset's,
+            // whose task is armed whenever a clear is pending. A wake of a
+            // replaced incarnation is not yielded; its claim declines it.
+            let installed = reopen_ctx.current.load().generation();
+            if reopen_ctx.deferred_schema_reset.clear_pending(installed)
+                && reopen_ctx
+                    .deferred_repairs
+                    .owns_revision(&scope, revision, installed)
+            {
+                reopen_ctx
+                    .deferred_repairs
+                    .rearm(&scope, revision, reopen_ctx);
+                return;
+            }
             let Some(stamp) = reopen_ctx.deferred_repairs.claim(&scope, revision) else {
                 return;
             };

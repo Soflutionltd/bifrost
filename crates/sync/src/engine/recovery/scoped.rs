@@ -320,7 +320,7 @@ pub(super) async fn defer_or_park(
         return None;
     }
     let parked = ctx.cursors.snapshot(scope).is_none()
-        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch).await);
+        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch, None).await);
     if parked {
         ctx.deferred_repairs.park_capacity(
             scope.clone(),
@@ -390,10 +390,15 @@ pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
 ///
 /// The owner is taken without admission and without waiting for `Run`, so a
 /// pause cannot hold it, and `scope_owner` gives up on shutdown.
+///
+/// `fence`, when given, is the walk fence a continuation last held: a fence
+/// moved by the time the owner is held (a deletion, quarantine or clear owns
+/// the scope now) writes no record either.
 async fn condemn_absent(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
+    fence: Option<&crate::cursor::ScopeFence>,
 ) -> bool {
     let Some(owner) = scope_owner(ctx, scope).await else {
         return false;
@@ -405,6 +410,7 @@ async fn condemn_absent(
     if ctx.cursors.lifecycle_epoch(scope) != epoch
         || attribution_lost(ctx, scope)
         || deletion_pending(ctx, scope)
+        || fence.is_some_and(|fence| ctx.coverage.scope_fence(scope) != *fence)
     {
         return false;
     }
@@ -424,7 +430,7 @@ pub(super) async fn park_declined_restart(
     scope: CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
 ) -> RecoveryFollowUp {
-    if condemn_absent(ctx, &scope, epoch).await {
+    if condemn_absent(ctx, &scope, epoch, None).await {
         RecoveryFollowUp::ParkScope { scope, epoch }
     } else {
         RecoveryFollowUp::None
@@ -665,17 +671,20 @@ fn park_for_reader(
     );
 }
 
-/// Park the repair a continuation would re-offer on the capacity recheck,
-/// after its retry budget ran out on the checkpoint store; `false` when the
-/// scope is no longer this repair's to park (a cursor installed, a deletion
-/// or quarantine moved its epoch or fence, a deletion is pending), and the
-/// caller reports exhaustion as before. An owed restart's condemnation is
-/// recorded under the scope's owner first ([`condemn_absent`]).
-async fn park_after_store_failure(
+/// Park the repair a continuation would re-offer, after its attempts ran out
+/// on the checkpoint store (`not_before` `None`: the capacity recheck) or its
+/// throttle wait allowance ran out on a provider hold (`not_before` the
+/// hold's observed end, see [`DeferredScopeRepairs::park_hold`]); `false`
+/// when the scope is no longer this repair's to park (a cursor installed, a
+/// deletion or quarantine moved its epoch or fence, a deletion is pending).
+/// An owed restart's condemnation is recorded under the scope's owner first
+/// ([`condemn_absent`], which repeats the fence check under the owner).
+async fn park_for_retry(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     walk_fence: &crate::cursor::ScopeFence,
     continuation: Continuation,
+    not_before: Option<tokio::time::Instant>,
 ) -> bool {
     if ctx.cursors.snapshot(scope).is_some()
         || ctx.cursors.lifecycle_epoch(scope) != continuation.epoch
@@ -685,23 +694,44 @@ async fn park_after_store_failure(
         return false;
     }
     let repair = continuation.reader_repair();
-    if repair == ScopeRepair::Restart && !condemn_absent(ctx, scope, continuation.epoch).await {
+    if repair == ScopeRepair::Restart
+        && !condemn_absent(ctx, scope, continuation.epoch, Some(walk_fence)).await
+    {
         return false;
     }
-    tracing::warn!(
-        target: "bifrost.sync.changes",
-        account = ?&ctx.account_id,
-        scope = ?scope,
-        "scope re-establishment: retries spent on the checkpoint store; parked for the \
-         capacity recheck"
-    );
-    ctx.deferred_repairs.park_capacity(
-        scope.clone(),
-        continuation.epoch,
-        ctx.current.load().generation(),
-        repair,
-        ctx.slot,
-    );
+    let generation = ctx.current.load().generation();
+    if let Some(not_before) = not_before {
+        tracing::debug!(
+            target: "bifrost.sync.changes",
+            account = ?&ctx.account_id,
+            scope = ?scope,
+            "scope re-establishment: a provider hold outlasted the wait allowance; parked \
+             until the hold ends"
+        );
+        ctx.deferred_repairs.park_hold(
+            scope.clone(),
+            continuation.epoch,
+            generation,
+            repair,
+            not_before,
+            ctx.slot,
+        );
+    } else {
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?&ctx.account_id,
+            scope = ?scope,
+            "scope re-establishment: retries spent on the checkpoint store; parked for the \
+             capacity recheck"
+        );
+        ctx.deferred_repairs.park_capacity(
+            scope.clone(),
+            continuation.epoch,
+            generation,
+            repair,
+            ctx.slot,
+        );
+    }
     true
 }
 
@@ -928,8 +958,17 @@ async fn re_establish_scope_inner(
                 park_for_reader(ctx, scope, &walk_fence, continuation);
                 return;
             }
+            // A provider hold outlasted the cumulative wait allowance. Not a
+            // failed attempt and never a termination: the scope is parked
+            // until the observed hold ends, so the folder fills in once the
+            // throttle lifts (see `DeferredScopeRepairs::park_hold`). The
+            // hold is read for the pinned account and scope this attempt
+            // paced against.
             Err(Error::WaitBudgetExhausted) => {
-                warn_wait_budget(ctx, scope);
+                let not_before =
+                    tokio::time::Instant::now() + pacing.pending_wait(ctx, Some(acc), Some(&scope));
+                warn_wait_budget(ctx, scope.clone());
+                park_for_retry(ctx, &scope, &walk_fence, continuation, Some(not_before)).await;
                 return;
             }
             Err(err) => {
@@ -963,7 +1002,7 @@ async fn re_establish_scope_inner(
     // stays down is retried at that pace, not spun on), as
     // `establish_if_absent` owes its restart after a final read failure.
     // Provider failures keep the documented termination below.
-    if store_failed && park_after_store_failure(ctx, &scope, &walk_fence, continuation).await {
+    if store_failed && park_for_retry(ctx, &scope, &walk_fence, continuation, None).await {
         return;
     }
     // Budget exhausted for this scope. A retry or reconciliation verdict no

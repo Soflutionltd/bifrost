@@ -64,6 +64,10 @@ enum Wait {
     Capacity,
     /// A numbered change subscriber exists, then the account runs.
     Reader,
+    /// The instant passes (never sooner than [`CAPACITY_RECHECK`] after the
+    /// park), then the account runs. A repair whose provider hold outlasted
+    /// its wait allowance waits out the hold it observed.
+    Until(tokio::time::Instant),
 }
 
 /// The obligation a claimed revision hands the listener.
@@ -120,6 +124,25 @@ impl DeferredScopeRepairs {
         self.guard().parked.get(scope).is_some_and(|parked| {
             parked.stamp.epoch == epoch && parked.stamp.generation.is_none_or(|g| g == installed)
         })
+    }
+
+    /// Whether `revision` still owns `scope`'s obligation and its claim would
+    /// not decline it as another incarnation's.
+    pub(crate) fn owns_revision(
+        &self,
+        scope: &CursorScope,
+        revision: u64,
+        installed: crate::types::AccountGeneration,
+    ) -> bool {
+        self.guard().parked.get(scope).is_some_and(|parked| {
+            parked.revision == revision && parked.stamp.generation.is_none_or(|g| g == installed)
+        })
+    }
+
+    /// The revision a wake for `scope` would have to name, if any.
+    #[cfg(test)]
+    pub(crate) fn parked_revision(&self, scope: &CursorScope) -> Option<u64> {
+        self.guard().parked.get(scope).map(|parked| parked.revision)
     }
 
     /// The repair parked for `scope`, if any.
@@ -240,6 +263,67 @@ impl DeferredScopeRepairs {
         self.park_inner(scope, epoch, Some(generation), repair, Wait::Capacity, slot);
     }
 
+    /// Park a cursorless scope whose establishment ran out its cumulative
+    /// throttle wait allowance, until the hold it observed ends (`not_before`,
+    /// for the pinned account and scope) and at least [`CAPACITY_RECHECK`]
+    /// has passed, bound to the current incarnation.
+    ///
+    /// Exhaustion used to warn and return with nothing owed, and nothing
+    /// polls a cursorless scope, so a long provider throttle left the folder
+    /// empty until the next restart. An enterprise user whose server
+    /// throttled the client expects the folder to fill in once the throttle
+    /// lifts. Waiting for the observed deadline rather than the bare recheck
+    /// keeps a long hold from re-spending a whole allowance (and the reopen
+    /// lock) every recheck; a hold extended while parked is paced again by
+    /// the next attempt's own allowance.
+    pub(in crate::engine) fn park_hold(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
+        repair: ScopeRepair,
+        not_before: tokio::time::Instant,
+        slot: &AccountSlot,
+    ) {
+        let deadline = not_before.max(tokio::time::Instant::now() + CAPACITY_RECHECK);
+        self.park_inner(
+            scope,
+            epoch,
+            Some(generation),
+            repair,
+            Wait::Until(deadline),
+            slot,
+        );
+    }
+
+    /// Re-arm the obligation a `ParkedRepair` wake names, unclaimed, behind a
+    /// fresh `Run` wake; `false` when `revision` no longer owns the scope.
+    /// The stamp (era included) and any condemnation record are kept as they
+    /// are: only the spent wake is replaced. Used to yield to a pending
+    /// account clear, which takes the entry when it runs.
+    pub(in crate::engine) fn rearm(
+        &self,
+        scope: &CursorScope,
+        revision: u64,
+        slot: &AccountSlot,
+    ) -> bool {
+        let mut state = self.guard();
+        let Some(stamp) = state
+            .parked
+            .get(scope)
+            .filter(|parked| parked.revision == revision)
+            .map(|parked| parked.stamp)
+        else {
+            return false;
+        };
+        let stamp = RepairStamp {
+            wait: Wait::Run,
+            ..stamp
+        };
+        self.install(&mut state, scope.clone(), stamp, slot);
+        true
+    }
+
     fn park_inner(
         &self,
         scope: CursorScope,
@@ -264,19 +348,36 @@ impl DeferredScopeRepairs {
         // stuck until a reader subscribes, and a newer pause or capacity
         // obligation must be able to run without one (a walk that again
         // reaches nobody parks for a reader afresh).
-        if state.parked.get(&scope).is_some_and(|pending| {
-            let pending = pending.stamp;
-            pending == stamp
-                || pending.epoch > epoch
-                || (pending.wait != Wait::Reader
-                    && pending.epoch == epoch
-                    && (wait == Wait::Run || repair != ScopeRepair::Restart)
-                    && pending.repair == ScopeRepair::Restart
-                    && pending.generation == Some(slot.current.load().generation()))
-        }) {
+        let Some(pending) = state.parked.get(&scope).map(|pending| pending.stamp) else {
+            self.install(&mut state, scope, stamp, slot);
+            return;
+        };
+        if pending == stamp || pending.epoch > epoch {
             return;
         }
-        self.install(&mut state, scope, stamp, slot);
+        let keeps_restart = pending.wait != Wait::Reader
+            && pending.epoch == epoch
+            && (wait == Wait::Run || repair != ScopeRepair::Restart)
+            && pending.repair == ScopeRepair::Restart
+            && pending.generation == Some(slot.current.load().generation());
+        if !keeps_restart {
+            self.install(&mut state, scope, stamp, slot);
+            return;
+        }
+        // The pending, unserved restart is kept (a served one was discharged
+        // with its purge). A hold park still moves its wake behind the hold:
+        // the restart purges the row before pacing ever runs, so waking it
+        // early would empty the folder and then stall the listener on the
+        // hold. A later deadline already pending stands.
+        if let Wait::Until(deadline) = wait
+            && !matches!(pending.wait, Wait::Until(later) if later >= deadline)
+        {
+            let stamp = RepairStamp {
+                wait: Wait::Until(deadline),
+                ..pending
+            };
+            self.install(&mut state, scope, stamp, slot);
+        }
     }
 
     /// Record `stamp` as the scope's obligation under a fresh revision, end the
@@ -312,6 +413,12 @@ impl DeferredScopeRepairs {
                     tokio::select! {
                         () = cancel.cancelled() => return,
                         () = tokio::time::sleep(CAPACITY_RECHECK) => {}
+                    }
+                }
+                Wait::Until(deadline) => {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep_until(deadline) => {}
                     }
                 }
                 Wait::Reader => {
@@ -743,6 +850,12 @@ impl DeferredSchemaReset {
             _ if state.unfinished_live() => ResetClaim::Clear(HashMap::new()),
             _ => ResetClaim::Nothing,
         }
+    }
+
+    /// Whether an account clear is pending for the `installed` incarnation,
+    /// without joining it. Called under the reopen lock.
+    pub(crate) fn clear_pending(&self, installed: crate::types::AccountGeneration) -> bool {
+        self.guard().clear_pending(installed)
     }
 
     /// Join `scope` to a pending account clear for the `installed`
