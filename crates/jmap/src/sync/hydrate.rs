@@ -430,13 +430,25 @@ fn reconcile_hydration(
         }
         let id = id.clone();
         let kind = match projection {
-            Projection::FlagsOnly => HydratedObjectKind::FlagsOnly(
-                email
+            // The flags and the state come from one `Email/get` response, so
+            // the state is the same `StateAt` the Metadata arm stamps: an
+            // `ifInState` precondition for exactly these keywords. An empty
+            // state, which the write door refuses, is reported `Unavailable`.
+            Projection::FlagsOnly => HydratedObjectKind::FlagsOnly {
+                flags: email
                     .keywords()
                     .into_iter()
                     .map(str::to_string)
                     .collect::<bifrost_types::FlagSet>(),
-            ),
+                version: match state {
+                    bifrost_types::ServerVersion::StateAt(observed)
+                        if !observed.as_str().is_empty() =>
+                    {
+                        state.clone()
+                    }
+                    _ => bifrost_types::ServerVersion::Unavailable,
+                },
+            },
             Projection::Metadata => {
                 let mut entry = email_to_inventory(email, state);
                 // A hydrated entry is qualified exactly as the inventory
@@ -451,7 +463,10 @@ fn reconcile_hydration(
                 super::inventory::qualify_ids(&mut entry, account);
                 HydratedObjectKind::Metadata(entry)
             }
-            _ => HydratedObjectKind::FlagsOnly(bifrost_types::FlagSet::new()),
+            _ => HydratedObjectKind::FlagsOnly {
+                flags: bifrost_types::FlagSet::new(),
+                version: bifrost_types::ServerVersion::Unavailable,
+            },
         };
         let item_id = id.clone();
         let hydrated = HydratedObject {
@@ -506,7 +521,20 @@ mod tests {
                 bifrost_types::ProtocolErrorKind::MissingField
             )
         )));
-        assert!(matches!(&items[1], ItemOutcome::Succeeded(_)));
+        // The success carries the `Email/get` state its keywords came from,
+        // usable as the caller-versioned flag door's `ifInState`.
+        let ItemOutcome::Succeeded(success) = &items[1] else {
+            panic!("m2 succeeds, got {:?}", items[1]);
+        };
+        let HydratedObjectKind::FlagsOnly { version, .. } = &success.output.kind else {
+            panic!("expected FlagsOnly, got {:?}", success.output.kind);
+        };
+        assert_eq!(
+            version
+                .expected_jmap_state("primary", bifrost_types::AccountOperation::UpdateFlags)
+                .ok(),
+            Some("s1")
+        );
     }
 
     /// Answers every `Email/get` with each requested id, seen.

@@ -1185,7 +1185,8 @@ yields again, so polling for one more id before hydrating the batch
 already in hand deadlocks the two sides against each other. The
 dispatch per `Projection` is:
 
-- `FlagsOnly` - `format=minimal` then `flag_set` over the label list.
+- `FlagsOnly` - `format=minimal` then `flag_set` over the label list; version
+  `Unavailable`, since Gmail has no caller-versioned flag door.
 - `Metadata` - `format=metadata` via `inventory_entry_from_message`.
 - `FullWithBlobs` - `format=raw` for bytes plus `format=full` to
   enumerate attachment blob handles, the two issued CONCURRENTLY

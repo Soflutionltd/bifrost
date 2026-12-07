@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use bifrost_types::{
     AccountOperation, AccountStream, Batch, BatchFailure, BatchSuccess, Checkpoint, CursorScope,
     ErrorScope, FolderId, HydratedObject, HydratedObjectKind, ItemOutcome, MembershipScope,
-    ObjectId, ObjectType, PageBoundary, Projection, SyncEvent,
+    ObjectId, ObjectType, PageBoundary, Projection, ServerVersion, SyncEvent,
 };
 #[cfg(test)]
 use bytes::Bytes;
@@ -258,7 +258,13 @@ pub(crate) fn hydrated_from_ews_item(
     projection: Projection,
 ) -> Result<HydratedObject, (bifrost_types::ProtocolErrorKind, &'static str)> {
     let kind = match projection {
-        Projection::FlagsOnly => HydratedObjectKind::FlagsOnly(ews_complete_flags(item)?),
+        // No caller-versioned flag door enforces a public-folder change key,
+        // so none is reported: a token here would read as a guard nothing
+        // honours.
+        Projection::FlagsOnly => HydratedObjectKind::FlagsOnly {
+            flags: ews_complete_flags(item)?,
+            version: ServerVersion::Unavailable,
+        },
         _ => HydratedObjectKind::Metadata(super::public_folder::item_to_inventory_entry(
             item,
             folder,
@@ -598,12 +604,22 @@ fn reconcile_hydration_responses(
 
 fn hydrated_from_value(id: ObjectId, value: &Value, projection: Projection) -> HydratedObject {
     let kind = match projection {
-        Projection::FlagsOnly => {
-            HydratedObjectKind::FlagsOnly(decode_complete_flags(value).map_or_else(
-                |_| flags_from_value(value),
-                super::wire_item::CompleteFlags::tokens,
-            ))
-        }
+        // The validator comes from the same body as the flags, exactly as the
+        // Metadata fingerprint takes it (`@odata.etag`, else the change key),
+        // so it is an `If-Match` precondition for these flags. Only complete
+        // flags carry it: the lenient fallback (unreachable behind
+        // `validate_flags_value`, kept total) reports `Unavailable`, so a
+        // partial read can never become the guard for a write.
+        Projection::FlagsOnly => match decode_complete_flags(value) {
+            Ok(flags) => HydratedObjectKind::FlagsOnly {
+                flags: flags.tokens(),
+                version: graph_flags_version(value),
+            },
+            Err(_) => HydratedObjectKind::FlagsOnly {
+                flags: flags_from_value(value),
+                version: ServerVersion::Unavailable,
+            },
+        },
         // Graph's JSON message resource is not assembled RFC822, so the
         // body-bearing projections cannot honestly produce `RawMime`
         // here (the prior code minted a JSON blob, violating the
@@ -618,7 +634,7 @@ fn hydrated_from_value(id: ObjectId, value: &Value, projection: Projection) -> H
         | Projection::TextOnly
         | Projection::Full
         | Projection::FullWithBlobs => metadata_or_flags(&id, value),
-        _ => HydratedObjectKind::FlagsOnly(flags_from_value(value)),
+        _ => lenient_flags(value),
     };
     let blobs = value
         .get("attachments")
@@ -651,7 +667,7 @@ fn metadata_or_flags(id: &ObjectId, value: &Value) -> HydratedObjectKind {
         ty: ObjectType::Email,
     };
     inventory_entry_from_value(&scope, value).map_or_else(
-        || HydratedObjectKind::FlagsOnly(flags_from_value(value)),
+        || lenient_flags(value),
         |mut entry| {
             if let Some(owner) = parsed_id.owner() {
                 entry
@@ -663,6 +679,49 @@ fn metadata_or_flags(id: &ObjectId, value: &Value) -> HydratedObjectKind {
             HydratedObjectKind::Metadata(entry)
         },
     )
+}
+
+/// The degrade arms' `FlagsOnly`: flags read leniently, without the
+/// completeness validation the `FlagsOnly` projection applies, so they carry
+/// `Unavailable`. A version beside a possibly partial flag set would let a
+/// caller-versioned write be admitted against flags it never saw.
+fn lenient_flags(value: &Value) -> HydratedObjectKind {
+    HydratedObjectKind::FlagsOnly {
+        flags: flags_from_value(value),
+        version: ServerVersion::Unavailable,
+    }
+}
+
+/// The REST message validator as the Metadata fingerprint mints it, but only
+/// one the caller-versioned flag door accepts: the `@odata.etag` annotation,
+/// else the change key when the annotation is absent or unusable (`*`,
+/// unquoted). A token the door would refuse is reported `Unavailable`.
+fn graph_flags_version(value: &Value) -> ServerVersion {
+    let item = super::wire_item::GraphItem::decode(value);
+    let candidates = [
+        item.etag.map(GraphETag::from_odata_annotation),
+        item.change_key.map(super::inventory::graph_change_key_etag),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|etag| {
+            ServerVersion::etag(
+                bifrost_types::Protocol::Graph,
+                ObjectType::Email,
+                etag.into_entity_tag(),
+            )
+        })
+        .find(|version| {
+            version
+                .expected_etag(
+                    bifrost_types::Protocol::Graph,
+                    AccountOperation::UpdateFlags,
+                    false,
+                )
+                .is_ok()
+        })
+        .unwrap_or(ServerVersion::Unavailable)
 }
 
 fn flags_from_value(value: &Value) -> FlagSet {
@@ -814,6 +873,64 @@ mod tests {
             ),
             bifrost_types::FlagTargetState::Satisfied
         );
+    }
+
+    /// A REST `FlagsOnly` success carries the validator from the same body,
+    /// minted exactly as the Metadata fingerprint mints it, so it is the
+    /// `If-Match` the caller-versioned flag door accepts; the change key
+    /// stands in when the annotation is absent.
+    #[test]
+    fn rest_flags_only_carries_the_validator_from_its_body() {
+        let id = ObjectId("m1".into());
+        let annotated = json!({"id":"m1", "isRead":true, "flag":{"flagStatus":"notFlagged"}, "categories":[], "@odata.etag":"W/\"etag1\"", "changeKey":"CK1"});
+        let change_key_only = json!({"id":"m1", "isRead":true, "flag":{"flagStatus":"notFlagged"}, "categories":[], "changeKey":"CK1"});
+        for value in [annotated, change_key_only] {
+            let HydratedObjectKind::FlagsOnly { version, .. } =
+                hydrated_from_value(id.clone(), &value, Projection::FlagsOnly).kind
+            else {
+                panic!("expected FlagsOnly");
+            };
+            let scope = CursorScope::FolderType {
+                folder: FolderId("inbox".into()),
+                ty: ObjectType::Email,
+            };
+            let entry = inventory_entry_from_value(&scope, &value).expect("entry");
+            assert_ne!(version, ServerVersion::Unavailable);
+            assert_eq!(version, entry.fingerprint.server_version);
+            assert!(
+                version
+                    .expected_etag(
+                        bifrost_types::Protocol::Graph,
+                        AccountOperation::UpdateFlags,
+                        false
+                    )
+                    .is_ok()
+            );
+        }
+
+        // An annotation the door refuses does not mask a usable change key,
+        // and with no usable validator at all the version is `Unavailable`.
+        let star = json!({"id":"m1", "isRead":true, "flag":{"flagStatus":"notFlagged"}, "categories":[], "@odata.etag":"*", "changeKey":"CK1"});
+        let HydratedObjectKind::FlagsOnly { version, .. } =
+            hydrated_from_value(id.clone(), &star, Projection::FlagsOnly).kind
+        else {
+            panic!("expected FlagsOnly");
+        };
+        assert_eq!(
+            version,
+            ServerVersion::etag(
+                bifrost_types::Protocol::Graph,
+                ObjectType::Email,
+                super::super::inventory::graph_change_key_etag("CK1").into_entity_tag(),
+            )
+        );
+        let bare_star = json!({"id":"m1", "isRead":true, "flag":{"flagStatus":"notFlagged"}, "categories":[], "@odata.etag":"*"});
+        let HydratedObjectKind::FlagsOnly { version, .. } =
+            hydrated_from_value(id, &bare_star, Projection::FlagsOnly).kind
+        else {
+            panic!("expected FlagsOnly");
+        };
+        assert_eq!(version, ServerVersion::Unavailable);
     }
 
     #[test]
@@ -1177,9 +1294,11 @@ mod tests {
         )
         .unwrap();
         match flags.kind {
-            HydratedObjectKind::FlagsOnly(flags) => {
+            HydratedObjectKind::FlagsOnly { flags, version } => {
                 assert!(flags.contains("\\seen"));
                 assert_eq!(flags.len(), 1);
+                // No caller-versioned door enforces a public-folder version.
+                assert_eq!(version, ServerVersion::Unavailable);
             }
             other => panic!("expected FlagsOnly, got {other:?}"),
         }
@@ -1200,7 +1319,7 @@ mod tests {
         let hydrated =
             hydrated_from_ews_item(id.clone(), &item, &folder, "c@x", Projection::FlagsOnly)
                 .unwrap();
-        let HydratedObjectKind::FlagsOnly(flags) = hydrated.kind else {
+        let HydratedObjectKind::FlagsOnly { flags, .. } = hydrated.kind else {
             panic!("expected FlagsOnly");
         };
         let expected: FlagSet = ["\\flagged", "category:Work", "category: Spaced "]
@@ -1310,10 +1429,18 @@ mod tests {
 
         // Fallback path: a value with no `id` cannot build an inventory
         // entry, so it degrades to `FlagsOnly` - still never `RawMime`.
-        let no_id = json!({ "parentFolderId": "inbox", "isRead": false });
+        // Its flags are read leniently, so even with a change key in the
+        // body it carries no version a caller-versioned write could trust.
+        let no_id = json!({ "parentFolderId": "inbox", "isRead": false, "changeKey": "CK1" });
         let hydrated =
             hydrated_from_value(ObjectId("missing".to_string()), &no_id, Projection::Headers);
-        assert!(matches!(hydrated.kind, HydratedObjectKind::FlagsOnly(_)));
+        assert!(matches!(
+            hydrated.kind,
+            HydratedObjectKind::FlagsOnly {
+                version: ServerVersion::Unavailable,
+                ..
+            }
+        ));
     }
 
     #[test]

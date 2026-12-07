@@ -467,7 +467,10 @@ fn success(id: &str, output_id: &str, flags: &[&str]) -> ItemOutcome<HydratedObj
         bifrost_types::ObjectId(id.into()),
         HydratedObject {
             id: ObjectId(output_id.into()),
-            kind: HydratedObjectKind::FlagsOnly(flags.iter().map(|s| (*s).to_owned()).collect()),
+            kind: HydratedObjectKind::FlagsOnly {
+                flags: flags.iter().map(|s| (*s).to_owned()).collect(),
+                version: bifrost_types::ServerVersion::Unavailable,
+            },
             blobs: Vec::new(),
         },
     ))

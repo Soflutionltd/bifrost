@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use bifrost_types::{
     AccountError, AccountOperation, AccountStream, BatchFailure, BatchUncertain, HydratedObject,
-    HydratedObjectKind, ItemOutcome, PageBoundary, Projection, SyncEvent,
+    HydratedObjectKind, ItemOutcome, PageBoundary, Projection, ServerVersion, SyncEvent,
 };
 
 use super::error::{
@@ -584,7 +584,21 @@ fn hydrate_planned(
                     "FETCH response lacked FLAGS".into(),
                 ))
             })?;
-            HydratedObjectKind::FlagsOnly(flags_set(flags))
+            // MODSEQ is requested only when the selected mailbox advertises
+            // one, and `FetchResponse::merge` folds FLAGS and MODSEQ as a
+            // pair, so a held MODSEQ is never newer than these FLAGS (it may
+            // be older after a FLAGS-only row, which can only surface as a
+            // conflict, never admit a write against unseen flags), as the
+            // Metadata fingerprint's is. Without one, or with MODSEQ 0 that
+            // the `UNCHANGEDSINCE` door refuses, `Unavailable`.
+            HydratedObjectKind::FlagsOnly {
+                flags: flags_set(flags),
+                version: fetch
+                    .mod_seq
+                    .map(crate::types::ModSeqValzer::get)
+                    .filter(|value| *value != 0)
+                    .map_or(ServerVersion::Unavailable, ServerVersion::ModSeq),
+            }
         }
         HydrationKind::Metadata => {
             HydratedObjectKind::Metadata(super::inventory::fetch_to_inventory_in(
@@ -1030,12 +1044,58 @@ mod tests {
         );
         assert!(object.blobs.is_empty());
         match object.kind {
-            HydratedObjectKind::FlagsOnly(flags) => {
+            HydratedObjectKind::FlagsOnly { flags, version } => {
                 assert!(flags.contains("\\seen"));
                 assert!(flags.contains("$important"));
+                assert_eq!(version, ServerVersion::Unavailable);
             }
             other => panic!("expected FlagsOnly, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn flags_only_hydration_carries_the_modseq_fetched_with_its_flags() {
+        let fetch = FetchResponse {
+            uid: Some(3),
+            flags: Some(vec![crate::types::Flag::Seen]),
+            mod_seq: Some(crate::types::ModSeqValzer::new(41).expect("valid protocol test value")),
+            ..Default::default()
+        };
+        let object = fetch_to_hydrated(
+            &folder(),
+            crate::types::UidValidity::new(9).expect("valid protocol test value"),
+            fetch,
+            Projection::FlagsOnly,
+            None,
+        )
+        .expect("uid present");
+        let HydratedObjectKind::FlagsOnly { version, .. } = object.kind else {
+            panic!("expected FlagsOnly, got {:?}", object.kind);
+        };
+        assert_eq!(version, ServerVersion::ModSeq(41));
+
+        let zero = FetchResponse {
+            uid: Some(3),
+            flags: Some(vec![crate::types::Flag::Seen]),
+            mod_seq: Some(crate::types::ModSeqValzer::new(0).expect("valid protocol test value")),
+            ..Default::default()
+        };
+        let object = fetch_to_hydrated(
+            &folder(),
+            crate::types::UidValidity::new(9).expect("valid protocol test value"),
+            zero,
+            Projection::FlagsOnly,
+            None,
+        )
+        .expect("uid present");
+        let HydratedObjectKind::FlagsOnly { version, .. } = object.kind else {
+            panic!("expected FlagsOnly, got {:?}", object.kind);
+        };
+        assert_eq!(
+            version,
+            ServerVersion::Unavailable,
+            "MODSEQ 0 guards nothing"
+        );
     }
 
     #[test]

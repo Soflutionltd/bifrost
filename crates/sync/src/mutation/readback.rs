@@ -229,7 +229,7 @@ pub(crate) async fn run_object_readback(
                                 match (&target, &success.output.kind) {
                                     (
                                         ReadbackTarget::Flags(op),
-                                        HydratedObjectKind::FlagsOnly(flags),
+                                        HydratedObjectKind::FlagsOnly { flags, .. },
                                     ) => match account.flag_target(&id, flags, op) {
                                         bifrost_types::FlagTargetState::Satisfied => {
                                             ObjectReadback::Satisfied

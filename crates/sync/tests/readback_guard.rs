@@ -241,7 +241,10 @@ impl Account for FlagsAccount {
                     let flags = table.get(&id).cloned().unwrap_or_default();
                     let hydrated = HydratedObject {
                         id: id.clone(),
-                        kind: HydratedObjectKind::FlagsOnly(flags),
+                        kind: HydratedObjectKind::FlagsOnly {
+                            flags,
+                            version: bifrost_types::ServerVersion::Unavailable,
+                        },
                         blobs: Vec::new(),
                     };
                     ItemOutcome::Succeeded(bifrost_types::BatchSuccess::new(id, hydrated))
@@ -2337,9 +2340,10 @@ impl ReassertAccount {
                     .filter_map(|id| {
                         let item = id.clone();
                         let kind = match observations.get(&id)? {
-                            Observation::Flags(flags) => {
-                                HydratedObjectKind::FlagsOnly(flags.clone())
-                            }
+                            Observation::Flags(flags) => HydratedObjectKind::FlagsOnly {
+                                flags: flags.clone(),
+                                version: bifrost_types::ServerVersion::Unavailable,
+                            },
                             Observation::Membership(memberships) => {
                                 HydratedObjectKind::Metadata(bifrost_types::InventoryEntry {
                                     id: id.clone(),

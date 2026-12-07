@@ -708,10 +708,14 @@ async fn hydrate_one(
             let message = client.get_message(&id.0, "minimal").await?;
             Ok(HydratedObject {
                 id,
-                kind: HydratedObjectKind::FlagsOnly(flags::flag_set_indexed(
-                    &message.label_ids,
-                    label_names,
-                )),
+                // Gmail has no caller-versioned flag door (its `historyId` is
+                // a sync snapshot, not a write precondition), so no version
+                // would be enforced: report `Unavailable` rather than a token
+                // that reads as a guard.
+                kind: HydratedObjectKind::FlagsOnly {
+                    flags: flags::flag_set_indexed(&message.label_ids, label_names),
+                    version: bifrost_types::ServerVersion::Unavailable,
+                },
                 blobs: Vec::new(),
             })
         }

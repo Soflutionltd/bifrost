@@ -1938,7 +1938,11 @@ handle or wakes a session (see the push section), so a `finalize` failure is
 raised while nothing is live.
 
 The `hydrated_from_value` projector maps `FlagsOnly`
--> canonical flag `HashSet`; `Metadata`/body-bearing -> `metadata_or_flags`.
+-> canonical flag `HashSet` plus the body's validator (`@odata.etag`, else the
+change key, minted as the Metadata fingerprint mints it), the `If-Match` a
+caller-versioned flag write takes; `Metadata`/body-bearing ->
+`metadata_or_flags`, whose lenient `FlagsOnly` fallback carries version
+`Unavailable` because its flags were never validated complete.
 Graph JSON is not assembled RFC822, so body-bearing projections degrade to
 `Metadata` (assembled bytes come from `open_raw_rfc822`).
 
@@ -2192,7 +2196,9 @@ EWS errors decide whether the folder is gone. Both
 arms land in one `Batch`, so the consumer still sees exactly one outcome per pulled id. `hydrated_from_ews_item` projects into the SAME
 `HydratedObject` shape the REST arm returns: `Metadata` (the identical
 inventory-entry projection) for the body-bearing projections, `FlagsOnly` for
-`FlagsOnly`, plus one blob handle per attachment descriptor. Body-bearing
+`FlagsOnly` (version `Unavailable`: the caller-versioned flag door refuses
+public items, so no token would be enforced), plus one blob handle per
+attachment descriptor. Body-bearing
 projections degrade to `Metadata` for the same reason the REST arm does -
 `RawMime` means assembled RFC822, and `GetItem` returns a parsed HTML body.
 

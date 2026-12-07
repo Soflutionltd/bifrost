@@ -2420,7 +2420,9 @@ no automatic token advance is allowed on the caller's behalf.
 
 The account declares flag and destroy desired-state reassertion safe on stable
 server ids. FlagsOnly hydration requires an explicit keywords property; its
-absence is a per-item Protocol MissingField failure. The generic flag judge
+absence is a per-item Protocol MissingField failure. A FlagsOnly success
+carries the same `Email/get` `StateAt` the Metadata arm stamps, so a flag
+refresh yields the `ifInState` for a caller-versioned flag write. The generic flag judge
 uses the same ASCII-case-insensitive keyword identity as writes.
 
 A server can re-add maintained keywords, such as attachment annotations,

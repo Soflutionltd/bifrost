@@ -2731,6 +2731,9 @@ Gate, version-kind and two-sided-patch refusals are per item; an invalid
 The account declares flag and destroy desired-state reassertion safe on its
 folder/UIDVALIDITY/UID identities. FlagsOnly and Metadata FETCH responses lacking FLAGS
 fail per item with Protocol MissingField after response fragments are merged.
+A FlagsOnly success carries the merged MODSEQ as `ServerVersion::ModSeq` (the
+`UNCHANGEDSINCE` guard for exactly those FLAGS, since the merge folds FLAGS
+and MODSEQ as a pair), or `Unavailable` on a mailbox without a MODSEQ.
 Inventory entry conversion likewise requires FLAGS and a nonzero UID,
 returning Protocol MissingField for omissions. In the streaming inventory walk
 a response for a known UID that lacks FLAGS fails only that message: no entry

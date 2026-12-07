@@ -578,6 +578,20 @@ the response, the item is a per-item `Failed(Protocol(MissingField |
 ParseFailed))`, never an empty set. A wire that legitimately omits an empty
 flag collection (Gmail's `labelIds`) reports the empty set it means.
 
+`HydratedObjectKind::FlagsOnly { flags, version }` also carries a
+`ServerVersion` read from the same response as `flags`, so a consumer
+refreshing flags before a caller-versioned flag write
+(`bulk_set_flags_if_version`) needs no `Metadata` read. `version` is a
+precondition for exactly the flags returned, or `Unavailable`: JMAP returns
+the `Email/get` `StateAt`; IMAP a `ModSeq` only when MODSEQ was fetched with
+the FLAGS (CONDSTORE mailbox); Graph REST the `@odata.etag` (else change-key)
+validator its Metadata fingerprint uses, and only for completely validated
+flags (the body-projection degrade arms carry `Unavailable`); Gmail and Graph
+EWS public folders `Unavailable`, since no caller-versioned flag door
+enforces their versions. A version is never reported beside flags it cannot
+be proven to guard, because an enterprise user's flag write admitted against
+a state they never saw is a silent lost update.
+
 Batch and streaming mutations use the same closed three-lane model:
 
 - succeeded;

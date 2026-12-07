@@ -349,7 +349,19 @@ pub enum Projection {
 pub enum HydratedObjectKind {
     /// `Projection::FlagsOnly`. Carries the canonical flag set as
     /// the protocol observes it (current state, not a mutation).
-    FlagsOnly(crate::FlagSet),
+    ///
+    /// `version` is a write precondition for exactly the `flags` returned,
+    /// read from the same server response, so a consumer refreshing flags
+    /// before a caller-versioned flag write
+    /// (`Account::bulk_set_flags_if_version`) needs no `Metadata` read.
+    /// A provider that cannot prove the version and the flags came together,
+    /// or whose flag door enforces no caller version, reports
+    /// `ServerVersion::Unavailable` rather than a token that would guard a
+    /// different state.
+    FlagsOnly {
+        flags: crate::FlagSet,
+        version: ServerVersion,
+    },
     /// `Projection::Metadata`. Same shape inventory uses, hydrated
     /// from a fresh fetch.
     Metadata(crate::events::InventoryEntry),
