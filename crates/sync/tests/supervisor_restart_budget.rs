@@ -53,8 +53,6 @@ impl AccountFactory for ParkedReopenFactory {
                     lifecycle_script,
                     contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );
@@ -180,8 +178,6 @@ impl AccountFactory for ExhaustingFactory {
                     lifecycle_script,
                     contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );

@@ -6,11 +6,10 @@ use crate::common;
 use bifrost_sync::{
     CheckpointStore, CheckpointTransition, DebtLedger, Error, InMemoryCheckpointStore,
 };
-use bifrost_types::Checkpoint;
 use bifrost_types::{
-    Account, AccountCapabilities, AccountError, AccountFactory, AccountFuture, AccountId, Batch,
-    CursorEstablishment, CursorScope, ErrorScope, Page, PageBoundary, PushCapability,
-    ScopeLifecycleEvent, SubscriptionHandle, SyncEvent,
+    Account, AccountCapabilities, AccountError, AccountFactory, AccountFuture, AccountId,
+    CursorEstablishment, CursorScope, ErrorScope, Page, PushCapability, ScopeLifecycleEvent,
+    SubscriptionHandle,
 };
 use bifrost_types::{BackfillCheckpoint, ChangeCursor};
 use common::{caps, cursor_for, unsupported};
@@ -228,14 +227,6 @@ pub(crate) struct HealAccount {
     /// parks until released, holding `detach` open inside its teardown
     /// window. `None` for every test that does not stage that window.
     pub(crate) close_gate: Arc<Mutex<Option<CloseGate>>>,
-    /// When `Some`, `changes_stream` emits an ENDLESS run of batches that
-    /// violate the boundary contract (`PageBoundary::Partial` carrying a
-    /// checkpoint), counting each one it hands out. Endless is the point:
-    /// a driver that merely logs the violation and re-polls would consume
-    /// them without bound, so the count is the spin detector.
-    pub(crate) bad_boundary_batches: Option<Arc<AtomicUsize>>,
-    /// Emit ONE well-formed `Final` batch carrying a change checkpoint.
-    pub(crate) live_checkpoint_batch: bool,
 }
 
 /// Which page shape the stub's `contacts_list` returns.
@@ -341,8 +332,6 @@ impl AccountFactory for HealFactory {
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
                     contacts_page,
                     close_gate: Arc::clone(&close_gate),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );
@@ -409,8 +398,6 @@ impl AccountFactory for RotatingFactory {
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
                     contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );
@@ -428,33 +415,6 @@ impl HealAccount {
             |scope| CursorEstablishment::Ready(cursor_for(scope, b"freshly-established"));
         stub.push_lane_specs = common::StubAccount::registration_lanes();
         let config = Arc::new(self);
-        let config_for_hook = Arc::clone(&config);
-        stub.lanes.changes.changes_stream = Some(Arc::new(move |cursor| {
-            let config = &config_for_hook;
-            if config.live_checkpoint_batch {
-                let items = vec![SyncEvent::Batch(Batch {
-                    items: Vec::new(),
-                    page_boundary: PageBoundary::Final,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: Some(Checkpoint::Change(cursor)),
-                })];
-                return Box::pin(stream::iter(items));
-            }
-            let Some(counter) = config.bad_boundary_batches.clone() else {
-                return Box::pin(stream::empty());
-            };
-            Box::pin(stream::repeat_with(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                SyncEvent::Batch(Batch {
-                    items: Vec::new(),
-                    page_boundary: PageBoundary::Partial,
-                    server_latency: std::time::Duration::ZERO,
-                    bytes_in: 0,
-                    checkpoint: Some(Checkpoint::Change(cursor.clone())),
-                })
-            }))
-        }));
         let config_for_hook = Arc::clone(&config);
         stub.lanes.lifecycle.scope_lifecycle_stream = Some(Arc::new(move || {
             let config = &config_for_hook;

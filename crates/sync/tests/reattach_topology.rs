@@ -226,8 +226,6 @@ impl AccountFactory for GatingFactory {
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
                     contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );
@@ -337,8 +335,6 @@ impl AccountFactory for SkippingFactory {
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
                     contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
-                    bad_boundary_batches: None,
-                    live_checkpoint_batch: false,
                 }
                 .into_stub(),
             );
