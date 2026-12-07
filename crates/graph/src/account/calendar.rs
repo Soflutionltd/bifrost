@@ -1430,10 +1430,12 @@ fn patch_recurrence(
     // The rule the consumer read, sent back with no start: the series stays
     // as Graph holds it (see `rrule_echoes`). Decided before the rule is
     // compiled, since Graph may hold a series in a shape this writer would
-    // refuse to produce.
+    // refuse to produce. A timed `UNTIL` is judged against the same anchor a
+    // replacement would be compiled on.
+    let stored_anchor = series.start_anchor();
     if start.is_none()
         && let Some(stored) = series.recurrence
-        && rrule_echoes(rrule, stored)
+        && rrule_echoes(rrule, stored, stored_anchor.as_ref())
     {
         return Ok(None);
     }
@@ -1443,7 +1445,7 @@ fn patch_recurrence(
             RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
         }
         (Some(start), None) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
-        (None, Some(_)) => series.start_anchor().ok_or_else(|| {
+        (None, Some(_)) => stored_anchor.ok_or_else(|| {
             unsupported_error(
                 operation,
                 "Graph recurrence replacement needs the event's start date in the series' time \

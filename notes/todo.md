@@ -566,12 +566,19 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **A replayed timed `UNTIL` never echoes a stored Graph series.** Graph
-  stores a series end as a date, so a rule read back carries a date-only
-  `UNTIL` (written `UNTIL=20260430T090000Z`, read back `UNTIL=20260429`), and
-  `rrule_echoes` (`crates/graph/src/calendar/recurrence.rs`) compares the
-  written timed form against it, so a client re-sending the rule it wrote
-  recompiles the series. Affects every rule. (GRAPHRRULE spar lateral.)
+- **The Graph RRULE read projection drops fields that decide which dates
+  occur.** `rrule_from_graph` (`crates/graph/src/calendar/recurrence.rs`)
+  emits no `BYSETPOS` for a relative pattern whose `index` is absent (Graph
+  reads it as `first`, so a first-Monday series reads back as every Monday),
+  and matches weekday names, `index` and `firstDayOfWeek` case-sensitively
+  through `graph_day_to_rrule` / `graph_index_to_setpos`, so `"Sunday"` or
+  `"First"` is silently dropped while `pattern_may_admit` reads them
+  case-insensitively. A missing `dayOfMonth` / yearly `month` and a zero
+  `interval` are dropped too. Consumers see a different series than Graph
+  holds, and the date-only echo then accepts that wrong rule as the stored
+  one. The timed-UNTIL echo already declines these shapes
+  (`projection_is_faithful`); the read side itself is unfixed. (GRAPHUNTIL
+  spar lateral.)
 
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")

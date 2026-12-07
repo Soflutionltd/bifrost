@@ -442,7 +442,24 @@ impl RecurrenceAnchor {
 /// with `INTERVAL=1` and `WKST=MO` read as the RFC 5545 defaults they are,
 /// numbers by value and `BYDAY` as a set. A rule naming a part twice is never
 /// an echo.
-pub(crate) fn rrule_echoes(requested: &str, stored: &GraphRecurrence) -> bool {
+///
+/// Graph keeps a series end as a date, so the rule read back carries a DATE
+/// `UNTIL` where the consumer may have written a timed one. A timed `UNTIL`
+/// echoes the stored end when the write path's own cutoff rule
+/// (`timed_until_end`), judged against `anchor` (the fetched event start, the
+/// anchor a replacement would use) and the stored pattern, lands on exactly
+/// the stored end date: the client re-sending the rule it wrote gets its
+/// series untouched, as an Outlook user re-saving a meeting expects. Without
+/// an anchor, or where the cutoff is undeterminable, the timed form is no
+/// echo and the rule is compiled as a replacement. It is also no echo where
+/// the read projection dropped a stored field that decides which dates
+/// occur (see `projection_is_faithful`), since the cutoff would then be
+/// judged against a different series than the one the request names.
+pub(crate) fn rrule_echoes(
+    requested: &str,
+    stored: &GraphRecurrence,
+    anchor: Option<&RecurrenceAnchor>,
+) -> bool {
     fn parts(rule: &str) -> Option<std::collections::BTreeMap<String, String>> {
         let mut out = std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -505,8 +522,88 @@ pub(crate) fn rrule_echoes(requested: &str, stored: &GraphRecurrence) -> bool {
                     }
                 }
             }
+            if let (Some(until), Some(stored_until)) =
+                (requested.get("UNTIL"), projected.get("UNTIL"))
+                && until.contains('T')
+                && timed_until_echoes(until, stored, anchor)
+            {
+                requested.insert("UNTIL".to_string(), stored_until.clone());
+            }
             requested == projected
         }
+        _ => false,
+    }
+}
+
+/// Whether the timed `until` lands, under the write path's cutoff rule, on
+/// the stored series' end date.
+fn timed_until_echoes(
+    until: &str,
+    stored: &GraphRecurrence,
+    anchor: Option<&RecurrenceAnchor>,
+) -> bool {
+    let (Some(anchor), Some(pattern), Some(range)) =
+        (anchor, stored.pattern.as_ref(), stored.range.as_ref())
+    else {
+        return false;
+    };
+    if range.kind.as_deref() != Some("endDate") || !projection_is_faithful(pattern) {
+        return false;
+    }
+    let Some(stored_end) = range.end_date.as_deref().and_then(parse_start_date) else {
+        return false;
+    };
+    let Ok(until) = until.parse::<bifrost_types::calendar::RecurrenceUntil>() else {
+        return false;
+    };
+    project_until(until)
+        .and_then(|until| timed_until_end(until, anchor, pattern))
+        .is_ok_and(|end| end == stored_end)
+}
+
+/// Whether `rrule_from_graph` kept every field of `pattern` that decides
+/// which dates occur. A field it drops (a weekday or index it does not
+/// recognise, an absent relative index Graph reads as `first`, a missing day
+/// or month, a zero interval, an unrecognised week start on a multi-week
+/// series) makes the projected rule name a different series than Graph
+/// holds, so a cutoff judged on the stored pattern says nothing about the
+/// rule the consumer sent.
+fn projection_is_faithful(pattern: &GraphRecurrencePattern) -> bool {
+    let days_ok = || {
+        pattern.days_of_week.as_ref().is_some_and(|days| {
+            !days.is_empty() && days.iter().all(|day| graph_day_to_rrule(day).is_some())
+        })
+    };
+    let index_ok = || {
+        pattern
+            .index
+            .as_deref()
+            .and_then(graph_index_to_setpos)
+            .is_some()
+    };
+    let day_ok = || {
+        pattern
+            .day_of_month
+            .is_some_and(|day| (1..=31).contains(&day))
+    };
+    let month_ok = || pattern.month.is_some_and(|month| (1..=12).contains(&month));
+    if pattern.interval == Some(0) {
+        return false;
+    }
+    match pattern.kind.as_deref() {
+        Some("daily") => true,
+        Some("weekly") => {
+            let week_start_ok = pattern.interval.is_none_or(|interval| interval <= 1)
+                || pattern
+                    .first_day_of_week
+                    .as_deref()
+                    .is_none_or(|day| graph_day_to_rrule(day).is_some());
+            days_ok() && week_start_ok
+        }
+        Some("absoluteMonthly") => day_ok(),
+        Some("absoluteYearly") => day_ok() && month_ok(),
+        Some("relativeMonthly") => days_ok() && index_ok(),
+        Some("relativeYearly") => days_ok() && index_ok() && month_ok(),
         _ => false,
     }
 }
@@ -1504,9 +1601,10 @@ mod tests {
         let stored = absolute("absoluteMonthly", None, 31);
         assert!(rrule_echoes(
             "FREQ=MONTHLY;BYMONTHDAY=31,30,29,28;BYSETPOS=-1",
-            &stored
+            &stored,
+            None
         ));
-        assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=31", &stored));
+        assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=31", &stored, None));
     }
 
     /// A lone `BYMONTHDAY=-1` is Graph's longest day of the month, written
@@ -1574,17 +1672,20 @@ mod tests {
         }
         assert!(rrule_echoes(
             "FREQ=MONTHLY;BYMONTHDAY=-1",
-            &absolute("absoluteMonthly", None, 31)
+            &absolute("absoluteMonthly", None, 31),
+            None
         ));
         assert!(rrule_echoes(
             "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=-1",
-            &absolute("absoluteYearly", Some(1), 31)
+            &absolute("absoluteYearly", Some(1), 31),
+            None
         ));
         // April 31st is April 30th under Exchange's clamp.
         for day in [30, 31] {
             assert!(rrule_echoes(
                 "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=-1",
-                &absolute("absoluteYearly", Some(4), day)
+                &absolute("absoluteYearly", Some(4), day),
+                None
             ));
         }
         for stored in [
@@ -1592,15 +1693,84 @@ mod tests {
             absolute("absoluteYearly", Some(2), 28),
             absolute("absoluteYearly", Some(4), 29),
         ] {
-            assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=-1", &stored));
+            assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=-1", &stored, None));
             assert!(!rrule_echoes(
                 "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1",
-                &stored
+                &stored,
+                None
             ));
         }
         assert!(!rrule_echoes(
             "FREQ=MONTHLY;BYMONTHDAY=-1;BYSETPOS=-1",
-            &absolute("absoluteMonthly", None, 31)
+            &absolute("absoluteMonthly", None, 31),
+            None
+        ));
+    }
+
+    /// A timed `UNTIL` echoes a stored end date exactly when the write
+    /// path's cutoff rule lands on it; not without an anchor, and not where
+    /// the projection drops a field deciding which dates occur.
+    #[test]
+    fn a_timed_until_echoes_the_stored_end_date() {
+        // Daily at 10:00 Oslo (08:00 UTC in April), ending 2026-04-29.
+        let mut stored = GraphRecurrence {
+            pattern: Some(pattern("daily")),
+            range: Some(GraphRecurrenceRange {
+                kind: Some("endDate".to_string()),
+                start_date: Some("2026-04-01".to_string()),
+                end_date: Some("2026-04-29".to_string()),
+                recurrence_time_zone: Some("Europe/Oslo".to_string()),
+                number_of_occurrences: None,
+            }),
+        };
+        let anchor = RecurrenceAnchor {
+            start: civil::date(2026, 4, 1),
+            zone: resolve_time_zone("Europe/Oslo"),
+            zone_name: Some("Europe/Oslo".to_string()),
+            clocks: vec![civil::time(10, 0, 0, 0)],
+        };
+        // 07:00 UTC on the 30th is before that day's 10:00 meeting.
+        for rule in [
+            "FREQ=DAILY;UNTIL=20260430T070000Z",
+            "FREQ=DAILY;UNTIL=20260430T090000",
+            "FREQ=DAILY;UNTIL=20260429T080000Z",
+            "FREQ=DAILY;UNTIL=20260429",
+        ] {
+            assert!(rrule_echoes(rule, &stored, Some(&anchor)), "{rule}");
+        }
+        for rule in [
+            // The 30th's meeting is admitted: a later end.
+            "FREQ=DAILY;UNTIL=20260430T080000Z",
+            // The 29th's meeting is cut: an earlier end.
+            "FREQ=DAILY;UNTIL=20260429T075959Z",
+            "FREQ=DAILY;UNTIL=20260430",
+        ] {
+            assert!(!rrule_echoes(rule, &stored, Some(&anchor)), "{rule}");
+        }
+        assert!(!rrule_echoes(
+            "FREQ=DAILY;UNTIL=20260430T070000Z",
+            &stored,
+            None
+        ));
+        // A relative pattern with no index is Graph's first Monday, which the
+        // projection reads as every Monday: no timed echo. The cutoff, on
+        // Wednesday the 29th, is on no date either pattern selects, so the
+        // cutoff rule alone would land on the stored end.
+        let mut relative = pattern("relativeMonthly");
+        relative.days_of_week = Some(vec!["monday".to_string()]);
+        relative.index = None;
+        stored.pattern = Some(relative.clone());
+        assert!(!rrule_echoes(
+            "FREQ=MONTHLY;BYDAY=MO;UNTIL=20260429T080000Z",
+            &stored,
+            Some(&anchor)
+        ));
+        relative.index = Some("first".to_string());
+        stored.pattern = Some(relative);
+        assert!(rrule_echoes(
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;UNTIL=20260429T080000Z",
+            &stored,
+            Some(&anchor)
         ));
     }
 

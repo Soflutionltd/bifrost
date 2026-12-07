@@ -615,7 +615,17 @@ are, no part named twice, and a lone `BYMONTHDAY=-1` as any stored absolute
 day that lands on the last day of every month it visits), it is an echo: the PATCH leaves `recurrence` out and
 Graph keeps the series as it holds it, range start and interval phase included,
 so an Outlook user editing a series' title never has its schedule rewritten or
-refused. Any other rule replaces the series and is anchored on the fetched
+refused. Graph keeps the end as a date, so the rule read back carries a DATE
+`UNTIL` where the client may have written a timed one; a timed `UNTIL` matches
+the stored end when the cutoff rule below, judged against the fetched event
+start (the anchor a replacement would use) and the stored pattern, lands on
+exactly the stored end date, so a client re-sending the rule it wrote keeps
+its series. It is not an echo where that start cannot be dated or the cutoff
+is undeterminable, nor where the read projection dropped a stored field that
+decides which dates occur (an absent or unrecognised relative `index`, an
+empty or unrecognised weekday list, a missing day or month, a zero interval,
+an unrecognised week start on a multi-week series), since the cutoff would
+then be judged on a different series than the rule names. Any other rule replaces the series and is anchored on the fetched
 event's start, the rule's DTSTART, dated in the series zone and decoded under
 the event's fetched all-day mode; never on the stored range start, which Graph
 may hold earlier than the event start, where Graph would then add meetings the
