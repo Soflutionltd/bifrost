@@ -37,8 +37,6 @@ use bifrost_types::{
     Account, AccountError, AccountId, ChangeCursor, Checkpoint, CursorScope, ScopeLifecycle,
 };
 use futures::stream::StreamExt;
-#[cfg(test)]
-use tokio::sync::broadcast;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;

@@ -43,8 +43,7 @@ impl Harness {
             bandwidth,
             Arc::clone(&coverage),
         );
-        let (broadcast, _) = tokio::sync::broadcast::channel(64);
-        let delivery = Arc::new(ChangeDelivery::new(broadcast));
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(64));
         let cursors = Arc::new(CursorRegistry::new());
         cursors.put(cursor_for(&CursorScope::Account, b"done"));
         Self {
@@ -93,12 +92,8 @@ fn restarts(outcome: &ChangesEvent) -> bool {
 #[tokio::test]
 async fn a_quiet_drive_restarts_its_scope_when_the_window_is_voided() {
     let h = Harness::new();
-    let departing = h
-        .delivery
-        .subscribe(Some(h.control.clone()), Arc::clone(&h.coverage));
-    let mut staying = h
-        .delivery
-        .subscribe(Some(h.control.clone()), Arc::clone(&h.coverage));
+    let departing = h.delivery.subscribe(h.control.clone());
+    let mut staying = h.delivery.subscribe(h.control.clone());
     h.coverage.open_establishment(&CursorScope::Account);
 
     let opened = Arc::new(tokio::sync::Notify::new());
@@ -140,9 +135,7 @@ async fn a_quiet_drive_restarts_its_scope_when_the_window_is_voided() {
 #[tokio::test]
 async fn a_drive_starting_on_a_voided_window_restarts_without_polling() {
     let h = Harness::new();
-    let departing = h
-        .delivery
-        .subscribe(Some(h.control.clone()), Arc::clone(&h.coverage));
+    let departing = h.delivery.subscribe(h.control.clone());
     h.coverage.open_establishment(&CursorScope::Account);
     drop(departing);
     assert!(h.coverage.establishment_disturbed(&CursorScope::Account));
@@ -167,12 +160,8 @@ async fn a_drive_starting_on_a_voided_window_restarts_without_polling() {
 async fn another_scopes_disturbance_leaves_the_drive_running() {
     let h = Harness::new();
     let other = CursorScope::Folder(bifrost_types::FolderId("other".into()));
-    let departing = h
-        .delivery
-        .subscribe(Some(h.control.clone()), Arc::clone(&h.coverage));
-    let _staying = h
-        .delivery
-        .subscribe(Some(h.control.clone()), Arc::clone(&h.coverage));
+    let departing = h.delivery.subscribe(h.control.clone());
+    let _staying = h.delivery.subscribe(h.control.clone());
     h.coverage.open_establishment(&other);
 
     let opened = Arc::new(tokio::sync::Notify::new());

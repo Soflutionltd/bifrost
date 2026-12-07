@@ -992,7 +992,7 @@ mod tests {
         );
         let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(8));
         let _rx = delivery.observe();
-        let mut receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
+        let mut receiver = delivery.subscribe(control.clone());
         let publisher = crate::delivery::PagePublisher::new(
             Arc::clone(&delivery),
             control,

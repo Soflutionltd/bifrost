@@ -475,12 +475,26 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
     }
 }
 
+/// A numbered receiver holds its control weak: once every other owner is
+/// gone, an idle receiver does not keep the control (and its watches) alive.
+///
+/// Ablation: holding a strong `SyncControl` in the receiver keeps it alive.
+#[test]
+fn an_idle_numbered_receiver_does_not_keep_its_control_alive() {
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(4));
+    let control = lag_test_control();
+    let weak = control.downgrade();
+    let receiver = delivery.subscribe(control);
+    assert!(receiver.subscription.is_some());
+    assert!(weak.upgrade().is_none());
+}
+
 #[tokio::test]
 async fn numbered_subscribers_cannot_split_between_coverage_ledgers() {
     let h = delivery_harness(4);
     let _first = h.subscribe();
     let other = Arc::new(crate::cursor::PendingCoverage::new());
-    let mut second = h.delivery.subscribe(None, other);
+    let mut second = h.delivery.subscribe(lag_test_control_over(other));
     assert!(matches!(
         second.recv().await,
         Err(broadcast::error::RecvError::Closed)
@@ -488,39 +502,6 @@ async fn numbered_subscribers_cannot_split_between_coverage_ledgers() {
     assert!(second.subscription.is_none());
     assert!(second.coverage.is_none());
     assert!(h.delivery.has_numbered_subscriber());
-}
-
-/// A numbered subscription whose control publishes to ledger A but names
-/// ledger B is refused on an open, unbound gate, and the refusal binds
-/// nothing: the same gate still accepts A's matched pair, and B is still free
-/// for a second gate. Accepting the pair let the receiver's departure affect A
-/// while its receipts and departure ran on B.
-///
-/// Ablation: dropping the control check numbers the first receiver (and binds
-/// gate and B to each other, so the later matched subscriptions are refused);
-/// moving it after `bind_delivery` refuses the first but fails the follow-ups.
-#[tokio::test]
-async fn a_control_over_another_ledger_is_refused_before_binding() {
-    let a = Arc::new(crate::cursor::PendingCoverage::new());
-    let b = Arc::new(crate::cursor::PendingCoverage::new());
-    let control_a = lag_test_control_over(Arc::clone(&a));
-    let gate = Arc::new(ChangeDelivery::with_ring_capacity(4));
-
-    let mut refused = gate.subscribe(Some(control_a.clone()), Arc::clone(&b));
-    assert!(refused.subscription.is_none());
-    assert!(refused.control.is_none());
-    assert!(refused.coverage.is_none());
-    assert!(matches!(
-        refused.recv().await,
-        Err(broadcast::error::RecvError::Closed)
-    ));
-    assert!(!gate.has_numbered_subscriber());
-
-    let matched = gate.subscribe(Some(control_a), Arc::clone(&a));
-    assert!(matched.subscription.is_some());
-
-    let other_gate = Arc::new(ChangeDelivery::with_ring_capacity(4));
-    assert!(other_gate.subscribe(None, b).subscription.is_some());
 }
 
 /// A publisher on ledger A handed a gate whose numbered receivers belong to
@@ -535,9 +516,7 @@ fn page_marker_inventory_and_backfill_doors_refuse_a_gate_bound_to_another_ledge
     let h = delivery_harness(8);
     let foreign = Arc::new(crate::cursor::PendingCoverage::new());
     let foreign_control = lag_test_control_over(Arc::clone(&foreign));
-    let mut receiver = h
-        .delivery
-        .subscribe(Some(foreign_control.clone()), Arc::clone(&foreign));
+    let mut receiver = h.delivery.subscribe(foreign_control.clone());
     assert!(receiver.subscription.is_some(), "B binds the gate");
     let (writer_tx, writer_rx) = mpsc::channel(4);
     drop(writer_rx);
@@ -776,7 +755,11 @@ fn a_second_gate_on_a_delivering_ledger_refuses_before_superseding() {
     assert!(receiver.try_recv().expect("H's page").publication.is_some());
 
     let other = Arc::new(crate::cursor::PendingCoverage::new());
-    assert!(g.subscribe(None, other).subscription.is_some());
+    assert!(
+        g.subscribe(lag_test_control_over(other))
+            .subscription
+            .is_some()
+    );
 }
 
 /// The pairing is claimed by the producer, whether or not delivery is open:
@@ -813,12 +796,7 @@ fn a_closed_unbound_gate_claims_the_ledger_it_publishes_on() {
     );
 
     let second = Arc::new(ChangeDelivery::with_ring_capacity(4));
-    assert!(
-        second
-            .subscribe(None, Arc::clone(&h.coverage))
-            .subscription
-            .is_none()
-    );
+    assert!(second.subscribe(h.control.clone()).subscription.is_none());
 }
 
 /// The raw backfill door also refuses a token the supplied ledger did not
@@ -947,8 +925,7 @@ impl Delivery {
     }
 
     fn subscribe(&self) -> ChangesReceiver {
-        self.delivery
-            .subscribe(Some(self.control.clone()), Arc::clone(&self.coverage))
+        self.delivery.subscribe(self.control.clone())
     }
 }
 
@@ -1630,12 +1607,13 @@ fn a_superseded_change_inventory_page_is_still_sent() {
 async fn numbered_queue_fanout_follows_the_slowest_reader() {
     let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
-    let mut fast = delivery.subscribe(None, Arc::clone(&coverage));
+    let control = lag_test_control_over(Arc::clone(&coverage));
+    let mut fast = delivery.subscribe(control.clone());
     let mut observer = delivery.observe();
     let reservation = delivery.reserve().await.expect("empty queue");
     // Eligibility is decided at commit, including a subscriber that joined
     // after capacity was acquired.
-    let mut slow = delivery.subscribe(None, coverage);
+    let mut slow = delivery.subscribe(control.clone());
     let page = MultiplexerEvent::unacked(EventScope::Account, Arc::new(SyncEvent::Done(None)));
     assert_eq!(
         reservation.admit(|admission| admission.publish_acknowledgeable(page.clone())),
@@ -1681,7 +1659,8 @@ async fn numbered_queue_keeps_a_lead_and_done_in_one_slot() {
 
     let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
-    let mut reader = delivery.subscribe(None, Arc::clone(&coverage));
+    let control = lag_test_control_over(Arc::clone(&coverage));
+    let mut reader = delivery.subscribe(control.clone());
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
     let generation = bifrost_types::IdentityGeneration(vec![1]);
     let lead = crate::cursor::lineage::announcement(&scope, &generation).expect("folder lineage");
@@ -1744,7 +1723,8 @@ async fn a_termination_reaches_a_numbered_reader_whose_advisory_allowance_is_spe
     };
     let delivery = Arc::new(ChangeDelivery::with_capacities(1, 1));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
-    let mut reader = delivery.subscribe(None, coverage);
+    let control = lag_test_control_over(Arc::clone(&coverage));
+    let mut reader = delivery.subscribe(control.clone());
     // One unread warning spends the whole advisory allowance.
     delivery.publish_warning(
         EventScope::Account,
@@ -1814,13 +1794,14 @@ async fn send_live(
 async fn a_live_batch_lost_with_its_departing_receiver_raises_a_delivery_gap() {
     let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let control = lag_test_control_over(Arc::clone(&coverage));
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
-    let departing = delivery.subscribe(None, Arc::clone(&coverage));
+    let departing = delivery.subscribe(control.clone());
     assert_eq!(
         send_live(&delivery, &coverage, &scope).await,
         FencedSend::Sent(true)
     );
-    let _successor = delivery.subscribe(None, Arc::clone(&coverage));
+    let _successor = delivery.subscribe(control.clone());
     assert!(coverage.delivery_gap(&scope).is_none());
     drop(departing);
     assert!(
@@ -1834,9 +1815,10 @@ async fn a_live_batch_lost_with_its_departing_receiver_raises_a_delivery_gap() {
 async fn a_departure_leaving_an_eligible_reader_raises_no_delivery_gap() {
     let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let control = lag_test_control_over(Arc::clone(&coverage));
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
-    let departing = delivery.subscribe(None, Arc::clone(&coverage));
-    let _overlapping = delivery.subscribe(None, Arc::clone(&coverage));
+    let departing = delivery.subscribe(control.clone());
+    let _overlapping = delivery.subscribe(control.clone());
     send_live(&delivery, &coverage, &scope).await;
     drop(departing);
     assert!(coverage.delivery_gap(&scope).is_none());
@@ -1848,8 +1830,9 @@ async fn a_departure_leaving_an_eligible_reader_raises_no_delivery_gap() {
 async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
     let delivery = Arc::new(ChangeDelivery::with_capacities(8, 8));
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let control = lag_test_control_over(Arc::clone(&coverage));
     let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
-    drop(delivery.subscribe(None, Arc::clone(&coverage)));
+    drop(delivery.subscribe(control.clone()));
     assert_eq!(
         send_live(&delivery, &coverage, &scope).await,
         FencedSend::Sent(false)
@@ -1857,7 +1840,7 @@ async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
     assert!(coverage.delivery_gap(&scope).is_some());
 
     let other = CursorScope::Folder(bifrost_types::FolderId("other".into()));
-    let departing = delivery.subscribe(None, Arc::clone(&coverage));
+    let departing = delivery.subscribe(control.clone());
     send_live(&delivery, &coverage, &other).await;
     delivery.begin_teardown(&coverage);
     drop(departing);

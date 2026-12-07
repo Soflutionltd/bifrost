@@ -44,6 +44,21 @@ pub struct SyncControl {
     admitted: bool,
 }
 
+/// A non-owning [`SyncControl`] handle; see [`SyncControl::downgrade`].
+#[derive(Clone)]
+pub(crate) struct WeakSyncControl(std::sync::Weak<SyncControlInner>);
+
+impl WeakSyncControl {
+    /// The control, if any owner still holds it. The handle is never an
+    /// admitted one.
+    pub(crate) fn upgrade(&self) -> Option<SyncControl> {
+        self.0.upgrade().map(|inner| SyncControl {
+            inner,
+            admitted: false,
+        })
+    }
+}
+
 /// Control-boundary observation order, independent of coverage proof order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CheckpointGeneration(u64);
@@ -241,6 +256,15 @@ impl SyncControl {
             self.lane_retirements()
                 .start_ingress(&store, &self.inner.account, op, scopes, lanes);
         }
+    }
+
+    /// A handle that does not keep this control alive. A numbered change
+    /// receiver holds one, so an idle receiver kept by a standalone caller
+    /// cannot hold the control's watches open after every real owner is gone;
+    /// a live `pause` or `checkpoint_now` waiter keeps the control alive
+    /// itself, so the departure wake still reaches it.
+    pub(crate) fn downgrade(&self) -> WeakSyncControl {
+        WeakSyncControl(Arc::downgrade(&self.inner))
     }
 
     pub(crate) fn publication_ledger(&self) -> Arc<crate::cursor::PendingCoverage> {

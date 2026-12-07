@@ -15,7 +15,7 @@ use bifrost_types::{Account, Batch, Checkpoint, CursorScope, PageBoundary, SyncE
 use crate::cancel::{Boundary, BoundaryRequest, BoundaryView};
 use crate::control::SyncControl;
 use crate::cursor::CursorRegistry;
-use crate::delivery::ChangeDelivery;
+use crate::delivery::{ChangeDelivery, ChangesReceiver};
 use crate::error::Error;
 use crate::multiplexer::ChangesEvent;
 use crate::test_common::{StubAccount, cursor_for};
@@ -31,7 +31,7 @@ struct Harness {
     control: SyncControl,
     cursors: Arc<CursorRegistry>,
     delivery: Arc<ChangeDelivery>,
-    rx: Option<tokio::sync::broadcast::Receiver<crate::MultiplexerEvent>>,
+    rx: Option<ChangesReceiver>,
     _watches: (
         tokio::sync::watch::Receiver<bifrost_types::Priority>,
         tokio::sync::watch::Receiver<Option<bifrost_types::BandwidthCap>>,
@@ -49,7 +49,8 @@ impl Harness {
             priority,
             bandwidth,
         );
-        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(16));
+        let rx = delivery.observe();
         let cursors = Arc::new(CursorRegistry::new());
         cursors.put(cursor_for(&CursorScope::Account, b"live"));
         Self {
@@ -57,13 +58,13 @@ impl Harness {
             boundary,
             control,
             cursors,
-            delivery: Arc::new(ChangeDelivery::new(tx)),
+            delivery,
             rx: Some(rx),
             _watches: (p, b),
         }
     }
 
-    fn rx(&mut self) -> &mut tokio::sync::broadcast::Receiver<crate::MultiplexerEvent> {
+    fn rx(&mut self) -> &mut ChangesReceiver {
         self.rx.as_mut().expect("receiver kept")
     }
 
@@ -333,11 +334,9 @@ async fn a_published_change_checkpoint_always_carries_its_publication_id() {
         })]
     }));
     let h = Harness::new(account);
-    // Read from a numbered receiver: observer ring copies (the raw broadcast
-    // receiver included) never carry a token.
-    let mut numbered = h
-        .delivery
-        .subscribe(Some(h.control.clone()), h.control.publication_ledger());
+    // Read from a numbered receiver: observer ring copies (the harness's
+    // observer included) never carry a token.
+    let mut numbered = h.delivery.subscribe(h.control.clone());
     h.drive().await.expect("the stub stream completes cleanly");
     let published = numbered.try_recv().expect("a batch reached subscribers");
     assert!(published.checkpoint.is_some());
@@ -363,7 +362,7 @@ async fn a_termination_nobody_received_still_reaches_recovery() {
         )]
     }));
     let mut h = Harness::new(account);
-    // No receiver at all: the raw broadcast receiver is dropped before the
+    // No receiver at all: the harness's observer is dropped before the
     // drive runs.
     h.rx = None;
     let outcome = h.drive().await.expect("drive");
@@ -391,7 +390,7 @@ async fn certified_frontier_requires_numbered_terminal_delivery() {
         ChangesEvent::Done
     ));
 
-    let mut numbered = h.delivery.subscribe(None, h.control.publication_ledger());
+    let mut numbered = h.delivery.subscribe(h.control.clone());
     assert!(matches!(
         h.drive().await.expect("drive"),
         ChangesEvent::CaughtUp(certified) if certified == frontier

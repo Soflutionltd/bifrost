@@ -2482,9 +2482,12 @@ fn repair_delivery(
     Arc<crate::delivery::ChangeDelivery>,
     crate::delivery::ChangesReceiver,
 ) {
-    let (changes_tx, _sentinel) = tokio::sync::broadcast::channel(64);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
-    let consumer = delivery.subscribe(None, Arc::clone(coverage));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(64));
+    // No boundary waiter here, so a control over the writer's ledger is all
+    // the subscription needs.
+    let consumer = delivery.subscribe(crate::delivery::tests::lag_test_control_over(Arc::clone(
+        coverage,
+    )));
     (delivery, consumer)
 }
 

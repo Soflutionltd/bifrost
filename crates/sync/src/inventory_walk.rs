@@ -435,8 +435,8 @@ mod tests {
             repair: Vec::new(),
         });
         let mixed = InventoryCoverageReport::degraded(report.domain.clone(), obligations);
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
-        let delivery = crate::delivery::ChangeDelivery::new(tx);
+        let delivery = crate::delivery::ChangeDelivery::with_ring_capacity(4);
+        let mut rx = delivery.observe();
         let mut walk = InventoryWalk::default();
         // A barrier-only waiver must not consume the first-loss warning.
         walk.warn_coverage(

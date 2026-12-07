@@ -13,13 +13,14 @@ use std::sync::Arc;
 use super::{WriterHandle, WriterRequest};
 use crate::MultiplexerEvent;
 use crate::cursor::{DebtLedger, PendingCoverage};
+use crate::delivery::tests::lag_test_control_over;
 use crate::repair::run_repair_pass_observed;
 use bifrost_types::{
     AccountErrorBuilder, CoverageDomain, CursorScope, DiagnosticText, FolderId,
     InventoryCoverageReport, InventoryEntry, InventoryObligation, InventoryRepairEvent,
     InventoryRepairOutcome, ObjectId, ObligationKey, PrimaryCause, RequestCause, SyncEvent,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use common::StubAccount;
 
@@ -86,12 +87,12 @@ async fn recovered_ids_are_published_under_their_own_scope() {
     };
 
     let coverage = Arc::new(PendingCoverage::new());
-    let (changes_tx, mut sentinel) = broadcast::channel::<MultiplexerEvent>(16);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let mut sentinel = delivery.observe();
     // A publication only counts as delivered once a NUMBERED receiver - one
     // handed out by the delivery gate, as `account_changes_stream` does - has
     // taken it; the slot's sentinel and any observer do not count.
-    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+    let mut consumer = delivery.subscribe(lag_test_control_over(Arc::clone(&coverage)));
 
     let (writer_tx, mut writer_rx) = mpsc::channel::<WriterRequest>(16);
     let writer_coverage = Arc::clone(&coverage);
@@ -223,9 +224,9 @@ async fn an_outcome_refused_before_publication_publishes_nothing() {
     let planned = ledger.entry(&key).expect("owed").observations()[0].repair_binding();
 
     let coverage = Arc::new(PendingCoverage::new());
-    let (changes_tx, _sentinel) = broadcast::channel::<MultiplexerEvent>(16);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
-    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let _sentinel = delivery.observe();
+    let mut consumer = delivery.subscribe(lag_test_control_over(Arc::clone(&coverage)));
 
     let (writer_tx, mut writer_rx) = mpsc::channel::<WriterRequest>(16);
     let writer = tokio::spawn(async move {
@@ -285,9 +286,9 @@ async fn an_outcome_refused_before_publication_publishes_nothing() {
 async fn a_repair_publication_is_refused_by_a_gate_bound_to_another_ledger() {
     let gate_ledger = Arc::new(PendingCoverage::new());
     let writer_ledger = PendingCoverage::new();
-    let (changes_tx, _sentinel) = broadcast::channel::<MultiplexerEvent>(16);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(changes_tx));
-    let mut consumer = delivery.subscribe(None, Arc::clone(&gate_ledger));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let _sentinel = delivery.observe();
+    let mut consumer = delivery.subscribe(lag_test_control_over(Arc::clone(&gate_ledger)));
 
     let refused = delivery
         .try_reserve()
@@ -363,14 +364,11 @@ async fn a_repair_waiting_for_delivery_does_not_hold_the_writer() {
     let (writer, writer_task) = WriterHandle::spawn(
         account_id.clone(),
         Arc::new(crate::InMemoryCheckpointStore::default()),
-        control,
+        control.clone(),
         1,
     );
-    let (changes_tx, _) = broadcast::channel(1);
-    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_numbered_capacity(
-        changes_tx, 1,
-    ));
-    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_capacities(1, 1));
+    let mut consumer = delivery.subscribe(control);
     assert!(delivery.publish_acknowledgeable(MultiplexerEvent {
         scope: crate::EventScope::Cursor(scope("scope-a")),
         event: Arc::new(SyncEvent::Done(None)),

@@ -1115,7 +1115,7 @@ mod tests {
     fn guarded_fusion() -> (
         InventoryFusion,
         Arc<ChangeDelivery>,
-        tokio::sync::broadcast::Receiver<MultiplexerEvent>,
+        crate::delivery::ChangesReceiver,
         ControlViews,
     ) {
         let coverage = Arc::new(crate::cursor::PendingCoverage::new());
@@ -1129,8 +1129,11 @@ mod tests {
             bandwidth,
             Arc::clone(&coverage),
         );
-        let (tx, rx) = tokio::sync::broadcast::channel(16);
-        let delivery = Arc::new(ChangeDelivery::new(tx));
+        // The ring is far deeper than any test here publishes, so the
+        // observer's `try_recv` loops never meet the `ChangeStreamLagged`
+        // warning an overflowed observer would read as an event.
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(16));
+        let rx = delivery.observe();
         let (writer_tx, writer_rx) = tokio::sync::mpsc::channel(4);
         drop(writer_rx);
         (
@@ -1201,11 +1204,11 @@ mod tests {
     #[tokio::test]
     async fn a_receiver_departing_mid_walk_voids_the_establishment() {
         let (fusion, delivery, _observer, _views) = guarded_fusion();
-        let coverage = Arc::clone(&fusion.publisher.coverage);
+        let control = fusion.publisher.control.clone();
         let departing = Arc::new(std::sync::Mutex::new(Some(
-            delivery.subscribe(None, Arc::clone(&coverage)),
+            delivery.subscribe(control.clone()),
         )));
-        let mut staying = delivery.subscribe(None, Arc::clone(&coverage));
+        let mut staying = delivery.subscribe(control);
         let leave = Arc::clone(&departing);
         let stream = Box::pin(
             futures::stream::iter(vec![(false, page(false, false)), (true, clean_done())]).map(
@@ -1294,7 +1297,7 @@ mod tests {
     #[tokio::test]
     async fn degraded_pages_warn_once_before_an_unannounced_end() {
         let (fusion, delivery, mut observer, _views) = guarded_fusion();
-        let _receiver = delivery.subscribe(None, Arc::clone(&fusion.publisher.coverage));
+        let _receiver = delivery.subscribe(fusion.publisher.control.clone());
         let outcome = fusion
             .run_stream(
                 CursorScope::Account,
@@ -1367,10 +1370,10 @@ mod tests {
     #[tokio::test]
     async fn a_fusion_done_under_a_moved_fence_is_neither_published_nor_installed() {
         let (fusion, _delivery, mut rx, _views) = guarded_fusion();
-        let _numbered = fusion.publisher.delivery.subscribe(
-            Some(fusion.publisher.control.clone()),
-            Arc::clone(fusion.publisher.coverage()),
-        );
+        let _numbered = fusion
+            .publisher
+            .delivery
+            .subscribe(fusion.publisher.control.clone());
         let coverage = Arc::clone(&fusion.publisher.coverage);
         let stream = futures::stream::unfold(0, move |n| {
             let coverage = Arc::clone(&coverage);
@@ -1613,8 +1616,8 @@ mod tests {
     fn resume_contract_failure_is_forwarded_as_a_scoped_termination() {
         let scope = CursorScope::Folder(bifrost_types::FolderId("resume".into()));
         let error = inventory_cursor_contract_error(scope.clone());
-        let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
-        let delivery = Arc::new(ChangeDelivery::new(sender));
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(2));
+        let mut receiver = delivery.observe();
 
         let FusionOutcome::Terminated(outcome_error) =
             forward_resume_contract_failure(&scope, error, &delivery)
@@ -1692,7 +1695,7 @@ mod tests {
         };
         let (mut fusion, delivery, mut observer, _views) = guarded_fusion();
         fusion.publisher.writer = crate::engine::writer::WriterHandle::new(tx);
-        let mut receiver = delivery.subscribe(None, Arc::clone(&fusion.publisher.coverage));
+        let mut receiver = delivery.subscribe(fusion.publisher.control.clone());
         let outcome = fusion
             .run_stream(
                 scope.clone(),
@@ -1809,8 +1812,8 @@ mod tests {
                     bifrost_types::PartitionEnd::Exhausted,
                 )),
             ]));
-        let (tx, mut changes_rx) = tokio::sync::broadcast::channel(8);
-        fusion.publisher.delivery = Arc::new(ChangeDelivery::new(tx));
+        fusion.publisher.delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let mut changes_rx = fusion.publisher.delivery.observe();
 
         fusion
             .run_stream(CursorScope::Account, stream)
@@ -1854,8 +1857,8 @@ mod tests {
                 bifrost_types::InventoryEvent::Batch(page),
                 bifrost_types::InventoryEvent::Done(completion),
             ]));
-        let (tx, mut changes_rx) = tokio::sync::broadcast::channel(8);
-        fusion.publisher.delivery = Arc::new(ChangeDelivery::new(tx));
+        fusion.publisher.delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let mut changes_rx = fusion.publisher.delivery.observe();
 
         fusion
             .run_stream(CursorScope::Account, stream)
@@ -1884,8 +1887,8 @@ mod tests {
         let mut fusion = fusion_with_writer(writer_tx);
         let stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent> =
             Box::pin(futures::stream::empty());
-        let (tx, mut changes_rx) = tokio::sync::broadcast::channel(8);
-        fusion.publisher.delivery = Arc::new(ChangeDelivery::new(tx));
+        fusion.publisher.delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let mut changes_rx = fusion.publisher.delivery.observe();
 
         let outcome = fusion
             .run_stream(CursorScope::Account, stream)
@@ -1925,8 +1928,8 @@ mod tests {
                     bifrost_types::PartitionEnd::Exhausted,
                 )),
             ]));
-        let (tx, mut changes_rx) = tokio::sync::broadcast::channel(8);
-        fusion.publisher.delivery = Arc::new(ChangeDelivery::new(tx));
+        fusion.publisher.delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let mut changes_rx = fusion.publisher.delivery.observe();
 
         let outcome = fusion.run_stream(CursorScope::Account, stream).await;
         assert!(

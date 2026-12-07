@@ -81,7 +81,8 @@ async fn a_lifecycle_termination_is_stamped_with_its_streams_incarnation() {
     let (bandwidth, _bandwidth) = watch::channel(None);
     let control =
         crate::control::SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
-    let (tx, _events) = broadcast::channel(8);
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+    let _events = delivery.observe();
     let (reopen_tx, mut reopen_rx) = reopen_channel(4);
     let (_generation, generation_rx) = watch::channel(GENERATION);
     let gate = crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
@@ -96,7 +97,7 @@ async fn a_lifecycle_termination_is_stamped_with_its_streams_incarnation() {
         cursors: Arc::new(CursorRegistry::new()),
         config: MultiplexerConfig::default(),
         boundary: view,
-        delivery: Arc::new(ChangeDelivery::new(tx)),
+        delivery,
         control,
         shutdown: shutdown.clone(),
         reopen_tx,

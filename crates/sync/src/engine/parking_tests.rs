@@ -102,8 +102,8 @@ impl Harness {
             bandwidth,
             Arc::<PendingCoverage>::clone(&coverage),
         );
-        let (changes_tx, _) = broadcast::channel(64);
-        let delivery = Arc::new(ChangeDelivery::new(changes_tx));
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(64));
+        let sentinel_rx = delivery.observe();
         let gate =
             crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
         gate.register(account_id.clone());
@@ -184,16 +184,13 @@ impl Harness {
             multiplexer: MultiplexerHandle {
                 cancel: CancellationToken::new(),
             },
-            _sentinel_rx: broadcast::channel(1).1,
+            _sentinel_rx: sentinel_rx,
             _account_control_sentinel: broadcast::channel(1).1,
             span: tracing::Span::none(),
             workers: Mutex::new(Vec::new()),
             registrations: Mutex::new(None),
         });
-        let receiver = Some(ctx.delivery.subscribe(
-            Some(ctx.control.clone()),
-            Arc::<PendingCoverage>::clone(&ctx.coverage),
-        ));
+        let receiver = Some(ctx.delivery.subscribe(ctx.control.clone()));
         let registry = Arc::new(BackfillRegistry::new());
         let task = tokio::spawn(run_backfill_orchestrator(
             Arc::clone(&ctx),
@@ -281,10 +278,7 @@ async fn parking_page_loss_restarts_without_completion() {
         h.ctx.coverage.undelivered_watermark(&scope()),
         crate::cursor::UndeliveredMark::for_test(1)
     );
-    h.receiver = Some(h.ctx.delivery.subscribe(
-        Some(h.ctx.control.clone()),
-        Arc::<PendingCoverage>::clone(&h.ctx.coverage),
-    ));
+    h.receiver = Some(h.ctx.delivery.subscribe(h.ctx.control.clone()));
     h.advance(60).await;
     assert_eq!(h.partitions().len(), 1, "the holed walk must be abandoned");
     assert_eq!(h.state(), Some(BackfillState::RestartingAfterLoss));
@@ -304,10 +298,7 @@ async fn parking_page_loss_restarts_without_completion() {
 async fn a_retry_whose_discard_was_stale_replans_without_walking() {
     let mut h = Harness::new().await;
     drop(h.receiver.take());
-    h.receiver = Some(h.ctx.delivery.subscribe(
-        Some(h.ctx.control.clone()),
-        Arc::<PendingCoverage>::clone(&h.ctx.coverage),
-    ));
+    h.receiver = Some(h.ctx.delivery.subscribe(h.ctx.control.clone()));
     h.discard_stale
         .store(true, std::sync::atomic::Ordering::SeqCst);
     h.advance(60).await;

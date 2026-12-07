@@ -83,11 +83,12 @@ pub(crate) struct AccountSlot {
     pub boundary: Boundary,
     pub shutdown: CancellationToken,
     pub control: SyncControl,
-    /// Sentinel receiver keeps `changes_tx` alive across periods with
-    /// no subscribers so new subscribers don't get a closed-channel
-    /// error.
+    /// Sentinel observer from `delivery.observe()`, taken at attach before
+    /// any producer can publish, so the observer ring has a receiver across
+    /// periods with no subscribers. Never read; unnumbered, so it certifies
+    /// nothing and no delivery decision counts it.
     #[allow(dead_code)]
-    pub _sentinel_rx: tokio::sync::broadcast::Receiver<crate::delivery::MultiplexerEvent>,
+    pub _sentinel_rx: crate::delivery::ChangesReceiver,
     /// Spawned workers paired with their abort handles. `detach`
     /// aborts each worker on timeout so tasks do not leak past the
     /// configured deadline.

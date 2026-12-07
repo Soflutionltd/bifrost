@@ -72,8 +72,8 @@ async fn fresh_bad_checkpoint_terminates_only_its_cursor_scope() {
     }));
     let cursors = Arc::new(CursorRegistry::new());
     cursors.put(cursor.clone());
-    let (tx, mut rx) = broadcast::channel(4);
-    let delivery = Arc::new(ChangeDelivery::new(tx));
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(4));
+    let mut rx = delivery.observe();
     let (boundary, view) = crate::cancel::Boundary::new();
     let (priority, _priority) = watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _bandwidth) = watch::channel(None);
@@ -270,7 +270,8 @@ async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
     let (bandwidth, _) = watch::channel(None);
     let account_id = AccountId("terminal".into());
     let control = SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
-    let (tx, _events) = broadcast::channel(4);
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(4));
+    let _events = delivery.observe();
     let scheduler = crate::scheduler::Scheduler::new(
         crate::types::SchedulerConfig::default(),
         crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default()),
@@ -281,7 +282,7 @@ async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
         Arc::clone(&cursors),
         MultiplexerConfig::default(),
         view,
-        Arc::new(ChangeDelivery::new(tx)),
+        delivery,
         control,
         CancellationToken::new(),
         cursors
@@ -478,13 +479,14 @@ fn a_stale_retirement_leaves_the_current_entry_alone() {
 
 fn replacement_test_mux(
     stub: crate::test_common::StubAccount,
-) -> (Multiplexer, broadcast::Receiver<MultiplexerEvent>) {
+) -> (Multiplexer, crate::delivery::ChangesReceiver) {
     let account_id = AccountId("replacement".into());
     let (boundary, view) = crate::cancel::Boundary::new();
     let (priority, _) = watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _) = watch::channel(None);
     let generation = crate::types::Incarnation::initial_generation();
-    let (tx, rx) = broadcast::channel(8);
+    let delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+    let rx = delivery.observe();
     let scheduler = crate::scheduler::Scheduler::new(
         crate::types::SchedulerConfig::default(),
         crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget {
@@ -504,7 +506,7 @@ fn replacement_test_mux(
             cursors: Arc::new(CursorRegistry::new()),
             config: MultiplexerConfig::default(),
             boundary: view,
-            delivery: Arc::new(ChangeDelivery::new(tx)),
+            delivery,
             control,
             shutdown: CancellationToken::new(),
             reopen_tx: reopen_channel(1).0,

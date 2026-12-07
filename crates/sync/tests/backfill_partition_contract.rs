@@ -292,7 +292,7 @@ async fn last_claim_proves(done: InventoryCompletion) -> bool {
         writer_tx,
         tokio_util::sync::CancellationToken::new(),
     );
-    let mut receiver = delivery.subscribe(Some(control), Arc::clone(publisher.coverage()));
+    let mut receiver = delivery.subscribe(control);
     let live = LiveSupersedes::new();
     BackfillRunner::run_partition(
         account.as_ref(),

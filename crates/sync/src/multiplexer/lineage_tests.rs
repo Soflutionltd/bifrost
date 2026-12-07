@@ -151,9 +151,8 @@ impl Harness {
             Arc::clone(&coverage),
             rx,
         ));
-        let (broadcast, _) = tokio::sync::broadcast::channel(64);
-        let delivery = Arc::new(ChangeDelivery::with_numbered_capacity(broadcast, capacity));
-        let receiver = delivery.subscribe(Some(control.clone()), Arc::clone(&coverage));
+        let delivery = Arc::new(ChangeDelivery::with_capacities(64, capacity));
+        let receiver = delivery.subscribe(control.clone());
         Self {
             account,
             fence,

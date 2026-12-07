@@ -4301,9 +4301,8 @@ mod tests {
     #[test]
     fn a_ledger_cannot_share_receiver_numbers_between_delivery_gates() {
         let ledger = super::PendingCoverage::new();
-        let (tx, _) = tokio::sync::broadcast::channel(1);
-        let first = std::sync::Arc::new(crate::delivery::ChangeDelivery::new(tx.clone()));
-        let second = std::sync::Arc::new(crate::delivery::ChangeDelivery::new(tx));
+        let first = std::sync::Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(1));
+        let second = std::sync::Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(1));
         assert!(ledger.bind_delivery(&first));
         assert!(ledger.bind_delivery(&first));
         assert!(!ledger.bind_delivery(&second));

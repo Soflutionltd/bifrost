@@ -353,23 +353,24 @@ impl SyncEngine {
 
         let cursors = Arc::new(CursorRegistry::new());
 
-        // Per-account broadcast for the unified Change stream. Keep a
-        // sentinel receiver on the slot so the channel never closes
-        // when subscribers come and go.
-        let (changes_tx, sentinel_rx) =
-            broadcast::channel::<MultiplexerEvent>(self.config.multiplexer.changes_capacity);
-
-        // The delivery gate: the same broadcast sender, plus the numbering of
-        // the receivers handed out on it. A backfill page's send and its delivery
+        // The delivery gate: it owns the per-account observer broadcast for
+        // the unified Change stream, so no raw sender exists outside its send
+        // guards, plus the numbering of the receivers handed out on it. Both
+        // the observer ring and the numbered queue take the configured
+        // `changes_capacity`. A backfill page's send and its delivery
         // stamp happen together under its lock, as do a receiver's subscribe and
         // its number, and a departing receiver's unregister and its sweep - which
         // is what makes "can any live receiver still reach this page" an exact
         // question rather than an approximate one. See
         // `delivery::ChangeDelivery`.
-        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_numbered_capacity(
-            changes_tx,
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_capacities(
+            self.config.multiplexer.changes_capacity,
             self.config.multiplexer.changes_capacity,
         ));
+        // An observer kept on the slot, taken before any producer exists, so
+        // a send with no consumer subscribed still finds the ring open. It is
+        // never read: an observer is unnumbered and certifies nothing.
+        let sentinel_rx = delivery.observe();
 
         // Per-account control broadcast. The engine publishes
         // `AccountControl::Pause(reason)` on this channel when it

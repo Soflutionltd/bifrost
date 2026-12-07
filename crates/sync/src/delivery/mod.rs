@@ -114,7 +114,9 @@ pub struct ChangesReceiver {
     /// Drop takes the active transport to unregister it under the delivery lock.
     inner: Option<broadcast::Receiver<MultiplexerEvent>>,
     numbered: Option<QueueReader>,
-    control: Option<crate::control::SyncControl>,
+    /// The subscribing control, held weak: departure wakes its boundary
+    /// waiters, but an idle receiver does not keep the control alive.
+    control: Option<crate::control::WeakSyncControl>,
     /// This receiver's number and the account's delivery gate, so its DEPARTURE
     /// is observable.
     ///
@@ -161,7 +163,11 @@ impl Drop for ChangesReceiver {
         // checkpoint watch rather than on the ledger. Every other retirement and
         // abandonment path republishes quiescence; this one must too, or the
         // waiter sleeps for ever on a boundary that has actually been reached.
-        if let Some(control) = &self.control {
+        if let Some(control) = self
+            .control
+            .as_ref()
+            .and_then(crate::control::WeakSyncControl::upgrade)
+        {
             control.publish_boundary_progress();
         }
         tracing::warn!(
@@ -223,13 +229,11 @@ impl Drop for ChangesReceiver {
 /// no `changes_tx` on the handle): a raw send bypasses the numbered-receiver
 /// delivery guarantee and checkpoint registration. [`Self::with_ring_capacity`]
 /// and [`Self::with_capacities`] build the channel inside the gate, so no raw
-/// sender exists to bypass it. The older [`Self::new`] and
-/// [`Self::with_numbered_capacity`] still take the sender from their caller,
-/// and through them the guards hold only if the caller keeps no clone to send
-/// on; the engine's attach keeps only the channel's sentinel receiver. They
-/// remain until their last callers move to the owning constructors. Consumers
-/// subscribe through [`ChangeDelivery::observe`]; engine code publishes through `PagePublisher`
-/// or [`Self::publish_unacked`].
+/// sender exists to bypass it; they are the only constructors outside this
+/// crate's tests, and the engine's attach keeps a sentinel from
+/// [`Self::observe`], never a raw receiver. Consumers subscribe through
+/// [`Self::subscribe`] (numbered) or [`Self::observe`]; engine code publishes
+/// through `PagePublisher` or [`Self::publish_unacked`].
 #[derive(Debug)]
 pub struct ChangeDelivery {
     state: StdMutex<SubscriberState>,
@@ -997,29 +1001,23 @@ impl ChangeDelivery {
     #[must_use]
     pub fn with_capacities(ring: usize, numbered: usize) -> Self {
         let (tx, _) = broadcast::channel(ring);
-        Self::with_numbered_capacity(tx, numbered)
+        Self::over_sender(tx, numbered)
     }
 
-    /// Use the default numbered capacity with the supplied observer sender.
-    /// Transitional: a caller-held clone of `tx` bypasses every send guard;
-    /// prefer [`Self::with_ring_capacity`].
+    /// Test-only raw door kept for the push unit tests not yet migrated to
+    /// [`Self::with_ring_capacity`]: a caller-held clone of `tx` bypasses
+    /// every send guard, which is why no production or external caller can
+    /// reach it. Delete it once those tests read through [`Self::observe`].
+    #[cfg(test)]
     #[must_use]
-    pub fn new(tx: broadcast::Sender<MultiplexerEvent>) -> Self {
-        Self::with_numbered_capacity(tx, crate::MultiplexerConfig::default().changes_capacity)
+    pub(crate) fn new(tx: broadcast::Sender<MultiplexerEvent>) -> Self {
+        Self::over_sender(tx, crate::MultiplexerConfig::default().changes_capacity)
     }
 
-    /// Use a lossless numbered queue of exactly `capacity` publication units.
-    /// An announcement and the terminal event it precedes share one unit.
-    /// Transitional like [`Self::new`]; prefer [`Self::with_capacities`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if capacity is zero or exceeds Tokio's semaphore limit.
-    #[must_use]
-    pub fn with_numbered_capacity(
-        tx: broadcast::Sender<MultiplexerEvent>,
-        capacity: usize,
-    ) -> Self {
+    /// A gate over `tx` with a lossless numbered queue of exactly `capacity`
+    /// publication units. An announcement and the terminal event it precedes
+    /// share one unit. Private: only a gate-built sender reaches it.
+    fn over_sender(tx: broadcast::Sender<MultiplexerEvent>, capacity: usize) -> Self {
         Self {
             queues: NumberedQueues::new(capacity),
             state: StdMutex::new(SubscriberState {
@@ -1425,18 +1423,20 @@ impl ChangeDelivery {
     /// `Closed`: it would be keeping the last sender alive itself. The engine
     /// closes delivery explicitly at detach, including when a slot Arc survives.
     ///
-    /// The first subscription binds the coverage ledger; all later ones must
-    /// use the same Arc. A mismatch is refused with an immediately closed,
-    /// unnumbered receiver, leaving the existing ledger and subscribers intact.
-    /// A ledger already bound to another delivery gate is refused the same way,
-    /// and so is a `control` that publishes to a ledger other than `coverage`;
-    /// neither refusal binds anything.
+    /// The receiver's coverage ledger is `control`'s publication ledger, so a
+    /// receiver's departure always wakes the control whose ledger it sweeps;
+    /// there is no control-less numbered subscription, whose departure could
+    /// leave a `pause` or `checkpoint_now` waiter asleep. The control is held
+    /// weak (see `ChangesReceiver::control`).
+    ///
+    /// The first subscription binds the ledger; all later ones must come from
+    /// a control over the same Arc. A mismatch is refused with an immediately
+    /// closed, unnumbered receiver, leaving the existing ledger and
+    /// subscribers intact. A ledger already bound to another delivery gate is
+    /// refused the same way; neither refusal binds anything.
     /// Numbered receivers always participate in the bound ledger.
-    pub fn subscribe(
-        self: &Arc<Self>,
-        control: Option<crate::control::SyncControl>,
-        coverage: Arc<crate::cursor::PendingCoverage>,
-    ) -> ChangesReceiver {
+    pub fn subscribe(self: &Arc<Self>, control: crate::control::SyncControl) -> ChangesReceiver {
+        let coverage = control.publication_ledger();
         let mut state = self.guard();
         if state.tx.is_none() {
             return ChangesReceiver {
@@ -1449,18 +1449,9 @@ impl ChangeDelivery {
         }
         // One delivery gate cannot number receivers against different ledgers.
         // Binding under the send/depart lock preserves the existing lock order.
-        // The control is checked first, before either side of the gate/ledger
-        // binding is recorded: `bind_delivery` is permanent, so a mismatched
-        // call that bound first would poison the gate for its real ledger and
-        // the ledger for its real gate. A control over another ledger would
-        // make this receiver's departure wake one ledger
-        // while its receipts and departure accounting run on another.
-        let control_mismatch = control
-            .as_ref()
-            .is_some_and(|control| !Arc::ptr_eq(&control.publication_ledger(), &coverage));
-        let refusal = if control_mismatch {
-            Some("refusing change subscription whose control publishes to another coverage ledger")
-        } else if let Some(bound) = &state.coverage {
+        // `bind_delivery` is permanent, so it runs only once the gate side
+        // has been checked.
+        let refusal = if let Some(bound) = &state.coverage {
             (!Arc::ptr_eq(bound, &coverage))
                 .then_some("refusing change subscription with a different coverage ledger")
         } else if !coverage.bind_delivery(self) {
@@ -1505,7 +1496,7 @@ impl ChangeDelivery {
         ChangesReceiver {
             inner: None,
             numbered: Some(reader),
-            control,
+            control: Some(control.downgrade()),
             subscription: Some((Arc::downgrade(self), seq)),
             coverage: Some(coverage),
         }

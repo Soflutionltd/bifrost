@@ -1070,8 +1070,8 @@ mod tests {
                         checkpoint: Some(checkpoint),
                     })]
                 }));
-                let (tx, mut rx) = tokio::sync::broadcast::channel(4);
-                let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+                let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+                let mut rx = delivery.observe();
                 let (control, keep) = control();
                 let result = super::drive_changes_stream(
                     &account,
@@ -1136,8 +1136,8 @@ mod tests {
                 })
                 .collect()
         }));
-        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
-        let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let mut rx = delivery.observe();
         let (control, keep) = control();
         let generation = cursors.drive_generation(&scope);
         super::drive_changes_stream(

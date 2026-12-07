@@ -316,10 +316,10 @@ fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
     use crate::delivery::VerdictWrite;
     let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
     let _ring = delivery.observe();
-    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    let control = crate::delivery::tests::lag_test_control();
     delivery.install_topology(bifrost_types::TopologyEvidence::default());
     delivery.set_topology_demand(Some(uuid::Uuid::new_v4()));
-    let mut holder = delivery.subscribe(None, Arc::clone(&coverage));
+    let mut holder = delivery.subscribe(control.clone());
     let token = holder
         .try_recv()
         .expect("marker")
@@ -327,7 +327,7 @@ fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
         .expect("destructive");
     assert!(delivery.accept_topology_ack(token).is_some());
     drop(holder);
-    let mut late = delivery.subscribe(None, Arc::clone(&coverage));
+    let mut late = delivery.subscribe(control.clone());
     assert!(
         late.try_recv()
             .expect("bootstrap")

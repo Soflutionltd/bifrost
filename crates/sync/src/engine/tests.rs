@@ -3021,7 +3021,7 @@ async fn apply_repair(
 /// consumer never learned the object exists.
 #[tokio::test]
 async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
-    let (account, store, coverage, tx, writer) = writer_harness();
+    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
     seed_debt(&tx, &coverage, "broken").await;
     let key = bifrost_types::ObligationKey(b"broken".to_vec());
 
@@ -3051,7 +3051,7 @@ async fn a_recovery_discharges_only_after_the_consumer_acknowledges() {
     // same turn that parks the proof.
     let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
     let _sentinel = delivery.observe();
-    let mut consumer = delivery.subscribe(None, Arc::clone(&coverage));
+    let mut consumer = delivery.subscribe(control.clone());
     apply_repair(
         &tx,
         vec![crate::repair::RepairResolution::Recovered {
