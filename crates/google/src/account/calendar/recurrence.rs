@@ -24,16 +24,21 @@
 //! ([`Recurrence::lossy`]): a dropped value, a second RRULE, an EXRULE, a line
 //! of any other name or one that does not tokenise, and an RDATE/EXDATE
 //! parameter other than one single-valued `TZID` and one `VALUE`. A Google recurrence patch
-//! replaces the whole array, so the update path refuses one over a lossy
-//! server state rather than delete what the projection could not show. A loss
+//! replaces the whole array. A schedule replacement refuses a lossy server
+//! state because it would delete what the projection could not show.
+//! Rule-only and end-only edits retain native date lines verbatim. A loss
 //! that leaves the shown schedule unequal to the series' also marks the read
-//! [`Recurrence::incomplete`], so a copy of it is refused as update input
-//! (create does not read the flag yet, on any provider).
+//! [`Recurrence::incomplete`], so a copy of it is refused as a replacement
+//! schedule or as create input.
 
 use bifrost_types::calendar::recurrence_dates::{
     self as rules, DateProperty, DateValueType, DateWriteRefusal, LineZone,
 };
-use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
+use bifrost_types::calendar::{
+    OccurrenceKey, RecurrenceDate, RecurrenceEnd, RecurrenceEndKind, RecurrenceRule,
+    RecurrenceUntil, SeriesClock,
+};
+use bifrost_types::{EventTime, EventTimeKind};
 use jiff::tz::TimeZone;
 
 /// The shared projection of a `recurrence[]` array.
@@ -73,41 +78,41 @@ pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence
             out.incomplete = true;
             continue;
         };
-        let property = if name.eq_ignore_ascii_case("RRULE") {
-            if out.rrule.is_some() {
-                // RFC 5545 deprecates several RRULEs and leaves the set they
-                // make undefined, but other clients still write them; the
-                // shared model holds one, so the projection shows the first.
-                // The shown schedule is then not the series', so the read is
-                // incomplete: a copy of it written onto another series (or
-                // onto this one after a repair) would replace a schedule with
-                // one rule of it, and an Outlook user would see meetings
-                // vanish. The input refusal reads this flag.
+        let property = match line_kind(name) {
+            Some(LineKind::Rule) => {
+                if out.rrule.is_some() {
+                    // RFC 5545 deprecates several RRULEs and leaves the set they
+                    // make undefined, but other clients still write them; the
+                    // shared model holds one, so the projection shows the first.
+                    // The shown schedule is then not the series', so the read is
+                    // incomplete: a copy of it written onto another series (or
+                    // onto this one after a repair) would replace a schedule with
+                    // one rule of it, and an Outlook user would see meetings
+                    // vanish. The input refusal reads this flag.
+                    out.lossy = true;
+                    out.incomplete = true;
+                }
+                if !params.is_empty() {
+                    // A parameter on the rule is not carried, but RRULE has no
+                    // schedule-defining parameter (its parts follow the colon), so
+                    // the shown rule is still the schedule: lossy, not incomplete.
+                    out.lossy = true;
+                }
+                if out.rrule.is_none() {
+                    out.rrule = Some(values.to_owned());
+                }
+                continue;
+            }
+            Some(LineKind::Date(property)) => property,
+            None => {
+                // EXRULE (which Google documents) or anything else the shared
+                // model has no field for. An EXRULE removes occurrences and an
+                // unknown line's meaning is unknown, so the shown schedule may
+                // not be the series': incomplete, as for a second RRULE.
                 out.lossy = true;
                 out.incomplete = true;
+                continue;
             }
-            if !params.is_empty() {
-                // A parameter on the rule is not carried, but RRULE has no
-                // schedule-defining parameter (its parts follow the colon), so
-                // the shown rule is still the schedule: lossy, not incomplete.
-                out.lossy = true;
-            }
-            if out.rrule.is_none() {
-                out.rrule = Some(values.to_owned());
-            }
-            continue;
-        } else if name.eq_ignore_ascii_case("RDATE") {
-            DateProperty::Rdate
-        } else if name.eq_ignore_ascii_case("EXDATE") {
-            DateProperty::Exdate
-        } else {
-            // EXRULE (which Google documents) or anything else the shared
-            // model has no field for. An EXRULE removes occurrences and an
-            // unknown line's meaning is unknown, so the shown schedule may
-            // not be the series': incomplete, as for a second RRULE.
-            out.lossy = true;
-            out.incomplete = true;
-            continue;
         };
         match date_params(&params) {
             DateParams::Carried => {}
@@ -150,6 +155,162 @@ pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence
         out.incomplete = true;
     }
     out
+}
+
+enum LineKind {
+    Rule,
+    Date(DateProperty),
+}
+
+fn line_kind(name: &str) -> Option<LineKind> {
+    if name.eq_ignore_ascii_case("RRULE") {
+        Some(LineKind::Rule)
+    } else if name.eq_ignore_ascii_case("RDATE") {
+        Some(LineKind::Date(DateProperty::Rdate))
+    } else if name.eq_ignore_ascii_case("EXDATE") {
+        Some(LineKind::Date(DateProperty::Exdate))
+    } else {
+        None
+    }
+}
+
+/// The native array, with the position and header of its one rule. Date
+/// values need no decoding: a repeat edit should keep even dates the reader
+/// cannot show, so a cancelled meeting stays cancelled.
+pub(super) struct StoredLines<'a> {
+    lines: &'a [String],
+    rule: Option<(usize, &'a str)>,
+}
+
+impl<'a> StoredLines<'a> {
+    pub(super) fn parse(lines: Option<&'a [String]>) -> Result<Self, &'static str> {
+        const UNMODELLED: &str =
+            "Google event recurrence holds an unrecognized line or multiple rules";
+        let lines = lines.unwrap_or_default();
+        let mut rule = None;
+        for (index, line) in lines.iter().enumerate() {
+            let (name, _, value) = split_content_line(line).ok_or(UNMODELLED)?;
+            match line_kind(name) {
+                Some(LineKind::Rule) if rule.is_none() => rule = Some((index, value)),
+                Some(LineKind::Date(_)) => {}
+                _ => return Err(UNMODELLED),
+            }
+        }
+        Ok(Self { lines, rule })
+    }
+
+    pub(super) fn has_dates(&self) -> bool {
+        self.lines.len() > usize::from(self.rule.is_some())
+    }
+
+    pub(super) fn replace_rule(
+        &self,
+        rule: &RecurrenceRule,
+        start: &EventTime,
+    ) -> Result<Vec<String>, &'static str> {
+        let mut lines = self.lines.to_vec();
+        let mut replacement = format!("RRULE:{rule}");
+        if let Some(until) = rule.until() {
+            let native = until_on_clock(until, start)?;
+            if native != until {
+                let edited = RecurrenceEnd::until(native)
+                    .and_then(|end| end.applied_to(rule.as_str()))
+                    .map_err(|_| UNREPRESENTABLE_END)?;
+                replacement = format!("RRULE:{edited}");
+            }
+        }
+        if let Some((index, _)) = self.rule {
+            lines[index] = replacement;
+        } else {
+            lines.insert(0, replacement);
+        }
+        Ok(lines)
+    }
+
+    pub(super) fn replace_end(
+        &self,
+        end: &RecurrenceEnd,
+        start: &EventTime,
+    ) -> Result<Vec<String>, &'static str> {
+        let (index, value) = self
+            .rule
+            .ok_or("Google end-only edits require a stored RRULE")?;
+        let rule: RecurrenceRule = value
+            .parse()
+            .map_err(|_| "Google event holds an invalid RRULE")?;
+        let converted;
+        let end = if let RecurrenceEndKind::Until(until) = end.kind() {
+            converted = RecurrenceEnd::until(until_on_clock(until, start)?)
+                .map_err(|_| UNREPRESENTABLE_END)?;
+            &converted
+        } else {
+            end
+        };
+        let edited = end
+            .applied_to(rule.as_str())
+            .map_err(|_| UNREPRESENTABLE_END)?;
+        let mut lines = self.lines.to_vec();
+        let original = &self.lines[index];
+        let header = &original[..original.len() - value.len()];
+        lines[index] = format!("{header}{edited}");
+        Ok(lines)
+    }
+}
+
+const UNREPRESENTABLE_END: &str =
+    "Google recurrence UNTIL cannot be written exactly on the series clock";
+
+fn until_on_clock(
+    until: RecurrenceUntil,
+    start: &EventTime,
+) -> Result<RecurrenceUntil, &'static str> {
+    use RecurrenceUntil::{Date, DateTime};
+
+    let native = match (start.kind(), until) {
+        (EventTimeKind::Date(_), Date(_))
+        | (EventTimeKind::Offset(_) | EventTimeKind::Zoned(_), DateTime { utc: true, .. })
+        | (EventTimeKind::Floating(_), DateTime { utc: false, .. }) => until,
+        (
+            EventTimeKind::Offset(_) | EventTimeKind::Zoned(_),
+            DateTime {
+                date,
+                hour,
+                minute,
+                second,
+                utc: false,
+            },
+        ) => {
+            // A fold or gap has no single instant for the requested cutoff.
+            // Refuse instead of cutting a meeting the user meant to keep.
+            // A leap second has no exact representation in jiff.
+            if second == 60 {
+                return Err(UNREPRESENTABLE_END);
+            }
+            let local = date.at(
+                i8::try_from(hour).map_err(|_| UNREPRESENTABLE_END)?,
+                i8::try_from(minute).map_err(|_| UNREPRESENTABLE_END)?,
+                i8::try_from(second).map_err(|_| UNREPRESENTABLE_END)?,
+                0,
+            );
+            let clock = series_clock(start);
+            let at = clock
+                .zone()
+                .ok_or(UNREPRESENTABLE_END)?
+                .to_ambiguous_timestamp(local)
+                .unambiguous()
+                .map_err(|_| UNREPRESENTABLE_END)?;
+            let utc = TimeZone::UTC.to_datetime(at);
+            DateTime {
+                date: utc.date(),
+                hour: u8::try_from(utc.hour()).map_err(|_| UNREPRESENTABLE_END)?,
+                minute: u8::try_from(utc.minute()).map_err(|_| UNREPRESENTABLE_END)?,
+                second: u8::try_from(utc.second()).map_err(|_| UNREPRESENTABLE_END)?,
+                utc: true,
+            }
+        }
+        _ => return Err(UNREPRESENTABLE_END),
+    };
+    Ok(native)
 }
 
 /// How a date line's parameters stand against the shared writer, which emits
@@ -336,6 +497,24 @@ mod tests {
             .iter()
             .map(|value| RecurrenceDate::from(value.parse::<OccurrenceKey>().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn partial_recurrence_end_refuses_cutoffs_without_an_exact_native_value() {
+        let start =
+            EventTime::parse("2026-03-01T09:00:00+01:00", Some("Europe/Oslo".to_owned())).unwrap();
+        let lines = lines(&["RRULE:FREQ=DAILY;COUNT=4"]);
+        let stored = StoredLines::parse(Some(&lines)).unwrap();
+        for cutoff in [
+            "20261025T023000", // fold
+            "20260329T023000", // gap
+            "20260601T090060", // leap second requiring conversion
+            "20260601",        // DATE on a timed series
+        ] {
+            let rule: RecurrenceRule = format!("FREQ=DAILY;UNTIL={cutoff}").parse().unwrap();
+            let end = RecurrenceEnd::until(rule.until().unwrap()).unwrap();
+            assert_eq!(stored.replace_end(&end, &start), Err(UNREPRESENTABLE_END));
+        }
     }
 
     #[test]

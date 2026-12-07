@@ -20,7 +20,9 @@ use crate::calendar_event::{
 };
 use crate::core::SetCreate;
 use bifrost_types::calendar::recurrence_dates;
-use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
+use bifrost_types::calendar::{
+    OccurrenceKey, RecurrenceDate, RecurrenceEndKind, RecurrenceUntil, SeriesClock,
+};
 use bifrost_types::{
     AccountError, AccountOperation, AttendeeRole, Calendar, CalendarEvent, CalendarId,
     CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
@@ -780,15 +782,19 @@ pub(super) struct EventContext<'a> {
 }
 
 pub(super) fn rrule_has_until(patch: &EventPatch) -> bool {
-    patch
-        .recurrence_write()
-        .and_then(|recurrence| recurrence.rrule.as_deref())
-        .is_some_and(|rrule| {
-            rrule.split(';').any(|part| {
-                part.split_once('=')
-                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case("UNTIL"))
+    patch.rule_edit().is_some_and(|rule| rule.until().is_some())
+        || patch
+            .end_edit()
+            .is_some_and(|end| matches!(end.kind(), RecurrenceEndKind::Until(_)))
+        || patch
+            .recurrence_write()
+            .and_then(|recurrence| recurrence.rrule.as_deref())
+            .is_some_and(|rrule| {
+                rrule.split(';').any(|part| {
+                    part.split_once('=')
+                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case("UNTIL"))
+                })
             })
-        })
 }
 
 /// True when the patch cannot supply the conversion context itself. `UNTIL`
@@ -814,7 +820,7 @@ pub(super) fn event_patch_touches_series(patch: &EventPatch) -> bool {
     patch.start.is_some()
         || patch.end.is_some()
         || patch.is_all_day.is_some()
-        || patch.recurrence_write().is_some()
+        || patch.changes_recurrence()
         || patch.location.is_some()
         || patch.attendees.is_some()
 }
@@ -953,7 +959,14 @@ pub(super) fn jmap_patch_from_event_patch(
     // shift an hour across a DST change. The update's pre-read supplies the
     // stored projection and pins the /set to that read's state.
     let recurrence = patch.recurrence_write();
-    let rule = parsed_rule(recurrence, operation)?;
+    let parsed = parsed_rule(recurrence, operation)?;
+    let rule = patch.rule_edit().or(parsed.as_ref());
+    let partial = patch.rule_edit().is_some() || patch.end_edit().is_some();
+    let stored_rule = if partial {
+        validate_partial_recurrence(patch, context.current, operation)?
+    } else {
+        None
+    };
     let stored_start = context
         .stored_times
         .as_ref()
@@ -973,8 +986,8 @@ pub(super) fn jmap_patch_from_event_patch(
         Some(start) if utc_echo => Some(start.clone().with_timezone(Some("Etc/UTC".into()))),
         Some(start) => Some(start_on_written_clock(
             start,
-            rule.as_ref(),
-            context.current.filter(|_| recurrence.is_none()),
+            rule,
+            context.current.filter(|_| !patch.changes_recurrence()),
             operation,
         )?),
         None => context.start.clone(),
@@ -1037,12 +1050,7 @@ pub(super) fn jmap_patch_from_event_patch(
         ));
     }
     if let Some(recurrence) = recurrence {
-        match encode_shared_rule(
-            rule.as_ref(),
-            written_start.as_ref(),
-            context.is_all_day,
-            operation,
-        )? {
+        match encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)? {
             Some(rule) => {
                 out.recurrence_rules(vec![rule]);
             }
@@ -1067,8 +1075,107 @@ pub(super) fn jmap_patch_from_event_patch(
         // `excludedDates` would otherwise keep excluding an occurrence the
         // caller just removed from the list.
         out.set_property("excludedDates", Value::Null);
+    } else if partial {
+        let zone = if patch.start.is_some() {
+            Some(written_start.as_ref().and_then(wire_time_zone))
+        } else {
+            match context.current.and_then(|event| event.property("timeZone")) {
+                None | Some(Value::Null) => Some(None),
+                Some(value) => value.as_str().map(Some),
+            }
+        };
+        let encode_until = |until| exact_partial_until(until, zone?);
+        let rule = if let Some(rule) = patch.rule_edit() {
+            jmap_recurrence_rule_with_until(rule, encode_until).ok_or_else(|| {
+                unsupported(
+                    operation,
+                    "JMAP cannot encode the replacement recurrence rule on the series clock",
+                )
+            })?
+        } else {
+            let mut rule = stored_rule
+                .expect("validated end edit has a stored rule")
+                .clone();
+            rule.remove("count");
+            rule.remove("until");
+            match patch
+                .end_edit()
+                .expect("partial edit is Rule or End")
+                .kind()
+            {
+                RecurrenceEndKind::Never => {}
+                RecurrenceEndKind::Count(count) => {
+                    rule.insert("count".into(), json!(count));
+                }
+                RecurrenceEndKind::Until(until) => {
+                    let until = encode_until(until).ok_or_else(|| {
+                        unsupported(
+                            operation,
+                            "JMAP cannot encode the recurrence cutoff on the stored series clock",
+                        )
+                    })?;
+                    rule.insert("until".into(), Value::String(until));
+                }
+                _ => return Err(unsupported(operation, "unknown recurrence end")),
+            }
+            Value::Object(rule)
+        };
+        // An Outlook user expects individually added and cancelled meetings
+        // to survive a rule edit, even when their stored dates cannot be read.
+        out.recurrence_rules(vec![rule]);
     }
     Ok(out)
+}
+
+/// Inspect shapes without projecting the dates or decoding the stored pattern.
+fn validate_partial_recurrence<'a>(
+    patch: &EventPatch,
+    stored: Option<&'a JmapCalendarEvent>,
+    operation: AccountOperation,
+) -> Result<Option<&'a Map<String, Value>>, AccountError> {
+    let stored = stored.ok_or_else(|| {
+        unsupported(
+            operation,
+            "JMAP partial recurrence edits require a stored event",
+        )
+    })?;
+    let property = |name| stored.property(name).filter(|value| !value.is_null());
+    let unsupported_shape =
+        || unsupported(operation, "JMAP event contains unmodelled recurrence data");
+    if property("recurrenceId").is_some()
+        || property("excludedRecurrenceRules")
+            .is_some_and(|value| value.as_array().is_none_or(|rules| !rules.is_empty()))
+    {
+        return Err(unsupported_shape());
+    }
+    let rule = match property("recurrenceRules") {
+        None => None,
+        Some(value) => match value.as_array().map(Vec::as_slice) {
+            Some([]) => None,
+            Some([rule]) => Some(rule.as_object().ok_or_else(unsupported_shape)?),
+            _ => return Err(unsupported_shape()),
+        },
+    };
+    let mut has_dates = false;
+    for name in ["recurrenceOverrides", "excludedDates"] {
+        if let Some(value) = property(name) {
+            has_dates |= !value.as_object().ok_or_else(unsupported_shape)?.is_empty();
+        }
+    }
+    let end = patch.end_edit().is_some();
+    if (patch.start.is_some() || patch.is_all_day.is_some()) && (end || has_dates) {
+        return Err(unsupported(
+            operation,
+            "JMAP partial recurrence edit must keep the clock of the stored rule or dates",
+        ));
+    }
+    if end && rule.is_none() {
+        return Err(unsupported(
+            operation,
+            "JMAP end-only recurrence edit requires a stored rule",
+        ));
+    }
+    Ok(rule)
 }
 
 /// Merge a whole-list attendee write with the owner participants the
@@ -1569,6 +1676,15 @@ fn jmap_recurrence_rule(
     start: Option<&EventTime>,
     is_all_day: bool,
 ) -> Option<Value> {
+    jmap_recurrence_rule_with_until(parsed, |until| {
+        jmap_until_from_ical(until, start, is_all_day)
+    })
+}
+
+fn jmap_recurrence_rule_with_until(
+    parsed: &bifrost_types::calendar::RecurrenceRule,
+    encode_until: impl Fn(RecurrenceUntil) -> Option<String>,
+) -> Option<Value> {
     let mut object = Map::new();
     object.insert("@type".to_string(), json!("RecurrenceRule"));
     for (key, value) in parsed.parts() {
@@ -1586,7 +1702,7 @@ fn jmap_recurrence_rule(
             "UNTIL" => {
                 object.insert(
                     "until".to_string(),
-                    Value::String(jmap_until_from_ical(parsed.until()?, start, is_all_day)?),
+                    Value::String(encode_until(parsed.until()?)?),
                 );
             }
             "BYDAY" => {
@@ -1734,6 +1850,42 @@ pub(super) fn jmap_until_from_ical(
     }
 }
 
+/// A cutoff must name an exact wall time on the series clock. A DATE
+/// includes the entire local day, including occurrences with fractional times.
+fn exact_partial_until(until: RecurrenceUntil, zone: Option<&str>) -> Option<String> {
+    let zone = zone.map(TimeZone::get).transpose().ok()?;
+    let local = match until {
+        RecurrenceUntil::Date(date) => date.to_datetime(civil::Time::MAX),
+        RecurrenceUntil::DateTime {
+            date,
+            hour,
+            minute,
+            second,
+            utc,
+        } => {
+            let time = civil::Time::new(
+                hour.try_into().ok()?,
+                minute.try_into().ok()?,
+                second.try_into().ok()?,
+                0,
+            )
+            .ok()?;
+            let label = date.to_datetime(time);
+            if utc {
+                zone.as_ref()?
+                    .to_datetime(Offset::UTC.to_timestamp(label).ok()?)
+            } else {
+                label
+            }
+        }
+        _ => return None,
+    };
+    if let Some(zone) = zone {
+        zone.to_ambiguous_timestamp(local).unambiguous().ok()?;
+    }
+    Some(LocalDateTime::from_civil(local).ok()?.to_string())
+}
+
 pub(super) fn ical_until_from_jmap(
     value: &str,
     start: &str,
@@ -1744,6 +1896,9 @@ pub(super) fn ical_until_from_jmap(
         .parse::<LocalDateTime>()
         .map_err(|_| "JMAP recurrence until is not a LocalDateTime")?
         .civil();
+    if until.time() == civil::Time::MAX {
+        return Ok(until.date().strftime("%Y%m%d").to_string());
+    }
     if until.subsec_nanosecond() != 0 {
         return Err("an RFC 5545 UNTIL cannot express fractional seconds");
     }

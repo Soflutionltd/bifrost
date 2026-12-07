@@ -1679,6 +1679,7 @@ struct ScriptedQueryTransport {
     is_origin: bool,
     /// The `recurrenceOverrides` every hydrated event carries, if any.
     overrides: Option<Value>,
+    event_properties: Map<String, Value>,
 }
 
 impl ScriptedQueryTransport {
@@ -1690,6 +1691,7 @@ impl ScriptedQueryTransport {
             identity: "MAILTO:attendee@EXAMPLE.test",
             is_origin: false,
             overrides: None,
+            event_properties: Map::new(),
         }
     }
 
@@ -1791,6 +1793,10 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                         if let Some(overrides) = &self.overrides {
                             event["recurrenceOverrides"] = overrides.clone();
                         }
+                        event
+                            .as_object_mut()
+                            .expect("event object")
+                            .extend(self.event_properties.clone());
                         event
                     })
                     .collect();
@@ -4248,4 +4254,243 @@ fn malformed_server_duration_is_not_a_zero_length_event() {
         error.kind(),
         AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ParseFailed)
     ));
+}
+
+fn partial_rule() -> RecurrenceEdit {
+    RecurrenceEdit::Rule("FREQ=MONTHLY;COUNT=3".parse().expect("rule"))
+}
+
+fn partial_end(until: &str) -> RecurrenceEdit {
+    let rule: bifrost_types::calendar::RecurrenceRule =
+        format!("FREQ=DAILY;UNTIL={until}").parse().expect("rule");
+    RecurrenceEdit::End(
+        bifrost_types::calendar::RecurrenceEnd::until(rule.until().expect("cutoff")).expect("end"),
+    )
+}
+
+#[tokio::test]
+async fn partial_recurrence_updates_pin_the_snapshot_and_keep_native_dates() {
+    use bifrost_types::calendar::RecurrenceEnd;
+
+    let native_rule = json!({
+        "@type": "RecurrenceRule", "frequency": "daily",
+        "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-01T10:00:00"
+    });
+    let mut transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"unreadable key": {"excluded": true}}));
+    transport.event_properties = serde_json::from_value(json!({
+        "recurrenceRules": [native_rule],
+        "excludedDates": {"2026-06-05T09:00:00": true},
+        "timeZone": "Europe/Oslo",
+        "showWithoutTime": true
+    }))
+    .expect("properties");
+    for (edit, expected_rule) in [
+        (
+            partial_rule(),
+            json!({"@type": "RecurrenceRule", "frequency": "monthly", "count": 3}),
+        ),
+        (
+            RecurrenceEdit::End(RecurrenceEnd::never()),
+            json!({
+                "@type": "RecurrenceRule", "frequency": "daily",
+                "byHour": [15], "x:serverMember": {"value": true}
+            }),
+        ),
+        (
+            RecurrenceEdit::End(RecurrenceEnd::count(7).expect("count")),
+            json!({
+                "@type": "RecurrenceRule", "frequency": "daily",
+                "byHour": [15], "x:serverMember": {"value": true}, "count": 7
+            }),
+        ),
+        (
+            partial_end("20260703"),
+            json!({
+                "@type": "RecurrenceRule", "frequency": "daily",
+                "byHour": [15], "x:serverMember": {"value": true},
+                "until": "2026-07-03T23:59:59.999999999"
+            }),
+        ),
+        (
+            partial_end("20260703T150000Z"),
+            json!({
+                "@type": "RecurrenceRule", "frequency": "daily",
+                "byHour": [15], "x:serverMember": {"value": true}, "until": "2026-07-03T17:00:00"
+            }),
+        ),
+    ] {
+        update(
+            transport.account(),
+            EventId("one".into()),
+            EventPatch {
+                recurrence: Some(edit),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("guarded edit");
+        let calls = transport.calls();
+        let [(get, _), (set, args)] = &calls[calls.len() - 2..] else {
+            panic!("expected a read and a write");
+        };
+        assert_eq!(get, "CalendarEvent/get");
+        assert_eq!(set, "CalendarEvent/set");
+        assert_eq!(args["ifInState"], "s1");
+        assert_eq!(
+            args["update"]["one"],
+            json!({"recurrenceRules": [expected_rule]})
+        );
+    }
+}
+
+#[test]
+fn partial_recurrence_refuses_unsafe_snapshots_and_clock_edits() {
+    let operation = AccountOperation::EventUpdate;
+    let daily = json!({"frequency": "daily"});
+    let encode = |properties: Value, patch: EventPatch| {
+        let current = jmap_event(properties);
+        jmap_patch_from_event_patch(
+            &patch,
+            &event_context_from_patch(&patch, Some(&current)),
+            operation,
+        )
+    };
+    let patch = |edit| EventPatch {
+        recurrence: Some(edit),
+        ..Default::default()
+    };
+    for (key, value) in [
+        ("recurrenceRules", json!([daily, daily])),
+        ("recurrenceRules", json!([null])),
+        ("recurrenceRules", json!({})),
+        ("excludedRecurrenceRules", json!([daily])),
+        ("excludedRecurrenceRules", json!({})),
+        ("recurrenceOverrides", json!([])),
+        ("excludedDates", json!([])),
+        ("recurrenceId", json!("2026-06-01T09:00:00")),
+    ] {
+        for edit in [partial_rule(), partial_end("20260703")] {
+            let mut stored = json!({"recurrenceRules": [daily]});
+            stored[key] = value.clone();
+            assert_eq!(
+                *encode(stored, patch(edit)).expect_err(key).kind(),
+                AccountErrorKind::Unsupported(operation)
+            );
+        }
+    }
+    assert!(encode(json!({}), patch(partial_end("20260703"))).is_err());
+    assert!(encode(json!({}), patch(partial_rule())).is_ok());
+
+    for edit in [partial_rule(), partial_end("20260703")] {
+        for (start, is_all_day) in [
+            (Some(time("2026-06-01T09:00:00")), None),
+            (None, Some(false)),
+        ] {
+            let mut patch = patch(edit.clone());
+            patch.end = start.as_ref().map(|_| time("2026-06-01T10:00:00"));
+            patch.start = start;
+            patch.is_all_day = is_all_day;
+            assert!(
+                encode(
+                    json!({
+                        "start": "2026-06-01T09:00:00", "duration": "PT1H",
+                        "recurrenceRules": [daily], "excludedDates": {"unreadable": true}
+                    }),
+                    patch.clone()
+                )
+                .is_err()
+            );
+            assert_eq!(encode(json!({
+                "start": "2026-06-01T09:00:00", "duration": "PT1H", "recurrenceRules": [daily]
+            }), patch).is_ok(), matches!(edit, RecurrenceEdit::Rule(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_recurrence_rejects_folds_gaps_and_rebased_occurrences_before_write() {
+    for (edit, overrides) in [
+        (partial_end("20261025T003000Z"), json!({})),
+        (partial_end("20261025T013000Z"), json!({})),
+        (partial_end("20260329T023000"), json!({})),
+        (
+            partial_end("20260703"),
+            json!({"2026-06-02T09:00:00": {"title": "Moved"}}),
+        ),
+        (
+            partial_rule(),
+            json!({"2026-06-02T09:00:00": {"title": "Moved"}}),
+        ),
+    ] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(overrides);
+        transport.event_properties = serde_json::from_value(json!({
+            "recurrenceRules": [{"frequency": "daily"}], "timeZone": "Europe/Oslo"
+        }))
+        .expect("properties");
+        let error = update(
+            transport.account(),
+            EventId("one".into()),
+            EventPatch {
+                recurrence: Some(edit),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unsafe cutoff or edited occurrence");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(transport.calls().len(), 1);
+        assert_eq!(transport.calls()[0].0, "CalendarEvent/get");
+    }
+}
+
+#[test]
+fn partial_recurrence_rule_cutoff_uses_the_authored_clock() {
+    let current = jmap_event(json!({
+        "start": "2026-06-01T09:00:00", "timeZone": "Europe/Oslo",
+        "duration": "PT1H", "recurrenceRules": [{"frequency": "daily"}]
+    }));
+    let edit = |until| EventPatch {
+        start: Some(EventTime::from_observed(
+            "2026-06-01T09:00:00",
+            Some("America/New_York".into()),
+        )),
+        end: Some(EventTime::from_observed(
+            "2026-06-01T10:00:00",
+            Some("America/New_York".into()),
+        )),
+        recurrence: Some(RecurrenceEdit::Rule(
+            format!("FREQ=WEEKLY;UNTIL={until}").parse().expect("rule"),
+        )),
+        ..Default::default()
+    };
+    for (until, expected) in [
+        ("20260703T150000Z", "2026-07-03T11:00:00"),
+        ("20260703", "2026-07-03T23:59:59.999999999"),
+    ] {
+        let patch = edit(until);
+        let encoded = jmap_patch_from_event_patch(
+            &patch,
+            &event_context_from_patch(&patch, Some(&current)),
+            AccountOperation::EventUpdate,
+        )
+        .expect("replacement on the new clock");
+        assert_eq!(encoded.properties["timeZone"], "America/New_York");
+        assert_eq!(encoded.properties["recurrenceRules"][0]["until"], expected);
+    }
+    for all_day in [false, true] {
+        assert_eq!(
+            ical_until_from_jmap(
+                "2026-07-03T23:59:59.999999999",
+                "2026-06-01T09:00:00",
+                all_day,
+                Some("America/New_York")
+            )
+            .expect("end of day carries the cutoff date"),
+            "20260703",
+        );
+    }
 }

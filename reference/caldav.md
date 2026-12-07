@@ -737,14 +737,26 @@ its scope and action.
   UTC instants they name (no RFC 5545 spelling exists for a zoneless non-UTC
   offset; a reader matching by instant, as this crate's does, gets the same
   occurrences back).
-  A patch's recurrence is read through `EventPatch::recurrence_write`
-  (`reference/types.md`): `RecurrenceEdit::Clear` removes the recurrence
-  lines, subject to the override and dropped-date refusals, and a
-  `RecurrenceEdit::Set` with no rule and no dates (a copied read of an
-  override or a one-off) is no edit. `event_update` drops it before the
-  relocation content test and the splice, so a title edit carrying it
-  splices like the title alone instead of being refused as a recurrence
-  replacement.
+  Whole-schedule edits use `EventPatch::recurrence_write`
+  (`reference/types.md`). `RecurrenceEdit::Clear` removes the projected
+  recurrence lines, subject to the override and dropped-date refusals.
+  A `RecurrenceEdit::Set` with no rule and no dates is treated as a no-op
+  before checking whether a relocation needs a content write.
+
+  `RecurrenceEdit::Rule` replaces or adds one RRULE, including its termination.
+  `RecurrenceEdit::End` changes the stored RRULE's COUNT or UNTIL and preserves
+  its property header and remaining rule parts. Both preserve raw RDATE and
+  EXDATE lines, including parameters and unreadable values. An Outlook user
+  editing the repeat pattern or cutoff expects existing additions and
+  cancellations to survive. Both refuse a second RRULE, any EXRULE, or any
+  override VEVENT as `Unsupported(DataRepresentation)`. End also requires
+  an existing RRULE and refuses any supplied start or all-day field. Rule
+  accepts those fields only when the resource has no stored recurrence dates.
+  A new cutoff must match the written DTSTART clock and value type. A
+  floating cutoff on a fixed TZID uses the existing UTC conversion. Other
+  named clocks require a UTC cutoff. The update uses the existing conditional
+  PUT and cross-calendar relocation checks for the fetched body.
+
   `RECURRENCE-ID` is read with its `TZID` and `VALUE` onto the master's clock
   (see the recurrence-qualified ids above) and never written by this writer: a
   create mints a fresh UID, so a supplied `recurrence_id` would name a slot of

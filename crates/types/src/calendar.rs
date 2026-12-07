@@ -9,7 +9,10 @@ pub mod range;
 pub mod recurrence;
 pub mod recurrence_dates;
 pub use range::{RangeWindow, RangeWindowError, Transition, ViewerZone, ViewerZoneError};
-pub use recurrence::{RecurrenceDay, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil};
+pub use recurrence::{
+    RecurrenceDay, RecurrenceEnd, RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError,
+    RecurrenceUntil,
+};
 pub use recurrence_dates::{
     OccurrenceKey, OccurrenceKeyError, Period, PeriodEnd, RecurrenceDate, SeriesClock,
 };
@@ -628,7 +631,10 @@ pub struct EventRecurrence {
     /// end-only range edit of what it stores (Graph). A `Set` with no rule and
     /// no dates stays no edit whatever this says. A caller copying one
     /// occurrence as a standalone event, or writing a schedule the user
-    /// built, sends a fresh recurrence, which is not marked.
+    /// built, sends a fresh recurrence, which is not marked. A caller changing
+    /// only the rule or its end of a marked series sends
+    /// [`RecurrenceEdit::Rule`] or [`RecurrenceEdit::End`], which keep the
+    /// stored dates rather than restating them.
     pub incomplete: bool,
 }
 
@@ -803,12 +809,36 @@ pub struct EventPatch {
 /// holds); one marked [`incomplete`](EventRecurrence::incomplete) is refused
 /// unless so recognised. An editor should leave `recurrence` out when the user
 /// did not touch the schedule.
+///
+/// [`Rule`](Self::Rule) and [`End`](Self::End) name what changes instead of
+/// restating the schedule, so they work on a series read `incomplete`: the
+/// stored RDATE / EXDATE values (including any the read could not show) are
+/// never restated, so nothing the read lost can be deleted. An Outlook user
+/// who changes when a series repeats, or when it stops, expects the meetings
+/// they cancelled to stay cancelled and the ones they added to stay added,
+/// whether or not this client could display them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecurrenceEdit {
     /// Write this recurrence. One with no rule, no RDATE and no EXDATE is no
     /// edit (see the type docs).
     Set(EventRecurrence),
+    /// Replace the series' rule (its end included) with this one the user
+    /// built, keeping every stored RDATE and EXDATE as stored. On an event
+    /// with no rule it makes the event recur. Refused `Unsupported` where the
+    /// stored rule part is beyond the shared model (a second RRULE, an
+    /// EXRULE or its JSCalendar equivalent), where edited occurrences would
+    /// be orphaned, and when the patch also moves the start or the all-day
+    /// mode while stored dates are kept (they are keys on the stored clock).
+    Rule(RecurrenceRule),
+    /// Change only how the stored rule terminates, keeping its pattern, its
+    /// anchor and every stored RDATE and EXDATE: the edit that works when the
+    /// pattern itself was read inexactly. It is a RULE end: an RDATE after
+    /// the cutoff still adds its meeting. Refused `Unsupported` on an event
+    /// with no stored rule, where the stored rule part is beyond the shared
+    /// model (Graph excepted: its single pattern is kept natively), and
+    /// whenever the patch also carries `start` or `is_all_day`.
+    End(RecurrenceEnd),
     /// Make the event a one-off. A provider may refuse where removing the
     /// rule would lose data it holds (edited occurrences, dates it could not
     /// read).
@@ -849,16 +879,45 @@ impl EventPatch {
         self
     }
 
-    /// The recurrence a provider writes: `None` leaves it alone, an empty
-    /// value (no rule, no dates) clears it, anything else is the schedule to
-    /// write. A `Set` that writes no schedule reads as `None`.
+    /// The whole-schedule recurrence a provider writes: `None` leaves it
+    /// alone, an empty value (no rule, no dates) clears it, anything else is
+    /// the schedule to write. A `Set` that writes no schedule reads as `None`,
+    /// and so do [`RecurrenceEdit::Rule`] and [`RecurrenceEdit::End`], which
+    /// restate no schedule: see [`rule_edit`](Self::rule_edit) and
+    /// [`end_edit`](Self::end_edit).
     #[must_use]
     pub fn recurrence_write(&self) -> Option<&EventRecurrence> {
         match self.recurrence.as_ref()? {
             RecurrenceEdit::Set(recurrence) if recurrence.is_schedule_empty() => None,
             RecurrenceEdit::Set(recurrence) => Some(recurrence),
             RecurrenceEdit::Clear => Some(&CLEARED_RECURRENCE),
+            RecurrenceEdit::Rule(_) | RecurrenceEdit::End(_) => None,
         }
+    }
+
+    /// The rule a [`RecurrenceEdit::Rule`] installs over the stored dates.
+    #[must_use]
+    pub fn rule_edit(&self) -> Option<&RecurrenceRule> {
+        match self.recurrence.as_ref()? {
+            RecurrenceEdit::Rule(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The termination a [`RecurrenceEdit::End`] gives the stored rule.
+    #[must_use]
+    pub fn end_edit(&self) -> Option<&RecurrenceEnd> {
+        match self.recurrence.as_ref()? {
+            RecurrenceEdit::End(end) => Some(end),
+            _ => None,
+        }
+    }
+
+    /// Whether the patch changes the recurrence at all: a whole-schedule
+    /// write, a rule edit or an end edit.
+    #[must_use]
+    pub fn changes_recurrence(&self) -> bool {
+        self.recurrence_write().is_some() || self.rule_edit().is_some() || self.end_edit().is_some()
     }
 }
 

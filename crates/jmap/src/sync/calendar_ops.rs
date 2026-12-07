@@ -362,8 +362,12 @@ pub(crate) fn update(
         }
         let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
         // Judged on the encoded patch, after the read: what reaches the
-        // server, against the state the write is pinned to.
-        if let Some((raw, _)) = &current {
+        // server, against the state the write is pinned to. Rule replaces
+        // the old cutoff, and its own guard already refuses an authored
+        // start whenever dates would be kept on their old clock.
+        if let Some((raw, _)) = &current
+            && patch.rule_edit().is_none()
+        {
             refuse_rekeyed_overrides(
                 &jmap_patch,
                 patch.start.as_ref(),

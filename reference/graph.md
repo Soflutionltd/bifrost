@@ -683,8 +683,8 @@ takes from `DTSTART` (the weekday, the day of month, the month) come from the
 event start; a timed `UNTIL` becomes the inclusive local end date in the
 event's zone (see the cutoff rule below); and `WKST` is carried
 as `firstDayOfWeek` on weekly patterns. The range `startDate` is the series'
-local start date. A recurrence patch with no `start` on an event that already
-recurs is one of two things, decided on the rule text. When its RRULE equals
+local start date. A `RecurrenceEdit::Set` with no `start` on an event that
+already recurs is one of two things, decided on the rule text. When its RRULE equals
 the rule a consumer reads for the stored series (parts in any order, `BYDAY`
 as a set, numbers by value, `INTERVAL=1` and `WKST=MO` as the defaults they
 are, no part named twice, and a lone `BYMONTHDAY=-1` as any stored absolute
@@ -838,6 +838,18 @@ is `Request(Malformed)` naming `start`; the caller restates the recurrence
 with a later end. An end on the start date is valid when that date can carry
 an occurrence, and a stored end or pattern this crate cannot read is sent back
 unchecked.
+An explicit `RecurrenceEdit::Rule` compiles the authored rule and its end
+through the replacement path, even when the rule matches the stored projection.
+It uses the same start anchoring as a replacement `Set`. Graph has no
+RDATE or EXDATE fields to rewrite. `RecurrenceEdit::End` requires a stored
+pattern and range and refuses any supplied `start` or `is_all_day`, even a
+copy of the stored value. It writes the stored pattern and range start and
+zone with only the range kind and terminal fields replaced. A timed cutoff
+uses the stored pattern and clock under the same cutoff rule as a legacy
+range edit. An Outlook user changing when a series stops expects its dates
+and count origin kept, including when the stored pattern has no exact RRULE
+projection. Both variants use the schedule update's If-Match guard and refuse
+on occurrences and exceptions.
 `RecurrenceEdit::Clear` clears the series (`"recurrence": null`); a
 `RecurrenceEdit::Set` carrying no rule and no dates, as a series whose pattern
 could not be read is delivered, is a copied read and leaves the series alone

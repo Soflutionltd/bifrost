@@ -2066,6 +2066,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ruleonly_update_uses_the_fetched_body_and_validator() {
+        let url = "https://dav.example.test/cal/a.ics";
+        let exdate = "EXDATE;X-KEEP=literal:20260608T090000Z\r\n";
+        let source = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260601T090000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=9\r\n{exdate}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        for edit in [
+            bifrost_types::RecurrenceEdit::Rule("FREQ=DAILY;COUNT=3".parse().unwrap()),
+            bifrost_types::RecurrenceEdit::End(bifrost_types::RecurrenceEnd::count(3).unwrap()),
+        ] {
+            let expected_rule = match edit {
+                bifrost_types::RecurrenceEdit::Rule(_) => "RRULE:FREQ=DAILY;COUNT=3\r\n",
+                _ => "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3\r\n",
+            };
+            let response = |status, body| DavResponse {
+                retry_after: None,
+                status,
+                headers: HeaderMap::new(),
+                body,
+                url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+            };
+            let mut fetched = response(StatusCode::OK, source.clone());
+            fetched
+                .headers
+                .insert(reqwest::header::ETAG, "\"v1\"".parse().unwrap());
+            let script = dav_script([fetched, response(StatusCode::NO_CONTENT, String::new())]);
+            let client = CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            );
+            let account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            account
+                .event_update(
+                    EventId(url.into()),
+                    EventPatch {
+                        recurrence: Some(edit),
+                        ..EventPatch::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let requests = transcripts(&script);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[1].method, reqwest::Method::PUT);
+            assert_eq!(requests[1].headers[reqwest::header::IF_MATCH], "\"v1\"");
+            assert!(requests[1].body.contains(expected_rule));
+            assert!(requests[1].body.contains(exdate));
+        }
+    }
+
     /// A member of a filtered query's answer: href plus etag, no body.
     fn queried(name: &str) -> String {
         format!(

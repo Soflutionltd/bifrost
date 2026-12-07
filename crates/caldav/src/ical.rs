@@ -13,7 +13,8 @@ use bifrost_types::calendar::{
 use bifrost_types::{
     AttendeeRole, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee, EventAvailability,
     EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus,
-    EventTime, EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    EventTime, EventTimeKind, EventVisibility, ProtocolKind, ReminderRelativeTo, ReminderTrigger,
+    RsvpStatus,
 };
 use caldata::{ContentLineParser, LineReader};
 use jiff::tz::{Offset, TimeZone};
@@ -521,7 +522,8 @@ pub(crate) enum PatchError {
     /// project: an RDATE / EXDATE value was dropped (an unresolvable TZID, a
     /// value type the property does not allow, a malformed member), or the
     /// master carries more than one RRULE where the shared model holds one.
-    /// The replacement would delete what was not read, so this too is
+    /// The replacement would delete what was not read. Also used when a
+    /// rule-only or end-only edit cannot safely express the requested change.
     /// `Unsupported`.
     UnrepresentableRecurrence,
     /// The body holds no complete VEVENT to splice into, or will not tokenize.
@@ -607,7 +609,7 @@ pub(crate) fn patch_to_ical(
     // test `events_from_ical` applies when it mints an override's id - so one
     // nested inside a VALARM or a skipped component is not an override here
     // either.
-    if patch.recurrence_write().is_some() && blocks.iter().any(is_override_block) {
+    if patch.changes_recurrence() && blocks.iter().any(is_override_block) {
         return Err(PatchError::RecurrenceOverride);
     }
     // The VEVENT `event_from_ical` projected, by the same selection: the event
@@ -617,6 +619,34 @@ pub(crate) fn patch_to_ical(
     let target = select_block_index(&blocks, &keys, current.recurrence.recurrence_id)
         .map_err(|_| PatchError::NoSpliceableVevent)?;
     let master = blocks.get(target).ok_or(PatchError::NoSpliceableVevent)?;
+    let rule_edit = patch.rule_edit();
+    let end_edit = patch.end_edit();
+    let stored_rule = if rule_edit.is_some() || end_edit.is_some() {
+        let mut rules = master
+            .props
+            .iter()
+            .zip(&master.span.prop_lines)
+            .filter(|(prop, _)| prop.name == "RRULE");
+        let first = rules.next();
+        // A user editing a repeat rule or cutoff expects existing exceptions
+        // to survive. Inspect the stored lines even when projection lost them.
+        if rules.next().is_some() || master.props.iter().any(|prop| prop.name == "EXRULE") {
+            return Err(PatchError::UnrepresentableRecurrence);
+        }
+        let touches_start = patch.start.is_some() || patch.is_all_day.is_some();
+        if (end_edit.is_some() && (touches_start || first.is_none()))
+            || (touches_start
+                && master
+                    .props
+                    .iter()
+                    .any(|prop| matches!(prop.name.as_str(), "RDATE" | "EXDATE")))
+        {
+            return Err(PatchError::UnrepresentableRecurrence);
+        }
+        first
+    } else {
+        None
+    };
     let master_start = block_start(master, &zones);
     let master_series = series_clock(&master_start, &zones);
     // Each bound is bound to the clock its own stored line spells (see
@@ -729,7 +759,9 @@ pub(crate) fn patch_to_ical(
         let fails_utc = |rule: &RecurrenceRule| {
             !shared_dates::rule_survives_rekey(rule, &merged.start, &keys, &wire)
         };
-        let needs_fixed = if patch.recurrence_write().is_some() {
+        let needs_fixed = if let Some(rule) = rule_edit {
+            fails_utc(rule)
+        } else if patch.recurrence_write().is_some() {
             parsed_write_rule(&merged.recurrence)?
                 .as_ref()
                 .is_some_and(fails_utc)
@@ -809,7 +841,7 @@ pub(crate) fn patch_to_ical(
         }
         replace_names.push("CLASS");
     }
-    if patch.recurrence_write().is_some() {
+    if patch.changes_recurrence() {
         // The recurrence lines are written on the clock of the `DTSTART` the
         // body will carry. A patch that does not rewrite it keeps the stored
         // line, so its clock is the stored start's: a legacy
@@ -824,15 +856,43 @@ pub(crate) fn patch_to_ical(
         } else {
             (&master_series, &current_start)
         };
-        push_recurrence_on(
-            &mut replacements,
-            &merged.recurrence,
-            anchor,
-            written_clock,
-            &zones,
-            fixed.as_ref(),
-        )?;
-        replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
+        if let Some(rule) = rule_edit {
+            let fixed_clock = fixed.as_ref().map(FixedStart::clock);
+            let keys = fixed_clock
+                .clone()
+                .unwrap_or_else(|| series_clock(anchor, &zones));
+            let clock = fixed_clock.as_ref().unwrap_or(written_clock);
+            let text = rule_text_on_clock(rule, anchor, &keys, clock, true)?;
+            replacements.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
+            replace_names.push("RRULE");
+        } else if let Some(end) = end_edit {
+            let (prop, &line_number) = stored_rule.ok_or(PatchError::UnrepresentableRecurrence)?;
+            let rule = end
+                .applied_to(&prop.value)
+                .map_err(|_| PatchError::UnrepresentableRecurrence)?;
+            let text = rule_text_on_clock(&rule, anchor, written_clock, written_clock, true)?;
+            let line = LineReader::from_slice(raw_ical.as_bytes())
+                .flatten()
+                .find(|line| line.number() == line_number)
+                .ok_or(PatchError::NoSpliceableVevent)?;
+            let header = line
+                .as_str()
+                .strip_suffix(&prop.value)
+                .filter(|header| header.ends_with(':'))
+                .ok_or(PatchError::NoSpliceableVevent)?;
+            replacements.push(format!("{header}{text}"));
+            replace_names.push("RRULE");
+        } else {
+            push_recurrence_on(
+                &mut replacements,
+                &merged.recurrence,
+                anchor,
+                written_clock,
+                &zones,
+                fixed.as_ref(),
+            )?;
+            replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
+        }
     }
     if patch.attendees.is_some() {
         for attendee in &merged.attendees {
@@ -1183,7 +1243,7 @@ fn master_unmoved(
 /// series moved to 10:00Z under `UNTIL=...T090000Z` silently loses its last
 /// meeting.
 fn keeps_rule_until(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
-    patch.recurrence_write().is_none()
+    !patch.changes_recurrence()
         && blocks
             .iter()
             .filter(|block| !is_override_block(block))
@@ -3446,16 +3506,7 @@ fn push_recurrence_on(
         .unwrap_or_else(|| series_clock(start, zones));
     let wire = fixed_clock.as_ref().unwrap_or(wire);
     if let Some(rule) = parsed_write_rule(recurrence)? {
-        if !shared_dates::rule_survives_rekey(&rule, start, &keys, wire) {
-            return Err(RULE_REPRESENTATION);
-        }
-        // A save that keeps a fixed TZID has the same cutoff requirements
-        // as the create. Replacing a rule must preserve the intended last
-        // meeting even when the caller reuses its original local cutoff.
-        let text = match wire.name().and(wire.zone()).and_then(constant_offset) {
-            Some(offset) if !start.is_all_day() => rule_on_fixed_clock(&rule, offset)?,
-            _ => rule.as_str().to_owned(),
-        };
+        let text = rule_text_on_clock(&rule, start, &keys, wire, false)?;
         lines.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
     }
     recurrence_dates::write_lines(
@@ -3486,6 +3537,45 @@ fn push_recurrence_on(
     // master. An existing override keeps its stored line, since its patches
     // never rewrite the recurrence lines.
     Ok(())
+}
+
+fn rule_text_on_clock(
+    rule: &RecurrenceRule,
+    start: &EventTime,
+    keys: &SeriesClock,
+    wire: &SeriesClock,
+    check_cutoff: bool,
+) -> Result<String, WriteError> {
+    if !shared_dates::rule_survives_rekey(rule, start, keys, wire) {
+        return Err(RULE_REPRESENTATION);
+    }
+    if let Some(offset) = wire.name().and(wire.zone()).and_then(constant_offset)
+        && !start.is_all_day()
+    {
+        return rule_on_fixed_clock(rule, offset);
+    }
+    // Rule and End author a new cutoff. A cutoff on a different clock can
+    // drop the last meeting. Whole-schedule writes retain their existing
+    // cutoff handling.
+    if check_cutoff && let Some(until) = rule.until() {
+        let compatible = match (start.kind(), until) {
+            (EventTimeKind::Date(_), RecurrenceUntil::Date(_)) => true,
+            (EventTimeKind::Floating(_), RecurrenceUntil::DateTime { utc, .. })
+                if wire.name().is_none() && wire.zone().is_none() =>
+            {
+                !utc
+            }
+            (
+                EventTimeKind::Zoned(_) | EventTimeKind::Offset(_) | EventTimeKind::Floating(_),
+                RecurrenceUntil::DateTime { utc, .. },
+            ) => utc,
+            _ => false,
+        };
+        if !compatible {
+            return Err(RULE_REPRESENTATION);
+        }
+    }
+    Ok(rule.as_str().to_owned())
 }
 
 fn parsed_write_rule(recurrence: &EventRecurrence) -> Result<Option<RecurrenceRule>, WriteError> {
@@ -4639,6 +4729,156 @@ mod tests {
             let recurrence = read(extra);
             assert_eq!(recurrence.rrule.as_deref(), Some("FREQ=DAILY"), "{extra:?}");
             assert!(recurrence.incomplete, "{extra:?}");
+        }
+    }
+
+    fn recurrence_edit_fixture(start: &str, recurrence: &str) -> CalendarEvent {
+        parse_event(
+            "/cal/one.ics".into(),
+            CalendarId("/cal/".into()),
+            None,
+            &format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n{start}\r\n{recurrence}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            ),
+        )
+    }
+
+    fn rule_only_patch() -> EventPatch {
+        EventPatch {
+            recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY;COUNT=3".parse().unwrap())),
+            ..EventPatch::default()
+        }
+    }
+
+    fn end_only_patch(end: bifrost_types::RecurrenceEnd) -> EventPatch {
+        EventPatch {
+            recurrence: Some(RecurrenceEdit::End(end)),
+            ..EventPatch::default()
+        }
+    }
+
+    #[test]
+    fn ruleonly_edits_keep_native_dates_and_end_keeps_the_pattern_and_header() {
+        let rule = "rRuLe;X-INFO=\"a:b\":FREQ=WEEKLY;BYDAY=MO;count=9";
+        let dates = "RDATE;X-EXTRA=keep:20260608T090000Z\r\nEXDATE;TZID=Unknown:broken,\r\n 20260615T090000\r\n";
+        let current =
+            recurrence_edit_fixture("DTSTART:20260601T090000Z", &format!("{rule}\r\n{dates}"));
+        assert!(current.recurrence.incomplete);
+        let replaced = patch_to_ical(&current, &rule_only_patch()).unwrap();
+        assert!(replaced.contains(dates));
+        assert!(replaced.contains("RRULE:FREQ=DAILY;COUNT=3\r\n"));
+        assert!(!replaced.contains(rule));
+        let ended = patch_to_ical(
+            &current,
+            &end_only_patch(bifrost_types::RecurrenceEnd::never()),
+        )
+        .unwrap();
+        assert!(ended.contains(dates));
+        assert!(ended.contains("rRuLe;X-INFO=\"a:b\":FREQ=WEEKLY;BYDAY=MO\r\n"));
+        assert!(!ended.contains(rule));
+    }
+
+    #[test]
+    fn ruleonly_edits_refuse_extra_rules_and_overrides() {
+        for extra in [
+            "RRULE:FREQ=WEEKLY\r\n",
+            "EXRULE:FREQ=WEEKLY;BYDAY=MO\r\n",
+            "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260602T090000Z\r\nDTSTART:20260602T090000Z\r\n",
+        ] {
+            let current = recurrence_edit_fixture(
+                "DTSTART:20260601T090000Z",
+                &format!("RRULE:FREQ=DAILY\r\n{extra}"),
+            );
+            let expected = if extra.starts_with("END:") {
+                PatchError::RecurrenceOverride
+            } else {
+                PatchError::UnrepresentableRecurrence
+            };
+            for patch in [
+                rule_only_patch(),
+                end_only_patch(bifrost_types::RecurrenceEnd::never()),
+            ] {
+                assert_eq!(patch_to_ical(&current, &patch), Err(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn ruleonly_edits_guard_anchor_presence_and_require_a_rule_for_end() {
+        let start = "DTSTART:20260601T090000Z";
+        let dates = recurrence_edit_fixture(start, "RRULE:FREQ=DAILY\r\nEXDATE:broken\r\n");
+        let rule = recurrence_edit_fixture(start, "RRULE:FREQ=DAILY\r\n");
+        let empty = recurrence_edit_fixture(start, "");
+        let end = end_only_patch(bifrost_types::RecurrenceEnd::never());
+        assert_eq!(
+            patch_to_ical(&empty, &end),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        for times in [
+            EventPatch {
+                start: Some(rule.start.clone()),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                is_all_day: Some(false),
+                ..EventPatch::default()
+            },
+        ] {
+            for (event, edit) in [(&rule, end.clone()), (&dates, rule_only_patch())] {
+                let patch = EventPatch {
+                    recurrence: edit.recurrence,
+                    ..times.clone()
+                };
+                assert_eq!(
+                    patch_to_ical(event, &patch),
+                    Err(PatchError::UnrepresentableRecurrence)
+                );
+            }
+        }
+        let bounded = recurrence_edit_fixture(start, "RRULE:FREQ=DAILY;UNTIL=20260601T090000Z\r\n");
+        let new_rule = "FREQ=DAILY;UNTIL=20260610T100000Z";
+        for current in [&empty, &bounded] {
+            let moved = patch_to_ical(
+                current,
+                &EventPatch {
+                    start: Some(EventTime::parse("2026-06-02T10:00:00Z", None).unwrap()),
+                    recurrence: Some(RecurrenceEdit::Rule(new_rule.parse().unwrap())),
+                    ..EventPatch::default()
+                },
+            )
+            .unwrap();
+            assert!(moved.contains("DTSTART:20260602T100000Z\r\n"));
+            assert!(moved.contains(&format!("RRULE:{new_rule}\r\n")));
+            assert!(!moved.contains("UNTIL=20260601T090000Z"));
+        }
+    }
+
+    #[test]
+    fn ruleonly_end_carries_the_cutoff_on_the_stored_clock() {
+        let until = RecurrenceUntil::DateTime {
+            date: civil::date(2026, 6, 8),
+            hour: 9,
+            minute: 0,
+            second: 0,
+            utc: false,
+        };
+        let patch = end_only_patch(bifrost_types::RecurrenceEnd::until(until).unwrap());
+        let fixed = recurrence_edit_fixture(
+            "DTSTART;TZID=Etc/GMT-1:20260601T090000",
+            "RRULE:FREQ=WEEKLY;COUNT=9\r\n",
+        );
+        let body = patch_to_ical(&fixed, &patch).unwrap();
+        assert!(body.contains("RRULE:FREQ=WEEKLY;UNTIL=20260608T080000Z\r\n"));
+        for start in [
+            "DTSTART;TZID=Europe/Oslo:20260601T090000",
+            "DTSTART:20260601T090000Z",
+            "DTSTART;VALUE=DATE:20260601",
+        ] {
+            let event = recurrence_edit_fixture(start, "RRULE:FREQ=WEEKLY;COUNT=9\r\n");
+            assert_eq!(
+                patch_to_ical(&event, &patch),
+                Err(PatchError::Write(RULE_REPRESENTATION))
+            );
         }
     }
 

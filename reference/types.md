@@ -1252,7 +1252,8 @@ it carries no object resource identity.
 ## Recurrence syntax and observations
 
 `calendar::recurrence` owns `RecurrenceRule`, `RecurrenceUntil`,
-`RecurrenceDay` and `RecurrenceRuleError`, also exported at the crate root.
+`RecurrenceDay`, `RecurrenceEnd`, `RecurrenceEndKind` and
+`RecurrenceRuleError`, also exported at the crate root.
 The private parsed rule validates RFC 5545 parts, numeric bounds, duplicates,
 COUNT/UNTIL exclusion and frequency-dependent BY constraints. UNTIL retains
 DATE, floating DATE-TIME and UTC DATE-TIME separately; BYDAY carries a weekday
@@ -1298,6 +1299,42 @@ body or object written over may itself hold what the model cannot carry), and
 `Clear` stays subject to the refusals a provider makes where removing the
 rule would lose data it holds. An editor should leave `recurrence` out when
 the user did not touch the schedule.
+
+**Rule-only and end-only edits.** `RecurrenceEdit::Rule(RecurrenceRule)`
+replaces the series' rule (its end included) with one the user built and
+keeps every stored RDATE and EXDATE as stored; `RecurrenceEdit::End(
+RecurrenceEnd)` changes only how the stored rule terminates, keeping its
+pattern, anchor and dates. Neither restates dates, so neither can drop what a
+read lost, and both work on a series read `incomplete`: an Outlook user who
+changes when a series repeats, or when it stops, expects cancelled meetings to
+stay cancelled and added ones to stay added, shown here or not. They are two
+operations rather than one inferred from a rule's text because the intents
+differ: an end-only edit inferred from a restated rule would compile the old,
+possibly lossy, projection over a pattern changed since the read, and an
+authored replacement equal but for its end would silently keep a stored
+pattern. `RecurrenceEnd` is opaque (`never`, `count`, `until`), each
+constructor round-tripping through the RRULE parser, so a `COUNT` past
+`i32::MAX` or an out-of-range `UNTIL` cannot be built; `applied_to` is the
+shared text-level termination edit. `End` is a RULE end: an RDATE after the
+cutoff still adds its meeting. `EventPatch::recurrence_write` yields `None`
+for both; providers read them through `rule_edit` and `end_edit`, and
+`changes_recurrence` is the presence test covering all three writes.
+
+Provider contract: `Rule` is refused `Unsupported` where the stored rule part is beyond the
+shared model (Google: any recurrence line other than at most one RRULE and
+recognizable RDATE / EXDATE lines; CalDAV: a second RRULE or an EXRULE; JMAP:
+several `recurrenceRules` or any `excludedRecurrenceRules`), where edited
+occurrences would be orphaned (CalDAV override VEVENTs, JMAP patched
+overrides), and when the same patch carries `start` or `is_all_day` while
+stored dates are kept, since those are keys on the stored clock. Graph
+compiles `Rule` as a replacement, never as an echo or range edit. `End` needs
+exactly one stored rule, is refused whenever the patch carries `start` or
+`is_all_day`, edits the native rule in place (the RRULE value with its
+property header kept, the JMAP rule object's `count` / `until`, Graph's range
+over its stored pattern), and refuses an `UNTIL` it cannot carry onto the
+stored clock exactly. JMAP refuses both on a row with a native
+`recurrenceId`. Until a provider wires them it refuses both `Unsupported`
+before any I/O, never reading them as no edit.
 
 **Recurrence on create.** Every provider refuses an `EventCreate` whose
 recurrence is marked `incomplete` `Unsupported` before any I/O, even one with

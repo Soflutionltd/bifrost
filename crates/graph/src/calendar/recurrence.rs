@@ -3,6 +3,7 @@
 use super::time_zone::{graph_time_zone_name, resolve_time_zone};
 use super::wire::{GraphRecurrence, GraphRecurrencePattern, GraphRecurrenceRange};
 use bifrost_types::EventTime;
+use bifrost_types::calendar::{RecurrenceRule, RecurrenceUntil};
 use jiff::civil;
 use jiff::tz::Offset;
 use jiff::tz::TimeZone;
@@ -769,7 +770,8 @@ pub(crate) fn match_stored_rule(
             if requested == projected {
                 return Ok(StoredRuleMatch::Echo);
             }
-            let until = requested.remove("UNTIL");
+            requested.remove("UNTIL");
+            let until = parsed.until();
             requested.remove("COUNT");
             let projected_until = projected.remove("UNTIL");
             projected.remove("COUNT");
@@ -783,8 +785,8 @@ pub(crate) fn match_stored_rule(
                 // Only a timed UNTIL landing on the stored end is an echo.
                 return Ok(match (until, projected_until) {
                     (Some(until), Some(_))
-                        if requested_end(&until, stored, anchor).ok()
-                            == range_end_date_of(stored) =>
+                        if stored_until_end(until, stored, anchor)
+                            .is_ok_and(|end| Some(end) == range_end_date_of(stored)) =>
                     {
                         StoredRuleMatch::Echo
                     }
@@ -800,7 +802,7 @@ pub(crate) fn match_stored_rule(
             // the echo above.
             let end = match until {
                 Some(until) => {
-                    let end = requested_end(&until, stored, anchor)?;
+                    let end = stored_until_end(until, stored, anchor)?;
                     if Some(end) == range_end_date_of(stored) {
                         return Ok(StoredRuleMatch::Echo);
                     }
@@ -829,14 +831,11 @@ fn range_end_date_of(stored: &GraphRecurrence) -> Option<civil::Date> {
 /// pattern is the series being kept, and its admission check proves only
 /// from fields it could read, so an unreadable field makes the placement more
 /// conservative, never wrong.
-fn requested_end(
-    until: &str,
+pub(crate) fn stored_until_end(
+    until: RecurrenceUntil,
     stored: &GraphRecurrence,
     anchor: Option<&RecurrenceAnchor>,
 ) -> Result<civil::Date, RecurrenceRefusal> {
-    let until = until
-        .parse::<bifrost_types::calendar::RecurrenceUntil>()
-        .map_err(|_| malformed_rrule("UNTIL is not a DATE or DATE-TIME"))?;
     match project_until(until)? {
         RRuleUntil::Date(date) => Ok(date),
         until => {
@@ -1323,6 +1322,12 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
     let parsed = rrule
         .parse::<bifrost_types::calendar::RecurrenceRule>()
         .map_err(|error| malformed_rrule(error.to_string()))?;
+    compile_recurrence_rule(&parsed)
+}
+
+pub(crate) fn compile_recurrence_rule(
+    parsed: &RecurrenceRule,
+) -> Result<GraphRecurrenceRule, RecurrenceRefusal> {
     for (key, _) in parsed.parts() {
         if ![
             "FREQ",
@@ -1354,11 +1359,11 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
     let interval = parsed.interval();
     let count = parsed.count();
     let until = parsed.until().map(project_until).transpose()?;
-    let month = rrule_single_number(&parsed, "BYMONTH")?;
-    let mut month_end = month_end_day(&parsed);
+    let month = rrule_single_number(parsed, "BYMONTH")?;
+    let mut month_end = month_end_day(parsed);
     let mut day_of_month = match month_end {
         Some(day) => Some(day),
-        None => rrule_single_number(&parsed, "BYMONTHDAY")?,
+        None => rrule_single_number(parsed, "BYMONTHDAY")?,
     };
     // A lone `BYMONTHDAY=-1` is the last day of every month the rule visits,
     // which is Graph's longest day of that month: Exchange places it on
@@ -1392,7 +1397,7 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
     // The clamp form's BYSETPOS is part of the absolute day, not an index.
     let set_pos = match month_end {
         Some(_) => None,
-        None => rrule_single_number(&parsed, "BYSETPOS")?,
+        None => rrule_single_number(parsed, "BYSETPOS")?,
     };
     let index = set_pos
         .map(|position| {
@@ -1675,10 +1680,7 @@ pub(crate) fn rrule_setpos_to_graph(position: i32) -> Option<&'static str> {
 /// (`YYYYMMDDTHHMMSS`) or a UTC DATE-TIME (the same with `Z`). Graph's range
 /// end is a local date, which a UTC value only yields once the event's time
 /// zone is known.
-fn project_until(
-    until: bifrost_types::calendar::RecurrenceUntil,
-) -> Result<RRuleUntil, RecurrenceRefusal> {
-    use bifrost_types::calendar::RecurrenceUntil;
+fn project_until(until: RecurrenceUntil) -> Result<RRuleUntil, RecurrenceRefusal> {
     match until {
         RecurrenceUntil::Date(date) => Ok(RRuleUntil::Date(date)),
         RecurrenceUntil::DateTime {

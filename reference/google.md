@@ -2493,10 +2493,10 @@ start the snapshot read returns, before any move. So a zoned exclusion written
 by another client still excludes the same meeting after a bifrost recurrence
 save.
 
-A recurrence patch replaces the whole array, so `update` first reads the event
-and refuses the patch as `Unsupported` when the projection did not carry every
-line whole: a dropped RDATE/EXDATE value, a second RRULE, an EXRULE, a line of
-any other name or one that does not tokenise. An Outlook-style user who only
+A schedule replacement or clear writes the whole array. The update reads
+the event first and refuses the patch as `Unsupported` if the projection
+lost any part of a line. That includes a dropped RDATE/EXDATE value, a second
+RRULE, an EXRULE, a line of any other name or one that does not tokenise. An Outlook-style user who only
 changed the repeat rule must not see a cancelled meeting come back; scalar
 edits stay available. That check sees only the snapshot, so a recurrence write
 whose input is marked `incomplete` (copied from a read that lost dates or
@@ -2520,6 +2520,26 @@ would emit the line without it. This is CalDAV's rule. With a move, the source i
 and the move response, which is the destination resource, is checked again and
 supplies the `If-Match`; a refusal there reports through the partial-commit
 path, since the move has committed.
+
+`RecurrenceEdit::Rule` installs the authored rule and its termination.
+`RecurrenceEdit::End` requires one stored RRULE and changes only its
+termination. It keeps the line header and the spelling and order of every
+other rule part. Both edits preserve each stored RDATE and EXDATE line
+verbatim, including unreadable date values. An Outlook user changing the
+pattern or cutoff expects cancelled and added meetings to remain as saved.
+An RDATE after an end-only cutoff still adds its meeting. Both edits refuse
+an EXRULE, a second RRULE, an unknown property, or a line that cannot be
+tokenised. The instance check applies to both edits.
+
+End edits refuse any supplied `start` or `is_all_day`. Rule edits refuse
+those fields when the snapshot has date lines. With no stored date lines a
+rule uses the authored start when supplied. UNTIL uses DATE for an all-day
+start and UTC for a zoned or fixed-offset start. A floating cutoff on a
+zoned or fixed-offset clock is converted only when it names one exact
+instant. Incompatible cutoff kinds and unresolvable conversions are
+`Unsupported`. The patch is conditioned on the snapshot etag, and a move
+rechecks the destination and rebuilds the array from its lines and clock
+before sending the destination PATCH.
 
 `recurrence_id` comes from `originalStartTime` as the shared key on the
 series clock, its `timeZone`: a `date` is a date key, an offset-less

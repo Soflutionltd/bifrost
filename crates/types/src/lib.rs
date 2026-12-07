@@ -84,9 +84,9 @@ pub use calendar::{
     AttendeeRole, Calendar, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
     EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
     EventRecurrence, EventReminder, EventSearchRequest, EventStatus, EventTime, EventTimeError,
-    EventTimeKind, EventVisibility, RecurrenceDay, RecurrenceEdit, RecurrenceRule,
-    RecurrenceRuleError, RecurrenceUntil, ReminderOffset, ReminderRelativeTo, ReminderTrigger,
-    RsvpStatus,
+    EventTimeKind, EventVisibility, RecurrenceDay, RecurrenceEdit, RecurrenceEnd,
+    RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil, ReminderOffset,
+    ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
 
 // Cloud-storage attachment hosting.

@@ -279,7 +279,7 @@ pub(crate) fn update(
     // a copied recurrence that writes no schedule is no change.
     let patch = patch.without_recurrence_echo();
     Box::pin(async move {
-        refuse_partial_recurrence(&patch)?;
+        validate_recurrence_input(&patch)?;
         let expected = patch
             .expected_version
             .as_ref()
@@ -325,21 +325,7 @@ pub(crate) fn update(
         } else {
             (None, None)
         };
-        // Recurrence dates with no start in the patch are keyed on the stored
-        // start's clock, which only the snapshot read knows: they are encoded
-        // from it below, before any move.
-        let recurrence_awaits_clock = google_patch
-            .as_ref()
-            .is_some_and(|wire| wire.recurrence.is_none())
-            && patch.recurrence_write().is_some();
-        // A recurrence patch replaces Google's whole `recurrence[]` array from
-        // the shared projection, and a patch with fewer than both bounds keeps
-        // the other bound's stored shape, so each is checked against the
-        // server state it writes over and conditioned on exactly the version
-        // that passed: see `write_snapshot`. The source is checked before any
-        // move, so a refusal leaves nothing committed.
-        let check_recurrence = patch.recurrence_write().is_some() && google_patch.is_some();
-        let needs_snapshot = check_recurrence || partial_mode.is_some();
+        let needs_snapshot = patch.changes_recurrence() || partial_mode.is_some();
         let mut if_match = expected.clone();
         if needs_snapshot {
             let current: GoogleEvent = client
@@ -353,26 +339,15 @@ pub(crate) fn update(
                 .map_err(|error| {
                     event_error(error, AccountOperation::EventUpdate, event.0.clone())
                 })?;
-            if recurrence_awaits_clock
-                && let (Some(wire), Some(recurrence)) =
-                    (google_patch.as_mut(), patch.recurrence_write())
-            {
-                let stored = current
-                    .start
-                    .clone()
-                    .map(event_time)
-                    .unwrap_or_else(unknown_event_time);
-                wire.recurrence = Some(
-                    recurrence_lines(recurrence, &stored, AccountOperation::EventUpdate)?
-                        .unwrap_or_default(),
-                );
-            }
-            let checks = SnapshotChecks {
-                recurrence: check_recurrence,
-                mode: partial_mode,
-                patch: google_patch.as_ref(),
-            };
-            if_match = Some(write_snapshot(&current, expected.as_deref(), checks)?);
+            if_match = Some(prepare_snapshot_patch(
+                &current,
+                expected.as_deref(),
+                &patch,
+                partial_mode,
+                google_patch
+                    .as_mut()
+                    .expect("snapshot checks require a field patch"),
+            )?);
         }
         let mut moved = false;
         if let Some(target_calendar) = patch.calendar_id.as_ref()
@@ -408,31 +383,18 @@ pub(crate) fn update(
                         EventId(join_event_id(&calendar_id, &native_event_id)),
                     )
                 };
-                // Recurrence dates keyed on the stored start are encoded again
-                // from the destination, the version the PATCH is conditioned
-                // on: a start changed between the source read and the move
-                // would otherwise go out under keys for the old clock.
-                if recurrence_awaits_clock
-                    && let (Some(wire), Some(recurrence)) =
-                        (google_patch.as_mut(), patch.recurrence_write())
-                {
-                    let stored = destination
-                        .start
-                        .clone()
-                        .map(event_time)
-                        .unwrap_or_else(unknown_event_time);
-                    wire.recurrence = Some(
-                        recurrence_lines(recurrence, &stored, AccountOperation::EventUpdate)
-                            .map_err(moved_error)?
-                            .unwrap_or_default(),
-                    );
-                }
-                let checks = SnapshotChecks {
-                    recurrence: check_recurrence,
-                    mode: partial_mode,
-                    patch: google_patch.as_ref(),
-                };
-                if_match = Some(write_snapshot(&destination, None, checks).map_err(moved_error)?);
+                if_match = Some(
+                    prepare_snapshot_patch(
+                        &destination,
+                        None,
+                        &patch,
+                        partial_mode,
+                        google_patch
+                            .as_mut()
+                            .expect("snapshot checks require a field patch"),
+                    )
+                    .map_err(moved_error)?,
+                );
             }
         }
         // A patch whose only fields have no Google wire form (an `is_all_day`
@@ -485,29 +447,22 @@ pub(crate) fn update(
     })
 }
 
-/// A recurrence write marked `incomplete` is refused `Unsupported` before any
-/// I/O. Its rule and RDATE and EXDATE lists are what a read could carry, not
-/// what the series holds (a lost date, or a second RRULE or EXRULE the shared
-/// model cannot show), and a replacement writes the whole `recurrence[]` array
-/// from them: replayed onto the series after it was repaired, or onto another
-/// series, it would delete what the read lost, and an Outlook user would see
-/// cancelled meetings come back or meetings vanish. The snapshot guard in
-/// `write_snapshot` cannot see this, since the snapshot it reads may be
-/// complete. A caller changing the schedule sends a recurrence it built,
-/// which is not marked incomplete. A copied read with no rule and no dates is
-/// no edit and never reaches here.
-fn refuse_partial_recurrence(patch: &EventPatch) -> Result<(), AccountError> {
+/// Check recurrence input before reading an event. An Outlook user changing
+/// only the end expects the same series anchor. A copied, incomplete schedule
+/// could make cancelled meetings come back or other meetings vanish if
+/// written onto a repaired or different series.
+fn validate_recurrence_input(patch: &EventPatch) -> Result<(), AccountError> {
+    if patch.end_edit().is_some() && (patch.start.is_some() || patch.is_all_day.is_some()) {
+        return Err(unsupported_event_update(
+            "Google end-only edits require the stored start and all-day mode",
+        ));
+    }
     if patch
         .recurrence_write()
         .is_some_and(|recurrence| recurrence.incomplete)
     {
-        let operation = AccountOperation::EventUpdate;
-        return Err(error::into_account_error(
-            crate::error::Error::unsupported_with(
-                operation,
-                "Google event recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
-            ),
-            GmailErrorContext::calendar_collection(operation),
+        return Err(unsupported_event_update(
+            "Google event recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
         ));
     }
     Ok(())
@@ -534,16 +489,85 @@ fn refuse_partial_create(event: &EventCreate) -> Result<(), AccountError> {
     Ok(())
 }
 
+fn unsupported_event_update(message: &'static str) -> AccountError {
+    let operation = AccountOperation::EventUpdate;
+    error::into_account_error(
+        crate::error::Error::unsupported_with(operation, message),
+        GmailErrorContext::calendar_collection(operation),
+    )
+}
+
+/// Validate and render against the same snapshot. A move can change the
+/// stored clock or recurrence lines, so the destination runs these steps again.
+fn prepare_snapshot_patch(
+    current: &GoogleEvent,
+    caller: Option<&str>,
+    patch: &EventPatch,
+    mode: Option<bool>,
+    wire: &mut GoogleEventPatch,
+) -> Result<String, AccountError> {
+    let etag = write_snapshot(
+        current,
+        caller,
+        SnapshotChecks {
+            recurrence: patch.changes_recurrence(),
+            replaces_schedule: patch.recurrence_write().is_some(),
+            mode,
+            patch: wire,
+        },
+    )?;
+    let stored_start = || {
+        current
+            .start
+            .clone()
+            .map(event_time)
+            .unwrap_or_else(unknown_event_time)
+    };
+    if let Some(rule) = patch.rule_edit() {
+        let lines = recurrence::StoredLines::parse(current.recurrence.as_deref())
+            .map_err(unsupported_event_update)?;
+        if lines.has_dates() && (patch.start.is_some() || patch.is_all_day.is_some()) {
+            return Err(unsupported_event_update(
+                "Google rule-only edits cannot change the clock of stored recurrence dates",
+            ));
+        }
+        let start = patch.start.clone().unwrap_or_else(stored_start);
+        wire.recurrence = Some(
+            lines
+                .replace_rule(rule, &start)
+                .map_err(unsupported_event_update)?,
+        );
+    } else if let Some(end) = patch.end_edit() {
+        let lines = recurrence::StoredLines::parse(current.recurrence.as_deref())
+            .map_err(unsupported_event_update)?;
+        wire.recurrence = Some(
+            lines
+                .replace_end(end, &stored_start())
+                .map_err(unsupported_event_update)?,
+        );
+    } else if let Some(recurrence) = patch.recurrence_write()
+        && patch.start.is_none()
+        && recurrence_needs_clock(recurrence)
+    {
+        wire.recurrence = Some(
+            recurrence_lines(recurrence, &stored_start(), AccountOperation::EventUpdate)?
+                .unwrap_or_default(),
+        );
+    }
+    Ok(etag)
+}
+
 /// What an update checks against the stored event before it writes.
 #[derive(Clone, Copy)]
 struct SnapshotChecks<'a> {
-    /// The patch replaces the whole `recurrence[]` array.
     recurrence: bool,
+    /// The patch replaces the schedule from the shared projection.
+    replaces_schedule: bool,
     /// The all-day mode a patch with fewer than both bounds asks for: see
     /// `partial_mode_request`.
     mode: Option<bool>,
     /// The encoded bounds, including any offset attached by the writer.
-    patch: Option<&'a GoogleEventPatch>,
+    patch: &'a GoogleEventPatch,
 }
 
 /// The all-day mode a patch asks for while carrying fewer than both bounds,
@@ -625,22 +649,16 @@ fn write_snapshot(
     {
         return Err(stale_caller_version(operation));
     }
-    let unsupported = |message: &'static str| {
-        error::into_account_error(
-            crate::error::Error::unsupported_with(operation, message),
-            GmailErrorContext::calendar_collection(operation),
-        )
-    };
     if let Some(requested) = checks.mode {
         match stored_all_day(current) {
             Some(stored) if stored == requested => {}
             Some(_) => {
-                return Err(unsupported(
+                return Err(unsupported_event_update(
                     "Google Calendar all-day/timed change needs both start and end in the same patch",
                 ));
             }
             None => {
-                return Err(unsupported(
+                return Err(unsupported_event_update(
                     "Google event start does not say whether it is all-day; a partial time patch cannot be checked against it",
                 ));
             }
@@ -655,11 +673,11 @@ fn write_snapshot(
     if checks.recurrence
         && (current.recurring_event_id.is_some() || current.original_start_time.is_some())
     {
-        return Err(unsupported(
+        return Err(unsupported_event_update(
             "Google event is one instance of a series: its recurrence belongs to the series; write the series instead",
         ));
     }
-    if checks.recurrence && {
+    if checks.replaces_schedule && {
         let stored = current
             .start
             .clone()
@@ -671,17 +689,14 @@ fn write_snapshot(
         )
         .lossy
     } {
-        return Err(unsupported(
+        return Err(unsupported_event_update(
             "Google event recurrence holds lines the shared model cannot carry; replacing it would delete them",
         ));
     }
-    let etag = current
-        .etag
-        .clone()
-        .ok_or_else(|| unsupported("Google event carries no etag to condition the update on"))?;
-    if let Some(patch) = checks.patch {
-        reject_inverted_one_bound(patch, current)?;
-    }
+    let etag = current.etag.clone().ok_or_else(|| {
+        unsupported_event_update("Google event carries no etag to condition the update on")
+    })?;
+    reject_inverted_one_bound(checks.patch, current)?;
     Ok(etag)
 }
 
@@ -2110,7 +2125,7 @@ fn event_patch_has_non_move_fields(patch: &EventPatch) -> bool {
         || patch.availability.is_some()
         || patch.visibility.is_some()
         || patch.attendees.is_some()
-        || patch.recurrence_write().is_some()
+        || patch.changes_recurrence()
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2708,6 +2723,222 @@ mod tests {
                 ..EventRecurrence::default()
             })),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_recurrence_rule_keeps_raw_dates_and_uses_snapshot_etag() {
+        let dates = [
+            "exdate;X-ORIGIN=sync:unreadable",
+            "RDATE;VALUE=DATE:20260606",
+        ];
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "recurrence": [dates[0], "RRULE:FREQ=WEEKLY;COUNT=5", dates[1]],
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let mut patch = recurrence_patch(Some("\"v1\""), None);
+        patch.recurrence = Some(RecurrenceEdit::Rule("FREQ=DAILY;COUNT=3".parse().unwrap()));
+        update(client, EventId(join_event_id("primary", "e1")), patch)
+            .await
+            .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, reqwest::Method::GET);
+        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"recurrence": [dates[0], "RRULE:FREQ=DAILY;COUNT=3", dates[1]]})
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_recurrence_end_rebuilds_from_the_move_destination() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"source\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00Z"},
+                    "recurrence": ["RRULE:FREQ=DAILY;COUNT=4"],
+                }),
+            ),
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"destination\"",
+                    "start": {"dateTime": "2026-06-02T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "recurrence": [
+                        "rrule;X-ORIGIN=\"sync:copy\":FREQ=WEEKLY;COUNT=7;BYDAY=TU",
+                        "RDATE;VALUE=DATE:20260609",
+                        "EXDATE:unreadable",
+                    ],
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let mut patch = recurrence_patch(None, Some("other"));
+        let cutoff: bifrost_types::calendar::RecurrenceRule =
+            "FREQ=DAILY;UNTIL=20260616T090000".parse().unwrap();
+        patch.recurrence = Some(RecurrenceEdit::End(
+            bifrost_types::calendar::RecurrenceEnd::until(cutoff.until().unwrap()).unwrap(),
+        ));
+        update(client, EventId(join_event_id("primary", "e1")), patch)
+            .await
+            .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].method, reqwest::Method::POST);
+        assert_eq!(requests[2].method, reqwest::Method::PATCH);
+        assert_eq!(
+            requests[2].headers.get("If-Match").unwrap(),
+            "\"destination\""
+        );
+        let body: Value = serde_json::from_slice(requests[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"recurrence": [
+                "rrule;X-ORIGIN=\"sync:copy\":FREQ=WEEKLY;BYDAY=TU;UNTIL=20260616T070000Z",
+                "RDATE;VALUE=DATE:20260609",
+                "EXDATE:unreadable",
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_recurrence_refuses_anchor_changes_and_ruleless_end() {
+        use bifrost_types::calendar::RecurrenceEnd;
+
+        for (start, is_all_day) in [
+            (Some(EventTime::parse("2026-06-02", None).unwrap()), None),
+            (None, Some(true)),
+        ] {
+            for end_only in [false, true] {
+                let stored = json!({
+                    "etag": "\"v1\"",
+                    "start": {"date": "2026-06-02"},
+                    "recurrence": ["RDATE;VALUE=DATE:unreadable"],
+                });
+                let responses = if end_only {
+                    vec![]
+                } else {
+                    vec![canned_json(StatusCode::OK, stored)]
+                };
+                let (client, script) = scripted_client(responses);
+                let recurrence = if end_only {
+                    RecurrenceEdit::End(RecurrenceEnd::never())
+                } else {
+                    RecurrenceEdit::Rule("FREQ=DAILY".parse().unwrap())
+                };
+                let error = update(
+                    client,
+                    EventId(join_event_id("primary", "e1")),
+                    EventPatch {
+                        start: start.clone(),
+                        is_all_day,
+                        recurrence: Some(recurrence),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+                );
+                assert_eq!(script.requests().len(), usize::from(!end_only));
+            }
+        }
+
+        for recurrence in [json!(null), json!(["RDATE;VALUE=DATE:20260609"])] {
+            let (client, script) = scripted_client(vec![canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "recurrence": recurrence}),
+            )]);
+            let error = update(
+                client,
+                EventId(join_event_id("primary", "e1")),
+                EventPatch {
+                    recurrence: Some(RecurrenceEdit::End(RecurrenceEnd::never())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+            assert_eq!(script.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_recurrence_rule_uses_authored_start_when_no_dates_are_kept() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"etag": "\"v1\"", "start": {"date": "2026-06-02"}}),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let zone = Some("Europe/Oslo".to_owned());
+        update(
+            client,
+            EventId(join_event_id("primary", "e1")),
+            EventPatch {
+                start: Some(EventTime::parse("2026-06-02T09:00:00+02:00", zone.clone()).unwrap()),
+                end: Some(EventTime::parse("2026-06-02T10:00:00+02:00", zone).unwrap()),
+                recurrence: Some(RecurrenceEdit::Rule(
+                    "FREQ=DAILY;UNTIL=20260609T090000".parse().unwrap(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["recurrence"],
+            json!(["RRULE:FREQ=DAILY;UNTIL=20260609T070000Z"])
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_recurrence_refuses_unmodelled_lines_and_instances_before_move() {
+        let end = bifrost_types::calendar::RecurrenceEnd::never();
+        let rule = RecurrenceEdit::Rule("FREQ=DAILY".parse().unwrap());
+        for (edit, stored) in [rule, RecurrenceEdit::End(end)].into_iter().flat_map(|edit| {
+            [
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY", "RRULE:FREQ=MONTHLY"]}),
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY", "EXRULE:FREQ=DAILY"]}),
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY", "X-DATES:20260603"]}),
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY", "EXDATE;TZID:20260603"]}),
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY"], "recurringEventId": "series"}),
+                json!({"recurrence": ["RRULE:FREQ=WEEKLY"], "originalStartTime": {"date": "2026-06-03"}}),
+            ].into_iter().map(move |stored| (edit.clone(), stored))
+        }) {
+            let mut stored = stored;
+            stored["etag"] = json!("\"v1\"");
+            let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, stored)]);
+            let mut patch = recurrence_patch(None, Some("other"));
+            patch.recurrence = Some(edit);
+            let error = update(client, EventId(join_event_id("primary", "e1")), patch)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), &AccountErrorKind::Unsupported(AccountOperation::EventUpdate));
+            let requests = script.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, reqwest::Method::GET);
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::calendar::recurrence::*;
 use crate::calendar::time_zone::*;
 use crate::calendar::wire::*;
-use bifrost_types::calendar::{OccurrenceKey, RangeWindow, SeriesClock};
+use bifrost_types::calendar::{OccurrenceKey, RangeWindow, RecurrenceEndKind, SeriesClock};
 
 #[path = "calendar_public.rs"]
 mod public;
@@ -524,14 +524,21 @@ pub(crate) async fn update(
     if let Some(calendar) = &patch.calendar_id {
         public::reject_calendar(calendar, operation)?;
     }
+    // End edits keep the stored series clock. Check presence before a copied
+    // start can be dropped, so the cutoff always applies to the stored anchor.
+    if patch.end_edit().is_some() && (patch.start.is_some() || patch.is_all_day.is_some()) {
+        return Err(unsupported_error(
+            operation,
+            "Graph recurrence end edits cannot include start or is_all_day".to_string(),
+        ));
+    }
     reject_unusable_write_times(operation, patch.start.as_ref(), patch.end.as_ref())?;
     validate_event_patch_timezones(&patch)?;
     if let Some(status) = patch.status {
         reject_unwritable_status(status, operation)?;
     }
-    // Refuse a recurrence Graph cannot take before spending the fetch; the
-    // range anchor a rule may still need, and whether it is an echo, are
-    // resolved against the fetched event below.
+    // Prevalidate whole-schedule writes before the fetch. Resolve the range
+    // anchor and any Set echo against the fetched event below.
     if let Some(recurrence) = patch.recurrence_write() {
         prevalidate_patch_recurrence(recurrence)
             .map_err(|refusal| refusal.into_account_error(operation))?;
@@ -587,7 +594,7 @@ pub(crate) async fn update(
     // unconditional write.
     let touches_schedule = patch.start.is_some()
         || patch.end.as_ref().is_some_and(|end| !is_blank_time(end))
-        || patch.recurrence_write().is_some();
+        || patch.changes_recurrence();
     if touches_schedule && etag.is_none() && legacy_etag.is_none() {
         return Err(graph_error::protocol_violation(
             bifrost_types::ProtocolErrorKind::MissingField,
@@ -605,7 +612,7 @@ pub(crate) async fn update(
     // was dropped above as no edit. Judged on the fetched row: Graph ids do
     // not say what they name, and one id does not move between being an
     // instance and not being one.
-    if patch.recurrence_write().is_some()
+    if patch.changes_recurrence()
         && graph_row_is_instance(
             current.row_type.as_deref(),
             current.original_start.is_some(),
@@ -746,7 +753,7 @@ fn drop_unwritable_echoes(
         let end_supplied = patch.end.as_ref().is_some_and(|end| !is_blank_time(end));
         let any = patch.start.is_some() || end_supplied;
         let all_copied = (patch.start.is_none() || start_copied) && (!end_supplied || end_copied);
-        if any && all_copied && patch.recurrence_write().is_none() {
+        if any && all_copied && !patch.changes_recurrence() {
             patch.start = None;
             if end_supplied {
                 patch.end = None;
@@ -1654,51 +1661,86 @@ fn patch_recurrence(
     } else {
         (start.or(echoed), None)
     };
-    let Some(requested) = patch.recurrence_write() else {
-        return Ok(restarted_series(start, series).map_err(refuse)?.map(Some));
-    };
-    validate_recurrence_dates(requested).map_err(refuse)?;
-    let Some(rrule) = requested.rrule.as_deref() else {
-        // `recurrence_write` yields an empty recurrence only for
-        // `RecurrenceEdit::Clear`: the event becomes a one-off again.
-        return Ok(Some(None));
-    };
-    // The rule the consumer read, sent back with no start: the series stays
-    // as Graph holds it (see `match_stored_rule`). Decided before the rule is
-    // compiled, since Graph may hold a series in a shape this writer would
-    // refuse to produce. A timed `UNTIL` is judged against the same anchor a
-    // replacement would be compiled on. The shown rule of a series read
-    // inexactly, with only its range changed, keeps the stored pattern rather
-    // than compiling the lossy rule over it.
     let stored_anchor = series.start_anchor();
-    if start.is_none()
-        && let Some(stored) = series.recurrence
-    {
-        match match_stored_rule(rrule, stored, stored_anchor.as_ref()).map_err(refuse)? {
-            StoredRuleMatch::Echo => return Ok(None),
-            StoredRuleMatch::RangeEdit(end) => {
-                return Ok(Some(Some(
-                    stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
-                )));
+    if let Some(end) = patch.end_edit() {
+        // Outlook users changing when a series stops expect its pattern and
+        // count origin kept, even when the pattern has no shared projection.
+        let stored = series
+            .recurrence
+            .filter(|stored| stored.pattern.is_some() && stored.range.is_some())
+            .ok_or_else(|| {
+                unsupported_error(
+                    operation,
+                    "Graph recurrence end edits need a stored pattern and range".to_string(),
+                )
+            })?;
+        let end = match end.kind() {
+            RecurrenceEndKind::Never => RangeEnd::NoEnd,
+            RecurrenceEndKind::Count(count) => RangeEnd::Count(count),
+            RecurrenceEndKind::Until(until) => RangeEnd::Until(
+                stored_until_end(until, stored, stored_anchor.as_ref()).map_err(refuse)?,
+            ),
+            _ => {
+                return Err(unsupported_error(
+                    operation,
+                    "Unsupported Graph recurrence end".to_string(),
+                ));
             }
-            StoredRuleMatch::Replace => {}
+        };
+        return Ok(Some(Some(
+            stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
+        )));
+    }
+    let rule = if let Some(rule) = patch.rule_edit() {
+        // An authored Rule requests replacement even when its text matches
+        // the projection of the series Graph holds.
+        compile_recurrence_rule(rule).map_err(refuse)?
+    } else {
+        let Some(requested) = patch.recurrence_write() else {
+            return Ok(restarted_series(start, series).map_err(refuse)?.map(Some));
+        };
+        validate_recurrence_dates(requested).map_err(refuse)?;
+        let Some(rrule) = requested.rrule.as_deref() else {
+            // `recurrence_write` yields an empty recurrence only for
+            // `RecurrenceEdit::Clear`: the event becomes a one-off again.
+            return Ok(Some(None));
+        };
+        // The rule the consumer read, sent back with no start: the series stays
+        // as Graph holds it (see `match_stored_rule`). Decided before the rule is
+        // compiled, since Graph may hold a series in a shape this writer would
+        // refuse to produce. A timed `UNTIL` is judged against the same anchor a
+        // replacement would be compiled on. The shown rule of a series read
+        // inexactly, with only its range changed, keeps the stored pattern rather
+        // than compiling the lossy rule over it.
+        if start.is_none()
+            && let Some(stored) = series.recurrence
+        {
+            match match_stored_rule(rrule, stored, stored_anchor.as_ref()).map_err(refuse)? {
+                StoredRuleMatch::Echo => return Ok(None),
+                StoredRuleMatch::RangeEdit(end) => {
+                    return Ok(Some(Some(
+                        stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
+                    )));
+                }
+                StoredRuleMatch::Replace => {}
+            }
         }
-    }
-    // A recurrence read `incomplete` (an inexact pattern) is honoured above as
-    // the echo or range edit it is against the series Graph holds. Compiled
-    // as a replacement it would write the lossy shown rule over whatever
-    // series this patch lands on, a later or a different one than the read it
-    // was copied from, so it is refused: a caller replacing the pattern sends
-    // a recurrence it built, which is not marked incomplete.
-    if requested.incomplete {
-        return Err(unsupported_error(
-            operation,
-            "Graph recurrence copied from an incomplete read can only be sent back unchanged or \
-             with a new end; replacing the series needs a complete recurrence"
-                .to_string(),
-        ));
-    }
-    let rule = graph_recurrence_rule(rrule).map_err(refuse)?;
+        // A recurrence read `incomplete` (an inexact pattern) is honoured above as
+        // the echo or range edit it is against the series Graph holds. Compiled
+        // as a replacement it would write the lossy shown rule over whatever
+        // series this patch lands on, a later or a different one than the read it
+        // was copied from, so it is refused: a caller replacing the pattern sends
+        // a recurrence it built, which is not marked incomplete.
+        if requested.incomplete {
+            return Err(unsupported_error(
+                operation,
+                "Graph recurrence copied from an incomplete read can only be sent back unchanged or \
+                 with a new end; replacing the series needs a complete recurrence"
+                    .to_string(),
+            ));
+        }
+        graph_recurrence_rule(rrule).map_err(refuse)?
+    };
     // A master Graph types as one recurs even when its recurrence object
     // came back missing: it is anchored like any series, never refused as a
     // one-off.
@@ -1733,9 +1775,8 @@ fn patch_recurrence(
     Ok(Some(Some(rule.anchored(&anchor).map_err(refuse)?)))
 }
 
-/// The stored recurrence with only its range end rewritten to `end`: the
-/// range edit of a series whose pattern this crate could not read in full, so
-/// the pattern, range start and zone go back as Graph holds them. The range
+/// The stored recurrence with only its range end rewritten to `end`. The
+/// pattern, range start and zone go back as Graph holds them. The range
 /// kind and both terminal fields are set together, whatever the stored range
 /// held, the unused one cleared as a compiled rule leaves it. A `COUNT` is
 /// counted by Graph from the kept range start, the origin the shown `COUNT`
@@ -1791,7 +1832,7 @@ fn stored_range_moved(
                 None => {
                     return Err(unexpressible(
                         "Graph recurrence end cannot be moved earlier, or added, on a series \
-                         whose start could not be read: restate the start in the same patch",
+                         whose start could not be read",
                     ));
                 }
             };
@@ -2438,6 +2479,7 @@ fn unsupported_error(operation: AccountOperation, message: String) -> AccountErr
 mod tests {
     use super::*;
     use bifrost_types::RecurrenceEdit;
+    use bifrost_types::calendar::RecurrenceEnd;
 
     fn graph_time(value: &str) -> GraphDateTime {
         GraphDateTime {
@@ -5083,6 +5125,172 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn update_partial_recurrence_writes_guarded_replacement_and_native_range() {
+        let exact = series_with_an_earlier_range();
+        let mut inexact = exact.clone();
+        inexact["recurrence"]["pattern"]["firstDayOfWeek"] = json!("unknown");
+        inexact["recurrence"]["range"]["recurrenceTimeZone"] = json!("UTC");
+        for (current, edit, expected) in [
+            (
+                &exact,
+                RecurrenceEdit::Rule(
+                    "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;COUNT=5"
+                        .parse()
+                        .expect("rule"),
+                ),
+                json!({
+                    "type": "numbered", "startDate": "2026-05-04", "numberOfOccurrences": 5
+                }),
+            ),
+            (
+                &inexact,
+                RecurrenceEdit::End(RecurrenceEnd::count(3).expect("count")),
+                json!({
+                    "type": "numbered", "startDate": "2026-05-01",
+                    "recurrenceTimeZone": "UTC", "numberOfOccurrences": 3
+                }),
+            ),
+            (
+                &inexact,
+                RecurrenceEdit::End(RecurrenceEnd::never()),
+                json!({
+                    "type": "noEnd", "startDate": "2026-05-01", "recurrenceTimeZone": "UTC"
+                }),
+            ),
+            (
+                &inexact,
+                RecurrenceEdit::End(
+                    RecurrenceEnd::until("20260518T080000Z".parse().expect("cutoff")).expect("end"),
+                ),
+                json!({
+                    "type": "endDate", "startDate": "2026-05-01",
+                    "recurrenceTimeZone": "UTC", "endDate": "2026-05-17"
+                }),
+            ),
+            (
+                &inexact,
+                RecurrenceEdit::End(
+                    RecurrenceEnd::until("20260518".parse().expect("cutoff")).expect("end"),
+                ),
+                json!({
+                    "type": "endDate", "startDate": "2026-05-01",
+                    "recurrenceTimeZone": "UTC", "endDate": "2026-05-18"
+                }),
+            ),
+        ] {
+            let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+            let patch = EventPatch {
+                recurrence: Some(edit),
+                ..EventPatch::default()
+            };
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("recurrence edit succeeds");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, reqwest::Method::PATCH);
+            assert_eq!(requests[1].headers["if-match"], "W/\"ck1\"");
+            let body: Value =
+                serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
+            assert_eq!(body["recurrence"]["range"], expected);
+            assert_eq!(
+                body["recurrence"]["pattern"],
+                current["recurrence"]["pattern"]
+            );
+            assert!(body.get("start").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_partial_recurrence_refuses_missing_state_and_end_clock_fields() {
+        let current = series_with_an_earlier_range();
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(current.clone()).expect("graph event"),
+        );
+        let end_patch = || EventPatch {
+            recurrence: Some(RecurrenceEdit::End(RecurrenceEnd::never())),
+            ..EventPatch::default()
+        };
+        for patch in [
+            EventPatch {
+                start: Some(read.start),
+                ..end_patch()
+            },
+            EventPatch {
+                is_all_day: Some(false),
+                ..end_patch()
+            },
+        ] {
+            let (account, script) = scripted_search_account_pages(vec![current.clone()]);
+            let error = update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect_err("end edits refuse clock fields even when copied");
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+            assert!(script.requests().is_empty());
+        }
+
+        for missing in ["recurrence", "pattern", "range"] {
+            let mut row = current.clone();
+            if missing == "recurrence" {
+                row["type"] = json!("singleInstance");
+                row.as_object_mut().expect("event").remove(missing);
+            } else {
+                row["recurrence"]
+                    .as_object_mut()
+                    .expect("series")
+                    .remove(missing);
+            }
+            let (account, script) = scripted_search_account_pages(vec![row]);
+            let error = update(account, EventId("calendar::e1".to_string()), end_patch())
+                .await
+                .expect_err("end edits require a stored pattern and range");
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+            assert_eq!(script.requests().len(), 1);
+        }
+        let mut unresolved_zone = current;
+        unresolved_zone["recurrence"]["range"]["recurrenceTimeZone"] = json!("Unknown Zone");
+        let (account, script) = scripted_search_account_pages(vec![unresolved_zone]);
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::End(
+                RecurrenceEnd::until("20260518T080000Z".parse().expect("cutoff")).expect("end"),
+            )),
+            ..EventPatch::default()
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("a timed cutoff needs the series clock");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(script.requests().len(), 1);
+
+        let (account, script) = scripted_search_account_pages(vec![json!({
+            "id": "e1", "changeKey": "ck1", "type": "singleInstance",
+            "start": {"dateTime": "2026-05-04T09:00:00", "timeZone": "UTC"}
+        })]);
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY".parse().expect("rule"))),
+            ..EventPatch::default()
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("a new series needs a supplied start");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
     /// A title edit from a full read copy, its start and its rule echoed,
     /// leaves the series as Graph holds it: no recurrence goes out, so the
     /// earlier range start, the interval phase and the `COUNT` origin stay.
@@ -5139,6 +5347,14 @@ mod tests {
         for patch in [
             recurrence_patch("FREQ=DAILY", None),
             EventPatch {
+                recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY".parse().expect("rule"))),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::End(RecurrenceEnd::never())),
+                ..EventPatch::default()
+            },
+            EventPatch {
                 recurrence: Some(RecurrenceEdit::Clear),
                 ..EventPatch::default()
             },
@@ -5190,7 +5406,18 @@ mod tests {
                 start: Some(timed("2026-05-11T09:00:00")),
                 ..EventPatch::default()
             };
-            for patch in [moved, recurrence_patch("FREQ=WEEKLY;BYDAY=TU", None)] {
+            for patch in [
+                moved,
+                recurrence_patch("FREQ=WEEKLY;BYDAY=TU", None),
+                EventPatch {
+                    recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY".parse().expect("rule"))),
+                    ..EventPatch::default()
+                },
+                EventPatch {
+                    recurrence: Some(RecurrenceEdit::End(RecurrenceEnd::never())),
+                    ..EventPatch::default()
+                },
+            ] {
                 let (account, script) =
                     scripted_search_account_pages(vec![current.clone(), json!({})]);
                 let error = update(account, EventId("calendar::e1".to_string()), patch)
