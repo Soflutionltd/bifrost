@@ -206,17 +206,15 @@ by the yardstick, then build.
   accepted limit in `reference/graph.md`. Probe: create a series, move it to
   another zone so `recurrenceTimeZone` diverges, read the server-expanded
   `originalStart` values across a DST boundary and a date boundary. If master
-  metadata decides the right key, hydrate the master by `seriesMasterId`
-  (not selected today). Also check whether an echoed projected start, now an
+  metadata decides the right key, hydrate the master by `seriesMasterId`.
+  Also check whether an echoed projected start, now an
   IANA-named wall clock, round-trips through the restart path without
   rewriting the range.
-- **ratatoskr cannot yet suppress a Graph exception's slot.** Consumer side,
-  for the ratatoskr repository: its override matching pairs by shared UID,
-  while bifrost-graph sets `uid` to each row's own event id and links an
-  occurrence by `recurrence_id` alone; and its `event_time_to_epoch` treats an
-  unrecognised zone name as UTC. bifrost now projects a Graph master on an
-  IANA-named series clock with the instant attached, so the zone half is
-  served; the linkage (series id or shared uid on occurrence rows) is not.
+- **ratatoskr cannot yet suppress a Graph exception's slot.** In ratatoskr,
+  use the shared UID and the exception's `recurrence_id` to suppress the
+  original slot. Expand the master's rule on its IANA series clock and use
+  the attached instant when converting observed event times to epoch, so a
+  zone lookup failure cannot silently reinterpret the time as UTC.
 - **The Graph Search API lane's series clock is assumed, not pinned.**
   `search_with_graph_api` (`crates/graph/src/account/calendar.rs`) sends no
   `Prefer`, and `occurrence_key` and the series-zone master projection assume
@@ -258,23 +256,6 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
-- **A cursorless scope can hold a bounded push slot a healthy sibling
-  wanted, and push re-admission has no trigger for scopes that gain a cursor,
-  return, or stop being refused.** Reattach asks push for every discovered
-  intent scope, including one its establishment skipped
-  (`crates/sync/src/engine/reattach/transaction.rs`, the RECREATE / RETRY
-  asks), because withdrawing it would lose push for good on establishment
-  paths that never call `push_restore_scope`. Under IMAP's IDLE budget that
-  scope can take the slot a later healthy scope needed, which then polls.
-  Push re-admission (`engine/reattach/readmit.rs`) now re-asks owed coverage
-  and held or stalled RETRY scopes between reopens when the reopen knows when
-  to ask again, but only scopes that have a live cursor at that moment; a scope
-  that gains a cursor later, one that returns to discovery during a steady
-  attachment, and one refused with no hold are asked again only by a reopen.
-  Withdrawing cursorless scopes from the asks becomes safe once every
-  establishment path that installs a live cursor wakes re-admission; that
-  hook (and a definitive-refusal eligibility rule) is the remaining work.
-
 ### New capability
 
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
@@ -303,66 +284,12 @@ by the yardstick, then build.
   move and field legs address the contact as `{prefix}/contacts/{id}` in any
   folder, as every Graph contact read and write already does, where Graph
   documents folder-qualified routes for non-default folders.
-- **Detach can discard completed bulk verdicts a provider already holds.**
-  The engine stops polling a bulk stream on detach shutdown (ruled: no drain,
-  so no further targets are fed). But Gmail can hold a completed item batch
-  behind a downgrade warning for the next poll
-  (`crates/google/src/account/mutation.rs`, pending events), and IMAP can have
-  completed batches queued in its output channel
-  (`crates/imap/src/account/mutate.rs`); detach turns those into
-  `Unconfirmed`, losing e.g. a move's replacement id. A fix needs a
-  provider-side dispatch fence plus a bounded verdict-only drain coordinated
-  with provider close; cutting the engine's input stream alone cannot tell
-  buffered, preflight and dispatched work apart (JMAP route buffers, Graph EWS
-  per-item loop, IMAP multi-command groups such as expunge after `\Deleted`).
 
 ## 5. Low priority
 
-- **A pause-declined directive restart is forgotten at detach.** A
-  `RestartScope` (or a downgrade's restart) of a cursorless scope declined
-  by capacity while the account runs now cuts its row durably before it
-  parks (`condemn_absent` with `Condemn::Directive`,
-  `crates/sync/src/engine/recovery/scoped.rs`). One declined under a pause
-  cannot: a repair reaching a paused account deletes nothing
-  (`crates/sync/tests/scope_repair_pause.rs`), so its condemnation lives
-  only in `DeferredScopeRepairs` and a detach before resume hands the next
-  attachment the rejected row. Closing it needs a durable restart INTENT in
-  the ledger (not a purge mark: no row may be cut while paused), written for
-  directive restarts only, which the successor turns into the existing
-  classified retirement once it runs, and which a committed purge,
-  deletion or account clear discharges. Ledger code (`crates/sync/src/cursor/`)
-  was another agent's when this was narrowed. The establishment family
-  (`ScopeCreated`, discovery revalidation, recorded obligations) keeps a
-  memory-only record by design (see `Condemn::Record`).
-- **A restart of a cursorless scope is dropped when an install lands before
-  its decision.** A cursor installed between a walk's `RestartScope` and the
-  recovery decision under the scope owner is dropped by the declined paths
-  (capacity branch of `defer_or_park`, pause branch of `repair_or_park`),
-  while the admitted path (`restart_scope_admitted`, walk recovery carries no
-  failed drive or presence) restarts over it, whatever its ancestry. Neither
-  is right without provenance, and the scope fence is not provenance: an equal
-  fence admits a fresh `Ready` install (`run_establish`) and a
-  `put_with_generation` replacement, and a legacy row's non-deleting lineage
-  bootstrap (`ready_lineage`, `begin_lineage(.., false, ..)`) moves the fence
-  while putting the same row back. Closing it needs explicit lineage
-  provenance (what the walk rejected, what the install continues, fresh start
-  and non-deleting adoption marked) carried from fusion and the registry to
-  the cut, checked atomically with it under the registry lock; then a
-  pause-held registered descendant needs the same durable intent as the entry
-  above at cutover. An account-stamped request samples a fresh epoch and
-  carries no evidence about an earlier lifecycle; it means "repair the
-  current scope" and is not part of this. Found by the SYNCPARKED spar.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **A live change-cursor write already inside the store can outlast a
-  scope retirement.** Where retirement has no durable ingress ordering point,
-  a live establishment or acknowledgement write, or a reattach commit's
-  pardon, can already be inside the store when the scope retires in memory.
-  A process exit before the queued purge is durable can leave an unmarked row.
-  Closing this window requires ordering retirement durably against in-flight
-  store writes. The caller's baseline epoch fences writes that have yet to
-  enter the store.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
