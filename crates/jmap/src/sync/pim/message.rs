@@ -313,8 +313,8 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
         .into_iter()
         .map(|id| MembershipScope::Mailbox(MailboxId(id.to_string())))
         .collect();
-    let flags = email
-        .keywords()
+    // Bifrost's reserved markers are not user flags.
+    let flags = crate::sync::mail_set::public_keywords(&email)
         .into_iter()
         .map(str::to_string)
         .collect::<bifrost_types::FlagSet>();

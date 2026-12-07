@@ -784,7 +784,14 @@ async fn every_true_pim_flag_reaches_its_milestone() {
 }
 
 async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report: &mut Report) {
-    wire.arm(vec![forbidden("Email/set", PRIMARY)]);
+    wire.arm(vec![
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"list": [email_row("m1")], "notFound": []}),
+        ),
+        forbidden("Email/set", PRIMARY),
+    ]);
     let seen = report.judge(
         "add_to_container",
         wire,
@@ -799,7 +806,14 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         format!("Email/set must add the membership: {seen:?}"),
     );
 
-    wire.arm(vec![forbidden("Email/set", PRIMARY)]);
+    wire.arm(vec![
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"list": [email_row("m1")], "notFound": []}),
+        ),
+        forbidden("Email/set", PRIMARY),
+    ]);
     let seen = report.judge(
         "remove_from_container",
         wire,

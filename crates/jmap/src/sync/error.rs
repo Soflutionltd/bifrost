@@ -1493,10 +1493,6 @@ pub(super) fn account_closed(operation: AccountOperation) -> AccountError {
 
 /// Concurrent activity moved the state a caller-owned walk or read-modify-
 /// write was built on: repeat it from a fresh read.
-#[cfg_attr(
-    not(any(feature = "contacts", feature = "calendars")),
-    allow(dead_code, reason = "only the PIM page walks and RSVP conflict")
-)]
 pub(super) fn concurrency_conflict(operation: AccountOperation, message: String) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::State(StateCause::ConcurrencyConflict))
         .context(ERROR_CONTEXT)
@@ -1504,6 +1500,17 @@ pub(super) fn concurrency_conflict(operation: AccountOperation, message: String)
         .text(DiagnosticText::support_only(message))
         .try_build()
         .expect("valid account error classification")
+}
+
+pub(super) fn eligibility_conflict(operation: AccountOperation, scope: ErrorScope) -> AccountError {
+    concurrency_conflict(
+        operation,
+        "Email state changed during mutation eligibility reads".into(),
+    )
+    .into_builder()
+    .scope(scope)
+    .try_build()
+    .expect("valid message-scoped concurrency conflict")
 }
 
 /// A missing anchor on an anchored caller-owned walk is ordinary concurrent

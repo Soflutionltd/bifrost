@@ -14,9 +14,9 @@
 //! (`hasKeyword` matches one exact keyword); and a digest keyword binding the
 //! hold to the Email's own Message-ID and the Drafts mailbox it was created
 //! in ([`digest_keyword`]). Only an Email whose CURRENT single Message-ID and
-//! single mailbox reproduce its digest is treated as held: a hold keyword
-//! copied onto another Email by a generic flag write, or a held Email moved
-//! or filed elsewhere, no longer verifies, and nothing here touches it.
+//! single mailbox reproduce its digest can be restored or swept. A marker
+//! copied by another client onto an unrelated Email cannot authorize either
+//! operation.
 //!
 //! Who may change a held Email:
 //!
@@ -28,8 +28,8 @@
 //!   already-canceled row is never authority to restore over a replacement.
 //!   The cancel door restores after its owning cancel (Outlook returns a
 //!   cancelled scheduled message to Drafts); a reschedule restores only after
-//!   its owning cancel when every replacement create it dispatched is proven
-//!   not applied. The restore re-reads the Email, requires it still verified
+//!   its owning cancel when its last replacement attempt found no rival
+//!   and the create was proven unapplied or never dispatched. The restore re-reads the Email, requires it still verified
 //!   held, and patches `$draft` on and both keywords off under that read's
 //!   exact Email state.
 //! - **Destroy once sent** ([`sweep`]): the declined copy is honoured once a
@@ -47,10 +47,19 @@
 //! Email held in Drafts. A non-bifrost client submitting the Email between
 //! the last submission read and the guarded Email write is not fenced (base
 //! JMAP has no guard spanning both types), as `staged_send` documents for
-//! its staging Email. Generic flag, move and destroy doors do not yet
-//! protect held Emails: stripping the hold degrades to an Email bifrost no
-//! longer cleans up, and destroying it mid-reschedule strands the schedule,
-//! as destroying a filed schedule's Sent copy already does.
+//! its staging Email. A restore whose patch answer was lost and whose
+//! read-back cannot show the draft is unconfirmed; the cancel still reports
+//! the stopped send, with no way to say the draft did not come back.
+//!
+//! What protects the hold from other doors: the `$bifrost-` keyword
+//! namespace is reserved (`mail_set::is_reserved_keyword`), so no caller
+//! flag write can add or remove a hold marker and the public flag views
+//! never show one; and every draft door refuses an Email carrying
+//! [`HOLD_KEYWORD`] (`draft_update::check_editable`). Generic writes that
+//! replace keywords, add `$draft`, change membership or destroy correlate an Email/get
+//! and refuse the hold marker, including during reschedule. The exact read
+//! state guards every admitted write. Whole-keyword replacement preserves
+//! other reserved markers. Filed schedules have no hold marker.
 
 use super::{MailAccount, SubmissionAccount};
 use crate::core::id::ObjectState;
@@ -107,17 +116,38 @@ fn hold_properties() -> [Property; 4] {
     ]
 }
 
+/// What a hold is verified for. Restoring returns the Email to a draft, so
+/// a `$draft` some other writer added does not stop it; destroying it is
+/// the declined Sent copy being honoured, and that authority is not
+/// broadened: a held Email carrying `$draft` is left alone by the sweep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Restore,
+    Destroy,
+}
+
+/// Whether an Email carries the fixed hold keyword, verified or not. Every
+/// draft door refuses such an Email: it is a scheduled send, edited through
+/// cancel or reschedule, never as a draft.
+pub(in crate::sync) fn carries_hold(email: &Email) -> bool {
+    email
+        .keywords()
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(HOLD_KEYWORD))
+}
+
 /// The digest keyword the Email's current Message-ID and mailbox reproduce,
-/// when it is verified held: the hold keyword present, `$draft` absent,
-/// exactly one mailbox, exactly one Message-ID, and the digest matching.
-fn verified_digest(email: &Email) -> Option<Keyword> {
+/// when it is verified held: the hold keyword present, exactly one mailbox,
+/// exactly one Message-ID, the digest matching, and for [`Purpose::Destroy`]
+/// `$draft` absent.
+fn verified_digest(email: &Email, purpose: Purpose) -> Option<Keyword> {
     let has = |wanted: &str| {
         email
             .keywords()
             .iter()
             .any(|keyword| keyword.eq_ignore_ascii_case(wanted))
     };
-    if !has(HOLD_KEYWORD) || has(DRAFT_KEYWORD) {
+    if !has(HOLD_KEYWORD) || (purpose == Purpose::Destroy && has(DRAFT_KEYWORD)) {
         return None;
     }
     let mailboxes = email.mailbox_ids();
@@ -144,8 +174,12 @@ pub(super) enum Hold {
     Gone,
 }
 
-/// Read `id` and verify its hold.
-pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, crate::Error> {
+/// Read `id` and verify its hold for `purpose`.
+pub(super) async fn read_hold(
+    mail: &MailAccount,
+    id: &EmailId,
+    purpose: Purpose,
+) -> Result<Hold, crate::Error> {
     let response = mail
         .call(
             EmailGet::new()
@@ -158,7 +192,7 @@ pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, 
         crate::core::answer::IdAnswer::NotFound(_) => Ok(Hold::Gone),
         answer => {
             let email = answer.into_result(id.as_str(), response.answer_context)?;
-            Ok(match verified_digest(email) {
+            Ok(match verified_digest(email, purpose) {
                 Some(digest) => Hold::Held { state, digest },
                 None => Hold::NotHeld,
             })
@@ -166,31 +200,93 @@ pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, 
     }
 }
 
+/// Guarded restore attempts. The guard is the account-wide Email state, so
+/// any unrelated Email change between the read and the patch (new mail
+/// arriving) refuses it with `stateMismatch`; each retry re-reads and
+/// re-verifies the hold at a fresh state before patching again.
+const RESTORE_ATTEMPTS: u32 = 3;
+
+/// What a restore established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restore {
+    /// A read after this call's write shows the Email a draft with the hold
+    /// gone. It proves the state, not which write produced it.
+    Restored,
+    /// The Email is gone; nothing was written.
+    Gone,
+    /// The Email exists and is not verified held; nothing was written.
+    NotHeld,
+    /// The read failed, or every guarded patch was proven refused: the
+    /// Email was not changed by this call and may still be held.
+    Refused,
+    /// A patch went out and its outcome could not be established.
+    Unconfirmed,
+}
+
 /// Return a held Email to an ordinary draft. Call only with the authority
 /// the module doc names: after this caller's own owning withdrawal, with no
-/// replacement of its own that may still commit. `true` when the Email is a
-/// draft in Drafts again; `false` when it was gone or no longer verified
-/// held (nothing written), or the read or guarded patch failed (it may still
-/// be held). Both callers already report the withdrawal itself, so neither
-/// turns a failed restore into an error.
-pub(super) async fn restore(mail: &MailAccount, id: &EmailId) -> bool {
-    let Ok(Hold::Held { state, digest }) = read_hold(mail, id).await else {
-        return false;
-    };
+/// replacement of its own that may still commit. Both callers already
+/// report the withdrawal itself, so neither turns an unrestored draft into
+/// an error: the send the user asked to stop is stopped either way.
+pub(super) async fn restore(mail: &MailAccount, id: &EmailId) -> Restore {
     let draft = Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword");
     let hold = hold_keyword();
-    let patched = execute(mail, Guard::Exact(&state), || {
-        let mut set = EmailSet::new();
-        set.update(id.clone())
-            .keyword(&draft, true)
-            .keyword(&hold, false)
-            .keyword(&digest, false);
-        Ok(set)
-    })
-    .await;
-    patched
-        .and_then(|mut response| response.updated(id).map(drop))
-        .is_ok()
+    for _ in 0..RESTORE_ATTEMPTS {
+        let (state, digest) = match read_hold(mail, id, Purpose::Restore).await {
+            Ok(Hold::Held { state, digest }) => (state, digest),
+            Ok(Hold::Gone) => return Restore::Gone,
+            Ok(Hold::NotHeld) => return Restore::NotHeld,
+            Err(_) => return Restore::Refused,
+        };
+        let patched = execute(mail, Guard::Exact(&state), || {
+            let mut set = EmailSet::new();
+            set.update(id.clone())
+                .keyword(&draft, true)
+                .keyword(&hold, false)
+                .keyword(&digest, false);
+            Ok(set)
+        })
+        .await;
+        match patched.and_then(|mut response| response.updated(id).map(drop)) {
+            Ok(()) => return Restore::Restored,
+            Err(error) if crate::sync::error::is_state_mismatch(&error) => {}
+            // A per-id refusal or any other method error is a proven
+            // refusal: nothing was written.
+            Err(crate::Error::Set(_) | crate::Error::Method(_)) => return Restore::Refused,
+            // The answer was lost: look at what the Email is now.
+            Err(_) => return read_back(mail, id).await,
+        }
+    }
+    Restore::Refused
+}
+
+/// After an unanswered restore patch: `Restored` only when a read shows the
+/// Email a draft with the hold gone; anything else stays `Unconfirmed`, since
+/// a hold still visible does not prove the patch failed.
+async fn read_back(mail: &MailAccount, id: &EmailId) -> Restore {
+    let Ok(response) = mail
+        .call(
+            EmailGet::new()
+                .ids([id.clone()])
+                .properties(hold_properties()),
+        )
+        .await
+    else {
+        return Restore::Unconfirmed;
+    };
+    match response.answer(id, |email| email.id() == Some(id)) {
+        crate::core::answer::IdAnswer::Ok(email)
+            if email.has_keywords()
+                && !carries_hold(email)
+                && email
+                    .keywords()
+                    .iter()
+                    .any(|keyword| keyword.eq_ignore_ascii_case(DRAFT_KEYWORD)) =>
+        {
+            Restore::Restored
+        }
+        _ => Restore::Unconfirmed,
+    }
 }
 
 /// Destroy every held Email of `owner` whose send went out, best effort.
@@ -227,7 +323,7 @@ async fn settle(
     if named_by(owner, id, UndoStatus::Pending).await? {
         return Ok(false);
     }
-    let Hold::Held { state, .. } = read_hold(mail, id).await? else {
+    let Hold::Held { state, .. } = read_hold(mail, id, Purpose::Destroy).await? else {
         return Ok(false);
     };
     let mut response = execute(mail, Guard::Exact(&state), || {
@@ -284,6 +380,19 @@ mod tests {
             "mailboxIds": {mailbox: true},
             "messageId": [message_id],
         })
+    }
+
+    fn verified_digest(email: &Email) -> Option<Keyword> {
+        super::verified_digest(email, Purpose::Destroy)
+    }
+
+    #[test]
+    fn a_draft_marked_hold_is_restorable_but_never_swept() {
+        let mut draft = held_row("m@example.test", "drafts");
+        draft["keywords"]["$draft"] = serde_json::json!(true);
+        let draft = email(draft);
+        assert!(super::verified_digest(&draft, Purpose::Restore).is_some());
+        assert!(super::verified_digest(&draft, Purpose::Destroy).is_none());
     }
 
     #[test]

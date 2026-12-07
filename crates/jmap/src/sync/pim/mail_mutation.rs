@@ -2,16 +2,16 @@
 
 use super::containers::role_mailbox;
 use super::{MailAccount, to_acct_err};
-use crate::email::{Email, EmailGet, EmailId, EmailSet, Property as EmailProperty};
+use crate::email::{Email, EmailId, EmailSet, keyword::Keyword};
 use crate::mailbox::MailboxId;
 use crate::sync::error::finish_partial;
+use crate::sync::mail_set::{self, Eligibility};
 use crate::thread::{ThreadGet, ThreadId as JmapThreadId};
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, Application, ContainerId, ErrorScope,
     FolderRole, Importance, MutationTarget, ObjectId, PartialCommitBuilder, PrimaryLeg, StepEffect,
     StepReplay, StepTargets, TargetRef, TargetRole, ThreadId,
 };
-use std::collections::HashSet;
 
 const SEEN_KEYWORD: &str = "$seen";
 const IMPORTANT_KEYWORD: &str = "$important";
@@ -56,9 +56,28 @@ pub(crate) fn set_keyword(
     value: bool,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
+        if crate::sync::mail_set::is_reserved_keyword(keyword.as_str()) {
+            return Err(crate::sync::error::unsupported_error(
+                AccountOperation::SetKeyword,
+                None,
+                bifrost_types::UnsupportedReason::FlagOperation,
+                "keywords beginning with $bifrost- are reserved for bifrost's own markers",
+            ));
+        }
         let keyword = crate::email::keyword::Keyword::parse(keyword.as_str())
             .map_err(to_acct_err(AccountOperation::SetKeyword))?;
         let ids = resolve_target(&mail, target, AccountOperation::SetKeyword).await?;
+        if value && keyword.as_str() == crate::email::DRAFT_KEYWORD {
+            return apply_eligible(&mail, &ids, AccountOperation::SetKeyword, None, |targets| {
+                let mut set = EmailSet::new();
+                for (id, _) in targets {
+                    set.update(id.clone()).keyword(&keyword, true);
+                }
+                set
+            })
+            .await
+            .finish(StepEffect::Updated);
+        }
         let batch_size =
             crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
         let mut progress = SetProgress::default().with_owner(mail.id_str());
@@ -129,7 +148,6 @@ pub(super) struct SetProgress {
     pub(super) owner: String,
     pub(super) committed: Vec<EmailId>,
     failed: Vec<FailedSet>,
-    pub(super) after_chunk: Option<AccountError>,
 }
 struct FailedSet {
     pub(super) ids: Vec<EmailId>,
@@ -149,12 +167,11 @@ impl SetProgress {
         ))
     }
     pub(super) fn is_failed(&self) -> bool {
-        !self.failed.is_empty() || self.after_chunk.is_some()
+        !self.failed.is_empty()
     }
     pub(super) fn append(&mut self, other: Self) {
         self.committed.extend(other.committed);
         self.failed.extend(other.failed);
-        self.after_chunk = other.after_chunk;
     }
     pub(super) fn call_failure(&mut self, ids: &[EmailId], error: AccountError) {
         self.failed.push(FailedSet {
@@ -231,26 +248,23 @@ impl SetProgress {
                     .collect(),
             )
         };
-        let (error, primary) = if let Some(error) = self.after_chunk {
-            (error, PrimaryLeg::effectless(StepTargets::unknown()))
-        } else if self.failed.is_empty() {
+        if self.failed.is_empty() {
             return Ok(());
-        } else {
-            let failure = self.failed.remove(0);
-            if self.failed.is_empty()
-                && self.committed.is_empty()
-                && failure.application != Application::Uncertain
-            {
-                return Err(failure.error);
-            }
-            let primary = PrimaryLeg::new(
-                effect,
-                targets(&failure.ids),
-                StepReplay::Repeatable,
-                failure.application,
-            );
-            (failure.error, primary)
-        };
+        }
+        let failure = self.failed.remove(0);
+        if self.failed.is_empty()
+            && self.committed.is_empty()
+            && failure.application != Application::Uncertain
+        {
+            return Err(failure.error);
+        }
+        let primary = PrimaryLeg::new(
+            effect,
+            targets(&failure.ids),
+            StepReplay::Repeatable,
+            failure.application,
+        );
+        let error = failure.error;
         let mut record = PartialCommitBuilder::new(primary);
         for id in self.committed {
             record.committed(effect, targets(&[id]), StepReplay::Repeatable);
@@ -290,20 +304,20 @@ pub(crate) fn move_thread(
         let ids = resolve_target(&mail, mutation_target, AccountOperation::BulkMove).await?;
         let mut progress =
             patch_mailbox_membership_of(&mail, &ids, target, true, AccountOperation::BulkMove)
-                .await?;
-        if progress.is_failed() {
-            return progress.finish(StepEffect::Updated);
-        }
+                .await;
         if let Some(source) = source {
+            // A member enters the source leg only after its destination
+            // update was acknowledged. Check the hold again at that leg.
+            let completed = progress.committed.clone();
             progress.append(
                 patch_mailbox_membership_of(
                     &mail,
-                    &ids,
+                    &completed,
                     source,
                     false,
                     AccountOperation::RemoveFromContainer,
                 )
-                .await?,
+                .await,
             );
         }
         progress.finish(StepEffect::Updated)
@@ -331,187 +345,75 @@ pub(crate) fn delete_thread(
         // because that folder's id differs from Trash only in case.
         let already_in_trash = current.as_ref().is_some_and(|id| id == &trash);
         if already_in_trash {
-            let ids = resolve_target(
+            let mut ids = resolve_target(
                 &mail,
                 MutationTarget::Thread(thread),
                 AccountOperation::BulkDestroy,
             )
             .await?;
-            // `current` identifies the container through which the caller
-            // found this thread; it does not prove that every Email in the
-            // conversation belongs to Trash. Read the member-level
-            // mailboxIds and expunge only the emails actually present in
-            // this account's resolved Trash mailbox. The destroy is also
-            // guarded by that read's Email state, so a concurrent membership
-            // change cannot turn the selected ids stale before the set. Email
-            // state is account-wide, so an unrelated Email change may also
-            // refuse the set; a retry re-reads membership before destroying.
-            let (ids, read_state) = resolve_thread_emails_in_mailbox(
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
+            // The caller's container identifies the thread view. The
+            // guarded read proves Trash membership for each expunged Email.
+            apply_eligible(
                 &mail,
                 &ids,
-                &trash_mailbox,
                 AccountOperation::BulkDestroy,
+                Some(&trash_mailbox),
+                |targets| EmailSet::new().destroy(targets.iter().map(|(id, _)| id.clone())),
             )
-            .await?;
-            destroy_thread_emails_if_unchanged(
-                &mail,
-                ids,
-                read_state,
-                AccountOperation::BulkDestroy,
-            )
-            .await?
+            .await
             .finish(StepEffect::Deleted)
         } else {
-            let mutation_target = MutationTarget::Thread(thread);
-            cross_account_container(&mutation_target, &trash, AccountOperation::BulkMove)?;
-            if let Some(source) = current.as_ref() {
-                cross_account_container(
-                    &mutation_target,
-                    source,
-                    AccountOperation::RemoveFromContainer,
-                )?;
-            }
-            // See `move_thread`: resolved once, both legs over that set.
-            let ids = resolve_target(&mail, mutation_target, AccountOperation::BulkMove).await?;
-            let mut progress =
-                patch_mailbox_membership_of(&mail, &ids, trash, true, AccountOperation::BulkMove)
-                    .await?;
-            if progress.is_failed() {
-                return progress.finish(StepEffect::Updated);
-            }
-            if let Some(source) = current {
-                progress.append(
-                    patch_mailbox_membership_of(
-                        &mail,
-                        &ids,
-                        source,
-                        false,
-                        AccountOperation::RemoveFromContainer,
-                    )
-                    .await?,
-                );
-            }
-            progress.finish(StepEffect::Updated)
+            move_thread(mail, thread, trash, current).await
         }
     })
 }
 
-async fn resolve_thread_emails_in_mailbox(
+pub(super) async fn apply_eligible(
     mail: &MailAccount,
     ids: &[EmailId],
-    mailbox: &MailboxId,
     op: AccountOperation,
-) -> Result<(Vec<EmailId>, Option<crate::core::id::ObjectState<Email>>), AccountError> {
-    if ids.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-
-    // A conversation can exceed maxObjectsInGet; keep every Email/get
-    // within the account's advertised per-call bound.
-    let batch_size = mail.limits.max_objects_in_get.get();
-    let mut in_mailbox = Vec::new();
-    let mut selected = HashSet::new();
-    let mut read_state = None;
-    for chunk in ids.chunks(batch_size) {
-        let response = mail
-            .call(
-                EmailGet::new()
-                    .ids(chunk.iter().cloned())
-                    .properties([EmailProperty::Id, EmailProperty::MailboxIds]),
-            )
-            .await
-            .map_err(to_acct_err(op))?;
-        if read_state.is_none() {
-            read_state = Some(response.state().clone());
+    trash: Option<&MailboxId>,
+    make_set: impl Fn(&[(EmailId, &[Keyword])]) -> EmailSet,
+) -> SetProgress {
+    let size = crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
+    let mut progress = SetProgress::default().with_owner(mail.id_str());
+    for chunk in ids.chunks(size) {
+        let write = mail_set::write_eligible(mail, chunk, op, None, trash, |targets| {
+            Ok(make_set(targets))
+        })
+        .await;
+        let mut submitted = Vec::new();
+        for (id, decision) in write.targets {
+            match decision {
+                Eligibility::Skip => {}
+                Eligibility::Ready(_) => submitted.push(id),
+                Eligibility::Refused(error) => progress.failed.push(FailedSet {
+                    ids: vec![id],
+                    application: Application::NotApplied,
+                    error,
+                }),
+            }
         }
-
-        // Membership is read from the one row correlated to each id, so the
-        // destroy decision has a single source of truth. A notFound answer
-        // means the thread member disappeared between the expansion and this
-        // read, so there is no extant Email to destroy. An id in neither
-        // response lane, or carried by two rows, makes membership
-        // unknowable; fail closed before sending any permanent-delete request.
-        for id in chunk {
-            let answer = response.answer(id, |email| email.id() == Some(id));
-            match answer {
-                crate::core::answer::IdAnswer::Ok(email) => {
-                    if email
-                        .mailbox_ids()
-                        .iter()
-                        .any(|member| member.as_str() == mailbox.as_str())
-                        && selected.insert(id.clone())
-                    {
-                        in_mailbox.push(id.clone());
+        match write.response {
+            Some(Ok(mut response)) => {
+                for id in submitted {
+                    if trash.is_some() {
+                        progress.item(&id, response.destroyed(&id), op);
+                    } else {
+                        progress.item(&id, response.updated(&id), op);
                     }
                 }
-                crate::core::answer::IdAnswer::NotFound(_) => {}
-                other => {
-                    other
-                        .into_result(id.as_str(), response.answer_context)
-                        .map_err(crate::sync::error::answer_error(op))?;
-                }
             }
-        }
-    }
-
-    Ok((in_mailbox, read_state))
-}
-
-pub(super) async fn destroy_thread_emails_if_unchanged(
-    mail: &MailAccount,
-    ids: Vec<EmailId>,
-    read_state: Option<crate::core::id::ObjectState<Email>>,
-    op: AccountOperation,
-) -> Result<SetProgress, AccountError> {
-    let owner = mail.id_str();
-    if ids.is_empty() {
-        return Ok(SetProgress::default().with_owner(owner));
-    }
-    let read_state = read_state
-        .ok_or_else(|| to_acct_err(op)(crate::Error::MissingResponseField("Email/get.state")))?;
-    let batch_size =
-        crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
-    let mut if_in_state = read_state;
-    // The owner must be known before the first item is classified: each
-    // failed id's own error scope is minted in `item`, not at `finish`.
-    let mut progress = SetProgress::default().with_owner(owner);
-    for (index, chunk) in ids.chunks(batch_size).enumerate() {
-        let set = EmailSet::new().destroy(chunk.iter().cloned());
-        let mut set = Some(set);
-        let mut response = match crate::sync::mail_set::execute(
-            mail,
-            crate::sync::mail_set::Guard::Exact(&if_in_state),
-            || Ok(set.take().expect("exact guarded set is sent once")),
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                progress.call_failure(chunk, to_acct_err(op)(error));
+            Some(Err(error)) => {
+                progress.call_failure(&submitted, to_acct_err(op)(error));
                 break;
             }
-        };
-        let new_state = response
-            .new_state()
-            .filter(|state| !state.is_empty())
-            .cloned();
-        for id in chunk {
-            progress.item(id, response.destroyed(id), op);
-        }
-        if progress.is_failed() {
-            break;
-        }
-        if index + 1 < ids.len().div_ceil(batch_size) {
-            let Some(new_state) = new_state else {
-                let error =
-                    to_acct_err(op)(crate::Error::MissingResponseField("Email/set.newState"));
-                progress.after_chunk = Some(error);
-                break;
-            };
-            if_in_state = new_state;
+            None => {}
         }
     }
-    Ok(progress)
+    progress
 }
 
 async fn patch_mailbox_membership(
@@ -524,67 +426,28 @@ async fn patch_mailbox_membership(
     cross_account_container(&target, &container, op)?;
     let ids = resolve_target(mail, target, op).await?;
     patch_mailbox_membership_of(mail, &ids, container, value, op)
-        .await?
+        .await
         .finish(StepEffect::Updated)
 }
 
-/// The membership patch over an ALREADY RESOLVED set of message ids.
-///
-/// A thread move is two legs (add to the target, remove from the source)
-/// and each leg used to run its own `Thread/get`. A message delivered to
-/// the thread between the two resolves was therefore removed from the
-/// source without ever having been added to the target: it lost the
-/// source membership and gained nothing. The two-leg non-atomicity is the
-/// documented cross-provider shape and is not fixable here, but both legs
-/// operate on one FIXED id set, resolved only once. Each leg then splits that
-/// set at the server's `maxObjectsInSet` limit.
-///
-/// The caller performs the cross-account container check for each
-/// container it passes; the ids themselves are already in this account's
-/// namespace.
+/// Guard membership patches over ids already resolved in the owning account.
+/// The caller checks that the container names the same owner.
 pub(super) async fn patch_mailbox_membership_of(
     mail: &MailAccount,
     ids: &[EmailId],
     container: ContainerId,
     value: bool,
     op: AccountOperation,
-) -> Result<SetProgress, AccountError> {
-    if ids.is_empty() {
-        return Ok(SetProgress::default().with_owner(mail.id_str()));
-    }
-    // The owner check has established that the container names the
-    // same account as the target, so the only work left is stripping the
-    // qualification the selected account does not use.
-    let mailbox = MailboxId::new(mail.wire(&container.0).to_owned());
-    let batch_size =
-        crate::sync::capabilities::set_batch_size(mail.limits.max_objects_in_set.get());
-    let mut progress = SetProgress::default().with_owner(mail.id_str());
-    for chunk in ids.chunks(batch_size) {
-        let ids_for_set = chunk.to_vec();
-        let mailbox_for_set = mailbox.clone();
-        let mut response = match send_email_set(mail, op, move || {
-            let mut set = EmailSet::new();
-            for id in &ids_for_set {
-                set.update(id.clone()).mailbox_id(&mailbox_for_set, value);
-            }
-            set
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                progress.call_failure(chunk, error);
-                break;
-            }
-        };
-        for id in chunk {
-            progress.item(id, response.updated(id), op);
+) -> SetProgress {
+    let mailbox = MailboxId::new(mail.wire(&container.0));
+    apply_eligible(mail, ids, op, None, |targets| {
+        let mut set = EmailSet::new();
+        for (id, _) in targets {
+            set.update(id.clone()).mailbox_id(&mailbox, value);
         }
-        if progress.is_failed() {
-            break;
-        }
-    }
-    Ok(progress)
+        set
+    })
+    .await
 }
 
 async fn resolve_target(

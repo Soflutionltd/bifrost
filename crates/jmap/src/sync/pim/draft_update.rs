@@ -212,6 +212,16 @@ pub(super) async fn check_editable(
 ) -> Result<(), AccountError> {
     let refused =
         |reason, message| unsupported_error(op, Some(message_scope(mail, id)), reason, message);
+    // A held Email is a scheduled send that declined its Sent copy
+    // (`held_send`). It is refused even when some writer added `$draft` to
+    // it: an Outlook user edits or sends a scheduled message by cancelling
+    // or rescheduling it, never as a draft beside the live schedule.
+    if super::held_send::carries_hold(email) {
+        return Err(refused(
+            UnsupportedReason::RequestShape,
+            "the message is a scheduled send; cancel or reschedule it instead",
+        ));
+    }
     if !email.keywords().contains(&DRAFT_KEYWORD) {
         // An omitted `keywords` property fails closed too, but claims no
         // state the response did not establish.

@@ -1917,7 +1917,11 @@ pub(crate) fn draft_send_at(
         // after the submission state and before the draft itself: a pending
         // or final submission naming one is this draft's send, already
         // accepted, and the call completes it instead of sending again,
-        // whatever state the draft is in (see `staged_send`).
+        // whatever state the draft is in (see `staged_send`). That fast path
+        // runs before `check_editable`, so it is not where a held Email is
+        // refused; it cannot reach one either: a staging link is a reserved
+        // `$bifrost-` keyword no caller flag write may set, and a held Email
+        // is created by `send_message`, never restamped from a draft.
         let mut attempts_left = DRAFT_SEND_ATTEMPTS;
         // The restamped bytes' blob, uploaded once: `Some(None)` is a draft
         // that goes out as stored (DKIM-signed).
@@ -2559,8 +2563,13 @@ pub(crate) fn cancel_scheduled_send(
 /// pending, its Email is not verified held, the account serves no Mail, a
 /// read failed, or the state kept moving. That path still stops the send the
 /// user asked to stop; it restores nothing, so a held Email it leaves stays
-/// held. A restore that fails after the owning cancel leaves the Email held
-/// too, and the cancel still reports success: the send was stopped.
+/// held. After the owning cancel the restore retries past unrelated Email
+/// traffic (`held_send::restore`); one it still cannot confirm leaves the
+/// draft restoration unconfirmed, and the cancel reports success anyway: an
+/// Outlook user whose send was stopped must not be told the cancel failed
+/// and invited to retry a withdrawal that landed. The door's
+/// `Result<(), AccountError>` has no slot for "cancelled, draft not back",
+/// so that outcome is not visible to the caller.
 async fn cancel_held(
     submission_account: &SubmissionAccount,
     submission_id: &crate::email_submission::EmailSubmissionId,
@@ -2589,7 +2598,9 @@ async fn cancel_held(
             }
         };
         let super::held_send::Hold::Held { .. } =
-            super::held_send::read_hold(&mail, &email_id).await.ok()?
+            super::held_send::read_hold(&mail, &email_id, super::held_send::Purpose::Restore)
+                .await
+                .ok()?
         else {
             return None;
         };
@@ -2742,16 +2753,28 @@ pub(crate) fn reschedule_send(
         // lowered. The confirmed cancel is a committed `Cancelled` step.
         //
         // `restorable` is whether the failure leaves the withdrawn schedule
-        // with no replacement that may still commit: every create this call
-        // dispatched proven not applied, and no rival found. Only then may a
-        // held Email (a schedule that declined its Sent copy) go back to
-        // Drafts: this call's own guarded cancel made it the only owner, and
-        // an Outlook user whose reschedule failed after the original was
+        // with no replacement that may still commit and no rival known: the
+        // LAST attempt's rival query answered "none", and its create was
+        // proven not applied (or never dispatched). Only then may a held
+        // Email (a schedule that declined its Sent copy) go back to Drafts:
+        // this call's own guarded cancel made it the only owner, and an
+        // Outlook user whose reschedule failed after the original was
         // withdrawn expects to find the message in Drafts to send again.
+        // Earlier attempts refused with a clean `stateMismatch` wrote
+        // nothing and do not count against it; a failed rival query, a rival
+        // found, an uncertain create, or a terminal `stateMismatch` (the
+        // write that moved the state may be a rival send, which invalidates
+        // the last "none") all keep the hold. A client submitting the Email
+        // between the last query and the restore is not fenced; base JMAP
+        // has no guard spanning both object types.
         let restorable = std::sync::atomic::AtomicBool::new(false);
+        let rival_cleared = std::sync::atomic::AtomicBool::new(false);
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let unreplaced = |error: AccountError, application: Application| {
-            restorable.store(application == Application::NotApplied, relaxed);
+            restorable.store(
+                application == Application::NotApplied && rival_cleared.load(relaxed),
+                relaxed,
+            );
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),
@@ -2766,6 +2789,9 @@ pub(crate) fn reschedule_send(
             finish_partial(error, record)
         };
         let replacement_error = |error: crate::Error| {
+            if crate::sync::error::is_state_mismatch(&error) {
+                rival_cleared.store(false, relaxed);
+            }
             let (error, application) = reschedule_leg_error(error);
             unreplaced(error, application)
         };
@@ -2804,6 +2830,7 @@ pub(crate) fn reschedule_send(
             let mut attempts_left = RESCHEDULE_REPLACE_ATTEMPTS;
             let new_submission = loop {
                 attempts_left -= 1;
+                rival_cleared.store(false, relaxed);
                 let state = match guard.take() {
                     Some(state) => state,
                     None => submission_account
@@ -2828,6 +2855,7 @@ pub(crate) fn reschedule_send(
                     restorable.store(false, relaxed);
                     return Err(error);
                 }
+                rival_cleared.store(true, relaxed);
                 let mut set = EmailSubmissionSet::new().if_in_state(state);
                 {
                     let submit = set.create_with_id(SUBMISSION_CREATE_ID);

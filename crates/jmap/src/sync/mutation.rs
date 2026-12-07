@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bifrost_types::{
-    AccountOperation, AccountStream, Batch, BatchFailure, ErrorScope, FlagOp, ItemOutcome,
-    MembershipScope, MutationSuccess, ObjectId, PageBoundary, SyncEvent,
+    AccountOperation, AccountStream, Batch, BatchFailure, BatchSuccess, ErrorScope, FlagOp,
+    ItemOutcome, MembershipScope, MutationSuccess, ObjectId, PageBoundary, SyncEvent,
 };
 use futures::StreamExt;
 
@@ -21,6 +21,12 @@ pub(crate) fn set_flags(
     op: FlagOp,
 ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
     if let Err(error) = op.validate_for_account(bifrost_types::Protocol::Jmap) {
+        return Box::pin(futures::stream::once(async move {
+            SyncEvent::Terminated(error)
+        }));
+    }
+    if let Some(error) = super::mail_set::reserved_flag_refusal(&op, AccountOperation::UpdateFlags)
+    {
         return Box::pin(futures::stream::once(async move {
             SyncEvent::Terminated(error)
         }));
@@ -114,7 +120,10 @@ pub(super) fn versioned_stream(
                     continue;
                 };
                 let validation = if let MutationKind::Flags(op) = &kind {
-                    op.validate_for_account(bifrost_types::Protocol::Jmap)
+                    op.validate_for_account(bifrost_types::Protocol::Jmap).and_then(|()| {
+                        super::mail_set::reserved_flag_refusal(op, AccountOperation::UpdateFlags)
+                            .map_or(Ok(()), Err)
+                    })
                 } else {
                     Ok(())
                 };
@@ -506,16 +515,88 @@ async fn apply_batch_with_version(
         // state for it would spend a round trip to send nothing.
         return Ok(None);
     }
-    // One emitted batch here can cost up to four `/jmap/api` POSTs: a
-    // state probe, the `Email/set`, a re-probe after a `stateMismatch`,
-    // and the retried set. The accumulator is what makes the conflict
-    // path report its real cost instead of only the last call's.
+    // Count all eligibility reads and guarded attempts in the batch cost.
     let (mail, tally) = mail.metered();
     let mail = &mail;
     let expected = expected.map(crate::core::id::ObjectState::<crate::email::Email>::new);
+    if reads_eligibility(kind) {
+        let wire_ids: Vec<_> = ids
+            .iter()
+            .map(|id| wire_email_id(id, mail.id_str()))
+            .collect();
+        let operation = operation_for_kind(kind);
+        let mut write = super::mail_set::write_eligible(
+            mail,
+            &wire_ids,
+            operation,
+            expected.as_ref(),
+            None,
+            |ready| build_eligible_email_set(kind, ready, mail.id_str()),
+        )
+        .await;
+        let (mut response, call_error) = match write.response.take() {
+            Some(Ok(response)) => (Some(response), None),
+            Some(Err(error)) => {
+                if !super::error::is_state_mismatch(&error)
+                    && write.targets.iter().all(|(_, eligibility)| {
+                        matches!(eligibility, super::mail_set::Eligibility::Ready(_))
+                    })
+                {
+                    return Err(error);
+                }
+                (
+                    None,
+                    Some(super::error::into_account_error(
+                        error,
+                        super::error::JmapErrorContext::new(operation),
+                    )),
+                )
+            }
+            None => (None, None),
+        };
+        let items = ids
+            .into_iter()
+            .zip(write.targets)
+            .map(|(id, (wire_id, eligibility))| {
+                use super::mail_set::Eligibility;
+                match eligibility {
+                    Eligibility::Skip => {
+                        ItemOutcome::Succeeded(BatchSuccess::new(id, MutationSuccess::Skipped))
+                    }
+                    Eligibility::Refused(error) => {
+                        ItemOutcome::Failed(BatchFailure::new(id, error))
+                    }
+                    Eligibility::Ready(_) => {
+                        if let Some(error) = &call_error {
+                            let error = error
+                                .clone()
+                                .into_builder()
+                                .scope(super::mail_set::message_scope(mail, &wire_id))
+                                .try_build()
+                                .expect("valid message-scoped conflict");
+                            return ItemOutcome::Failed(BatchFailure::new(id, error));
+                        }
+                        let response = response.as_mut().expect("ready target was sent");
+                        let raw = if matches!(kind, MutationKind::Destroy) {
+                            response.destroyed(&wire_id)
+                        } else {
+                            response.updated(&wire_id).map(|_| ())
+                        };
+                        classify_set_response(raw, id, operation)
+                    }
+                }
+            })
+            .collect();
+        return Ok(Some(Batch {
+            items,
+            page_boundary: PageBoundary::Page,
+            server_latency: started.elapsed(),
+            bytes_in: tally.take(),
+            checkpoint: None,
+        }));
+    }
     let guard = match expected.as_ref() {
         Some(state) => super::mail_set::Guard::Exact(state),
-        None if uses_if_in_state(kind) => super::mail_set::Guard::Replacement,
         None => super::mail_set::Guard::Unconditional,
     };
     let guarded = guard.is_guarded();
@@ -617,38 +698,51 @@ fn build_email_set(
     kind: &MutationKind,
     owner: &str,
 ) -> crate::Result<EmailSet> {
-    let mut set = EmailSet::new();
-    if let Some(state) = state {
-        set = set.if_in_state(state.to_string());
-    }
-
-    match kind {
-        MutationKind::Destroy => {
-            set = set.destroy(ids.iter().map(|id| wire_email_id(id, owner)));
-        }
-        MutationKind::Flags(op) => {
-            for id in ids {
-                apply_flags(set.update(wire_email_id(id, owner)), op)?;
-            }
-        }
-        MutationKind::Move(mailbox_id) => {
-            for id in ids {
-                set.update(wire_email_id(id, owner))
-                    .mailbox_ids([wire_mailbox_id(mailbox_id, owner)]);
-            }
-        }
-    }
-
-    Ok(set)
+    let targets: Vec<_> = ids
+        .iter()
+        .map(|id| (wire_email_id(id, owner), &[][..]))
+        .collect();
+    let set = build_eligible_email_set(kind, &targets, owner)?;
+    Ok(match state {
+        Some(state) => set.if_in_state(state.to_owned()),
+        None => set,
+    })
 }
 
-/// Account-wide Email state is useful for replacements, which could discard
-/// concurrent edits to the whole property. Dotted keyword updates and
-/// destroy do not need that guard: unrelated account changes cannot make
-/// those requested operations stale. Bulk move replaces the whole
-/// `mailboxIds` map, so it retains the state check too.
-fn uses_if_in_state(kind: &MutationKind) -> bool {
-    matches!(kind, MutationKind::Move(_)) || matches!(kind, MutationKind::Flags(FlagOp::Set(_)))
+fn reads_eligibility(kind: &MutationKind) -> bool {
+    match kind {
+        MutationKind::Flags(FlagOp::Add(flags) | FlagOp::Patch { add: flags, .. }) => {
+            flags.iter().any(|flag| {
+                flag.as_str()
+                    .eq_ignore_ascii_case(crate::email::DRAFT_KEYWORD)
+            })
+        }
+        MutationKind::Flags(op) => matches!(op, FlagOp::Set(_)),
+        MutationKind::Move(_) | MutationKind::Destroy => true,
+    }
+}
+
+fn build_eligible_email_set(
+    kind: &MutationKind,
+    targets: &[(EmailId, &[crate::email::keyword::Keyword])],
+    owner: &str,
+) -> crate::Result<EmailSet> {
+    let mut set = EmailSet::new();
+    match kind {
+        MutationKind::Destroy => set = set.destroy(targets.iter().map(|(id, _)| id.clone())),
+        MutationKind::Move(mailbox) => {
+            for (id, _) in targets {
+                set.update(id.clone())
+                    .mailbox_ids([wire_mailbox_id(mailbox, owner)]);
+            }
+        }
+        MutationKind::Flags(op) => {
+            for (id, reserved) in targets {
+                apply_flags(set.update(id.clone()), op, reserved)?;
+            }
+        }
+    }
+    Ok(set)
 }
 
 /// Convert a routed object back to the native id JMAP accepts on the
@@ -666,7 +760,11 @@ fn wire_mailbox_id(id: &MailboxId, owner: &str) -> MailboxId {
     MailboxId::new(super::foreign::JmapRef::parse(id.as_str()).wire(owner))
 }
 
-fn apply_flags(patch: &mut EmailPatch, op: &FlagOp) -> crate::Result<()> {
+fn apply_flags(
+    patch: &mut EmailPatch,
+    op: &FlagOp,
+    reserved: &[crate::email::keyword::Keyword],
+) -> crate::Result<()> {
     match op {
         FlagOp::Add(flags) => {
             for flag in flags {
@@ -679,12 +777,12 @@ fn apply_flags(patch: &mut EmailPatch, op: &FlagOp) -> crate::Result<()> {
             }
         }
         FlagOp::Set(flags) => {
-            patch.keywords(
-                flags
-                    .iter()
-                    .map(crate::email::keyword::Keyword::parse)
-                    .collect::<crate::Result<Vec<_>>>()?,
-            );
+            let mut keywords = flags
+                .iter()
+                .map(crate::email::keyword::Keyword::parse)
+                .collect::<crate::Result<Vec<_>>>()?;
+            keywords.extend_from_slice(reserved);
+            patch.keywords(keywords);
         }
         FlagOp::Patch { add, remove } => {
             for flag in add {
@@ -752,6 +850,11 @@ mod tests {
                 serde_json::from_slice(&body).expect("request is JSON");
             let calls = request["methodCalls"].as_array().expect("method calls");
             assert_eq!(calls.len(), 1);
+            if calls[0][0] == "Email/get" {
+                return Ok(eligibility_reply(&calls[0], "primary-state", |_| {
+                    serde_json::json!({})
+                }));
+            }
             assert_eq!(calls[0][0], "Email/set");
             let call_id = calls[0][2].clone();
             Ok(bytes::Bytes::from(
@@ -882,6 +985,296 @@ mod tests {
         assert_eq!(move_message["ifInState"], serde_json::json!("state-7"));
     }
 
+    fn eligibility_reply(
+        call: &serde_json::Value,
+        state: &str,
+        keywords: impl Fn(&str) -> serde_json::Value,
+    ) -> bytes::Bytes {
+        let list: Vec<_> = call[1]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "keywords": keywords(id.as_str().unwrap())}))
+            .collect();
+        bytes::Bytes::from(
+            serde_json::json!({
+                "sessionState": "session-1",
+                "methodResponses": [["Email/get", {
+                    "accountId": call[1]["accountId"], "state": state, "list": list,
+                }, call[2]]]
+            })
+            .to_string(),
+        )
+    }
+
+    #[derive(Clone, Default)]
+    struct HeldMutationTransport {
+        conflict: bool,
+        calls: Arc<StdMutex<Vec<serde_json::Value>>>,
+    }
+
+    #[allow(clippy::unwrap_in_result)]
+    impl crate::test_wire::ServerDouble for HeldMutationTransport {
+        fn api_request(
+            &self,
+            _url: &str,
+            body: Vec<u8>,
+        ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let call = &request["methodCalls"][0];
+            let mut calls = self.calls.lock().unwrap();
+            let retry = self.conflict && calls.len() >= 2;
+            let state = if retry { "fresh" } else { "initial" };
+            calls.push(call.clone());
+            if call[0] == "Email/get" {
+                return Ok(eligibility_reply(call, state, |id| {
+                    if id == "held" && (!self.conflict || retry) {
+                        serde_json::json!({"$bifrost-held": true, "$draft": true})
+                    } else {
+                        serde_json::json!({"$seen": true, "$bifrost-sent-for-ab": true})
+                    }
+                }));
+            }
+            assert_eq!(call[0], "Email/set");
+            let (name, answer) = if self.conflict && !retry {
+                ("error", serde_json::json!({"type": "stateMismatch"}))
+            } else {
+                (
+                    "Email/set",
+                    serde_json::json!({
+                        "accountId": "primary", "oldState": state, "newState": "next",
+                        "updated": {"sibling": null}, "destroyed": ["sibling"]
+                    }),
+                )
+            };
+            Ok(bytes::Bytes::from(
+                serde_json::json!({
+                    "sessionState": "session-1", "methodResponses": [[name, answer, call[2]]]
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    fn held_registry(transport: HeldMutationTransport) -> Arc<crate::sync::registry::Registry> {
+        let (primary, foreign) = mutation_accounts(transport);
+        Arc::new(crate::sync::registry::Registry::from_test_states(
+            primary,
+            foreign,
+            ObjectLimits {
+                max_objects_in_get: std::num::NonZeroUsize::new(10).unwrap(),
+                max_objects_in_set: std::num::NonZeroUsize::new(10).unwrap(),
+            },
+            crate::sync::state_cache::seeded(HashMap::new()),
+        ))
+    }
+
+    fn assert_held_and_applied(
+        events: &[SyncEvent<ItemOutcome<MutationSuccess>>],
+        operation: AccountOperation,
+    ) {
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events else {
+            panic!("{events:?}");
+        };
+        let [ItemOutcome::Failed(held), ItemOutcome::Succeeded(sibling)] = batch.items.as_slice()
+        else {
+            panic!("{batch:?}");
+        };
+        assert_eq!(held.error.kind(), &AccountErrorKind::Unsupported(operation));
+        assert_eq!(
+            held.error.scope(),
+            Some(&ErrorScope::Message {
+                id: ObjectId(pq("held"))
+            })
+        );
+        assert_eq!(sibling.item, ObjectId(pq("sibling")));
+        assert!(matches!(sibling.output, MutationSuccess::Applied));
+    }
+
+    async fn check_held_bulk(kind: MutationKind, versioned: bool) {
+        let transport = HeldMutationTransport::default();
+        let registry = held_registry(transport.clone());
+        let ids = ["held", "sibling"].map(|id| ObjectId(pq(id)));
+        let stream = if versioned {
+            versioned_stream(
+                registry,
+                Box::pin(futures::stream::iter(ids.map(|id| {
+                    bifrost_types::MailMutationTarget {
+                        id,
+                        expected_version: Some(bifrost_types::ServerVersion::jmap_state(
+                            "primary",
+                            bifrost_types::ObjectType::Email,
+                            "initial",
+                        )),
+                    }
+                }))),
+                kind.clone(),
+            )
+        } else {
+            mutation_stream(registry, Box::pin(futures::stream::iter(ids)), kind.clone())
+        };
+        let events = stream.collect::<Vec<_>>().await;
+        assert_held_and_applied(&events, operation_for_kind(&kind));
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0][1]["properties"],
+            serde_json::json!(["id", "keywords"])
+        );
+        let set = &calls[1][1];
+        assert_eq!(set["ifInState"], "initial");
+        if matches!(kind, MutationKind::Destroy) {
+            assert_eq!(set["destroy"], serde_json::json!(["sibling"]));
+        } else {
+            assert!(set["update"].get("held").is_none());
+        }
+        if matches!(kind, MutationKind::Flags(FlagOp::Set(_))) {
+            assert_eq!(
+                set["update"]["sibling"]["keywords"],
+                serde_json::json!({
+                    "$flagged": true, "$bifrost-sent-for-ab": true
+                })
+            );
+        }
+    }
+
+    macro_rules! held_bulk_cases {
+        ($($plain:ident, $versioned:ident => $kind:expr);+ $(;)?) => {
+            $(
+                #[tokio::test]
+                async fn $plain() {
+                    check_held_bulk($kind, false).await;
+                }
+
+                #[tokio::test]
+                async fn $versioned() {
+                    check_held_bulk($kind, true).await;
+                }
+            )+
+        };
+    }
+
+    held_bulk_cases! {
+        held_generic_bulk_set, held_generic_versioned_set =>
+            MutationKind::Flags(FlagOp::Set(flags(&["$flagged"])));
+        held_generic_bulk_add, held_generic_versioned_add =>
+            MutationKind::Flags(FlagOp::Add(flags(&["$DRAFT"])));
+        held_generic_bulk_patch, held_generic_versioned_patch =>
+            MutationKind::Flags(FlagOp::Patch { add: flags(&["$draft"]), remove: flags(&["$seen"]) });
+        held_generic_bulk_move, held_generic_versioned_move =>
+            MutationKind::Move(MailboxId::new(pq("archive")));
+        held_generic_bulk_destroy, held_generic_versioned_destroy => MutationKind::Destroy;
+    }
+
+    #[tokio::test]
+    async fn held_bulk_conflict_rebuilds_from_a_fresh_eligibility_read() {
+        let transport = HeldMutationTransport {
+            conflict: true,
+            ..Default::default()
+        };
+        let events = mutation_stream(
+            held_registry(transport.clone()),
+            Box::pin(futures::stream::iter(
+                ["held", "sibling"].map(|id| ObjectId(pq(id))),
+            )),
+            MutationKind::Destroy,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_held_and_applied(&events, AccountOperation::BulkDestroy);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[1][1]["destroy"],
+            serde_json::json!(["held", "sibling"])
+        );
+        assert_eq!(calls[2][0], "Email/get");
+        assert_eq!(calls[3][1]["ifInState"], "fresh");
+        assert_eq!(calls[3][1]["destroy"], serde_json::json!(["sibling"]));
+    }
+
+    #[tokio::test]
+    async fn eligibility_refuses_unreadable_rows_and_skips_declared_absence() {
+        use bifrost_net::test_support::canned;
+        let (transport, script) = replay_transport(vec![
+            canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/get",{"accountId":"primary","state":"read","list":[{"id":"unreadable"},{"id":"ready","keywords":{}}],"notFound":["gone"]},"s0"]]}"#),
+            canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"read","newState":"next","destroyed":["ready"]},"s0"]]}"#),
+        ]);
+        let (mail, _) = mutation_accounts(transport);
+        let mut ids = ["unreadable", "silent", "gone", "ready"]
+            .map(|id| ObjectId(pq(id)))
+            .to_vec();
+        let result = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+            .await
+            .unwrap()
+            .unwrap();
+        let [
+            ItemOutcome::Failed(unreadable),
+            ItemOutcome::Failed(silent),
+            ItemOutcome::Succeeded(gone),
+            ItemOutcome::Succeeded(ready),
+        ] = result.items.as_slice()
+        else {
+            panic!("{:?}", result.items);
+        };
+        assert_eq!(
+            unreadable.error.kind(),
+            &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::MissingField)
+        );
+        assert_eq!(
+            silent.error.kind(),
+            &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::PartialResponse)
+        );
+        assert!(silent.error.recovery().is_retryable());
+        assert!(matches!(gone.output, MutationSuccess::Skipped));
+        assert!(matches!(ready.output, MutationSuccess::Applied));
+        let requests = script.requests();
+        let set: serde_json::Value =
+            serde_json::from_slice(requests[1].body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            set["methodCalls"][0][1]["destroy"],
+            serde_json::json!(["ready"])
+        );
+    }
+
+    #[tokio::test]
+    async fn eligibility_chunks_with_different_states_cannot_share_a_write() {
+        use bifrost_net::test_support::canned;
+        let first = br#"{"sessionState":"session-1","methodResponses":[["Email/get",{"accountId":"primary","state":"first","list":[{"id":"m1","keywords":{}}]},"s0"]]}"#;
+        let second = br#"{"sessionState":"session-1","methodResponses":[["Email/get",{"accountId":"primary","state":"second","list":[{"id":"m2","keywords":{}}]},"s0"]]}"#;
+        let (transport, script) = replay_transport(
+            [
+                first.as_slice(),
+                second.as_slice(),
+                first.as_slice(),
+                second.as_slice(),
+            ]
+            .into_iter()
+            .map(|body| canned(reqwest::StatusCode::OK, body))
+            .collect(),
+        );
+        let (mut mail, _) = mutation_accounts(transport);
+        mail.limits.max_objects_in_get = std::num::NonZeroUsize::MIN;
+        let mut ids = ["m1", "m2"].map(|id| ObjectId(pq(id))).to_vec();
+        let result = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.items.len(), 2);
+        for item in result.items {
+            assert!(matches!(item, ItemOutcome::Failed(failure)
+                if failure.error.kind() == &AccountErrorKind::ConcurrencyConflict));
+        }
+        let requests = script.requests();
+        assert_eq!(requests.len(), 4);
+        for (request, id) in requests.iter().zip(["m1", "m2", "m1", "m2"]) {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            assert_eq!(body["methodCalls"][0][0], "Email/get");
+            assert_eq!(body["methodCalls"][0][1]["ids"], serde_json::json!([id]));
+        }
+    }
+
     #[derive(Clone)]
     struct CallerStateTransport {
         accept: bool,
@@ -899,6 +1292,17 @@ mod tests {
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             self.requests.lock().unwrap().push(request.clone());
             let call = &request["methodCalls"][0];
+            if call[0] == "Email/get" {
+                return Ok(eligibility_reply(
+                    call,
+                    if self.accept {
+                        "caller-old"
+                    } else {
+                        "server-new"
+                    },
+                    |_| serde_json::json!({}),
+                ));
+            }
             assert_eq!(
                 call[0], "Email/set",
                 "caller preconditions need no state probe"
@@ -1052,12 +1456,13 @@ mod tests {
                     }
                 }
                 let calls = requests.lock().unwrap();
-                assert_eq!(
-                    calls.len(),
-                    1,
-                    "siblings must not invalidate each other's state"
-                );
-                let args = &calls[0]["methodCalls"][0][1];
+                if reads_eligibility(&kind) && !accept {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0]["methodCalls"][0][0], "Email/get");
+                    continue;
+                }
+                assert_eq!(calls.len(), 1 + usize::from(reads_eligibility(&kind)));
+                let args = &calls.last().unwrap()["methodCalls"][0][1];
                 if matches!(kind, MutationKind::Destroy) {
                     assert_eq!(args["destroy"].as_array().unwrap().len(), 2);
                 } else {
@@ -1167,6 +1572,50 @@ mod tests {
             arguments["update"]["m1"]["keywords/$seen"],
             serde_json::json!(true)
         );
+    }
+
+    /// A caller flag write naming a keyword in bifrost's reserved `$bifrost-`
+    /// namespace (any case, any FlagOp shape) is refused before any request:
+    /// it would forge or strip the hold of a scheduled send or a staging
+    /// marker.
+    #[tokio::test]
+    async fn reserved_keywords_are_refused_before_any_request() {
+        for op in [
+            FlagOp::Add(flags(&["$bifrost-held"])),
+            FlagOp::Remove(flags(&["$BIFROST-hold-ab"])),
+            FlagOp::Set(flags(&["$seen", "$bifrost-sent-for-ab"])),
+            FlagOp::Patch {
+                add: flags(&["$seen"]),
+                remove: flags(&["$Bifrost-held"]),
+            },
+        ] {
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let (primary, foreign) = mutation_accounts(SuccessfulSetTransport {
+                requests: Arc::clone(&requests),
+            });
+            let input: AccountStream<ObjectId> =
+                Box::pin(futures::stream::iter(vec![ObjectId(pq("m1"))]));
+            let events = set_flags(
+                std::sync::Arc::new(crate::sync::registry::Registry::from_test_states(
+                    primary,
+                    foreign,
+                    ObjectLimits {
+                        max_objects_in_get: std::num::NonZeroUsize::new(256).unwrap(),
+                        max_objects_in_set: std::num::NonZeroUsize::new(10).unwrap(),
+                    },
+                    crate::sync::state_cache::seeded(HashMap::new()),
+                )),
+                input,
+                op,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert!(
+                matches!(events.as_slice(), [SyncEvent::Terminated(_)]),
+                "{events:?}"
+            );
+            assert!(requests.lock().expect("request log lock").is_empty());
+        }
     }
 
     /// BITES the local refusal of unroutable bulk targets: an id naming no

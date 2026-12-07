@@ -19,7 +19,7 @@ use bifrost_types::{
 };
 use bytes::Bytes;
 use futures::StreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -204,7 +204,9 @@ impl crate::test_wire::ServerDouble for OmittingSetTransport {
                 "methodResponses": [[method, {
                     "accountId": call[1]["accountId"].clone(),
                     "state": "s1",
-                    "list": [{"id": "d1", "keywords": {"$draft": true}}],
+                    "list": call[1]["ids"].as_array().unwrap().iter()
+                        .map(|id| serde_json::json!({"id": id, "keywords": {"$draft": true}}))
+                        .collect::<Vec<_>>(),
                     "notFound": []
                 }, call[2].clone()]]
             });
@@ -733,12 +735,10 @@ impl crate::test_wire::ServerDouble for GrowingThreadTransport {
                     "notFound": []
                 })
             }
-            // The email-state probe the mutation door makes before its
-            // conditional `Email/set`.
             "Email/get" => serde_json::json!({
                 "accountId": "primary",
-                "state": "s1",
-                "list": [],
+                "state": if self.sets.lock().unwrap().is_empty() { "s1" } else { "s2" },
+                "list": [{"id": "M1", "keywords": {}}],
                 "notFound": []
             }),
             "Email/set" => {
@@ -3277,6 +3277,9 @@ struct SendTransport {
     /// The `undoStatus` of every submission naming a held Email, answered
     /// to a single-status `EmailSubmission/query` (the sweep's reads).
     held_statuses: Vec<&'static str>,
+    /// Guarded Email updates (a held restore) answered `stateMismatch`
+    /// before one lands: unrelated mail moving the account's Email state.
+    restore_mismatches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -3334,6 +3337,7 @@ impl SendTransport {
             staging_sent: false,
             held_message_id: None,
             held_statuses: Vec::new(),
+            restore_mismatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -3453,6 +3457,21 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     self.rival_sent
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
+                continue;
+            }
+            if method == "Email/set"
+                && args["update"].is_object()
+                && !args["ifInState"].is_null()
+                && self
+                    .restore_mismatches
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |left| left.checked_sub(1),
+                    )
+                    .is_ok()
+            {
                 responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
                 continue;
             }
@@ -7392,6 +7411,110 @@ async fn a_held_reschedule_refused_after_its_cancel_returns_the_email_to_drafts(
     assert!(rival.calls("Email/set").is_empty());
 }
 
+/// The restore after an owning cancel is guarded by the account-wide Email
+/// state, which unrelated mail moves: a `stateMismatch` re-reads, re-verifies
+/// the hold and patches again at the fresh state instead of leaving the
+/// cancelled message held.
+#[tokio::test]
+async fn a_held_cancel_restores_past_unrelated_email_traffic() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport
+        .restore_mismatches
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+    cancel_scheduled_send(
+        send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the schedule was cancelled");
+    assert_eq!(
+        transport.method_sequence(),
+        vec![
+            "EmailSubmission/get",
+            "Email/get",
+            "EmailSubmission/set",
+            "Email/get",
+            "Email/set",
+            "Email/get",
+            "Email/set",
+            "Email/get",
+            "Email/set"
+        ]
+    );
+    let restores = transport.calls("Email/set");
+    assert_eq!(restores[2]["update"]["email-old"]["keywords/$draft"], true);
+
+    // Past the bound, the cancel still reports the stopped send.
+    let mut exhausted = SendTransport::new(false, false, false, false);
+    exhausted.held_message_id = Some("held@example.test");
+    exhausted
+        .restore_mismatches
+        .store(9, std::sync::atomic::Ordering::Relaxed);
+    cancel_scheduled_send(
+        send_account(exhausted.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the send was stopped");
+    assert_eq!(exhausted.calls("Email/set").len(), 3);
+}
+
+/// A reschedule restores its held Email only on the LAST attempt's evidence:
+/// a clean `stateMismatch` before a proven refusal still restores, while a
+/// terminal `stateMismatch` (the write that moved the state may be a rival
+/// send) keeps the hold.
+#[tokio::test]
+async fn a_held_reschedule_restores_only_when_its_last_attempt_proved_no_rival() {
+    let mut earlier = SendTransport::new(true, false, false, false);
+    earlier.held_message_id = Some("held@example.test");
+    earlier
+        .create_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    reschedule_against(&earlier)
+        .await
+        .expect_err("the replacement was refused");
+    assert_eq!(held_restore_patch(&earlier)["keywords/$draft"], true);
+
+    let mut terminal = SendTransport::new(false, false, false, false);
+    terminal.held_message_id = Some("held@example.test");
+    terminal
+        .create_mismatches
+        .store(9, std::sync::atomic::Ordering::Relaxed);
+    reschedule_against(&terminal)
+        .await
+        .expect_err("the replacement kept meeting a moved state");
+    assert!(terminal.calls("Email/set").is_empty());
+}
+
+/// Every draft door refuses an Email carrying the hold keyword, even one
+/// some writer added `$draft` to: a scheduled send is changed by cancelling
+/// or rescheduling it, never edited or sent as a draft beside its schedule.
+#[tokio::test]
+async fn a_held_email_is_never_sent_as_a_draft() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.draft_keywords = Some(serde_json::json!({
+        "$draft": true,
+        "$bifrost-held": true
+    }));
+    let error = draft_send_against(&transport)
+        .await
+        .expect_err("a held Email is not a draft");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::DraftSend)
+    );
+    // Refused on the hold itself, before the eligibility query.
+    assert_eq!(
+        transport.method_sequence(),
+        ["EmailSubmission/get", "Email/query", "Email/get"]
+    );
+}
+
 /// The sweep removes a held Email only once a final submission names it and
 /// no pending one does, under the state of the read that verified the hold;
 /// a pending, canceled-only or unsubmitted held Email is left alone.
@@ -7657,6 +7780,7 @@ struct DeleteThreadTransport {
     omit_new_state: bool,
     partial_set: bool,
     refuse_set_number: Option<usize>,
+    held: Option<(&'static str, usize)>,
 }
 
 impl DeleteThreadTransport {
@@ -7667,6 +7791,7 @@ impl DeleteThreadTransport {
             omit_new_state: false,
             partial_set: false,
             refuse_set_number: None,
+            held: None,
         }
     }
 
@@ -7741,44 +7866,30 @@ impl crate::test_wire::ServerDouble for DeleteThreadTransport {
                 "notFound": []
             }),
             "Email/get" => {
-                let requested = call[1]["ids"]
-                    .as_array()
-                    .expect("Email/get ids")
+                let sets = self
+                    .calls
+                    .lock()
+                    .unwrap()
                     .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<HashSet<_>>();
-                let list = vec![
-                    serde_json::json!({
-                        "id": "trash-copy-1",
-                        "mailboxIds": { "trash-id": true, "sent-id": false }
-                    }),
-                    serde_json::json!({
-                        "id": "trash-copy-2",
-                        "mailboxIds": { "trash-id": true, "sent-id": false }
-                    }),
-                    serde_json::json!({
-                        "id": "trash-copy-3",
-                        "mailboxIds": { "trash-id": true, "sent-id": false }
-                    }),
-                    serde_json::json!({
-                        "id": "sent-copy",
-                        "mailboxIds": { "sent-id": true }
-                    }),
-                    serde_json::json!({
-                        "id": "inbox-copy",
-                        "mailboxIds": { "inbox-id": true }
-                    }),
-                ]
-                .into_iter()
-                .filter(|email| {
-                    email["id"]
-                        .as_str()
-                        .is_some_and(|id| requested.contains(id))
-                })
-                .collect::<Vec<_>>();
+                    .filter(|c| c[0] == "Email/set")
+                    .count();
+                let list: Vec<_> = call[1]["ids"].as_array().unwrap().iter().map(|id| {
+                    let native = id.as_str().unwrap();
+                    let mailbox = match native {
+                        "sent-copy" => "sent-id",
+                        "inbox-copy" => "inbox-id",
+                        _ => "trash-id",
+                    };
+                    let keywords = if self.held.is_some_and(|(held, after)| native == held && sets >= after) {
+                        serde_json::json!({"$bifrost-held": true, "$draft": true})
+                    } else {
+                        serde_json::json!({})
+                    };
+                    serde_json::json!({"id": id, "keywords": keywords, "mailboxIds": {mailbox: true}})
+                }).collect();
                 serde_json::json!({
                     "accountId": account_id,
-                    "state": "email-state",
+                    "state": match sets { 0 => "email-state", 1 => "email-next", _ => "email-final" },
                     "list": list,
                     "notFound": []
                 })
@@ -7849,6 +7960,115 @@ impl crate::test_wire::ServerDouble for DeleteThreadTransport {
     }
 }
 
+async fn check_held_thread_door(door: &str) {
+    let transport = DeleteThreadTransport {
+        held: Some(("trash-copy-1", 0)),
+        ..DeleteThreadTransport::new()
+    };
+    let mail = partial_chunk_account(transport.clone(), 50);
+    let thread = ThreadId(pq("thread-1"));
+    let container = ContainerId(pq("archive"));
+    let result = match door {
+        "add" => add_to_container(mail, MutationTarget::Thread(thread), container).await,
+        "remove" => remove_from_container(mail, MutationTarget::Thread(thread), container).await,
+        "move" => move_thread(mail, thread, container, Some(ContainerId(pq("inbox-id")))).await,
+        "trash" => delete_thread(mail, thread, Some(ContainerId(pq("inbox-id")))).await,
+        "expunge" => delete_thread(mail, thread, Some(ContainerId(pq("trash-id")))).await,
+        "draft-keyword" => {
+            set_keyword(mail, MutationTarget::Thread(thread), "$DRAFT".into(), true).await
+        }
+        _ => unreachable!(),
+    };
+    let error = result.expect_err(door);
+    assert!(
+        matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(_)
+        ),
+        "{door}: {error:?}"
+    );
+    assert_eq!(
+        error.scope(),
+        Some(&ErrorScope::Message {
+            id: ObjectId(pq("trash-copy-1"))
+        })
+    );
+    assert!(error.partial_commit().is_some(), "{door}");
+    let sets: Vec<_> = transport
+        .calls()
+        .into_iter()
+        .filter(|call| call[0] == "Email/set")
+        .collect();
+    assert_eq!(
+        sets.len(),
+        if matches!(door, "move" | "trash") {
+            2
+        } else {
+            1
+        },
+        "{door}"
+    );
+    for set in sets {
+        assert!(set[1]["ifInState"].is_string(), "{door}");
+        if door == "expunge" {
+            assert_eq!(
+                set[1]["destroy"],
+                serde_json::json!(["trash-copy-2", "trash-copy-3"])
+            );
+        } else {
+            assert!(set[1]["update"].get("trash-copy-1").is_none(), "{door}");
+            assert!(set[1]["update"].get("trash-copy-2").is_some(), "{door}");
+        }
+    }
+}
+
+macro_rules! held_thread_cases {
+    ($($test:ident => $door:literal),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $test() {
+                check_held_thread_door($door).await;
+            }
+        )+
+    };
+}
+
+held_thread_cases! {
+    held_generic_add_to_container => "add",
+    held_generic_remove_from_container => "remove",
+    held_generic_move_thread => "move",
+    held_generic_trash_thread => "trash",
+    held_generic_expunge_thread => "expunge",
+    held_generic_add_draft_keyword => "draft-keyword",
+}
+
+#[tokio::test]
+async fn held_thread_member_between_legs_retains_destination_progress() {
+    let transport = DeleteThreadTransport {
+        held: Some(("trash-copy-1", 1)),
+        ..DeleteThreadTransport::new()
+    };
+    let mail = partial_chunk_account(transport.clone(), 50);
+    let error = move_thread(
+        mail,
+        ThreadId(pq("thread-1")),
+        ContainerId(pq("archive")),
+        Some(ContainerId(pq("inbox-id"))),
+    )
+    .await
+    .expect_err("the source removal cannot act on the newly held member");
+    assert!(error.partial_commit().is_some());
+    let sets: Vec<_> = transport
+        .calls()
+        .into_iter()
+        .filter(|call| call[0] == "Email/set")
+        .collect();
+    assert_eq!(sets.len(), 2);
+    assert!(sets[0][1]["update"]["trash-copy-1"].is_object());
+    assert!(sets[1][1]["update"].get("trash-copy-1").is_none());
+    assert!(sets[1][1]["update"]["trash-copy-2"].is_object());
+}
+
 #[tokio::test]
 async fn deleting_a_thread_from_a_case_distinct_folder_moves_instead_of_destroying() {
     let transport = DeleteThreadTransport::new();
@@ -7903,39 +8123,30 @@ async fn deleting_a_thread_from_trash_destroys_only_members_in_trash() {
     .expect("only the Trash copy is destroyed");
 
     let calls = transport.calls();
+    let gets: Vec<_> = calls.iter().filter(|call| call[0] == "Email/get").collect();
     assert_eq!(
-        calls
-            .iter()
-            .map(|call| call[0].as_str().unwrap())
+        gets.iter()
+            .map(|get| get[1]["ids"].as_array().unwrap().len())
             .collect::<Vec<_>>(),
-        vec![
-            "Mailbox/get",
-            "Thread/get",
-            "Email/get",
-            "Email/get",
-            "Email/get",
-            "Email/set",
-            "Email/set"
-        ]
+        [2, 2, 1]
     );
-    assert_eq!(calls[2][1]["ids"].as_array().unwrap().len(), 2);
-    assert_eq!(calls[3][1]["ids"].as_array().unwrap().len(), 2);
-    assert_eq!(calls[4][1]["ids"].as_array().unwrap().len(), 1);
-    for get in [&calls[2], &calls[3], &calls[4]] {
+    for get in gets {
         assert_eq!(
             get[1]["properties"],
-            serde_json::json!(["id", "mailboxIds"])
+            serde_json::json!(["id", "keywords", "mailboxIds"])
         );
     }
-    assert_eq!(
-        calls[5][1]["destroy"],
-        serde_json::json!(["trash-copy-1", "trash-copy-2"])
-    );
-    assert_eq!(calls[5][1]["ifInState"], "email-state");
-    assert_eq!(calls[6][1]["destroy"], serde_json::json!(["trash-copy-3"]));
-    assert_eq!(calls[6][1]["ifInState"], "email-next");
-    assert!(calls[5][1].get("update").is_none());
-    assert!(calls[6][1].get("update").is_none());
+    let sets: Vec<_> = calls.iter().filter(|call| call[0] == "Email/set").collect();
+    assert_eq!(sets.len(), 3);
+    for (set, (id, state)) in sets.into_iter().zip([
+        ("trash-copy-1", "email-state"),
+        ("trash-copy-2", "email-next"),
+        ("trash-copy-3", "email-final"),
+    ]) {
+        assert_eq!(set[1]["destroy"], serde_json::json!([id]));
+        assert_eq!(set[1]["ifInState"], state);
+        assert!(set[1].get("update").is_none());
+    }
 }
 
 #[tokio::test]
@@ -7956,17 +8167,21 @@ async fn thread_membership_patch_batches_at_the_advertised_set_limit() {
         .map(crate::email::EmailId::new)
         .collect::<Vec<_>>();
 
-    patch_mailbox_membership_of(
+    let progress = patch_mailbox_membership_of(
         &crate::sync::registry::Slot::from_test(mail.clone(), Arc::clone(&states)),
         &ids,
         ContainerId(pq("target-mailbox")),
         true,
         AccountOperation::AddToContainer,
     )
-    .await
-    .expect("thread membership patches honor maxObjectsInSet");
+    .await;
+    assert!(!progress.is_failed());
 
-    let calls = transport.calls();
+    let calls: Vec<_> = transport
+        .calls()
+        .into_iter()
+        .filter(|call| call[0] == "Email/set")
+        .collect();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0][1]["update"].as_object().unwrap().len(), 2);
     assert_eq!(calls[1][1]["update"].as_object().unwrap().len(), 2);
@@ -8410,36 +8625,28 @@ fn absent_keyword_target_is_skipped_without_committed_write_evidence() {
 }
 
 #[tokio::test]
-async fn partial_commit_missing_new_state_after_destroy_is_terminal() {
+async fn a_fresh_read_guards_the_next_destroy_when_new_state_is_omitted() {
     let mut transport = DeleteThreadTransport::new();
     transport.omit_new_state = true;
-    let mut session = serde_json::to_value(search_session()).unwrap();
-    session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInSet"] = serde_json::json!(2);
-    let client = crate::client::Client::with_transport(
-        transport,
-        serde_json::from_value(session).unwrap(),
-        "https://example.test/.well-known/jmap",
-    )
-    .unwrap();
-    let mail = crate::sync::registry::Slot::new(client, "primary");
-    let progress = destroy_thread_emails_if_unchanged(
-        &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        vec![
-            EmailId::new("one"),
-            EmailId::new("two"),
-            EmailId::new("three"),
-        ],
-        Some("state".into()),
+    let mail = partial_chunk_account(transport.clone(), 2);
+    let ids = ["one", "two", "three"].map(EmailId::new);
+    expunge_test_targets(&mail, &ids)
+        .await
+        .finish(StepEffect::Deleted)
+        .unwrap();
+    let calls = transport.calls();
+    assert_eq!(calls[2][0], "Email/get");
+    assert_eq!(calls[3][1]["ifInState"], "email-next");
+}
+async fn expunge_test_targets(mail: &MailAccount, ids: &[EmailId]) -> SetProgress {
+    apply_eligible(
+        mail,
+        ids,
         AccountOperation::BulkDestroy,
+        Some(&crate::mailbox::MailboxId::new("trash-id")),
+        |targets| crate::email::EmailSet::new().destroy(targets.iter().map(|(id, _)| id.clone())),
     )
     .await
-    .unwrap();
-    let error = progress.finish(StepEffect::Deleted).unwrap_err();
-    assert!(matches!(
-        error.recovery(),
-        bifrost_types::RecoveryClass::ProviderContractViolation
-    ));
-    assert_eq!(error.partial_commit().unwrap().steps().len(), 2);
 }
 fn partial_chunk_account(transport: DeleteThreadTransport, batch_size: usize) -> MailAccount {
     let mut session = serde_json::to_value(search_session()).unwrap();
@@ -8466,8 +8673,7 @@ async fn partial_commit_chunk_drains_successes_after_the_first_failure() {
         true,
         AccountOperation::BulkMove,
     )
-    .await
-    .unwrap();
+    .await;
     let error = progress.finish(StepEffect::Updated).unwrap_err();
     assert_eq!(error.partial_commit().unwrap().steps().len(), 2);
     assert_eq!(
@@ -8478,14 +8684,7 @@ async fn partial_commit_chunk_drains_successes_after_the_first_failure() {
 #[tokio::test]
 async fn partial_commit_first_chunk_call_failure_is_a_plain_leaf() {
     let mail = partial_chunk_account(DeleteThreadTransport::failing_on_set(1), 2);
-    let progress = destroy_thread_emails_if_unchanged(
-        &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        vec![EmailId::new("a")],
-        Some("state".into()),
-        AccountOperation::BulkDestroy,
-    )
-    .await
-    .unwrap();
+    let progress = expunge_test_targets(&mail, &[EmailId::new("a")]).await;
     assert!(
         progress
             .finish(StepEffect::Deleted)
@@ -8499,14 +8698,7 @@ async fn partial_commit_guarded_thread_destroy_later_chunk_refusal_retries() {
     let mut transport = DeleteThreadTransport::new();
     transport.refuse_set_number = Some(2);
     let mail = partial_chunk_account(transport, 2);
-    let progress = destroy_thread_emails_if_unchanged(
-        &crate::sync::registry::Slot::from_test(mail.clone(), send_state_map()),
-        vec![EmailId::new("a"), EmailId::new("b"), EmailId::new("c")],
-        Some("state".into()),
-        AccountOperation::BulkDestroy,
-    )
-    .await
-    .unwrap();
+    let progress = expunge_test_targets(&mail, &["a", "b", "c"].map(EmailId::new)).await;
     let error = progress.finish(StepEffect::Deleted).unwrap_err();
     assert!(error.recovery().is_retryable());
     assert_eq!(error.partial_commit().unwrap().steps().len(), 2);

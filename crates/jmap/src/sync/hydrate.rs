@@ -457,8 +457,7 @@ fn reconcile_hydration(
             // `ifInState` precondition for exactly these keywords. An empty
             // state, which the write door refuses, is reported `Unavailable`.
             JmapProjection::FlagsOnly => HydratedObjectKind::FlagsOnly {
-                flags: email
-                    .keywords()
+                flags: super::mail_set::public_keywords(&email)
                     .into_iter()
                     .map(str::to_string)
                     .collect::<bifrost_types::FlagSet>(),

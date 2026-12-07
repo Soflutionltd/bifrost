@@ -557,8 +557,11 @@ fn mailbox_flags_hash(mailbox: &Mailbox) -> u64 {
 /// `InventoryEntry::memberships` holds the mailbox set, `Fingerprint::size`
 /// holds the size, and `receivedAt` is immutable in JMAP. Narrowing loses no
 /// diff signal and makes the field mean what its contract says.
+///
+/// Only the public keywords count: bifrost's reserved markers are not user
+/// flags (`mail_set::is_reserved_keyword`).
 pub(crate) fn flags_hash(email: &Email) -> u64 {
-    bifrost_types::canonical_flags_hash(email.keywords())
+    bifrost_types::canonical_flags_hash(super::mail_set::public_keywords(email))
 }
 
 #[cfg(test)]

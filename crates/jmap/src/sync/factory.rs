@@ -1399,6 +1399,14 @@ mod tests {
         ])])
     }
 
+    fn eligibility_reply(account_id: &str, state: &str, id: &str) -> ScriptedReply {
+        method_reply(vec![json!([
+            "Email/get",
+            {"accountId": account_id, "state": state, "list": [{"id": id, "keywords": {}}]},
+            "s0"
+        ])])
+    }
+
     fn email_set_reply(
         account_id: &str,
         old_state: &str,
@@ -3046,6 +3054,7 @@ mod tests {
     #[tokio::test]
     async fn a_foreign_move_into_a_primary_mailbox_id_never_reaches_the_shared_account() {
         let client = scripted_client([
+            eligibility_reply("primary", "primary-state", "m1"),
             email_set_reply("primary", "primary-state", "primary-next", "m1"),
             // Only reachable if the defect is present, and then it is the
             // wrong-container success the fix exists to prevent.
@@ -3112,10 +3121,10 @@ mod tests {
         let requests = requests(&client);
         assert_eq!(
             requests.len(),
-            1,
+            2,
             "only the primary target is expressible; nothing may be sent for the foreign one"
         );
-        let call = &requests[0]["methodCalls"][0];
+        let call = &requests[1]["methodCalls"][0];
         assert_eq!(call[1]["accountId"], "primary");
         assert_eq!(
             call[1]["update"]["m1"]["mailboxIds"],
@@ -3134,12 +3143,10 @@ mod tests {
     /// blanket refusal of foreign moves.
     #[tokio::test]
     async fn a_foreign_move_into_that_accounts_own_mailbox_uses_native_ids() {
-        let client = scripted_client([email_set_reply(
-            "shared",
-            "shared-state",
-            "shared-next",
-            "M9",
-        )]);
+        let client = scripted_client([
+            eligibility_reply("shared", "shared-state", "M9"),
+            email_set_reply("shared", "shared-state", "shared-next", "M9"),
+        ]);
         let primary = client
             .primary_account::<capability::Mail>()
             .expect("primary mail account");
@@ -3174,8 +3181,8 @@ mod tests {
         }
 
         let requests = requests(&client);
-        assert_eq!(requests.len(), 1);
-        let call = &requests[0]["methodCalls"][0];
+        assert_eq!(requests.len(), 2);
+        let call = &requests[1]["methodCalls"][0];
         assert_eq!(call[1]["accountId"], "shared");
         assert_eq!(call[1]["ifInState"], "shared-state");
         assert_eq!(
@@ -4120,6 +4127,7 @@ mod tests {
     async fn a_foreign_thread_move_files_into_the_shares_own_mailbox() {
         let client = scripted_client([
             thread_get_reply("shared", "T9", &["M9"]),
+            eligibility_reply("shared", "shared-state", "M9"),
             email_set_reply("shared", "shared-state", "shared-next", "M9"),
         ]);
         let shared = JmapMailAccount::new(client.clone(), JmapAccountId::new("shared"));
@@ -4137,10 +4145,10 @@ mod tests {
         .expect("a share-local move is expressible");
 
         let requests = requests(&client);
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0]["methodCalls"][0][1]["accountId"], "shared");
         assert_eq!(requests[0]["methodCalls"][0][1]["ids"][0], "T9");
-        let set = &requests[1]["methodCalls"][0];
+        let set = &requests[2]["methodCalls"][0];
         assert_eq!(set[1]["accountId"], "shared");
         assert_eq!(
             set[1]["update"]["M9"]["mailboxIds/archive"], true,
@@ -4200,6 +4208,7 @@ mod tests {
                 "s0"
             ])]),
             thread_get_reply("shared", "T9", &["M9"]),
+            eligibility_reply("shared", "shared-state", "M9"),
             email_set_reply("shared", "shared-state", "shared-next", "M9"),
         ]);
         let shared = JmapMailAccount::new(client.clone(), JmapAccountId::new("shared"));
@@ -4216,7 +4225,7 @@ mod tests {
         .expect("the share trashes its own thread");
 
         let requests = requests(&client);
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         for request in &requests {
             assert_eq!(
                 request["methodCalls"][0][1]["accountId"], "shared",
@@ -4225,7 +4234,7 @@ mod tests {
         }
         assert_eq!(requests[1]["methodCalls"][0][1]["ids"][0], "T9");
         assert_eq!(
-            requests[2]["methodCalls"][0][1]["update"]["M9"]["mailboxIds/shared-trash"],
+            requests[3]["methodCalls"][0][1]["update"]["M9"]["mailboxIds/shared-trash"],
             true
         );
     }
@@ -4251,7 +4260,7 @@ mod tests {
             method_reply(vec![json!([
                 "Email/get",
                 {"accountId": "shared", "state": "membership-state", "list": [
-                    {"id": "M9", "mailboxIds": {"shared-trash": true}}
+                    {"id": "M9", "keywords": {}, "mailboxIds": {"shared-trash": true}}
                 ], "notFound": []},
                 "s0"
             ])])

@@ -38,6 +38,10 @@ impl Email {
             .unwrap_or_default()
     }
 
+    pub(crate) fn has_mailbox_ids(&self) -> bool {
+        self.mailbox_ids.is_some()
+    }
+
     pub(crate) fn has_keywords(&self) -> bool {
         self.keywords.is_some()
     }

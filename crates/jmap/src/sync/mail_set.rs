@@ -1,20 +1,21 @@
 //! Email/set execution and per-target answers shared by bulk and single doors.
 use super::state_cache;
-use crate::email::{Email, EmailGet, EmailId, EmailSet};
+use crate::core::{answer::IdAnswer, id::ObjectState, set::SetResponse};
+use crate::email::keyword::Keyword;
+use crate::email::{Email, EmailGet, EmailId, EmailSet, Property};
+use crate::mailbox::MailboxId;
 use bifrost_types::{
-    AccountOperation, BatchFailure, BatchSuccess, ErrorScope, ItemOutcome, MutationSuccess,
-    ObjectId,
+    AccountError, AccountOperation, BatchFailure, BatchSuccess, ErrorScope, ItemOutcome,
+    MutationSuccess, ObjectId,
 };
 type MailAccount = super::registry::Slot;
 
 /// Outlook users expect narrow edits to survive unrelated mailbox activity.
-/// Whole-property replacements use a cached guard with one refusal-only refresh.
 /// Caller versions and read-dependent selections retain their exact guard:
 /// refreshing either could overwrite an edit or destroy a message moved out of Trash.
 #[derive(Clone, Copy)]
 pub(super) enum Guard<'a> {
     Unconditional,
-    Replacement,
     Exact(&'a crate::core::id::ObjectState<Email>),
 }
 
@@ -24,35 +25,71 @@ impl Guard<'_> {
     }
 }
 
+/// Whether `keyword` lies in the namespace bifrost reserves for the markers
+/// it owns on Emails: the hold of a scheduled send that declined its Sent
+/// copy (`$bifrost-held`, `$bifrost-hold-<digest>`) and the staging marker
+/// of a restamped `draft_send` (`$bifrost-sent-for-<digest>`). RFC 8621
+/// keywords are case-insensitive, so the match is too.
+///
+/// The namespace is private: caller flag writes naming it are refused
+/// (`reserved_flag_refusal`), and the public flag views (hydrated messages,
+/// flags-only hydration, the inventory flags hash) leave it out, so a
+/// client that reads a message's flags, edits one and writes the set back
+/// never trips the refusal, and a marker bifrost writes never shows up as
+/// a user flag change.
+pub(crate) fn is_reserved_keyword(keyword: &str) -> bool {
+    const PREFIX: &str = "$bifrost-";
+    keyword
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
+/// The Email's keywords a consumer sees as its flags: every keyword outside
+/// the reserved namespace.
+pub(crate) fn public_keywords(email: &Email) -> Vec<&str> {
+    let mut keywords = email.keywords();
+    keywords.retain(|keyword| !is_reserved_keyword(keyword));
+    keywords
+}
+
+/// Refuse a caller flag operation that names a reserved keyword. Shared by
+/// every caller flag door (bulk, versioned bulk and `set_keyword`), so none
+/// of them can forge or strip a marker bifrost's own lifecycle rules read.
+pub(crate) fn reserved_flag_refusal(
+    op: &bifrost_types::FlagOp,
+    operation: AccountOperation,
+) -> Option<bifrost_types::AccountError> {
+    use bifrost_types::FlagOp;
+    let named: Vec<&bifrost_types::Flag> = match op {
+        FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => flags.iter().collect(),
+        FlagOp::Patch { add, remove } => add.iter().chain(remove.iter()).collect(),
+        _ => Vec::new(),
+    };
+    named
+        .into_iter()
+        .any(|flag| is_reserved_keyword(flag))
+        .then(|| {
+            super::error::unsupported_error(
+                operation,
+                None,
+                bifrost_types::UnsupportedReason::FlagOperation,
+                "keywords beginning with $bifrost- are reserved for bifrost's own markers",
+            )
+        })
+}
+
 pub(super) async fn execute(
     mail: &MailAccount,
     guard: Guard<'_>,
-    mut make_set: impl FnMut() -> crate::Result<EmailSet>,
+    make_set: impl FnOnce() -> crate::Result<EmailSet>,
 ) -> crate::Result<crate::core::set::SetResponse<Email>> {
-    let email_states = &mail.email_states;
-
-    let state = match guard {
-        Guard::Unconditional => None,
-        Guard::Exact(state) => Some(state.clone()),
-        Guard::Replacement => Some(current_or_probe_state(mail).await?),
-    };
     let set = make_set()?;
-    let set = match state {
-        Some(state) => set.if_in_state(state),
-        None => set,
+    let set = match guard {
+        Guard::Unconditional => set,
+        Guard::Exact(state) => set.if_in_state(state.clone()),
     };
-    let first = mail.call(set).await;
-    let response = match first {
-        Err(error)
-            if matches!(guard, Guard::Replacement) && super::error::is_state_mismatch(&error) =>
-        {
-            let expected = email_states.guard().await;
-            let fresh = probe_email_state(mail).await?;
-            let fresh = email_states.observe_probe(expected.as_ref(), fresh).await;
-            mail.call(make_set()?.if_in_state(fresh)).await?
-        }
-        result => result?,
-    };
+    let response = mail.call(set).await?;
+    let email_states = &mail.email_states;
     email_states
         .observe_set(state_cache::set_transition(
             response.old_state(),
@@ -105,16 +142,194 @@ pub(super) fn classify_set_response(
     }
 }
 
-async fn current_or_probe_state(
-    mail: &MailAccount,
-) -> crate::Result<crate::core::id::ObjectState<Email>> {
-    let email_states = &mail.email_states;
+pub(super) enum Eligibility {
+    Ready(Vec<Keyword>),
+    Skip,
+    Refused(AccountError),
+}
 
-    if let Some(state) = email_states.guard().await {
-        return Ok(state);
+pub(super) struct EligibleWrite {
+    pub(super) targets: Vec<(EmailId, Eligibility)>,
+    pub(super) response: Option<crate::Result<SetResponse<Email>>>,
+}
+
+pub(super) fn message_scope(mail: &MailAccount, id: &EmailId) -> ErrorScope {
+    ErrorScope::Message {
+        id: ObjectId(mail.public_id(id.as_str())),
     }
-    let state = probe_email_state(mail).await?;
-    Ok(email_states.observe_probe(None, state).await)
+}
+
+fn read_refusal(
+    mail: &MailAccount,
+    id: &EmailId,
+    operation: AccountOperation,
+    error: crate::Error,
+) -> AccountError {
+    super::error::into_account_error(
+        error,
+        super::error::JmapErrorContext::new(operation).with_scope(message_scope(mail, id)),
+    )
+    .into_builder()
+    .idempotency_override(true)
+    .try_build()
+    .expect("valid eligibility read refusal")
+}
+
+pub(super) async fn write_eligible(
+    mail: &MailAccount,
+    ids: &[EmailId],
+    operation: AccountOperation,
+    expected: Option<&ObjectState<Email>>,
+    in_mailbox: Option<&MailboxId>,
+    make_set: impl Fn(&[(EmailId, &[Keyword])]) -> crate::Result<EmailSet>,
+) -> EligibleWrite {
+    // Retry a proven conflict once, rebuilding both the eligibility proof
+    // and the outgoing patch. Never refresh a guard around an old selection.
+    for retry in [expected.is_none(), false] {
+        let cached_before_read = mail.email_states.guard().await;
+        let mut state = expected.cloned();
+        let mut conflict = false;
+        let mut targets = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(mail.limits.max_objects_in_get.get()) {
+            let mut properties = vec![Property::Id, Property::Keywords];
+            if in_mailbox.is_some() {
+                properties.push(Property::MailboxIds);
+            }
+            let response = mail
+                .call(
+                    EmailGet::new()
+                        .ids(chunk.iter().cloned())
+                        .properties(properties),
+                )
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    let error = super::error::into_account_error(
+                        error,
+                        super::error::JmapErrorContext::new(operation),
+                    );
+                    for id in chunk {
+                        let scoped = error
+                            .clone()
+                            .into_builder()
+                            .scope(message_scope(mail, id))
+                            .idempotency_override(true)
+                            .try_build()
+                            .expect("valid message-scoped read refusal");
+                        targets.push((id.clone(), Eligibility::Refused(scoped)));
+                    }
+                    continue;
+                }
+            };
+            let observation = response.state();
+            for id in chunk {
+                let answer = response.answer(id, |email| email.id() == Some(id));
+                let decision = match answer {
+                    IdAnswer::NotFound(_) if operation.skips_absent_target() => Eligibility::Skip,
+                    IdAnswer::Ok(email) if observation.is_empty() || !email.has_keywords() => {
+                        let field = if observation.is_empty() {
+                            "nonempty Email/get state"
+                        } else {
+                            "Email keywords"
+                        };
+                        Eligibility::Refused(read_refusal(
+                            mail,
+                            id,
+                            operation,
+                            crate::Error::MissingResponseField(field),
+                        ))
+                    }
+                    IdAnswer::Ok(email) if super::pim::held_send::carries_hold(email) => {
+                        Eligibility::Refused(super::error::unsupported_error(
+                            operation,
+                            Some(message_scope(mail, id)),
+                            bifrost_types::UnsupportedReason::RequestShape,
+                            "a scheduled send; cancel or reschedule it from the scheduled queue",
+                        ))
+                    }
+                    IdAnswer::Ok(email) if in_mailbox.is_some() && !email.has_mailbox_ids() => {
+                        Eligibility::Refused(read_refusal(
+                            mail,
+                            id,
+                            operation,
+                            crate::Error::MissingResponseField("Email mailboxIds"),
+                        ))
+                    }
+                    IdAnswer::Ok(email)
+                        if in_mailbox
+                            .is_some_and(|mailbox| !email.mailbox_ids().contains(&mailbox)) =>
+                    {
+                        Eligibility::Skip
+                    }
+                    IdAnswer::Ok(email) => {
+                        let state = state.get_or_insert_with(|| observation.clone());
+                        conflict |= state != observation;
+                        Eligibility::Ready(
+                            email
+                                .keywords
+                                .iter()
+                                .flat_map(crate::core::object_set::ObjectSet::iter)
+                                .filter(|keyword| is_reserved_keyword(keyword.as_str()))
+                                .cloned()
+                                .collect(),
+                        )
+                    }
+                    other => Eligibility::Refused(read_refusal(
+                        mail,
+                        id,
+                        operation,
+                        other
+                            .into_result(id.as_str(), response.answer_context)
+                            .expect_err("no correlated success"),
+                    )),
+                };
+                targets.push((id.clone(), decision));
+            }
+        }
+        if conflict {
+            if retry {
+                continue;
+            }
+            for (id, decision) in &mut targets {
+                if matches!(decision, Eligibility::Ready(_)) {
+                    *decision = Eligibility::Refused(super::error::eligibility_conflict(
+                        operation,
+                        message_scope(mail, id),
+                    ));
+                }
+            }
+        }
+        let ready: Vec<_> = targets
+            .iter()
+            .filter_map(|(id, decision)| match decision {
+                Eligibility::Ready(keywords) => Some((id.clone(), keywords.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let response = if ready.is_empty() {
+            None
+        } else {
+            let state = state.as_ref().expect("ready targets have a common state");
+            // Preserve cache continuity for the response's transition. The
+            // cache can keep a newer observation while this set keeps its
+            // own exact read guard.
+            mail.email_states
+                .observe_probe(cached_before_read.as_ref(), state.clone())
+                .await;
+            let response = execute(mail, Guard::Exact(state), || make_set(&ready)).await;
+            if retry
+                && response
+                    .as_ref()
+                    .is_err_and(super::error::is_state_mismatch)
+            {
+                continue;
+            }
+            Some(response)
+        };
+        return EligibleWrite { targets, response };
+    }
+    unreachable!("the final attempt always returns")
 }
 
 pub(crate) async fn probe_email_state(
@@ -136,6 +351,32 @@ pub(crate) async fn probe_email_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reserved_namespace_is_matched_case_insensitively() {
+        assert!(is_reserved_keyword("$bifrost-held"));
+        assert!(is_reserved_keyword("$BIFROST-sent-for-ab"));
+        assert!(!is_reserved_keyword("$bifrost"));
+        assert!(!is_reserved_keyword("$seen"));
+        assert!(!is_reserved_keyword("bifrost-held"));
+    }
+
+    /// The public flag view leaves bifrost's markers out, so the inventory
+    /// hash and hydrated flags of a held Email read as its user flags only,
+    /// and writing them back never trips the reserved-keyword refusal.
+    #[test]
+    fn public_keywords_leave_out_the_reserved_namespace() {
+        let email: Email = serde_json::from_value(serde_json::json!({
+            "id": "e1",
+            "keywords": {"$seen": true, "$bifrost-held": true, "$bifrost-hold-ab": true}
+        }))
+        .unwrap();
+        assert_eq!(public_keywords(&email), vec!["$seen"]);
+        assert_eq!(
+            super::super::inventory::flags_hash(&email),
+            bifrost_types::canonical_flags_hash(["$seen"])
+        );
+    }
 
     #[test]
     fn absent_subject_policy_distinguishes_mail_edits_from_missing_inputs() {
