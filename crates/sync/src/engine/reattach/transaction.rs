@@ -2444,7 +2444,7 @@ async fn restart_account_attempts(
                 );
                 pacing.failed_keys.clear();
                 pacing.observe(ctx, &err);
-                last_error = Some((err, RestartExhaustion::ESTABLISH));
+                last_error = Some((err, RestartExhaustion::OPEN));
                 attempt = attempt.saturating_add(1);
             }
         }
@@ -2580,6 +2580,13 @@ struct RestartExhaustion {
 }
 
 impl RestartExhaustion {
+    // A failed factory open leaves the account disconnected. Use the same
+    // operation as its timeout so the operator can investigate the connection.
+    const OPEN: Self = Self {
+        operation: bifrost_types::AccountOperation::Discover,
+        reason: bifrost_types::OperatorOverrideReason::AccountOpenRetryBudgetExhausted,
+    };
+
     const ESTABLISH: Self = Self {
         operation: bifrost_types::AccountOperation::EstablishCursor,
         reason: bifrost_types::OperatorOverrideReason::EstablishRetryBudgetExhausted,

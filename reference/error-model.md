@@ -995,12 +995,13 @@ push health and reconciliation. Scope lives on the enclosing warning.
 
 `OperatorOverrideReason` crosses `StateCause::OperatorOverrideNeeded` and
 `EngineDirective::OperatorOverrideRequired` without flattening. Known reasons
-name exhausted establishment, an account restart exhausted on push
-subscription teardown (`PushTeardownRetryBudgetExhausted`) or on restoring push
+name exhausted establishment, an account restart exhausted opening the
+replacement connection (`AccountOpenRetryBudgetExhausted`), tearing down push
+subscriptions (`PushTeardownRetryBudgetExhausted`), or restoring push
 subscriptions (`PushRecreateRetryBudgetExhausted`), unsupported recovery
-classification and Outlook configuration. A restart names the step that kept
-failing so an operator is sent to the push service rather than the mailbox
-walk. Custom requirements retain support-only diagnostic text in `Other`.
+classification and Outlook configuration. A restart names the failed step so
+the operator can investigate the affected connection, push service or
+mailbox sync. Custom requirements retain support-only diagnostic text in `Other`.
 
 `ChangeStreamLagged` is structural on purpose - the multiplexer's
 `ChangesReceiver` mints it (and only it) when broadcast ring overflow

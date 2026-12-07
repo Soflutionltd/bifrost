@@ -458,7 +458,7 @@ impl AccountFactory for ExhaustingRetryFactory {
 }
 
 #[tokio::test(start_paused = true)]
-async fn account_restart_exhaustion_reclassifies_retryable_last_error() {
+async fn account_restart_exhaustion_names_failed_open() {
     let retry_error = throttle(0);
     let factory = Arc::new(ExhaustingRetryFactory {
         initial: Arc::new(account()),
@@ -481,12 +481,18 @@ async fn account_restart_exhaustion_reclassifies_retryable_last_error() {
         panic!("exhaustion publishes a termination")
     };
     assert_ne!(error.message_key(), retry_error.message_key());
-    assert!(matches!(
+    assert_eq!(
+        error.operation(),
+        Some(bifrost_types::AccountOperation::Discover)
+    );
+    assert_eq!(
         error.recovery(),
-        bifrost_types::RecoveryClass::Engine(
-            bifrost_types::EngineDirective::OperatorOverrideRequired { .. }
+        &bifrost_types::RecoveryClass::Engine(
+            bifrost_types::EngineDirective::OperatorOverrideRequired {
+                reason: bifrost_types::OperatorOverrideReason::AccountOpenRetryBudgetExhausted,
+            }
         )
-    ));
+    );
     assert_eq!(
         error.scope(),
         Some(&bifrost_types::ErrorScope::Cursor(CursorScope::Account))

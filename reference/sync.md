@@ -8134,14 +8134,16 @@ account-wide `RestartAccount` exhaustion tail applies the same rule to its last
 error: terminal and existing operator-attention errors stay intact, while retry,
 reconciliation, and other engine-action errors become account-scope operator
 attention because no automatic action remains. That attention names the step
-that kept failing, so an operator is sent to the right place: the reattach
-returns its failed step with its error, and an attempt aborted by the old
-account's push teardown (a refused or unanswered delete of a live handle)
-exhausts as `PushUnsubscribe` with
+that kept failing. A failed or timed-out `AccountFactory::open` exhausts as
+`Discover` with `AccountOpenRetryBudgetExhausted`, so the operator can
+investigate the account connection. After open, reattach returns its failed
+step with its error. An attempt aborted by the old account's push teardown
+(a refused or unanswered delete of a live handle) exhausts as `PushUnsubscribe` with
 `OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
 RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSubscribe` with
 `PushRecreateRetryBudgetExhausted`, and every other failure as
 `EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
+`account_restart_exhaustion_names_failed_open` and
 `a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
 tail then pauses with
 `PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the

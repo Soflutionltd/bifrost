@@ -581,6 +581,8 @@ pub enum StrategyDowngrade {
 #[non_exhaustive]
 pub enum OperatorOverrideReason {
     EstablishRetryBudgetExhausted,
+    /// An account restart spent its retry budget opening the replacement account.
+    AccountOpenRetryBudgetExhausted,
     /// An account restart spent its retry budget because the previous
     /// account's push subscriptions could not be torn down (the provider
     /// refused the delete, or did not answer it), which blocks the swap to a
@@ -606,6 +608,9 @@ impl OperatorOverrideReason {
         match self {
             Self::EstablishRetryBudgetExhausted => {
                 "automatic re-establishment retry budget exhausted"
+            }
+            Self::AccountOpenRetryBudgetExhausted => {
+                "automatic restart retry budget exhausted opening the replacement account"
             }
             Self::PushTeardownRetryBudgetExhausted => {
                 "automatic restart retry budget exhausted on push subscription teardown"
