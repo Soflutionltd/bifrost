@@ -103,10 +103,9 @@ fn partition_ews_ids(ids: &[ObjectId]) -> (Vec<(ObjectId, FolderId)>, Vec<Object
     (ews, rest)
 }
 
-/// Hydrate the public-folder ids of a chunk through EWS `GetItem`, one
-/// request per item (EWS `GetItem` takes an id list, but each id can sit in
-/// a different public folder with a different routing header pair, so the
-/// per-folder routing is what forces the fan-out).
+/// Hydrate the public-folder ids of a chunk through per-id EWS `GetItem`
+/// requests. EWS accepts an id list, but each id can sit in a different
+/// public folder with a different routing header pair.
 ///
 /// ACCEPTED for now, with a known fix shape: ids that share a public folder
 /// share a routing header pair, so they could be grouped and sent as a single
@@ -172,7 +171,21 @@ async fn fetch_ews_outcomes(
         } else {
             account.public_folders.public_item_shape(id, folder).await
         };
-        match ews.get_item(&native, shape, &routing.headers()).await {
+        let headers = routing.headers();
+        let mut result = ews.get_item(&native, shape, &headers).await;
+        // Once a neutral Metadata response identifies mail, ask for IsRead
+        // explicitly if omitted. Outlook users expect subsequent observations
+        // of unchanged flags to agree with the hydration they applied.
+        if projection == Projection::Metadata
+            && shape == crate::ews::EwsItemShape::NonMessage
+            && let Ok(item) = &result
+            && item.is_mail()
+            && item.is_read == crate::ews::Observed::Absent
+        {
+            let mail_shape = crate::ews::EwsItemShape::from_item_class(&item.item_class);
+            result = ews.get_item(&native, mail_shape, &headers).await;
+        }
+        match result {
             Ok(item) if !item.is_mail() => outcomes.push(ItemOutcome::Failed(BatchFailure::new(
                 batch_id,
                 super::graph_error::unsupported_item_error(
@@ -1894,20 +1907,23 @@ mod tests {
 
     /// Through the real batch door: a `FlagsOnly` answer with no read bit is
     /// one per-item `MissingField` failure stamped as the EWS answer it was,
-    /// while a `Metadata` read of the same answer still succeeds.
+    /// while neutral `Metadata` retries and projects the complete response.
     #[tokio::test]
     async fn ews_flags_only_without_a_read_bit_fails_per_item_as_ews() {
         use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
         use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
         use std::sync::Arc;
 
-        let mut answer = get_item_soap("Message", "IPM.Note");
-        answer = answer.replace("<t:IsRead>false</t:IsRead>", "");
-        let script = ScriptedDispatch::new((0..2).map(|_| Canned::Response {
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-            body: Bytes::from(answer.clone()),
-        }));
+        let complete = get_item_soap("Message", "IPM.Note");
+        let missing = complete.replace("<t:IsRead>false</t:IsRead>", "");
+        let script =
+            ScriptedDispatch::new([missing.clone(), missing, complete.clone()].map(|answer| {
+                Canned::Response {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(answer),
+                }
+            }));
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
         let net = scripted_account(
             &script,
@@ -1946,7 +1962,23 @@ mod tests {
         assert_eq!(failure.error.protocol(), Some(bifrost_types::Protocol::Ews));
 
         let metadata = fetch_ews_outcomes(&account, &target, Projection::Metadata).await;
-        assert!(matches!(metadata.as_slice(), [ItemOutcome::Succeeded(_)]));
+        let [ItemOutcome::Succeeded(success)] = metadata.as_slice() else {
+            panic!("expected hydrated metadata: {metadata:?}");
+        };
+        let HydratedObjectKind::Metadata(entry) = &success.output.kind else {
+            panic!("expected Metadata projection");
+        };
+        let item = crate::ews::parse_get_item_response(&complete).expect("complete reply");
+        let expected = super::super::public_folder::item_to_inventory_entry(
+            &item,
+            &folder,
+            "content@contoso.com",
+        );
+        assert_eq!(entry.fingerprint, expected.fingerprint);
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        let retry = std::str::from_utf8(requests[2].body.as_deref().unwrap()).unwrap();
+        assert!(retry.contains(r#"FieldURI="message:IsRead""#));
     }
 
     /// Through the real batch door at the projection destroy read-back uses:
@@ -2157,6 +2189,19 @@ mod tests {
             "{body}"
         );
         assert!(succeeded);
+    }
+
+    #[tokio::test]
+    async fn ews_post_metadata_requests_read_state_without_recipients() {
+        let (body, succeeded) = ews_hydrate_request_body(
+            Some("IPF.Note"),
+            Some(ews_item_of_class("AAMkItem=", "IPM.Post.Custom")),
+            &get_item_soap("PostItem", "IPM.Post.Custom"),
+        )
+        .await;
+        assert!(succeeded);
+        assert!(body.contains(r#"FieldURI="message:IsRead""#), "{body}");
+        assert!(!body.contains("Recipients"), "{body}");
     }
 
     /// An unknown item uses common properties even in a mail folder.

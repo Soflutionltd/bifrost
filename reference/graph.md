@@ -209,11 +209,11 @@ from Outlook's view. Missing parent evidence for mail leaves the probe
 undecided. Mail still in the folder counts as decided only when the flag
 read-back carries a ChangeKey and complete flags, the same evidence a
 listed row gives. The probe compares them against the baseline and emits
-`Updated` on a difference. The ChangeKey alone is not enough, because EWS is
-not proven to move it on per-user read state in a public folder. A kept item
-without that evidence emits nothing, keeps its prior observations, and stops
-the cycle certifying. An Outlook user must not be told they are up to date
-while holding a version older than the frontier. A property refusal of the
+`Updated` on a difference. EWS is not proven to move the ChangeKey on
+per-user read state in a public folder. A kept item without complete evidence
+forces a refresh, retains its prior ChangeKey, clears its flag observation,
+and stops the cycle certifying. Outlook users should see an up-to-date status
+only once the poll has accounted for changes through its frontier. A property refusal of the
 read-back (`ErrorInvalidPropertyRequest`, when the item changed class between
 the two reads) leaves the probe undecided. It also needs a continuous cursor
 (`PublicFolderCursor::continuous`).
@@ -234,11 +234,13 @@ baseline, so the next keyed scan still reports an update made meanwhile.
 
 The cursor stores only complete flag observations (`known_flags`); an item
 whose flags were never completely observed is unknown, and its first complete
-observation emits `Updated`. A listed row with incomplete flags stops the cycle certifying. Under a
-known observation it also emits `Updated` and drops the item to unknown: a
-field it did read may have moved, and the refresh leaves the consumer holding
-flags the cursor never observed, so the next complete row is reported again. A repair
-does not refuse such rows: they enter the baseline unknown. A cursor written
+observation emits `Updated`. A listed row with incomplete flags stops the
+cycle certifying. It also emits `Updated` for a tracked item on every such
+scan, even with an unchanged ChangeKey and an already unknown flag state.
+An Outlook user expects read changes to reach the view when FindItem keeps
+omitting the read bit. The flag baseline stays unknown so the next complete
+row can correct the consumer's refreshed view. Repair admits such rows with
+an unknown flag baseline. A cursor written
 before this rule carried hashes that could stand for a missing read bit; its
 old field is not read, so its tracked items are refreshed once.
 
@@ -4071,9 +4073,9 @@ Missing classes are never invented as `IPM.Note`.
 The parser records the returned wire kind, including MeetingRequest,
 MeetingResponse, MeetingCancellation and PostItem. Mail admission requires
 both a Mail class and a message, meeting or PostItem wire kind. Posts are
-the native messages of public folders; they use the common GetItem shape
-because message recipient fields do not apply. Rejected parsed classes join
-the operator warning, deduplicated per walk and suppressed by the cursor
+the native messages of public folders. Their GetItem shape explicitly requests
+`message:IsRead` and leaves out message recipient fields. Rejected parsed
+classes join the operator warning, deduplicated per walk and suppressed by the cursor
 after the first warning. Inventory and poll
 watermarks, boundaries, live ids and version baselines use only admitted
 items from the response. Enumeration uses the class-specific default shape
@@ -4085,8 +4087,13 @@ Both hydration doors check the returned item before projection, including
 Message is minted and no id silently disappears. The bounded class cache is
 only a request-shape hint, refreshed by walks and pruned on emitted destroys.
 Unknown items use a class-neutral GetItem request; the folder class never
-substitutes for the item's domain. Public-folder hydration issues one GetItem
-per id because routing headers can differ by folder.
+substitutes for the item's domain. Public-folder hydration uses per-id GetItem
+requests because routing headers can differ by folder. If a neutral Metadata
+response identifies mail and omits `IsRead`, hydration retries once with the
+returned class's mail shape. The second response supplies the entire
+projection so the read bit and ChangeKey come from the same response. Outlook
+users expect unchanged scans to agree with their hydrated flags without a
+periodic reread.
 
 `move_thread` goes through `add_to_container` (the destination is the
 container id the consumer already holds, which is owner-qualified for a
