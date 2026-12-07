@@ -260,9 +260,11 @@ impl WriterHandle {
     /// An abandoned request still runs. That is safe only for requests whose
     /// late landing the attempt's abort settles or that need no settlement:
     /// the claiming read, lineage loads, the attempt-scoped demand, confirm
-    /// and selection staging, and `prepare_topology` (its listing memory is
+    /// and selection staging, `prepare_topology` (its listing memory is
     /// what any aborted attempt leaves, and a late transition begin is
-    /// refused once the attempt's guard ended it). The abort is ordered
+    /// refused once the attempt's guard ended it), and `activate_topology`
+    /// (it writes children of the evidence installed when it lands, as any
+    /// acknowledgement does, and moves no fence). The abort is ordered
     /// after an admitted request, since the writer serves its channel before
     /// posted verdicts. A request that moves a scope fence (a lineage begin,
     /// a classified restart) must never go through this handle: a fence the
@@ -586,13 +588,14 @@ impl WriterHandle {
         .await?
     }
 
+    /// Through `request`, so a [`Self::bounded`] clone bounds it. A late
+    /// landing needs no settlement: it adds children demands for whatever
+    /// topology evidence is installed when it runs (none without an account
+    /// demand), which is what any acknowledgement of that evidence writes
+    /// first, and it moves no scope fence.
     pub(crate) async fn activate_topology(&self) -> Result<(), Error> {
-        let (done, recv) = oneshot::channel();
-        self.tx
-            .send(WriterRequest::ActivateTopology { done })
-            .await
-            .map_err(|_| Error::ShuttingDown)?;
-        recv.await.map_err(|_| Error::ShuttingDown)?
+        self.request(|done| WriterRequest::ActivateTopology { done })
+            .await?
     }
 
     pub(crate) async fn deliver_rebaseline_end(

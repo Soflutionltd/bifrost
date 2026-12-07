@@ -960,8 +960,13 @@ async fn revalidate_discovery(
         )
         .await;
         if committed.is_none() {
-            // A deletion raced the cut, a replacement is staging, or the
-            // attachment is closing: nothing changed; look again later.
+            // A deletion raced the cut, a replacement is staging, the
+            // attachment is closing, or the store did not answer the prepare
+            // within its budget: nothing changed; look again later. Paced from
+            // now, not from before the read: a prepare that spent its whole
+            // budget would otherwise re-defer to an instant already past and
+            // repeat the discovery and the lock hold at once.
+            let recheck_at = tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK;
             for (owed, _) in live {
                 deletions.defer(owed, recheck_at);
             }
@@ -1111,11 +1116,18 @@ async fn commit_topology_cut(
         delivery: Arc::clone(delivery),
         id: transition,
     };
-    if let Err(error) = reopen_ctx
-        .writer()
-        .prepare_topology(Some(transition), &evidence)
-        .await
-    {
+    // Both writer requests are bounded by the reopen step budget: this runs on
+    // the listener under the reopen lock, and an enterprise user whose
+    // checkpoint store hangs expects the folder cut to be retried, not every
+    // later reconnect, repair and deletion queued behind it. Neither request
+    // needs its caller to settle a late landing (`WriterHandle::bounded`): a
+    // late prepare's transition begin is refused once this guard ended it, and
+    // a late activation writes the children of whatever evidence is installed
+    // then. A stalled prepare returns `None`, and the caller re-defers the
+    // batch to the capacity recheck like any other cut that did not commit;
+    // the deletions themselves already took effect at ingress.
+    let writer = reopen_ctx.writer().bounded(reopen_ctx.reopen_step_wait);
+    if let Err(error) = writer.prepare_topology(Some(transition), &evidence).await {
         tracing::warn!(
             target: "bifrost.sync.reopen",
             account = ?reopen_ctx.account_id,
@@ -1180,7 +1192,7 @@ async fn commit_topology_cut(
     }
     // The cut's children, durable. Best effort, as at a cutover: an
     // acknowledgement activates the same evidence first in its own write.
-    if let Err(error) = reopen_ctx.writer().activate_topology().await {
+    if let Err(error) = writer.activate_topology().await {
         tracing::warn!(
             target: "bifrost.sync.reopen",
             account = ?reopen_ctx.account_id,

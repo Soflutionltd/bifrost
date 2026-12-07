@@ -502,6 +502,12 @@ impl InventoryFusion {
                     {
                         return Ok(self.identity_contract(&scope));
                     }
+                    // A barrier sends the judge to the local writer (waiver
+                    // check, barrier record), which can stall: hand provider
+                    // capacity back first. The next poll's resume reacquires.
+                    if completion.coverage.has_barrier() {
+                        release_admission(&mut admission);
+                    }
                     let verdict = match walk
                         .judge(
                             &completion.coverage,
@@ -580,10 +586,10 @@ impl InventoryFusion {
                             Ok(Forwarded::Published) => {}
                             Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
                             Ok(Forwarded::Refused(claim)) => {
-                                return self.refused(&scope, delivery, claim).await;
+                                return self.refused(&scope, delivery, claim, admission).await;
                             }
                             Ok(Forwarded::LedgerMismatch(claim)) => {
-                                return self.ledger_mismatch(claim).await;
+                                return self.ledger_mismatch(claim, admission).await;
                             }
                             Err(error) => return Ok(FusionOutcome::Terminated(error)),
                         }
@@ -660,7 +666,7 @@ impl InventoryFusion {
                         {
                             Ok(reservation) => reservation,
                             Err(Error::Superseded) => {
-                                return self.refused(&scope, delivery, claim).await;
+                                return self.refused(&scope, delivery, claim, admission).await;
                             }
                             Err(error) => return Err(error),
                         };
@@ -683,10 +689,10 @@ impl InventoryFusion {
                             // cursor. A user must see this page before sync skips it.
                             PagePublish::Sent(false) => return Ok(FusionOutcome::Undelivered),
                             PagePublish::Refused(claim) => {
-                                return self.refused(&scope, delivery, claim).await;
+                                return self.refused(&scope, delivery, claim, admission).await;
                             }
                             PagePublish::LedgerMismatch(claim) => {
-                                return self.ledger_mismatch(claim).await;
+                                return self.ledger_mismatch(claim, admission).await;
                             }
                         }
                     }
@@ -791,6 +797,13 @@ impl InventoryFusion {
                     // taken and the walk stops here. Checkpoints already
                     // accepted earlier in this walk stand: each of them
                     // certifies a prefix that ends before this region begins.
+                    //
+                    // Judging a barrier waits on the local writer, which can
+                    // stall: provider capacity is handed back first, and the
+                    // next poll's resume reacquires it.
+                    if batch.coverage.has_barrier() {
+                        release_admission(&mut admission);
+                    }
                     let verdict = match walk
                         .judge(&batch.coverage, &self.publisher, self.generation, &stamp)
                         .await
@@ -836,7 +849,7 @@ impl InventoryFusion {
                                     self.generation,
                                 )
                                 .debt_only();
-                                return self.refused(&scope, delivery, claim).await;
+                                return self.refused(&scope, delivery, claim, admission).await;
                             }
                             Self::warn_invalidated(&scope, delivery);
                             return Ok(FusionOutcome::Invalidated);
@@ -855,10 +868,10 @@ impl InventoryFusion {
                         Ok(Forwarded::Published) => {}
                         Ok(Forwarded::Undelivered) => return Ok(FusionOutcome::Undelivered),
                         Ok(Forwarded::Refused(claim)) => {
-                            return self.refused(&scope, delivery, claim).await;
+                            return self.refused(&scope, delivery, claim, admission).await;
                         }
                         Ok(Forwarded::LedgerMismatch(claim)) => {
-                            return self.ledger_mismatch(claim).await;
+                            return self.ledger_mismatch(claim, admission).await;
                         }
                         Err(error) => return Ok(FusionOutcome::Terminated(error)),
                     }
@@ -918,12 +931,17 @@ impl InventoryFusion {
         Err(error)
     }
 
+    /// Takes the walk's admission and drops it before the debt write: the walk
+    /// is ending, and a stalled local writer must not hold provider capacity
+    /// other sync work (a recovery on the last permit, say) needs.
     async fn refused(
         &self,
         scope: &CursorScope,
         delivery: &Arc<ChangeDelivery>,
         claim: crate::cursor::CoverageClaim,
+        admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
     ) -> Result<FusionOutcome, Error> {
+        drop(admission);
         if let Err(error) =
             crate::inventory_walk::record_refused_debt(Some(&self.publisher.writer), claim).await
         {
@@ -946,7 +964,10 @@ impl InventoryFusion {
     async fn ledger_mismatch(
         &self,
         claim: crate::cursor::CoverageClaim,
+        admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
     ) -> Result<FusionOutcome, Error> {
+        // Released before the debt write, as in `refused`.
+        drop(admission);
         if let Err(error) =
             crate::inventory_walk::record_refused_debt(Some(&self.publisher.writer), claim).await
         {
@@ -1046,6 +1067,16 @@ impl InventoryFusion {
             return Ok(FusionOutcome::Invalidated);
         }
         Ok(FusionOutcome::Established)
+    }
+}
+
+/// Hand the walk's scheduler permit back before a local writer request. The
+/// permit is for provider work; a stalled checkpoint store must not hold the
+/// capacity other sync work (a recovery on the last permit) needs. The next
+/// provider poll's `resume` reacquires it.
+fn release_admission(admission: &mut Option<crate::engine::drive_start::StreamAdmission<'_>>) {
+    if let Some(admission) = admission {
+        drop(admission.permit.take());
     }
 }
 
@@ -1735,6 +1766,78 @@ mod tests {
                 recovery: bifrost_types::RegionRecovery::barrier(),
             }],
         )
+    }
+
+    #[tokio::test]
+    async fn barrier_wait_releases_the_shared_sync_permit() {
+        use crate::engine::drive_start::StreamAdmission;
+        use crate::engine::writer::WriterRequest;
+        use crate::scheduler::{BudgetGate, ConcurrencyBudget, Scheduler, WorkKind};
+        use futures::{FutureExt, poll};
+
+        let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+        for terminal in [false, true] {
+            let (writer_tx, mut requests) = tokio::sync::mpsc::channel(4);
+            let fusion = fusion_with_writer(writer_tx);
+            let account_id = bifrost_types::AccountId("guarded".into());
+            let budget = BudgetGate::new(ConcurrencyBudget {
+                global: 1,
+                ..ConcurrencyBudget::default()
+            });
+            let scheduler = Scheduler::new(crate::SchedulerConfig::default(), budget.clone());
+            let permit = budget
+                .acquire(&account_id, WorkKind::Sync)
+                .await
+                .expect("permit");
+            let admission = StreamAdmission {
+                scheduler: &scheduler,
+                account_id: &account_id,
+                control: &fusion.publisher.control,
+                permit: Some(permit),
+                kind: WorkKind::Sync,
+            };
+            let mut coverage = barrier_coverage();
+            coverage.domain = bifrost_types::CoverageDomain::full(scope.clone());
+            let event = if terminal {
+                bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::new(
+                    None,
+                    coverage,
+                    bifrost_types::PartitionEnd::Exhausted,
+                ))
+            } else {
+                bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
+                    items: Vec::new(),
+                    removed: Vec::new(),
+                    page_boundary: bifrost_types::PageBoundary::Page,
+                    server_latency: std::time::Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: bifrost_types::PageCheckpoint::Withheld(None),
+                    coverage,
+                    identity: None,
+                })
+            };
+            let walk = fusion.run_stream_admitted(
+                None,
+                scope.clone(),
+                Box::pin(futures::stream::iter([event])),
+                None,
+                Some(admission),
+            );
+            tokio::pin!(walk);
+            assert!(poll!(&mut walk).is_pending());
+            let request = requests.try_recv().expect("the walk reached the writer");
+            assert!(matches!(
+                &request,
+                WriterRequest::CrossWaivedBarriers { .. }
+            ));
+            assert!(
+                budget
+                    .acquire(&account_id, WorkKind::Backfill)
+                    .now_or_never()
+                    .is_some(),
+                "the writer has yet to answer and backfill needs the shared permit"
+            );
+        }
     }
 
     #[tokio::test]

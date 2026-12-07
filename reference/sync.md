@@ -1046,7 +1046,12 @@ inline under the current settlement contracts: `run_establish`'s requests
 for the scoped repairs and discovery revalidation, the scoped
 repairs' own reads and resets, schema recovery's account reset,
 `handle_deletion`'s two-lane reset, and the cutover's topology and
-vanished-scope requests. A timeout on the reply would not stop the request: the
+vanished-scope requests. The exception is a provider deletion's in-place
+topology cut (`commit_topology_cut`): its `prepare_topology` and
+`activate_topology` go through a bounded clone, since neither needs its
+caller to settle a late landing, and a prepare that overruns leaves the cut
+uncommitted and re-defers the revalidation batch to the capacity recheck,
+paced from the failure. A timeout on the reply would not stop the request: the
 writer still runs it, so each of these live mutating requests would need a
 contract for landing after its caller gave up (a scoped repair's retry carries
 its walk fence across attempts, so a lineage begin it abandoned would leave
@@ -9371,8 +9376,12 @@ Attach and reattach recovery ownership:
   hold only after honoring it. Inventory fusion has its own subsequent admission,
   so a hold learned during establishment still applies before opening inventory. Fusion
   releases that admission before reading or beginning lineage with the local
-  writer, and reacquires it before its next provider poll. A stalled local
-  checkpoint store must leave provider capacity available to other sync work.
+  writer, before judging a page that reports a barrier (waiver check, barrier
+  record), and before recording a refused publication's debt, and reacquires
+  it before its next provider poll. A backfill partition pass does the same
+  before its barrier judgement, its refused and terminal debt writes and its
+  sighting-repair demand. A stalled local checkpoint store must leave
+  provider capacity available to other sync work.
 
 Cursor and backfill inspection contracts:
 

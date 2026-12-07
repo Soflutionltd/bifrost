@@ -469,6 +469,12 @@ impl BackfillRunner {
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));
                     }
+                    // Judging a barrier waits on the local writer, which can
+                    // stall: provider capacity is handed back first, and the
+                    // next poll's resume reacquires it.
+                    if batch.coverage.has_barrier() {
+                        release(&mut admission);
+                    }
                     let verdict = walk
                         .judge(&batch.coverage, publisher, generation, &stamp)
                         .await?;
@@ -490,25 +496,13 @@ impl BackfillRunner {
                             None,
                         )? {
                             InventoryPublication::Refused(claim) => {
-                                if let Err(error) = crate::inventory_walk::record_refused_debt(
-                                    Some(writer_tx),
-                                    claim,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%error, "could not record refused page debt");
-                                }
+                                release(&mut admission);
+                                record_refused_debt(publisher, claim).await;
                                 return Err(Error::Superseded);
                             }
                             InventoryPublication::LedgerMismatch(claim) => {
-                                if let Err(error) = crate::inventory_walk::record_refused_debt(
-                                    Some(writer_tx),
-                                    claim,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(%error, "could not record refused page debt");
-                                }
+                                release(&mut admission);
+                                record_refused_debt(publisher, claim).await;
                                 return Err(Error::DeliveryLedgerMismatch);
                             }
                             // A barrier never completes the scope, including when
@@ -622,6 +616,9 @@ impl BackfillRunner {
                         )
                         .await?;
                     }
+                    if completion.coverage.has_barrier() {
+                        release(&mut admission);
+                    }
                     let verdict = walk
                         .judge(&completion.coverage, publisher, generation, &stamp)
                         .await?;
@@ -679,6 +676,9 @@ impl BackfillRunner {
                         // that cumulativeness instead would be an assumption
                         // about every future provider.
                         {
+                            // The walk polls no further: no provider capacity
+                            // is held across this writer wait.
+                            release(&mut admission);
                             // A store refusal stays retained by the writer. Channel
                             // loss is teardown, rather than another store failure.
                             if let Ok(Err(error)) = writer_tx
@@ -822,6 +822,7 @@ impl HeldPage {
             match reserve_page(publisher, &mint.scope, mint.walk_fence, admission).await {
                 Ok(reservation) => reservation,
                 Err(Error::Superseded) => {
+                    release(admission);
                     record_refused_debt(
                         publisher,
                         claim.coverage_claim(&self.batch.coverage, mint.generation),
@@ -833,7 +834,15 @@ impl HeldPage {
             };
         let (kept, kept_removed) =
             filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        // The sighting demand is a local writer request, which can stall:
+        // provider capacity is handed back first, and the next poll's resume
+        // reacquires it. Only sighting-repair walks with entries pay the
+        // reacquisition.
+        if publisher.backfill_sighting_repair.is_some() && !kept.is_empty() {
+            release(admission);
+        }
         if let Err(error) = arm_sighting_repair(publisher, mint, !kept.is_empty()).await {
+            release(admission);
             record_refused_debt(
                 publisher,
                 claim.coverage_claim(&self.batch.coverage, mint.generation),
@@ -884,6 +893,7 @@ impl HeldPage {
             }
         };
         if let Some((claim, error)) = refused {
+            release(admission);
             record_refused_debt(publisher, claim).await;
             return Err(error);
         }
@@ -923,6 +933,16 @@ async fn record_refused_debt(
         crate::inventory_walk::record_refused_debt(Some(&publisher.writer), claim).await
     {
         tracing::warn!(%error, "could not record refused page debt");
+    }
+}
+
+/// Hand the pass's scheduler permit back before a local writer request. The
+/// permit is for provider work; a stalled checkpoint store must not hold the
+/// capacity other sync work (a recovery on the last permit) needs. The next
+/// provider poll's `resume` reacquires it.
+fn release(admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>) {
+    if let Some(pass) = admission {
+        pass.release();
     }
 }
 
