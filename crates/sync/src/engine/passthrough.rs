@@ -12,6 +12,22 @@ fn interactive<R>(construct: impl FnOnce() -> R) -> R {
     construct()
 }
 
+/// Run one forwarded call on an already-resolved slot's current
+/// incarnation, dispatching a failure's recovery advice to that same slot
+/// under the generation that ran the call.
+async fn call_on_slot<T>(
+    slot: &AccountSlot,
+    call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountFuture<Result<T, AccountError>>,
+) -> Result<T, Error> {
+    let incarnation = slot.current.load_full();
+    let generation = incarnation.generation();
+    let result = interactive(|| call(incarnation)).await;
+    if let Some(error) = result.as_ref().err().cloned() {
+        dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
+    }
+    result.map_err(Error::Account)
+}
+
 impl SyncEngine {
     // ---------- hydration passthrough ----------
     //
@@ -55,18 +71,37 @@ impl SyncEngine {
         account_id: &AccountId,
         call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountFuture<Result<T, AccountError>>,
     ) -> Result<T, Error> {
-        let slot = self
-            .accounts
-            .get(account_id)
-            .map(|entry| Arc::clone(entry.value()))
-            .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
-        let incarnation = slot.current.load_full();
-        let generation = incarnation.generation();
-        let result = interactive(|| call(incarnation)).await;
-        if let Some(error) = result.as_ref().err().cloned() {
-            dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
-        }
-        result.map_err(Error::Account)
+        let slot = self.slot(account_id)?;
+        call_on_slot(&slot, call).await
+    }
+
+    /// A forwarded call that answers with a [`bifrost_types::Page`]: run it
+    /// like [`Self::direct_call`] and announce a non-exhaustive page on the
+    /// change stream of the attachment that SERVED the call.
+    ///
+    /// The slot is resolved once, before the provider await, and the warning
+    /// is published through that same slot's delivery. Looking the slot up
+    /// again by `AccountId` after the await would find a different attachment
+    /// if the account was detached and attached anew meanwhile, and the
+    /// replacement's stream would report a query it never ran. When the
+    /// serving attachment's delivery has been closed by detach, the warning
+    /// is dropped: it describes an attachment that is gone, and the returned
+    /// `Page` still carries every signal. An in-slot `reattach` keeps the
+    /// slot and its delivery, so a page from the retiring incarnation still
+    /// warns on the account's (unchanged) stream, which is right: it is an
+    /// incomplete page of that attachment.
+    async fn direct_page<T>(
+        &self,
+        account_id: &AccountId,
+        method: &'static str,
+        call: impl FnOnce(
+            Arc<crate::types::Incarnation>,
+        ) -> AccountFuture<Result<bifrost_types::Page<T>, AccountError>>,
+    ) -> Result<bifrost_types::Page<T>, Error> {
+        let slot = self.slot(account_id)?;
+        let page = call_on_slot(&slot, call).await?;
+        Self::announce_page_loss(&slot.delivery, method, &page);
+        Ok(page)
     }
 
     async fn direct_hydration<T: Send + 'static>(
@@ -160,18 +195,17 @@ impl SyncEngine {
     ///
     /// The message counts; it never names ids. `failed_ids` holds native
     /// provider identifiers, which are not user-safe text.
+    ///
+    /// The target is the serving attachment's delivery, captured by
+    /// [`SyncEngine::direct_page`]; never a fresh lookup by account id.
     fn announce_page_loss<T>(
-        &self,
-        account_id: &AccountId,
+        delivery: &crate::delivery::ChangeDelivery,
         method: &'static str,
         page: &bifrost_types::Page<T>,
     ) {
         if page.failed_ids.is_empty() && page.skipped_scopes.is_empty() && !page.truncated {
             return;
         }
-        let Some(slot) = self.accounts.get(account_id) else {
-            return;
-        };
         let mut parts = Vec::new();
         let mut actions = Vec::new();
         if !page.skipped_scopes.is_empty() || !page.failed_ids.is_empty() {
@@ -200,7 +234,7 @@ impl SyncEngine {
             message,
         )
         .with_next_action(bifrost_types::DiagnosticText::user_safe(next_action));
-        slot.delivery.publish_warning(EventScope::Account, warning);
+        delivery.publish_warning(EventScope::Account, warning);
     }
 
     /// Classify the membership and identity generation `id` was minted under.
@@ -880,13 +914,10 @@ impl SyncEngine {
         address_book: Option<bifrost_types::AddressBookId>,
         page_cursor: Option<bifrost_types::PageCursor>,
     ) -> Result<bifrost_types::Page<bifrost_types::ContactCard>, Error> {
-        let page = self
-            .direct_call(account_id, |account| {
-                account.contacts_list(address_book, page_cursor)
-            })
-            .await?;
-        self.announce_page_loss(account_id, "contacts_list", &page);
-        Ok(page)
+        self.direct_page(account_id, "contacts_list", |account| {
+            account.contacts_list(address_book, page_cursor)
+        })
+        .await
     }
 
     /// Fetch one contact card by engine-facing id. Forwards to
@@ -962,11 +993,10 @@ impl SyncEngine {
         account_id: &AccountId,
         range: bifrost_types::EventRange,
     ) -> Result<bifrost_types::Page<bifrost_types::CalendarEvent>, Error> {
-        let page = self
-            .direct_call(account_id, |account| account.events_in_range(range))
-            .await?;
-        self.announce_page_loss(account_id, "events_in_range", &page);
-        Ok(page)
+        self.direct_page(account_id, "events_in_range", |account| {
+            account.events_in_range(range)
+        })
+        .await
     }
 
     /// Fetch one event by engine-facing id. Forwards to
@@ -1032,11 +1062,10 @@ impl SyncEngine {
         account_id: &AccountId,
         request: bifrost_types::EventSearchRequest,
     ) -> Result<bifrost_types::Page<bifrost_types::CalendarEvent>, Error> {
-        let page = self
-            .direct_call(account_id, |account| account.event_search(request))
-            .await?;
-        self.announce_page_loss(account_id, "event_search", &page);
-        Ok(page)
+        self.direct_page(account_id, "event_search", |account| {
+            account.event_search(request)
+        })
+        .await
     }
 
     /// Delete one calendar event. Forwards to [`Account::event_delete`].
@@ -1073,13 +1102,10 @@ impl SyncEngine {
         limit: Option<u32>,
         page_cursor: Option<bifrost_types::PageCursor>,
     ) -> Result<bifrost_types::Page<bifrost_types::DirectoryCard>, Error> {
-        let page = self
-            .direct_call(account_id, |account| {
-                account.directory_search(query, limit, page_cursor)
-            })
-            .await?;
-        self.announce_page_loss(account_id, "directory_search", &page);
-        Ok(page)
+        self.direct_page(account_id, "directory_search", |account| {
+            account.directory_search(query, limit, page_cursor)
+        })
+        .await
     }
 
     /// List the mail-enabled organization-directory groups the account's
@@ -1092,13 +1118,10 @@ impl SyncEngine {
         account_id: &AccountId,
         page_cursor: Option<bifrost_types::PageCursor>,
     ) -> Result<bifrost_types::Page<bifrost_types::DirectoryGroup>, Error> {
-        let page = self
-            .direct_call(account_id, |account| {
-                account.directory_groups_list(page_cursor)
-            })
-            .await?;
-        self.announce_page_loss(account_id, "directory_groups_list", &page);
-        Ok(page)
+        self.direct_page(account_id, "directory_groups_list", |account| {
+            account.directory_groups_list(page_cursor)
+        })
+        .await
     }
 
     /// Expand one directory group to its user members (transitive,
@@ -1112,13 +1135,10 @@ impl SyncEngine {
         group: bifrost_types::DirectoryGroupId,
         page_cursor: Option<bifrost_types::PageCursor>,
     ) -> Result<bifrost_types::Page<bifrost_types::DirectoryGroupMember>, Error> {
-        let page = self
-            .direct_call(account_id, |account| {
-                account.directory_group_expand(group, page_cursor)
-            })
-            .await?;
-        self.announce_page_loss(account_id, "directory_group_expand", &page);
-        Ok(page)
+        self.direct_page(account_id, "directory_group_expand", |account| {
+            account.directory_group_expand(group, page_cursor)
+        })
+        .await
     }
 
     /// List an account's server-side filter rules or scripts. Forwards

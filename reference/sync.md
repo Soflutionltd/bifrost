@@ -771,6 +771,16 @@ part has no continuation. The message carries COUNTS only - `failed_ids`
 holds native provider identifiers, which are not user-safe text. A page
 with both lanes empty and `truncated` unset emits nothing.
 
+The stream is the one of the attachment that SERVED the call: the
+passthrough (`direct_page`) resolves the slot once, before the provider
+await, and publishes through that slot's delivery. A detach plus a fresh
+attach under the same id while the call is in flight must not put the old
+attachment's warning on the replacement's stream, which never ran the
+query; once detach has closed the serving delivery the warning is dropped,
+and the returned `Page` still carries every signal. An in-slot `reattach`
+keeps the slot and its delivery, so a page from the retiring incarnation
+still warns on the account's stream.
+
 This is deliberately an event rather than engine state, and the reasoning
 is worth keeping: a page lane is true of one walk at one moment. Unlike
 the open-time lane there is no later point at which it can be said to have

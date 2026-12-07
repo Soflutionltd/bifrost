@@ -862,14 +862,6 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-- **A forwarded page's warning can land on a reattached account's stream.**
-  `direct_call` in `crates/sync/src/engine/passthrough.rs` captures the
-  account slot before awaiting the provider, then `announce_page_loss` looks
-  the slot up again by `AccountId`. A detach plus reattach under the same id
-  during the call publishes the old attachment's `IncompletePage` on the new
-  attachment's change stream. Fix shape: publish through the delivery handle
-  captured for the call. Found by the PAGETRUNC spar.
-
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the
   surface landed instead. The cursor codec lives in bifrost-sync and nothing

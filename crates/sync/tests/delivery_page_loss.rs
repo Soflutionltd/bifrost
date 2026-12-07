@@ -160,6 +160,94 @@ async fn a_lossy_truncated_page_warns_once_with_every_signal() {
     );
 }
 
+/// A page belongs to the attachment that served it. When the account is
+/// detached and attached anew under the same id while the call is in
+/// flight, the old attachment's incomplete page must not be announced on
+/// the replacement's change stream: that stream never ran the query. The
+/// caller still receives the page with every signal.
+#[tokio::test]
+async fn a_page_from_a_detached_attachment_does_not_warn_on_its_replacement() {
+    let account_id = AccountId("page-reattach".to_owned());
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+            .build()
+            .expect("default engine config is valid"),
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut first = common::StubAccount::new(vec![CursorScope::Account]);
+    first.lanes.pages.contacts_list = Some(Arc::new(move |_book, _cursor| {
+        let parked = parked.lock().expect("parked lock").take();
+        Box::pin(async move {
+            if let Some((entered, release)) = parked {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            Ok(bifrost_types::Page {
+                truncated: true,
+                items: Vec::new(),
+                next_cursor: None,
+                estimated_total: None,
+                failed_ids: vec!["urn:uuid:unparseable-vcard".to_owned()],
+                skipped_scopes: Vec::new(),
+            })
+        })
+    }));
+    let second = common::StubAccount::new(vec![CursorScope::Account]);
+    let first: Arc<dyn AccountFactory> =
+        Arc::new(common::StubFactory::queue(vec![Arc::new(first)]));
+    let second: Arc<dyn AccountFactory> =
+        Arc::new(common::StubFactory::queue(vec![Arc::new(second)]));
+
+    engine
+        .attach(account_id.clone(), first)
+        .await
+        .expect("first attach succeeds");
+    let call = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let account_id = account_id.clone();
+        async move { engine.contacts_list(&account_id, None, None).await }
+    });
+    entered_rx.await.expect("the call reaches the provider");
+
+    engine.detach(&account_id).await.expect("detach succeeds");
+    engine
+        .attach(account_id.clone(), second)
+        .await
+        .expect("the replacement attaches under the same id");
+    let mut events = engine
+        .account_changes_stream(&account_id)
+        .expect("the replacement has a change stream");
+
+    release_tx
+        .send(())
+        .expect("the parked call is still waiting");
+    let page = call
+        .await
+        .expect("call task joins")
+        .expect("the served page reaches the caller");
+    assert!(page.truncated && page.failed_ids.len() == 1);
+
+    while let Ok(event) = events.try_recv() {
+        // Other engine notices (the stub's unsupported rebaseline) are the
+        // replacement's own; only the page notice is foreign.
+        assert!(
+            !matches!(
+                event.event.as_ref(),
+                SyncEvent::Warning(bifrost_types::Warning {
+                    kind: bifrost_types::WarningKind::Engine(
+                        bifrost_types::EngineNotice::IncompletePage { .. }
+                    ),
+                    ..
+                })
+            ),
+            "the replacement attachment reported a page it never served: {event:?}"
+        );
+    }
+    engine.detach(&account_id).await.expect("detach succeeds");
+}
+
 /// The complement: a clean page must stay silent, or the warning is
 /// noise on every successful call and consumers learn to ignore it.
 #[tokio::test]
