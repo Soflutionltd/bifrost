@@ -492,6 +492,7 @@ pub(in crate::engine) async fn reattach_phased(
                     ctx,
                     pacing,
                     &mut walk_fence,
+                    epoch,
                     &mut purge,
                     crate::engine::establish::WalkPolicy::DeferToCutover,
                 )
@@ -1154,9 +1155,10 @@ pub(in crate::engine) async fn reattach_phased(
         // `restart_account`'s retries. Computed here, so the first delete
         // always gets the whole budget.
         //
-        // Only a `Live` row blocks the swap. One whose delete is refused,
-        // times out or panics is marked `LiveTeardownFailed`, and one the
-        // deadline leaves untried is marked `LiveTeardownDeferred`; both keep
+        // Only a `Live` row with no pending delete hold blocks the swap.
+        // A delete that is refused without a hold, times out or panics is
+        // marked unconfirmed, and a row the deadline leaves untried is
+        // marked `LiveTeardownDeferred`. Both keep
         // the consumer's desire, and the pass aborts (with the provider's
         // refusal when there was one, else `PushTeardownUnconfirmed`). A stall
         // therefore costs one aborted attempt however many handles it holds
@@ -1201,6 +1203,10 @@ pub(in crate::engine) async fn reattach_phased(
             }
             let blocking = record.state == crate::push::subscription::SubscriptionState::Live;
             let now = tokio::time::Instant::now();
+            if record.teardown_hold().is_some_and(|until| until > now) {
+                carried_unconfirmed.push(record.clone().into_orphan());
+                continue;
+            }
             if now >= deadline {
                 if blocking {
                     ctx.subscriptions.mark_deferred(&record.handle);
@@ -1241,11 +1247,22 @@ pub(in crate::engine) async fn reattach_phased(
                     continue;
                 }
             };
-            if let Err(refusal) = &teardown {
-                pacing.observed = true;
-                pacing.local_deadline = pacing.local_deadline.max(refusal.local_deadline);
-            }
             service.settle_registered(record, &teardown);
+            if let Err(refusal) = &teardown
+                && let Some(until) = refusal
+                    .local_deadline
+                    .filter(|until| *until > tokio::time::Instant::now())
+            {
+                // The replacement has already had its chance to register.
+                // Enterprise users expect mail recovery to proceed while
+                // the old handle waits for permission to delete. Keep the
+                // wait on that handle; shared throttle evidence was recorded
+                // by the delete and continues to pace work that spends it.
+                let mut orphan = record.clone().into_orphan();
+                orphan.state = crate::push::subscription::SubscriptionState::OrphanHeld(until);
+                carried_unconfirmed.push(orphan);
+                continue;
+            }
             match teardown {
                 Ok(()) => {}
                 Err(refusal) if !blocking => {
@@ -1647,6 +1664,12 @@ pub(in crate::engine) async fn reattach_phased(
                     if let Some((scopes, not_before)) = retry_held.take() {
                         batches.push(super::readmit::Batch::retry(scopes, not_before));
                     }
+                    // RECREATE and RETRY run serially. An unanswered RECREATE
+                    // skips RETRY, so the first batch always owns the one
+                    // timed-out ask, if any. The guard still owns its answer.
+                    if let Some(batch) = batches.first_mut() {
+                        batch.late_hold = guard.asks.first_mut().and_then(super::ask::PushAsk::take_late_hold);
+                    }
                     super::readmit::arm(ctx.slot, installed_generation, batches);
                     0
                 }
@@ -1914,8 +1937,10 @@ pub(in crate::engine) async fn reattach_phased(
     .await;
 
     if let Err(Error::Account(error) | Error::EstablishCursorTerminated(error)) = &result {
-        // Establishment has already captured its deadline before rollback.
-        if !pacing.observed {
+        // Establishment may have captured its deadline before rollback.
+        // Old-side DELETEs have already recorded their shared holds and
+        // leave their retry timing on the handle.
+        if !pacing.observed && abort_phase != Some(AbortPhase::OldPushTeardown) {
             pacing.observe(ctx, error);
         }
     }

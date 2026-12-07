@@ -156,7 +156,11 @@ impl Drop for Reservation {
 /// A started push ask. See the module documentation.
 pub(in crate::engine) struct PushAsk {
     rx: Option<oneshot::Receiver<Answer>>,
+    local_hold: Option<LateHold>,
 }
+
+/// Timing evidence for the batch inheriting a timed-out reopen ask.
+pub(super) type LateHold = oneshot::Receiver<Option<tokio::time::Instant>>;
 
 /// What a bounded wait on an ask saw.
 pub(in crate::engine) enum Waited {
@@ -204,6 +208,7 @@ impl PushAsk {
             armed: true,
         };
         let (tx, rx) = oneshot::channel();
+        let (hold_tx, local_hold) = oneshot::channel();
         let ctx = ctx.clone();
         let runtime = tokio::runtime::Handle::current();
         let trace = TraceContext::current();
@@ -250,6 +255,18 @@ impl PushAsk {
                 // again; a recorded hold keeps the later deadline, so a relative
                 // hint is at most extended by the hand-off delay, which is
                 // accepted.
+                let now = tokio::time::Instant::now();
+                let wall = std::time::SystemTime::now();
+                let local = result.as_ref().err().and_then(|error| {
+                    error
+                        .throttle_holds()
+                        .into_iter()
+                        .filter(|(target, _)| {
+                            matches!(target, bifrost_types::HoldTarget::CurrentOperation)
+                        })
+                        .map(|(_, hint)| hint.deadline(wall, now))
+                        .max()
+                });
                 let hold = result
                     .as_ref()
                     .err()
@@ -287,10 +304,18 @@ impl PushAsk {
                 // A refused send hands the answer back; dropping it retires any
                 // handle it holds.
                 drop(tx.send(answer));
+                let _ = hold_tx.send(local);
             })
             .instrument(span),
         );
-        Self { rx: Some(rx) }
+        Self {
+            rx: Some(rx),
+            local_hold: Some(local_hold),
+        }
+    }
+
+    pub(super) fn take_late_hold(&mut self) -> Option<LateHold> {
+        self.local_hold.take()
     }
 
     /// Wait for the answer up to `bound`, or until `cancel` fires. The ask

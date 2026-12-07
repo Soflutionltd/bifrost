@@ -44,6 +44,7 @@ pub(in crate::engine) struct Batch {
     scopes: Vec<CursorScope>,
     /// Not before this: the hold the reopen saw, or its backoff.
     not_before: tokio::time::Instant,
+    pub(super) late_hold: Option<super::ask::LateHold>,
 }
 
 impl Batch {
@@ -52,6 +53,7 @@ impl Batch {
             owed: true,
             scopes: Vec::new(),
             not_before,
+            late_hold: None,
         }
     }
 
@@ -63,6 +65,7 @@ impl Batch {
             owed: false,
             scopes,
             not_before,
+            late_hold: None,
         }
     }
 }
@@ -113,9 +116,20 @@ async fn run(
     generation: crate::types::AccountGeneration,
     batches: Vec<Batch>,
 ) {
-    for batch in batches {
+    for mut batch in batches {
         let mut backoff = crate::backoff::ReconnectBackoff::new(READMIT_BACKOFF);
         let mut not_before = batch.not_before;
+        if let Some(late_hold) = batch.late_hold.take() {
+            // The request's own wait follows it into this generation. An
+            // enterprise user gets live updates back after the server's wait,
+            // without holding the reopen lock or delaying unrelated asks.
+            let hold = tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = installed.wait_for(|installed| *installed > generation) => return,
+                hold = late_hold => hold.ok().flatten(),
+            };
+            not_before = not_before.max(hold.unwrap_or(not_before));
+        }
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,

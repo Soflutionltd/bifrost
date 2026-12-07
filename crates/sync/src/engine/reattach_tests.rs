@@ -666,6 +666,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
     );
@@ -787,6 +788,7 @@ async fn the_resume_read_refusals_report_their_own_evidence() {
             &ctx,
             &mut pacing,
             &mut walk_fence,
+            ctx.cursors.lifecycle_epoch(&SCOPE),
             &mut purge,
             crate::engine::establish::WalkPolicy::Walk,
         )
@@ -828,6 +830,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
     );
@@ -1031,9 +1034,9 @@ async fn round1_teardown_records_every_refusal_before_next_call() {
         matches!(result, Err(Error::Account(ref error)) if error.kind() == common::push_teardown_refused().kind()),
         "the first refusal must remain the returned error"
     );
-    assert_eq!(
-        pacing.local_deadline,
-        Some(tokio::time::Instant::now() + Duration::from_secs(40))
+    assert!(
+        pacing.local_deadline.is_none(),
+        "DELETE holds belong to their handles"
     );
 }
 
@@ -1581,6 +1584,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
             &ctx,
             &mut RepairPacing::default(),
             &mut stale,
+            ctx.cursors.lifecycle_epoch(&SCOPE),
             &mut crate::engine::establish::PurgeEvidence::None,
             crate::engine::establish::WalkPolicy::Walk,
         )
@@ -2212,6 +2216,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         &ctx,
         &mut pacing,
         &mut walk_fence,
+        ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
     );
@@ -4549,6 +4554,90 @@ async fn a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_af
     );
 }
 
+async fn late_reopen_hold(previously_covered: bool) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::clone(&gate);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut replacement = push_capable("replacement");
+    replacement.lanes.push.push_subscribe = Some(Arc::new(
+        move |scopes: &[CursorScope]| -> AccountFuture<_> {
+            let call = counted.fetch_add(1, Ordering::SeqCst);
+            let scopes = scopes.to_vec();
+            let released = Arc::clone(&released);
+            Box::pin(async move {
+                if call == 0 {
+                    released.notified().await;
+                    Err(teardown_throttle(120, None))
+                } else {
+                    Ok(bifrost_types::PushSubscription::all_succeeded(
+                        bifrost_types::SubscriptionHandle("readmitted".into()),
+                        &scopes,
+                    )
+                    .expect("covers every scope"))
+                }
+            })
+        },
+    ));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::new(replacement),
+    ])))
+    .await;
+    let handle = previously_covered.then(|| bifrost_types::SubscriptionHandle("old".into()));
+    let covered = if previously_covered {
+        vec![SCOPE]
+    } else {
+        vec![]
+    };
+    assert!(fixture.slot.subscriptions.record(&[SCOPE], handle, covered));
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let (lock, activity, next) = open_replacement(&ctx)
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    reattach_account_paced(
+        &ctx,
+        activity,
+        next,
+        &mut RepairPacing::default(),
+        RecreateFault::Degrade,
+    )
+    .await
+    .expect("cutover with the unanswered ask");
+    drop(lock);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    gate.notify_one();
+    turns().await;
+    for _ in 0..3 {
+        step(30).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "before the late hold ends");
+    }
+    step(31).await;
+    settle(|| {
+        fixture
+            .slot
+            .subscriptions
+            .snapshot()
+            .iter()
+            .any(|row| row.handle.0 == "readmitted")
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(fixture.slot.subscriptions.owed().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reopen_hold_paces_owed_coverage() {
+    late_reopen_hold(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reopen_hold_paces_retry_intent() {
+    late_reopen_hold(false).await;
+}
+
 /// Serves `initial`, then fails `failures` opens with a retryable error, then
 /// serves `replacement`.
 struct FailingOpens {
@@ -4976,9 +5065,9 @@ async fn a_late_subscribe_refusal_still_records_its_hold() {
     settle(held).await;
 }
 
-/// The retry honours the account-wide hold too: the old handle's refusal that
-/// aborted the attempt asked the account to wait a minute, and the
-/// replacement's hint-less refusal does not license a retry before then.
+/// A hintless old-handle refusal aborts the attempt, while another old
+/// handle records an account-wide hold. Replacement cleanup still honors
+/// that hold after its own hintless refusal.
 ///
 /// Ablation: pacing by the issuer's own refusals alone retries within the
 /// first half minute.
@@ -4995,7 +5084,13 @@ async fn the_issuer_retry_waits_out_the_accounts_hold() {
     let retry_ask = Arc::new(tokio::sync::Notify::new());
     let mut old = push_capable("old");
     old.scopes = vec![SCOPE, NEVER_COVERED];
-    old.unsubscribe_error_hook = Some(Arc::new(move |_| Some(account_hold.clone())));
+    old.unsubscribe_error_hook = Some(Arc::new(move |handle| {
+        Some(if handle.0 == "old" {
+            account_hold.clone()
+        } else {
+            common::push_teardown_refused()
+        })
+    }));
     let mut replacement = push_capable("replacement");
     replacement.scopes = vec![SCOPE, NEVER_COVERED];
     let refusals = Arc::new(AtomicUsize::new(0));
@@ -5014,6 +5109,11 @@ async fn the_issuer_retry_waits_out_the_accounts_hold() {
         &[SCOPE, NEVER_COVERED],
         Some(bifrost_types::SubscriptionHandle("old".into())),
         vec![SCOPE]
+    ));
+    assert!(fixture.slot.subscriptions.record(
+        &[],
+        Some(bifrost_types::SubscriptionHandle("blocks-cutover".into())),
+        vec![],
     ));
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
@@ -5049,68 +5149,57 @@ async fn the_issuer_retry_waits_out_the_accounts_hold() {
     settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
 }
 
-/// A hold the aborting refusal recorded only under a shared budget key (no
-/// account-wide hold to look up) is handed to the retirement with the
-/// replacement, and paces its retry there.
-///
-/// Ablation: handing over no hold retries after one close budget.
+/// A push-only DELETE hold outlasts the repair allowance. Mail can
+/// reconnect immediately, and the old handle remains owned for cleanup.
 #[tokio::test(start_paused = true)]
-async fn the_issuer_retry_waits_out_the_aborting_refusals_budget_hold() {
-    let retry_ask = Arc::new(tokio::sync::Notify::new());
+async fn a_held_old_delete_is_carried_without_spending_repair_allowance() {
     let mut old = push_capable("old");
-    old.scopes = vec![SCOPE, NEVER_COVERED];
-    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(throttle(60))));
-    let mut replacement = push_capable("replacement");
-    replacement.scopes = vec![SCOPE, NEVER_COVERED];
-    let refusals = Arc::new(AtomicUsize::new(0));
-    let refused = Arc::clone(&refusals);
-    replacement.unsubscribe_error_hook = Some(Arc::new(move |_| {
-        (refused.fetch_add(1, Ordering::SeqCst) == 0).then(common::push_teardown_refused)
-    }));
-    *replacement.push_subscribe_park.lock().expect("park lock") = Some((1, Arc::clone(&retry_ask)));
-    let replacement = Arc::new(replacement);
+    old.unsubscribe_error_hook = Some(Arc::new(|_| Some(teardown_throttle(600, None))));
+    let replacement = Arc::new(push_capable("replacement"));
+    let last = Arc::new(push_capable("last"));
     let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
         Arc::new(old),
-        Arc::<common::StubAccount>::clone(&replacement),
+        Arc::clone(&replacement),
+        Arc::clone(&last),
     ])))
     .await;
     assert!(fixture.slot.subscriptions.record(
-        &[SCOPE, NEVER_COVERED],
+        &[SCOPE],
         Some(bifrost_types::SubscriptionHandle("old".into())),
-        vec![SCOPE]
+        vec![SCOPE],
     ));
     let writer = fixture.writer();
-    let ctx = fixture.ctx(&writer);
+    let started = tokio::time::Instant::now();
+    assert!(restart_account(&fixture.ctx(&writer)).await.is_some());
+    assert!(started.elapsed() < Duration::from_secs(600));
+    let rows = fixture.slot.subscriptions.snapshot();
+    let orphan = rows
+        .iter()
+        .find(|row| row.handle.0 == "old")
+        .expect("old handle retained");
+    assert!(!orphan.desired());
+    let until = orphan.teardown_hold().expect("old handle retains its wait");
+    assert!(
+        rows.iter()
+            .any(|row| row.desired() && row.scopes == [SCOPE])
+    );
+    assert!(fixture.slot.subscriptions.orphans().is_empty());
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    fixture
+        .engine
+        .reattach(&fixture.id)
         .await
-        .unwrap_or_else(|_| panic!("open"));
-    let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
-    assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
-    assert!(crate::throttle::account_throttle_wait(&ctx.throttles, &ctx.account_id).is_none());
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert_eq!(
-        refusals.load(Ordering::SeqCst),
-        1,
-        "held off by the handed hold"
+        .expect("second cutover");
+    assert!(
+        !replacement
+            .push_log
+            .unsubscribed()
+            .iter()
+            .any(|(_, handle)| handle.0 == "old")
     );
-    for _ in 0..100 {
-        if refusals.load(Ordering::SeqCst) == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    assert_eq!(
-        refusals.load(Ordering::SeqCst),
-        2,
-        "retried once the hold ran out"
-    );
-
-    retry_ask.notify_one();
-    settle(|| replacement.closed.load(Ordering::SeqCst) == 1).await;
+    assert!(fixture.slot.subscriptions.orphans().is_empty());
+    tokio::time::sleep_until(until).await;
+    assert_eq!(fixture.slot.subscriptions.orphans()[0].handle.0, "old");
 }
 
 /// The same retry honours a provider's hold: a refusal that asks for a minute

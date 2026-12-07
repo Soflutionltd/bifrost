@@ -24,11 +24,16 @@ pub(crate) enum SubscriptionState {
     LiveTeardownFailed,
     TornDownAwaitingRecreate,
     Orphan,
+    LiveTeardownHeld(tokio::time::Instant),
+    OrphanHeld(tokio::time::Instant),
 }
 
 impl RegisteredSubscription {
     pub(crate) fn desired(&self) -> bool {
-        self.state != SubscriptionState::Orphan
+        !matches!(
+            self.state,
+            SubscriptionState::Orphan | SubscriptionState::OrphanHeld(_)
+        )
     }
 
     pub(crate) fn torn_down(&self) -> bool {
@@ -42,14 +47,28 @@ impl RegisteredSubscription {
     pub(crate) fn teardown_unconfirmed(&self) -> bool {
         matches!(
             self.state,
-            SubscriptionState::LiveTeardownFailed | SubscriptionState::Orphan
+            SubscriptionState::LiveTeardownFailed
+                | SubscriptionState::Orphan
+                | SubscriptionState::LiveTeardownHeld(_)
+                | SubscriptionState::OrphanHeld(_)
         )
+    }
+
+    pub(crate) fn teardown_hold(&self) -> Option<tokio::time::Instant> {
+        match self.state {
+            SubscriptionState::LiveTeardownHeld(until) | SubscriptionState::OrphanHeld(until) => {
+                Some(until)
+            }
+            _ => None,
+        }
     }
 
     #[must_use]
     pub(crate) fn into_orphan(self) -> Self {
         Self {
-            state: SubscriptionState::Orphan,
+            state: self
+                .teardown_hold()
+                .map_or(SubscriptionState::Orphan, SubscriptionState::OrphanHeld),
             ..self
         }
     }
@@ -530,6 +549,30 @@ impl SubscriptionRegistry {
         }
     }
 
+    /// Preserve desire if a reopen aborts for another reason. A timer
+    /// snapshot of an orphan can only refresh an orphan's hold.
+    pub(crate) fn hold_teardown(
+        &self,
+        snapshot: &RegisteredSubscription,
+        until: tokio::time::Instant,
+    ) {
+        for record in &mut self.lock().rows {
+            if record.handle == snapshot.handle
+                && !record.torn_down()
+                && (snapshot.desired() || !record.desired())
+            {
+                let until = record
+                    .teardown_hold()
+                    .map_or(until, |previous| previous.max(until));
+                record.state = if record.desired() {
+                    SubscriptionState::LiveTeardownHeld(until)
+                } else {
+                    SubscriptionState::OrphanHeld(until)
+                };
+            }
+        }
+    }
+
     /// A live row whose delete a reopen's bounded teardown never started.
     pub(crate) fn mark_deferred(&self, handle: &SubscriptionHandle) {
         for record in &mut self.lock().rows {
@@ -555,10 +598,13 @@ impl SubscriptionRegistry {
 
     #[must_use]
     pub(crate) fn orphans(&self) -> Vec<RegisteredSubscription> {
+        let now = tokio::time::Instant::now();
         self.lock()
             .rows
             .iter()
-            .filter(|record| !record.desired() && record.teardown_unconfirmed())
+            .filter(|record| {
+                !record.desired() && record.teardown_hold().is_none_or(|until| until <= now)
+            })
             .cloned()
             .collect()
     }
@@ -585,7 +631,7 @@ impl SubscriptionRegistry {
     /// desired row accepted is never owed.
     pub(crate) fn replace(
         &self,
-        replacement: Vec<RegisteredSubscription>,
+        mut replacement: Vec<RegisteredSubscription>,
         asked: &[CursorScope],
         newly_owed: &[CursorScope],
     ) -> Result<(), Vec<RegisteredSubscription>> {
@@ -610,6 +656,20 @@ impl SubscriptionRegistry {
                 .iter()
                 .any(|row| row.desired() && row.scopes.contains(scope))
         });
+        // The timer can learn a longer hold after the reopen took its
+        // snapshot. Merge it into the same carried handle at installation.
+        for row in &inner.rows {
+            if let Some(until) = row.teardown_hold()
+                && let Some(orphan) = replacement
+                    .iter_mut()
+                    .find(|candidate| !candidate.desired() && candidate.handle == row.handle)
+            {
+                let until = orphan
+                    .teardown_hold()
+                    .map_or(until, |previous| previous.max(until));
+                orphan.state = SubscriptionState::OrphanHeld(until);
+            }
+        }
         inner.owed = owed;
         inner.rows = replacement;
         Ok(())

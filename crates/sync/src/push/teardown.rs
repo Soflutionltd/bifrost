@@ -71,7 +71,11 @@ impl SubscriptionTeardown<'_> {
         record: &RegisteredSubscription,
         result: &Result<(), TeardownRefusal>,
     ) {
-        if record.desired() {
+        if let Err(refusal) = result
+            && let Some(until) = refusal.local_deadline
+        {
+            self.registry.hold_teardown(record, until);
+        } else if record.desired() {
             if result.is_ok() {
                 self.registry.mark_torn_down(&record.handle);
             } else {
