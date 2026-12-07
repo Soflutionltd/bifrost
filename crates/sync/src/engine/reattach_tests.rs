@@ -3022,6 +3022,59 @@ async fn viewed_scopes_stay_on_the_installed_account_during_reattach() {
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 
+/// A priority set while a reopen is between its pre-discovery apply and its
+/// cutover reaches only the retiring account through the control applier; the
+/// cutover replays it onto the replacement, so the successor does not keep the
+/// priority it was opened at until the next control event.
+#[tokio::test(start_paused = true)]
+async fn a_priority_set_during_a_reopen_reaches_the_replacement_at_cutover() {
+    let staging = CursorScope::Folder(bifrost_types::FolderId("staging".into()));
+    let initial = Arc::new(common::StubAccount::new(vec![]));
+    let mut next = common::StubAccount::new(vec![staging.clone()]);
+    let staging_started = Arc::new(Notify::new());
+    next.defer_establishment_hook = Some({
+        let staging_started = Arc::clone(&staging_started);
+        Arc::new(move |_| {
+            staging_started.notify_one();
+            true
+        })
+    });
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&next),
+    ])))
+    .await;
+    turns().await;
+
+    let owner = fixture.slot.coverage.establishment_owner(&staging);
+    let held = owner.acquire_preempting().await;
+    let reattach = fixture.engine.reattach(&fixture.id);
+    tokio::pin!(reattach);
+    tokio::select! {
+        () = staging_started.notified() => {}
+        result = &mut reattach => panic!("reattach finished while staging was blocked: {result:?}"),
+    }
+    let opened_at = next.priorities_set.lock().expect("priorities").clone();
+    assert_eq!(opened_at, [bifrost_types::Priority::Normal]);
+    fixture.slot.control.priority(bifrost_types::Priority::Bulk);
+    turns().await;
+    assert_eq!(
+        initial.priorities_set.lock().expect("priorities").last(),
+        Some(&bifrost_types::Priority::Bulk),
+        "the applier serves the account that is still installed",
+    );
+    assert_eq!(*next.priorities_set.lock().expect("priorities"), opened_at);
+
+    drop(held);
+    reattach.await.expect("cutover");
+    assert_eq!(
+        next.priorities_set.lock().expect("priorities").last(),
+        Some(&bifrost_types::Priority::Bulk),
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
 /// A reattach writes only a fresh `Ready` cursor itself. A cursor its inventory
 /// walk concluded stays in memory until the consumer acknowledges the walk's
 /// terminal page: written at the cutover, a process exit before that

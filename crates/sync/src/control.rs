@@ -384,15 +384,21 @@ impl SyncControl {
         account: &dyn bifrost_types::Account,
         budget: Option<&bifrost_net_core::BandwidthBudget>,
     ) {
-        let priority = self.inner.priority.borrow();
-        account.set_priority(*priority);
-        drop(priority);
+        self.apply_priority_to(account);
         self.apply_bandwidth_cap(|cap| {
             if let Some(budget) = budget {
                 budget.set_cap(cap.map(bifrost_types::BandwidthCap::get));
             }
             account.set_bandwidth_cap(cap);
         });
+    }
+
+    /// Apply the priority alone, its watch borrow held through the setter, so
+    /// a concurrent `send_replace` waits for it and then wakes the control
+    /// applier, which reads the newer value.
+    pub(crate) fn apply_priority_to(&self, account: &dyn bifrost_types::Account) {
+        let priority = self.inner.priority.borrow();
+        account.set_priority(*priority);
     }
 
     /// A handle for work nested inside `held`, whose own activity

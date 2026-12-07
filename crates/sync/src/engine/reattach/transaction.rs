@@ -1391,6 +1391,38 @@ pub(in crate::engine) async fn reattach_phased(
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::ShuttingDown);
         };
+        // Replay the priority onto the replacement now that it is published.
+        // The pre-discovery apply above ran before an unbounded discovery and
+        // establishment window, and the control applier in that window loaded
+        // the RETIRING account, so a priority the user set meanwhile would
+        // otherwise never reach a protocol that mints its transport per open
+        // (it starts at `Normal`) until the next control event. An enterprise
+        // user who backgrounded an account expects it to stay backgrounded
+        // across a reconnect. The borrow is held through the setter: a newer
+        // value waits for it and then wakes the applier, which now loads this
+        // replacement, so the successor ends at the latest value by the end
+        // of the synchronous cutover. Requests admitted between the swap and
+        // this line carry the earlier priority; that is the contract.
+        //
+        // Priority only, outside the seal and `viewed_scopes`: a setter is
+        // provider code, and holding the seal through it would let a stalled
+        // setter hold detach before its timeout starts. The bandwidth cap is
+        // NOT replayed here: provider cap setters write a budget shared by
+        // account id, and a reattach stalled past detach's timeout could
+        // overwrite the cap of a fresh attach under the same id. A setter
+        // panic is contained so the rest of the cutover still publishes.
+        if !ctx.shutdown.is_cancelled()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ctx.control.apply_priority_to(next.as_ref());
+            }))
+            .is_err()
+        {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?&ctx.account_id,
+                "the replacement's priority setter panicked at cutover"
+            );
+        }
         // The restart belongs to the installed generation, even if the
         // caller drops reattach before its asynchronous cleanup finishes.
         for (scope, epoch) in selection_resets {
