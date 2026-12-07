@@ -2397,6 +2397,31 @@ fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zone
             }
             _ => false,
         },
+        // A start stored under a zone this resource resolves to one constant
+        // offset (`Etc/GMT-1`, or a fixed definition of its own) is echoed by
+        // the zoneless offset spelling of the same wall clock and instant on
+        // that same offset: a caller that sent `00:30+01:00`, saw the series
+        // stored on a fixed-offset zone, and saves the start untouched has not
+        // moved it, and rewriting it in UTC would put a kept rule on another
+        // clock. A DST zone never matches, since its offset is not constant.
+        (Some(from), None) => {
+            let Some(zone) = zones.zone(&from).filter(|zone| {
+                zone.to_fixed_offset().is_ok() || zone.following(Timestamp::MIN).next().is_none()
+            }) else {
+                return false;
+            };
+            let (Some(at), Some(wall)) = (merged.instant(), merged.local_datetime()) else {
+                return false;
+            };
+            Offset::UTC
+                .to_timestamp(wall)
+                .ok()
+                .map(|utc| utc.duration_since(at))
+                == Some(jiff::SignedDuration::from_secs(i64::from(
+                    zone.to_offset(at).seconds(),
+                )))
+                && event_naive_local(stored, zones) == Some(wall)
+        }
         _ => false,
     }
 }
@@ -4872,6 +4897,50 @@ mod tests {
             patch_to_ical(
                 &legacy,
                 &moved(EventTime::parse("2026-06-01T00:15:00+01:00", None).unwrap())
+            ),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+    }
+
+    /// A start stored on a fixed-offset zone is echoed by its zoneless offset
+    /// spelling: the line and the Monday rule beside it are kept. An offset
+    /// that differs, or a DST zone, is still a move.
+    #[test]
+    fn a_fixed_zone_start_is_echoed_by_its_offset_spelling() {
+        let monday = EventTime::parse("2026-06-01T00:30:00+01:00", None).unwrap();
+        let moved = |start: EventTime| EventPatch {
+            start: Some(start),
+            ..EventPatch::default()
+        };
+        let stored = |tzid: &str| {
+            parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID={tzid}:20260601T003000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+        };
+        let fixed = stored("Etc/GMT-1");
+        let body = patch_to_ical(&fixed, &moved(monday.clone())).expect("an echo is no move");
+        assert!(
+            body.contains("DTSTART;TZID=Etc/GMT-1:20260601T003000\r\n"),
+            "{body}"
+        );
+        // Another offset naming the same instant is not this clock.
+        assert_eq!(
+            patch_to_ical(
+                &fixed,
+                &moved(EventTime::parse("2026-06-01T01:30:00+02:00", None).unwrap())
+            ),
+            Err(PatchError::UnrepresentableRecurrence)
+        );
+        // Paris is on +02:00 in June, never one constant offset.
+        assert_eq!(
+            patch_to_ical(
+                &stored("Europe/Paris"),
+                &moved(EventTime::parse("2026-06-01T00:30:00+02:00", None).unwrap())
             ),
             Err(PatchError::UnrepresentableRecurrence)
         );

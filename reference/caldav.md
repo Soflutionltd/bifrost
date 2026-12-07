@@ -679,7 +679,10 @@ its scope and action.
   start, however spelled, is no move and keeps the stored `DTSTART` line
   verbatim (`start_is_echo`: a zoneless instant restated as the same instant
   without a zone, a zoned one with the same TZID, wall clock and instant, a
-  floating time or date unchanged), so a legacy
+  start under a zone the resource resolves to one constant offset such as
+  `Etc/GMT-1` by the zoneless spelling of the same wall clock and instant on
+  that offset, since a caller that sent `00:30+01:00` and saves it untouched
+  has not moved it, a floating time or date unchanged), so a legacy
   `DTSTART:20260601T003000+0100` echoed back stays as stored with its rule;
   an `is_all_day` naming the mode the event already has rewrites neither
   bound. A recurrence patch that does not
