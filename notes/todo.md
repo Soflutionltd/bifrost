@@ -75,22 +75,26 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **A lost invalidation reply blocks its lane until detach.** The retirement
-  retry owner skips every (scope, lane) pair with an in-flight attempt handle
-  (`cursor/retirements.rs`), and the task holds it until `invalidate_scope`
-  returns. If the store commits the invalidation and never answers, the lane
-  stays blocked after the store recovers. Replaying the same op is idempotent
-  per the store contract, so a bounded attempt age after which the retry
-  abandons the handle and resubmits would recover it. Product decision on the
-  bound (cold review round 2 of the SYNCWRITER chain, 2026-12-07).
-- **A pending backfill-only retirement makes attach queue a change restart.**
-  The classified read answers a refused backfill settle as
-  `PurgeBlocked(error, None)` (`engine/writer/provisional.rs`); attach reads
-  that as a condemned change row and parks a restart, which later retires a
-  valid change cursor and forces a fresh sync. Carrying the blocked lane
-  through the retry would let the folder resume (cold review round 2 of the
-  SYNCWRITER chain, 2026-12-07; the answer pre-dates the chain, not verified
-  as a regression).
+- **A transient store failure on a scoped repair's last attempt strands a
+  cursorless scope.** `re_establish_scope_inner` (`engine/recovery/scoped.rs`)
+  spends its budget on any read failure; when the last attempt follows a
+  committed reset (a selection or lineage restart inside `run_establish`) and
+  its post-reset read fails once, the purge record is discharged and the
+  scope is left with no cursor and no parked wake, even if the store recovers
+  at once. Raised by the SYNCRET2 review; the shape predates it for any
+  final-attempt read failure.
+- **A scope deferred or blocked at attach skips saved-receipt adoption and
+  schema detection.** Attach skips a `PurgeBlocked` or `BackfillDeferred`
+  scope before `adopt_saved` and before its row is classified, so its saved
+  receipts are not adopted in this attachment and an unreadable row there does
+  not trigger the account-wide clear at preflight (`engine/attach.rs`).
+  Splitting change-row inspection and receipt adoption (fenced on the change
+  lane) from generation acquisition (fenced on both) would close it.
+- **A backfill retirement between a classified read and `begin_lineage`
+  fails establishment generically.** The lineage begin's own two-lane gate
+  returns a plain error through `ready_lineage` (`engine/establish.rs`), not
+  a scope-local deferral, so attach can fail and scoped recovery spends an
+  attempt on it.
 
 ## 2. Blocked on a live probe
 
@@ -780,16 +784,6 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **EWS folds `ErrorInternalServerTransientError` into a streaming-named
-  code for every operation** (low). `SoapFaultCode::parse`
-  (`crates/graph/src/ews/mod.rs`) maps it to
-  `ErrorStreamingSubscriptionInvalid`, and the shared `check_response_error`
-  / `check_soap_fault` scans apply to FindFolder, FindItem, GetFolder,
-  GetItem and the writes too, so a transient server error on any of them
-  reaches the account boundary under a variant documented as "the worker
-  reconnects and creates a fresh subscription". The resulting
-  `Server(Unavailable)` is retryable either way; the naming and the
-  classification's evidence are what is wrong. Found by the GRAPHEWS scout.
 - **`reference/sync.md` says `close()` deletes no server-side
   subscriptions** (low, docs). Its reopen-teardown paragraph states that
   `close()` does not delete server-side subscriptions, so a forgotten handle
@@ -797,15 +791,6 @@ Narrow edge cases, audits with no known defect, and design work.
   retires its webhook rows and EWS ids (`reference/graph.md`, "`close()`
   certifies push cleanup"). Whether the sentence is meant generically needs
   rewording at the sync side. Found by the GRAPHEWS scout.
-- **Other crates hold the push lane lease across the terminal yield.**
-  `crates/jmap/src/sync/push.rs`, `crates/google/src/account/push.rs` and
-  `crates/imap/src/account/push.rs` each keep `_lease` from
-  `LaneLease::try_claim` for the whole `stream!` body, so a consumer that
-  keeps an ended session stream while opening its replacement gets "already
-  driven". Graph now runs its sessions through `push::leased_session`, which
-  drops the body and then the lease before yielding the terminal item; the
-  helper could move to bifrost-types and serve all four.
-
 - **`scheduled_sends_list` is served by JMAP only.** The door exists on
   `Account` (default `Unsupported(ScheduledSendsList)`, no capability flag)
   and JMAP walks every Submission owner (`reference/jmap.md`). Still to do:
@@ -858,13 +843,16 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-- **A range continuation does not bind the window on CalDAV and Graph.**
-  JMAP's range cursor hashes the filter, the viewer zone and the planned
-  window; CalDAV's href watermark and Graph's `nextLink` / EWS position do
-  not, so a caller reusing a cursor with a different viewer zone or bounds
-  continues a different walk (CalDAV can skip newly eligible resources, Graph
-  keeps fetching the old interval). Pre-existing for bounds; the viewer zone
-  adds one more input.
+- **Caller page cursors are not bound to the account that minted them on
+  DAV and Graph.** DAV watermark cursors bind collection URL and walk
+  criteria, and Graph link cursors bind origin plus (for REST ranges) calendar
+  and bounds, but neither names the owning account or principal. Two DAV
+  principals can share an absolute collection URL and see different members,
+  so a cursor carried across accounts can skip hrefs; a Graph `/me` nextLink
+  continued under another account's bearer walks that account's mailbox.
+  JMAP binds the account (`bind_account`). Applies to every Graph and DAV
+  paging surface, not ranges alone; needs a stable account identity that
+  survives reopen and is not the credential.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the
@@ -927,6 +915,23 @@ Narrow edge cases, audits with no known defect, and design work.
   engine. The same correct-by-construction pass could replace `subscribe`'s
   separate `control` and `coverage` arguments (now checked to match) with a
   door that derives the ledger from the control.
+
+- **EWS push classifies `ErrorInternalServerTransientError` a second time by
+  raw string.** `TRANSIENT_TRANSLATION_CODES` in
+  `crates/graph/src/account/push/ews.rs` matches the wire code as a string,
+  while `SoapFaultCode::parse` (`crates/graph/src/ews/mod.rs`) now gives it
+  its own variant. Behaviour agrees today; a second classification of one
+  code can drift. Route the push path through the typed code. (EWSFAULT
+  implementer lateral.)
+
+- **Google's range cursor checks only the cursor type.** CalDAV and Graph
+  range continuations now bind their walk (calendar, window, viewer zone)
+  and refuse a cursor minted under other criteria with
+  `invalid_page_cursor`; Google's range cursor does not, so a caller reusing
+  it under another window continues a different walk. Bind it the same way.
+  Also: `reference/types.md` "Paginated results" lists IMAP, JMAP, Graph and
+  Google as refusing a foreign cursor through `invalid_page_cursor`; CalDAV
+  and CardDAV now do too. (RANGEBIND scout L1 and implementer.)
 
 ## Coverage gaps from the October 2026 hunt
 
