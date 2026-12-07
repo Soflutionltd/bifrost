@@ -461,7 +461,9 @@ pub(crate) fn email_to_inventory(email: Email, state: &ServerVersion) -> Invento
         .into_iter()
         .map(|mailbox| MembershipScope::Mailbox(bifrost_types::MailboxId(mailbox.to_string())))
         .collect::<Vec<_>>();
-    let size = u64::try_from(email.size()).ok();
+    // An omitted `size` is unknown, not a zero-byte message: a consumer
+    // comparing fingerprints must not read absence as a size change to 0.
+    let size = email.size();
     let blob_id = email.blob_id().map(|id| BlobId(id.to_string()));
     let thread_id = email.thread_id().map(|id| ThreadId(id.to_string()));
     let message_id = email.message_id().and_then(|ids| ids.first().cloned());
@@ -677,6 +679,24 @@ mod tests {
             entry.memberships,
             vec![MembershipScope::Mailbox(MailboxId(q("inbox")))]
         );
+    }
+
+    /// An omitted `size` keeps the row and projects an unknown size; an
+    /// explicit zero stays zero.
+    #[test]
+    fn an_omitted_email_size_is_unknown_not_zero() {
+        let state = ServerVersion::jmap_state("primary", bifrost_types::ObjectType::Email, "s1");
+        let entry = |size: Option<u64>| {
+            let mut json = serde_json::json!({"id": "M1", "mailboxIds": {"inbox": true}});
+            if let Some(size) = size {
+                json["size"] = size.into();
+            }
+            let email: Email = serde_json::from_value(json).expect("email deserializes");
+            email_to_inventory(email, &state)
+        };
+        assert_eq!(entry(None).fingerprint.size, None);
+        assert_eq!(entry(Some(0)).fingerprint.size, Some(0));
+        assert_eq!(entry(Some(10)).fingerprint.size, Some(10));
     }
 
     /// An object the server returned without a usable `id` is not an

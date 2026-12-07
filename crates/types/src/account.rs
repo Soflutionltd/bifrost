@@ -1218,7 +1218,12 @@ pub trait Account: Send + Sync {
     /// is the [`crate::SubmissionRef::Scheduled`] handle `send_message`
     /// returned. Returns `Unsupported(CancelScheduledSend)` where the
     /// provider has no scheduled-send model, and `NotFound` /
-    /// `ConcurrencyConflict` where the send already left the queue.
+    /// `ConcurrencyConflict` where the send already left the queue. A
+    /// provider that tells a vanished schedule apart from one it still holds
+    /// but can no longer withdraw (JMAP `cannotUnsend`) reports the latter as
+    /// a terminal `Request(PreconditionFailed)`: the server refused the
+    /// withdrawal, which is "too late to cancel", not a promise that the
+    /// message was delivered.
     ///
     /// Not gated by `capabilities().pim_methods.scheduled_send`, which
     /// describes scheduling new sends: a handle is answered by the account

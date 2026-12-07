@@ -1337,6 +1337,45 @@ pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
     .expect("valid account error classification")
 }
 
+/// The per-id answer to an `undoStatus: canceled` update of one scheduled
+/// submission, on `cancel_scheduled_send` and the cancel leg of
+/// `reschedule_send`, scoped to that submission.
+///
+/// The two refusals a user reads differently stay apart. A `notFound` is a
+/// schedule the server no longer holds: `NotFound(Message)` with `Local`
+/// evidence, as [`reschedule_not_found`] reports it, because a gone
+/// submission says nothing about its Email. A `cannotUnsend` is a schedule
+/// the server holds but can no longer withdraw, typically one already
+/// released: `Request(PreconditionFailed)`, terminal, since repeating the
+/// cancel cannot help; an enterprise user is told it is too late to cancel,
+/// not that the message vanished. Both keep the acknowledged attempt and
+/// the server's code. Whole-request failures never come here: an HTTP 404
+/// from an endpoint is no statement about the submission.
+pub(super) fn withdraw_answer_error(
+    operation: AccountOperation,
+    scope: ErrorScope,
+) -> impl Fn(crate::Error) -> AccountError + Send + 'static {
+    move |error| match &error {
+        crate::Error::Set(set) if set.error_type() == &SetErrorType::NotFound => {
+            AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
+                what: ResourceKind::Message,
+                id: scope.object_id().map(ToOwned::to_owned),
+                evidence: AbsenceEvidence::Local,
+            }))
+            .push_cause(Cause::Attempt(AttemptCause::new(
+                TransmissionState::Acknowledged,
+            )))
+            .push_cause(Cause::Wire(WireCause::Jmap(JmapMethod::NotFound)))
+            .scope(scope.clone())
+            .context(ERROR_CONTEXT)
+            .operation(operation)
+            .try_build()
+            .expect("valid account error classification")
+        }
+        _ => scoped_answer_error(operation, scope.clone())(error),
+    }
+}
+
 /// Classify persisted change state before constructing a changes stream.
 pub(super) fn change_cursor_error(
     error: super::state::JmapCursorError,
@@ -2342,6 +2381,29 @@ pub(crate) fn created_id_unusable(
     )))
     .try_build()
     .expect("valid missing created id classification")
+}
+
+/// A send whose Email create answer and acknowledged submission name
+/// different Emails, or whose submission names an Email the server refused
+/// to create: neither id can be trusted as the submitted message.
+pub(crate) fn submitted_email_contradicted(operation: AccountOperation) -> AccountError {
+    build(
+        PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::ContractViolation,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Jmap,
+                detail: Some(DiagnosticText::support_only(
+                    "JMAP EmailSubmission/set named an Email the Email create did not answer",
+                )),
+            },
+        },
+        &JmapErrorContext::new(operation),
+    )
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::Acknowledged,
+    )))
+    .try_build()
+    .expect("valid contradicted submitted email classification")
 }
 
 /// The usable server id of a create result, or [`created_id_unusable`].

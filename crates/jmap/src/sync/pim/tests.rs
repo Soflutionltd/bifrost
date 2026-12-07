@@ -2215,6 +2215,19 @@ fn rebase_foreign_requalifies_message_memberships_and_blob_ids() {
 }
 
 #[test]
+fn attachment_without_a_size_keeps_the_blob_and_reports_it_unknown() {
+    let part: EmailBodyPart =
+        serde_json::from_value(serde_json::json!({"blobId": "blob-1", "type": "image/png"}))
+            .expect("attachment body part deserializes");
+    let attachment = attachment_from_part(&part).expect("blob-backed attachment");
+    assert_eq!(attachment.size, None);
+    assert!(matches!(
+        attachment.source,
+        AttachmentSource::Blob(BlobHandle { size: None, .. })
+    ));
+}
+
+#[test]
 fn attachment_from_part_fills_cid_and_disposition() {
     let part: EmailBodyPart = serde_json::from_value(serde_json::json!({
         "blobId": "blob-1",
@@ -3188,6 +3201,12 @@ struct SendTransport {
     fail_cancel: bool,
     /// Answer a submission update with neither `updated` nor `notUpdated`.
     omit_cancel: bool,
+    /// The SetError type a `fail_cancel` refusal carries.
+    cancel_error: &'static str,
+    /// The `emailId` a created submission echoes back, if any.
+    submission_echo: Option<&'static str>,
+    /// The ids an `EmailSubmission/query` matches.
+    submission_query_ids: Vec<&'static str>,
     fail_probe_after_submission: bool,
     missing_email: bool,
     draft_keywords: Option<serde_json::Value>,
@@ -3243,6 +3262,9 @@ impl SendTransport {
             fail_submission,
             fail_cancel,
             omit_cancel: false,
+            cancel_error: "cannotUnsend",
+            submission_echo: None,
+            submission_query_ids: Vec::new(),
             fail_probe_after_submission,
             missing_email,
             draft_keywords: Some(serde_json::json!({"$DrAfT": true})),
@@ -3413,7 +3435,7 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     "queryState": "submission-query",
                     "canCalculateChanges": false,
                     "position": 0,
-                    "ids": []
+                    "ids": self.submission_query_ids
                 }),
                 "EmailSubmission/get" => {
                     let (list, not_found) = self.submission_get.clone().unwrap_or_else(|| {
@@ -3637,7 +3659,7 @@ impl crate::test_wire::ServerDouble for SendTransport {
                             result["notUpdated"] = Self::keyed(
                                 id,
                                 serde_json::json!({
-                                    "type": "cannotUnsend",
+                                    "type": self.cancel_error,
                                     "description": "already released"
                                 }),
                             );
@@ -3656,14 +3678,16 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                 }),
                             );
                         } else {
-                            result["created"] = Self::keyed(
-                                id,
+                            let mut created =
                                 if self.submission_reply == Some("missing_submission_id") {
                                     serde_json::json!({})
                                 } else {
                                     serde_json::json!({"id": "new-submission"})
-                                },
-                            );
+                                };
+                            if let Some(echo) = self.submission_echo {
+                                created["emailId"] = serde_json::json!(echo);
+                            }
+                            result["created"] = Self::keyed(id, created);
                         }
                     }
                     result
@@ -4370,6 +4394,7 @@ async fn scheduled_draft_returns_the_existing_drafts_submission_handle() {
         transport.method_sequence(),
         [
             "Email/get",
+            "EmailSubmission/query",
             "Identity/get",
             "Mailbox/get",
             "EmailSubmission/set"
@@ -4452,6 +4477,7 @@ async fn submission_regression_immediate_draft_uses_identity_and_implicit_state(
         transport.method_sequence(),
         vec![
             "Email/get",
+            "EmailSubmission/query",
             "Identity/get",
             "Mailbox/get",
             "EmailSubmission/set"
@@ -4461,18 +4487,18 @@ async fn submission_regression_immediate_draft_uses_identity_and_implicit_state(
 
 #[tokio::test]
 async fn submission_regression_draft_preflight_refuses_stale_or_missing_email() {
-    use bifrost_types::{AccountErrorKind, RequestErrorKind, ResourceKind};
+    use bifrost_types::{AccountErrorKind, ResourceKind};
 
     for (missing, keywords, expected) in [
         (
             false,
             Some(serde_json::json!({"$seen": true})),
-            AccountErrorKind::Request(RequestErrorKind::Malformed),
+            AccountErrorKind::Unsupported(AccountOperation::DraftSend),
         ),
         (
             false,
             None,
-            AccountErrorKind::Request(RequestErrorKind::Malformed),
+            AccountErrorKind::Unsupported(AccountOperation::DraftSend),
         ),
         (
             true,
@@ -5242,6 +5268,7 @@ async fn draft_send_keeps_success_when_the_post_send_state_probe_fails() {
         transport.method_sequence(),
         vec![
             "Email/get",
+            "EmailSubmission/query",
             "Identity/get",
             "Mailbox/get",
             "EmailSubmission/set",
@@ -5439,6 +5466,175 @@ async fn acknowledged_send_with_an_email_create_missing_its_id_is_partial() {
     assert!(transport.calls("Email/set")[0].get("destroy").is_none());
     assert!(
         matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.reason == bifrost_types::ReconcileReason::PartialCommit && a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget, bifrost_types::ReconcileAction::DedupeByClientId, bifrost_types::ReconcileAction::ObserveOnly])
+    );
+}
+
+/// A scheduled send whose Email create named no id but whose submission
+/// did is a queued send with its handle, not a partial error. Without an id
+/// the implicit filing cannot be attributed: a method that answered is an
+/// unconfirmed Sent copy, a method-level refusal proves nothing was filed,
+/// and no staging Email can be named.
+#[tokio::test]
+async fn a_scheduled_send_missing_its_email_id_keeps_its_handle() {
+    for (implicit_answer, filed_refused) in [("applied", false), ("method", true)] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_reply = Some("missing_email_id");
+        transport.implicit_email_state = Some("email-after-send");
+        transport.implicit_answer = implicit_answer;
+        let states = send_state_map();
+        state_cache::set(&states, "primary", "email-state-before-create".into()).await;
+        let mut request = basic_send_request();
+        request.scheduled =
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
+        let receipt = send_message(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                Arc::clone(&states),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            usize::MAX,
+            None,
+            request,
+        )
+        .await
+        .expect("a schedule with a known handle is a queued send");
+        assert_eq!(
+            receipt.id,
+            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(pq(
+                "new-submission"
+            )))
+        );
+        assert!(receipt.staging.is_none(), "{receipt:?}");
+        if filed_refused {
+            assert!(
+                matches!(receipt.sent_copy, bifrost_types::SentCopy::NotFiled { .. }),
+                "{receipt:?}"
+            );
+        } else {
+            assert!(
+                matches!(receipt.sent_copy, bifrost_types::SentCopy::Uncertain { .. }),
+                "{receipt:?}"
+            );
+            // The unattributed implicit transition is still observed.
+            assert_eq!(
+                state_cache::guard(&states, "primary").await.as_deref(),
+                Some("email-after-send")
+            );
+        }
+    }
+}
+
+/// A submission that echoes the `emailId` it submitted identifies the
+/// Email when the create answer named none, so the send reports as usual.
+#[tokio::test]
+async fn a_submission_echoing_its_email_id_identifies_the_sent_email() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_reply = Some("missing_email_id");
+    transport.submission_echo = Some("email-created");
+    let receipt = send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        0,
+        None,
+        basic_send_request(),
+    )
+    .await
+    .expect("the echoed id identifies the sent Email");
+    assert_eq!(receipt.id, message_ref("email-created"));
+}
+
+/// An Email create and a submission naming different Emails identify
+/// neither: the send reports the acknowledged contradiction rather than
+/// hand back an Email target nobody can vouch for.
+#[tokio::test]
+async fn a_submission_naming_another_email_is_a_contradiction() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_echo = Some("email-elsewhere");
+    let error = send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        0,
+        None,
+        basic_send_request(),
+    )
+    .await
+    .expect_err("two Email ids for one send");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Protocol(
+            bifrost_types::ProtocolErrorKind::ContractViolation
+        )
+    );
+    assert!(error.recovery().requires_reconciliation(), "{error:?}");
+}
+
+/// A cancel the server refuses per id names the submission either way, and
+/// keeps a vanished schedule apart from one it can no longer withdraw.
+#[tokio::test]
+async fn a_refused_cancel_tells_a_gone_schedule_from_a_released_one() {
+    use bifrost_types::{AccountErrorKind, RequestErrorKind, ResourceKind};
+    for (code, expected) in [
+        (
+            "notFound",
+            AccountErrorKind::NotFound(ResourceKind::Message),
+        ),
+        (
+            "cannotUnsend",
+            AccountErrorKind::Request(RequestErrorKind::PreconditionFailed),
+        ),
+    ] {
+        let mut transport = SendTransport::new(false, true, false, false);
+        transport.cancel_error = code;
+        let error = cancel_scheduled_send(
+            (crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            ))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            bifrost_types::ScheduledSendHandle(pq("old-submission")),
+        )
+        .await
+        .expect_err("the cancel was refused");
+        assert_eq!(error.kind(), &expected, "{code}: {error:?}");
+        assert_eq!(
+            error.scope(),
+            Some(&ErrorScope::Submission {
+                id: ObjectId(pq("old-submission"))
+            }),
+            "{code}"
+        );
+        assert!(!error.recovery().requires_reconciliation(), "{code}");
+    }
+}
+
+/// A draft a pending or final submission already names is not sent again,
+/// even while a failed Sent move left `$draft` on it.
+#[tokio::test]
+async fn draft_send_refuses_a_draft_already_submitted() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_query_ids = vec!["old-submission"];
+    let error = draft_send(
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle(pq("email-old")),
+        None,
+        None,
+        0,
+    )
+    .await
+    .expect_err("a submitted draft is not sent twice");
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::DraftSend)
+    );
+    assert_eq!(
+        transport.method_sequence(),
+        ["Email/get", "EmailSubmission/query"]
     );
 }
 

@@ -271,16 +271,21 @@ fn email_leg(answer: Result<Email, crate::Error>) -> EmailLeg {
             .id()
             .filter(|id| !id.as_str().is_empty())
             .map_or(EmailLeg::Unidentified, |id| EmailLeg::Created(id.clone())),
-        Err(error @ crate::Error::Set(_)) => EmailLeg::NotCreated(Some(error)),
-        Err(crate::Error::Method(e))
-            if !matches!(
-                e.error_type(),
-                crate::core::error::MethodErrorType::ServerPartialFail
-            ) =>
-        {
-            EmailLeg::NotCreated(Some(crate::Error::Method(e)))
-        }
+        Err(error) if proves_not_created(&error) => EmailLeg::NotCreated(Some(error)),
         Err(error) => EmailLeg::Uncertain(error),
+    }
+}
+
+/// A per-item `Set` refusal, or a method-level error other than
+/// `serverPartialFail`, which RFC 8620 s3.6.2 guarantees made no change.
+fn proves_not_created(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::Set(_) => true,
+        crate::Error::Method(e) => !matches!(
+            e.error_type(),
+            crate::core::error::MethodErrorType::ServerPartialFail
+        ),
+        _ => false,
     }
 }
 
@@ -445,21 +450,7 @@ fn take_implicit_email_set(
 ) -> (Option<EmailStateTransition>, ImplicitOutcome) {
     let mut result = match response.get_method::<EmailSet>(handle) {
         Ok(result) => result,
-        Err(error) => {
-            let refused = matches!(
-                &error,
-                crate::Error::Method(e) if !matches!(
-                    e.error_type(),
-                    crate::core::error::MethodErrorType::ServerPartialFail
-                )
-            );
-            let outcome = if refused {
-                ImplicitOutcome::Refused(error)
-            } else {
-                ImplicitOutcome::Unknown(error)
-            };
-            return (None, outcome);
-        }
+        Err(error) => return (None, implicit_method_failure(error)),
     };
     let state = state_cache::set_transition(result.old_state(), result.new_state());
     let answer = match on_success {
@@ -479,6 +470,64 @@ fn take_implicit_email_set(
         Err(error) => ImplicitOutcome::Refused(error),
     };
     (state, outcome)
+}
+
+/// The implicit `Email/set` failed as a whole method: a method-level error
+/// other than `serverPartialFail` proves no change (RFC 8620 s3.6.2);
+/// anything else proves nothing.
+fn implicit_method_failure(error: crate::Error) -> ImplicitOutcome {
+    if proves_not_created(&error) {
+        ImplicitOutcome::Refused(error)
+    } else {
+        ImplicitOutcome::Unknown(error)
+    }
+}
+
+/// [`take_implicit_email_set`] for a send whose submitted Email has no
+/// usable id. The transition is still observed, so the cache does not
+/// miss the server's own write; a method-level refusal still proves nothing
+/// was filed, but a per-item answer cannot be attributed, so a method that
+/// answered is an unknown outcome.
+fn take_unattributed_implicit(
+    response: &mut crate::core::response::Response,
+    handle: &crate::core::request::CallHandle<EmailSubmissionSet>,
+) -> (Option<EmailStateTransition>, ImplicitOutcome) {
+    match response.get_method::<EmailSet>(handle) {
+        Ok(result) => (
+            state_cache::set_transition(result.old_state(), result.new_state()),
+            ImplicitOutcome::Unknown(crate::Error::IdUnanswered {
+                id: "the submitted Email, whose id is unknown".to_owned(),
+                context: result.answer_context,
+            }),
+        ),
+        Err(error) => (None, implicit_method_failure(error)),
+    }
+}
+
+/// The Email an acknowledged submission submitted. The Email create's own
+/// answer wins; when it named no usable id or proved nothing, the
+/// submission's echoed `emailId` (same account, native) identifies it. A
+/// refused create beside a submission naming an Email, or two ids that
+/// disagree, is a contradiction and identifies nothing: a consumer must not
+/// be handed an Email target nobody can vouch for.
+fn submitted_email_id(
+    created: Result<EmailId, AccountError>,
+    create_refused: bool,
+    submission: &crate::email_submission::EmailSubmission,
+    op: AccountOperation,
+) -> Result<EmailId, AccountError> {
+    let echo = submission.email_id().filter(|id| !id.as_str().is_empty());
+    match (created, echo) {
+        (Ok(id), Some(echo)) if id.as_str() != echo.as_str() => {
+            Err(crate::sync::error::submitted_email_contradicted(op))
+        }
+        (Ok(id), _) => Ok(id),
+        (Err(_), Some(_)) if create_refused => {
+            Err(crate::sync::error::submitted_email_contradicted(op))
+        }
+        (Err(_), Some(echo)) => Ok(EmailId::new(echo.as_str())),
+        (Err(error), None) => Err(error),
+    }
 }
 
 /// The receipt id of an immediate JMAP send: the submitted Email, unless the
@@ -868,16 +917,28 @@ pub(crate) fn send_message(
             }
         };
 
-        let (email_result, _created_state) = match email_result {
-            Ok((mut result, state)) => (
-                result
-                    .created(&email_create_id)
-                    .map_err(answer_error(AccountOperation::Send))
-                    .and_then(|email| require_created_email_id(&email, AccountOperation::Send)),
-                state,
-            ),
-            Err(error) => (Err(to_acct_err(AccountOperation::Send)(error)), None),
+        let (email_result, create_refused) = match email_result {
+            Ok((mut result, _)) => match result.created(&email_create_id) {
+                Ok(email) => (
+                    require_created_email_id(&email, AccountOperation::Send),
+                    false,
+                ),
+                Err(error) => {
+                    let refused = proves_not_created(&error);
+                    (Err(answer_error(AccountOperation::Send)(error)), refused)
+                }
+            },
+            Err(error) => {
+                let refused = proves_not_created(&error);
+                (Err(to_acct_err(AccountOperation::Send)(error)), refused)
+            }
         };
+        let email_result = submitted_email_id(
+            email_result,
+            create_refused,
+            &submission,
+            AccountOperation::Send,
+        );
         // RFC 8621 appends the implicit Email/set result under the
         // submission call id. Its state follows the initial Email create,
         // and is observed as a separate oldState -> newState transition.
@@ -885,30 +946,49 @@ pub(crate) fn send_message(
         // Its per-item answer for the created Email decides the Sent copy.
         let (implicit_email_state, implicit) = match email_result.as_ref() {
             Ok(email_id) => {
-                let (state, outcome) = take_implicit_email_set(
-                    &mut response,
-                    &submission_handle,
-                    email_id,
-                    on_success,
-                );
-                (state, Some(outcome))
+                take_implicit_email_set(&mut response, &submission_handle, email_id, on_success)
             }
-            Err(_) => (
-                response
-                    .get_method::<EmailSet>(&submission_handle)
-                    .ok()
-                    .and_then(|result| {
-                        state_cache::set_transition(result.old_state(), result.new_state())
-                    }),
-                None,
-            ),
+            Err(_) => take_unattributed_implicit(&mut response, &submission_handle),
         };
         email_states.observe_set(implicit_email_state).await;
 
-        let email_id = email_result.map_err(|error| {
-            let public_submission = submission.id().map(|id| public(id.as_str()));
-            acknowledged_send_error(error, None, public_submission.as_deref())
-        })?;
+        let email_id = match email_result {
+            Ok(email_id) => email_id,
+            // A scheduled send whose submission id is known is a queued
+            // send with a handle, whatever became of the Email id: an
+            // enterprise user expects to see it scheduled and to be able to
+            // cancel it, not a failure inviting a duplicate. Its Sent copy
+            // is what the implicit `Email/set` proves without an id to
+            // attribute its answer to, and no staging Email can be named.
+            Err(_)
+                if scheduled.is_some()
+                    && require_created_submission_id(&submission, AccountOperation::Send)
+                        .is_ok() =>
+            {
+                // With a usable submission id `scheduled_ref` is the handle
+                // and never reads the Email argument.
+                let id = scheduled_ref(
+                    &submission,
+                    &ObjectId(String::new()),
+                    public,
+                    AccountOperation::Send,
+                );
+                // The placeholder id is never reported: an unattributed
+                // outcome is never `Applied`, so no `Filed` names it, and
+                // the staging record that would is dropped.
+                let (sent_copy, _) =
+                    implicit_sent_copy(implicit, on_success, ObjectId(String::new()), true);
+                return Ok(receipt(id, sent_copy, None));
+            }
+            Err(error) => {
+                let public_submission = submission.id().map(|id| public(id.as_str()));
+                return Err(acknowledged_send_error(
+                    error,
+                    None,
+                    public_submission.as_deref(),
+                ));
+            }
+        };
         let public_email_id = EmailId::new(public(email_id.as_str()));
         let public_object = ObjectId(public_email_id.as_str().to_owned());
 
@@ -918,14 +998,10 @@ pub(crate) fn send_message(
         let id = if scheduled.is_some() {
             scheduled_ref(&submission, &public_object, public, AccountOperation::Send)
         } else {
-            submitted_email_ref(implicit.as_ref(), on_success, &public_object)
+            submitted_email_ref(Some(&implicit), on_success, &public_object)
         };
-        let (sent_copy, staging) = implicit_sent_copy(
-            implicit.expect("the implicit outcome is read whenever the email id is"),
-            on_success,
-            public_object,
-            scheduled.is_some(),
-        );
+        let (sent_copy, staging) =
+            implicit_sent_copy(implicit, on_success, public_object, scheduled.is_some());
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1114,37 +1190,35 @@ pub(crate) fn send_raw_message(
                 ));
             }
         };
-        let (email_result, _imported_state) = match email_result {
-            Ok((mut result, state)) => (
-                result
-                    .created(&import_create_id)
-                    .map_err(answer_error(AccountOperation::Send))
-                    .and_then(|email| require_created_email_id(&email, AccountOperation::Send)),
-                state,
-            ),
-            Err(error) => (Err(to_acct_err(AccountOperation::Send)(error)), None),
+        let (email_result, import_refused) = match email_result {
+            Ok((mut result, _)) => match result.created(&import_create_id) {
+                Ok(email) => (
+                    require_created_email_id(&email, AccountOperation::Send),
+                    false,
+                ),
+                Err(error) => {
+                    let refused = proves_not_created(&error);
+                    (Err(answer_error(AccountOperation::Send)(error)), refused)
+                }
+            },
+            Err(error) => {
+                let refused = proves_not_created(&error);
+                (Err(to_acct_err(AccountOperation::Send)(error)), refused)
+            }
         };
+        let email_result = submitted_email_id(
+            email_result,
+            import_refused,
+            &submission,
+            AccountOperation::Send,
+        );
         // The implicit Email/set's state follows the import; its per-item
         // answer for the imported Email decides the Sent copy.
         let (implicit_email_state, implicit) = match email_result.as_ref() {
             Ok(email_id) => {
-                let (state, outcome) = take_implicit_email_set(
-                    &mut response,
-                    &submission_handle,
-                    email_id,
-                    on_success,
-                );
-                (state, Some(outcome))
+                take_implicit_email_set(&mut response, &submission_handle, email_id, on_success)
             }
-            Err(_) => (
-                response
-                    .get_method::<EmailSet>(&submission_handle)
-                    .ok()
-                    .and_then(|result| {
-                        state_cache::set_transition(result.old_state(), result.new_state())
-                    }),
-                None,
-            ),
+            Err(_) => take_unattributed_implicit(&mut response, &submission_handle),
         };
         email_states.observe_set(implicit_email_state).await;
         let email_id = email_result.map_err(|error| {
@@ -1152,13 +1226,8 @@ pub(crate) fn send_raw_message(
             acknowledged_send_error(error, None, public_submission.as_deref())
         })?;
         let email = ObjectId(mail.public_id(email_id.as_str()));
-        let id = submitted_email_ref(implicit.as_ref(), on_success, &email);
-        let (sent_copy, staging) = implicit_sent_copy(
-            implicit.expect("the implicit outcome is read whenever the email id is"),
-            on_success,
-            email,
-            false,
-        );
+        let id = submitted_email_ref(Some(&implicit), on_success, &email);
+        let (sent_copy, staging) = implicit_sent_copy(implicit, on_success, email, false);
         // deliveryStatus is asynchronous delivery evidence, not the SMTP
         // acceptance transcript for this submission. Even delivered=no can
         // describe a later bounce after acceptance. An Outlook user must not
@@ -1275,13 +1344,16 @@ pub(crate) fn draft_send(
         )
         .map_err(read_error)?;
         // Sending preserves the Email id. An Outlook user expects a stale
-        // draft handle to refuse after filing clears $draft.
-        if !draft.keywords().contains(&DRAFT_KEYWORD) {
-            return Err(invalid_draft_send_input(
-                scope.clone(),
-                "The message is no longer a draft.",
-            ));
-        }
+        // draft handle to refuse after filing clears $draft, and a handle to
+        // a message already scheduled or sent never to send it again: a
+        // failed Sent move leaves $draft set on a submitted Email, so the
+        // same eligibility check `draft_update` and `draft_discard` run also
+        // looks for a pending or final submission naming it. Limits: a send
+        // racing this one between the query and the submission is not seen,
+        // and a server that purged a `final` submission hides the earlier
+        // send.
+        super::draft_update::check_editable(&mail, &draft, &draft_id, Some(&submission), op)
+            .await?;
         let from = draft
             .from()
             .and_then(|addresses| match addresses {
@@ -1506,10 +1578,17 @@ pub(crate) fn cancel_scheduled_send(
         let mut set_response = response
             .get(&handle_ref)
             .map_err(to_acct_err(AccountOperation::CancelScheduledSend))?;
+        // A correlated `updated` is success, an already-canceled submission
+        // the server accepts as a no-op included. A per-id refusal names the
+        // submission: gone (`notFound`) or too late (`cannotUnsend`).
+        let scope = ErrorScope::Submission {
+            id: ObjectId(handle.0.clone()),
+        };
         set_response
             .updated(&submission_id)
-            .map_err(crate::sync::error::answer_error(
+            .map_err(crate::sync::error::withdraw_answer_error(
                 AccountOperation::CancelScheduledSend,
+                scope,
             ))?;
         Ok(())
     })
@@ -1612,9 +1691,18 @@ pub(crate) fn reschedule_send(
                 }
                 Err(error) => return Err(cancel_error(error)),
             };
+            // A per-id refusal proves the cancel did not land and nothing
+            // was replaced; it is classified as the cancel door classifies
+            // it. Anything else keeps the leg's uncertain-cancel record.
             cancel_response
                 .updated(&submission_id)
-                .map_err(cancel_error)?;
+                .map_err(|error| match error {
+                    error @ crate::Error::Set(_) => crate::sync::error::withdraw_answer_error(
+                        AccountOperation::RescheduleSend,
+                        submission_scope.clone(),
+                    )(error),
+                    error => cancel_error(error),
+                })?;
             break (
                 preflight.identity_id,
                 preflight.email_id,

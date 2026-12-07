@@ -63,7 +63,7 @@ pub(crate) struct Email {
 
     #[serde(rename = "size")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) size: Option<usize>,
+    pub(super) size: Option<u64>,
 
     #[serde(rename = "receivedAt")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,7 +326,7 @@ pub(crate) struct EmailBodyPart {
 
     #[serde(rename = "size")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) size: Option<usize>,
+    pub(super) size: Option<u64>,
 
     #[serde(rename = "headers")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1021,7 +1021,7 @@ pub(crate) struct TestEmail {
     pub(crate) keywords: Option<BTreeMap<String, bool>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) size: Option<usize>,
+    pub(crate) size: Option<u64>,
 
     #[serde(rename = "receivedAt")]
     #[serde(skip_serializing_if = "Option::is_none")]

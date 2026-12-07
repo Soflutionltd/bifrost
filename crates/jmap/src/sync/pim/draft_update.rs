@@ -187,8 +187,10 @@ fn refused(
 
 /// Whether a stored Email may still be acted on as a draft: it carries
 /// `$draft`, and (where the account serves Submission) no pending or final
-/// submission names it. Shared by `draft_update` and `draft_discard`, so a
-/// handle one door refuses the other refuses too.
+/// submission names it. Shared by `draft_update`, `draft_discard` and
+/// `draft_send`, so a handle one door refuses the others refuse too: an
+/// enterprise user must never edit, discard or send again a message that
+/// is scheduled or already went out.
 pub(super) async fn check_editable(
     mail: &MailAccount,
     email: &Email,
@@ -199,9 +201,15 @@ pub(super) async fn check_editable(
     let refused =
         |reason, message| unsupported_error(op, Some(message_scope(mail, id)), reason, message);
     if !email.keywords().contains(&DRAFT_KEYWORD) {
+        // An omitted `keywords` property fails closed too, but claims no
+        // state the response did not establish.
         return Err(refused(
             UnsupportedReason::RequestShape,
-            "the message is no longer a draft",
+            if email.has_keywords() {
+                "the message is no longer a draft"
+            } else {
+                "the server did not confirm the message is still a draft"
+            },
         ));
     }
     let Some(submission) = submission else {
@@ -223,7 +231,15 @@ pub(super) async fn check_editable(
                 .limit(1),
         )
         .await
-        .map_err(to_acct_err(op))?;
+        // A read before any write: retrying it cannot send or save anything,
+        // whatever the door's own operation says.
+        .map_err(|error| {
+            to_acct_err(op)(error)
+                .into_builder()
+                .idempotency_override(true)
+                .try_build()
+                .expect("valid draft eligibility read error")
+        })?;
     if pending.ids().is_empty() {
         Ok(())
     } else {

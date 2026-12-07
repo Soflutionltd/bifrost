@@ -391,7 +391,7 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
             .iter()
             .filter_map(attachment_from_part)
             .collect(),
-        size_bytes: u64::try_from(email.size()).ok(),
+        size_bytes: email.size(),
         in_reply_to: email.in_reply_to().and_then(|ids| ids.first().cloned()),
         references: email.references().map(<[_]>::to_vec).unwrap_or_default(),
         incomplete: false,
@@ -416,7 +416,7 @@ fn collect_body_values(parts: Option<&[EmailBodyPart]>, email: &Email) -> Option
 
 pub(super) fn attachment_from_part(part: &EmailBodyPart) -> Option<MessageAttachment> {
     let id = part.blob_id()?.to_string();
-    let size = u64::try_from(part.size()).ok();
+    let size = part.size();
     let content_type = part.content_type().map(ToString::to_string);
     Some(MessageAttachment {
         filename: part.name().map(str::to_string),

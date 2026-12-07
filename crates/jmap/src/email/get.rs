@@ -49,8 +49,10 @@ impl Email {
             .unwrap_or_default()
     }
 
-    pub(crate) fn size(&self) -> usize {
-        self.size.unwrap_or(0)
+    /// The `size` property, `None` when the server omitted it: an absent
+    /// size is unknown, never a zero-byte message.
+    pub(crate) fn size(&self) -> Option<u64> {
+        self.size
     }
 
     pub(crate) fn received_at(&self) -> Option<i64> {
@@ -190,8 +192,9 @@ impl EmailBodyPart {
         self.blob_id.as_ref()
     }
 
-    pub(crate) fn size(&self) -> usize {
-        *self.size.as_ref().unwrap_or(&0)
+    /// The part's `size`, `None` when omitted (unknown, not empty).
+    pub(crate) fn size(&self) -> Option<u64> {
+        self.size
     }
 
     pub(crate) fn headers(&self) -> Option<&[EmailHeader]> {

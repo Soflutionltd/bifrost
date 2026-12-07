@@ -143,7 +143,7 @@ mod email_object_decode {
         .expect("email decodes");
 
         assert_eq!(email.id().map(crate::core::id::Id::as_str), Some("e1"));
-        assert_eq!(email.size(), 1234);
+        assert_eq!(email.size(), Some(1234));
         assert!(email.has_attachment());
         // `mailboxIds` / `keywords` getters filter on the boolean value,
         // so an explicit `false` membership is not reported.

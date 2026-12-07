@@ -1106,8 +1106,17 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             "bcc": [{"email": "bcc@example.test"}]
         }]}),
     );
+    // A send proves the handle names no pending or final submission first,
+    // as a discard does.
+    let unsubmitted = ok(
+        "EmailSubmission/query",
+        PRIMARY,
+        json!({"queryState": "q1", "canCalculateChanges": false, "position": 0,
+            "ids": []}),
+    );
     wire.arm(vec![
         draft.clone(),
+        unsubmitted.clone(),
         ok(
             "Identity/get",
             PRIMARY,
@@ -1131,6 +1140,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
 
     wire.arm(vec![
         draft,
+        unsubmitted,
         ok(
             "Identity/get",
             PRIMARY,
