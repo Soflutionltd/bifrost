@@ -1145,11 +1145,15 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
 ///
 /// The exceptions are an explicit instant its zone cannot carry (the second
 /// pass of a fall-back hour) and a rule not proven to expand alike once its
-/// zoneless offset start is written in UTC: the request is valid, the
-/// representation is not, so each is a data-representation refusal rather
-/// than a client bug.
+/// zoneless offset start is written in UTC, and a bound the event's own
+/// VTIMEZONE cannot be checked against or reads as another instant: the
+/// request is valid, the representation is not, so each is a
+/// data-representation refusal rather than a client bug.
 fn write_error(operation: AccountOperation, error: WriteError) -> AccountError {
-    if error.reason == crate::ical::REPEATED_HOUR || error.reason == crate::ical::RULE_OFF_CLOCK {
+    if error.reason == crate::ical::REPEATED_HOUR
+        || error.reason == crate::ical::RULE_OFF_CLOCK
+        || error.reason == crate::ical::ZONE_DEFINITION
+    {
         return unsupported_error(operation)
             .into_builder()
             .unsupported_reason(bifrost_types::UnsupportedReason::DataRepresentation)

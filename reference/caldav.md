@@ -463,18 +463,40 @@ its scope and action.
   (`an_echoed_end_keeps_the_stored_duration`); an explicit end change removes
   DURATION before emitting DTEND. An end whose instant is the later pass of a
   repeated hour (attached or explicit) has no DTEND under its TZID, since a
-  repeated wall clock resolves to its earlier pass, so the writer (create,
-  patch and reply alike) emits it as an exact positive `DURATION` from the
+  repeated wall clock resolves to its earlier pass, so the writer (create
+  and patch alike) emits it as an exact positive `DURATION` from the
   instant the written DTSTART resolves to; with a start whose instant is not
   known here (floating, unknown zone) it stays refused as a repeated hour
-  (`a_second_pass_end_is_written_as_an_exact_duration`). Ordering: two wall
-  clocks under the same TZID are ordered by wall clock on a patch, as the server reads
-  them through the resource's VTIMEZONE (a pair across a spring-forward gap the
-  resource's zone lacks stays valid), unless one carries the second pass; any
-  other pair is ordered by instant, so an explicit-instant start pairs with a
-  zoned end. A stored DURATION retained under a moved start is not ordered
-  against the stale projected end, while a start turned into a date is (an
-  hour DURATION under a DATE start is no valid end). A resource with no VEVENT
+  (`a_second_pass_end_is_written_as_an_exact_duration`). Ordering is checked
+  on the body written, as the server reads it (`check_written_bounds`, create
+  and patch alike): each bound through the body's own VTIMEZONE of that exact
+  TZID spelling when it carries one with observances (`ical/vtimezone.rs`
+  evaluates discrete onsets and the yearly `BYMONTH` / `BYDAY` /
+  `BYMONTHDAY` / `BYSETPOS` rules clients write), through the tz database
+  when it carries none or a bare one and the zone is known, `Z` and a legacy
+  numeric offset as their instants. Two instants, two dates, or two wall
+  clocks under the same label (floating, or one TZID nobody defines) are
+  compared; any other mix is refused as unordered. So a patch on a resource
+  bifrost created refuses Oslo 02:45 -> 03:15 on the spring-forward day (the
+  definition reads 02:45 as 03:45) and saves the reverse, while under a
+  resource definition without that gap the first is a valid half hour
+  (`a_patch_orders_by_the_resource_definition`). A definition with an
+  observance form outside that set cannot order anything: a patch that
+  writes a bound under it is refused `Unsupported` (`DataRepresentation`),
+  and one that writes no bound is not checked. A bound written from an
+  explicit instant under a TZID must read back as that instant through the
+  body's definition (the writer encodes through the tz database), and a
+  second-pass `DURATION` must land on the asked instant from the start as
+  read; otherwise the write is refused the same way. A timed `DTEND` naming
+  the same time as `DTSTART` is not valid (RFC 5545 section 3.8.2.2), so such
+  an end is written as no `DTEND` or `DURATION` at all, the zero-length form
+  of section 3.6.1; it reads back with no end
+  (`an_end_equal_to_the_start_is_written_as_zero_length`). A VEVENT holding a
+  reminder relative to its end refuses that zero-length write, since such a
+  reminder needs an end (section 3.6.6). A kept DURATION
+  with no DTEND is not ordered against the stale projected end, only checked
+  for shape (an hour DURATION under a DATE start is no valid end). The
+  projection still resolves through the tz database alone. A resource with no VEVENT
   (a VTODO or VJOURNAL sharing the collection) maps to
   `NotFound(Calendar)` for `event_get`/`event_update` - stamped with an
   acknowledged attempt, since it is read out of the server's answer, and scoped
@@ -557,8 +579,14 @@ its scope and action.
   lines, so beside a zoneless offset start written in UTC a rule not proven to
   expand alike there (`rule_survives_rekey`, `reference/types.md`) is refused
   `Unsupported`; so is a start-only patch that moves such a start off its
-  stored clock while keeping an `RRULE` not proven alike (an echo of the stored
-  start, however spelled, is no move). A recurrence patch that does not
+  stored clock while keeping an `RRULE` not proven alike. An echo of the stored
+  start, however spelled, is no move and keeps the stored `DTSTART` line
+  verbatim (`start_is_echo`: a zoneless instant restated as the same instant
+  without a zone, a zoned one with the same TZID, wall clock and instant, a
+  floating time or date unchanged), so a legacy
+  `DTSTART:20260601T003000+0100` echoed back stays as stored with its rule;
+  an `is_all_day` naming the mode the event already has rewrites neither
+  bound. A recurrence patch that does not
   rewrite `DTSTART` writes on the clock of the stored line it keeps: a legacy
   `DTSTART:20260601T003000+0100` keeps the rule on +01:00, where it is checked
   and expands as written, and its RDATE / EXDATE values are written as the
@@ -914,10 +942,10 @@ Supported calendar primitives:
   seconds when they have them, and the component keeps the TZID the DTSTART
   spells (a Windows name resolves through the alias table). An unknown zone
   emits the bare VTIMEZONE with no observance: asserting an offset for it
-  would invent one. Because the written definition is the tzdb's, a create
-  orders a same-TZID pair by instant (`validate_created_pair`: Oslo 02:45 ->
-  03:15 on the spring-forward day is refused, since the server reads 02:45 as
-  03:45), and under an unknown TZID by the wall clocks it emits.
+  would invent one. Because the written definition is the tzdb's, the
+  written-body check orders a create's same-TZID pair by instant (Oslo 02:45
+  -> 03:15 on the spring-forward day is refused, since the server reads 02:45
+  as 03:45), and under an unknown TZID by the wall clocks it emits.
   A TZID-bearing time whose value is an explicit instant (`...Z` or a numeric
   offset alike) renders as that instant's wall clock in the named zone,
   projected through the tzdb: the value's own clock under the zone label would move the
@@ -1066,6 +1094,10 @@ Supported calendar primitives:
   discovered from the principal's `calendar-user-address-set`, to rewrite
   the matching attendee's participation status. When the principal
   exposes `schedule-outbox-URL`, RSVP first posts an iTIP `METHOD:REPLY`
+  (with `PRODID`, `UID`, any nonzero `SEQUENCE`, `DTSTAMP`, `ORGANIZER` and
+  the answering `ATTENDEE`, and no `DTSTART`, `DTEND` or `DURATION`: RFC 5546
+  section 3.2.3 makes them optional and any included must match the request,
+  so the reply restates none of the schedule and needs no VTIMEZONE)
   to that outbox - with the RFC 6638 `Originator` (the replying user's
   calendar address) and `Recipient` (the organizer's address) headers,
   each normalized to a `mailto:` URI when bare - and then applies the same
