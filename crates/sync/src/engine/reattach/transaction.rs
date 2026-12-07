@@ -800,7 +800,11 @@ pub(in crate::engine) async fn reattach_phased(
                     }
                     AskOutcome::Stalled(stall)
                         if on_recreate_fault == RecreateFault::Degrade
-                            || stall == crate::PushAskStall::Backpressure =>
+                            || matches!(
+                                stall,
+                                crate::PushAskStall::Backpressure
+                                    | crate::PushAskStall::Held { .. }
+                            ) =>
                     {
                         // The final attempt treats an ask that did not answer
                         // like a push fault: an enterprise user whose live
@@ -820,12 +824,25 @@ pub(in crate::engine) async fn reattach_phased(
                         // first teardown refusal lands on the final attempt
                         // and pauses the account where an earlier attempt
                         // would have carried it as an orphan.
+                        //
+                        // An ask withheld by a pending hold on its
+                        // registration (`Held`) degrades on every attempt for
+                        // the same reason: the hold says nothing about the
+                        // replacement. Waiting it out here would hold the
+                        // reopen lock for the server's wait, and aborting so
+                        // repair pacing waits it would stop mail recovery and
+                        // spend the restart budget and repair allowance on a
+                        // push-only budget. An enterprise user expects mail to
+                        // keep arriving through a reconnect while live updates
+                        // wait. Expiry alone does not restore push: the scopes
+                        // are owed to the next reopen, or to a consumer
+                        // `subscribe_push` after the hold.
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
                             stall = ?stall,
-                            "push request for previous coverage did not answer on the final \
-                             reopen attempt; continuing without it, so a commit leaves push \
+                            "push request for previous coverage was not answered or not sent \
+                             during reopen; continuing without it, so a commit leaves push \
                              polled and owed to the next reopen"
                         );
                         newly_owed.clone_from(&recreate);
@@ -851,7 +868,13 @@ pub(in crate::engine) async fn reattach_phased(
             // must not cost the account its reopen. It
             // stays in intent, polled, for the next reopen. Its wait is bounded
             // like the RECREATE ask's, and an ask that does not answer stays
-            // with the guard the same way; here it does not abort.
+            // with the guard the same way; here it does not abort. A pending
+            // hold on its own declared keys withholds it like the RECREATE
+            // ask. It is skipped whenever RECREATE degraded, even when RETRY
+            // would spend a different budget: that is a coverage-ordering
+            // choice (prior coverage leads, and distinct throttle keys say
+            // nothing about provider subscription capacity), not evidence
+            // that RETRY was itself held.
             if !retry.is_empty() && !degraded {
                 if ctx.shutdown.is_cancelled() {
                     unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
@@ -870,8 +893,8 @@ pub(in crate::engine) async fn reattach_phased(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
                             stall = ?stall,
-                            "push request for scopes without prior coverage did not answer \
-                             during reopen; they stay polled and are asked again on the next \
+                            "push request for scopes without prior coverage was not answered \
+                             or not sent during reopen; they stay polled and are asked again on the next \
                              reopen"
                         );
                     }
@@ -1769,10 +1792,31 @@ async fn ask_replacement(
     next: &Arc<dyn Account>,
     scopes: &[CursorScope],
 ) -> AskOutcome {
-    let ask = match super::ask::PushAsk::spawn(&guard.ask_ctx, Arc::clone(next), scopes.to_vec()) {
+    // Admitted like the consumer's `subscribe_push`: refused while a hold is
+    // pending on a key the REPLACEMENT declares for this registration (it is
+    // the issuer, so its routing decides what the ask spends). Repair pacing
+    // waited only the scope keys and the account-wide hold before the
+    // replacement opened, so a budget held since then by a sibling account,
+    // this account's polling or a late refusal is read here, and the ask is
+    // not sent into it. Computed before admission so only the synchronous
+    // bucket lookup runs under the admission lock.
+    let declared = crate::throttle::declared_keys(
+        next.as_ref(),
+        &ctx.account_id,
+        bifrost_types::ThrottleWork::PushRegistration(scopes),
+    );
+    let ask = match super::ask::PushAsk::spawn_unless_held(
+        &guard.ask_ctx,
+        Arc::clone(next),
+        scopes.to_vec(),
+        || crate::throttle::throttle_wait(&ctx.throttles, &ctx.account_id, &declared),
+    ) {
         Ok(ask) => ask,
-        Err(super::ask::Backpressure) => {
+        Err(crate::push::subscription::NotAdmitted::Busy) => {
             return AskOutcome::Stalled(crate::PushAskStall::Backpressure);
+        }
+        Err(crate::push::subscription::NotAdmitted::Held(wait)) => {
+            return AskOutcome::Stalled(crate::PushAskStall::Held { wait });
         }
     };
     guard.asks.push(ask);

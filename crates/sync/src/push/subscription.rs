@@ -176,7 +176,8 @@ impl PushAskAdmission {
     }
 
     /// Reserve the slot regardless of any recorded hold. `false` when an
-    /// earlier ask still holds it.
+    /// earlier ask still holds it. Tests only, to occupy or probe the slot.
+    #[cfg(test)]
     pub(crate) fn try_reserve(&self) -> bool {
         let mut state = self.state();
         !std::mem::replace(&mut state.busy, true)
@@ -265,7 +266,9 @@ impl SubscriptionRegistry {
     }
 
     /// Take the account id's single ask slot, ignoring holds. `false` when
-    /// an earlier ask still holds it.
+    /// an earlier ask still holds it. Tests only: every engine ask is
+    /// admitted through [`PushAskAdmission::admit`], which reads holds.
+    #[cfg(test)]
     pub(crate) fn try_reserve_ask(&self) -> bool {
         self.admission.try_reserve()
     }

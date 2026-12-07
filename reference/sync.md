@@ -3963,8 +3963,9 @@ is `PushAskAdmission`, one per id for the engine's lifetime
 teardown accounting stay with the registry of the attachment that asked.
 Pinned by `an_unanswered_ask_holds_off_the_next_attachment_of_the_same_id`.
 
-`subscribe_push` is also refused, before the provider is asked, while a hold
-is pending: the account-wide throttle hold, a bucket hold on any key the
+Every engine ask, `subscribe_push` and a reopen's RECREATE and RETRY alike,
+is also refused, before the provider is asked, while a hold is pending on the
+registration it would send: the account-wide throttle hold, a bucket hold on any key the
 account declares for the registration (`ThrottleWork::PushRegistration`,
 whoever recorded it, a sibling account included), or the latest account-wide
 hold a push subscribe refusal on this account id named (in time or late, on
@@ -3981,14 +3982,18 @@ slot is known free, and the ask writes both before releasing the slot, so a
 hold the previous ask recorded is always seen. An enterprise user asking for
 live updates while the server has said "not yet" expects to be told when to
 try again with mail still syncing, not to be blocked for the server's wait
-while holding the reopen lock. A reopen's asks are not checked here; repair
-pacing paces them on the repaired scope's keys and the account-wide hold, not
-on the registration's declared keys, so a reopen's recreate ask can still be
-sent inside a budget hold it would spend. Pinned by `a_retry_inside_a_refusals_hold_is_told_to_wait`,
+while holding the reopen lock. A reopen's asks read the declaration of the
+replacement, which is the issuer, at the ask itself: repair pacing waits only
+the repaired scope's keys and the account-wide hold before the replacement
+opens, so a budget held after that (by a sibling account, this account's
+polling, or a late refusal) would otherwise be spent. The check is at
+admission; a hold recorded between it and the provider call is not seen.
+Pinned by `a_retry_inside_a_refusals_hold_is_told_to_wait`,
 `a_refusal_after_detach_holds_off_the_next_attachment`,
 `a_budget_refusal_after_detach_holds_off_the_next_attachment`,
-`a_refusal_on_one_budget_does_not_hold_an_ask_spending_another` and
-`a_sibling_budget_hold_refuses_only_a_registration_that_declares_it`.
+`a_refusal_on_one_budget_does_not_hold_an_ask_spending_another`,
+`a_sibling_budget_hold_refuses_only_a_registration_that_declares_it` and
+`a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold`.
 
 What a stalled ask does to its caller:
 
@@ -4011,7 +4016,21 @@ What a stalled ask does to its caller:
   could have committed with the refused handle carried as an orphan. Pinned
   by `a_stalled_recreate_ask_holds_the_slot_and_the_next_attempt_degrades`
   and `a_public_reattach_behind_a_held_ask_slot_commits_degraded`.
-- The RETRY ask is skipped and the reopen goes on, as for a fault.
+- A RECREATE ask withheld by a pending hold on its registration (`Held`)
+  also degrades on EVERY attempt, for the same reason: the hold says nothing
+  about the replacement. Waiting it out at the ask would hold the reopen lock
+  for the server's wait; aborting so repair pacing waits it would stop mail
+  recovery and spend the restart budget and repair allowance on a push-only
+  budget. An enterprise user expects mail to keep arriving through a
+  reconnect while live updates wait. Expiry alone does not restore push: the
+  scopes stay owed to the next reopen, or to a consumer `subscribe_push` once
+  the hold is over. Pinned by
+  `a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold`.
+- The RETRY ask is skipped and the reopen goes on, as for a fault, and so is
+  a RETRY ask withheld by a hold on its own declared keys. RETRY is skipped
+  outright whenever RECREATE degraded, even if it would spend a different
+  budget: prior coverage leads, and distinct throttle keys say nothing about
+  provider subscription capacity.
 - `subscribe_push` answers `Error::PushSubscribeStalled` (`TimedOut`,
   `Backpressure` when another ask holds the slot and nothing was sent,
   `Held { wait }` when a pending hold refused it and nothing was sent, or
@@ -7790,8 +7809,10 @@ scope, object and destination folder is routed to, plus the primary
 mailbox's budget for an EWS push registration (its id translation); Google
 declares its Gmail project budget for the work routed to Gmail, `users.watch`
 included; every other crate declares nothing and waits on account-wide holds
-only. `subscribe_push` is the push registration wait site, reading
-`ThrottleWork::PushRegistration`.
+only. Push registration has two wait sites, both reading
+`ThrottleWork::PushRegistration` and both refusing rather than waiting:
+`subscribe_push`, on the installed account, and a reopen's RECREATE and RETRY
+asks, on the replacement.
 
 `engine/drive_start.rs::DriveStart` owns new wire admission. The slot exposes
 it through `AccountSlot::drive_start`; worker contexts borrow the same services.

@@ -4353,6 +4353,65 @@ async fn a_public_reattach_behind_a_held_ask_slot_commits_degraded() {
     ctx.subscriptions.release_ask();
 }
 
+/// A reopen does not send its RECREATE ask into a budget hold on a key the
+/// replacement declares for the registration, recorded by someone else (here
+/// directly in the bucket, as a sibling account sharing the budget would).
+/// The replacement is installed with the old coverage polled and owed, one
+/// `PushDegraded` warning carries no provider error, and no ask debt is left.
+/// The old account declares nothing, so only the replacement's declaration,
+/// read at the ask, can see the hold.
+///
+/// Ablation: admitting the reopen's ask without the hold check sends the ask,
+/// and the replacement's stub accepts it.
+#[tokio::test(start_paused = true)]
+async fn a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold() {
+    let budget = ThrottleKey::Budget(ThrottleBudget::new("registration"));
+    let mut replacement = push_capable("replacement");
+    replacement.push_keys = vec![budget.clone()];
+    let replacement = Arc::new(replacement);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::<common::StubAccount>::clone(&replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+    fixture.slot.throttles.record(
+        budget,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+    let installed = fixture.slot.current.load().generation();
+
+    fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    assert_ne!(fixture.slot.current.load().generation(), installed);
+    assert!(replacement.push_log.subscribed().is_empty(), "never sent");
+    assert_eq!(replacement.closed.load(Ordering::SeqCst), 0, "installed");
+    assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
+    let mut degraded = 0;
+    while let Ok(event) = changes.try_recv() {
+        if let SyncEvent::Warning(warning) = event.event.as_ref()
+            && warning.kind
+                == bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
+                    lane: None,
+                })
+        {
+            assert!(warning.error.is_none(), "no provider error to carry");
+            degraded += 1;
+        }
+    }
+    assert_eq!(degraded, 1);
+    assert_eq!(
+        fixture.slot.subscriptions.debt(),
+        crate::push::subscription::PushDebt::default()
+    );
+}
+
 /// Serves `initial`, then fails `failures` opens with a retryable error, then
 /// serves `replacement`.
 struct FailingOpens {

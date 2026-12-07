@@ -40,9 +40,11 @@
 //! as an orphan). An abandoned ask that never answers therefore costs one
 //! task, and for a reattach one retained replacement connection, per account,
 //! never one per retry or per detach-and-attach cycle. A caller that finds
-//! the slot held does not start a provider call at all ([`Backpressure`]),
-//! and says so distinctly from a timeout. The consumer's `subscribe_push` is
-//! also refused while a hold is pending (see `PushAskAdmission`).
+//! the slot held does not start a provider call at all (`NotAdmitted::Busy`),
+//! and says so distinctly from a timeout. Every ask, the consumer's
+//! `subscribe_push` and a reopen's RECREATE and RETRY alike, is also refused
+//! while a hold is pending on the registration it would send (see
+//! `PushAskAdmission`).
 //!
 //! The task holds no sync activity. It can only settle provider work already
 //! admitted and delete what that work created; it never delivers changes, so
@@ -91,12 +93,6 @@ impl AskContext {
         }
     }
 }
-
-/// The account id's ask slot was held by an earlier ask that has not
-/// settled, possibly one a previous attachment started, so no provider call
-/// was started.
-#[derive(Debug)]
-pub(in crate::engine) struct Backpressure;
 
 /// The latest deadline among a push subscribe refusal's account-wide holds,
 /// anchored as the throttle bucket anchors them. Budget holds are left to the
@@ -169,25 +165,18 @@ pub(in crate::engine) enum Waited {
 }
 
 impl PushAsk {
-    /// Start `issuer.push_subscribe(scopes)` on its own task, or refuse with
-    /// [`Backpressure`] when the attachment's ask slot is held. Synchronous up
-    /// to the spawn, so the caller (which holds the reopen lock) has counted
-    /// the ask before it can release the lock.
-    pub(in crate::engine) fn spawn(
-        ctx: &AskContext,
-        issuer: Arc<dyn Account>,
-        scopes: Vec<CursorScope>,
-    ) -> Result<Self, Backpressure> {
-        if !ctx.registry.try_reserve_ask() {
-            return Err(Backpressure);
-        }
-        Ok(Self::spawn_reserved(ctx, issuer, scopes))
-    }
-
-    /// As [`spawn`](Self::spawn), but also refused while a hold is pending:
-    /// the last push refusal's on this account id, or `account_hold`. For
-    /// the consumer's `subscribe_push`; a reopen's asks are paced by its
-    /// own repair pacing instead.
+    /// Start `issuer.push_subscribe(scopes)` on its own task, or refuse
+    /// without starting a provider call: `Busy` when the account id's ask
+    /// slot is held, `Held` while a hold is pending (the last push refusal's
+    /// account-wide deadline on this account id, or `account_hold`, which the
+    /// caller reads through the keys `issuer` declares for this registration).
+    /// Synchronous up to the spawn, so the caller (which holds the reopen
+    /// lock) has counted the ask before it can release the lock.
+    ///
+    /// The one door for every engine ask. A reopen's asks come here too:
+    /// repair pacing waits only scope keys and the account-wide hold before
+    /// the replacement opens, so a budget a sibling account, this account's
+    /// polling, or a late refusal held after that would otherwise be spent.
     pub(in crate::engine) fn spawn_unless_held(
         ctx: &AskContext,
         issuer: Arc<dyn Account>,
