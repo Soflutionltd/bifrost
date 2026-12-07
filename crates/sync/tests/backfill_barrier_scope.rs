@@ -223,6 +223,20 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
         "a stopped scope walk hands out no further partition"
     );
 
+    let registry = engine.backfill_registry();
+    for _ in 0..100 {
+        if registry.snapshot(&account_id, &scope)
+            != Some(bifrost_sync::backfill::BackfillState::Running)
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        registry.snapshot(&account_id, &scope),
+        Some(bifrost_sync::backfill::BackfillState::Retrying)
+    );
+
     // Nothing was acknowledged, so nothing is durable - and in particular no
     // completion sentinel exists for the next attach to skip the re-walk on.
     assert!(
@@ -279,4 +293,102 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
     );
 
     engine.detach(&account_id).await.expect("detach succeeds");
+}
+
+#[tokio::test(start_paused = true)]
+async fn releasing_a_barrier_retries_deferred_fusion() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let id = AccountId("fusion-barrier".into());
+    let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+    let key = ObligationKey(b"blocked-page".to_vec());
+    let healed = Arc::new(AtomicBool::new(false));
+    let mut account = common::StubAccount::new(vec![scope.clone()]);
+    account.establishment = |_| bifrost_types::CursorEstablishment::EstablishViaInventory;
+    account.inventory_hook = Some(Arc::new({
+        let healed = Arc::clone(&healed);
+        move |scope| {
+            let completion = if healed.load(Ordering::SeqCst) {
+                InventoryCompletion::complete(
+                    CoverageDomain::full(scope.clone()),
+                    Some(Checkpoint::Change(common::cursor_for(
+                        scope,
+                        b"after-barrier",
+                    ))),
+                    PartitionEnd::Exhausted,
+                )
+            } else {
+                InventoryCompletion::new(None, barrier_report(scope), PartitionEnd::Exhausted)
+            };
+            vec![InventoryEvent::Done(completion)]
+        }
+    }));
+    let calls = Arc::clone(&account.inventory_calls);
+    let store = Arc::new(InMemoryCheckpointStore::default());
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(account)])),
+        )
+        .await
+        .expect("attach");
+    let mut events = engine.account_changes_stream(&id).expect("subscribe");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("publication");
+            if matches!(event.event.as_ref(), SyncEvent::Warning(warning)
+                if warning.message.value.contains("cannot represent"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("fusion reports the barrier");
+    assert!(
+        engine
+            .block_obligation(&id, key.clone())
+            .await
+            .expect("block")
+    );
+    healed.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a block parks provider work"
+    );
+
+    assert!(engine.release_barrier(&id, key).await.expect("release"));
+    let token = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.expect("publication");
+            if matches!(event.checkpoint, Some(Checkpoint::Change(_))) {
+                break event.ack_token().cloned().expect("ack token");
+            }
+        }
+    })
+    .await
+    .expect("release lets fusion establish the cursor");
+    assert_eq!(
+        engine.ack(&id, token).await.expect("ack"),
+        bifrost_sync::AckOutcome::Durable
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .get_ledger(&id)
+            .await
+            .expect("ledger")
+            .barriers()
+            .count(),
+        0
+    );
+    engine.detach(&id).await.expect("detach");
 }

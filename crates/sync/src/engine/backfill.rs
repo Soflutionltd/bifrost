@@ -429,7 +429,15 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                             );
                         }
                         if step == crate::backfill::ScopeWalkStep::StopScopeWalk {
-                            scan.mark_operator_blocked(&incarnation_key);
+                            // A barrier stops the walk even while automatic
+                            // retries are allowed. Show an operator block only
+                            // when the writer confirms that policy.
+                            if matches!(
+                                scope_barrier_blocked(&writer_tx, scope.clone()).await,
+                                Ok(true)
+                            ) {
+                                scan.mark_operator_blocked(&incarnation_key);
+                            }
                             tracing::warn!(
                                 target: "bifrost.sync.backfill",
                                 account = ?account_id,

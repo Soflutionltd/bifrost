@@ -1919,6 +1919,35 @@ async fn walk_deferred_item(
             if cursors.snapshot(&scope).is_some() {
                 return Step::Finished;
             }
+            let ledger = writer_tx.get_ledger().await;
+            if matches!(ledger, Err(Error::ShuttingDown)) {
+                return Step::Finished;
+            }
+            if let Err(error) = &ledger {
+                tracing::warn!(%error, ?scope, "deferred inventory barrier query failed");
+            }
+            let Some(ledger) = ledger
+                .ok()
+                .filter(|ledger| !ledger.scope_has_blocked_barrier(&scope))
+            else {
+                // Keep ownership of a blocked scope so releasing or
+                // waiving its barrier lets it continue on the next check.
+                return requeue(
+                    inventory,
+                    tokio::time::Instant::now() + walk_retry_delay(failures, None),
+                    parked_generation,
+                    provenance,
+                    failures.saturating_add(1),
+                    true,
+                );
+            };
+            // A clean resumed suffix cannot prove the region behind a
+            // barrier. Revisit the whole scope while re-observation is owed.
+            let reobserve_barrier = ledger.barriers().any(|barrier| {
+                barrier.domain.scope == scope
+                    && matches!(barrier.policy, crate::cursor::BarrierPolicy::Undecided)
+            });
+            drop(ledger);
             // A retry after a transient failure starts from the scope's
             // durable row as it stands now, read under the owner.
             if reread {
@@ -2131,11 +2160,11 @@ async fn walk_deferred_item(
             let result = crate::scheduler::WorkKind::Backfill
                 .class()
                 .scope(async {
-                    match &inventory.kind {
-                        DeferredKind::Start(_) => {
+                    match (&inventory.kind, reobserve_barrier) {
+                        (DeferredKind::Start(_), _) | (_, true) => {
                             fusion.run_admitted(acc, scope.clone(), admission).await
                         }
-                        DeferredKind::Resume(cursor) => {
+                        (DeferredKind::Resume(cursor), false) => {
                             fusion
                                 .run_resume_admitted(acc, cursor.clone(), admission)
                                 .await
@@ -2274,6 +2303,27 @@ async fn walk_deferred_item(
                 Step::Finished
             }
             Ok(crate::multiplexer::FusionOutcome::NoCursor) => {
+                // A persisted barrier made this inventory incomplete. Keep
+                // the folder queued so an operator can say "look again"
+                // without detaching the account. A failed ledger read also
+                // leaves the worker without a verdict about completion.
+                match writer_tx.get_ledger().await {
+                    Ok(ledger)
+                        if !ledger
+                            .barriers()
+                            .any(|barrier| barrier.domain.scope == scope) => {}
+                    Err(Error::ShuttingDown) => return Step::Finished,
+                    _ => {
+                        return requeue(
+                            inventory,
+                            tokio::time::Instant::now() + walk_retry_delay(failures, None),
+                            parked_generation,
+                            provenance,
+                            failures.saturating_add(1),
+                            true,
+                        );
+                    }
+                }
                 tracing::warn!(
                     target: "bifrost.sync.changes",
                     account = ?account_id,

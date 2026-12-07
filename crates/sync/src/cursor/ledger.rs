@@ -1653,11 +1653,16 @@ impl DebtLedger {
         if barriers.is_empty()
             || barriers.iter().any(|obligation| {
                 let key = obligation.key();
-                !self.barrier_waived(key)
-                    && !self
+                // The live incident owns the decision about crossing this
+                // wall. An older accepted loss cannot override a block or
+                // release, even when both forms survived in the ledger.
+                match self.barriers.get(key) {
+                    Some(incident) => !incident.policy.is_waived(),
+                    None => !self
                         .entries
                         .get(key)
-                        .is_some_and(|entry| entry.policy.is_waived())
+                        .is_some_and(|entry| entry.policy.is_waived()),
+                }
             })
         {
             return false;
@@ -1672,34 +1677,27 @@ impl DebtLedger {
                 last_error: ErrorDigest::from(obligation.error()),
                 revision: EntryRevision::fresh(),
             };
-            if let Some(incident) = self.barriers.remove(&key) {
-                // Also protect decisions in snapshots written before incidents
-                // inherited the retained entry's policy at record time.
-                let retained_policy = self.entries.get(&key).and_then(|entry| {
-                    (!matches!(entry.policy, EntryPolicy::Automatic)).then(|| entry.policy.clone())
-                });
-                let policy = retained_policy.unwrap_or(match incident.policy {
+            if let Some(BarrierIncident {
+                policy:
                     BarrierPolicy::Waived {
                         by,
                         at_unix_seconds,
-                    } => EntryPolicy::Waived {
-                        by,
-                        at_unix_seconds,
                     },
-                    // record_barrier carries any retained operator decision
-                    // into this incident before it can replace an entry.
-                    BarrierPolicy::Undecided => EntryPolicy::Automatic,
-                    BarrierPolicy::OperatorBlocked => EntryPolicy::OperatorBlocked,
-                });
+                domain,
+                generation,
+                evidence,
+                ..
+            }) = self.barriers.remove(&key)
+            {
                 // The incident is evidence too: a delayed crossing can carry an
                 // older stamp than the wall it removes, and admitting only the
                 // crossing would let a proof the incident could never have
                 // cleared close the debt.
                 let walled = Observation {
-                    domain: incident.domain,
-                    generation: incident.generation,
+                    domain,
+                    generation,
                     target: None,
-                    last_error: incident.evidence,
+                    last_error: evidence,
                     revision: EntryRevision::fresh(),
                 };
                 let entry = self.admit(
@@ -1707,7 +1705,10 @@ impl DebtLedger {
                     now,
                 );
                 entry.merge(crossing);
-                entry.policy = policy;
+                entry.policy = EntryPolicy::Waived {
+                    by,
+                    at_unix_seconds,
+                };
             } else if let Some(entry) = self.entries.get_mut(&key) {
                 // Terminal reports are commonly cumulative with the final
                 // page. Repeating an already-crossed barrier must remain
@@ -2769,12 +2770,18 @@ impl DebtLedger {
 
     /// Operator action: stop automatic retries without accepting the loss.
     pub fn block(&mut self, key: &ObligationKey) -> bool {
+        // Accepted loss is an audited, terminal decision. An operator asking
+        // to stop retries must not revoke a waiver on either record.
         let mut blocked = false;
-        if let Some(entry) = self.entries.get_mut(key) {
+        if let Some(entry) = self.entries.get_mut(key)
+            && !entry.policy.is_waived()
+        {
             entry.policy = EntryPolicy::OperatorBlocked;
             blocked = true;
         }
-        if let Some(barrier) = self.barriers.get_mut(key) {
+        if let Some(barrier) = self.barriers.get_mut(key)
+            && !barrier.policy.is_waived()
+        {
             barrier.policy = BarrierPolicy::OperatorBlocked;
             blocked = true;
         }
@@ -3694,6 +3701,46 @@ mod tests {
     }
 
     #[test]
+    fn a_live_barrier_owns_crossing_policy_even_with_a_retained_entry() {
+        let mut ledger = DebtLedger::new();
+        let key = ObligationKey(b"wall".to_vec());
+        let report = InventoryCoverageReport::degraded(
+            CoverageDomain::full(scope()),
+            vec![region("wall", RegionRecovery::barrier())],
+        );
+        ledger.record_barrier(BarrierIncident {
+            key: key.clone(),
+            domain: report.domain.clone(),
+            generation: g(1),
+            failure_label: "wall".into(),
+            evidence: error().into(),
+            policy: BarrierPolicy::Undecided,
+            resume_from: None,
+        });
+        assert!(ledger.waive(&key, "first operator".into(), 100));
+        let incident = ledger.barriers.get(&key).unwrap().clone();
+        assert!(ledger.cross_waived_barriers(&report, g(2), 200));
+
+        // Model a historical ledger with both representations of the key.
+        ledger.barriers.insert(key.clone(), incident);
+        ledger.barriers.get_mut(&key).unwrap().policy = BarrierPolicy::OperatorBlocked;
+        assert!(!ledger.cross_waived_barriers(&report, g(3), 300));
+        assert!(ledger.release_barrier(&key));
+        assert!(!ledger.cross_waived_barriers(&report, g(3), 300));
+        assert!(ledger.entry(&key).unwrap().policy.is_waived());
+
+        assert!(ledger.waive(&key, "current operator".into(), 400));
+        ledger.entries.get_mut(&key).unwrap().policy = EntryPolicy::OperatorBlocked;
+        assert!(ledger.cross_waived_barriers(&report, g(4), 500));
+        assert!(!ledger.block(&key));
+        assert!(matches!(
+            &ledger.entry(&key).unwrap().policy,
+            EntryPolicy::Waived { by, at_unix_seconds }
+                if by.0 == "current operator" && at_unix_seconds.0 == 400
+        ));
+    }
+
+    #[test]
     fn an_operator_can_block_a_barrier_without_accepting_its_loss() {
         let mut ledger = DebtLedger::new();
         let key = ObligationKey(b"page-7".to_vec());
@@ -3738,12 +3785,6 @@ mod tests {
             "a retrying barrier must keep the rescan running"
         );
 
-        assert!(ledger.waive(&key, "operator".into(), 500));
-        assert!(
-            !ledger.scope_has_blocked_barrier(&scope()),
-            "a waived barrier is crossable, not a park"
-        );
-
         assert!(ledger.block(&key));
         assert!(ledger.scope_has_blocked_barrier(&scope()));
 
@@ -3751,6 +3792,13 @@ mod tests {
         assert!(
             !ledger.scope_has_blocked_barrier(&other),
             "one scope's block must not park a sibling scope"
+        );
+
+        assert!(ledger.waive(&key, "operator".into(), 500));
+        assert!(!ledger.block(&key));
+        assert!(
+            !ledger.scope_has_blocked_barrier(&scope()),
+            "an accepted loss stays crossable after a block request"
         );
     }
 
