@@ -1515,9 +1515,9 @@ fn mutation_error_verdict(error: &AccountError) -> Verdict<MutationSuccess> {
 ///
 /// The race cannot be closed: without UIDPLUS, IMAP has no expunge scoped to
 /// named messages (`CLOSE` removes the same set), and pipelining does not make
-/// the EXPUNGE conditional on the SEARCH. Refusing removal on such servers
-/// would withdraw permanent delete there, a capability decision for the
-/// owner, so the fallback stays and its two consequences are bounded instead:
+/// the EXPUNGE conditional on the SEARCH. Keep best-effort permanent delete
+/// on these servers because an Outlook user who permanently deletes a
+/// message expects it gone. The fallback handles the race in two ways:
 /// - Another client may clear `\Deleted` on one of ours (and set it on
 ///   another) in the window. So the plain EXPUNGE is followed by a `UID
 ///   SEARCH UID` of the targets: a survivor fails with `ConcurrencyConflict`
