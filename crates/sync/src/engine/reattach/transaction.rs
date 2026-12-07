@@ -505,9 +505,9 @@ pub(in crate::engine) async fn reattach_phased(
             match purge {
                 PurgeEvidence::None => {}
                 PurgeEvidence::Committed => ctx.deferred_repairs.discharge_purge(scope, epoch),
-                PurgeEvidence::Failed => {
+                PurgeEvidence::Failed(op) => {
                     if ctx.cursors.lifecycle_epoch(scope) == epoch {
-                        ctx.deferred_repairs.record_purge(scope.clone(), epoch);
+                        ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
                     }
                     result = Err(Error::InventoryUndelivered);
                 }
@@ -528,7 +528,7 @@ pub(in crate::engine) async fn reattach_phased(
                 if ctx.cursors.lifecycle_epoch(scope) != epoch {
                     continue;
                 }
-                if purge == PurgeEvidence::Failed {
+                if matches!(purge, PurgeEvidence::Failed(_)) {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Purge));
                 } else if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
                     // The old deferred-attach worker installed the scope while

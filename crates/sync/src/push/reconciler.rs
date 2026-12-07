@@ -356,15 +356,24 @@ impl Reconciler {
                     }
                 }) => driven,
             };
+            use crate::cursor::DriveOutcome;
             let (keys, (drive_generation, (incarnation, identity), outcome)) = match driven {
-                None => continue,
-                Some(Ok(driven)) => driven,
-                Some(Err(crate::engine::drive_start::StartRefused::ShuttingDown)) => return Ok(()),
-                Some(Err(crate::engine::drive_start::StartRefused::Paused)) => {
+                DriveOutcome::Retired => continue,
+                DriveOutcome::Superseded => {
+                    deferred.insert(scope);
+                    continue;
+                }
+                DriveOutcome::Completed(Ok(driven)) => driven,
+                DriveOutcome::Completed(Err(
+                    crate::engine::drive_start::StartRefused::ShuttingDown,
+                )) => return Ok(()),
+                DriveOutcome::Completed(Err(crate::engine::drive_start::StartRefused::Paused)) => {
                     work.restore(scope);
                     return Ok(());
                 }
-                Some(Err(crate::engine::drive_start::StartRefused::Held { .. })) => {
+                DriveOutcome::Completed(Err(crate::engine::drive_start::StartRefused::Held {
+                    ..
+                })) => {
                     deferred.insert(scope);
                     continue;
                 }
@@ -482,6 +491,7 @@ impl Reconciler {
                                 incarnation,
                                 &scope,
                                 identity,
+                                drive_generation,
                                 directive_scope.as_ref(),
                             );
                             let request = ReopenRequest::Recovery {
@@ -512,7 +522,9 @@ impl Reconciler {
                             continue;
                         }
                         RecoveryPlan::Terminal(_) => {
-                            self.cursors.park_scope_for_drive(&scope, drive_generation);
+                            if !self.cursors.park_scope_for_drive(&scope, drive_generation) {
+                                deferred.insert(scope);
+                            }
                             continue;
                         }
                     }

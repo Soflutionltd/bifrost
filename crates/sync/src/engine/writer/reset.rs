@@ -687,7 +687,11 @@ pub(super) fn carry_backfill_loss(
 /// then delete. The lanes are settled apart so that one lane's refused delete
 /// cannot make the other lane unreadable: the change read gates attach.
 ///
-/// Order: the ledger with the mark (and any retired debt) is made durable,
+/// An op-ordered mark joins or starts an invalidation and refuses transiently
+/// until confirmation. The writer can settle the mark on a wake or retry,
+/// independently of a reader.
+///
+/// For a legacy bare purge, the ledger with the mark (and any retired debt) is made durable,
 /// the lane's rows are deleted, and only then is a ledger without the lane's
 /// mark written and committed. A failure anywhere leaves the mark, and the
 /// caller fails its request with the store error: a resume read answers an
@@ -705,9 +709,16 @@ pub(super) async fn settle_purge(
     lane: PurgeLane,
 ) -> Result<(), Error> {
     if let Some(op) = ledger.owed_retirement(scope, lane) {
-        store
-            .invalidate_scope(account_id, op, std::slice::from_ref(scope), &[lane])
-            .await?;
+        let registry = store.retirements.get().expect("writer retirement owner");
+        if !registry.confirmed_pair(op, scope, lane) {
+            registry.attempt(
+                store,
+                account_id,
+                op,
+                &crate::cursor::retirements::Retirement::single(scope, lane),
+            );
+            return Err(Error::LaneRetirementPending);
+        }
         match lane {
             PurgeLane::Backfill => {
                 completed_backfills.remove(scope);

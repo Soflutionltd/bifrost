@@ -28,6 +28,8 @@ async fn step(seconds: u64) {
 struct RefusingPurgeStore {
     inner: Arc<InMemoryCheckpointStore>,
     fail: Arc<AtomicBool>,
+    /// Every op an invalidation was attempted under, refused or not.
+    ops: std::sync::Mutex<Vec<crate::RetirementOp>>,
 }
 
 impl CheckpointStore for RefusingPurgeStore {
@@ -43,6 +45,7 @@ impl CheckpointStore for RefusingPurgeStore {
         scopes: &'a [CursorScope],
         lanes: &'a [crate::PurgeLane],
     ) -> StoreFuture<'a, Result<(), Error>> {
+        self.ops.lock().unwrap().push(op);
         if lanes.contains(&crate::PurgeLane::Change) && self.fail.load(Ordering::SeqCst) {
             return Box::pin(async { Err(Error::CheckpointStore("invalidation refused".into())) });
         }
@@ -228,6 +231,7 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
     let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
+        ops: Default::default(),
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());
@@ -264,6 +268,7 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
 
         // A resume reaching the scope first must still not read the row.
         fail.store(false, Ordering::SeqCst);
+        step(2).await;
         establish_without_reset(&ctx, scope.clone(), epoch, ScopeRepair::Resume).await;
         assert!(!ctx.deferred_repairs.owes_purge(&scope, epoch));
     }
@@ -278,6 +283,55 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_deferred_restart_reuses_the_retirement_that_blocked_its_read() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let store = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::clone(&fail),
+        ops: Default::default(),
+    });
+    let scope = folder("retry-original");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(Some(store), vec![Arc::clone(&account)]).await;
+    let _consumer = harness.engine.account_changes_stream(&harness.id).unwrap();
+    let epoch = harness.slot.cursors.lifecycle_epoch(&scope);
+    let writer = harness.slot.writer();
+    {
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        establish_if_absent(&ctx, scope.clone(), epoch).await;
+        assert!(
+            inner
+                .get_ledger(&harness.id)
+                .await
+                .unwrap()
+                .owed_retirement(&scope, crate::PurgeLane::Change)
+                .is_some()
+        );
+        fail.store(false, Ordering::SeqCst);
+        step(2).await;
+        let retired = writer
+            .read_change_lane(scope.clone())
+            .await
+            .unwrap()
+            .generation;
+        establish_if_absent(&ctx, scope.clone(), epoch).await;
+        assert_eq!(
+            inner
+                .read_change_lane(&harness.id, &scope)
+                .await
+                .unwrap()
+                .generation,
+            retired
+        );
+        assert!(harness.slot.cursors.snapshot(&scope).is_some());
+    }
+    drop(writer);
+    harness.engine.detach(&harness.id).await.unwrap();
+}
+
 /// A folder whose owed change-lane purge the store refuses does not stop the
 /// account attaching: its sibling syncs, the folder is neither resumed nor
 /// established, and the parked restart that owns it establishes it fresh once
@@ -290,6 +344,7 @@ async fn a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried() {
     let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
+        ops: Default::default(),
     });
     let blocked = folder("blocked");
     let sibling = folder("sibling");
@@ -334,6 +389,51 @@ async fn a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried() {
     let durable = inner.get_ledger(&id).await.expect("ledger");
     assert!(!durable.purge_owed(&blocked, crate::cursor::PurgeLane::Change));
     harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A retirement restored from the ledger and refused at attach is carried into
+/// the parked repair under its own op: the retry joins it and mints no second
+/// retirement, so the store never sees an invalidation under another op.
+#[tokio::test(start_paused = true)]
+async fn a_restored_retirement_refused_at_attach_is_retried_under_its_own_op() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let store = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::clone(&fail),
+        ops: Default::default(),
+    });
+    let blocked = folder("restored");
+    let id = AccountId("obligations".into());
+    let fence = inner.claim_attachment(&id).await.expect("claim seed");
+    inner
+        .put_change_cursor(&id, fence, common::cursor_for(&blocked, b"condemned"))
+        .await
+        .expect("seed row");
+    let op = crate::RetirementOp::new(fence, 1);
+    let mut ledger = inner.get_ledger(&id).await.expect("ledger");
+    ledger.owe_retirement(blocked.clone(), crate::PurgeLane::Change, op);
+    inner
+        .put_ledger(&id, fence, ledger)
+        .await
+        .expect("seed owed retirement");
+
+    let account = Arc::new(inventory_account(vec![blocked.clone()]));
+    let dyn_store: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let harness = Harness::new(Some(dyn_store), vec![Arc::clone(&account)]).await;
+    let _consumer = harness.engine.account_changes_stream(&harness.id).unwrap();
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&blocked).is_none());
+    fail.store(false, Ordering::SeqCst);
+    step(61).await;
+    assert!(harness.slot.cursors.snapshot(&blocked).is_some());
+    let ops = store.ops.lock().unwrap().clone();
+    assert!(!ops.is_empty(), "the restored op was submitted");
+    assert!(
+        ops.iter().all(|submitted| *submitted == op),
+        "a second retirement was minted: {ops:?}"
+    );
+    harness.engine.detach(&harness.id).await.unwrap();
 }
 
 /// A schema clear takes the parked cursorless obligations of its incarnation:
@@ -397,6 +497,7 @@ async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
     let store: Arc<DynCheckpointStore> = Arc::new(RefusingPurgeStore {
         inner: Arc::clone(&inner),
         fail: Arc::new(AtomicBool::new(false)),
+        ops: Default::default(),
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());

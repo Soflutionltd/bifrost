@@ -20,8 +20,8 @@
 use bifrost_types::{CursorScope, LiveFrontier};
 
 use super::{
-    CursorRegistry, DriveGeneration, LaneGeneration, RegisteredCursor, RowTag,
-    ScopeDeleteGeneration, ScopeFence, ScopeIncarnation, TopologyGeneration,
+    CursorRegistry, DriveGeneration, LaneGeneration, RegisteredCursor, RowTag, ScopeFence,
+    ScopeIncarnation,
 };
 
 /// The identity of an installed continuation that survives cursor
@@ -97,17 +97,7 @@ impl CursorRegistry {
     ) -> Option<(ContinuationKey, RegisteredCursor)> {
         let entry = state.cursors.get(scope)?;
         let anchor = anchor_of(entry, state.incarnations.get(scope).copied())?;
-        let generation = DriveGeneration {
-            registry: TopologyGeneration(
-                self.registry_generation
-                    .load(std::sync::atomic::Ordering::SeqCst),
-            ),
-            scope: state
-                .scope_generations
-                .get(scope)
-                .copied()
-                .unwrap_or(ScopeDeleteGeneration(0)),
-        };
+        let generation = self.drive_generation_locked(state, scope);
         Some((
             ContinuationKey {
                 generation,

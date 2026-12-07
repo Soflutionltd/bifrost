@@ -95,7 +95,7 @@ impl ScopeTokenGeneration {
 pub struct ScopeToken {
     generation: ScopeTokenGeneration,
     token: CancellationToken,
-    drive_generation: Option<crate::cursor::DriveGeneration>,
+    ownership: Option<crate::cursor::PollOwnership>,
     wake: mpsc::Sender<ScopeWake>,
 }
 
@@ -113,7 +113,7 @@ impl ScopeToken {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScopeWake {
     account: crate::types::AccountGeneration,
-    drive: crate::cursor::DriveGeneration,
+    ownership: Option<crate::cursor::PollOwnership>,
     pub(crate) epoch: crate::cursor::LifecycleEpoch,
 }
 
@@ -125,7 +125,7 @@ impl ScopeWake {
         scope: &CursorScope,
     ) -> bool {
         self.account == account.generation()
-            && self.drive == cursors.drive_generation(scope)
+            && self.ownership == cursors.poll_registration(scope).map(|(owner, _)| owner)
             && self.epoch == cursors.lifecycle_epoch(scope)
     }
 
@@ -136,7 +136,7 @@ impl ScopeWake {
     ) -> Self {
         Self {
             account,
-            drive: cursors.drive_generation(scope),
+            ownership: cursors.poll_registration(scope).map(|(owner, _)| owner),
             epoch: cursors.lifecycle_epoch(scope),
         }
     }
@@ -144,7 +144,7 @@ impl ScopeWake {
     pub(crate) fn enqueue(self, tokens: &ScopeTokens, scope: &CursorScope) {
         let entries = tokens.lock().expect("poisoned");
         if let Some(entry) = entries.get(scope)
-            && entry.drive_generation == Some(self.drive)
+            && entry.ownership == self.ownership
             && !entry.is_cancelled()
         {
             // A full mailbox already owes this poll an early turn.
@@ -219,9 +219,18 @@ impl Multiplexer {
         }
     }
 
-    /// Bookkeeping helper: register a cursor in the registry. Idempotent.
-    pub fn register_cursor(&self, cursor: ChangeCursor, generation: crate::LaneGeneration) {
-        self.cursors.put_with_generation(cursor, generation);
+    /// Replace a cursor, unless its change lane has a pending or owed retirement.
+    pub fn register_cursor(
+        &self,
+        cursor: ChangeCursor,
+        generation: crate::LaneGeneration,
+    ) -> Result<(), Error> {
+        self.cursors.bind_retirement_control(&self.control);
+        if self.cursors.put_with_generation(cursor, generation) {
+            Ok(())
+        } else {
+            Err(Error::LaneRetirementPending)
+        }
     }
 
     /// Run the multiplexer loop until the shutdown token is cancelled.
@@ -233,6 +242,7 @@ impl Multiplexer {
     /// scopes have their per-scope cancellation token tripped and the
     /// cursor entry dropped from the registry.
     pub async fn run(self) {
+        self.cursors.bind_retirement_control(&self.control);
         let Self {
             account_id,
             account,
@@ -376,8 +386,7 @@ impl Multiplexer {
                     scope,
                 )
                 .map_err(Error::Account)?;
-                self.cursors.put_with_generation(c, generation);
-                Ok(())
+                self.register_cursor(c, generation)
             }
             Some(Checkpoint::Change(cursor)) => Err(Error::CursorScopeMismatch {
                 expected: scope.clone(),
@@ -408,19 +417,18 @@ fn spawn_and_track_scope_poll(
     scheduler: crate::scheduler::Scheduler,
     scope: CursorScope,
 ) {
-    let scope_cancel = cursors
-        .scope_cancel(&scope)
-        .map(|token| token.child_token())
-        .unwrap_or_else(|| shutdown.child_token());
+    let Some((ownership, lifetime)) = cursors.poll_registration(&scope) else {
+        return;
+    };
+    let scope_cancel = lifetime.child_token();
     let generation = ScopeTokenGeneration::mint();
     let (wake, wake_rx) = mpsc::channel(1);
-    let drive_generation = cursors.drive_generation(&scope);
     scope_tokens.lock().expect("poisoned").insert(
         scope.clone(),
         ScopeToken {
             generation,
             token: scope_cancel.clone(),
-            drive_generation: Some(drive_generation),
+            ownership: Some(ownership),
             wake,
         },
     );
@@ -444,7 +452,7 @@ fn spawn_and_track_scope_poll(
                 delivery,
                 control,
                 shutdown,
-                scope_cancel,
+                (scope_cancel, ownership),
                 reopen_tx,
                 throttles,
                 scheduler,
@@ -479,13 +487,12 @@ fn retire_scope_token(tokens: &ScopeTokens, scope: &CursorScope, generation: Sco
 /// a task stalled inside the old provider stream. The task's fence is ownership
 /// bookkeeping only; terminal state belongs entirely to the registry.
 fn retire_stale_scope_token(tokens: &ScopeTokens, cursors: &CursorRegistry, scope: &CursorScope) {
-    let current = cursors.drive_generation(scope);
     let mut entries = tokens.lock().expect("poisoned");
-    if entries.get(scope).is_some_and(|entry| {
-        entry
-            .drive_generation
-            .is_some_and(|generation| generation != current)
-    }) && let Some(entry) = entries.remove(scope)
+    let current = cursors.poll_registration(scope).map(|(owner, _)| owner);
+    if entries
+        .get(scope)
+        .is_some_and(|entry| entry.ownership.is_some_and(|owner| Some(owner) != current))
+        && let Some(entry) = entries.remove(scope)
     {
         entry.cancel();
     }
@@ -564,7 +571,7 @@ async fn spawn_scope_poll_inner(
     delivery: Arc<ChangeDelivery>,
     control: SyncControl,
     shutdown: CancellationToken,
-    scope_cancel: CancellationToken,
+    (scope_cancel, ownership): (CancellationToken, crate::cursor::PollOwnership),
     reopen_tx: ReopenSender,
     throttles: Arc<crate::throttle::ThrottleBucket>,
     scheduler: crate::scheduler::Scheduler,
@@ -578,7 +585,10 @@ async fn spawn_scope_poll_inner(
     let mut early_wake: Option<ScopeWake> = None;
     let mut next_poll = tokio::time::Instant::now();
     loop {
-        if shutdown.is_cancelled() || scope_cancel.is_cancelled() {
+        if shutdown.is_cancelled()
+            || scope_cancel.is_cancelled()
+            || !cursors.poll_is_current(&scope, ownership)
+        {
             return PollExit::Retire;
         }
         // If the boundary is asking us to pause, park here until it
@@ -682,7 +692,8 @@ async fn spawn_scope_poll_inner(
                     let Some(identity) = identity else {
                         return Ok(None);
                     };
-                    if drive_cursors.drive_generation(&scope) != registry_generation
+                    if !drive_cursors.poll_is_current(&scope, ownership)
+                        || drive_cursors.drive_generation(&scope) != registry_generation
                         || requested.is_some_and(|wake| {
                             !wake.is_current(&admitted.incarnation, &drive_cursors, &scope)
                         })
@@ -727,11 +738,10 @@ async fn spawn_scope_poll_inner(
                 }
             }) => driven,
         };
-        let Some(driven) = driven else {
-            // The scope left the registry - either before the drive started or
-            // while it ran, `with_drive` reporting both the same way. Exit
-            // cleanly; if the scope is re-established the 1s scan respawns us.
-            return PollExit::Retire;
+        let driven = match driven {
+            crate::cursor::DriveOutcome::Completed(driven) => driven,
+            crate::cursor::DriveOutcome::Retired => return PollExit::Retire,
+            crate::cursor::DriveOutcome::Superseded => continue,
         };
         let (advanced, outcome, generation, drive_generation) = match driven {
             Ok(Some(driven)) => driven,
@@ -768,7 +778,7 @@ async fn spawn_scope_poll_inner(
             &scope,
             outcome,
             advanced,
-            generation,
+            (generation.0, generation.1, drive_generation),
             &reopen_tx,
             &account_id,
             &throttles,
@@ -784,10 +794,15 @@ async fn spawn_scope_poll_inner(
             config.poll_max,
         );
         if let Some(exit) = recovered.exit {
-            if exit == PollExit::Park {
-                cursors.park_scope_for_drive(&scope, drive_generation);
+            if exit != PollExit::Park || cursors.park_scope_for_drive(&scope, drive_generation) {
+                return exit;
             }
-            return exit;
+            // Replacement won the verdict race. A deletion cancels this
+            // poll's lifetime even if a successor cursor is already present.
+            if scope_cancel.is_cancelled() || !cursors.poll_is_current(&scope, ownership) {
+                return PollExit::Retire;
+            }
+            continue;
         }
         if matches!(
             boundary.peek(),
@@ -920,6 +935,7 @@ async fn handle_drive_outcome(
             crate::cursor::LifecycleEpoch,
             crate::cursor::ScopeIncarnation,
         ),
+        crate::cursor::DriveGeneration,
     ),
     reopen_tx: &ReopenSender,
     account_id: &AccountId,
@@ -1031,6 +1047,7 @@ async fn handle_drive_outcome(
                         generation.0,
                         scope,
                         generation.1,
+                        generation.2,
                         directive_scope.as_ref(),
                     );
                     let request = ReopenRequest::Recovery {

@@ -46,6 +46,8 @@ pub(crate) struct RecoveryContext<'a> {
     /// What the registry must hold for the `attributed` scope for this request
     /// to act on it; see [`ScopePresence`]. `None` checks the epoch alone.
     pub scope_presence: Option<ScopePresence>,
+    /// The cursor drive whose verdict may conditionally consume the entry.
+    pub failed_drive: Option<crate::cursor::DriveGeneration>,
     /// The coverage fence the `attributed` scope's producer walked under (a
     /// deferred inventory walk, after any lineage begin of its own). The
     /// dispatch declines the request, under the reopen lock, once the scope's

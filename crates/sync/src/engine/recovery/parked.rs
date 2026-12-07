@@ -31,7 +31,13 @@ struct ParkedRepairs {
     /// Scopes whose durable row a restart condemned and no purge has
     /// committed for, at the lifecycle epoch of the condemnation. See
     /// [`DeferredScopeRepairs::owe_purge`].
-    purges: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+    purges: HashMap<CursorScope, Condemnation>,
+}
+
+#[derive(Clone, Copy)]
+struct Condemnation {
+    epoch: crate::cursor::LifecycleEpoch,
+    op: Option<crate::RetirementOp>,
 }
 
 struct Parked {
@@ -339,13 +345,10 @@ impl DeferredScopeRepairs {
     /// claimed by a path that then fails, a reattach that aborts, or a schema
     /// clear that exhausts does not lose it.
     ///
-    /// Across a detach, the writer's change-lane purge mark carries it (see
-    /// `WriterHandle::reset_scope_for_restart`): it is owed in the writer's
-    /// ledger by the failed reset and made durable by that reset's ledger
-    /// write, or by any later ledger write of the attachment (the writer's
-    /// drain makes one more), and the next attachment's first read of the
-    /// lane purges the row. Only a restart whose ledger never became durable
-    /// before the detach is forgotten.
+    /// The writer carries unfinished retirement across detach in the ledger.
+    /// A successor can retry with the same op after loading the mark. A
+    /// standalone writer reset uses a bare purge mark that the successor's
+    /// first authority read settles.
     ///
     /// Attach also seeds this for a scope whose owed purge the store refused
     /// at preflight: the wake is that folder's retry owner, while the account
@@ -372,8 +375,26 @@ impl DeferredScopeRepairs {
         &self,
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
+        op: Option<crate::RetirementOp>,
     ) {
-        Self::condemn(&mut self.guard(), &scope, epoch);
+        let mut state = self.guard();
+        Self::condemn(&mut state, &scope, epoch);
+        let entry = state.purges.get_mut(&scope).expect("recorded condemnation");
+        if entry.epoch == epoch {
+            entry.op = entry.op.max(op);
+        }
+    }
+
+    pub(super) fn retirement_op(
+        &self,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+    ) -> Option<crate::RetirementOp> {
+        self.guard()
+            .purges
+            .get(scope)
+            .filter(|entry| entry.epoch == epoch)
+            .and_then(|entry| entry.op)
     }
 
     /// Record `scope`'s row as condemned at `epoch`, keeping the newer epoch.
@@ -397,8 +418,11 @@ impl DeferredScopeRepairs {
         scope: &CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
     ) {
-        let entry = state.purges.entry(scope.clone()).or_insert(epoch);
-        *entry = (*entry).max(epoch);
+        let condemnation = Condemnation { epoch, op: None };
+        let entry = state.purges.entry(scope.clone()).or_insert(condemnation);
+        if entry.epoch < epoch {
+            *entry = condemnation;
+        }
     }
 
     /// Whether `scope`'s row is condemned at its current lifecycle `epoch`. A
@@ -411,8 +435,8 @@ impl DeferredScopeRepairs {
     ) -> bool {
         let mut state = self.guard();
         match state.purges.get(scope) {
-            Some(recorded) if *recorded == epoch => true,
-            Some(recorded) if *recorded < epoch => {
+            Some(recorded) if recorded.epoch == epoch => true,
+            Some(recorded) if recorded.epoch < epoch => {
                 state.purges.remove(scope);
                 false
             }
@@ -432,7 +456,7 @@ impl DeferredScopeRepairs {
         if state
             .purges
             .get(scope)
-            .is_some_and(|recorded| *recorded <= epoch)
+            .is_some_and(|recorded| recorded.epoch <= epoch)
         {
             state.purges.remove(scope);
         }
@@ -644,15 +668,15 @@ mod tests {
     fn a_purge_record_is_owed_only_at_its_epoch_and_until_discharged() {
         let repairs = DeferredScopeRepairs::new();
         let epoch = crate::cursor::LifecycleEpoch::for_test(3);
-        repairs.record_purge(SCOPE, epoch);
+        repairs.record_purge(SCOPE, epoch, None);
         assert!(repairs.owes_purge(&SCOPE, epoch));
         repairs.discharge_purge(&SCOPE, epoch);
         assert!(!repairs.owes_purge(&SCOPE, epoch));
-        repairs.record_purge(SCOPE, epoch);
+        repairs.record_purge(SCOPE, epoch, None);
         // A deletion or quarantine since makes it inert, and it is pruned.
         assert!(!repairs.owes_purge(&SCOPE, epoch.after_deletion()));
         assert!(!repairs.owes_purge(&SCOPE, epoch));
-        repairs.record_purge(SCOPE, epoch);
+        repairs.record_purge(SCOPE, epoch, None);
         repairs.discharge_all_purges();
         assert!(!repairs.owes_purge(&SCOPE, epoch));
     }

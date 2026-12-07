@@ -1,7 +1,7 @@
 //! Scope restart, establish-if-absent and quarantine.
 
 use super::{pacing::*, *};
-use crate::engine::establish::{PurgeEvidence, retire_for_classified_restart, run_establish};
+use crate::engine::establish::{PurgeEvidence, finish_classified_restart, run_establish};
 
 /// The `EstablishIfAbsent` arm, called under the reopen lock: establish
 /// `scope` unless it is registered or a provider deletion moved its lifecycle
@@ -57,58 +57,62 @@ pub(crate) async fn establish_if_absent(
     if ctx.cursors.snapshot(&scope).is_some() || ctx.cursors.lifecycle_epoch(&scope) != epoch {
         return RecoveryFollowUp::None;
     }
-    // A returning folder can still own a row absent from attach discovery.
-    // Read and classify it before deletion: an unreadable identity requires an
-    // account migration, including sibling completion markers, for the user to
-    // see all reminted objects.
-    let mut read_backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
-    let mut read_attempt = 0;
-    let stored = loop {
-        let stored = ctx.writer.get_change_cursor(scope.clone(), None).await;
-        if matches!(&stored, Err(error) if !matches!(error, Error::SchemaIncompatible))
-            && read_attempt + 1 < REOPEN_RETRY_BUDGET.0
-        {
-            read_attempt += 1;
-            let delay = read_backoff.record_failure(crate::backoff::jitter_seed());
-            if !sleep_unless_shutdown(delay, &ctx.shutdown).await {
-                return RecoveryFollowUp::None;
+    let existing_op = ctx.deferred_repairs.retirement_op(&scope, epoch);
+    if existing_op.is_none() {
+        // A returning folder can still own a row absent from attach discovery.
+        // Read and classify it before deletion: an unreadable identity requires an
+        // account migration, including sibling completion markers, for the user to
+        // see all reminted objects.
+        let mut read_backoff = crate::backoff::ReconnectBackoff::new(REOPEN_BACKOFF);
+        let mut read_attempt = 0;
+        let stored = loop {
+            let stored = ctx.writer.get_change_cursor(scope.clone(), None).await;
+            if matches!(&stored, Err(error) if !matches!(error, Error::SchemaIncompatible))
+                && read_attempt + 1 < REOPEN_RETRY_BUDGET.0
+            {
+                read_attempt += 1;
+                let delay = read_backoff.record_failure(crate::backoff::jitter_seed());
+                if !sleep_unless_shutdown(delay, &ctx.shutdown).await {
+                    return RecoveryFollowUp::None;
+                }
+                continue;
             }
-            continue;
-        }
-        break stored;
-    };
-    if ctx.cursors.lifecycle_epoch(&scope) != epoch {
-        return RecoveryFollowUp::None;
-    }
-    let incompatible = match stored {
-        Err(Error::SchemaIncompatible) => true,
-        Ok(Some(cursor)) => crate::engine_errors::classify_envelope(
-            &cursor,
-            crate::engine_errors::CursorOrigin::Stored,
-            bifrost_types::AccountOperation::EstablishCursor,
-            &scope,
-        )
-        .is_err(),
-        Ok(None) => false,
-        Err(error) => {
-            tracing::warn!(target: "bifrost.sync.changes", account = ?ctx.account_id,
-                scope = ?scope, error = %error, "cannot classify stored scope before restart");
-            // The read only classifies the row; it never supplies a resume
-            // position. The restart is still owed, on the capacity recheck so
-            // a running store failure does not spin.
-            ctx.deferred_repairs.owe_purge(scope, epoch, ctx.slot);
+            break stored;
+        };
+        if ctx.cursors.lifecycle_epoch(&scope) != epoch {
             return RecoveryFollowUp::None;
         }
-    };
-    if incompatible {
-        drop(owner);
-        return Box::pin(super::schema::handle_schema_incompatible(
-            ctx,
-            HashMap::from([(scope, epoch)]),
-        ))
-        .await;
+        let incompatible = match stored {
+            Err(Error::SchemaIncompatible) => true,
+            Ok(Some(cursor)) => crate::engine_errors::classify_envelope(
+                &cursor,
+                crate::engine_errors::CursorOrigin::Stored,
+                bifrost_types::AccountOperation::EstablishCursor,
+                &scope,
+            )
+            .is_err(),
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(target: "bifrost.sync.changes", account = ?ctx.account_id,
+                    scope = ?scope, error = %error, "cannot classify stored scope before restart");
+                // The read only classifies the row; it never supplies a resume
+                // position. The restart is still owed, on the capacity recheck so
+                // a running store failure does not spin.
+                ctx.deferred_repairs.owe_purge(scope, epoch, ctx.slot);
+                return RecoveryFollowUp::None;
+            }
+        };
+        if incompatible {
+            drop(owner);
+            return Box::pin(super::schema::handle_schema_incompatible(
+                ctx,
+                HashMap::from([(scope, epoch)]),
+            ))
+            .await;
+        }
     }
-    let purged = purge_for_restart(ctx, &scope, epoch).await;
+    let op = existing_op.or_else(|| ctx.control.reserve_classified_restart(&scope, || {}));
+    let purged = finish_restart_purge(ctx, &scope, epoch, op).await;
     drop(owner);
     if !purged {
         return RecoveryFollowUp::None;
@@ -161,12 +165,13 @@ async fn scope_owner(
 /// wake retrying it are discharged; on failure the restart does NOT walk: the
 /// condemned row may still be there, and a walk would resume it or install it
 /// as Ready. The purge stays owed instead ([`DeferredScopeRepairs::owe_purge`]).
-async fn purge_for_restart(
+async fn finish_restart_purge(
     ctx: &RecoveryContext<'_>,
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
+    op: Option<crate::RetirementOp>,
 ) -> bool {
-    match retire_for_classified_restart(&ctx.control, ctx.writer, scope).await {
+    match finish_classified_restart(&ctx.control, ctx.writer, scope, op).await {
         Ok(()) => {
             ctx.deferred_repairs.discharge_purge(scope, epoch);
             true
@@ -181,6 +186,7 @@ async fn purge_for_restart(
             );
             // A deletion that landed during the reset owns the scope now.
             if ctx.cursors.lifecycle_epoch(scope) == epoch {
+                ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
                 ctx.deferred_repairs
                     .owe_purge(scope.clone(), epoch, ctx.slot);
             }
@@ -239,8 +245,8 @@ pub(in crate::engine) async fn establish_without_reset(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum Origin {
     /// A restart; `reset` is whether a durable reset of it is known to have
-    /// committed. A restart whose own reset fails does not walk at all (see
-    /// `purge_for_restart`), so `false` comes only from an obligation
+    /// committed. A restart whose own reset fails does not walk, so
+    /// `false` comes only from an obligation
     /// established without one.
     Restart { reset: bool },
     /// Continue from whatever stored position exists.
@@ -402,7 +408,8 @@ async fn condemn_absent(
     {
         return false;
     }
-    ctx.deferred_repairs.record_purge(scope.clone(), epoch);
+    ctx.deferred_repairs
+        .record_purge(scope.clone(), epoch, None);
     let absent = ctx.cursors.snapshot(scope).is_none();
     drop(owner);
     absent
@@ -478,10 +485,8 @@ pub(in crate::engine) async fn restart_scope_admitted(
     activity: &SyncActivityGuard,
     announce: impl FnOnce(&CursorScope),
 ) {
-    // Held across the delete and the reset, as `establish_if_absent` holds it:
-    // between the two the scope has no cursor and its fence has not moved
-    // yet, so a deferred-attach walk could otherwise install the condemned
-    // row there.
+    // Hold the establishment owner through retirement so a deferred attach
+    // walk cannot take ownership of the scope during its reset.
     let Some(owner) = scope_owner(ctx, &scope).await else {
         return;
     };
@@ -495,9 +500,16 @@ pub(in crate::engine) async fn restart_scope_admitted(
     {
         return;
     }
+    let Some(op) = ctx
+        .cursors
+        .retire_for_restart(&scope, ctx.failed_drive, &ctx.control)
+    else {
+        // The provider rejected the old cursor. Give the replacement its own
+        // drive and act only if that drive raises a verdict of its own.
+        return;
+    };
     announce(&scope);
-    ctx.cursors.delete(&scope);
-    let purged = purge_for_restart(ctx, &scope, epoch).await;
+    let purged = finish_restart_purge(ctx, &scope, epoch, op).await;
     drop(owner);
     if !purged {
         return;
@@ -708,8 +720,10 @@ async fn re_establish_scope_inner(
             }
             // The walk condemned its row and could not purge it: a retry
             // would read it again. The purge stays owed instead.
-            PurgeEvidence::Failed => {
+            PurgeEvidence::Failed(op) => {
                 if ctx.cursors.lifecycle_epoch(&scope) == continuation.epoch {
+                    ctx.deferred_repairs
+                        .record_purge(scope.clone(), continuation.epoch, op);
                     ctx.deferred_repairs
                         .owe_purge(scope, continuation.epoch, ctx.slot);
                 }

@@ -588,9 +588,9 @@ consumer did not receive, so a discarded item is re-read by the next drive.
 successful establishment (`link_discovered_memberships`) does not select on
 cancellation while reading `discover_memberships`, so a wedged provider stream
 there keeps the worker alive until teardown aborts it at the deadline. The
-detach teardown tests use exactly that as their straggler. The push reconciler holds no per-scope token, so a
-scope deleted while one of its drives is stalled waits for the boundary rather
-than for the deletion.
+detach teardown tests use exactly that as their straggler. The push reconciler shares the registry's scope lifetime and drive tokens.
+Deletion or cursor replacement releases its lease even when the provider is
+stalled.
 
 Because the engine now drops pending provider streams as a matter of routine -
 on every pause, not only at teardown - `Account::changes_stream` requires its
@@ -699,17 +699,20 @@ An account generation cannot tell a scope's cursor from its replacement: a
 `DisableScope` queued behind an establish-if-absent that restored the scope at
 the same lifecycle epoch would quarantine the fresh cursor. A poll or push
 reconciler drive whose scoped directive targets the scope it drove therefore
-stamps `Stamp::Scope { generation, incarnation, epoch }`: the account generation
-plus the scope's lifecycle epoch and registry `ScopeIncarnation`, sampled inside
-the drive in that order and before its post-admission fence check, so a sample
-that crossed a delete and reinsertion never drives. The listener puts the scope
+stamps `Stamp::Scope { generation, incarnation, epoch, drive }`. It carries
+the account generation, registry incarnation, lifecycle epoch and the drive
+fence captured with the leased cursor. The drive samples epoch and incarnation
+before its post-admission fence check, so a sample that crossed a delete and
+reinsertion never drives. The listener puts the scope
 and epoch on `RecoveryContext::attributed` and the incarnation beside it;
 `stale_attribution` then declines a `RestartScope`, `DisableScope` or
 `DowngradeCapabilityForScope` for that scope, under the reopen lock and before
 any effect, unless the registry still holds that incarnation at that epoch. A
-restart acts at the attributed epoch rather than a fresh read and rechecks both
-under the scope's establishment owner before its delete, which a provider
-deletion racing the dispatch outside the reopen lock would otherwise slip past.
+restart acts at the attributed epoch and rechecks it and the incarnation under
+the scope's establishment owner. It compares its drive fence and consumes the
+entry in one registry write. If a replacement wins, the provider's verdict
+belongs to the old cursor. The engine tries the replacement and acts on any
+verdict raised by that drive.
 The registry has no per-scope incarnation accessor, so the lookup scans
 `all_scope_incarnations` once per failed drive or stamped dispatch. Limit: a
 provider deletion whose epoch bump precedes the drive's sample, but whose
@@ -725,9 +728,10 @@ registry generation while holding that lock. Every live change drive
 captures the generation with its scope lease and conditionally publishes
 the batch and installs its cursor together under the state lock. The swap
 also overlays the final live cursor snapshot onto every retained scope.
-Per-scope delete fence counters remain owned by the live registry, including
-counters for absent scopes; topology staging cannot reset them. A reintroduced
-scope therefore retains its delete history independently of the account fence.
+The live registry owns per-scope drive fences, including counters for absent
+scopes. Public cursor replacement and deletion advance that scope's counter.
+Topology staging preserves these counters and advances the separate account
+fence.
 A batch from an old handle that finishes after cutover is therefore fenced
 out before broadcast or durable ack, instead of rolling either cursor copy
 backward. This fencing avoids waiting for an unbounded old stream during
@@ -1416,8 +1420,9 @@ is registered and is discharged by its next committed restart. Pinned by
 
 Once recovery classifies a restart, it revokes publication authority and
 registers a change-lane retirement before awaiting the store. The writer
-resolves the same op, persisting it in the ledger if invalidation is refused.
-A fresh establishment first settles any outstanding op. The writer carries a
+resolves the same op, persisting it in the ledger if invalidation is still
+unconfirmed. A deferred restart keeps the op with its scope lifecycle and
+resumes that retirement before establishing. The writer carries a
 recorded backfill loss across the restart's scope fence as a backfill purge
 mark so the user can replay missing mail. A classified restart otherwise
 preserves backfill progress. A parked `Restart` that never ran still relies
@@ -1929,14 +1934,12 @@ generation fence: `publish_if_drive_generation` refuses a publication whose
 generation the registry has moved past, and a deleted scope makes the next
 `with_drive` return `None` instead of driving an unowned cursor.
 
-The fence is a PAIR, `DriveGeneration { registry, scope }`. `registry` moves
-only when reattach replaces topology wholesale; `scope` is a per-scope counter
-that `delete` bumps. Splitting them is load-bearing in both directions: a
-single account-wide counter bumped on delete fenced every SIBLING scope's
-in-flight drive, which then discarded valid results and repeated its walk from
-its old cursor, while a registry-only fence could not see a delete at all.
-`publish_if_generation` (account-wide only) stays published for callers that
-hold just that value.
+The fence is a pair, `DriveGeneration { registry, scope }`. Reattach
+advances `registry` when it replaces topology. Deletion and public cursor
+replacement advance `scope` without disturbing sibling drives. Public
+`publish_if_generation` uses the topology fence and advances the scope
+fence when it installs a cursor. A drive uses both fences to publish status
+and advance its position.
 
 Deleting a scope does NOT remove its drive lease. The lease entry outlives the
 scope so a re-established incarnation waits for the previous incarnation's
@@ -2029,8 +2032,10 @@ ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
   A drive without a lease carries none (only tests build one). A drive's lane
   authority (lane generation and chain) comes from that leased entry, never
   from a registry lookup by cursor bytes; the drive keeps it only if the
-  registry still holds that exact entry when it starts, and a replacement
-  landing later is not yet fenced per publication. A batch of changes that reached no numbered receiver ends the chain:
+  registry still holds that exact entry when it starts. Every publication,
+  including status, checks the leased drive fence under the registry lock.
+  A public replacement advances that fence and cancels the leased drive.
+  A batch of changes that reached no numbered receiver ends the chain:
   its installed entry starts a new rootless one, so no later receipt is
   adopted past changes no consumer committed (resuming from the older row
   offers them again). A checkpoint-free page of changes that reached nobody
@@ -2272,7 +2277,7 @@ the numbered queues, checkpoints and walks intact.
   cleanup to the writer, so its later dispatch cannot purge replacement
   progress. A user who discarded the deleted folder's data expects a
   recreated folder to receive a full baseline.
-  If the store refuses invalidation, the writer records the original op
+  While store invalidation remains unconfirmed, the writer records the original op
   under each affected lane in the ledger. A pending retirement gates new
   authority until its store invalidation or fallback mark is durable. A
   later settle replays the original op, so a delayed retry preserves progress
@@ -2428,18 +2433,23 @@ call `CursorRegistry::park_scope_for_drive`; its generation check and park are
 atomic with deletion and topology replacement. A late terminal result cannot
 park a successor. `scope_is_parked` serves both discovery and reconciliation,
 and `with_drive` refuses a parked scope even if it queued for the lease before
-the verdict. Parking cancels the scope's current drive token, ending an active
-drive and waking a poll task out of cadence or recovery waits. The cursor and
-incarnation remain registered. Users expect a terminal scope to stop repeating
-its error until a restart or successful reattach, including after push hints.
+the verdict. Parking cancels the scope lifetime token, ending an active drive
+and waking a poll task out of cadence or recovery waits. The cursor and
+incarnation remain registered. If a replacement wins before the poll can park,
+the poll continues only while it owns the live scope. Users expect a terminal
+scope to stop repeating its error until a restart or successful reattach,
+including after push hints.
 
-Every exiting poll task retires only its own ownership generation. `ScopeTokens`
-contains task ownership, its drive fence and cancellation only; the reconciler
-does not receive it. Poll discovery still retires a task bound to an obsolete
-drive fence, so even a retained scope stops polling a stalled old provider. Scope deletion clears the park and re-establishment supplies a new token.
-Topology replacement clears terminal verdicts under its new account fence and
-supplies fresh drive tokens for retained parked scopes while preserving their
-live cursors and incarnations. Other retained scopes keep their existing tokens.
+Every exiting poll task retires only its own registration. Poll ownership uses
+topology generation and scope incarnation, which survive an ordinary public
+cursor replacement. A replacement remints the drive token and preserves the
+scope lifetime token, terminal park and server-requested wait. A superseded
+drive releases its lease and polling and push reconciliation can drive the
+replacement. Scope deletion cancels the lifetime token and clears the park
+and wait. Re-establishment supplies a new scope incarnation and both tokens.
+Topology replacement cancels every old drive token, clears terminal verdicts
+and revives the lifetime token of each retained parked scope. Retained scopes
+keep their cursor, incarnation and any server-requested wait.
 A terminal lifecycle reader broadcasts once and waits for shutdown or an account
 generation change, then opens the replacement's lifecycle stream.
 
@@ -6729,19 +6739,30 @@ a delayed submission never retires a lane re-established after it. The fence
 is the caller's current authority; the op may have been born under an earlier
 attachment, which is how a successor settles a durable mark.
 
-The writer drains registered retirements on a dedicated wake and again on
-close. A drain that leaves work unresolved (the store refused it, or the
-ledger could not load or take the fallback mark) arms a timed retry with
-backoff, one second doubling to a minute, served ahead of queued requests
-once due: a recreated folder starts syncing once the store recovers, not at
-the next detach. It reuses the registered op, or uses the confirmed store result when
-that op already landed. It retires the affected lanes' publication boundaries,
-carries their debt and revokes the local authority they earned before opening
-the gate. If the store refuses invalidation, the writer can open the gate
-after durably marking the same op in the ledger. The next authority read
-settles that mark by applying the original op. A lost ledger-write reply is
-reconciled against the durable op table, and an unresolved ledger load leaves
-the op registered for the timed retry and the close drain.
+Ingress reserves an invalidation attempt for each affected scope and lane
+under the retirement lock before notifying the writer. One attempt can cover
+the entire op. Timed retries and authority reads reuse the same op and join
+any tracked attempt for their lane. The writer never awaits invalidation.
+Its drain retires publication boundaries, carries debt and revokes locally
+earned authority. For a lane whose invalidation is unconfirmed, it durably
+records the op before removing the pending registration. Reads and
+acknowledgements still receive `LaneRetirementPending` while the mark awaits
+confirmation. After settlement a receipt of the retired generation follows
+the ordinary generation check.
+
+A successful attempt records the highest confirmed op per lane and wakes
+the writer even if the pending registration is gone. The writer settles
+confirmed marks in a ledger write. Pending registrations and ledger marks
+(including marks loaded from a prior attachment) keep a retry timer armed
+with backoff from one second to one minute. A lost ledger-write reply is
+reconciled before further ledger writes. Account clear retains owed op
+marks because an older op's first landing still needs to be fenced from
+fresh rows.
+
+At detach the writer seals attempt admission, drains confirmations already
+available and persists owed marks for the rest. It awaits the ledger writes.
+Writer exit or cancellation aborts tracked attempts. A stale attachment
+fence received by an attempt also wakes the writer so it stands down.
 
 Folding and replay watermarks use both publication stream and lane generation.
 A ceilinged backfill discard also limits its retirement and fence to the
@@ -6768,7 +6789,13 @@ A folder retired while the provider prepares a fresh cursor must establish again
 under its replacement generation.
 
 The writer has an attachment-local lane retirement gate. Lifecycle deletion
-and classified restart register into it. A classified change read needs both lane revisions
+and classified restart register into it. A classified restart of a live drive
+takes the registry write lock, checks the failed drive's fence and holds lane
+admission across the coverage fence, registry deletion and retirement
+registration. Announce the restart and start its ingress attempt only after
+that cut. New classified restart ingress must raise the coverage fence before
+posting the retirement and complete both before starting store work.
+A classified change read needs both lane revisions
 because it supplies both generations to a possible lineage begin. Backfill
 reads and permits need only the backfill revision. The writer checks those
 revisions again before adopting the result of a store call. Even a store
@@ -6806,7 +6833,16 @@ Custom change producers read the cursor and generation together via
 settles owed purges and checks retirement admission before returning authority,
 including for an empty lane. Install that generation with
 `CursorRegistry::put_with_generation`, `Multiplexer::register_cursor`, or
-`Multiplexer::fuse_inventory_done` as appropriate. There is no public one-shot
+`Multiplexer::fuse_inventory_done` as appropriate. These doors, value-only
+`CursorRegistry::put` and `publish_if_generation(Some(cursor), ..)` are public
+replacements. They advance the per-scope drive fence and hold retirement
+admission through the install. A pending or durably owed change retirement
+refuses the install. The registry puts return false, the multiplexer returns
+`LaneRetirementPending`, and `publish_if_generation` returns `None` before
+calling its callback. A writer read can settle an owed mark before returning
+new lane authority. Engine drive advancement and internal establishment
+installs keep their drive fence.
+There is no public one-shot
 change driver any more: the public `drive_changes_stream` was removed by owner
 ruling (2026-12-06), so a producer whose changes should flow through the
 engine's delivery and checkpoint machinery does so as an `Account`, polled by
@@ -8050,7 +8086,7 @@ a lifecycle epoch and an account generation cannot be substituted at a call.
 | `cursor::UndeliveredMark` | `PendingCoverage` records scope-local losses and supplies walk snapshots; a walk compares those snapshots for completion. `PublicationReceipt::walk_watermark` carries this type. |
 | `cursor::WalkGeneration` | `PendingCoverage::next_generation` issues coverage proof order. Claims, barriers, retained proofs, repair resolutions and discharge audits carry it throughout the writer path. Empty claims use the owner's initial baseline. |
 | `cursor::LifecycleEpoch` | `CursorRegistry` advances it on provider deletion or quarantine; owed establishment maps retain the epoch they observed. |
-| `cursor::TopologyGeneration` and `cursor::ScopeDeleteGeneration` | `CursorRegistry` owns topology replacement and per-scope deletion independently. The two fields of `DriveGeneration` are typed separately. |
+| `cursor::TopologyGeneration` and `cursor::ScopeDriveGeneration` | `CursorRegistry` owns topology replacement and per-scope drive fencing independently. The two fields of `DriveGeneration` are typed separately. |
 | `cursor::ScopeIncarnation` | `CursorRegistry` mints membership identity on insertion; backfill scan keys pair the scope with this typed identity. Cursor advancement preserves it. |
 | `types::AccountGeneration` | `Incarnation` supplies initial and replacement identities. Recovery requests, push health, lifecycle watches and reconciler holds retain the installed connection's identity. |
 | `engine::ReattachAttempt` | `ReattachGuard` issues process-wide provisional-row ownership ids; writer claims, commit and abort carry them unchanged. |

@@ -66,21 +66,6 @@ Re-verify each item against the code as usual.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **A registry replacement under an unchanged drive generation is not fenced
-  per publication.** Public `Multiplexer::register_cursor` overwrites a
-  scope's registry entry (`CursorRegistry::put_with_generation`) without the
-  drive lease, a drive-generation advance or cancelling the drive token, and
-  `publish_if_drive_generation_gated` checks only topology and delete
-  generations. A live drive parked in scheduler admission across such a
-  replacement still holds the leased entry's lane authority
-  (`multiplexer/changes.rs` confirms the leased entry is still registered only
-  at drive start) and can install over the replacement. Needs a per-scope
-  entry revision checked under the registry lock at publication, advanced by
-  the drive's own installs (codex spar, 2026-12-07). Engine paths are safe
-  because deletion, classified restart and reattach cutover advance the drive
-  or topology generation before store work; keep that ordering when wiring
-  any new classified-restart ingress. Design settled and chained:
-  `notes/syncwriter-design.md` link 1.
 - **A lost ingress retirement is not rediscovered.** Process exit before an
   ingress retirement is durable is an accepted limit of the current lifecycle
   feed (documented at `SyncControl::retire_at_ingress` and in
@@ -90,15 +75,22 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **Retirement drains serialize every op on the writer.** `drain_retirements`
-  (`crates/sync/src/engine/writer/retirements.rs`) resolves all registered
-  ops in one writer turn, on the posted wake, the timed retry and at close, so
-  one op whose store call hangs holds every other op and every queued request
-  (cold review lateral, 2026-12-07). Per-op scheduling, or a bound on the
-  invalidation await, would isolate a folder whose store call never answers.
-  Design settled and chained: `notes/syncwriter-design.md` link 2 (the
-  writer never awaits `invalidate_scope`; a bound is unsafe for any other
-  store call).
+- **A lost invalidation reply blocks its lane until detach.** The retirement
+  retry owner skips every (scope, lane) pair with an in-flight attempt handle
+  (`cursor/retirements.rs`), and the task holds it until `invalidate_scope`
+  returns. If the store commits the invalidation and never answers, the lane
+  stays blocked after the store recovers. Replaying the same op is idempotent
+  per the store contract, so a bounded attempt age after which the retry
+  abandons the handle and resubmits would recover it. Product decision on the
+  bound (cold review round 2 of the SYNCWRITER chain, 2026-12-07).
+- **A pending backfill-only retirement makes attach queue a change restart.**
+  The classified read answers a refused backfill settle as
+  `PurgeBlocked(error, None)` (`engine/writer/provisional.rs`); attach reads
+  that as a condemned change row and parks a restart, which later retires a
+  valid change cursor and forces a fresh sync. Carrying the blocked lane
+  through the retry would let the folder resume (cold review round 2 of the
+  SYNCWRITER chain, 2026-12-07; the answer pre-dates the chain, not verified
+  as a regression).
 
 ## 2. Blocked on a live probe
 
@@ -798,17 +790,6 @@ Narrow edge cases, audits with no known defect, and design work.
   reconnects and creates a fresh subscription". The resulting
   `Server(Unavailable)` is retryable either way; the naming and the
   classification's evidence are what is wrong. Found by the GRAPHEWS scout.
-- **A Graph renewal recreate's undo DELETE bypasses the DELETE ledger**
-  (low). `recreate_locked` (`crates/graph/src/account/push/renewal.rs`),
-  when every holder left while its replacement POST was in flight, DELETEs
-  the new id directly and on failure `recover`s it onto the row with the
-  old lease map. A non-condemned withdrawn or dead lease then keeps the row
-  out of the open account's debt sweep (which takes only rows whose leases
-  are all condemned), and a scope restoration can land while that direct
-  DELETE is on the wire. Proposed shape: when the POST returns, decide
-  under the resource lock in one store step - install for a live holder,
-  else record the id, condemn every lease and claim a ledger DELETE - and
-  start it with the lock dropped. Raised by the GRAPHPUSHLOW spar.
 - **`reference/sync.md` says `close()` deletes no server-side
   subscriptions** (low, docs). Its reopen-teardown paragraph states that
   `close()` does not delete server-side subscriptions, so a forgotten handle

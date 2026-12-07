@@ -518,7 +518,7 @@ impl Writer {
         let retirements = self.control.lane_retirements();
         let admission = retirements
             .admit(&scope, &PurgeLane::ALL)
-            .map_err(super::ChangeRead::PurgeBlocked)?;
+            .map_err(|error| super::ChangeRead::PurgeBlocked(error, None))?;
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
@@ -544,7 +544,10 @@ impl Writer {
         )
         .await
         {
-            return Err(super::ChangeRead::PurgeBlocked(purge_read_error(error)));
+            return Err(super::ChangeRead::PurgeBlocked(
+                purge_read_error(error),
+                ledger.owed_retirement(&scope, PurgeLane::Change),
+            ));
         }
         // The classified read also hands out backfill generation authority.
         // Replay an op before exposing that generation, while preserving the
@@ -563,12 +566,12 @@ impl Writer {
                 PurgeLane::Backfill,
             )
             .await
-            .map_err(|error| super::ChangeRead::PurgeBlocked(purge_read_error(error)))?;
+            .map_err(|error| super::ChangeRead::PurgeBlocked(purge_read_error(error), None))?;
         }
         let result = store.read_change_lane(&account_id, &scope).await;
         let _admitted = retirements
             .validate(&scope, &admission)
-            .map_err(super::ChangeRead::PurgeBlocked)?;
+            .map_err(|error| super::ChangeRead::PurgeBlocked(error, None))?;
         let mut lane = result.map_err(super::ChangeRead::Failed)?;
         // A reattach's own resume read (`claim_for`) takes over a row an
         // earlier attempt inserted and has not settled, so that

@@ -33,13 +33,19 @@ fn registry_replacement_and_scope_restart_retire_poll_ownership() {
             ScopeToken {
                 generation: ScopeTokenGeneration::mint(),
                 token: token.clone(),
-                drive_generation: Some(cursors.drive_generation(&scope)),
+                ownership: cursors.poll_registration(&scope).map(|(owner, _)| owner),
                 wake: mpsc::channel(1).0,
             },
         );
         retire_stale_scope_token(&tokens, &cursors, &scope);
         assert!(!token.is_cancelled());
         assert!(tokens.lock().expect("tokens").contains_key(&scope));
+        assert!(cursors.put(crate::test_common::cursor_for(&scope, b"replacement")));
+        retire_stale_scope_token(&tokens, &cursors, &scope);
+        assert!(
+            !token.is_cancelled(),
+            "cursor replacement keeps the poll owner"
+        );
         if replace_account {
             let replacement = CursorRegistry::new();
             replacement.put(cursor);
@@ -137,6 +143,7 @@ async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
         (
             crate::types::AccountGeneration::for_test(7),
             drive_identity(),
+            CursorRegistry::new().drive_generation(&CursorScope::Account),
         ),
         &reopen_tx,
         &AccountId("cancelled".into()),
@@ -170,6 +177,7 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
         (
             crate::types::AccountGeneration::for_test(7),
             drive_identity(),
+            CursorRegistry::new().drive_generation(&CursorScope::Account),
         ),
         &reopen_tx,
         &AccountId("routing".into()),
@@ -211,6 +219,7 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
                 (
                     crate::types::AccountGeneration::for_test(7),
                     drive_identity(),
+                    CursorRegistry::new().drive_generation(&CursorScope::Account),
                 ),
                 &reopen_tx,
                 &AccountId("parked".into()),
@@ -275,7 +284,10 @@ async fn terminal_drive_outcome_parks_the_scope_instead_of_retiring_it() {
         Arc::new(ChangeDelivery::new(tx)),
         control,
         CancellationToken::new(),
-        CancellationToken::new(),
+        cursors
+            .poll_registration(&scope)
+            .map(|(ownership, token)| (token.child_token(), ownership))
+            .expect("poll registered"),
         reopen_tx,
         Arc::new(crate::throttle::ThrottleBucket::default()),
         scheduler,
@@ -299,7 +311,7 @@ pub(super) fn track(tokens: &ScopeTokens, scope: &CursorScope) -> ScopeTokenGene
         ScopeToken {
             generation,
             token: CancellationToken::new(),
-            drive_generation: None,
+            ownership: None,
             wake: mpsc::channel(1).0,
         },
     );
@@ -426,7 +438,7 @@ fn cancelling_a_scope_token_also_retires_its_entry() {
         ScopeToken {
             generation: ScopeTokenGeneration(7),
             token: token.clone(),
-            drive_generation: None,
+            ownership: None,
             wake: mpsc::channel(1).0,
         },
     );
@@ -451,7 +463,7 @@ fn a_stale_retirement_leaves_the_current_entry_alone() {
         ScopeToken {
             generation: ScopeTokenGeneration(9),
             token: CancellationToken::new(),
-            drive_generation: None,
+            ownership: None,
             wake: mpsc::channel(1).0,
         },
     );
@@ -462,4 +474,189 @@ fn a_stale_retirement_leaves_the_current_entry_alone() {
         tokens.lock().expect("poisoned").contains_key(&scope),
         "an older generation must not retire the current entry"
     );
+}
+
+fn replacement_test_mux(
+    stub: crate::test_common::StubAccount,
+) -> (Multiplexer, broadcast::Receiver<MultiplexerEvent>) {
+    let account_id = AccountId("replacement".into());
+    let (boundary, view) = crate::cancel::Boundary::new();
+    let (priority, _) = watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = watch::channel(None);
+    let generation = crate::types::Incarnation::initial_generation();
+    let (tx, rx) = broadcast::channel(8);
+    let scheduler = crate::scheduler::Scheduler::new(
+        crate::types::SchedulerConfig::default(),
+        crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget {
+            global: 1,
+            ..Default::default()
+        }),
+    );
+    let control = SyncControl::new(account_id.clone(), boundary, priority, bandwidth);
+    (
+        Multiplexer {
+            account_id,
+            account: Arc::new(ArcSwap::from_pointee(crate::types::Incarnation::new(
+                Arc::new(stub),
+                generation,
+            ))),
+            account_generation: watch::channel(generation).1,
+            cursors: Arc::new(CursorRegistry::new()),
+            config: MultiplexerConfig::default(),
+            boundary: view,
+            delivery: Arc::new(ChangeDelivery::new(tx)),
+            control,
+            shutdown: CancellationToken::new(),
+            reopen_tx: reopen_channel(1).0,
+            scope_tokens: scope_tokens(),
+            throttles: Arc::new(crate::throttle::ThrottleBucket::default()),
+            scheduler,
+        },
+        rx,
+    )
+}
+
+#[tokio::test]
+async fn register_cursor_cuts_the_drive_waiting_for_scheduler_admission() {
+    use crate::cursor::DriveOutcome;
+    use crate::scheduler::WorkKind;
+    use crate::test_common::{StubAccount, cursor_for};
+
+    let scope = CursorScope::Account;
+    let driven = Arc::new(StdMutex::new(Vec::new()));
+    let mut stub = StubAccount::new(vec![scope.clone()]);
+    stub.changes_hook = Some(Arc::new({
+        let driven = Arc::clone(&driven);
+        move |cursor| {
+            driven
+                .lock()
+                .expect("driven")
+                .push(cursor.server_state.bytes.clone());
+            vec![SyncEvent::Done(None)]
+        }
+    }));
+    let (mux, mut events) = replacement_test_mux(stub);
+    let lane = crate::LaneGeneration::default();
+    mux.register_cursor(cursor_for(&scope, b"old"), lane)
+        .expect("initial cursor");
+    let old = mux.cursors.drive_generation(&scope);
+    let blocker = mux
+        .scheduler
+        .budget()
+        .acquire(&mux.account_id, WorkKind::Sync)
+        .await
+        .expect("hold budget");
+    let gate = crate::engine::drive_start::DriveStart {
+        current: &mux.account,
+        control: &mux.control,
+        scheduler: &mux.scheduler,
+        throttles: &mux.throttles,
+        account_id: &mux.account_id,
+        shutdown: &mux.shutdown,
+    };
+    {
+        let drive = mux.cursors.with_drive_entry(&scope, |_, _| async {
+            let _admitted = gate
+                .admit_drive(bifrost_types::ThrottleWork::Scope(&scope), WorkKind::Sync)
+                .await;
+            panic!("the old drive reached scheduler admission");
+        });
+        let mut drive = std::pin::pin!(drive);
+        assert!(futures::poll!(&mut drive).is_pending(), "old drive queued");
+        mux.register_cursor(cursor_for(&scope, b"new"), lane)
+            .expect("replace cursor");
+        assert!(matches!(
+            futures::poll!(&mut drive),
+            std::task::Poll::Ready(DriveOutcome::Superseded)
+        ));
+    }
+    let stale = mux.cursors.publish_if_drive_generation(
+        Some(cursor_for(&scope, b"stale")),
+        &scope,
+        old,
+        || panic!("old status was published"),
+    );
+    assert_eq!(stale, None::<()>);
+    assert!(events.try_recv().is_err());
+    assert_eq!(
+        mux.cursors.snapshot(&scope).unwrap().server_state.bytes,
+        b"new"
+    );
+    assert!(driven.lock().expect("driven").is_empty());
+
+    drop(blocker);
+    let shutdown = mux.shutdown.clone();
+    let poll = tokio::spawn(mux.run());
+    let _ = events.recv().await.expect("replacement drive published");
+    assert_eq!(&*driven.lock().expect("driven"), &[b"new".to_vec()]);
+    shutdown.cancel();
+    poll.await.expect("multiplexer stopped");
+}
+
+#[tokio::test]
+async fn public_replacements_refuse_outstanding_and_owed_restart_retirement() {
+    use crate::PurgeLane;
+    use crate::test_common::{StubAccount, cursor_for};
+
+    let scope = CursorScope::Account;
+    let (mux, _events) = replacement_test_mux(StubAccount::new(vec![scope.clone()]));
+    let store = crate::engine::writer::FencedStore::claim(
+        Arc::new(crate::InMemoryCheckpointStore::new()),
+        &mux.account_id,
+    )
+    .await
+    .expect("claim store");
+    let store = Arc::new(store);
+    mux.control.bind_retirement_store(&store);
+    let lane = crate::LaneGeneration::default();
+    mux.register_cursor(cursor_for(&scope, b"old"), lane)
+        .expect("initial cursor");
+    let retired = mux.cursors.drive_generation(&scope);
+    let op = mux
+        .cursors
+        .retire_for_restart(&scope, Some(retired), &mux.control)
+        .flatten()
+        .expect("restart reserved an op");
+    let replacement = cursor_for(&scope, b"new");
+    let assert_refused = || {
+        assert!(matches!(
+            mux.register_cursor(replacement.clone(), lane),
+            Err(Error::LaneRetirementPending)
+        ));
+        assert!(matches!(
+            mux.fuse_inventory_done(&scope, Some(Checkpoint::Change(replacement.clone())), lane),
+            Err(Error::LaneRetirementPending)
+        ));
+        assert!(!mux.cursors.put(replacement.clone()));
+        assert_eq!(
+            mux.cursors
+                .publish_if_generation(Some(replacement.clone()), retired.registry, || {
+                    panic!("refused replacement invoked the callback")
+                }),
+            None::<()>
+        );
+        assert_eq!(
+            mux.cursors.publish_if_drive_generation(
+                Some(replacement.clone()),
+                &scope,
+                mux.cursors.drive_generation(&scope),
+                || panic!("refused drive replacement invoked the callback"),
+            ),
+            None::<()>
+        );
+        assert!(mux.cursors.snapshot(&scope).is_none());
+    };
+    assert_refused();
+
+    let mut ledger = store
+        .get_ledger(&mux.account_id)
+        .await
+        .expect("load ledger");
+    ledger.owe_retirement(scope.clone(), PurgeLane::Change, op);
+    store
+        .put_ledger(&mux.account_id, ledger)
+        .await
+        .expect("persist owed retirement");
+    mux.control.lane_retirements().finish(op);
+    assert_refused();
 }

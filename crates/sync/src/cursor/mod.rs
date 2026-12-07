@@ -68,27 +68,13 @@ struct RegistryState {
     cursors: HashMap<CursorScope, RegisteredCursor>,
     membership_index: HashMap<MembershipScope, Vec<CursorScope>>,
     incarnations: HashMap<CursorScope, ScopeIncarnation>,
-    /// Per-scope publication fence, bumped by `delete`. Kept separate
-    /// from the account-wide `registry_generation` so deleting one scope
-    /// does not invalidate in-flight drives of every OTHER scope, which
-    /// would make them discard valid results and repeat their work from
-    /// the cursors they started at.
-    scope_generations: HashMap<CursorScope, ScopeDeleteGeneration>,
-    /// Per-scope drive token, minted alongside a new incarnation and cancelled
-    /// by deletion or a terminal park under this same write lock. Token and
-    /// cursor presence are one atomic fact. A topology replacement revives a
-    /// parked scope with a new token while preserving its incarnation.
-    ///
-    /// The generation fence refuses a dead drive's PUBLICATION; this is what
-    /// ends the drive itself. Without it a `drive_changes_stream` parked on a
-    /// wedged provider stream keeps the scope's drive lease after the scope is
-    /// gone, and the replacement incarnation waits on `claim_drive` forever.
-    /// It lives here rather than in the multiplexer's `ScopeTokens` because
-    /// what a drive needs bounded is the SCOPE's lifetime, not the poll
-    /// task's - and because the poll task is not the only drive path: the push
-    /// reconciler holds no poll token at all.
+    /// Per-scope publication fence, advanced by deletion and public replacement.
+    scope_generations: HashMap<CursorScope, ScopeDriveGeneration>,
+    /// Scope lifetime shared by poll tasks and drives. Replacement keeps it.
     scope_cancels: HashMap<CursorScope, CancellationToken>,
-    /// Terminal verdicts belong to the drive incarnation, not its poll task.
+    /// Replaced alongside the drive fence so a stalled drive releases its lease.
+    drive_cancels: HashMap<CursorScope, CancellationToken>,
+    /// A terminal verdict survives replacement of the scope's cursor.
     /// Users expect one terminal notification until a restart or reattach,
     /// even when later push hints arrive without any poll owner.
     parked: HashMap<CursorScope, DriveGeneration>,
@@ -135,12 +121,12 @@ pub(crate) use bifrost_types::ScopeShapes;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TopologyGeneration(u64);
 
-/// Scope deletion order, independent of account topology replacement.
+/// Scope drive fence, independent of account topology replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ScopeDeleteGeneration(u64);
+pub struct ScopeDriveGeneration(u64);
 
-impl ScopeDeleteGeneration {
-    fn deleted(&mut self) {
+impl ScopeDriveGeneration {
+    fn advance(&mut self) {
         self.0 += 1;
     }
 }
@@ -188,6 +174,7 @@ impl LifecycleEpoch {
 #[derive(Debug, Default)]
 pub struct CursorRegistry {
     state: RwLock<RegistryState>,
+    retirement_control: std::sync::OnceLock<crate::control::SyncControl>,
     /// Moved by retiring a scope: provider deletion and a quarantine
     /// (`disable_scope`), which retires the scope the same way, so parked and
     /// deferred obligations recorded before either are revoked. Drive
@@ -213,7 +200,7 @@ impl ScopeDriveGuard {
     }
 
     /// The full fence this drive must publish under: the account-wide
-    /// registry generation plus the scope's own delete counter.
+    /// registry generation plus the scope's own drive counter.
     #[must_use]
     pub fn drive_generation(&self) -> DriveGeneration {
         self.generation
@@ -223,13 +210,13 @@ impl ScopeDriveGuard {
 /// The generation pair a drive publishes under.
 ///
 /// `registry` moves when account topology is replaced wholesale;
-/// `scope` moves when THIS scope is deleted. Splitting them is what
-/// stops one scope's deletion from fencing every sibling drive.
+/// `scope` moves when THIS scope is deleted or its cursor is replaced. Splitting them
+/// keeps sibling drives independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DriveGeneration {
     pub registry: TopologyGeneration,
-    pub scope: ScopeDeleteGeneration,
+    pub scope: ScopeDriveGeneration,
 }
 
 impl DriveGeneration {
@@ -238,9 +225,18 @@ impl DriveGeneration {
     /// that take it (`publish_if_drive_generation`, `park_scope_for_drive`).
     /// The registry's own leases and snapshots issue current ones.
     #[must_use]
-    pub fn new(registry: TopologyGeneration, scope: ScopeDeleteGeneration) -> Self {
+    pub fn new(registry: TopologyGeneration, scope: ScopeDriveGeneration) -> Self {
         Self { registry, scope }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollOwnership(TopologyGeneration, ScopeIncarnation);
+
+pub(crate) enum DriveOutcome<T> {
+    Completed(T),
+    Retired,
+    Superseded,
 }
 
 impl CursorRegistry {
@@ -306,7 +302,8 @@ impl CursorRegistry {
             .deleted();
     }
 
-    /// Store the latest cursor for a scope.
+    /// Replace the latest cursor for a scope, returning false while its
+    /// change lane has a pending or owed retirement.
     ///
     /// Every cursor reaching the registry has already had its outer envelope
     /// version validated at the seam that produced it - the changes and
@@ -320,24 +317,66 @@ impl CursorRegistry {
     /// third-party `Account` impl is a bad-cursor condition the engine already
     /// knows how to recover from at the seams. Aborting the process for it
     /// would trade a recoverable resync for an outage.
-    pub fn put(&self, cursor: ChangeCursor) {
-        self.put_registered(RegisteredCursor {
-            cursor,
-            lane_generation: None,
-            chain: None,
-        });
+    pub fn put(&self, cursor: ChangeCursor) -> bool {
+        self.replace_cursor(cursor, None)
     }
 
     /// [`Self::put`] carrying the change-lane generation `cursor` was read or
     /// established under, from the same read. A live drive stamps it onto the
     /// positions it publishes; a position published from a value-only entry
     /// carries no lane authority and is not made durable.
-    pub fn put_with_generation(&self, cursor: ChangeCursor, lane_generation: LaneGeneration) {
-        self.put_registered(RegisteredCursor {
-            cursor,
-            lane_generation: Some(lane_generation),
-            chain: None,
-        });
+    pub fn put_with_generation(
+        &self,
+        cursor: ChangeCursor,
+        lane_generation: LaneGeneration,
+    ) -> bool {
+        self.replace_cursor(cursor, Some(lane_generation))
+    }
+
+    pub(crate) fn bind_retirement_control(&self, control: &crate::control::SyncControl) {
+        self.retirement_control.get_or_init(|| control.clone());
+    }
+
+    fn replace_cursor(
+        &self,
+        cursor: ChangeCursor,
+        lane_generation: Option<LaneGeneration>,
+    ) -> bool {
+        let mut state = self.state.write().expect("poisoned");
+        let Ok(_admission) = self.admit_replacement(&cursor.scope) else {
+            return false;
+        };
+        self.replace_locked(&mut state, cursor, lane_generation);
+        true
+    }
+
+    fn admit_replacement(
+        &self,
+        scope: &CursorScope,
+    ) -> Result<Option<retirements::AdmittedLane<'_>>, crate::Error> {
+        self.retirement_control
+            .get()
+            .map(|control| control.admit_cursor_replacement(scope))
+            .transpose()
+    }
+
+    fn replace_locked(
+        &self,
+        state: &mut RegistryState,
+        cursor: ChangeCursor,
+        lane_generation: Option<LaneGeneration>,
+    ) {
+        let scope = cursor.scope.clone();
+        state
+            .scope_generations
+            .entry(scope.clone())
+            .or_insert(ScopeDriveGeneration(0))
+            .advance();
+        state.validations.remove(&scope);
+        if let Some(cancel) = state.drive_cancels.get_mut(&scope) {
+            std::mem::take(cancel).cancel();
+        }
+        self.put_locked(state, cursor, lane_generation, None);
     }
 
     pub(crate) fn put_registered(&self, registered: RegisteredCursor) {
@@ -373,6 +412,9 @@ impl CursorRegistry {
             guard
                 .scope_cancels
                 .insert(cursor.scope.clone(), CancellationToken::new());
+            guard
+                .drive_cancels
+                .insert(cursor.scope.clone(), CancellationToken::new());
         }
         guard.cursors.insert(
             cursor.scope.clone(),
@@ -405,9 +447,9 @@ impl CursorRegistry {
         self.state.read().expect("poisoned").reach.clone()
     }
 
-    /// Publish one drive result while its account generation is still
-    /// current. The callback and optional cursor install happen under the
-    /// topology lock, making them atomic with reattach's generation fence.
+    /// Publish while the account topology generation is current. An install
+    /// replaces the cursor and advances the scope's drive fence. The callback
+    /// runs only after checking topology and, for an install, lane admission.
     pub fn publish_if_generation<R>(
         &self,
         cursor: Option<ChangeCursor>,
@@ -418,9 +460,13 @@ impl CursorRegistry {
         if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst)) != generation {
             return None;
         }
+        let _admission = match &cursor {
+            Some(cursor) => self.admit_replacement(&cursor.scope).ok()?,
+            None => None,
+        };
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor, None, None);
+            self.replace_locked(&mut guard, cursor, None);
         }
         Some(result)
     }
@@ -430,6 +476,34 @@ impl CursorRegistry {
     /// the engine's `EngineDirective::RestartScope` recovery path.
     pub fn delete(&self, scope: &CursorScope) {
         let mut state = self.state.write().expect("poisoned");
+        Self::delete_locked(&mut state, scope);
+        drop(state);
+        self.prune_drive_leases();
+    }
+
+    /// Consume a failed drive's entry and register retirement in one cut.
+    pub(crate) fn retire_for_restart(
+        &self,
+        scope: &CursorScope,
+        expected: Option<DriveGeneration>,
+        control: &crate::control::SyncControl,
+    ) -> Option<Option<crate::RetirementOp>> {
+        let mut state = self.state.write().expect("poisoned");
+        if expected.is_some_and(|generation| {
+            !state.cursors.contains_key(scope)
+                || self.drive_generation_locked(&state, scope) != generation
+        }) {
+            return None;
+        }
+        let reserved = control.reserve_classified_restart(scope, || {
+            Self::delete_locked(&mut state, scope);
+        });
+        drop(state);
+        self.prune_drive_leases();
+        Some(reserved)
+    }
+
+    fn delete_locked(state: &mut RegistryState, scope: &CursorScope) {
         state.parked.remove(scope);
         state.retry_not_before.remove(scope);
         state.validations.remove(scope);
@@ -447,8 +521,8 @@ impl CursorRegistry {
         state
             .scope_generations
             .entry(scope.clone())
-            .or_insert(ScopeDeleteGeneration(0))
-            .deleted();
+            .or_insert(ScopeDriveGeneration(0))
+            .advance();
         // ...and END any drive already in flight for THIS scope. The fence
         // above only refuses the publication; a drive parked on a provider
         // stream that never yields would otherwise hold the lease forever and
@@ -459,7 +533,12 @@ impl CursorRegistry {
         if let Some(cancel) = state.scope_cancels.remove(scope) {
             cancel.cancel();
         }
-        drop(state);
+        if let Some(cancel) = state.drive_cancels.remove(scope) {
+            cancel.cancel();
+        }
+    }
+
+    fn prune_drive_leases(&self) {
         // The lease entry deliberately SURVIVES the delete. Removing it
         // would let a re-established scope mint a second, different
         // mutex and drive the same scope concurrently with a drive still
@@ -602,6 +681,7 @@ impl CursorRegistry {
         for scope in &refused {
             replacement.incarnations.remove(scope);
             replacement.scope_cancels.remove(scope);
+            replacement.drive_cancels.remove(scope);
             for entry in replacement.membership_index.values_mut() {
                 entry.retain(|s| s != scope);
             }
@@ -629,13 +709,20 @@ impl CursorRegistry {
                 cancel.cancel();
             }
         }
+        // Every old drive loses the topology fence, including retained scopes.
+        for cancel in current.drive_cancels.values() {
+            cancel.cancel();
+        }
         for scope in replacement.cursors.keys() {
+            replacement
+                .drive_cancels
+                .insert(scope.clone(), CancellationToken::new());
             let incarnation = current.incarnations.get(scope).copied().unwrap_or_else(|| {
                 ScopeIncarnation(self.next_incarnation.fetch_add(1, Ordering::Relaxed))
             });
             replacement.incarnations.insert(scope.clone(), incarnation);
-            // A terminal park cancelled the old drive token. The new account
-            // fence revives the retained scope without changing its incarnation.
+            // A terminal park cancelled the lifetime token. The new topology
+            // revives the scope without changing its incarnation.
             let cancel = if current.parked.contains_key(scope) {
                 CancellationToken::new()
             } else {
@@ -652,7 +739,7 @@ impl CursorRegistry {
         // so a shape recorded on the live registry while the replacement was
         // staged is not lost.
         // Drive fences belong to the live registry, including deleted scopes:
-        // reintroducing a scope must never roll its delete counter backwards.
+        // reintroducing a scope must never roll its drive counter backwards.
         // The registry-wide bump fences this cutover independently.
         replacement
             .scope_generations
@@ -686,6 +773,14 @@ impl CursorRegistry {
     /// reintroduce a bare claim in a drive path; this stays only because
     /// removing a published item is not this crate's call.
     pub async fn claim_drive(&self, scope: &CursorScope) -> ScopeDriveGuard {
+        let guard = self.lock_drive(scope).await;
+        ScopeDriveGuard {
+            _guard: guard,
+            generation: self.drive_generation(scope),
+        }
+    }
+
+    async fn lock_drive(&self, scope: &CursorScope) -> OwnedMutexGuard<()> {
         let lease = {
             let mut leases = self.drive_leases.write().expect("poisoned");
             Arc::clone(
@@ -694,15 +789,11 @@ impl CursorRegistry {
                     .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
             )
         };
-        let guard = lease.lock_owned().await;
-        ScopeDriveGuard {
-            _guard: guard,
-            generation: self.drive_generation(scope),
-        }
+        lease.lock_owned().await
     }
 
-    /// The scope's drive-liveness token: cancelled on deletion, terminal
-    /// parking or a topology replacement that drops the scope. A replacement
+    /// The scope's lifetime token: cancelled on deletion, terminal parking
+    /// or a topology replacement that drops the scope. A topology replacement
     /// revives retained parked scopes with fresh tokens.
     ///
     /// `None` means no registered cursor. A cancelled token can also describe a
@@ -714,17 +805,44 @@ impl CursorRegistry {
         state.scope_cancels.get(scope).cloned()
     }
 
+    pub(crate) fn poll_registration(
+        &self,
+        scope: &CursorScope,
+    ) -> Option<(PollOwnership, CancellationToken)> {
+        let state = self.state.read().expect("poisoned");
+        Some((
+            PollOwnership(
+                TopologyGeneration(self.registry_generation.load(Ordering::SeqCst)),
+                *state.incarnations.get(scope)?,
+            ),
+            state.scope_cancels.get(scope)?.clone(),
+        ))
+    }
+
+    pub(crate) fn poll_is_current(&self, scope: &CursorScope, owner: PollOwnership) -> bool {
+        self.poll_registration(scope)
+            .is_some_and(|(current, token)| owner == current && !token.is_cancelled())
+    }
+
     /// Current fence pair for a scope.
     #[must_use]
     pub fn drive_generation(&self, scope: &CursorScope) -> DriveGeneration {
         let state = self.state.read().expect("poisoned");
+        self.drive_generation_locked(&state, scope)
+    }
+
+    fn drive_generation_locked(
+        &self,
+        state: &RegistryState,
+        scope: &CursorScope,
+    ) -> DriveGeneration {
         DriveGeneration {
             registry: TopologyGeneration(self.registry_generation.load(Ordering::SeqCst)),
             scope: state
                 .scope_generations
                 .get(scope)
                 .copied()
-                .unwrap_or(ScopeDeleteGeneration(0)),
+                .unwrap_or(ScopeDriveGeneration(0)),
         }
     }
 
@@ -735,14 +853,7 @@ impl CursorRegistry {
     pub fn park_scope_for_drive(&self, scope: &CursorScope, generation: DriveGeneration) -> bool {
         let mut state = self.state.write().expect("poisoned");
         if !state.cursors.contains_key(scope)
-            || TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
-                != generation.registry
-            || state
-                .scope_generations
-                .get(scope)
-                .copied()
-                .unwrap_or(ScopeDeleteGeneration(0))
-                != generation.scope
+            || self.drive_generation_locked(&state, scope) != generation
         {
             return false;
         }
@@ -768,14 +879,7 @@ impl CursorRegistry {
     ) -> bool {
         let mut state = self.state.write().expect("poisoned");
         if !state.cursors.contains_key(scope)
-            || TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
-                != generation.registry
-            || state
-                .scope_generations
-                .get(scope)
-                .copied()
-                .unwrap_or(ScopeDeleteGeneration(0))
-                != generation.scope
+            || self.drive_generation_locked(&state, scope) != generation
         {
             return false;
         }
@@ -801,7 +905,7 @@ impl CursorRegistry {
             .filter(|until| *until > now)
     }
 
-    /// Whether the current drive incarnation has a terminal recovery verdict.
+    /// Whether this scope is terminally parked.
     #[must_use]
     pub fn scope_is_parked(&self, scope: &CursorScope) -> bool {
         self.state
@@ -815,10 +919,9 @@ impl CursorRegistry {
     /// its scope generation are still current.
     ///
     /// This is the form every drive path uses.
-    /// [`CursorRegistry::publish_if_generation`] remains available and
-    /// unchanged for callers that only hold the account-wide value; it
-    /// cannot see a per-scope delete, so a drive that has one should
-    /// prefer this.
+    /// [`CursorRegistry::publish_if_generation`] remains
+    /// available for callers publishing a replacement under the account-wide
+    /// fence. Use this method to advance a cursor as part of a drive.
     pub fn publish_if_drive_generation<R>(
         &self,
         cursor: Option<ChangeCursor>,
@@ -827,20 +930,21 @@ impl CursorRegistry {
         publish: impl FnOnce() -> R,
     ) -> Option<R> {
         let mut guard = self.state.write().expect("poisoned");
-        if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
-            != generation.registry
-        {
+        if self.drive_generation_locked(&guard, scope) != generation {
             return None;
         }
-        if guard
-            .scope_generations
-            .get(scope)
-            .copied()
-            .unwrap_or(ScopeDeleteGeneration(0))
-            != generation.scope
-        {
-            return None;
-        }
+        // An install through this public door is a replacement of the entry:
+        // it must name the scope whose generation was checked, and it is
+        // refused while that scope's change lane retires or owes retirement.
+        let _admission = match &cursor {
+            Some(cursor) => {
+                if &cursor.scope != scope {
+                    return None;
+                }
+                self.admit_replacement(&cursor.scope).ok()?
+            }
+            None => None,
+        };
         let result = publish();
         if let Some(cursor) = cursor {
             self.put_locked(&mut guard, cursor, None, None);
@@ -867,15 +971,7 @@ impl CursorRegistry {
         gap: impl FnOnce(&R) -> bool,
     ) -> Option<Option<R>> {
         let mut guard = self.state.write().expect("poisoned");
-        if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
-            != generation.registry
-            || guard
-                .scope_generations
-                .get(scope)
-                .copied()
-                .unwrap_or(ScopeDeleteGeneration(0))
-                != generation.scope
-        {
+        if self.drive_generation_locked(&guard, scope) != generation {
             return None;
         }
         let result = publish();
@@ -924,17 +1020,21 @@ impl CursorRegistry {
     /// `claim_drive` for the life of the process": the fence alone rejects the
     /// dead drive's result but leaves it holding the lease.
     ///
-    /// `None` means the scope is absent or terminally parked, or that deletion
-    /// or parking cut the drive short. Both callers must stop touching that
-    /// incarnation. Parking retains the cursor for inspection, cancels the
-    /// current drive token and refuses later callbacks until a fence change.
+    /// `None` means the scope is absent or parked, or that retirement or
+    /// replacement cut the drive short. A later call can drive a replacement.
+    /// Parking retains the cursor for inspection until restart or topology change.
     pub async fn with_drive<T, F, Fut>(&self, scope: &CursorScope, drive: F) -> Option<T>
     where
         F: FnOnce(ChangeCursor, DriveGeneration) -> Fut,
         Fut: Future<Output = T>,
     {
-        self.with_drive_entry(scope, |entry, generation| drive(entry.cursor, generation))
+        match self
+            .with_drive_entry(scope, |entry, generation| drive(entry.cursor, generation))
             .await
+        {
+            DriveOutcome::Completed(value) => Some(value),
+            DriveOutcome::Retired | DriveOutcome::Superseded => None,
+        }
     }
 
     /// [`Self::with_drive`] handing the whole registered entry the lease
@@ -944,38 +1044,34 @@ impl CursorRegistry {
         &self,
         scope: &CursorScope,
         drive: F,
-    ) -> Option<T>
+    ) -> DriveOutcome<T>
     where
         F: FnOnce(RegisteredCursor, DriveGeneration) -> Fut,
         Fut: Future<Output = T>,
     {
-        let guard = self.claim_drive(scope).await;
-        // Cursor and token come out of ONE read: taken separately, a delete
-        // landing between them yields a cursor with no token, which is exactly
-        // the uncovered drive this method exists to rule out.
-        let (cursor, cancel) = {
+        let _lease = self.lock_drive(scope).await;
+        // Sample the entry and all its fences together: a replacement can
+        // land after lease admission, before this snapshot.
+        let (cursor, generation, scope_cancel, drive_cancel) = {
             let state = self.state.read().expect("poisoned");
             if state.parked.contains_key(scope) {
-                return None;
+                return DriveOutcome::Retired;
             }
-            let cursor = state.cursors.get(scope).cloned()?;
-            (cursor, state.scope_cancels.get(scope).cloned())
-        };
-        debug_assert!(
-            cancel.is_some(),
-            "every registered cursor carries a liveness token"
-        );
-        let generation = guard.drive_generation();
-        let driving = drive(cursor, generation);
-        let Some(cancel) = cancel else {
-            return Some(driving.await);
+            let Some(cursor) = state.cursors.get(scope).cloned() else {
+                return DriveOutcome::Retired;
+            };
+            (
+                cursor,
+                self.drive_generation_locked(&state, scope),
+                state.scope_cancels[scope].clone(),
+                state.drive_cancels[scope].clone(),
+            )
         };
         tokio::select! {
-            // Biased so an already-dead scope never gets its drive polled
-            // once: the first poll is where the wire work starts.
             biased;
-            () = cancel.cancelled() => None,
-            driven = driving => Some(driven),
+            () = scope_cancel.cancelled() => DriveOutcome::Retired,
+            () = drive_cancel.cancelled() => DriveOutcome::Superseded,
+            driven = async { drive(cursor, generation).await } => DriveOutcome::Completed(driven),
         }
     }
 }
@@ -1016,6 +1112,8 @@ mod tests {
             let generation = registry.drive_generation(&scope);
             let incarnation = registry.all_scope_incarnations();
             let token = registry.scope_cancel(&scope).expect("live token");
+            let hold = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            assert!(registry.pace_scope_for_drive(&scope, generation, hold));
             assert!(registry.park_scope_for_drive(&scope, generation));
             assert!(registry.scope_is_parked(&scope));
             assert!(token.is_cancelled());
@@ -1027,8 +1125,9 @@ mod tests {
                     .is_cancelled()
             );
 
-            // Cursor advancement and an unrelated deletion do not revive it.
+            // Replacing the position preserves the terminal verdict and hold.
             registry.put(cursor(scope.clone(), b"advanced"));
+            assert_eq!(registry.scope_retry_not_before(&scope), Some(hold));
             registry.delete(&sibling);
             assert!(registry.scope_is_parked(&scope));
             if replace_account {
@@ -1180,7 +1279,7 @@ mod tests {
         assert_eq!(live.drive_generation(&scope).scope, generation);
         live.delete(&scope);
         let mut expected = generation;
-        expected.deleted();
+        expected.advance();
         assert_eq!(live.drive_generation(&scope).scope, expected);
     }
 
@@ -1241,6 +1340,27 @@ mod tests {
 
         assert!(published.is_none(), "a deleted scope must reject its drive");
         assert!(registry.snapshot(&scope).is_none());
+    }
+
+    /// A publication names the scope whose generation it checked; an install
+    /// for another scope is refused, not placed under the wrong fence.
+    #[tokio::test]
+    async fn a_drive_publication_refuses_an_install_for_another_scope() {
+        let registry = CursorRegistry::new();
+        let mine = CursorScope::Type(ObjectType::Email);
+        let other = CursorScope::Type(ObjectType::CalendarEvent);
+        registry.put(cursor(mine.clone(), b"before"));
+        let drive = registry.claim_drive(&mine).await;
+
+        let published = registry.publish_if_drive_generation(
+            Some(cursor(other.clone(), b"foreign")),
+            &mine,
+            drive.drive_generation(),
+            || (),
+        );
+
+        assert!(published.is_none());
+        assert!(registry.snapshot(&other).is_none());
     }
 
     /// ...but it must not fence anybody ELSE. An account-wide generation

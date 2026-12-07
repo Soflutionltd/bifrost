@@ -216,7 +216,7 @@ async fn a_restart_of_a_folder_whose_deletion_is_pending_does_nothing() {
     engine.detach(&id).await.expect("detach");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dispatched_ingress_deletion_preserves_replacement_rows() {
     let scope = folder("recreated");
     let (engine, slot, id, _rx) = attach("deletion-ingress-replay", vec![scope.clone()]).await;
@@ -227,10 +227,19 @@ async fn dispatched_ingress_deletion_preserves_replacement_rows() {
         .await;
     assert!(retirement.is_some());
     let replacement = common::cursor_for(&scope, b"replacement");
-    slot.writer()
-        .persist_established(replacement.clone())
-        .await
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match slot.writer().persist_established(replacement.clone()).await {
+                Ok(()) => break,
+                Err(Error::LaneRetirementPending) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("replacement write failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("retirement settles");
     let before = engine
         .checkpoints
         .read_change_lane(&id, &scope)

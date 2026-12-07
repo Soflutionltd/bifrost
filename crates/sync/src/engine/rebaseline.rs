@@ -393,7 +393,12 @@ async fn attempt(
             )
         })
         .await;
-    leased.unwrap_or(Attempt::NotReady)
+    match leased {
+        crate::cursor::DriveOutcome::Completed(attempt) => attempt,
+        crate::cursor::DriveOutcome::Retired | crate::cursor::DriveOutcome::Superseded => {
+            Attempt::NotReady
+        }
+    }
 }
 
 /// Reopens a scope's observation gate when an attempt ends however it ends.

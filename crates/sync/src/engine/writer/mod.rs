@@ -67,17 +67,39 @@ pub(crate) async fn restore_proof_order(
     Ok(coverage)
 }
 
+struct SealAttempts(SyncControl);
+
+impl Drop for SealAttempts {
+    fn drop(&mut self) {
+        self.0.lane_retirements().seal();
+    }
+}
+
 /// Ack writer task. One per attached account. Receives `AckRequest`
 /// messages on `rx` and durably persists the carried checkpoint via
 /// the `CheckpointStore`. Notifies the control's checkpoint watch so
 /// `pause()` / `checkpoint_now()` waiters wake on a real persisted
 /// boundary. Exits when the channel closes (slot detach).
-pub(crate) async fn ack_writer(
+pub(crate) fn ack_writer(
     account_id: AccountId,
     store: impl Into<WriterStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
     inbox: impl Into<WriterInbox>,
+) -> impl Future<Output = ()> {
+    // Arm before polling, so even dropping an unstarted writer seals
+    // ingress attempts started through the already-bound control.
+    let seal = SealAttempts(control.clone());
+    run_ack_writer(account_id, store, control, coverage, inbox, seal)
+}
+
+async fn run_ack_writer(
+    account_id: AccountId,
+    store: impl Into<WriterStore>,
+    control: SyncControl,
+    coverage: Arc<PendingCoverage>,
+    inbox: impl Into<WriterInbox>,
+    _seal_attempts: SealAttempts,
 ) {
     let WriterInbox {
         mut rx,
@@ -103,6 +125,12 @@ pub(crate) async fn ack_writer(
         },
     };
     let retirement_control = control.clone();
+    assert!(
+        store
+            .retirements
+            .set(Arc::clone(control.lane_retirements()))
+            .is_ok()
+    );
     let mut writer = Writer {
         account_id,
         store,
@@ -124,8 +152,8 @@ pub(crate) async fn ack_writer(
     // nothing ready, and whatever is left once it closes, so a verdict whose
     // flusher never ran is still applied before this attachment ends.
     //
-    // A retirement the store refused stays registered and keeps its lanes
-    // gated. Nothing else may post or wake again, so a failed drain arms a
+    // A pending cut or a durable owed mark keeps its lane gated. If
+    // nothing else posts or wakes again, the outstanding work arms a
     // timed retry with backoff: a recreated folder must start syncing once the
     // store recovers, not after the next detach. The deadline survives
     // ordinary requests and an expired one is served ahead of them.
@@ -134,22 +162,22 @@ pub(crate) async fn ack_writer(
         let request = tokio::select! {
             biased;
             () = retirement_control.lane_retirements().posted() => {
-                writer.drain_retirements().await;
+                writer.drain_retirements(false).await;
                 if writer.store.displaced() {
                     writer.stand_down();
                     return;
                 }
-                retirement_retry.after_drain(retirement_control.lane_retirements().has_work());
+                retirement_retry.after_drain(writer.retirements_unresolved());
                 continue;
             },
             () = retirement_retry.expired(), if retirement_retry.armed() => {
                 retirement_retry.fired();
-                writer.drain_retirements().await;
+                writer.drain_retirements(true).await;
                 if writer.store.displaced() {
                     writer.stand_down();
                     return;
                 }
-                retirement_retry.after_drain(retirement_control.lane_retirements().has_work());
+                retirement_retry.after_drain(writer.retirements_unresolved());
                 continue;
             },
             request = rx.recv() => match request {
@@ -167,11 +195,13 @@ pub(crate) async fn ack_writer(
             }
         };
         writer.dispatch(request).await;
+        retirement_retry.after_drain(writer.retirements_unresolved());
         if writer.store.displaced() {
             writer.stand_down();
             return;
         }
     }
+    retirement_control.lane_retirements().stop_admission();
     while let Some(request) = verdicts.take() {
         writer.dispatch(request).await;
         if writer.store.displaced() {
@@ -179,7 +209,7 @@ pub(crate) async fn ack_writer(
             return;
         }
     }
-    writer.drain_retirements().await;
+    writer.drain_retirements(false).await;
     if writer.store.displaced() {
         writer.stand_down();
         return;

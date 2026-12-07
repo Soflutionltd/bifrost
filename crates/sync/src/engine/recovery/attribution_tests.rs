@@ -79,7 +79,13 @@ async fn a_queued_quarantine_spares_a_cursor_restored_since_its_drive() {
     let request = |identity| ReopenRequest::Recovery {
         scope: Some(scope.clone()),
         error: revoked(&scope),
-        stamp: Stamp::for_drive(generation, &scope, identity, Some(&scope)),
+        stamp: Stamp::for_drive(
+            generation,
+            &scope,
+            identity,
+            slot.cursors.drive_generation(&scope),
+            Some(&scope),
+        ),
     };
 
     let cursor = slot.cursors.snapshot(&scope).expect("cursor");
@@ -120,20 +126,22 @@ fn a_drive_stamps_scope_identity_only_for_the_scope_it_drove() {
         crate::cursor::ScopeIncarnation::for_test(4),
     );
     let driven = folder("driven");
+    let drive = crate::cursor::CursorRegistry::new().drive_generation(&driven);
     assert_eq!(
-        Stamp::for_drive(generation, &driven, identity, Some(&folder("other"))),
+        Stamp::for_drive(generation, &driven, identity, drive, Some(&folder("other"))),
         Stamp::Incarnation(generation)
     );
     assert_eq!(
-        Stamp::for_drive(generation, &driven, identity, None),
+        Stamp::for_drive(generation, &driven, identity, drive, None),
         Stamp::Incarnation(generation)
     );
     assert_eq!(
-        Stamp::for_drive(generation, &driven, identity, Some(&driven)),
+        Stamp::for_drive(generation, &driven, identity, drive, Some(&driven)),
         Stamp::Scope {
             generation,
             incarnation: identity.1,
             epoch: identity.0,
+            drive,
         }
     );
 }
@@ -301,5 +309,56 @@ async fn a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announc
     );
     assert_eq!(downgrade_warnings(&mut rx), 1);
     drop(ctx);
+    engine.detach(&id).await.expect("detach");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_waiting_for_its_owner_spares_a_replaced_cursor() {
+    let scope = folder("replaced");
+    let account = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let (engine, slot, id) = attach(
+        "stale-restart",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let stamp = Stamp::for_drive(
+        slot.current.load().generation(),
+        &scope,
+        scope_identity(&slot.cursors, &scope).expect("registered"),
+        slot.cursors.drive_generation(&scope),
+        Some(&scope),
+    );
+    let owner = slot
+        .coverage
+        .establishment_owner(&scope)
+        .acquire_preempting()
+        .await;
+    let restart = crate::engine::supervisor::dispatch(
+        &slot,
+        ReopenRequest::Recovery {
+            scope: Some(scope.clone()),
+            error: crate::engine_errors::restart_scope_error(
+                scope.clone(),
+                bifrost_types::AccountOperation::SyncChanges,
+            ),
+            stamp,
+        }
+        .into(),
+        slot.deferred_schema_reset.completed(),
+    );
+    let mut restart = std::pin::pin!(restart);
+    assert!(
+        futures::poll!(&mut restart).is_pending(),
+        "restart waits for its owner"
+    );
+    let replacement = common::cursor_for(&scope, b"replacement");
+    assert!(slot.cursors.put(replacement.clone()));
+    let generation = slot.cursors.drive_generation(&scope);
+    let coverage_fence = slot.coverage.scope_fence(&scope);
+    drop(owner);
+    restart.await;
+    assert_eq!(slot.cursors.snapshot(&scope), Some(replacement));
+    assert_eq!(slot.cursors.drive_generation(&scope), generation);
+    assert_eq!(slot.coverage.scope_fence(&scope), coverage_fence);
     engine.detach(&id).await.expect("detach");
 }

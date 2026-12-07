@@ -30,6 +30,7 @@ pub(crate) struct FencedStore {
     displaced: AtomicBool,
     row_sequence: AtomicU64,
     ledger_writes: Mutex<LedgerWrites>,
+    pub(super) retirements: std::sync::OnceLock<Arc<crate::cursor::retirements::LaneRetirements>>,
 }
 
 type PurgeMarks = HashSet<(CursorScope, PurgeLane)>;
@@ -180,6 +181,7 @@ impl FencedStore {
             fence,
             displaced: AtomicBool::new(false),
             row_sequence: AtomicU64::new(0),
+            retirements: Default::default(),
             ledger_writes: Mutex::default(),
         }
     }
@@ -295,6 +297,16 @@ impl FencedStore {
 
     pub(super) fn ledger_uncertain(&self) -> bool {
         self.ledger_state().pending.is_some()
+    }
+
+    pub(crate) fn change_retirement_owed(&self, scope: &CursorScope) -> bool {
+        let state = self.ledger_state();
+        let key = (scope.clone(), PurgeLane::Change);
+        state.confirmed_ops.contains_key(&key)
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.ops.contains_key(&key))
     }
 
     pub(super) fn retirement_is_durable(

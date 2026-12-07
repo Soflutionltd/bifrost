@@ -300,6 +300,7 @@ impl AccountSlot {
             expected_generation: None,
             attributed: None,
             scope_presence: None,
+            failed_drive: None,
             attributed_fence: None,
         }
     }

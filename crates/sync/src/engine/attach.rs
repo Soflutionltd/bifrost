@@ -10,7 +10,7 @@ enum Established {
     /// The scope's condemned change row could not be purged (the reset of a
     /// retired lineage's cursor was refused). Carries the lifecycle epoch the
     /// decision was made at, for the parked restart that retries it.
-    PurgeBlocked(crate::cursor::LifecycleEpoch),
+    PurgeBlocked(crate::cursor::LifecycleEpoch, Option<crate::RetirementOp>),
 }
 
 /// Owns pre-installation cleanup even when the caller drops attach. Keep the
@@ -445,6 +445,7 @@ impl SyncEngine {
 
         control.bind_control_events(account_control_tx);
         control.bind_retirement_store(&fenced);
+        cursors.bind_retirement_control(&control);
 
         let (ack_tx, ack_rx) = mpsc::channel::<WriterRequest>(256);
         let writer = WriterHandle::new(ack_tx)
@@ -507,7 +508,7 @@ impl SyncEngine {
         // the account's and still fails the attach.
         let mut stored = HashMap::new();
         let mut unreadable = false;
-        let mut blocked: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
+        let mut blocked = HashMap::new();
         for scope in &scopes {
             match writer
                 .get_change_cursor_classified(scope.clone(), None)
@@ -527,7 +528,7 @@ impl SyncEngine {
                     }
                     stored.insert(scope.clone(), lane);
                 }
-                Err(ChangeRead::PurgeBlocked(error)) => {
+                Err(ChangeRead::PurgeBlocked(error, op)) => {
                     tracing::warn!(
                         target: "bifrost.sync.attach",
                         account = ?account_id,
@@ -536,7 +537,7 @@ impl SyncEngine {
                         "the store refuses an owed purge of this scope's change row; \
                          the scope is retried later, the account attaches"
                     );
-                    blocked.insert(scope.clone(), cursors.lifecycle_epoch(scope));
+                    blocked.insert(scope.clone(), (cursors.lifecycle_epoch(scope), op));
                 }
                 // The classified read never answers a ledger fault as
                 // `SchemaIncompatible` (see `purge_read_error`), so this is a
@@ -611,8 +612,8 @@ impl SyncEngine {
             .await;
             match established {
                 Ok(Established::Scope(InitialScope::Ready)) => {}
-                Ok(Established::PurgeBlocked(epoch)) => {
-                    blocked.insert(scope, epoch);
+                Ok(Established::PurgeBlocked(epoch, op)) => {
+                    blocked.insert(scope, (epoch, op));
                 }
                 Ok(Established::Scope(InitialScope::DeferredInventory(mut inventory))) => {
                     // The writer's account schema reset advances the coverage
@@ -1009,7 +1010,8 @@ impl SyncEngine {
         // the settle and re-parks on another refusal, and which establishes
         // the folder fresh once the purge lands. Seeded before the supervisor
         // exists, so nothing it dispatches can see the scope unowned.
-        for (scope, epoch) in blocked {
+        for (scope, (epoch, op)) in blocked {
+            ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
             ctx.deferred_repairs.owe_purge(scope, epoch, &ctx);
         }
 
@@ -1148,17 +1150,19 @@ impl SyncEngine {
             .is_some_and(|cursor| account.cursor_selection_changed(cursor))
         {
             let epoch = cursors.lifecycle_epoch(&scope);
-            match super::establish::retire_for_classified_restart(control, writer, &scope).await {
+            let (op, reset) =
+                super::establish::retire_for_classified_restart(control, writer, &scope).await;
+            match reset {
                 Ok(()) => {}
                 Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
-                Err(_) => return Ok(Established::PurgeBlocked(epoch)),
+                Err(_) => return Ok(Established::PurgeBlocked(epoch, op)),
             }
             fence = control.publication_ledger().scope_fence(&scope);
             lane = writer
                 .get_change_cursor_classified(scope.clone(), None)
                 .await
                 .map_err(|read| match read {
-                    ChangeRead::PurgeBlocked(error) | ChangeRead::Failed(error) => error,
+                    ChangeRead::PurgeBlocked(error, _) | ChangeRead::Failed(error) => error,
                 })?;
         }
         let fresh = lane.checkpoint.is_none();
@@ -1197,11 +1201,11 @@ impl SyncEngine {
                         // preflight it blocks this scope only: the scope goes
                         // to a parked restart and the account attaches.
                         let epoch = cursors.lifecycle_epoch(&scope);
-                        match super::establish::retire_for_classified_restart(
+                        let (op, reset) = super::establish::retire_for_classified_restart(
                             control, writer, &scope,
                         )
-                        .await
-                        {
+                        .await;
+                        match reset {
                             Ok(()) => {}
                             Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
                             Err(error) => {
@@ -1212,14 +1216,14 @@ impl SyncEngine {
                                     "a retired lineage's cursor could not be purged; \
                                      the scope is retried later, the account attaches"
                                 );
-                                return Ok(Established::PurgeBlocked(epoch));
+                                return Ok(Established::PurgeBlocked(epoch, op));
                             }
                         }
                         let lane = writer
                             .get_change_cursor_classified(scope.clone(), None)
                             .await
                             .map_err(|read| match read {
-                                super::writer::ChangeRead::PurgeBlocked(error)
+                                super::writer::ChangeRead::PurgeBlocked(error, _)
                                 | super::writer::ChangeRead::Failed(error) => error,
                             })?;
                         return Ok(Established::Scope(InitialScope::DeferredInventory(
@@ -2094,7 +2098,7 @@ async fn reread_deferred(
     {
         Ok(lane) => lane,
         // A condemned row whose purge is refused: a restart owns the scope.
-        Err(ChangeRead::PurgeBlocked(_)) => return Reread::Invalidated,
+        Err(ChangeRead::PurgeBlocked(..)) => return Reread::Invalidated,
         Err(ChangeRead::Failed(_)) => return Reread::Failed,
     };
     let generations = lane.generations();

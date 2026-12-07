@@ -42,6 +42,25 @@ impl Writer {
                 return;
             }
         };
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        if ledger.owed_retirement(&req.scope, lane).is_some()
+            && let Err(error) = super::reset::settle_purge(
+                &self.account_id,
+                &self.store,
+                ledger,
+                &mut self.completed_backfills,
+                &mut self.provisional.rows,
+                &req.scope,
+                lane,
+            )
+            .await
+        {
+            self.control.retire_publication(req.publication);
+            if let Some(done) = req.complete {
+                let _ = done.send(Err(Error::AckStore(Box::new(error))));
+            }
+            return;
+        }
         // A publication of a retired lineage is refused before anything reads
         // its claim or the ledger, whether it was minted by this attachment or
         // replayed from an earlier one: its position describes rows a lineage

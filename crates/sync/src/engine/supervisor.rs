@@ -88,7 +88,8 @@ pub enum Stamp {
     /// reopen lock and before any effect, unless the registry still holds
     /// that incarnation at that epoch; a restart rechecks both under the
     /// scope's establishment owner before it deletes anything, and its
-    /// continuation keeps the stamped epoch. The account generation alone
+    /// continuation keeps the stamped epoch. A restart also consumes the
+    /// stamped drive generation under the registry write lock. The account generation alone
     /// cannot tell a cursor from its replacement: a quarantine queued behind
     /// an establish-if-absent that restored the scope would otherwise delete
     /// the fresh cursor. Limit: a provider deletion whose epoch bump preceded
@@ -99,6 +100,7 @@ pub enum Stamp {
         generation: crate::types::AccountGeneration,
         incarnation: crate::cursor::ScopeIncarnation,
         epoch: crate::cursor::LifecycleEpoch,
+        drive: crate::cursor::DriveGeneration,
     },
     /// Names no incarnation; acts on whichever is current when the listener
     /// reaches it. The engine leaves only a consumer-injected
@@ -127,6 +129,7 @@ impl Stamp {
             crate::cursor::LifecycleEpoch,
             crate::cursor::ScopeIncarnation,
         ),
+        drive: crate::cursor::DriveGeneration,
         target: Option<&CursorScope>,
     ) -> Self {
         match target {
@@ -134,6 +137,7 @@ impl Stamp {
                 generation,
                 incarnation: identity.1,
                 epoch: identity.0,
+                drive,
             },
             _ => Self::Incarnation(generation),
         }
@@ -142,7 +146,7 @@ impl Stamp {
 
 /// Sample `scope`'s lifecycle epoch, then its registry incarnation; `None`
 /// when it has no registered cursor. A drive reads this before its post-
-/// admission fence check: a deletion bumps the scope's delete generation, so a
+/// admission fence check: a deletion bumps the scope's drive generation, so a
 /// sample that crossed a delete and reinsertion fails that check and the drive
 /// is skipped, and the stamp never names the replacement.
 pub(crate) fn scope_identity(
@@ -451,12 +455,16 @@ async fn recover(
     // The dispatch then checks the typed target against it.
     if let (
         Stamp::Scope {
-            incarnation, epoch, ..
+            incarnation,
+            epoch,
+            drive,
+            ..
         },
         Some(scope),
     ) = (stamp, scope.as_ref())
     {
         recovery.attributed = Some((scope.clone(), epoch));
+        recovery.failed_drive = Some(drive);
         recovery.scope_presence = Some(crate::engine::recovery::ScopePresence::Registered(
             incarnation,
         ));

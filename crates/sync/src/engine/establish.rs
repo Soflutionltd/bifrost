@@ -11,19 +11,35 @@ pub(super) async fn retire_for_classified_restart(
     control: &SyncControl,
     writer: &WriterHandle,
     scope: &CursorScope,
+) -> (Option<crate::RetirementOp>, Result<(), Error>) {
+    let op = control.reserve_classified_restart(scope, || {});
+    (
+        op,
+        finish_classified_restart(control, writer, scope, op).await,
+    )
+}
+
+pub(super) async fn finish_classified_restart(
+    control: &SyncControl,
+    writer: &WriterHandle,
+    scope: &CursorScope,
+    op: Option<crate::RetirementOp>,
 ) -> Result<(), Error> {
-    control.raise_scope_fence(scope);
-    if control
-        .retire_at_ingress(std::slice::from_ref(scope), &[crate::PurgeLane::Change])
-        .await
-        .is_none()
-    {
+    let Some(op) = op else {
         return writer.reset_scope_for_restart(scope.clone()).await;
+    };
+    control.start_retirement(op, std::slice::from_ref(scope), &[crate::PurgeLane::Change]);
+    let result = writer.get_change_cursor(scope.clone(), None).await;
+    if matches!(result, Err(Error::LaneRetirementPending)) {
+        // A ready attempt may have been scheduled behind the writer's
+        // first drain. Give its completion one turn before parking repair.
+        tokio::task::yield_now().await;
+        return writer
+            .get_change_cursor(scope.clone(), None)
+            .await
+            .map(|_| ());
     }
-    writer
-        .get_change_cursor(scope.clone(), None)
-        .await
-        .map(|_| ())
+    result.map(|_| ())
 }
 
 /// How `run_establish` obtained a scope's cursor. Reattach uses this to
@@ -383,8 +399,8 @@ pub(in crate::engine) async fn run_establish(
             // retries the purge, instead of failing every other folder (a
             // reattach would otherwise fail the replacement and spend the
             // account's restart budget). The standing rule for initial attach.
-            Err(crate::engine::writer::ChangeRead::PurgeBlocked(error)) => {
-                *purge = PurgeEvidence::Failed;
+            Err(crate::engine::writer::ChangeRead::PurgeBlocked(error, op)) => {
+                *purge = PurgeEvidence::Failed(op);
                 return Err(error);
             }
             // A replacement can still abort. Never clear an unreadable stored
@@ -469,9 +485,10 @@ pub(in crate::engine) async fn run_establish(
                         if ctx.cursors.lifecycle_epoch(&scope) != lifecycle {
                             return Err(Error::Superseded);
                         }
-                        let reset = retire_for_classified_restart(control, writer, &scope).await;
+                        let (op, reset) =
+                            retire_for_classified_restart(control, writer, &scope).await;
                         *walk_fence = coverage.scope_fence(&scope);
-                        *purge = PurgeEvidence::of(&reset);
+                        *purge = PurgeEvidence::of(op, &reset);
                         reset?;
                         return Err(Error::Account(crate::engine_errors::restart_scope_error(
                             scope.clone(),
@@ -634,9 +651,9 @@ pub(in crate::engine) async fn run_establish(
                     if ctx.cursors.lifecycle_epoch(&scope) != lifecycle {
                         return Err(Error::Superseded);
                     }
-                    let reset = retire_for_classified_restart(control, writer, &scope).await;
+                    let (op, reset) = retire_for_classified_restart(control, writer, &scope).await;
                     *walk_fence = coverage.scope_fence(&scope);
-                    *purge = PurgeEvidence::of(&reset);
+                    *purge = PurgeEvidence::of(op, &reset);
                     reset?;
                 }
                 Err(Error::EstablishCursorTerminated(error))
@@ -661,17 +678,17 @@ pub(in crate::engine) enum PurgeEvidence {
     /// The scope's change row may still be there behind a condemnation or an
     /// owed purge mark this establishment could not settle (its latest reset
     /// failed, or the store refused the purge its read owed first), and
-    /// nothing may read it before a purge commits. The restart the caller
-    /// owes for it settles the mark at its own read, then resets.
-    Failed,
+    /// nothing may read it before a purge commits. If this establishment
+    /// registered a retirement, its retry resumes the original op.
+    Failed(Option<crate::RetirementOp>),
 }
 
 impl PurgeEvidence {
-    fn of(reset: &Result<(), Error>) -> Self {
+    fn of(op: Option<crate::RetirementOp>, reset: &Result<(), Error>) -> Self {
         if reset.is_ok() {
             Self::Committed
         } else {
-            Self::Failed
+            Self::Failed(op)
         }
     }
 }

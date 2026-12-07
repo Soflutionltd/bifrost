@@ -238,6 +238,7 @@ async fn handle_engine_directive(
                     ),
                     attributed: ctx.attributed.clone(),
                     scope_presence: ctx.scope_presence,
+                    failed_drive: ctx.failed_drive,
                     attributed_fence: ctx.attributed_fence,
                     observed_schema_reset: ctx.observed_schema_reset,
                 };
@@ -460,6 +461,7 @@ pub(super) fn tail_context<'a>(
             .filter(|_| attributed == ctx.attributed),
         attributed,
         scope_presence,
+        failed_drive: None,
         observed_schema_reset: ctx.observed_schema_reset,
     })
 }
@@ -494,6 +496,12 @@ async fn repair_or_park(
             broadcast_warning(&ctx.delivery, Some(scope.clone()), warning);
         }
     };
+    if ctx
+        .failed_drive
+        .is_some_and(|drive| ctx.cursors.drive_generation(&scope) != drive)
+    {
+        return RecoveryFollowUp::None;
+    }
     let epoch = repair_epoch(ctx, &scope);
     // A folder the provider deleted is not restarted, nor its restart parked:
     // the queued deletion retires and purges it.

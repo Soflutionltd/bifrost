@@ -395,3 +395,43 @@ async fn certified_frontier_requires_numbered_terminal_delivery() {
     assert!(matches!(terminal.event.as_ref(), SyncEvent::Done(Some(_))));
     assert!(terminal.ack_token().is_some());
 }
+
+#[tokio::test]
+async fn replacement_cuts_a_drive_stalled_on_its_provider_stream() {
+    use crate::cursor::DriveOutcome;
+
+    let (account, opened, _release) = wedged();
+    let h = Harness::new(account);
+    let scope = CursorScope::Account;
+    let lifetime = h.cursors.scope_cancel(&scope).expect("poll lifetime");
+    let drive = h.cursors.with_drive_entry(&scope, |entry, generation| {
+        super::changes::drive_changes_stream_admitted(
+            h.account.as_ref(),
+            scope.clone(),
+            entry.cursor.clone(),
+            Arc::clone(&h.cursors),
+            Arc::clone(&h.delivery),
+            h.boundary.subscribe(),
+            h.control.clone(),
+            generation,
+            None,
+            Some(entry),
+        )
+    });
+    let mut drive = std::pin::pin!(drive);
+    assert!(futures::poll!(&mut drive).is_pending());
+    opened.notified().await;
+    assert!(h.cursors.put(cursor_for(&scope, b"replacement")));
+    assert!(matches!(
+        futures::poll!(&mut drive),
+        std::task::Poll::Ready(DriveOutcome::Superseded)
+    ));
+    assert!(!lifetime.is_cancelled());
+    let next = h
+        .cursors
+        .with_drive_entry(&scope, |entry, _| async { entry.cursor })
+        .await;
+    assert!(
+        matches!(next, DriveOutcome::Completed(cursor) if cursor.server_state.bytes == b"replacement")
+    );
+}

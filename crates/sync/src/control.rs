@@ -112,7 +112,7 @@ struct SyncControlInner {
     /// supersession by a newer broadcast in the same stream - so an
     /// unacked batch can never wedge boundary waiters indefinitely.
     publications: Arc<crate::cursor::PendingCoverage>,
-    retirements: crate::cursor::retirements::LaneRetirements,
+    retirements: Arc<crate::cursor::retirements::LaneRetirements>,
     // A retained control must not keep the attachment's store alive.
     retirement_store: std::sync::OnceLock<std::sync::Weak<crate::engine::writer::FencedStore>>,
     priority: watch::Sender<Priority>,
@@ -137,7 +137,7 @@ impl SyncControl {
         )
     }
 
-    pub(crate) fn lane_retirements(&self) -> &crate::cursor::retirements::LaneRetirements {
+    pub(crate) fn lane_retirements(&self) -> &Arc<crate::cursor::retirements::LaneRetirements> {
         &self.inner.retirements
     }
 
@@ -155,21 +155,47 @@ impl SyncControl {
         scopes: &[bifrost_types::CursorScope],
         lanes: &[crate::PurgeLane],
     ) -> Option<crate::RetirementOp> {
-        let store = self.inner.retirement_store.get()?.upgrade()?;
-        if scopes.is_empty() {
-            return None;
-        }
-        let op = self
-            .lane_retirements()
-            .post_ingress(self, store.fence(), scopes, lanes);
-        // Registration is the commitment: the lanes are gated and the writer
-        // owns resolving the op from here, by its own wake and at close. The
-        // early store attempt runs detached so the caller never waits on the
-        // store: the lifecycle reader awaiting it froze on a stalled reply,
-        // holding its deletion marks and polling no further events, even
-        // after the writer's own attempt had landed. A late landing is
-        // harmless, as the store orders invalidations by op.
-        //
+        let op = self.reserve_retirement(scopes, lanes, || {})?;
+        self.start_retirement(op, scopes, lanes);
+        Some(op)
+    }
+
+    pub(crate) fn admit_cursor_replacement(
+        &self,
+        scope: &bifrost_types::CursorScope,
+    ) -> Result<crate::cursor::retirements::AdmittedLane<'_>, crate::Error> {
+        self.lane_retirements().admit_replacement(scope, || {
+            self.inner
+                .retirement_store
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|store| store.change_retirement_owed(scope))
+        })
+    }
+
+    /// Hold lane admission across the classified cut. For a live cursor
+    /// restart the caller already holds the registry write lock.
+    pub(crate) fn reserve_classified_restart(
+        &self,
+        scope: &bifrost_types::CursorScope,
+        cut: impl FnOnce(),
+    ) -> Option<crate::RetirementOp> {
+        self.reserve_retirement(
+            std::slice::from_ref(scope),
+            &[crate::PurgeLane::Change],
+            || {
+                self.raise_scope_fence(scope);
+                cut();
+            },
+        )
+    }
+
+    fn reserve_retirement(
+        &self,
+        scopes: &[bifrost_types::CursorScope],
+        lanes: &[crate::PurgeLane],
+        cut: impl FnOnce(),
+    ) -> Option<crate::RetirementOp> {
         // Known limit, accepted: registration is memory only, so a process
         // exit before the invalidation or the writer's fallback mark is
         // durable loses the retirement. No design at this layer closes it.
@@ -183,22 +209,38 @@ impl SyncControl {
         // Closing those needs a replayable lifecycle feed whose position
         // advances only once this effect is durable, or scope-identity
         // validation on resume for providers with a reliable identity.
-        let control = self.clone();
-        let scopes = scopes.to_vec();
-        let lanes = lanes.to_vec();
-        tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                if store
-                    .invalidate_scope(&control.inner.account, op, &scopes, &lanes)
-                    .await
-                    .is_ok()
-                {
-                    control.lane_retirements().landed(op);
-                }
-            },
-            tracing::Span::current(),
-        ));
-        Some(op)
+        if let Some(store) = self
+            .inner
+            .retirement_store
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            && !scopes.is_empty()
+        {
+            return self
+                .lane_retirements()
+                .post_ingress(self, store.fence(), scopes, lanes, cut);
+        }
+        // A standalone control has no ingress store. Its caller owns the
+        // synchronous registry cut and the legacy writer reset.
+        cut();
+        None
+    }
+
+    pub(crate) fn start_retirement(
+        &self,
+        op: crate::RetirementOp,
+        scopes: &[bifrost_types::CursorScope],
+        lanes: &[crate::PurgeLane],
+    ) {
+        if let Some(store) = self
+            .inner
+            .retirement_store
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            self.lane_retirements()
+                .start_ingress(&store, &self.inner.account, op, scopes, lanes);
+        }
     }
 
     pub(crate) fn publication_ledger(&self) -> Arc<crate::cursor::PendingCoverage> {

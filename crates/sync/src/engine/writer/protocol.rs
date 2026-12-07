@@ -86,7 +86,11 @@ pub(crate) enum ChangeRead {
     /// ledger loaded, and it says nothing about the account's other scopes.
     /// A concurrent lane retirement also uses this lane to park a scope
     /// until a fresh classified read can safely hand out authority.
-    PurgeBlocked(Error),
+    ///
+    /// The second field is the change-lane retirement op the ledger owes, when
+    /// the refusal is that op's settlement: the parked repair must join it
+    /// rather than mint a second retirement of the same lane.
+    PurgeBlocked(Error, Option<crate::RetirementOp>),
     /// Anything else: an unloadable ledger, or the row read itself failing.
     Failed(Error),
 }
@@ -94,7 +98,7 @@ pub(crate) enum ChangeRead {
 impl ChangeRead {
     pub(crate) fn into_error(self) -> Error {
         match self {
-            Self::PurgeBlocked(error) | Self::Failed(error) => error,
+            Self::PurgeBlocked(error, _) | Self::Failed(error) => error,
         }
     }
 }

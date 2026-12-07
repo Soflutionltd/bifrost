@@ -1,11 +1,15 @@
 //! Resolve registered lane retirements independently of supervisor delivery.
 
 use super::*;
+use crate::cursor::retirements::Retirement;
 
 impl Writer {
-    pub(super) async fn drain_retirements(&mut self) {
+    pub(super) async fn drain_retirements(&mut self, retry: bool) {
         let control = self.control.clone();
         let registry = control.lane_retirements();
+        if self.store.displaced() {
+            return;
+        }
         for (op, retirement) in registry.pending() {
             let result = self.resolve_retirement(op, &retirement).await;
             if self.store.displaced() {
@@ -18,27 +22,82 @@ impl Writer {
                     "lane retirement remains pending"),
             }
         }
+        if self.has_owed_retirements()
+            && let Err(error) = self.settle_owed_retirements(retry).await
+        {
+            tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
+                error = %error, "could not settle confirmed lane retirements");
+        }
+        if retry && !self.store.displaced() {
+            for (op, retirement) in registry.pending() {
+                registry.retry(&self.store, &self.account_id, op, &retirement);
+            }
+        }
+    }
+
+    fn owed_retirements(&self) -> Vec<(CursorScope, PurgeLane, crate::RetirementOp)> {
+        self.ledger.as_ref().map_or_else(Vec::new, |ledger| {
+            PurgeLane::ALL
+                .into_iter()
+                .flat_map(|lane| {
+                    ledger
+                        .retirements_owed(lane)
+                        .iter()
+                        .map(move |(scope, op)| (scope.clone(), lane, *op))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn retirements_unresolved(&self) -> bool {
+        self.control.lane_retirements().has_work() || self.has_owed_retirements()
+    }
+
+    fn has_owed_retirements(&self) -> bool {
+        self.ledger.as_ref().is_some_and(|ledger| {
+            PurgeLane::ALL
+                .into_iter()
+                .any(|lane| !ledger.retirements_owed(lane).is_empty())
+        })
+    }
+
+    async fn settle_owed_retirements(&mut self, retry: bool) -> Result<(), Error> {
+        self.reconcile_checkpoint_write().await?;
+        let registry = self.control.lane_retirements();
+        let mut settled = Vec::new();
+        for (scope, lane, op) in self.owed_retirements() {
+            if registry.confirmed_pair(op, &scope, lane) {
+                settled.push((scope, lane, op));
+            } else if retry {
+                let footprint = Retirement::single(&scope, lane);
+                registry.retry(&self.store, &self.account_id, op, &footprint);
+            }
+        }
+        if settled.is_empty() {
+            return Ok(());
+        }
+        let ledger = self.ledger.as_mut().expect("loaded retirement ledger");
+        let mut staged = ledger.stage();
+        for (scope, lane, op) in settled {
+            staged.settle_retirement(&scope, lane, op);
+            staged.settle_purge(&scope, lane);
+        }
+        persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+        staged.commit(ledger);
+        Ok(())
     }
 
     async fn resolve_retirement(
         &mut self,
         op: crate::RetirementOp,
-        retirement: &crate::cursor::retirements::Retirement,
+        retirement: &Retirement,
     ) -> Result<(), Error> {
         let control = self.control.clone();
         let registry = control.lane_retirements();
-        let landed = registry.confirmed(op, retirement)
-            || self
-                .store
-                .invalidate_scope(&self.account_id, op, &retirement.scopes, &retirement.lanes)
-                .await
-                .is_ok();
-        if self.store.displaced() {
-            return Err(Error::ShuttingDown);
-        }
-        if landed {
-            registry.confirm(op, retirement);
-        }
+        let confirmed = registry.confirmed_pairs(op, retirement);
+        let all_confirmed = retirement
+            .pairs()
+            .all(|(scope, lane)| confirmed.contains(&(scope.clone(), lane)));
         // The gate stays closed throughout this turn. No replacement permit
         // or provisional row could have been issued on these lanes since
         // registration, and the writer has no other turn in flight.
@@ -99,7 +158,7 @@ impl Writer {
                 ));
             }
             for &lane in &retirement.lanes {
-                if landed {
+                if confirmed.contains(&(scope.clone(), lane)) {
                     staged.settle_retirement(scope, lane, op);
                     staged.settle_purge(scope, lane);
                 } else {
@@ -112,7 +171,7 @@ impl Writer {
                 staged.commit(ledger);
                 Ok(())
             }
-            Err(error) if landed || self.store.displaced() => Err(error),
+            Err(error) if all_confirmed || self.store.displaced() => Err(error),
             Err(error) => {
                 // An error can be a lost reply to a durable mark. Reconcile
                 // before opening the gate or attempting any ledger replacement.
@@ -126,10 +185,10 @@ impl Writer {
                     });
                 if demand_confirmed
                     && retirement.scopes.iter().all(|scope| {
-                        retirement
-                            .lanes
-                            .iter()
-                            .all(|&lane| self.store.retirement_is_durable(scope, lane, op))
+                        retirement.lanes.iter().all(|&lane| {
+                            confirmed.contains(&(scope.clone(), lane))
+                                || self.store.retirement_is_durable(scope, lane, op)
+                        })
                     })
                 {
                     Ok(())
