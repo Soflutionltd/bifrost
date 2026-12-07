@@ -23,7 +23,7 @@ use bifrost_types::{
     AttendeeRole, Calendar, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
     EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
     EventRecurrence, EventSearchRequest, EventStatus, EventTime, EventTimeKind, EventVisibility,
-    Page, ProtocolKind, RsvpStatus,
+    Page, PageCursor, ProtocolKind, RsvpStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -119,17 +119,37 @@ pub(crate) fn events_in_range(
     range: EventRange,
 ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
     Box::pin(async move {
-        let page_token =
-            decode_page_token(range.page_cursor.clone(), AccountOperation::EventsInRange)?;
         let window = google_range_window(&range)?;
         let calendar_id = range.calendar_id.0;
         let encoded = bifrost_net::url::encode_path_component(&calendar_id);
         let (time_min, time_max) = google_range_cover(&window);
-        let mut url = format!(
-            "{}/calendars/{encoded}/events?singleEvents=true&showDeleted=true&orderBy=startTime&timeMin={}&timeMax={}",
-            client.calendar_base(),
+        let query = format!(
+            "singleEvents=true&showDeleted=true&orderBy=startTime&timeMin={}&timeMax={}",
             bifrost_net::url::encode_query_value(&time_min),
             bifrost_net::url::encode_query_value(&time_max)
+        );
+        // The widened wire bounds can stay the same when the local overlap guard
+        // changes. Bind both so an Outlook user changing the visible window gets
+        // a fresh walk before any event can be skipped by an old page position.
+        let (first_date, last_date) = window.dates();
+        let criteria = json!([
+            calendar_id,
+            window.start().to_string(),
+            window.end().to_string(),
+            first_date.to_string(),
+            last_date.to_string(),
+            window.zone().name(),
+            query,
+        ])
+        .to_string();
+        let page_token = range
+            .page_cursor
+            .as_deref()
+            .map(|cursor| super::page_cursor::range_token(cursor, &criteria))
+            .transpose()?;
+        let mut url = format!(
+            "{}/calendars/{encoded}/events?{query}",
+            client.calendar_base()
         );
         if let Some(limit) = range.limit {
             url.push_str("&maxResults=");
@@ -137,14 +157,19 @@ pub(crate) fn events_in_range(
         }
         if let Some(token) = page_token {
             url.push_str("&pageToken=");
-            url.push_str(&bifrost_net::url::encode_query_value(&token));
+            url.push_str(&bifrost_net::url::encode_query_value(token));
         }
         let response: EventsResponse = client
             .calendar()
             .get(&url)
             .await
             .map_err(|error| collection_error(error, AccountOperation::EventsInRange))?;
-        let mut page = page_from_events(calendar_id, response, AccountOperation::EventsInRange)?;
+        let mut page = page_from_events(
+            calendar_id,
+            response,
+            AccountOperation::EventsInRange,
+            |token| super::page_cursor::encode_range(&criteria, token),
+        )?;
         // The cover reaches past the viewer's window on both sides; rows it
         // let in are dropped on evidence. A cancelled row is deletion
         // evidence for an occurrence the consumer may hold, never pruned.
@@ -902,7 +927,12 @@ async fn search_one_calendar(
         .get(&url)
         .await
         .map_err(|error| collection_error(error, AccountOperation::EventSearch))?;
-    page_from_events(calendar_id, response, AccountOperation::EventSearch)
+    page_from_events(
+        calendar_id,
+        response,
+        AccountOperation::EventSearch,
+        |token| super::page_cursor::encode(AccountOperation::EventSearch, token),
+    )
 }
 
 // A projection failure is a fact about ONE event, so it is isolated to that
@@ -924,6 +954,7 @@ fn page_from_events(
     calendar_id: String,
     response: EventsResponse,
     operation: AccountOperation,
+    encode_cursor: impl FnOnce(&str) -> PageCursor,
 ) -> Result<Page<CalendarEvent>, AccountError> {
     let mut items = Vec::new();
     let mut failed_ids = Vec::new();
@@ -940,9 +971,7 @@ fn page_from_events(
     Ok(Page {
         truncated: false,
         items,
-        next_cursor: response
-            .next_page_token
-            .map(|token| super::page_cursor::encode(operation, &token)),
+        next_cursor: response.next_page_token.as_deref().map(encode_cursor),
         estimated_total: None,
         failed_ids,
         skipped_scopes: Vec::new(),
@@ -2691,6 +2720,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn range_cursor_continues_only_the_walk_that_minted_it() {
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, json!({"nextPageToken": "token:+&"})),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let mut range = primary_range();
+        range.page_cursor = events_in_range(Arc::clone(&client), range.clone())
+            .await
+            .unwrap()
+            .next_cursor;
+        assert!(range.page_cursor.is_some());
+
+        let mut other_calendar = range.clone();
+        other_calendar.calendar_id = CalendarId("another:calendar".into());
+        let mut other_start = range.clone();
+        other_start.start = EventTime::from_observed("2026-06-01T00:00:00.001Z", None);
+        let mut other_end = range.clone();
+        other_end.end = EventTime::from_observed("2026-06-02T23:59:59.999Z", None);
+        let mut other_zone = range.clone();
+        other_zone.viewer_zone =
+            bifrost_types::calendar::ViewerZone::new("Africa/Abidjan").unwrap();
+        let mut retired = range.clone();
+        retired.page_cursor = Some(
+            format!(
+                "google-page-1:{}:token",
+                AccountOperation::EventsInRange.ledger_tag()
+            )
+            .into_bytes()
+            .into(),
+        );
+        for other in [other_calendar, other_start, other_end, other_zone, retired] {
+            let error = events_in_range(Arc::clone(&client), other)
+                .await
+                .unwrap_err();
+            assert_eq!(error.operation(), Some(AccountOperation::EventsInRange));
+            assert_eq!(error.protocol(), Some(Protocol::GoogleCalendar));
+            assert!(error.chain().iter().any(|cause| matches!(
+                cause,
+                Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )));
+            assert_eq!(script.requests().len(), 1);
+        }
+
+        range.limit = Some(3);
+        range.start = EventTime::from_observed("2026-06-01T01:00:00+01:00", None);
+        let page = events_in_range(client, range).await.unwrap();
+        assert!(page.next_cursor.is_none());
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .url
+                .query_pairs()
+                .any(|(key, value)| { key == "pageToken" && value == "token:+&" })
+        );
+        assert!(
+            requests[1]
+                .url
+                .query_pairs()
+                .any(|(key, value)| { key == "maxResults" && value == "3" })
+        );
+    }
+
     /// A cancelled STANDALONE event is the shape `showDeleted=true` returns
     /// for an ordinary deletion: an id, `status: "cancelled"`, and no times
     /// whatsoever - not even `originalStartTime`, which only a cancelled
@@ -2863,28 +2959,32 @@ mod tests {
     /// every neighbour Google already returned.
     #[tokio::test]
     async fn a_malformed_live_event_rides_failed_ids_without_failing_the_page() {
-        let (client, _script) = scripted_client(vec![canned_json(
-            StatusCode::OK,
-            json!({
-                "items": [
-                    {"id": "broken", "status": "confirmed", "summary": "No times"},
-                    {
-                        "id": "cancelled-instance",
-                        "status": "cancelled",
-                        "originalStartTime": {"dateTime": "2026-06-02T12:00:00Z"}
-                    },
-                    {"id": "bare-tombstone", "status": "cancelled"},
-                    {
-                        "id": "live",
-                        "start": {"dateTime": "2026-06-02T14:00:00Z"},
-                        "end": {"dateTime": "2026-06-02T15:00:00Z"}
-                    }
-                ],
-                "nextPageToken": "page-2"
-            }),
-        )]);
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "items": [
+                        {"id": "broken", "status": "confirmed", "summary": "No times"},
+                        {
+                            "id": "cancelled-instance",
+                            "status": "cancelled",
+                            "originalStartTime": {"dateTime": "2026-06-02T12:00:00Z"}
+                        },
+                        {"id": "bare-tombstone", "status": "cancelled"},
+                        {
+                            "id": "live",
+                            "start": {"dateTime": "2026-06-02T14:00:00Z"},
+                            "end": {"dateTime": "2026-06-02T15:00:00Z"}
+                        }
+                    ],
+                    "nextPageToken": "page-2"
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
 
-        let page = events_in_range(client, primary_range())
+        let mut range = primary_range();
+        let page = events_in_range(Arc::clone(&client), range.clone())
             .await
             .expect("one bad item must not fail the page");
 
@@ -2908,11 +3008,16 @@ mod tests {
             Some("2026-06-02T12:00:00Z")
         );
         assert_eq!(page.failed_ids, vec![join_event_id("primary", "broken")]);
-        assert_eq!(
-            decode_page_token(page.next_cursor, AccountOperation::EventsInRange)
-                .unwrap()
-                .as_deref(),
-            Some("page-2")
+        range.page_cursor = page.next_cursor;
+        assert!(range.page_cursor.is_some());
+        events_in_range(client, range)
+            .await
+            .expect("range continues past the bad item");
+        assert!(
+            script.requests()[1]
+                .url
+                .query_pairs()
+                .any(|(key, value)| { key == "pageToken" && value == "page-2" })
         );
     }
 

@@ -906,6 +906,16 @@ dates. A cancelled row is never pruned: it is deletion evidence for an
 occurrence the consumer may hold. A page the pruning empties still carries
 its continuation.
 
+Range continuations use the versioned `google-page-2` envelope. The provider
+token is bound to the calendar id, the planned window's exact instants and
+civil dates, the viewer's zone, and the emitted selection and ordering
+parameters (including `timeMin` and `timeMax`).
+The local overlap guard can change even when the widened provider bounds
+stay the same. A changed walk or a legacy unbound range cursor yields
+`invalid_page_cursor` before any request, so an Outlook user switching weeks
+or viewer zones reloads the view without skipping events. Equivalent bounds
+that plan the same window can continue it. Page size can change between pages.
+
 `events_in_range` requests `showDeleted=true` alongside `singleEvents=true`, so cancelled recurring
 instances remain visible as `EventStatus::Cancelled` instead of disappearing
 from a range reread. Google may return such tombstones with only
@@ -2494,8 +2504,10 @@ vanished thread gone from view but a missing destination reported as an error.
 ## Caller-owned page cursors
 
 All paginated Account surfaces use the shared opaque `PageCursor` type.
-`account/page_cursor.rs` owns the versioned `google-page-1` envelope, tagged
-with the stable AccountOperation ledger tag. Each Google token is returned only
+`account/page_cursor.rs` owns the versioned envelopes, each tagged with the
+stable AccountOperation ledger tag. The `google-page-1` envelope carries an
+operation tag and token. Calendar range and Gmail search use `google-page-2`
+to bind their walk criteria as well. Each Google token is returned only
 inside its surface's envelope; thread/message search, contact list/search,
 directory search and calendar range/search reject one another's cursors.
 Untagged legacy bytes, foreign tags and malformed UTF-8 use
