@@ -386,7 +386,8 @@ impl GraphClient {
         }
     }
 
-    // pub: custom Net injection lets consumers opt out of Net::shared_default host buckets.
+    /// Use an injected transport. The first factory open binds the transport
+    /// to its engine account id, including when provider discovery fails.
     pub fn with_account_net(
         net: AccountNet,
         api_base: impl Into<String>,
@@ -472,27 +473,7 @@ impl GraphClient {
             if let Some(displaced) = displaced {
                 displaced.detach();
             }
-            return;
         }
-        // No parent `Net`: the consumer constructed us via
-        // `with_account_net`. Retag the existing `AccountNet` so
-        // per-account metering and host bookkeeping move under the
-        // engine id; in-flight requests on the old handle continue.
-        // Read, retag and publish under one write lock, so two concurrent
-        // opens cannot both retag the same source handle and publish the
-        // inert loser over the live winner.
-        let mut slot = self.inner.account_net.write().unwrap_or_else(|poisoned| {
-            tracing::warn!("account_net lock poisoned; recovering attachment slot");
-            poisoned.into_inner()
-        });
-        let Some(existing) = slot.as_ref() else {
-            return;
-        };
-        if existing.account() == &account_id {
-            return;
-        }
-        let retagged = existing.retag(account_id);
-        *slot = Some(retagged);
     }
 
     /// The client one `AccountFactory::open` builds its account on: this
@@ -509,23 +490,28 @@ impl GraphClient {
     /// keep working as it was. Old and new registrations coexist during a
     /// cutover; the bandwidth budget is per id, so both draw on one budget.
     ///
-    /// An injected handle (`with_account_net`) has no `Net` to mint from:
-    /// it is retagged in the template slot as before and the fork shares it.
-    /// That keeps a failed reopen harmless only for a seed used under a
-    /// single engine id; a second id moves the registration between them.
-    pub(crate) fn open_transport(&self, account_id: AccountId) -> Self {
-        if self.inner.net.is_none() {
-            self.attach_account(account_id.clone());
-        }
+    /// An injected handle binds once across all derived clients.
+    pub(crate) fn open_transport(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Self, bifrost_types::AccountError> {
+        let account_net = if self.inner.net.is_none() {
+            // Outlook users expect opening another account to leave their
+            // existing account's registration and metering in place. Keep
+            // the first binding even if discovery fails and needs a retry.
+            let seed = self.account_net().expect("injected Graph transport");
+            Some(
+                seed.bind_account(account_id.clone())
+                    .ok_or_else(crate::account::graph_error::injected_transport_already_bound)?,
+            )
+        } else {
+            None
+        };
         let fork = Self {
             tally: self.tally.clone(),
             inner: Arc::new(ClientInner {
                 net: self.inner.net.clone(),
-                account_net: RwLock::new(if self.inner.net.is_some() {
-                    None
-                } else {
-                    self.account_net()
-                }),
+                account_net: RwLock::new(account_net),
                 cloud: self.inner.cloud.clone(),
                 rate_limit_host: self.inner.rate_limit_host.clone(),
                 token_source: Arc::clone(&self.inner.token_source),
@@ -540,7 +526,7 @@ impl GraphClient {
         if fork.inner.net.is_some() {
             fork.attach_account(account_id);
         }
-        fork
+        Ok(fork)
     }
 
     pub(crate) fn account_net(&self) -> Option<AccountNet> {

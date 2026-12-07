@@ -656,15 +656,12 @@ scopes, removes vanished cursors, recreates registered push
 subscriptions whose requested scopes still exist, refreshes the
 capability snapshot, and then swaps the
 handle and registry topology. Right after the synchronous cutover it
-replays the priority onto the replacement, because the control applier
-loads the installed (retiring) account for any priority set during the
-unbounded window between the open and the swap; a protocol that mints a
-transport per open would otherwise keep the priority it was opened at
-until the next control event. The bandwidth cap is not replayed there:
-provider cap setters write a budget shared by account id, and a reopen
-stalled past detach's timeout could overwrite a fresh attach's cap. A
-cap set in that window stays unapplied to the successor until the next
-cap event. On a successful swap the replacement
+replays priority and bandwidth policy onto the replacement. During staging
+the applier serves the installed account. Users expect changes made during
+reconnect to reach the replacement without setting them again. Detach revokes
+the attachment's authority at the bandwidth budget write, so an old setter
+that resumes after a fresh attach cannot restore the old cap. On a successful
+swap the replacement
 open's `skipped_scopes` replace the slot's stored lane, so a healed
 namespace disappears from `open_skipped_scopes` and a still-degraded
 one reappears with a fresh classification. The public entry is what a consumer pairs
@@ -8806,13 +8803,13 @@ no-op. Pause, resume and detach's stop serialize their retained state and
 broadcast updates; stop is terminal and produces no false resume notification.
 Checkpoint requests remain transient boundary requests, not run-state changes.
 
-`SyncControl::apply_to` owns priority and bandwidth application to an account
-incarnation, for initial forwarding, control changes and replacement opens.
-Each watch borrow stays held through its setter, preventing a concurrent update
-from being overwritten by a stale snapshot. The optional slot bandwidth budget
-is updated under the same bandwidth borrow. Pre-open budget application stays
-separate because a replacement account does not exist yet; it uses the same
-snapshot discipline. The two controls are independent, not one atomic pair.
+Each priority or bandwidth watch borrow stays held through its setter,
+preventing a concurrent update from being overwritten by a stale snapshot.
+The applier updates the optional slot bandwidth budget under the same cap
+borrow and then samples the installed handle for provider forwarding.
+Pre-open budget application uses the same cap borrow and attachment authority.
+Detach revokes that authority before another attach of the id can proceed.
+The two controls are independent.
 
 Directive scope and campaign deduplication use `EngineDirective::target_scope`
 and `identity` from bifrost-types. Distinct directive kinds on the same scope

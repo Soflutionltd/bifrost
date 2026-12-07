@@ -105,6 +105,11 @@ handle's teardown authority.
 and removes one registration. Host buckets and meter counters are
 reclaimed only after their final matching detach.
 
+`AccountNet::bind_account(id)` binds an injected seed once across its
+clones. It returns the bound handle for the first engine id and refuses
+subsequent requests for a different id. The bound handle also retains the
+binding if passed on as an injected seed.
+
 `AccountNet::retag(new_id)` re-mints the handle under a different
 engine `AccountId`. Used by protocol-crate factories whose
 `open(account_id)` needs to honor an engine-minted id when the
@@ -1388,6 +1393,12 @@ Replacing the private IMAP or SMTP adapters therefore addresses no missing
 metering guarantee. Such a redesign must preserve the parser, upgrade,
 connection-counter, deadline, TLS retry and blocking-I/O boundaries above;
 deduplicating wrapper code alone is not its correctness goal.
+
+An engine attachment scopes its synchronous cap setters with a
+`BandwidthCapOwner`. The budget orders each owned write with revocation
+under the owner's lock. Detach revokes the old owner's writes before the
+id can attach again, even if a provider setter has not yet reached the
+budget. Direct cap writes outside an engine setter use the budget normally.
 
 `BandwidthRegistry` is an injected Arc-shared AccountId-to-Weak map. Lookup and
 insert share one lock. Final budget teardown

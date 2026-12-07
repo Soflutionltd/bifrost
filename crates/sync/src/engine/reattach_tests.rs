@@ -3081,6 +3081,54 @@ async fn a_priority_set_during_a_reopen_reaches_the_replacement_at_cutover() {
     fixture.engine.detach(&fixture.id).await.expect("detach");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cap_set_during_a_reopen_reaches_the_replacement_at_cutover() {
+    let staging = CursorScope::Folder(bifrost_types::FolderId("staging".into()));
+    let initial = Arc::new(common::StubAccount::new(vec![]));
+    let mut next = common::StubAccount::new(vec![staging.clone()]);
+    let staging_started = Arc::new(Notify::new());
+    next.defer_establishment_hook = Some({
+        let staging_started = Arc::clone(&staging_started);
+        Arc::new(move |_| {
+            staging_started.notify_one();
+            true
+        })
+    });
+    let next = Arc::new(next);
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::clone(&initial),
+        Arc::clone(&next),
+    ])))
+    .await;
+    turns().await;
+
+    let owner = fixture.slot.coverage.establishment_owner(&staging);
+    let held = owner.acquire_preempting().await;
+    let reattach = fixture.engine.reattach(&fixture.id);
+    tokio::pin!(reattach);
+    tokio::select! {
+        () = staging_started.notified() => {}
+        result = &mut reattach => panic!("reattach finished while staging was blocked: {result:?}"),
+    }
+    let cap = bifrost_types::BandwidthCap::new(512);
+    fixture.slot.control.bandwidth_cap(cap);
+    turns().await;
+    assert_eq!(
+        initial.caps_set.lock().expect("bandwidth caps").last(),
+        Some(&cap),
+        "the applier serves the account that is still installed",
+    );
+    assert_eq!(*next.caps_set.lock().expect("bandwidth caps"), [None]);
+
+    drop(held);
+    reattach.await.expect("cutover");
+    assert_eq!(
+        next.caps_set.lock().expect("bandwidth caps").last(),
+        Some(&cap),
+    );
+    fixture.engine.detach(&fixture.id).await.expect("detach");
+}
+
 /// A reattach writes only a fresh `Ready` cursor itself. A cursor its inventory
 /// walk concluded stays in memory until the consumer acknowledges the walk's
 /// terminal page: written at the cutover, a process exit before that

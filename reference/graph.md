@@ -1462,12 +1462,12 @@ issues a distinct token per call and never unregisters an earlier one, and
 detaching after the install keeps the shared counts from reaching zero.
 
 When the client was built with `with_account_net` there is no parent `Net`
-to mint from: the template's handle is retagged to the engine id under one
-write lock (read, retag and publish together, so concurrent opens cannot
-publish an inert loser), the binding persists even if the open fails, and
-the fork shares that handle. A failed reopen is then harmless only for a seed
-used under a single engine id; opening one seed under a second id moves the
-registration between the two accounts.
+to mint from. Every Graph client built from clones of the same seed binds
+to the first engine id presented to open. The first open retags the transport once if necessary,
+and subsequent opens under that id share it. The binding survives a failed
+open so the original account can retry on the same registration. A different
+id receives a configuration error before any provider request. Opening a
+second account must leave the first account's registration and meters intact.
 
 `GraphAccountFactory` carries a `GraphClient`, a `PushConfig`,
 a `shared_mailboxes: Vec<String>`, and

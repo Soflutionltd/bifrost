@@ -965,50 +965,6 @@ impl SyncEngine {
             cleanup.writer.take().expect("attach owns writer"),
         );
 
-        // Control applier: forwards priority and bandwidth-cap
-        // changes to the currently-open protocol handle. Reopen also
-        // reapplies the snapshots to the replacement handle.
-        {
-            let applying = control.clone();
-            let control_budget = bandwidth_budget.clone();
-            let control_account = Arc::clone(&current);
-            let control_shutdown = shutdown.clone();
-            let mut priority_view = priority_rx.clone();
-            let mut bandwidth_view = bandwidth_cap_rx.clone();
-            spawn(
-                crate::engine::context::WorkerRole::ControlApplier,
-                tokio::spawn(crate::telemetry::worker(
-                    &account_span,
-                    crate::engine::context::WorkerRole::ControlApplier,
-                    async move {
-                        {
-                            let account = control_account.load_full();
-                            applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
-                        }
-                        loop {
-                            tokio::select! {
-                                () = control_shutdown.cancelled() => return,
-                                changed = priority_view.changed() => {
-                                    if changed.is_err() {
-                                        return;
-                                    }
-                                    let account = control_account.load_full();
-                                    applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
-                                }
-                                changed = bandwidth_view.changed() => {
-                                    if changed.is_err() {
-                                        return;
-                                    }
-                                    let account = control_account.load_full();
-                                    applying.apply_to(account.as_ref().as_ref(), control_budget.as_ref());
-                                }
-                            }
-                        }
-                    },
-                )),
-            );
-        }
-
         // Poll-task ownership only. Terminal verdicts live in `cursors`,
         // shared by polling and reconciliation independently of task ownership.
         let scope_tokens: crate::multiplexer::ScopeTokens =
@@ -1328,6 +1284,56 @@ impl SyncEngine {
                         }
                     }
                 }),
+            );
+        }
+
+        // Start policy forwarding after the last fallible await. A failed
+        // attach has no installed slot to revoke the applier before a retry.
+        {
+            let applying = control.clone();
+            let control_budget = bandwidth_budget.clone();
+            let control_account = Arc::clone(&current);
+            let control_shutdown = shutdown.clone();
+            let mut priority_view = priority_rx.clone();
+            let mut bandwidth_view = bandwidth_cap_rx.clone();
+            spawn(
+                crate::engine::context::WorkerRole::ControlApplier,
+                tokio::spawn(crate::telemetry::worker(
+                    &account_span,
+                    crate::engine::context::WorkerRole::ControlApplier,
+                    async move {
+                        let apply = || {
+                            let account = control_account.load_full();
+                            applying.apply_priority_to(account.as_ref().as_ref());
+                            applying.apply_bandwidth_cap(|cap| {
+                                if let Some(budget) = &control_budget {
+                                    budget.set_cap(cap.map(bifrost_types::BandwidthCap::get));
+                                }
+                                // Sample the installed handle under the watch borrow.
+                                // Cutover replays under the same borrow.
+                                control_account.load().account().set_bandwidth_cap(cap);
+                            });
+                        };
+                        apply();
+                        loop {
+                            tokio::select! {
+                                () = control_shutdown.cancelled() => return,
+                                changed = priority_view.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    apply();
+                                }
+                                changed = bandwidth_view.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    apply();
+                                }
+                            }
+                        }
+                    },
+                )),
             );
         }
 

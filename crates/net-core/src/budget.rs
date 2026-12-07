@@ -1,5 +1,6 @@
 //! Shared payload admission for HTTP and stream adapters.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -91,6 +92,40 @@ pub struct BandwidthBudget {
     inner: Arc<BudgetInner>,
 }
 
+thread_local! {
+    static CAP_OWNER: RefCell<Option<BandwidthCapOwner>> = const { RefCell::new(None) };
+}
+
+/// Authority for synchronous bandwidth policy writes from one engine attachment.
+#[derive(Clone, Default)]
+pub struct BandwidthCapOwner(Arc<Mutex<bool>>);
+
+impl BandwidthCapOwner {
+    /// Associate synchronous budget writes in this call with this attachment.
+    /// Provider setters forward to the budget inline, possibly through several
+    /// adapters. Scope the authority to that call and restore it on unwind.
+    pub fn apply(&self, setter: impl FnOnce()) {
+        struct Restore(Option<BandwidthCapOwner>);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CAP_OWNER.with(|owner| owner.replace(self.0.take()));
+            }
+        }
+
+        let _restore = Restore(CAP_OWNER.with(|owner| owner.replace(Some(self.clone()))));
+        setter();
+    }
+
+    /// Revoke this attachment's writes, including calls already in progress.
+    pub fn revoke(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+}
+
 impl Default for BandwidthBudget {
     fn default() -> Self {
         Self::new(None)
@@ -154,6 +189,20 @@ impl BandwidthBudget {
     /// Setting the current cap is a no-op.
     pub fn set_cap(&self, cap: Option<u64>) {
         let cap = normalize(cap);
+        // A user expects a new attachment's cap to survive a late write from
+        // the retired one. Order revocation with the budget mutation itself so
+        // detach can revoke even while a provider setter is stalled.
+        let owner = CAP_OWNER.with(|owner| owner.borrow().clone());
+        let revoked = owner.as_ref().map(|owner| {
+            owner
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        if revoked.as_deref() == Some(&true) {
+            return;
+        }
+
         let mut state = self.inner.state.lock().expect("bandwidth lock poisoned");
         if state.policy.cap == cap {
             return;

@@ -47,7 +47,9 @@ pub use bandwidth::{AccountMeter, BandwidthMeter, MeterSink, MeterSinkHandle};
 pub use bifrost_types::{
     AccountFuture, AccountId, ByteRange, Priority, RetryHint, TransmissionState,
 };
-pub use budget::{BandwidthBudget, BandwidthDirection, BandwidthRegistry, Reservation};
+pub use budget::{
+    BandwidthBudget, BandwidthCapOwner, BandwidthDirection, BandwidthRegistry, Reservation,
+};
 pub use credentials::{Credentials, IntoSecretString};
 pub use error::{
     Error, FinalResponse, MalformedRedirectKind, RangeFailureKind, RetryStopReason, STATUS_BODY_CAP,

@@ -118,6 +118,7 @@ struct SyncControlInner {
     priority: watch::Sender<Priority>,
     bandwidth_cap: watch::Sender<Option<bifrost_types::BandwidthCap>>,
     bandwidth_observed: AtomicU64,
+    bandwidth_cap_owner: bifrost_net_core::BandwidthCapOwner,
 }
 
 impl SyncControl {
@@ -302,6 +303,7 @@ impl SyncControl {
                 priority,
                 bandwidth_cap,
                 bandwidth_observed: AtomicU64::new(0),
+                bandwidth_cap_owner: Default::default(),
             }),
             admitted: false,
         }
@@ -382,6 +384,7 @@ impl SyncControl {
     }
 
     pub(crate) fn stop(&self) {
+        self.inner.bandwidth_cap_owner.revoke();
         let mut events = self
             .inner
             .control_events
@@ -400,22 +403,6 @@ impl SyncControl {
         // Shared ownership is closable: retained controls and slot Arcs cannot
         // keep the detached account's consumer control stream alive.
         events.take();
-    }
-
-    /// Apply both controls with their watch borrows held through each setter.
-    /// A concurrent policy update must never be overwritten by a saved snapshot.
-    pub(crate) fn apply_to(
-        &self,
-        account: &dyn bifrost_types::Account,
-        budget: Option<&bifrost_net_core::BandwidthBudget>,
-    ) {
-        self.apply_priority_to(account);
-        self.apply_bandwidth_cap(|cap| {
-            if let Some(budget) = budget {
-                budget.set_cap(cap.map(bifrost_types::BandwidthCap::get));
-            }
-            account.set_bandwidth_cap(cap);
-        });
     }
 
     /// Apply the priority alone, its watch borrow held through the setter, so
@@ -848,12 +835,11 @@ impl SyncControl {
 
     /// Apply the latest policy while holding the control snapshot stable.
     pub(crate) fn apply_bandwidth_budget(&self, budget: &bifrost_net_core::BandwidthBudget) {
-        budget.set_cap(
-            self.inner
-                .bandwidth_cap
-                .borrow()
-                .map(bifrost_types::BandwidthCap::get),
-        );
+        self.apply_bandwidth_cap(|cap| budget.set_cap(cap.map(bifrost_types::BandwidthCap::get)));
+    }
+
+    pub(crate) fn apply_bandwidth_cap_to(&self, account: &dyn bifrost_types::Account) {
+        self.apply_bandwidth_cap(|cap| account.set_bandwidth_cap(cap));
     }
 
     /// Keep control updates ordered with a replacement account's setter.
@@ -862,7 +848,7 @@ impl SyncControl {
         setter: impl FnOnce(Option<bifrost_types::BandwidthCap>),
     ) {
         let cap = self.inner.bandwidth_cap.borrow();
-        setter(*cap);
+        self.inner.bandwidth_cap_owner.apply(|| setter(*cap));
     }
 
     /// Read the configured cap. `None` when no cap is set.
@@ -1226,6 +1212,28 @@ mod tests {
         });
         worker.join().expect("control worker");
         assert_eq!(budget.cap(), Some(11));
+    }
+
+    #[test]
+    fn retired_attachment_cannot_write_the_fresh_attachments_budget() {
+        let old = control();
+        let fresh = control();
+        old.bandwidth_cap(bifrost_types::BandwidthCap::new(7));
+        let budget = bifrost_net_core::BandwidthBudget::new(None);
+        old.apply_bandwidth_budget(&budget);
+        assert_eq!(budget.cap(), Some(7));
+
+        old.apply_bandwidth_cap(|cap| {
+            // The setter has entered, but its provider budget write has yet
+            // to run. Detach and the new attachment can both finish first.
+            old.stop();
+            fresh.apply_bandwidth_budget(&budget);
+            budget.set_cap(cap.map(bifrost_types::BandwidthCap::get));
+        });
+        assert_eq!(budget.cap(), None);
+
+        old.apply_bandwidth_budget(&budget);
+        assert_eq!(budget.cap(), None);
     }
 
     fn checkpoint(state: &[u8]) -> Checkpoint {

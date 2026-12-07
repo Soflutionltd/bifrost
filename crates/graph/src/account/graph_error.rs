@@ -1177,6 +1177,21 @@ pub(crate) fn unsupported_item_error(
         .expect("valid account error classification")
 }
 
+pub(crate) fn injected_transport_already_bound() -> AccountError {
+    let operation = AccountOperation::Discover;
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::InvalidArgument {
+        field: Some("account_id"),
+        message: None,
+    }))
+    .text(DiagnosticText::user_safe(
+        "This injected Graph transport is already bound to another account.",
+    ))
+    .operation(operation)
+    .context(GraphErrorContext::graph(operation).identity())
+    .try_build()
+    .expect("valid transport binding error")
+}
+
 /// Build an `AccountError` for malformed Account-level input.
 #[must_use]
 pub(crate) fn invalid_account_error(

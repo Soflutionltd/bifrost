@@ -1130,7 +1130,7 @@ fn injected_client_retag_uses_destination_bandwidth_budget() {
     );
     let budget = client.mailbox_budget();
     let key = client.concurrency_key(&source);
-    client.attach_account(destination_id.clone());
+    let client = client.open_transport(destination_id.clone()).unwrap();
     // Retagging changes accounting, not which mailbox this client names.
     assert_eq!(client.mailbox_budget(), budget);
     assert_eq!(client.concurrency_key(&source), key);
@@ -1142,6 +1142,50 @@ fn injected_client_retag_uses_destination_bandwidth_budget() {
     assert_eq!(attached.bandwidth_cap(), Some(3333));
     assert_eq!(destination.bandwidth_cap(), Some(3333));
     assert_eq!(source.bandwidth_cap(), Some(1111));
+}
+
+#[tokio::test]
+async fn injected_graph_transport_refuses_a_second_engine_id() {
+    use bifrost_types::AccountFactory;
+
+    let seed_id = AccountId("seed".into());
+    let wire =
+        bifrost_net::test_support::ScriptedDispatch::new([bifrost_net::test_support::canned(
+            reqwest::StatusCode::BAD_REQUEST,
+            b"{}",
+        )]);
+    let net = bifrost_net::test_support::scripted_net(&wire, bifrost_net::NetConfig::default());
+    let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
+    let seed = net.attach_account(seed_id, AccountSpec::new(Some(Arc::clone(&token))));
+    let template = GraphClient::with_account_net(
+        seed.clone(),
+        "https://graph.microsoft.com/v1.0",
+        Arc::clone(&token),
+    );
+    let sibling = GraphClient::with_account_net(seed, "https://graph.microsoft.com/v1.0", token);
+    let derived = template.for_shared_mailbox("shared");
+    let first = AccountId("first".into());
+    let second = AccountId("second".into());
+    let first_factory = crate::account::GraphAccountFactory::new(template.clone());
+    assert!(first_factory.open(first.clone()).await.is_err());
+    let before_refusal = wire.requests().len();
+
+    let opened = template.open_transport(first.clone()).unwrap();
+    let running = opened.account_net().unwrap();
+    running.set_priority(bifrost_types::Priority::Background);
+    let factory = crate::account::GraphAccountFactory::new(sibling);
+    let Err(error) = factory.open(second).await else {
+        panic!("the second engine id opened");
+    };
+    assert_eq!(
+        error.user_safe_text().next(),
+        Some("This injected Graph transport is already bound to another account.")
+    );
+    assert_eq!(wire.requests().len(), before_refusal);
+    let reopened = derived.open_transport(first.clone()).unwrap();
+    let inherited = reopened.account_net().unwrap();
+    assert_eq!(inherited.account(), &first);
+    assert_eq!(inherited.priority(), bifrost_types::Priority::Background);
 }
 
 /// Every reopen calls `attach_account` again with the same engine
@@ -1186,11 +1230,11 @@ fn a_discarded_reopen_leaves_the_running_transport_untouched() {
         .clone()
         .expect("default client owns a Net");
 
-    let running = template.open_transport(id.clone());
+    let running = template.open_transport(id.clone()).unwrap();
     let running_net = running.account_net().expect("running account attached");
     running_net.set_priority(bifrost_types::Priority::Background);
 
-    let replacement = template.open_transport(id.clone());
+    let replacement = template.open_transport(id.clone()).unwrap();
     let replacement_net = replacement.account_net().expect("replacement attached");
     assert_eq!(replacement_net.priority(), bifrost_types::Priority::Normal);
     drop(replacement_net);

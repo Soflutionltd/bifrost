@@ -361,6 +361,7 @@ impl Net {
                 bandwidth_budget: self.inner.bandwidth_registry.budget(id.clone()),
                 account: id,
                 registration_id: Some(registration_id),
+                binding: Default::default(),
                 meter: account_meter,
                 trusted_origins: spec.trusted_origins,
                 token_source: spec
@@ -480,6 +481,7 @@ pub(crate) struct AccountNetInner {
     pub(crate) account: AccountId,
     /// Exact attach registration owned by this handle, absent for an inert retag.
     pub(crate) registration_id: Option<u64>,
+    binding: std::sync::OnceLock<AccountBinding>,
     /// Cached meter handle. Constructed once at attach/retag time so
     /// the request hot path does not clone the account id or lock the
     /// meter map per attempt.
@@ -516,6 +518,11 @@ pub(crate) struct AccountNetInner {
     pub(crate) priority: Mutex<Priority>,
     /// Shared per-id payload admission, independent of handle registration.
     pub(crate) bandwidth_budget: BandwidthBudget,
+}
+
+enum AccountBinding {
+    OriginalId,
+    Retagged(AccountNet),
 }
 
 /// Release the registration when the last clone of the handle goes.
@@ -1048,6 +1055,31 @@ impl AccountNet {
         &self.inner.net
     }
 
+    /// Bind an injected transport to its first engine id across all seed clones.
+    /// The first binding retags the registration if needed. Later calls return
+    /// the bound handle for that same id or `None` for a different id.
+    #[must_use]
+    pub fn bind_account(&self, id: AccountId) -> Option<Self> {
+        let binding = self.inner.binding.get_or_init(|| {
+            if self.account() == &id {
+                AccountBinding::OriginalId
+            } else {
+                let bound = self.retag(id.clone());
+                // The returned handle can itself be injected as a seed.
+                bound
+                    .inner
+                    .binding
+                    .get_or_init(|| AccountBinding::OriginalId);
+                AccountBinding::Retagged(bound)
+            }
+        });
+        let bound = match binding {
+            AccountBinding::OriginalId => self,
+            AccountBinding::Retagged(bound) => bound,
+        };
+        (bound.account() == &id).then(|| bound.clone())
+    }
+
     /// Re-mint this `AccountNet` under a new engine `AccountId`.
     ///
     /// The returned handle shares the same parent `Net`, token
@@ -1129,6 +1161,7 @@ impl AccountNet {
                 // destination's token: dropping this inert handle would then
                 // detach the first successful retag's registration.
                 registration_id: new_registration,
+                binding: Default::default(),
                 meter: account_meter,
                 token_source: self.inner.token_source.clone(),
                 trusted_origins: self.inner.trusted_origins.clone(),
