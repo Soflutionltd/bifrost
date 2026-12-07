@@ -75,32 +75,21 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **A scoped repair's read refused by a change retirement in flight owes a
-  restart.** `run_establish` answers `ChangeRead::PurgeBlocked(error, op)` as
-  `PurgeEvidence::Failed(op)` whatever the error, so a classified read refused
-  only because an op-ordered change retirement awaits its store confirmation
-  (`LaneRetirementPending`, often with no op) records an owed purge and parks a
-  `Restart` over a retirement already in flight. The deferred-inventory
-  reread now waits such a refusal out (`Reread::Pending`); the scoped repair
-  path and the attach establishment rereads (`read.into_error()`) do not.
-  Filed by the SYNCRES4 pass.
-- **An unreadable row met outside preflight never reaches schema
-  recovery on every path.** The deferred-inventory worker answers
-  `ChangeRead::Failed(SchemaIncompatible)` with unbounded backoff
-  (`Reread::Failed`), a reattach charges the decode failure to the account
-  restart budget, and `finish_classified_restart` reads it as a failed purge.
-  Runtime classified reads also still purge a condemned row unread, so only
-  attach preflight is guaranteed to see every surviving row's verdict; a
-  store-level verdict at the destructive operation would extend that. Filed
-  by the SYNCRES4 pass.
-- **An account schema clear can forget an op whose invalidation has not
-  landed.** A restored owed op whose `invalidate_scope` stalls, followed by
-  the account clear (which drops the durable owed mark) and a fresh row in
-  that scope: the stalled call can still apply under the current attachment
-  fence and retire the replacement row, since the store's high-water mark
-  stops only a repeat. The clear would have to supersede outstanding ops at
-  the store, or establishment stay gated until they cannot land. Filed by the
-  SYNCRES4 pass (spar finding, not reproduced).
+- **A terminated deferred walk's schema recovery can strand its scope.** The
+  deferred-inventory worker drops the scope's establishment owner before
+  `SlotContext::recover_walk`. A schema clear taking the reopen lock in that
+  gap raises the scope's fence without owing the scope (it is neither
+  registered nor parked), so the walk's dispatch then declines on
+  `stale_attribution`'s fence check before the reset-count comparison could
+  turn it into establishment, and the cursorless folder has no wakeup.
+  Same shape for any producer of an attributed, fenced schema directive.
+  Filed by the SYNCRES5 pass (spar finding, not reproduced).
+- **A parked schema reset carries no incarnation.** A schema directive
+  declined under a pause returns `RecoveryFollowUp::ParkSchemaReset`, whose
+  `SupervisorRequest::SchemaReset` holds scope epochs and a reset count but
+  no account generation, so an observation made against one incarnation can
+  clear the account after a reattach installed another. Filed by the
+  SYNCRES5 pass (spar finding, not reproduced).
 
 ## 2. Blocked on a live probe
 
@@ -225,17 +214,25 @@ by the yardstick, then build.
   offsets have no IANA zone and JSCalendarbis drops custom `timeZones`). It
   reverses the "written in UTC" choice the keys and `UNTIL` conversion rely
   on, so it is a design change, not a fix.
-- **A JMAP split-off's midnight key is typed by the row, not the series.**
-  Accepted limit in `reference/types.md`: `recurrence_from_jmap` types a
-  midnight `recurrenceId` by the split-off row's `showWithoutTime`, wrong when
-  the instance's all-day mode differs from its series'. Closing it needs the
-  base event's `showWithoutTime` (a lookup by `uid` the projection does not
-  make).
-- **An EWS exception moved to another zone is keyed on its own clock.**
-  `calendar_public.rs` keys `OriginalStart` on the row's `StartTimeZone`
-  because `CalendarView` returns no master and no series zone; recorded as an
-  accepted limit in `reference/types.md`. Closing it needs the series zone
-  from another EWS call (the recurring master's `StartTimeZone`).
+- **EWS month-end monthly series project an RRULE that skips short months.**
+  An EWS `AbsoluteMonthlyRecurrence` on day 31 has a February occurrence on
+  the last day of February (MS-OXCICAL month-end rule), but
+  `graph/src/calendar/recurrence.rs` emits `BYMONTHDAY=31`, which RFC 5545
+  expansion skips in February, so the instance key has no generated slot to
+  replace. Likely the same on the Graph REST master path. Fix candidate:
+  `BYMONTHDAY=-1` or a `BYSETPOS` form for day 29 to 31. Found by the
+  EWSEXZONE spar.
+- **EWS public search can pair a master and instance from different
+  revisions.** A live walk reads an instance, then its master; a series edited
+  between the two reads keys the instance on a zone the series no longer has.
+  No version relationship between the two GetItem answers is checked.
+- **EWS instance with no `OriginalStart` fails the whole row.**
+  `calendar_public.rs` `project` refuses parsing when an Occurrence or
+  Exception lacks `OriginalStart`; it could instead deliver the event keyless
+  with `incomplete`, as an unreadable master now does.
+- **`MAX_REQUESTS` in `calendar_public.rs` counts FindItem only.** Hydration
+  and master-lookup GetItems are not counted, so a page size of 1 over 100,000
+  instance ids costs 200,000 GetItems on top. Rename or extend the bound.
 
 ### Error model and published surface
 
