@@ -29,6 +29,40 @@ pub(super) fn parse_draft_for_submission(
 
     let headers = bifrost_mime::HeaderMap::parse(header_block);
 
+    // Raw send is resend-aware: recognized `Resent-*` fields in caller-
+    // prepared bytes are a request to submit a resend, routed from the
+    // newest resent set alone, so it reaches the people it is resent to and
+    // never the original recipients again. Draft send stays an original
+    // submission: a stored draft's resent fields cannot be told from history
+    // carried over by an edit-as-new, and the user pressing Send expects the
+    // To/Cc/Bcc they edited, not an earlier resend's recipients. Both strip
+    // `Resent-Bcc` from the wire copy.
+    if op == AccountOperation::Send {
+        let resend = headers
+            .resent_submission_envelope()
+            .map_err(|detail| pim_malformed(op, detail))?;
+        if let Some((from, recipients)) = resend {
+            // A read receipt goes to whoever asked for it with the null
+            // reverse path (RFC 8098); a resend routes elsewhere from a
+            // real author. Neither can be silently dropped for the other.
+            if headers
+                .read_receipt_recipients()
+                .map_err(|detail| pim_malformed(op, detail))?
+                .is_some()
+            {
+                return Err(pim_malformed(op, "a read receipt carries resent fields"));
+            }
+            return finish(
+                headers.submission_message_id(),
+                op,
+                header_block,
+                split.body,
+                Some(from),
+                recipients,
+            );
+        }
+    }
+
     // A read receipt goes out with the null reverse path RFC 8098 asks for,
     // so it never bounces to someone who did not ask for mail, and RCPT TO
     // from its own recipient fields. This holds for a receipt saved as a
@@ -50,16 +84,30 @@ pub(super) fn parse_draft_for_submission(
         }
     };
 
-    let message_id = headers
-        .submission_message_id()
+    finish(
+        headers.submission_message_id(),
+        op,
+        header_block,
+        split.body,
+        from,
+        recipients,
+    )
+}
+
+fn finish(
+    message_id: Result<Option<&str>, &'static str>,
+    op: AccountOperation,
+    header_block: &[u8],
+    body: &[u8],
+    from: Option<bifrost_types::Address>,
+    recipients: Vec<bifrost_types::Address>,
+) -> Result<ParsedDraft, AccountError> {
+    let message_id = message_id
         .map_err(|detail| pim_malformed(op, detail))?
         .map(str::to_owned);
-
-    let body = strip_bcc_header(header_block, split.body);
-
     Ok(ParsedDraft {
         envelope: bifrost_mime::SubmissionEnvelope { from, recipients },
-        body,
+        body: strip_bcc_header(header_block, body),
         message_id,
     })
 }

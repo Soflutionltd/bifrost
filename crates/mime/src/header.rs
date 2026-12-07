@@ -144,6 +144,149 @@ impl HeaderMap {
         Ok((reverse_path, to.into_iter().chain(cc).chain(bcc).collect()))
     }
 
+    /// The submission envelope of a prepared resend, or `None` when the block
+    /// carries none of the seven resent fields RFC 5322 section 3.6.6 defines
+    /// (`Resent-Date`, `-From`, `-Sender`, `-To`, `-Cc`, `-Bcc`,
+    /// `-Message-ID`, matched without case; any other `Resent-` name has no
+    /// routing effect). When it returns `Some`, the newest resent set alone
+    /// routes the message: the original From/Sender/To/Cc/Bcc are history
+    /// and are neither routed nor validated.
+    ///
+    /// Sets are prepended, so the newest is the first in wire order, and RFC
+    /// 5322 places trace fields (`Received`, `Return-Path`) ahead of each
+    /// set. Field order inside a set is not fixed, so the newest set is every
+    /// recognized field from the first one up to the next trace field; other
+    /// fields inside it are skipped. A set that repeats a name holds two sets
+    /// with no trace field between them, and is refused rather than split,
+    /// even where the required fields would admit only one split: an
+    /// optional `Resent-Cc` may belong to either, and an enterprise user can correct a
+    /// routing error, but cannot recall a message delivered to an earlier
+    /// resend's recipient they never chose. An older trace-separated set
+    /// lacking its own `Resent-Date` or `Resent-From` means a trace field
+    /// fell inside the newest set, and is refused too. The boundary is settled before
+    /// any address is read, so no address value can move it.
+    ///
+    /// The reverse path follows the original rule: `Resent-From` wins over
+    /// `Resent-Sender`, and several `Resent-From` authors need exactly one
+    /// `Resent-Sender`. There is no default author for a resend.
+    ///
+    /// # Errors
+    ///
+    /// A malformed header line, an ambiguous set, a missing `Resent-Date`, no `Resent-From`, any routed resent address that does not
+    /// parse completely, an author rule violation, and a set naming no
+    /// recipient. A partial set never falls back to the original recipients.
+    pub fn resent_submission_envelope(
+        &self,
+    ) -> Result<Option<(Address, Vec<Address>)>, &'static str> {
+        const RESENT: [&str; 7] = [
+            "resent-date",
+            "resent-from",
+            "resent-sender",
+            "resent-to",
+            "resent-cc",
+            "resent-bcc",
+            "resent-message-id",
+        ];
+        let recognized = |entry: &&HeaderEntry| RESENT.contains(&entry.lower.as_str());
+        let Some(start) = self.entries.iter().position(|entry| recognized(&entry)) else {
+            return Ok(None);
+        };
+        if self.malformed_lines {
+            return Err("malformed header block");
+        }
+        // Trace fields split the block into segments, and a segment's
+        // recognized fields are one set. Only a trace field ends a set: any
+        // other field (an `X-` field or an unknown `Resent-` name) may sit
+        // inside it, and ending there would drop the set's later recipients.
+        // Every older segment must hold a set of its own (a `Resent-Date` and
+        // a `Resent-From`); otherwise a trace field fell inside the newest
+        // set, and its fields beyond it would be silently lost.
+        let trace =
+            |entry: &&HeaderEntry| matches!(entry.lower.as_str(), "received" | "return-path");
+        let mut sets: Vec<Vec<&HeaderEntry>> = vec![Vec::new()];
+        for entry in &self.entries[start..] {
+            if trace(&entry) {
+                if sets.last().is_some_and(|set| !set.is_empty()) {
+                    sets.push(Vec::new());
+                }
+            } else if recognized(&entry) {
+                sets.last_mut().expect("never empty").push(entry);
+            }
+        }
+        for set in &sets {
+            for (index, entry) in set.iter().enumerate() {
+                if set[..index].iter().any(|seen| seen.lower == entry.lower) {
+                    return Err(
+                        "resent sets without a trace field between them cannot be told apart",
+                    );
+                }
+            }
+        }
+        // A blank placeholder does not make a set: it would pass a split
+        // recipient list off as history.
+        let has = |set: &[&HeaderEntry], name: &str| {
+            set.iter()
+                .any(|entry| entry.lower == name && !entry.value.trim().is_empty())
+        };
+        if sets[1..]
+            .iter()
+            .filter(|set| !set.is_empty())
+            .any(|set| !has(set, "resent-date") || !has(set, "resent-from"))
+        {
+            return Err("a trace field splits the newest resent set");
+        }
+        let block = &sets[0];
+        let field = |name: &str| block.iter().find(|entry| entry.lower == name);
+        let addresses = |name: &str| -> Result<Vec<Address>, ()> {
+            match field(name) {
+                None => Ok(Vec::new()),
+                Some(entry) if entry.non_utf8 => Err(()),
+                Some(entry) => {
+                    let (accepted, rejected) = parse_addresses(&entry.value);
+                    if rejected.is_empty() {
+                        Ok(accepted)
+                    } else {
+                        Err(())
+                    }
+                }
+            }
+        };
+        // Presence only: the date routes nothing, and the tolerant display
+        // parser would misjudge legal forms (a comment holding a comma).
+        if !field("resent-date").is_some_and(|entry| !entry.value.trim().is_empty()) {
+            return Err("a resend needs a Resent-Date");
+        }
+        let from = addresses("resent-from").map_err(|()| "unsupported Resent-From address")?;
+        let sender =
+            addresses("resent-sender").map_err(|()| "unsupported Resent-Sender address")?;
+        if from.is_empty() {
+            return Err("a resend needs a Resent-From address");
+        }
+        if sender.len() > 1 || (from.len() > 1 && sender.is_empty()) {
+            return Err("multiple resend authors require a single Resent-Sender address");
+        }
+        let to = addresses("resent-to").map_err(|()| "unsupported Resent-To address")?;
+        let cc = addresses("resent-cc").map_err(|()| "unsupported Resent-Cc address")?;
+        let bcc = addresses("resent-bcc").map_err(|()| "unsupported Resent-Bcc address")?;
+        bifrost_types::compose::validate_send_recipients(
+            &to,
+            &cc,
+            &bcc,
+            bifrost_types::Protocol::Unknown,
+        )
+        .map_err(|_| "a resend requires at least one Resent recipient")?;
+        let reverse_path = if from.len() > 1 {
+            sender.into_iter().next()
+        } else {
+            from.into_iter().next()
+        }
+        .ok_or("a resend needs a Resent-From address")?;
+        Ok(Some((
+            reverse_path,
+            to.into_iter().chain(cc).chain(bcc).collect(),
+        )))
+    }
+
     /// The recipients of a read receipt, or `None` when the message is not
     /// one. A receipt is declared by a top-level `multipart/report` whose
     /// `report-type` is `disposition-notification` (RFC 8098) or
@@ -697,6 +840,77 @@ mod submission_tests {
                 .submission_envelope()
                 .expect("envelope");
             assert_eq!(from.expect("reverse path").address, "agent@example.test");
+        }
+    }
+
+    const RESENT_DATE: &str = "Resent-Date: Mon, 7 Dec 2026 10:00:00 +0000\r\n";
+
+    #[test]
+    fn newest_resent_set_alone_routes_a_resend() {
+        let raw = format!(
+            "Received: from relay\r\nResent-To: new@example.test\r\nX-Mailer: m\r\nResent-Foo: x\r\n\
+             Resent-Date: 7 Dec 2026 10:00:00 +0000 (Oslo, Norway)\r\n\
+             Resent-Bcc: blind@example.test\r\nResent-Sender: agent@example.test\r\n\
+             Resent-From: shared@example.test\r\nReceived: from older\r\n{RESENT_DATE}\
+             Resent-From: old-sender@example.test\r\nResent-Cc: old-cc@example.test\r\n\
+             From: author@example.test\r\nTo: original@example.test, unparsable-item\r\n"
+        );
+        let (from, recipients) = HeaderMap::parse(raw.as_bytes())
+            .resent_submission_envelope()
+            .expect("valid resend")
+            .expect("resend");
+        assert_eq!(from.address, "shared@example.test");
+        let recipients: Vec<_> = recipients.iter().map(|a| a.address.as_str()).collect();
+        assert_eq!(recipients, ["new@example.test", "blind@example.test"]);
+    }
+
+    #[test]
+    fn a_message_without_recognized_resent_fields_is_no_resend() {
+        let headers =
+            HeaderMap::parse(b"Resent-Foo: x\r\nFrom: a@example.test\r\nTo: b@example.test\r\n");
+        assert!(
+            headers
+                .resent_submission_envelope()
+                .expect("no resend")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_or_incomplete_resent_set_is_refused() {
+        let ambiguous = format!(
+            "{RESENT_DATE}Resent-From: new@example.test\r\nResent-To: to@example.test\r\n\
+             Resent-Cc: either@example.test\r\n{RESENT_DATE}Resent-From: old@example.test\r\n"
+        );
+        let incomplete = [
+            ambiguous.as_str(),
+            "Resent-Message-ID: <a@example.test>\r\nTo: original@example.test\r\n",
+            &format!(
+                "{RESENT_DATE}Resent-From: a@example.test\r\nResent-To: b@example.test\r\n\
+                 Received: from relay\r\nResent-Bcc: blind@example.test\r\n"
+            ),
+            &format!(
+                "{RESENT_DATE}Resent-From: a@example.test\r\nResent-To: b@example.test\r\n\
+                 Received: from relay\r\nResent-Date: \r\nResent-From:\r\n\
+                 Resent-Bcc: blind@example.test\r\n"
+            ),
+            "Resent-From: a@example.test\r\nResent-To: b@example.test\r\n",
+            &format!("{RESENT_DATE}Resent-To: b@example.test\r\nFrom: a@example.test\r\n"),
+            &format!("{RESENT_DATE}Resent-From: a@example.test\r\nTo: original@example.test\r\n"),
+            &format!(
+                "{RESENT_DATE}Resent-From: a@example.test, b@example.test\r\nResent-To: c@example.test\r\n"
+            ),
+            &format!(
+                "{RESENT_DATE}Resent-From: a@example.test\r\nResent-To: c@example.test, bad-item\r\n"
+            ),
+        ];
+        for raw in incomplete {
+            assert!(
+                HeaderMap::parse(raw.as_bytes())
+                    .resent_submission_envelope()
+                    .is_err(),
+                "{raw}"
+            );
         }
     }
 

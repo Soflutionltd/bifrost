@@ -141,6 +141,24 @@ exactly the null reverse path (`MAIL FROM:<>`). The renderer always fills
 it; IMAP leaves it empty only for a read receipt. SMTP's `Submission` sends
 whatever it is given and does not inspect the payload.
 
+`HeaderMap::resent_submission_envelope` is the resend rule, and only IMAP's
+raw send calls it; `submission_envelope` stays original-only, so SMTP's
+header-derived `Envelope` (whose `Headers` can hold only one field per name
+and whose builder strips only `Bcc`) never routes from resent fields. It
+returns `None` unless the block carries one of the seven RFC 5322 section
+3.6.6 resent fields. Otherwise the newest set (sets are prepended) is every
+one of those fields from the first up to the next trace field (`Received`,
+`Return-Path`), other fields between them skipped; field order inside a set
+is open, so a set repeating a name is two sets with no trace field between
+them and is refused rather than split. Each older trace-separated set must
+hold its own nonblank `Resent-Date` and `Resent-From`, or the trace field is taken to
+split the newest set and the message is refused. The newest set needs a
+nonblank `Resent-Date` (not parsed: it routes nothing) and a `Resent-From`, follows the
+From-over-Sender author rule, and must name a recipient; this resolver does
+not read the original address fields. An enterprise
+user can correct a routing error but cannot recall a delivery to an earlier
+resend's recipient.
+
 `HeaderMap::read_receipt_recipients` is the read-receipt rule: a top-level
 `multipart/report` whose `report-type` is `disposition-notification` (RFC
 8098) or `global-disposition-notification` (RFC 6533) is a receipt, sent with

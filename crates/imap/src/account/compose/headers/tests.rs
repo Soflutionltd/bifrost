@@ -73,6 +73,63 @@ fn an_ambiguous_read_receipt_is_refused() {
     }
 }
 
+/// The same bytes route from the newest resent set through raw send and
+/// from the original fields through draft send; both hide every blind copy.
+#[test]
+fn raw_send_routes_a_resend_and_draft_send_stays_original() {
+    let default_from = Address::bare("fallback@sender.test");
+    let raw = b"Resent-Date: Mon, 7 Dec 2026 10:00:00 +0000\r\nResent-From: resender@example.test\r\nResent-To: new@example.test\r\nResent-Bcc: new-blind@example.test\r\nDate: Sun, 6 Dec 2026 10:00:00 +0000\r\nFrom: author@example.test\r\nTo: original@example.test\r\nBcc: old-blind@example.test\r\nMessage-ID: <m@example.test>\r\n\r\nbody\r\n";
+    let routed = |op| {
+        let parsed = parse_draft_for_submission(raw, &default_from, op).expect("send");
+        let body = String::from_utf8_lossy(&parsed.body).into_owned();
+        assert!(!body.contains("blind"), "{body}");
+        let recipients: Vec<_> = parsed
+            .envelope
+            .recipients
+            .iter()
+            .map(|a| a.address.clone())
+            .collect();
+        (reverse_path(&parsed).address.clone(), recipients)
+    };
+    assert_eq!(
+        routed(AccountOperation::Send),
+        (
+            "resender@example.test".to_owned(),
+            vec![
+                "new@example.test".to_owned(),
+                "new-blind@example.test".to_owned()
+            ]
+        )
+    );
+    assert_eq!(
+        routed(AccountOperation::DraftSend),
+        (
+            "author@example.test".to_owned(),
+            vec![
+                "original@example.test".to_owned(),
+                "old-blind@example.test".to_owned()
+            ]
+        )
+    );
+
+    // A resend naming nobody never falls back to the original recipients,
+    // and a read receipt cannot also be a resend.
+    for raw in [
+        "Resent-Date: Mon, 7 Dec 2026 10:00:00 +0000\r\nResent-From: r@example.test\r\nTo: original@example.test\r\n\r\nx",
+        "Resent-Date: Mon, 7 Dec 2026 10:00:00 +0000\r\nResent-From: r@example.test\r\nResent-To: new@example.test\r\nTo: a@b.test\r\nContent-Type: multipart/report; report-type=disposition-notification\r\n\r\nx",
+    ] {
+        let err = parse_draft_for_submission(raw.as_bytes(), &default_from, AccountOperation::Send)
+            .expect_err(raw);
+        assert_eq!(
+            *err.kind(),
+            AccountErrorKind::Request(RequestErrorKind::Malformed),
+            "{raw}"
+        );
+        parse_draft_for_submission(raw.as_bytes(), &default_from, AccountOperation::DraftSend)
+            .expect(raw);
+    }
+}
+
 #[test]
 fn draft_send_round_trips_escaped_and_encoded_display_names() {
     for name in ["a\", b", "a\\, b", "Janne \u{e4}"] {

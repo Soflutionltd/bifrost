@@ -1892,9 +1892,29 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   Sender so a shared mailbox receives its own bounces; without From, Sender
   wins, then the configured default. Multiple authors require a single Sender
   and use it as the reverse path. Header decoding does not rewrite the transmitted draft bytes; only
-  the Bcc header is stripped from the SMTP copy.
-- A read receipt, raw or saved as a draft, is recognised before that
-  resolution by `HeaderMap::read_receipt_recipients`: a top-level
+  the blind-copy fields listed under draft finalization below are stripped
+  from the SMTP copy.
+- Resend routing: `send_raw_message` treats any of the seven RFC 5322
+  section 3.6.6 resent fields in the caller's bytes as a request to submit a
+  prepared resend, resolved by `HeaderMap::resent_submission_envelope`. The
+  newest resent set alone routes it (Resent-From, else the single
+  Resent-Sender of several authors, as MAIL FROM; Resent-To/Cc/Bcc as RCPT
+  TO); the original From/To/Cc/Bcc are history and are neither routed nor
+  validated (the `Message-ID` check still applies). Two sets with no trace
+  field between them, an older trace-separated set lacking its own
+  `Resent-Date` or `Resent-From`, a missing `Resent-Date`, no `Resent-From`, an
+  unparsable routed address, or a set naming nobody are `Request(Malformed)`,
+  never a fallback to the original recipients; there is no default author.
+  This runs before read-receipt recognition, and a read receipt carrying
+  resent fields is refused rather than sent on either rule. A caller replaying a fetched message through raw
+  send must strip its resent history first. `draft_send` stays an original
+  submission and ignores resent fields for routing: a stored draft's resent
+  fields cannot be told from history an edit-as-new carried over, and the
+  user pressing Send expects the To/Cc/Bcc they edited. An enterprise
+  Outlook user resending a message expects it to reach the people it is
+  resent to, and never the original recipients again.
+- A read receipt, raw (without resent fields) or saved as a draft, is
+  recognised before the original-envelope resolution by `HeaderMap::read_receipt_recipients`: a top-level
   `multipart/report` whose `report-type` is `disposition-notification` or
   `global-disposition-notification`. It is submitted with the null reverse
   path (`MAIL FROM:<>`, RFC 8098 section 3), so a receipt never bounces to
@@ -1975,8 +1995,7 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   dropped whole when any `ARC-Message-Signature` copies one of those in `z=`
   or signs in `h=` a field the strip removed: a broken chain evaluates
   `cv=fail` (RFC 8617), worse than none, where a broken DKIM signature counts
-  as no signature. Other signatures are kept byte for byte. Envelope routing
-  ignores Resent fields: raw submission is an original submission. An enterprise
+  as no signature. Other signatures are kept byte for byte. An enterprise
   Outlook user expects blind recipients to stay blind on every message; a
   failing signature counts as none at verifiers, while every alternative
   (sending the field, a separate intact copy for the blind recipients, or
