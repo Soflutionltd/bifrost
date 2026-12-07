@@ -591,6 +591,13 @@ impl SyncEngine {
                 .await
             {
                 Ok(lane) => {
+                    // The outer envelope only, deliberately: a payload the
+                    // provider refuses (JMAP's retired id encoding) is met at
+                    // the changes door after a `Ready` establishment, and that
+                    // runtime clear writes the account rebaseline demand whose
+                    // sweep re-keys the consumer in this same session. A
+                    // provider preflight door would move the clear earlier,
+                    // not deliver any mail the runtime clear misses.
                     if lane.checkpoint.as_ref().is_some_and(|cursor| {
                         crate::engine_errors::classify_envelope(
                             cursor,

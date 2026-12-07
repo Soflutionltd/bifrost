@@ -863,3 +863,120 @@ async fn a_loss_after_the_parent_cleared_leaves_it_settled() {
     drop(receiver);
     engine.detach(&id).await.expect("detach");
 }
+
+/// A stored cursor whose outer envelope attach accepts, but whose payload the
+/// provider refuses at the changes door (JMAP's retired id encoding, or a
+/// cursor bound to a former primary), is met only after a Ready
+/// establishment. The runtime clear must still repair the consumer in the
+/// same attachment, not at the next attach: the clear writes the account
+/// demand, a destructive marker reaches the stream, and the scope's sweep
+/// re-enumerates an object nothing else in the session would publish - the
+/// unchanged mail whose id the clear re-minted - with the completed backfill
+/// marker that would have hidden a re-walk gone.
+#[tokio::test(start_paused = true)]
+async fn a_runtime_schema_refusal_re_enumerates_the_scope_in_the_same_session() {
+    const STALE: &[u8] = b"retired-payload";
+    let id = AccountId("rebaseline-runtime-schema".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    store
+        .put_change_cursor(&id, fence, common::cursor_for(&inbox(), STALE))
+        .await
+        .expect("seed cursor");
+    store
+        .put_backfill(
+            &id,
+            fence,
+            bifrost_types::BackfillCheckpoint {
+                scope: inbox(),
+                partition: crate::backfill::partitioner::completion_partition(),
+                progress_marker: None,
+                progress: bifrost_types::BackfillProgress {
+                    items_done: 1,
+                    items_estimated: None,
+                },
+                envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                    crate::cursor::ENGINE_VERSION,
+                ),
+            },
+        )
+        .await
+        .expect("seed completion marker");
+    let mut stub = account(false);
+    stub.rebaseline_hook = Some(Arc::new(|cursor| {
+        vec![
+            page_of(
+                &cursor.scope,
+                "unchanged",
+                bifrost_types::PageBoundary::Page,
+            ),
+            InventoryEvent::Done(bifrost_types::InventoryCompletion::complete(
+                bifrost_types::CoverageDomain::full(cursor.scope.clone()),
+                Some(Checkpoint::Change(common::cursor_for(
+                    &cursor.scope,
+                    REBASED,
+                ))),
+                bifrost_types::PartitionEnd::Exhausted,
+            )),
+        ]
+    }));
+    stub.changes_hook = Some(Arc::new(|cursor| {
+        if cursor.server_state.bytes == STALE {
+            return vec![SyncEvent::Terminated(
+                bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+                    bifrost_types::StateCause::SchemaIncompatible,
+                ))
+                .operation(bifrost_types::AccountOperation::SyncChanges)
+                .try_build()
+                .expect("valid classification"),
+            )];
+        }
+        vec![SyncEvent::CaughtUp {
+            checkpoint: Some(Checkpoint::Change(common::cursor_for(
+                &cursor.scope,
+                b"live",
+            ))),
+            frontier: LiveFrontier::new(tokio::time::Instant::now()),
+        }]
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let mut destructive = false;
+    let mut swept = false;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(600), receiver.recv())
+            .await
+            .expect("the sweep completes within the session")
+            .expect("stream open");
+        destructive |= event.topology_token().is_some();
+        swept |= lists(&event, "unchanged") == (true, true);
+        if end_of(&event) == Some(true) {
+            break;
+        }
+        if event.checkpoint.is_some()
+            && let Some(token) = event.ack_token().cloned()
+        {
+            let _ = engine.ack(&id, token).await;
+        }
+    }
+    assert!(destructive, "the clear's account demand reached the stream");
+    assert!(swept, "the sweep enumerated the unchanged object, tagged");
+    assert!(
+        store
+            .get_backfill(&id, &inbox())
+            .await
+            .expect("read")
+            .is_none(),
+        "the clear removed the completion marker"
+    );
+    let ledger = store.get_ledger(&id).await.expect("ledger");
+    assert!(
+        ledger.rebaseline_demands().iter().any(|demand| {
+            demand.target == RebaselineTarget::Account
+                && demand.reason == RebaselineReason::SchemaReset
+        }),
+        "the clear wrote the account demand"
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
