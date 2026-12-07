@@ -134,24 +134,22 @@ pub(crate) enum GraphCursorKind {
 
 /// The maximum live-id snapshot a public-folder cursor carries. The
 /// snapshot rides inside the opaque cursor the consumer re-persists on
-/// every checkpoint, so an unbounded vector would be a steady write-
-/// amplification tax. Above the cap the folder degrades to additions-
-/// only (no deletion reconcile) and stores an empty snapshot.
+/// every checkpoint, so it is bounded. Above the cap the folder degrades to
+/// additions-only (no deletion reconcile, no in-place edits, no
+/// certificate, and a repair cannot complete) and stores an empty snapshot.
 ///
-/// Nothing is broken in that degraded mode: additions-only is correct for
-/// what it emits and is covered by tests. It is a capability ceiling, not a
-/// defect - a folder above the cap simply stops reporting deletions (and
-/// in-place edits, since `live_versions` empties with the snapshot).
-/// Restoring reconcile for huge folders means moving the baseline OUT of the
-/// cursor and into a durable side table, which bifrost does not have: the
-/// engine's checkpoint store is engine-held, is never handed to an `Account`
-/// impl, exposes only change cursors and backfill checkpoints keyed by
-/// account/scope, and is not even nameable from this crate. Raising the cap
-/// instead is not the fix - the snapshot rides in the opaque cursor the
-/// consumer re-persists on every checkpoint, so the cap IS the write-
-/// amplification bound. Do not schedule this until a generic side-table
-/// surface exists and a handle to it is threaded into account open.
-pub(crate) const PUBLIC_FOLDER_LIVE_IDS_CAP: usize = 10_000;
+/// Sized by the Outlook yardstick: enterprise deployments carry public
+/// folders of tens of thousands of posts, and their users expect those to
+/// sync deletions and edits and to repair, not to degrade. The snapshot is
+/// written as one deflate-compressed record per id (`public_folder_wire`),
+/// not as JSON string vectors: EWS item ids and change keys of one folder
+/// share long prefixes, so a cursor at this cap is a few megabytes, where
+/// the JSON vectors were already several megabytes at a tenth of it. The
+/// lasting fix for still larger folders is moving the baseline OUT of the
+/// cursor into a durable side table, which needs an engine surface no
+/// `Account` has (the checkpoint store is engine-held and exposes only
+/// change cursors and backfill checkpoints).
+pub(crate) const PUBLIC_FOLDER_LIVE_IDS_CAP: usize = 100_000;
 
 /// How long to wait between full-id deletion reconcile scans, in
 /// seconds (ported from ratatoskr `DELETION_SCAN_INTERVAL_SECS`).
@@ -164,6 +162,10 @@ pub(crate) const FULL_SCAN_INTERVAL_SECS: u64 = 3600;
 /// in the opaque cursor so a cold resume reconstructs everything with
 /// no engine-side side table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "public_folder_wire::PublicFolderCursorWire",
+    into = "public_folder_wire::PublicFolderCursorWire"
+)]
 pub(crate) struct PublicFolderCursor {
     /// Native EWS folder id of the public folder.
     pub(crate) folder_id: String,
@@ -179,13 +181,13 @@ pub(crate) struct PublicFolderCursor {
     /// deletion baseline the next scan diffs against. Empty when the
     /// last scan exceeded `PUBLIC_FOLDER_LIVE_IDS_CAP` - in that
     /// degraded state the folder syncs additions only and reconcile is
-    /// skipped.
-    #[serde(default)]
+    /// skipped. Persisted with `live_versions` and `live_flags` as one
+    /// compressed record per id (`public_folder_wire`), so an observation
+    /// for an id outside `live_ids` does not survive a round trip.
     pub(crate) live_ids: Vec<String>,
     /// Change keys captured by the last complete scan. This is the
     /// in-place-change baseline for items whose received timestamp does not
     /// move when flags, categories, or read state change.
-    #[serde(default)]
     pub(crate) live_versions: Vec<(String, String)>,
     /// Per-user flag observations, which can change without a new ChangeKey.
     /// An entry is a COMPLETE observation only (`ews_complete_flags`: a read
@@ -195,7 +197,6 @@ pub(crate) struct PublicFolderCursor {
     /// whose hashes could stand for a missing read bit, reads as all
     /// unknown rather than as evidence: its tracked items are refreshed
     /// once instead of being compared against a hash that hid a change.
-    #[serde(default, rename = "known_flags")]
     pub(crate) live_flags: Vec<(String, u64)>,
     /// Ids whose `received_at` equals the current `watermark`, captured
     /// on the last incremental poll. The incremental `FindItem`
@@ -206,7 +207,6 @@ pub(crate) struct PublicFolderCursor {
     /// while still admitting a genuinely new item that lands on the same
     /// boundary second. Additive (`serde(default)`); a v1 cursor without
     /// it just re-emits the boundary once, then converges.
-    #[serde(default)]
     pub(crate) boundary_ids: Vec<String>,
     /// Whether the folder is in the over-cap additions-only degraded
     /// mode (deletion reconcile disabled). Distinct from "empty
@@ -214,7 +214,6 @@ pub(crate) struct PublicFolderCursor {
     /// Tracking it explicitly lets the changes path warn only on the
     /// *transition* into degraded mode instead of re-warning on every
     /// hourly scan. Additive (`serde(default)` -> `false`).
-    #[serde(default)]
     pub(crate) degraded: bool,
     /// Item-class local-names (`Task`, `PostItem`, ...) already surfaced
     /// in an unhandled-class `Warning` for this folder. Without this the
@@ -223,18 +222,284 @@ pub(crate) struct PublicFolderCursor {
     /// warn only on NEWLY-seen classes. Both the incremental poll and the
     /// full scan contribute observed classes. Additive (`serde(default)`
     /// -> empty; a v1 cursor re-warns once, then converges).
-    #[serde(default)]
     pub(crate) warned_classes: Vec<String>,
     /// Whether the tracked baseline has stood for everything the consumer
-    /// was told since a rebaseline repair built it from one atomic,
-    /// fully keyed listing. Only such a cursor can end a live poll with a
+    /// was told since a rebaseline repair built it from a complete, fully
+    /// settled and keyed keyset listing. Only such a cursor can end a live poll with a
     /// continuation certificate (`SyncEvent::CaughtUp`). Cleared for good,
     /// until the next repair, by anything that lets the baseline drop an id
     /// or a version the consumer holds: degrading over the cap, or a
     /// tracked row whose ChangeKey went unobserved. Additive
     /// (`serde(default)` -> `false`: an older cursor never certifies).
-    #[serde(default)]
     pub(crate) continuous: bool,
+}
+
+/// The persisted shape of `PublicFolderCursor`.
+///
+/// The baseline (`live_ids` with its change keys and complete flag
+/// observations) is written as ONE string in the `live_ids` field: a format
+/// tag, then the base64 of a deflate stream of one record per id, in
+/// `live_ids` order. Cursors written before it carry the three JSON vectors
+/// instead (`live_ids` a list), and are read from them; a compressed
+/// baseline beside a non-empty legacy vector is refused. Every decode
+/// failure (unknown tag, bad base64, a stream that inflates past its bound,
+/// carries data past its end or ends inside a record, a duplicate id, more
+/// ids than the cap) is a `Decode` error, which recovers like any
+/// undecodable cursor: a baseline is never read back as empty or partial
+/// while the watermark and `continuous` would still stand, since that would
+/// silently drop the deletions and edits of every id it lost.
+mod public_folder_wire {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+
+    use base64::Engine;
+    use serde::{Deserialize, Serialize};
+
+    use super::{PUBLIC_FOLDER_LIVE_IDS_CAP, PublicFolderCursor, PublicFolderRouting};
+
+    /// Tag of the one baseline format this build writes.
+    const BASELINE_TAG: &str = "z1:";
+    /// Ceiling on the inflated baseline. A real record is a few hundred
+    /// bytes; this admits the cap with an order of magnitude to spare and
+    /// stops a corrupt or hostile stream before it exhausts memory.
+    const BASELINE_INFLATED_LIMIT: u64 = 512 * 1024 * 1024;
+    const HAS_VERSION: u8 = 1;
+    const HAS_FLAGS: u8 = 2;
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct PublicFolderCursorWire {
+        folder_id: String,
+        routing: PublicFolderRouting,
+        watermark: Option<String>,
+        last_full_scan_at: Option<u64>,
+        // The compressed baseline is written under the old `live_ids` name,
+        // as a string where a build before it expects a list: an older
+        // build handed this cursor (a rollback) fails to decode it and
+        // reseeds, rather than reading an empty baseline beside a standing
+        // watermark and continuity flag and losing every tracked deletion.
+        #[serde(default)]
+        live_ids: LiveIds,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        live_versions: Vec<(String, String)>,
+        // A cursor written before flag observations had to be complete kept
+        // them under `live_flags`; that name is not read, so its tracked
+        // items read as unknown and are refreshed once.
+        #[serde(default, rename = "known_flags", skip_serializing_if = "Vec::is_empty")]
+        live_flags: Vec<(String, u64)>,
+        #[serde(default)]
+        boundary_ids: Vec<String>,
+        #[serde(default)]
+        degraded: bool,
+        #[serde(default)]
+        warned_classes: Vec<String>,
+        #[serde(default)]
+        continuous: bool,
+    }
+
+    /// `live_ids` as persisted: the compressed baseline (current), or the
+    /// id vector of a cursor written before it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum LiveIds {
+        Baseline(String),
+        Vector(Vec<String>),
+    }
+
+    impl Default for LiveIds {
+        fn default() -> Self {
+            Self::Vector(Vec::new())
+        }
+    }
+
+    impl From<PublicFolderCursor> for PublicFolderCursorWire {
+        fn from(pf: PublicFolderCursor) -> Self {
+            let live_ids = LiveIds::Baseline(encode_baseline(
+                &pf.live_ids,
+                &pf.live_versions,
+                &pf.live_flags,
+            ));
+            Self {
+                folder_id: pf.folder_id,
+                routing: pf.routing,
+                watermark: pf.watermark,
+                last_full_scan_at: pf.last_full_scan_at,
+                live_ids,
+                live_versions: Vec::new(),
+                live_flags: Vec::new(),
+                boundary_ids: pf.boundary_ids,
+                degraded: pf.degraded,
+                warned_classes: pf.warned_classes,
+                continuous: pf.continuous,
+            }
+        }
+    }
+
+    impl TryFrom<PublicFolderCursorWire> for PublicFolderCursor {
+        type Error = String;
+
+        fn try_from(wire: PublicFolderCursorWire) -> Result<Self, String> {
+            let (live_ids, live_versions, live_flags) = match wire.live_ids {
+                LiveIds::Baseline(blob) => {
+                    if !wire.live_versions.is_empty() || !wire.live_flags.is_empty() {
+                        return Err("public-folder cursor carries two baselines".into());
+                    }
+                    decode_baseline(&blob)?
+                }
+                LiveIds::Vector(ids) => (ids, wire.live_versions, wire.live_flags),
+            };
+            Ok(Self {
+                folder_id: wire.folder_id,
+                routing: wire.routing,
+                watermark: wire.watermark,
+                last_full_scan_at: wire.last_full_scan_at,
+                live_ids,
+                live_versions,
+                live_flags,
+                boundary_ids: wire.boundary_ids,
+                degraded: wire.degraded,
+                warned_classes: wire.warned_classes,
+                continuous: wire.continuous,
+            })
+        }
+    }
+
+    fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        // An EWS id or key is far below 4 GiB; saturate rather than panic,
+        // and the decoder refuses the mismatch.
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    /// One record per id, in `live_ids` order: the id, a presence byte, the
+    /// change key when known, the complete flag observation when known. An
+    /// observation for an id outside `live_ids` is not written (the baseline
+    /// never holds one: `capped_baseline` filters both maps to the ids). A
+    /// repeated observation of one id keeps the last, as every reader of the
+    /// vectors does.
+    pub(super) fn encode_baseline(
+        ids: &[String],
+        versions: &[(String, String)],
+        flags: &[(String, u64)],
+    ) -> String {
+        let versions: HashMap<&str, &str> = versions
+            .iter()
+            .map(|(id, key)| (id.as_str(), key.as_str()))
+            .collect();
+        let flags: HashMap<&str, u64> = flags
+            .iter()
+            .map(|(id, hash)| (id.as_str(), *hash))
+            .collect();
+        let mut raw = Vec::new();
+        for id in ids {
+            put_bytes(&mut raw, id.as_bytes());
+            let version = versions.get(id.as_str());
+            let flag = flags.get(id.as_str());
+            let mut presence = 0u8;
+            if version.is_some() {
+                presence |= HAS_VERSION;
+            }
+            if flag.is_some() {
+                presence |= HAS_FLAGS;
+            }
+            raw.push(presence);
+            if let Some(version) = version {
+                put_bytes(&mut raw, version.as_bytes());
+            }
+            if let Some(flag) = flag {
+                raw.extend_from_slice(&flag.to_le_bytes());
+            }
+        }
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        // Writing into a Vec cannot fail.
+        let compressed = encoder
+            .write_all(&raw)
+            .and_then(|()| encoder.finish())
+            .unwrap_or_default();
+        format!(
+            "{BASELINE_TAG}{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(compressed)
+        )
+    }
+
+    struct Records<'a> {
+        raw: &'a [u8],
+    }
+
+    impl<'a> Records<'a> {
+        fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
+            if self.raw.len() < len {
+                return Err("public-folder baseline ends inside a record".into());
+            }
+            let (head, tail) = self.raw.split_at(len);
+            self.raw = tail;
+            Ok(head)
+        }
+
+        fn text(&mut self) -> Result<String, String> {
+            let len = self.take(4)?;
+            let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]);
+            let len = usize::try_from(len).map_err(|_| "record length overflow".to_string())?;
+            String::from_utf8(self.take(len)?.to_vec())
+                .map_err(|_| "public-folder baseline holds a non-UTF-8 id".to_string())
+        }
+    }
+
+    pub(super) type Baseline = (Vec<String>, Vec<(String, String)>, Vec<(String, u64)>);
+
+    pub(super) fn decode_baseline(blob: &str) -> Result<Baseline, String> {
+        let body = blob
+            .strip_prefix(BASELINE_TAG)
+            .ok_or_else(|| "unknown public-folder baseline format".to_string())?;
+        let compressed = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(body)
+            .map_err(|error| format!("public-folder baseline is not base64: {error}"))?;
+        let mut raw = Vec::new();
+        let mut decoder = flate2::bufread::DeflateDecoder::new(compressed.as_slice());
+        (&mut decoder)
+            .take(BASELINE_INFLATED_LIMIT + 1)
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("public-folder baseline does not inflate: {error}"))?;
+        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > BASELINE_INFLATED_LIMIT {
+            return Err("public-folder baseline inflates past its bound".into());
+        }
+        // The deflate stream ends where its final block says; bytes after it
+        // (a second stream appended, say) would be records this decoder
+        // never reads, and dropping them would lose tracked ids.
+        if !decoder.into_inner().is_empty() {
+            return Err("public-folder baseline carries data past its stream".into());
+        }
+        let mut records = Records { raw: &raw };
+        let mut ids = Vec::new();
+        let mut versions = Vec::new();
+        let mut flags = Vec::new();
+        let mut seen = HashSet::new();
+        while !records.raw.is_empty() {
+            let id = records.text()?;
+            if !seen.insert(id.clone()) {
+                return Err("public-folder baseline repeats an id".into());
+            }
+            if seen.len() > PUBLIC_FOLDER_LIVE_IDS_CAP {
+                return Err("public-folder baseline holds more ids than the cap".into());
+            }
+            let presence = records.take(1)?[0];
+            if presence & !(HAS_VERSION | HAS_FLAGS) != 0 {
+                return Err("public-folder baseline record has unknown fields".into());
+            }
+            if presence & HAS_VERSION != 0 {
+                versions.push((id.clone(), records.text()?));
+            }
+            if presence & HAS_FLAGS != 0 {
+                let bytes = records.take(8)?;
+                let mut hash = [0u8; 8];
+                hash.copy_from_slice(bytes);
+                flags.push((id.clone(), u64::from_le_bytes(hash)));
+            }
+            ids.push(id);
+        }
+        Ok((ids, versions, flags))
+    }
 }
 
 /// Public-folder EWS routing context. Carried in the cursor so the
@@ -791,25 +1056,174 @@ mod tests {
         }
     }
 
-    /// A cursor written before flag observations had to be complete carries
-    /// them under `live_flags`; those hashes could stand for a missing read
-    /// bit, so they are not read back as evidence. The current field
-    /// round-trips.
+    /// A cursor written as JSON vectors, before the compressed baseline,
+    /// still reads: its `known_flags` as complete observations. One written
+    /// before flag observations had to be complete carries them under
+    /// `live_flags`; those hashes could stand for a missing read bit, so
+    /// they are not read back as evidence.
     #[test]
-    fn legacy_public_folder_flag_hashes_read_as_unknown() {
-        let mut pf = public_folder_cursor();
-        pf.live_flags = vec![("a".to_string(), 7)];
-        let mut json = serde_json::to_value(&pf).expect("serialize");
-        assert_eq!(json["known_flags"], serde_json::json!([["a", 7]]));
-        let round: PublicFolderCursor = serde_json::from_value(json.clone()).expect("decode");
-        assert_eq!(round.live_flags, pf.live_flags);
+    fn legacy_public_folder_vectors_still_read() {
+        let mut json = serde_json::to_value(public_folder_cursor()).expect("serialize");
+        let object = json.as_object_mut().expect("object");
+        object.insert("live_ids".into(), serde_json::json!(["a", "b"]));
+        object.insert("live_versions".into(), serde_json::json!([["a", "ck-a"]]));
+        object.insert("known_flags".into(), serde_json::json!([["a", 7]]));
+        let vectors: PublicFolderCursor = serde_json::from_value(json.clone()).expect("decode");
+        assert_eq!(vectors.live_ids, ["a", "b"]);
+        assert_eq!(
+            vectors.live_versions,
+            [("a".to_string(), "ck-a".to_string())]
+        );
+        assert_eq!(vectors.live_flags, [("a".to_string(), 7)]);
 
         let object = json.as_object_mut().expect("object");
         let flags = object.remove("known_flags").expect("field");
         object.insert("live_flags".to_string(), flags);
         let legacy: PublicFolderCursor = serde_json::from_value(json).expect("decode legacy");
         assert!(legacy.live_flags.is_empty());
-        assert_eq!(legacy.live_ids, pf.live_ids);
+        assert_eq!(legacy.live_ids, ["a", "b"]);
+    }
+
+    /// The baseline is written as one compressed record per id, never as
+    /// the JSON vectors, and reads back exactly: ids in order, change keys
+    /// and complete flag observations where known, unknown where not.
+    #[test]
+    fn the_public_folder_baseline_round_trips_compressed() {
+        let mut pf = public_folder_cursor();
+        pf.live_ids = vec!["a".into(), "b".into(), "c".into()];
+        pf.live_versions = vec![("a".into(), "ck-a".into()), ("c".into(), "ck-c".into())];
+        pf.live_flags = vec![("b".into(), u64::MAX), ("c".into(), 7)];
+        let json = serde_json::to_value(&pf).expect("serialize");
+        assert!(json.get("live_versions").is_none(), "{json}");
+        assert!(json.get("known_flags").is_none(), "{json}");
+        // A string where an older build expects a list, so a rollback
+        // refuses the cursor instead of reading an empty baseline.
+        assert!(json["live_ids"].as_str().expect("blob").starts_with("z1:"));
+        let round: PublicFolderCursor = serde_json::from_value(json.clone()).expect("decode");
+        assert_eq!(round, pf);
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OlderBuild {
+            #[serde(default)]
+            live_ids: Vec<String>,
+        }
+        assert!(serde_json::from_value::<OlderBuild>(json).is_err());
+    }
+
+    /// At scale the compressed baseline is a fraction of the JSON vectors:
+    /// EWS ids of one folder share long prefixes. A folder of a hundred
+    /// thousand posts fits the cap, and its cursor stays a few megabytes.
+    #[test]
+    fn a_baseline_at_the_cap_compresses_well_below_the_json_vectors() {
+        let prefix = "AAMkADk0ZWI4YjI1LTEzYjMtNDcyOC1hNWU1LTkzYjlkNzA5MmFiMgBGAAAAAAC";
+        let ids: Vec<String> = (0..PUBLIC_FOLDER_LIVE_IDS_CAP)
+            .map(|n| format!("{prefix}{n:012}AAA="))
+            .collect();
+        let versions: Vec<(String, String)> = ids
+            .iter()
+            .enumerate()
+            .map(|(n, id)| (id.clone(), format!("CQAAABYAAAB{n:010}AAA")))
+            .collect();
+        let flags: Vec<(String, u64)> = ids.iter().map(|id| (id.clone(), 0x5eed)).collect();
+        let blob = public_folder_wire::encode_baseline(&ids, &versions, &flags);
+        let vectors = serde_json::to_vec(&(&ids, &versions, &flags)).expect("json");
+        assert!(
+            blob.len() * 4 < vectors.len(),
+            "compressed {} vs json {}",
+            blob.len(),
+            vectors.len()
+        );
+        let (round_ids, round_versions, round_flags) =
+            public_folder_wire::decode_baseline(&blob).expect("decode");
+        assert_eq!(round_ids, ids);
+        assert_eq!(round_versions, versions);
+        assert_eq!(round_flags, flags);
+    }
+
+    /// A baseline that does not decode fails closed as `Decode` (the scope
+    /// reseeds) rather than reading back empty or partial while the
+    /// watermark and continuity stand: an unknown tag, bad base64, a stream
+    /// cut inside a record, a repeated id, and a cursor naming both forms.
+    #[test]
+    fn a_damaged_public_folder_baseline_fails_closed() {
+        let good = public_folder_wire::encode_baseline(
+            &["a".to_string(), "b".to_string()],
+            &[("a".to_string(), "ck-a".to_string())],
+            &[],
+        );
+        let repeated =
+            public_folder_wire::encode_baseline(&["a".to_string(), "a".to_string()], &[], &[]);
+        let truncated = {
+            use base64::Engine;
+            use std::io::Write;
+            let raw = [1u8, 0, 0, 0, b'a', 0, 9, 0];
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&raw).unwrap();
+            format!(
+                "z1:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(encoder.finish().unwrap())
+            )
+        };
+        let trailing = {
+            use base64::Engine;
+            use std::io::Write;
+            let stream = |raw: &[u8]| {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(raw).unwrap();
+                encoder.finish().unwrap()
+            };
+            let mut both = stream(&[1, 0, 0, 0, b'a', 0]);
+            both.extend(stream(&[1, 0, 0, 0, b'b', 0]));
+            format!(
+                "z1:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(both)
+            )
+        };
+        let template = serde_json::to_value(public_folder_cursor()).expect("serialize");
+        for (label, blob) in [
+            ("tag", good.replacen("z1:", "z9:", 1)),
+            ("base64", "z1:!!!".to_string()),
+            ("truncated", truncated),
+            ("repeated", repeated),
+            ("trailing", trailing),
+            // No stream at all: not even the end marker an empty baseline
+            // is written with.
+            ("empty", "z1:".to_string()),
+            ("cut", good[..good.len() - 4].to_string()),
+        ] {
+            let mut json = template.clone();
+            json["live_ids"] = serde_json::json!(blob);
+            assert!(
+                serde_json::from_value::<PublicFolderCursor>(json.clone()).is_err(),
+                "{label}"
+            );
+            let cursor = ChangeCursor {
+                scope: CursorScope::Folder(FolderId("x".into())),
+                server_state: OpaqueChangeState {
+                    protocol: ProtocolKind::Graph,
+                    envelope_version: bifrost_types::PayloadVersion::new(
+                        GRAPH_CURSOR_ENVELOPE_VERSION,
+                    ),
+                    bytes: serde_json::to_vec(&serde_json::json!({ "PublicFolder": json }))
+                        .unwrap(),
+                },
+                advanced_through: None,
+                envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                    CHANGE_CURSOR_ENVELOPE_VERSION,
+                ),
+            };
+            assert!(
+                matches!(decode_cursor(&cursor), Err(CursorError::Decode(_))),
+                "{label}"
+            );
+        }
+        let mut both = template;
+        both["live_ids"] = serde_json::json!(good);
+        both["live_versions"] = serde_json::json!([["a", "ck-a"]]);
+        assert!(serde_json::from_value::<PublicFolderCursor>(both).is_err());
     }
 
     #[test]

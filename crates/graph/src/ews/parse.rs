@@ -241,7 +241,13 @@ pub(crate) struct EwsAttachmentContent {
 }
 
 pub(crate) struct FindItemsResult {
-    /// Explicit last-page evidence with every wire row accounted for.
+    /// One successful response message with one root folder, every row a
+    /// direct child of its `Items`, and every supported row parsed with an
+    /// id: nothing on this page was silently dropped.
+    pub(crate) well_formed: bool,
+    /// `well_formed`, marked last, and `TotalItemsInView` equal to the wire
+    /// rows: read from offset zero, this page holds the whole restricted
+    /// range.
     pub(crate) single_response_complete: bool,
     pub(crate) items: Vec<EwsItem>,
     pub(crate) total_count: u32,
@@ -262,6 +268,10 @@ pub(crate) struct FindItemsResult {
     /// row carried none or the page had no rows. A keyset walk advances off
     /// the wire page's own boundary, never off the parsed subset.
     pub(crate) last_row_received: Option<String>,
+    /// The raw `DateTimeCreated` of the LAST direct row under `Items`, on
+    /// the same terms as `last_row_received`: the keyset bound of the
+    /// untimestamped complement walk.
+    pub(crate) last_row_created: Option<String>,
 }
 
 fn malformed(detail: impl Into<String>) -> EwsError {
@@ -586,6 +596,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut next_offset: Option<u32> = None;
     let mut unhandled_classes: Vec<String> = Vec::new();
     let mut last_row_received: Option<String> = None;
+    let mut last_row_created: Option<String> = None;
 
     let mut in_item = false;
     let mut in_from = false;
@@ -635,6 +646,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     wire_rows += 1;
                     supported_rows += usize::from(is_item_tag(local));
                     last_row_received = None;
+                    last_row_created = None;
                 }
                 // A direct child of `<Items>` that is not a class we
                 // collect is an unhandled item class (Task, PostItem,
@@ -699,6 +711,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     wire_rows += 1;
                     supported_rows += usize::from(is_item_tag(local));
                     last_row_received = None;
+                    last_row_created = None;
                 }
                 // An Empty `ItemId` is a direct child of the currently-open
                 // element (at `depth`); accept it only when that element is
@@ -758,6 +771,12 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 {
                     last_row_received = Some(trimmed.to_string());
                 }
+                if local == "DateTimeCreated"
+                    && items_depth == Some(depth - 2)
+                    && root_depth == Some(depth - 3)
+                {
+                    last_row_created = Some(trimmed.to_string());
+                }
 
                 if local == "FindItemResponseMessage" && response_depth == Some(depth) {
                     response_depth = None;
@@ -809,15 +828,17 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
         }
     }
 
-    let single_response_complete = responses == 1
+    let well_formed = responses == 1
         && roots == 1
         && root_in_response
         && depth == 0
-        && includes_last
-        && total_count.and_then(|count| usize::try_from(count).ok()) == Some(wire_rows)
         && supported_rows == items.len()
         && items_all_direct;
+    let single_response_complete = well_formed
+        && includes_last
+        && total_count.and_then(|count| usize::try_from(count).ok()) == Some(wire_rows);
     Ok(FindItemsResult {
+        well_formed,
         single_response_complete,
         items,
         total_count: total_count.unwrap_or(0),
@@ -825,6 +846,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
         next_offset,
         unhandled_classes,
         last_row_received,
+        last_row_created,
     })
 }
 
@@ -1561,6 +1583,37 @@ mod tests {
             None
         );
         assert_eq!(page(""), None);
+    }
+
+    /// The complement walk's bound follows the same last-wire-row rule on
+    /// `DateTimeCreated`, independently of the received time.
+    #[test]
+    fn last_row_created_reads_the_last_wire_row_of_any_class() {
+        let page = |rows: &str| {
+            parse_find_items_response(&format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:FindItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+ xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:FindItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:RootFolder TotalItemsInView="9" IncludesLastItemInRange="false"><t:Items>{rows}</t:Items>
+</m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>
+</s:Body></s:Envelope>"#
+            ))
+            .unwrap()
+        };
+        let message = r#"<t:Message><t:ItemId Id="M"/><t:DateTimeCreated>2026-03-01T10:00:00Z</t:DateTimeCreated></t:Message>"#;
+        let tail = page(&format!(
+            r#"{message}<t:Task><t:ItemId Id="T"/><t:DateTimeCreated>2026-03-02T10:00:00Z</t:DateTimeCreated></t:Task>"#
+        ));
+        assert_eq!(
+            tail.last_row_created.as_deref(),
+            Some("2026-03-02T10:00:00Z")
+        );
+        assert_eq!(tail.last_row_received, None);
+        assert_eq!(
+            page(&format!(r#"{message}<t:Task><t:ItemId Id="T"/></t:Task>"#)).last_row_created,
+            None
+        );
     }
 
     #[test]

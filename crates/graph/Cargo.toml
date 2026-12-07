@@ -24,6 +24,8 @@ bifrost-types = { path = "../types" }
 bytes = { workspace = true }
 jiff = { workspace = true }
 email_address = { version = "0.2.1", default-features = false }
+# Compresses the public-folder deletion baseline inside the opaque cursor.
+flate2 = "1.1.11"
 futures = { workspace = true }
 getrandom = { workspace = true }
 quick-xml = "0.42.0"

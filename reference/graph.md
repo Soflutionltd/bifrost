@@ -138,24 +138,58 @@ from nextLink finishes the earlier round with an ordinary checkpoint. This
 keeps a resumed snapshot from certifying a later repair. [Microsoft Graph delta queries](https://learn.microsoft.com/en-us/graph/delta-query-overview)
 
 EWS public-folder rebaseline repairs the tagged folder's mail edges using the
-installed cursor's routing. One unrestricted FindItem response, requested
-at 1,000 rows (Exchange's default per-response limit), must explicitly
-exhaust the folder and account for its wire rows; a server that answers
-fewer rows is judged by what its response proves. That response supplies both
-the repair entries and the new cursor's watermark and deletion baseline.
-The first live poll reconciles against that baseline immediately, so Outlook
-can remove an item deleted after the repair saw it. A repair must list the
-folder's membership at one state, which no multi-request read can prove:
-offset reads shift between requests, and the live lane's keyset walk can miss
-a row moved in behind its frontier. A paged or otherwise unproven response,
-including every folder over 1,000 rows, produces a warning and degraded
-completion without a cursor, leaving the repair demand owed. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+installed cursor's routing, at any folder size up to the baseline cap
+(`PUBLIC_FOLDER_LIVE_IDS_CAP`; a larger folder's repair returns no cursor and
+stays owed). It reads the folder with the
+same walk as the live lane's full scan (`fetch_live_items`, see
+"Public-folder cursor"): two keyset segments, the rows carrying a
+`DateTimeReceived` ordered on it and the untimestamped rest ordered on
+`DateTimeCreated`, each page a fresh ascending `>=` query from offset zero
+asked for 1,000 rows (Exchange's per-response limit), the next bound one
+second before the last wire row's sort time. The walk supplies both the
+repair entries and the new cursor's watermark and deletion baseline. No EWS
+read lists a public folder larger than one response at one state: Exchange
+Online caps a FindItem response at 1,000 rows, `SyncFolderItems` excludes
+public folders, and no folder-wide fence is documented for them. The repair
+therefore rests on what a keyset walk proves: a row that stays in the folder
+for the whole walk, its sort time unchanged, is never skipped, since every
+page is a fresh query and a concurrent insert or delete can only make the
+walk re-read a row, never step over one. What the walk can miss, or list
+stale, its continuation replays: the repaired cursor's first live poll scans
+at once, destroys every baseline id the scan does not list and a point read
+proves gone, and admits every listed row the baseline lacks, below the
+watermark too. The residual is a row the consumer already holds that leaves
+the mail projection and returns while the walk passes it (an in-place class
+change and back, or a move out and in that keeps the item id): the repair's
+End removes it and the first poll gives it back. Chosen by the Outlook
+yardstick: an enterprise user expects a public folder of tens of thousands of
+posts to repair, and the single-response repair this replaced refused every
+folder over 1,000 rows, leaving exactly those folders' repair owed for good,
+to guard against a round trip a public folder practically never sees. A walk
+that lists a row it cannot settle (no item class, rows of one id that
+disagree on mail-ness) or a mail row without a ChangeKey produces a warning
+and degraded completion without a cursor, leaving the repair demand owed, as
+does a walk over the baseline cap; a walk that cannot reach its last page
+ends as the crate's limit, including a folder holding 1,000 or more rows of
+one segment stamped within one second of each other (see "Public-folder
+cursor"). A page that does not account for its rows fails as a malformed
+reply. Unverified
+server assumptions this rests on, untested against live Exchange: every item
+carries a `DateTimeCreated`; neither sort time of a row changes, and a row
+does not gain or lose its `DateTimeReceived`, while it stays in the folder;
+an ascending sort with a `>=` restriction on either field is consistent
+across queries within the one-second step-back; and a cross-folder move
+gives the item a new id. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
 
 An EWS public-folder live poll ends in `CaughtUp` only when it observed every
 change kind through an instant sampled before its first request: the
-incremental poll completed, the deletion scan ran as that same one-response
-read (a folder that does not fit falls back to the paged walk and certifies
-nothing), every listed mail row carried a ChangeKey and complete flags (a
+incremental poll completed, the deletion scan completed (the keyset walk
+above, which skips no row that stayed in the folder through it; a row that
+entered after the frontier is not the certificate's to cover, and an
+untracked row that left the mail projection and returned while the scan
+passed it is the same accepted round trip as the repair's), every row the
+scan left unresolved is a tracked id a probe judged (an unresolved untracked
+row may be a live arrival the scan dropped), every listed mail row carried a ChangeKey and complete flags (a
 read bit, a known flag status and readable categories, the
 `ews_complete_flags` rule), and every deletion probe decided. A tracked item the scan did not list is point-read twice: a
 class-only read that is valid for any item type, then, if the answer is mail,
@@ -170,9 +204,8 @@ while holding a version older than the frontier. A property refusal of the
 read-back (`ErrorInvalidPropertyRequest`, when the item changed class between
 the two reads) leaves the probe undecided. It also needs a continuous cursor
 (`PublicFolderCursor::continuous`).
-A repair sets that flag; its single response must also carry a ChangeKey on
-every mail row, or the repair is refused like a paged one and the demand stays
-owed. Degrading over the cap clears it until the next repair, and so
+A repair sets that flag; its walk must also carry a ChangeKey on every mail
+row, or the repair is refused and the demand stays owed. Degrading over the cap clears it until the next repair, and so
 does a tracked id with no recorded ChangeKey, because either baseline can
 absorb a change the consumer never got. Every other cycle ends in `Done`. A
 repaired folder's first poll scans at once, so it can certify the continuation
@@ -182,7 +215,7 @@ answers `!continuous` for a public-folder cursor (same decode and scope/payload
 match as `rebaseline_domain`, `false` on a decode failure), so a repaired
 folder whose cursor later loses continuity is reopened by the engine and
 swept again rather than held with nothing scheduled. A folder that cannot be
-certified, such as a degraded or over-1,000-row folder, keeps the account demand
+certified, such as a degraded folder, keeps the account demand
 owed, and its scope repair stays owed and retried. A scan row whose ChangeKey went unobserved keeps the prior key in the
 baseline, so the next keyed scan still reports an update made meanwhile.
 
@@ -2190,14 +2223,23 @@ lost such an arrival for good. The one-second step-back absorbs rendering and
 comparison precision up to that margin; incremental admission is judged
 against the persisted watermark (after it, or at it off the boundary), so the
 re-read overlap is not re-emitted, and a standing watermark keeps its boundary
-ids. A page that cannot move the bound is asked once more as one
-1,000-row response; if that cannot pass the instant either, the walk is the
-crate's limit. Untimestamped rows (`Not Exists`) are offset-paged; the scan
-admits untimestamped additions in every mode, so a torn complement heals at the
-next scan. An incomplete full scan applies nothing and stays due, but does not
-hold back a complete incremental poll (a limit-bound scan warns the operator).
-A walk can still miss a live row (a torn complement page, a row moved in
-behind the keyset frontier) or repeat one; it never invents a row. So a
+ids. Every page asks for 1,000 rows, Exchange's per-response limit. A full
+page packed inside one step-back window (a response's worth of rows within
+a second) cannot move the bound. Paging on by offset inside that window
+would reopen the tear the keyset closes (a balanced insert and delete
+between two requests shifts a row past the reader, and a degraded folder's
+watermark then passes it for good), so such a walk is the crate's limit, as
+is the page cap (1,000 pages across both segments). Lifting it needs a
+tiebreak EWS can sort and restrict on within one sort time. Every page must
+account for the rows it carries (one response, one root, every supported
+row parsed with an id, no id twice), and a last page must hold every row its
+`TotalItemsInView` counts; otherwise the reply fails as malformed. Untimestamped rows (`Not Exists`) are
+keyset-walked the same way on `DateTimeCreated`, so neither segment skips a
+row that stays in the folder. An incomplete full scan applies nothing and
+stays due, but does not hold back a complete incremental poll (it warns the
+operator). A walk can still miss a live row (one that left the mail
+projection and came back while the walk passed it, or one that entered
+during the walk) or repeat one; it never invents a row. So a
 listed row is evidence (repeats collapse to the first row; rows of one id that
 disagree on mail-ness, or a row without a class, settle nothing), while an
 absence is only a candidate. Every tracked id (the prior baseline plus this
@@ -2234,9 +2276,23 @@ but an uncovered membership has no entry in its cursor routing index; a
 membership-specific invalidation would select no cursor. An enterprise Outlook
 user expects a public-folder change to refresh the folder that owns it, so
 Owner annotations are not emitted as independent scope changes.
-`live_ids` is hard-capped at `PUBLIC_FOLDER_LIVE_IDS_CAP` (10_000); above
+`live_ids` is hard-capped at `PUBLIC_FOLDER_LIVE_IDS_CAP` (100_000); above
 it the snapshot empties and the folder degrades to additions-only with one
-scoped `Warning`. A degraded folder admits timestamped rows only through the
+scoped `Warning`. The cap is sized by the Outlook yardstick for public
+folders of tens of thousands of posts. The baseline rides in the cursor the
+consumer re-persists every checkpoint, so it is written as one
+deflate-compressed record per id (id, ChangeKey when known, complete flag
+observation when known), stored as one `z1:`-tagged string in the
+`live_ids` field, not as JSON vectors; a folder's EWS ids and keys share
+long prefixes. Writing a string where an older build expects a list makes a
+rolled-back build refuse the cursor rather than read an empty baseline. A
+cursor written with the older `live_ids` / `live_versions` / `known_flags`
+vectors still reads; one carrying the compressed baseline beside a non-empty
+legacy vector, or whose baseline does not decode (unknown tag, bad base64,
+inflating past its bound, data past the end of its stream, ending inside a
+record, a repeated id, more ids than the cap), fails as `Decode` and recovers
+like any undecodable cursor rather than reading back an empty or partial
+baseline. A degraded folder admits timestamped rows only through the
 incremental poll, so a row moved in below the watermark waits for recovery:
 the scan that takes the folder back under the cap emits every row it lists
 (it cannot tell which ones the consumer missed), keeps that cycle's poll
@@ -4581,7 +4637,7 @@ exhausted" without them.
   every `MutationTarget::Thread`) do the same via the encoded thread id.
 - Public folders are poll-only (no push) and mail-only for sync.
   Non-mail folders remain visible in hierarchy metadata. The admitted-mail
-  baseline is capped at 10_000 items; above it the folder is additions-only.
+  baseline is capped at 100_000 items; above it the folder is additions-only.
   With no baseline it cannot promise deletions, mail-to-non-mail retirement,
   sub-watermark non-mail-to-mail admission, in-place edits, or deduplication
   of scan additions (including timestamped additions during recovery). A scan below the cap restores tracking.
@@ -5054,7 +5110,9 @@ the full payload length. A premature success is a provider contract violation,
 because users expect a successful attachment upload to contain every byte.
 
 Public-folder change polls emit exactly one terminal event: failure emits
-`Terminated` and returns; successful completion emits `Done` with its checkpoint.
+`Terminated` and returns; successful completion emits `Done` with its
+checkpoint, or `CaughtUp` with it when the cycle certifies (see "EWS
+public-folder rebaseline").
 Cursor decoding retains `ProtocolMismatch`, `FutureVersion`, `RetiredVersion`,
 `Malformed` and `ScopeMismatch` at the account error boundary. The first
 four currently share account schema recovery; readable scope mismatches retain

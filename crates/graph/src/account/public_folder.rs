@@ -23,23 +23,23 @@
 //!
 //! Two structural invariants gate everything:
 //!
-//! - **Timestamped rows are read by keyset, not offset.** `fetch_live_items`
-//!   walks rows carrying a `DateTimeReceived` oldest first, each page a fresh
-//!   `>=` query from offset zero (`keyset_walk`), so a deletion between pages
+//! - **Every row is read by keyset, not offset.** `fetch_live_items` walks
+//!   rows carrying a `DateTimeReceived` oldest first, each page a fresh `>=`
+//!   query from offset zero (`keyset_walk`), so a deletion between pages
 //!   cannot shift an unread row out of reach and let the watermark pass it.
-//!   Only the untimestamped complement is offset-paged, and the full scan
-//!   admits untimestamped additions in every mode.
+//!   The untimestamped complement is keyset-walked the same way on its
+//!   creation time, so no segment skips a row that stays in the folder.
 //! - **A walk drives state only if it COMPLETED.** `fetch_live_items`
-//!   returns `complete = false` when the walk stalled (an offset the server
-//!   never advances, or a dense received instant no single response can
+//!   returns `complete = false` when the walk stalled (a page that does not
+//!   move its bound, such as a dense sort instant no single response can
 //!   pass) or hit `PUBLIC_FOLDER_PAGE_CAP` before the last page. A partial
 //!   set must never advance the watermark, never diff deletions, never
 //!   update the baseline, and never checkpoint (condition e).
 //! - **Deletion diffing needs the FULL baseline vs. the FULL scan.**
 //!   Diffing a complete baseline against a partial scan would falsely
 //!   emit the unvisited tail as `Destroyed`; diffing a degraded (empty)
-//!   baseline emits nothing. Even a COMPLETE walk can miss a live row (a
-//!   torn complement page, a row moved in behind the keyset frontier), so an
+//!   baseline emits nothing. Even a COMPLETE walk can miss a live row (one
+//!   that left the mail projection and came back while the walk passed it), so an
 //!   absence is only a candidate: `Destroyed` needs the item's own point read
 //!   to answer not-found or non-mail (`scan_candidates`, `Probe`).
 //!
@@ -93,14 +93,14 @@
 //!   the cursor); both the incremental poll and the full scan contribute
 //!   observed classes, so a class only the unrestricted scan sees still
 //!   warns.
-//! - **(e) Incomplete page walk** (stalled offset, a dense instant no
-//!   response can pass, or page cap hit before `IncludesLastItemInRange`):
-//!   the collected set is PARTIAL. The walk returns `complete = false`, and
-//!   nothing is emitted, advanced or checkpointed off it. An incomplete
-//!   incremental poll terminates the cycle: a stalled offset retryably so
-//!   the engine re-polls, the crate's limit as `Internal(LimitExceeded)`
-//!   since it recurs every poll and retrying it as a network fault would
-//!   loop forever. An incomplete FULL SCAN does not hold back a complete
+//! - **(e) Incomplete page walk** (a page that does not move its bound,
+//!   such as a dense instant no response can pass, or page cap hit before
+//!   `IncludesLastItemInRange`): the collected set is PARTIAL. The walk
+//!   returns `complete = false`, and nothing is emitted, advanced or
+//!   checkpointed off it. An incomplete incremental poll terminates the
+//!   cycle as the crate's limit (`Internal(LimitExceeded)`), since it recurs
+//!   every poll and retrying it as a network fault would loop forever. An
+//!   incomplete FULL SCAN does not hold back a complete
 //!   poll: the cycle applies as a scanless one, the scan stays due, and a
 //!   limit-bound scan warns the operator. This prevents permanently skipping
 //!   later pages and prevents diffing the full baseline against a partial
@@ -130,15 +130,13 @@ use super::graph_error::{
 use super::inventory::batch;
 use crate::ews::{EwsClient, EwsError, EwsFolder, EwsItem};
 
-/// Max entries per `FindItem` page.
-const PUBLIC_FOLDER_PAGE_SIZE: u32 = 100;
-
-/// Defensive cap on the number of `FindItem` pages walked for one
-/// folder. At `PUBLIC_FOLDER_PAGE_SIZE` items/page this covers well
-/// beyond the `PUBLIC_FOLDER_LIVE_IDS_CAP` (10k) ceiling; it only bites a
-/// misbehaving server that reports `IncludesLastItemInRange=false`
-/// forever (or saturates the offset at `u32::MAX`), which would
-/// otherwise spin the page loop indefinitely.
+/// Defensive cap on the number of `FindItem` pages one folder read walks,
+/// both keyset segments together. Every page asks for
+/// `FIND_ITEM_RESPONSE_LIMIT` rows, so this admits on the order of a million
+/// wire rows, an order of magnitude beyond `PUBLIC_FOLDER_LIVE_IDS_CAP` even
+/// with every page's step-back overlap and non-mail rows; it bites only a
+/// misbehaving server whose pages keep moving the bound without ever
+/// reporting the last row, which would otherwise spin the walk forever.
 const PUBLIC_FOLDER_PAGE_CAP: usize = 1_000;
 
 /// Which public folders this account actually SYNCS.
@@ -431,9 +429,9 @@ async fn probe_item(
 /// admissions, which the consumer is about to hold) that the scan did not
 /// list with a settled class.
 ///
-/// An offset-paged `FindItem` walk over a folder that changes between pages
-/// can skip a live row (a deletion ahead of the cursor shifts the rest left)
-/// or list one twice, but it never invents a row. So a row it did list is
+/// A keyset `FindItem` walk over a folder that changes between pages can
+/// miss a live row that left the mail projection and came back while the
+/// walk passed it, or list one twice, but it never invents a row. So a row it did list is
 /// affirmative evidence - of presence, or of a retirement out of mail - while
 /// an absence proves nothing until the item is read on its own. A degraded
 /// folder diffs nothing, so it has no candidates.
@@ -479,65 +477,6 @@ pub(crate) fn scan_due(cursor: &PublicFolderCursor, now: u64) -> bool {
         None => true,
         Some(last) => now.saturating_sub(last) >= FULL_SCAN_INTERVAL_SECS,
     }
-}
-
-/// The next step of a `FindItem` page walk. Distinguishes a clean
-/// completion from a stall so the caller can tell a fully-walked folder
-/// (safe to checkpoint / diff deletions) from a partial one (must not).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PageStep {
-    /// Fetch the next page at this offset.
-    Continue(u32),
-    /// The server marked the last item in range: the walk is COMPLETE.
-    Complete,
-    /// The walk cannot make progress - the server never advances its
-    /// offset (`IncludesLastItemInRange` stays false and the reported /
-    /// derived offset does not move). The collected set is PARTIAL: the
-    /// caller must not advance the watermark, diff deletions, update the
-    /// baseline, or checkpoint off it.
-    Incomplete,
-    /// `PUBLIC_FOLDER_PAGE_CAP` was reached before the last page. PARTIAL on
-    /// the same terms as `Incomplete`, but not a transient: a folder that
-    /// outgrew the cap hits it again on every poll, so it is reported as the
-    /// crate's own limit rather than retried as a network fault.
-    CapReached,
-}
-
-/// Decide the next step of a `FindItem` page walk. Completes when the
-/// server marks the last item in range; otherwise advances to the
-/// server's own `IndexedPagingOffset` (wire rows counting EVERY class),
-/// falling back to `offset + page_size` when the server omits it. Never
-/// derive the next offset from the count of PARSED items: the parser drops
-/// unhandled classes, so a mixed page's parsed count under-advances
-/// (re-fetching rows -> duplicates) and an unsupported-only page parses to
-/// zero (a false early termination).
-///
-/// A non-advancing offset is `Incomplete`, NOT a completion: a server that
-/// reports `IncludesLastItemInRange=false` forever (or saturates the
-/// offset) has more pages we cannot reach, so treating it as done would
-/// permanently skip the tail (and, on a full scan, falsely emit that tail
-/// as `Destroyed`). The page cap reached before the last page is partial on
-/// the same terms but is its own step, `CapReached`, since it recurs every
-/// cycle rather than healing on a retry.
-pub(crate) fn page_walk_step(
-    includes_last: bool,
-    next_offset: Option<u32>,
-    offset: u32,
-    page_size: u32,
-    pages_walked: usize,
-    page_cap: usize,
-) -> PageStep {
-    if includes_last {
-        return PageStep::Complete;
-    }
-    let candidate = next_offset.unwrap_or_else(|| offset.saturating_add(page_size));
-    if candidate <= offset {
-        return PageStep::Incomplete;
-    }
-    if pages_walked >= page_cap {
-        return PageStep::CapReached;
-    }
-    PageStep::Continue(candidate)
 }
 
 /// Ids a full scan must emit as additions because the incremental poll did
@@ -932,9 +871,6 @@ struct ItemWalk {
     /// the watermark, deletion diff, baseline, or checkpoint. See the
     /// module-level emission/paging contract, condition (e).
     complete: bool,
-    /// Whether an incomplete walk stopped at `PUBLIC_FOLDER_PAGE_CAP` rather
-    /// than on a stalled offset. Picks the error the caller reports.
-    capped: bool,
     /// Ids the walk listed without settling what they are: rows of one id
     /// that disagree on whether it is mail (a class change landing between
     /// pages of a shifting listing), or a row with no `ItemClass`. Their rows
@@ -943,8 +879,8 @@ struct ItemWalk {
     unresolved: Vec<String>,
 }
 
-/// Settle the rows of an offset-paged walk. A listing that shifts between
-/// pages can return the same id twice; the first row stands. Rows of one id
+/// Settle the rows of a keyset walk. Each page re-reads its step-back
+/// overlap, so the same id comes back twice; the first row stands. Rows of one id
 /// that disagree on mail-ness are both dropped and the id is unresolved, as is
 /// any id whose row carries no class.
 fn settle_rows(rows: Vec<EwsItem>) -> (Vec<EwsItem>, Vec<String>) {
@@ -975,18 +911,19 @@ fn settle_rows(rows: Vec<EwsItem>) -> (Vec<EwsItem>, Vec<String>) {
 }
 
 impl ItemWalk {
-    /// The error an incomplete walk is reported as.
-    fn incomplete_error(&self, folder_id: &str) -> EwsError {
-        if self.capped {
-            EwsError::LimitExceeded(format!(
-                "public folder {folder_id} cannot be paged: it needs more than \
-                 {PUBLIC_FOLDER_PAGE_CAP} pages, or one received instant holds more rows \
-                 than a {FIND_ITEM_RESPONSE_LIMIT}-row response can pass; the walk would \
-                 stop there again on every poll"
-            ))
-        } else {
-            incomplete_walk_error(folder_id)
-        }
+    /// The error an incomplete walk is reported as. Every walk is a keyset
+    /// walk, and the places one stops (the page cap, a sort instant no
+    /// single response can pass, a page that does not move its bound, a row
+    /// without a readable sort time) recur on every poll over the same
+    /// folder, so it is the crate's own limit, never a transient a retry of
+    /// the same request would heal.
+    fn incomplete_error(folder_id: &str) -> EwsError {
+        EwsError::LimitExceeded(format!(
+            "public folder {folder_id} cannot be paged: it needs more than \
+             {PUBLIC_FOLDER_PAGE_CAP} pages, or one sort instant holds more rows \
+             than a {FIND_ITEM_RESPONSE_LIMIT}-row response can pass; the walk would \
+             stop there again on every poll"
+        ))
     }
 }
 
@@ -1073,33 +1010,65 @@ impl Collected {
         self.pages += 1;
     }
 
-    fn incomplete(self, capped: bool) -> ItemWalk {
+    fn incomplete(self) -> ItemWalk {
         ItemWalk {
             items: self.rows,
             unhandled_classes: self.unhandled,
             complete: false,
-            capped,
             unresolved: Vec::new(),
         }
     }
 }
 
-/// How a walk segment ended. `Err(capped)` is incomplete.
-type SegmentEnd = Result<(), bool>;
+/// Which keyset a walk segment pages on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keyset {
+    /// Rows carrying a `DateTimeReceived`, ordered on it.
+    Received,
+    /// The untimestamped complement, ordered on `DateTimeCreated`.
+    Created,
+}
 
-/// Walk the timestamped rows oldest first, each page a fresh query from
-/// offset zero (`ItemRange::Received`). A page that does not advance the
-/// bound is asked once more at `FIND_ITEM_RESPONSE_LIMIT` rows; if that
-/// single response cannot pass the dense range either, the walk ends
-/// incomplete as the crate's limit, since the same range stalls it every
-/// cycle.
+impl Keyset {
+    fn range(self, bound: Option<&str>) -> crate::ews::ItemRange<'_> {
+        match self {
+            Self::Received => crate::ews::ItemRange::Received(bound),
+            Self::Created => crate::ews::ItemRange::Unreceived(bound),
+        }
+    }
+
+    fn last_row(self, page: &crate::ews::FindItemsResult) -> Option<&str> {
+        match self {
+            Self::Received => page.last_row_received.as_deref(),
+            Self::Created => page.last_row_created.as_deref(),
+        }
+    }
+}
+
+/// Walk one keyset segment oldest first, each page a fresh query from
+/// offset zero asked for `FIND_ITEM_RESPONSE_LIMIT` rows, the next bound one
+/// `KEYSET_STEP_BACK` before the last wire row's sort time.
+///
+/// What the walk proves, and what the repair and the certificate rest on: a
+/// STATIONARY row - in the folder for the whole walk, its sort time
+/// unchanged - is never skipped. Every page is a fresh `>=` query, so an
+/// insertion or deletion anywhere can only make the walk re-read a row
+/// whose sort time is past the bound, never step over it. The only rows a
+/// walk can miss are rows that enter the folder (or leave and re-enter it)
+/// while it runs, and those are new to the consumer (`fetch_rebaseline_items`).
+///
+/// A page that does not move the bound (a sort instant holding a full
+/// response of rows, or a short page that is not the last) ends the walk
+/// incomplete, as does the page cap: both recur on every poll, so they are
+/// the crate's limit.
 async fn keyset_walk(
     ews: &EwsClient,
     folder_id: &str,
+    keyset: Keyset,
     start: Option<&str>,
     headers: &crate::ews::EwsHeaders,
     out: &mut Collected,
-) -> Result<SegmentEnd, EwsError> {
+) -> Result<bool, EwsError> {
     let mut bound_text: Option<String> = start.map(|start| {
         parse_received(start)
             .and_then(|at| at.checked_sub(KEYSET_STEP_BACK).ok())
@@ -1108,44 +1077,70 @@ async fn keyset_walk(
     let mut bound = bound_text.as_deref().and_then(parse_received);
     loop {
         if out.pages >= PUBLIC_FOLDER_PAGE_CAP {
-            return Ok(Err(true));
+            return Ok(false);
         }
-        let range = crate::ews::ItemRange::Received(bound_text.as_deref());
         let page = ews
-            .find_items(folder_id, range, 0, PUBLIC_FOLDER_PAGE_SIZE, headers)
+            .find_items(
+                folder_id,
+                keyset.range(bound_text.as_deref()),
+                0,
+                FIND_ITEM_RESPONSE_LIMIT,
+                headers,
+            )
             .await?;
-        // Every row here matched `Exists(DateTimeReceived)`. One whose time
-        // does not parse could never be admitted by the watermark, which
-        // would still advance past it, so the walk proves nothing. Exchange
-        // renders `xs:dateTime`; a reply that does not is the crate's limit.
-        if page
-            .items
-            .iter()
-            .any(|item| received_instant(item).is_none())
+        // A page that dropped a row it carried (a second response or root, a
+        // row outside `Items`, a supported row without an id) proves nothing
+        // about that row; a last page must account for the whole restricted
+        // range in its own rows, or an empty "last" page of a non-empty range
+        // would end the walk with a live row unlisted; and one response
+        // naming an id twice stood that row in for another it did not list.
+        // Repeats ACROSS pages are the step-back overlap, settled later.
+        let mut ids = std::collections::HashSet::new();
+        if !page.well_formed
+            || (page.includes_last && !page.single_response_complete)
+            || !page
+                .items
+                .iter()
+                .all(|item| ids.insert(item.item_id.as_str()))
         {
-            out.take(page);
-            return Ok(Err(true));
+            // The server's malformation, not a place the walk stops on every
+            // poll: it fails the way other malformed EWS replies do, rather
+            // than as the crate's paging limit.
+            return Err(EwsError::MalformedXml(
+                bifrost_types::DiagnosticText::support_only(format!(
+                    "public folder {folder_id}: a FindItem page does not account for the \
+                     rows it lists"
+                )),
+            ));
         }
-        let mut step = keyset_step(page.includes_last, page.last_row_received.as_deref(), bound);
-        out.take(page);
-        if step == KeysetStep::Stalled {
-            let page = ews
-                .find_items(folder_id, range, 0, FIND_ITEM_RESPONSE_LIMIT, headers)
-                .await?;
-            if page
+        // Every received row matched `Exists(DateTimeReceived)`. One whose
+        // time does not parse could never be admitted by the watermark,
+        // which would still advance past it, so the walk proves nothing.
+        // Exchange renders `xs:dateTime`; a reply that does not is the
+        // crate's limit. The created keyset judges only its boundary row:
+        // no admission rule reads a creation time.
+        if keyset == Keyset::Received
+            && page
                 .items
                 .iter()
                 .any(|item| received_instant(item).is_none())
-            {
-                out.take(page);
-                return Ok(Err(true));
-            }
-            step = keyset_step(page.includes_last, page.last_row_received.as_deref(), bound);
+        {
             out.take(page);
+            return Ok(false);
         }
+        let step = keyset_step(page.includes_last, keyset.last_row(&page), bound);
+        out.take(page);
         match step {
-            KeysetStep::Complete => return Ok(Ok(())),
-            KeysetStep::Stalled => return Ok(Err(true)),
+            KeysetStep::Complete => return Ok(true),
+            // A full response inside one step-back window (more than a
+            // response's worth of rows within a second of each other) cannot
+            // move the bound. Paging on by offset inside the window would
+            // reopen the tear the keyset exists to close (a balanced insert
+            // and delete between two requests shifts a row past the reader,
+            // and a degraded folder's watermark then passes it for good), so
+            // it is the crate's limit. Lifting it needs a tiebreak EWS can
+            // sort and restrict on within one sort time.
+            KeysetStep::Stalled => return Ok(false),
             KeysetStep::Continue(next) => {
                 bound = Some(next);
                 bound_text = Some(next.to_string());
@@ -1154,63 +1149,21 @@ async fn keyset_walk(
     }
 }
 
-/// Walk the untimestamped rows (`ItemRange::Unreceived`) by offset. This
-/// complement can still tear, which is safe: the next complete scan admits
-/// untimestamped additions in every mode, bounded or degraded
-/// (`scan_additions`), and deletion takes a point read (`Probe`).
+/// Read a folder. Also returns the deduped set of item classes the parser
+/// does not collect (surfaced by the caller as a scoped warning) and whether
+/// the walk COMPLETED.
 ///
-/// Paging advances off the server's `IndexedPagingOffset` (`page_walk_step`),
-/// never off the parsed-item count - the parser omits unhandled classes, so
-/// a parsed count would under-advance a mixed page (duplicates) or falsely
-/// terminate an unsupported-only page.
-async fn complement_walk(
-    ews: &EwsClient,
-    folder_id: &str,
-    headers: &crate::ews::EwsHeaders,
-    out: &mut Collected,
-) -> Result<SegmentEnd, EwsError> {
-    let mut offset = 0u32;
-    let mut walked = 0usize;
-    loop {
-        let page = ews
-            .find_items(
-                folder_id,
-                crate::ews::ItemRange::Unreceived,
-                offset,
-                PUBLIC_FOLDER_PAGE_SIZE,
-                headers,
-            )
-            .await?;
-        let (includes_last, next_offset) = (page.includes_last, page.next_offset);
-        out.take(page);
-        walked += 1;
-        match page_walk_step(
-            includes_last,
-            next_offset,
-            offset,
-            PUBLIC_FOLDER_PAGE_SIZE,
-            walked,
-            PUBLIC_FOLDER_PAGE_CAP,
-        ) {
-            PageStep::Complete => return Ok(Ok(())),
-            PageStep::Incomplete => return Ok(Err(false)),
-            PageStep::CapReached => return Ok(Err(true)),
-            PageStep::Continue(next) => offset = next,
-        }
-    }
-}
-
-/// Read a folder for the live lane. Also returns the deduped set of item
-/// classes the parser does not collect (surfaced by the caller as a scoped
-/// warning) and whether the walk COMPLETED.
-///
-/// Timestamped rows come from the keyset walk, which an offset shift cannot
-/// tear: before it, a deletion above a page boundary could skip a live row
-/// the incremental watermark then advanced past, and a degraded folder never
-/// admits a timestamped row below its watermark, so that arrival was lost.
-/// `Whole` adds the untimestamped complement. A stalled or capped walk
-/// yields `complete = false`: an incomplete walk the caller must reject
-/// rather than treat as a full result.
+/// Timestamped rows come from the received keyset walk, which an offset
+/// shift cannot tear: before it, a deletion above a page boundary could skip
+/// a live row the incremental watermark then advanced past, and a degraded
+/// folder never admits a timestamped row below its watermark, so that
+/// arrival was lost. `Whole` adds the untimestamped complement, keyset-walked
+/// on its creation time, so neither segment can skip a stationary row. The
+/// two segments are disjoint and a row does not move between them (an
+/// item's received time is not added or removed in place). Both segments
+/// share one page budget. A stalled or capped walk yields `complete =
+/// false`: an incomplete walk the caller must reject rather than treat as a
+/// full result.
 async fn fetch_live_items(
     ews: &EwsClient,
     folder_id: &str,
@@ -1223,91 +1176,72 @@ async fn fetch_live_items(
         LiveRead::Since(watermark) => Some(watermark),
         LiveRead::Whole => None,
     };
-    if let Err(capped) = keyset_walk(ews, folder_id, start, &headers, &mut out).await? {
-        return Ok(out.incomplete(capped));
+    if !keyset_walk(ews, folder_id, Keyset::Received, start, &headers, &mut out).await? {
+        return Ok(out.incomplete());
     }
     if matches!(read, LiveRead::Whole)
-        && let Err(capped) = complement_walk(ews, folder_id, &headers, &mut out).await?
+        && !keyset_walk(ews, folder_id, Keyset::Created, None, &headers, &mut out).await?
     {
-        return Ok(out.incomplete(capped));
+        return Ok(out.incomplete());
     }
     let (items, unresolved) = settle_rows(out.rows);
     Ok(ItemWalk {
         items,
         unhandled_classes: out.unhandled,
         complete: true,
-        capped: false,
         unresolved,
     })
 }
 
-/// Read the whole folder in one response so concurrent edits cannot shift
-/// rows across an offset boundary and leave Outlook with an incomplete sweep.
+/// Read the whole folder for a consumer repair: the same two-segment keyset
+/// walk as the live lane's full scan, at any folder size.
 ///
-/// The response is asked for `FIND_ITEM_RESPONSE_LIMIT` rows, so a folder up
-/// to that size repairs. A larger one stays refused: a repair must list the
-/// folder's membership at ONE state, and neither an offset walk nor the
-/// live lane's keyset walk can prove that across requests (a row moved in
-/// behind a keyset frontier is live and unlisted). Lifting this needs a
-/// folder-wide fence the read can check before and after, which EWS does not
-/// document for public folders.
+/// A repair is asked to list the folder's membership so its continuation
+/// can replay every difference from it (sighting closure). No EWS read can
+/// list a public folder of more than one response at ONE state: a FindItem
+/// response holds at most `FIND_ITEM_RESPONSE_LIMIT` rows on Exchange
+/// Online, `SyncFolderItems` excludes public folders, and no folder-wide
+/// fence is documented for them. So the repair rests on what the keyset
+/// walk does prove (`keyset_walk`): no stationary row is skipped. A row it
+/// lists that is deleted before the walk ends is probed and destroyed by the
+/// first poll, which scans at once; a row that entered during the walk and
+/// was missed is new to the baseline, and that scan admits it, below the
+/// watermark too. What it cannot rule out is a row the consumer already
+/// holds that left the mail projection and returned while the walk passed
+/// it (an in-place class change and back, or a move out and in that keeps
+/// the item id): the repair drops it and the first poll gives it back.
+///
+/// Chosen by the Outlook yardstick: an enterprise user expects a public
+/// folder of tens of thousands of posts to repair and sync. Refusing every
+/// folder over one response, as the single-response repair did, left the
+/// repair owed for good on exactly the folders deployments have, to guard a
+/// message that briefly leaves view under a concurrent round trip that a
+/// public folder practically never sees.
+///
+/// Refused (`None`, the demand stays owed and is retried) when the walk
+/// settles nothing about some row (`ItemWalk::unresolved`: a row with no
+/// class, or rows of one id that disagree on mail-ness), since dropping it
+/// would list a membership that omits a possibly live message; or when a
+/// mail row carries no ChangeKey, since the continuation would have no
+/// version to compare and could absorb an update unreported, so it could
+/// never certify. An incomplete walk is returned as such and terminates as
+/// the crate's limit.
 async fn fetch_rebaseline_items(
     ews: &EwsClient,
     folder: &FolderId,
     routing: &PublicFolderRouting,
 ) -> Result<Option<ItemWalk>, EwsError> {
-    let page = ews
-        .find_items(
-            &folder.0,
-            crate::ews::ItemRange::Whole,
-            0,
-            FIND_ITEM_RESPONSE_LIMIT,
-            &routing.headers(),
-        )
-        .await?;
-    let mut ids = std::collections::HashSet::new();
-    if !page.single_response_complete
-        || page.total_count > FIND_ITEM_RESPONSE_LIMIT
-        || !page.items.iter().all(|item| ids.insert(&item.item_id))
-        // A row with no class has no settled mail eligibility: dropping it
-        // would certify a membership that omits a possibly live message.
-        || page.items.iter().any(|item| item.item_class.is_empty())
-        // A mail row with no ChangeKey has no version the next scan can
-        // compare against: the continuation could absorb an update to it
-        // unreported, so it could never certify. Refusing keeps the demand
-        // owed and the repair retried, rather than installing a cursor that
-        // holds the account demand for good.
-        || page
-            .items
-            .iter()
-            .any(|item| item.is_mail() && item.change_key.is_none())
+    let walk = fetch_live_items(ews, &folder.0, LiveRead::Whole, routing).await?;
+    if walk.complete
+        && (!walk.unresolved.is_empty()
+            || walk
+                .items
+                .iter()
+                .any(|item| item.is_mail() && item.change_key.is_none()))
     {
         return Ok(None);
     }
-    Ok(Some(ItemWalk {
-        items: page.items,
-        unhandled_classes: page.unhandled_classes,
-        complete: true,
-        capped: false,
-        unresolved: Vec::new(),
-    }))
-}
-
-/// A page walk whose offset stalled before the last page. Surfaced as a
-/// retryable transient (`Transport(Unsent)`) so the engine re-polls next
-/// cycle rather than checkpointing partial state - the walk advanced
-/// nothing, so nothing is lost by retrying. Not a wire error: the server
-/// answered, we just could not reach the tail. The page cap is NOT this: see
-/// `ItemWalk::incomplete_error`.
-fn incomplete_walk_error(folder_id: &str) -> EwsError {
-    EwsError::Transport(bifrost_net::Error::Network {
-        message: format!(
-            "public folder {folder_id} page walk incomplete (offset stalled before \
-             the last page); retrying next poll"
-        ),
-        transmission_state: bifrost_types::TransmissionState::Unsent,
-        source: None,
-    })
+    Ok(Some(walk))
 }
 
 // ── Discovery ───────────────────────────────────────────────
@@ -1715,7 +1649,9 @@ fn public_folder_inventory(
         let walk = match observed {
             Ok(Some(walk)) => walk,
             Ok(None) => {
-                let message = "Public-folder repair requires one complete FindItem response";
+                let message = "Public-folder repair listed a row it could not settle \
+                               (no item class, conflicting classes, or a mail row without a \
+                               ChangeKey); the repair stays owed and is retried";
                 yield InventoryEvent::Warning(Warning::support_only(
                     WarningKind::StrategyDowngraded, message,
                 ));
@@ -1741,15 +1677,15 @@ fn public_folder_inventory(
                 return;
             }
         };
-        // An incomplete establish walk would seed a PARTIAL deletion
-        // baseline, so the first incremental's reconcile would diff the
-        // real inventory against a partial scan and falsely emit the tail
+        // An incomplete establish or repair walk would seed a PARTIAL
+        // deletion baseline, so the first incremental's reconcile would diff
+        // the real inventory against a partial scan and falsely emit the tail
         // as Destroyed. Refuse to establish off it; retry next cycle.
         if !walk.complete {
             let ctx = GraphErrorContext::ews(AccountOperation::SyncInventory)
                 .with_scope(ErrorScope::Cursor(scope.clone()));
             yield bifrost_types::InventoryEvent::Terminated(ews_shared_scope_error(
-                walk.incomplete_error(&folder.0), &scope, Some(&owner), ctx));
+                ItemWalk::incomplete_error(&folder.0), &scope, Some(&owner), ctx));
             return;
         }
         let ItemWalk { items, unhandled_classes: unhandled, .. } = admit_mail(walk.clone());
@@ -1787,6 +1723,24 @@ fn public_folder_inventory(
                 ),
             ));
         }
+        // A repaired baseline over the cap is empty, so its continuation
+        // could never retract a sighting the repair published. The repair is
+        // incomplete, never a completion the engine has to see through.
+        if rebaseline && degraded {
+            let obligation = bifrost_types::InventoryObligation::Region {
+                key: bifrost_types::ObligationKey(b"ews:rebaseline-over-cap".to_vec()),
+                failure_label: "ews:rebaseline-over-cap".into(),
+                error: cursor_error_to_account_error(
+                    super::cursor::CursorError::Unsupported,
+                    CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone()),
+                ),
+                recovery: bifrost_types::RegionRecovery::CheckpointBarrier { transient_replay: None },
+            };
+            yield InventoryEvent::Done(InventoryCompletion::new(
+                None, super::inventory::coverage_of(&scope, &[obligation]), PartitionEnd::MoreBeyond,
+            ));
+            return;
+        }
         let boundary_ids = boundary_ids_at(watermark.as_deref(), &items);
         // Seed the warned-class set with whatever this establish walk
         // already warned about, so the first changes poll does not
@@ -1802,10 +1756,10 @@ fn public_folder_inventory(
             boundary_ids,
             degraded,
             warned_classes: unhandled.clone(),
-            // A repair's single response lists the folder at one state, every
-            // mail row keyed (`fetch_rebaseline_items`): the baseline stands
-            // for exactly what the consumer is about to hold, so the
-            // continuation may certify. A row with incomplete flags is not
+            // A repair's walk settled every row and keyed every mail row
+            // (`fetch_rebaseline_items`): the baseline stands for exactly
+            // what the consumer is about to hold, so the continuation may
+            // certify. A row with incomplete flags is not
             // refused: it enters the baseline unknown, so the continuation
             // reports an update at its first complete observation and cannot
             // certify while a listing still lacks it.
@@ -1867,18 +1821,21 @@ enum PollOutcome {
 /// every branch of the emission/paging contract is testable without a live
 /// EWS server. `now` is the reconcile clock stamped into `last_full_scan_at`.
 ///
-/// `atomic` says the scan is one exhaustive `FindItem` response
-/// (`fetch_rebaseline_items`), a membership listing at one state. Only such a
-/// cycle can certify its frontier, and only when the cursor's baseline has
-/// stood for the consumer since its repair (`PublicFolderCursor::continuous`),
-/// every listed mail row carries a ChangeKey and complete flags (an update
-/// comparison against missing evidence is inconclusive), and every probe
-/// decided - a kept item with the same evidence observed, so its update
-/// comparison ran too. Then the poll
-/// covered arrivals, the scan arrivals below the watermark, updates and
-/// deletions, all through an instant before the poll's first request. A
-/// scanless cycle sees no deletion and no update, and a paged scan can tear,
-/// so neither certifies.
+/// A cycle certifies its frontier only with a complete scan, and only when
+/// the cursor's baseline has stood for the consumer since its repair
+/// (`PublicFolderCursor::continuous`), every listed mail row carries a
+/// ChangeKey and complete flags (an update comparison against missing
+/// evidence is inconclusive), every row the scan left unresolved is a
+/// tracked id the probe judged, and every probe decided - a kept item with
+/// the same evidence observed, so its update comparison ran too. The scan is
+/// a keyset walk, which skips no row that stayed in the folder through it
+/// (`keyset_walk`); a row that entered after the frontier and was missed is
+/// not the certificate's to cover, and an untracked row that left the mail
+/// projection and returned while the scan passed it is the same round trip
+/// `fetch_rebaseline_items` accepts. Then the poll covered arrivals, the scan
+/// arrivals below the watermark, updates and deletions, all through an
+/// instant before the poll's first request. A scanless cycle sees no
+/// deletion and no update, so it does not certify.
 ///
 /// What the certificate covers is the scan-based reconciliation: every
 /// difference between the cursor's baseline and observations made after the
@@ -1898,7 +1855,6 @@ fn reduce_public_folder_poll(
     mut pf: PublicFolderCursor,
     poll: &ItemWalk,
     scan: Option<&ItemWalk>,
-    atomic: bool,
     probes: &std::collections::HashMap<String, Probe>,
     now: u64,
 ) -> PollOutcome {
@@ -1922,6 +1878,15 @@ fn reduce_public_folder_poll(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    // A row the scan listed without settling what it is (`ItemWalk::
+    // unresolved`) is judged only by a probe, and only tracked ids are
+    // probed. An unresolved id the cursor does not track may be a live
+    // arrival the scan dropped, so the cycle cannot certify over it.
+    let unresolved_judged = scan.is_none_or(|scan| {
+        scan.unresolved
+            .iter()
+            .all(|id| candidates.contains(id.as_str()))
+    });
 
     let poll = admit_mail(poll.clone());
     let scan = scan.cloned().map(admit_mail);
@@ -2247,8 +2212,8 @@ fn reduce_public_folder_poll(
         let keyed: HashSet<&str> = pf.live_versions.iter().map(|(id, _)| id.as_str()).collect();
         pf.continuous = !pf.degraded && pf.live_ids.iter().all(|id| keyed.contains(id.as_str()));
     }
-    let certified = atomic
-        && scan.is_some()
+    let certified = scan.is_some()
+        && unresolved_judged
         && keyed_scan
         && was_continuous
         && pf.continuous
@@ -2383,29 +2348,11 @@ pub(crate) fn public_folder_changes_stream(
 
         // 2. Throttled deletion reconcile: fetch the full scan only when it
         // is due AND the incremental poll completed (a stalled poll retries
-        // before spending a full scan).
-        //
-        // A folder that fits one response is first read the way a repair
-        // reads it, in one exhaustive `FindItem`: a listing at one state,
-        // which is what lets the cycle certify its frontier. Anything else
-        // (larger, a duplicate or classless row) falls back to the paged
-        // walk, which still reconciles but certifies nothing. The fallback
-        // stamps the scan as done like any scan, so a folder that shrinks
-        // into one response certifies at its next due scan, not at once:
-        // certification is a settlement proof, not a latency path.
+        // before spending a full scan). The scan is the same keyset walk a
+        // repair reads, at any folder size.
         let now = now_unix_secs();
-        let mut atomic = false;
         let scan = if poll.complete && scan_due(&pf, now) {
-            let folder_ref = FolderId(pf.folder_id.clone());
-            let read = match fetch_rebaseline_items(&ews, &folder_ref, &pf.routing).await {
-                Ok(Some(walk)) => {
-                    atomic = true;
-                    Ok(walk)
-                }
-                Ok(None) => fetch_live_items(&ews, &pf.folder_id, LiveRead::Whole, &pf.routing).await,
-                Err(error) => Err(error),
-            };
-            match read {
+            match fetch_live_items(&ews, &pf.folder_id, LiveRead::Whole, &pf.routing).await {
                 Ok(walk) => Some(walk),
                 Err(error) => {
                     let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
@@ -2421,12 +2368,12 @@ pub(crate) fn public_folder_changes_stream(
         if let Some(scan) = &scan {
             account.public_folders.record_public_item_classes(&folder, &scan.items).await;
             // An incomplete scan applies nothing and stays due (the reducer
-            // drops it). A stalled offset heals on a later poll; the crate's
-            // own limit recurs, and the operator is told reconcile is stuck.
-            if !scan.complete && scan.capped {
+            // drops it). The crate's limit recurs, so the operator is told
+            // reconcile is stuck.
+            if !scan.complete {
                 yield SyncEvent::Warning(Warning::support_only(
                     WarningKind::OperatorAttentionNeeded,
-                    scan.incomplete_error(&folder.0).to_string(),
+                    ItemWalk::incomplete_error(&folder.0).to_string(),
                 ));
             }
         }
@@ -2468,16 +2415,16 @@ pub(crate) fn public_folder_changes_stream(
             account.public_folders.record_public_item_classes(&folder, &kept_items).await;
         }
 
-        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), atomic, &probes, now) {
+        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), &probes, now) {
             PollOutcome::Retry => {
                 // An incomplete walk: no batch, no checkpoint. Retry next
                 // cycle (the folder id is stable across the moved cursor).
                 let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
                     .with_scope(ErrorScope::Cursor(scope.clone()));
-                // Only the incremental walk can fall short here: a capped
-                // walk is the crate's limit, a stalled offset is a transient.
+                // Only the incremental walk can fall short here, and an
+                // incomplete keyset walk is the crate's limit.
                 yield SyncEvent::Terminated(ews_shared_scope_error(
-                    poll.incomplete_error(&folder.0), &scope, Some(&owner), ctx));
+                    ItemWalk::incomplete_error(&folder.0), &scope, Some(&owner), ctx));
                 return;
             }
             PollOutcome::Apply { changes, warnings, cursor: advanced_pf, certified } => {
@@ -2562,7 +2509,10 @@ mod tests {
                 <t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>
                 </t:Items></m:RootFolder>"#,
             ),
-            // The live poll, then the scan as one exhaustive response.
+            // The repair's untimestamped complement.
+            find_item_response(empty),
+            // The live poll, then the scan's two keyset segments.
+            find_item_response(empty),
             find_item_response(empty),
             find_item_response(empty),
             // The scan no longer lists it, so the probe reads it on its own.
@@ -2586,8 +2536,8 @@ mod tests {
             account.rebaseline_domain(&installed).unwrap(),
         );
 
-        // The repaired continuation's first poll scans the folder in one
-        // response and every probe decides, so it certifies its frontier: the
+        // The repaired continuation's first poll scans the folder by keyset
+        // and every probe decides, so it certifies its frontier: the
         // continuation certificate the account demand's children proof needs.
         let changes: Vec<_> = account.changes_stream(rebased.clone()).collect().await;
         let [
@@ -2601,7 +2551,7 @@ mod tests {
             panic!("expected a certified live poll: {changes:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("added")]);
-        assert_eq!(script.requests().len(), 4);
+        assert_eq!(script.requests().len(), 6);
     }
 
     fn not_found_get_item() -> bifrost_net::test_support::Canned {
@@ -2631,7 +2581,7 @@ mod tests {
     }
 
     /// A continuous cursor tracking K at an old key, unread, whose next scan
-    /// is the one-response read that lists nothing: K is a probe candidate.
+    /// is a keyset walk that lists nothing: K is a probe candidate.
     fn kept_fixture(
         probe: [bifrost_net::test_support::Canned; 2],
     ) -> (
@@ -2642,6 +2592,7 @@ mod tests {
         let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
         let [presence, flags] = probe;
         let (account, script) = scripted_ews_account([
+            find_item_response(empty),
             find_item_response(empty),
             find_item_response(empty),
             presence,
@@ -2659,7 +2610,7 @@ mod tests {
         (account, script, installed)
     }
 
-    /// An item the atomic scan did not list but that is still mail was kept on
+    /// An item the scan did not list but that is still mail was kept on
     /// presence alone, and the cycle certified with the consumer holding the
     /// version from before the frontier. The flag read-back now supplies the
     /// update evidence a listed row would: a moved key reaches the consumer
@@ -2684,8 +2635,8 @@ mod tests {
         else {
             panic!("expected an updated, certified poll: {events:?}");
         };
-        assert_eq!(script.requests().len(), 4);
-        assert!(request_body(&script, 3).contains("message:IsRead"));
+        assert_eq!(script.requests().len(), 5);
+        assert!(request_body(&script, 4).contains("message:IsRead"));
         let [object] = batch.items.as_slice() else {
             panic!("exactly the update: {:?}", batch.items);
         };
@@ -2726,8 +2677,9 @@ mod tests {
     }
 
     /// A listing that misses a live row: the baseline is A..E, the scan never
-    /// lists C (a row the walk could not see, such as one moved in behind the
-    /// keyset frontier), while E really was deleted. Absence alone used to
+    /// lists C (a row the walk could not see, such as one that left the mail
+    /// projection and came back while the walk passed it), while E really
+    /// was deleted. Absence alone used to
     /// destroy both. Now each unlisted id is read on its own: C answers as
     /// live mail and stays, E answers not-found and is destroyed.
     #[tokio::test]
@@ -2739,17 +2691,12 @@ mod tests {
             find_item_response(
                 r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
             ),
-            // The one-response scan: the folder does not fit, so the paged
-            // walk runs and the cycle certifies nothing.
-            find_item_response(
-                r#"<m:RootFolder TotalItemsInView="5000" IncludesLastItemInRange="false"/>"#,
-            ),
             find_item_response(&format!(
                 r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="false" IndexedPagingOffset="2"><t:Items>{}</t:Items></m:RootFolder>"#,
                 rows(&["A", "B"]),
             )),
             find_item_response(&format!(
-                r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
                 rows(&["D"]),
             )),
             find_item_response(
@@ -2778,7 +2725,7 @@ mod tests {
             panic!("expected a complete live poll: {events:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("E")]);
-        assert_eq!(script.requests().len(), 8);
+        assert_eq!(script.requests().len(), 7);
         let Some(Checkpoint::Change(advanced)) = batch.checkpoint.as_ref() else {
             panic!("an applied poll checkpoints");
         };
@@ -2856,22 +2803,20 @@ mod tests {
         assert_eq!(script.requests().len(), 2);
     }
 
-    /// A page that cannot move the bound (one dense instant fills it) is
-    /// asked once more as a single large response. If that cannot pass the
-    /// instant either, the poll ends as the crate's limit, never as a
-    /// transient to loop on, and nothing applies.
+    /// A page that cannot move the bound (one dense instant fills it) was
+    /// already asked at the full response limit, and with no server offset
+    /// to page on under the same bound, the poll ends as the crate's limit,
+    /// never as a transient to loop on, and nothing applies.
     #[tokio::test]
-    async fn a_dense_instant_is_retried_once_large_then_is_the_crates_limit() {
+    async fn a_dense_instant_at_the_response_limit_is_the_crates_limit() {
         use bifrost_types::Account;
         use futures::StreamExt;
 
-        let dense = || {
-            find_item_response(&format!(
-                r#"<m:RootFolder TotalItemsInView="5000" IncludesLastItemInRange="false"><t:Items>{}</t:Items></m:RootFolder>"#,
-                received_rows(&[("a", "2026-01-01T10:00:00Z"), ("b", "2026-01-01T10:00:00Z")]),
-            ))
-        };
-        let (account, script) = scripted_ews_account([dense(), dense()]);
+        let dense = find_item_response(&format!(
+            r#"<m:RootFolder TotalItemsInView="5000" IncludesLastItemInRange="false"><t:Items>{}</t:Items></m:RootFolder>"#,
+            received_rows(&[("a", "2026-01-01T10:00:00Z"), ("b", "2026-01-01T10:00:00Z")]),
+        ));
+        let (account, script) = scripted_ews_account([dense]);
         let installed = encode_cursor(
             CursorScope::Folder(public_folder_id("AAMkPF=")),
             GraphCursorPayload::public_folder(cursor(
@@ -2892,12 +2837,47 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert!(request_body(&script, 0).contains(r#"MaxEntriesReturned="100""#));
-        assert!(request_body(&script, 1).contains(r#"MaxEntriesReturned="1000""#));
+        assert!(request_body(&script, 0).contains(r#"MaxEntriesReturned="1000""#));
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// A full page packed inside one step-back window (rows at distinct
+    /// sub-second times) cannot move the bound. The walk does not page on by
+    /// the server's offset: a balanced insert and delete between offset
+    /// requests would shift a row past the reader, and a degraded folder's
+    /// watermark would then pass it for good. It is the crate's limit.
+    #[tokio::test]
+    async fn a_dense_window_is_not_paged_by_offset() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, script) = scripted_ews_account([find_item_response(&format!(
+            r#"<m:RootFolder TotalItemsInView="3" IncludesLastItemInRange="false" IndexedPagingOffset="2"><t:Items>{}</t:Items></m:RootFolder>"#,
+            received_rows(&[
+                ("a", "2026-01-01T09:59:59.5Z"),
+                ("b", "2026-01-01T09:59:59.9Z")
+            ]),
+        ))]);
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(cursor(
+                Some("2026-01-01T10:00:00Z"),
+                Some(u64::MAX),
+                &[],
+            )),
+        )
+        .unwrap();
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Terminated(error)] = events.as_slice() else {
+            panic!("a stalled walk applies nothing: {events:?}");
+        };
         assert_eq!(
-            request_body(&script, 0).replace("100\"", "1000\""),
-            request_body(&script, 1)
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Internal(
+                bifrost_types::InternalErrorKind::LimitExceeded
+            ),
         );
+        assert_eq!(script.requests().len(), 1);
     }
 
     #[test]
@@ -3075,26 +3055,134 @@ mod tests {
         assert_eq!(next.last_full_scan_at, None);
     }
 
-    /// A repair now asks for one large response, so a folder past the old
-    /// 100-row bound repairs when that single response proves it exhausted.
+    /// Timestamped mail rows `prefix{n}` for `range`, two seconds apart from
+    /// a fixed origin, so a page's last row moves the keyset bound.
+    fn spread_rows(prefix: &str, range: std::ops::Range<i64>) -> String {
+        let origin: jiff::Timestamp = "2025-01-01T00:00:00Z".parse().unwrap();
+        range
+            .map(|n| {
+                let at = origin
+                    .checked_add(jiff::SignedDuration::from_secs(n * 2))
+                    .unwrap();
+                format!(
+                    r#"<t:Message><t:ItemId Id="{prefix}{n}" ChangeKey="ck-{prefix}{n}"/><t:ItemClass>IPM.Note</t:ItemClass><t:DateTimeReceived>{at}</t:DateTimeReceived><t:DateTimeCreated>{at}</t:DateTimeCreated></t:Message>"#
+                )
+            })
+            .collect()
+    }
+
+    /// Untimestamped mail rows `prefix{n}`, created two seconds apart.
+    fn created_rows(prefix: &str, range: std::ops::Range<i64>) -> String {
+        let origin: jiff::Timestamp = "2024-01-01T00:00:00Z".parse().unwrap();
+        range
+            .map(|n| {
+                let at = origin
+                    .checked_add(jiff::SignedDuration::from_secs(n * 2))
+                    .unwrap();
+                format!(
+                    r#"<t:Message><t:ItemId Id="{prefix}{n}" ChangeKey="ck-{prefix}{n}"/><t:ItemClass>IPM.Note</t:ItemClass><t:DateTimeCreated>{at}</t:DateTimeCreated></t:Message>"#
+                )
+            })
+            .collect()
+    }
+
+    /// A public folder larger than any one `FindItem` response repairs. The
+    /// single-response repair refused every folder over 1,000 rows, which is
+    /// exactly the folders an enterprise deployment has. The repair now
+    /// walks both keyset segments page by page: the received rows on their
+    /// delivery time, the untimestamped rows on their creation time, each
+    /// page a fresh query from offset zero bounded one second before the
+    /// last row it read, and the step-back overlap is listed once. The
+    /// repaired cursor tracks every row and may certify.
     #[tokio::test]
-    async fn graph_rebaseline_ews_repairs_a_folder_over_a_hundred_items() {
+    async fn graph_rebaseline_ews_repairs_a_folder_larger_than_one_response() {
         use bifrost_types::{Account, InventoryEvent};
         use futures::StreamExt;
 
-        let ids: Vec<String> = (0..150).map(|n| format!("m{n}")).collect();
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let (account, installed, script) = rebaseline_fixture([find_item_response(&format!(
-            r#"<m:RootFolder TotalItemsInView="150" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
-            rows(&refs),
-        ))]);
+        let (account, installed, script) = rebaseline_fixture([
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="1500" IncludesLastItemInRange="false"><t:Items>{}</t:Items></m:RootFolder>"#,
+                spread_rows("m", 0..1000),
+            )),
+            // The next page re-reads the overlap row at the bound.
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="501" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                spread_rows("m", 999..1500),
+            )),
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="3" IncludesLastItemInRange="false"><t:Items>{}</t:Items></m:RootFolder>"#,
+                created_rows("u", 0..2),
+            )),
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                created_rows("u", 1..3),
+            )),
+        ]);
         let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
         let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = repair.as_slice() else {
             panic!("expected one repair page and completion: {repair:?}");
         };
-        assert_eq!(page.items.len(), 150);
+        assert_eq!(page.items.len(), 1503);
         assert!(done.coverage.is_complete());
-        assert!(request_body(&script, 0).contains(r#"MaxEntriesReturned="1000""#));
+        assert_eq!(script.requests().len(), 4);
+        let second = request_body(&script, 1);
+        // m999 was received at origin + 1998s; the bound steps back a second.
+        assert!(
+            second.contains(r#"Value="2025-01-01T00:33:17Z""#),
+            "{second}"
+        );
+        assert!(second.contains(r#"FieldURI="item:DateTimeReceived""#));
+        let created = request_body(&script, 2);
+        assert!(created.contains("<t:Not>"), "{created}");
+        assert!(!created.contains("IsGreaterThanOrEqualTo"), "{created}");
+        let created_next = request_body(&script, 3);
+        assert!(
+            created_next.contains(r#"Value="2024-01-01T00:00:01Z""#),
+            "{created_next}"
+        );
+        for index in 0..4 {
+            assert!(request_body(&script, index).contains(r#"MaxEntriesReturned="1000""#));
+            assert!(request_body(&script, index).contains(r#"Offset="0""#));
+        }
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("repair must supply a live cursor");
+        };
+        let GraphCursorPayload::PublicFolder(pf) = decode_cursor(rebased).unwrap() else {
+            panic!("public-folder cursor");
+        };
+        assert_eq!(pf.live_ids.len(), 1503);
+        assert!(pf.continuous);
+        assert!(!pf.degraded);
+    }
+
+    /// A repair whose walk lists a row it cannot settle (no class, or a mail
+    /// row without a ChangeKey) is refused: the demand stays owed and is
+    /// retried, rather than listing a membership that may omit a live
+    /// message or a version the continuation could never compare.
+    #[tokio::test]
+    async fn graph_rebaseline_ews_refuses_a_walk_with_an_unsettled_row() {
+        use bifrost_types::{Account, InventoryEvent, PartitionEnd};
+        use futures::StreamExt;
+
+        let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
+        for row in [
+            r#"<t:Message><t:ItemId Id="m" ChangeKey="ck"/><t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>"#,
+            r#"<t:Message><t:ItemId Id="m"/><t:ItemClass>IPM.Note</t:ItemClass><t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>"#,
+        ] {
+            let (account, installed, _script) = rebaseline_fixture([
+                find_item_response(&format!(
+                    r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>{row}</t:Items></m:RootFolder>"#
+                )),
+                find_item_response(empty),
+            ]);
+            let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+            let [InventoryEvent::Warning(_), InventoryEvent::Done(done)] = repair.as_slice() else {
+                panic!("expected a refused repair: {repair:?}");
+            };
+            assert!(!done.coverage.is_complete(), "{row}");
+            assert_eq!(done.end, PartitionEnd::MoreBeyond);
+            assert!(done.checkpoint.accepted(false).is_none());
+        }
     }
 
     /// A probe answer that is not about the one item stops the poll: nothing
@@ -3106,6 +3194,7 @@ mod tests {
 
         let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
         let (account, script) = scripted_ews_account([
+            find_item_response(empty),
             find_item_response(empty),
             find_item_response(empty),
             bifrost_net::test_support::Canned::Response {
@@ -3127,31 +3216,31 @@ mod tests {
         let [SyncEvent::Terminated(_)] = events.as_slice() else {
             panic!("a failed probe must terminate the poll: {events:?}");
         };
-        // The failure was the probe's, after the poll and the one-response
-        // scan.
-        assert_eq!(script.requests().len(), 3);
+        // The failure was the probe's, after the poll and the scan's two
+        // keyset segments.
+        assert_eq!(script.requests().len(), 4);
     }
 
-    /// A continuous cursor certifies only a cycle whose scan was the atomic
-    /// one-response read, fully keyed, with every probe decided. A keyless
-    /// scan row keeps its prior key (so the next keyed scan still reports an
-    /// update) without breaking continuity; degrading breaks it for good.
+    /// A continuous cursor certifies only a cycle whose complete scan was
+    /// fully keyed, left no untracked row unresolved, and had every probe
+    /// decided. A keyless scan row keeps its prior key (so the next keyed
+    /// scan still reports an update) without breaking continuity; degrading
+    /// breaks it for good.
     #[test]
-    fn only_an_atomic_keyed_decided_scan_of_a_continuous_cursor_certifies() {
-        let certified =
-            |pf: PublicFolderCursor, scan: &ItemWalk, atomic: bool, probes: &[(&str, Probe)]| {
-                let probes = probes
-                    .iter()
-                    .map(|(id, probe)| ((*id).to_string(), probe.clone()))
-                    .collect();
-                let poll = walk(Vec::new(), &[], true);
-                match super::reduce_public_folder_poll(pf, &poll, Some(scan), atomic, &probes, 5) {
-                    PollOutcome::Apply {
-                        certified, cursor, ..
-                    } => (certified, *cursor),
-                    PollOutcome::Retry => panic!("a complete poll applies"),
-                }
-            };
+    fn only_a_keyed_settled_decided_scan_of_a_continuous_cursor_certifies() {
+        let certified = |pf: PublicFolderCursor, scan: &ItemWalk, probes: &[(&str, Probe)]| {
+            let probes = probes
+                .iter()
+                .map(|(id, probe)| ((*id).to_string(), probe.clone()))
+                .collect();
+            let poll = walk(Vec::new(), &[], true);
+            match super::reduce_public_folder_poll(pf, &poll, Some(scan), &probes, 5) {
+                PollOutcome::Apply {
+                    certified, cursor, ..
+                } => (certified, *cursor),
+                PollOutcome::Retry => panic!("a complete poll applies"),
+            }
+        };
         let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["a", "b"]);
         pf.live_versions = vec![
             ("a".to_string(), "ck-a".to_string()),
@@ -3160,19 +3249,28 @@ mod tests {
         pf.continuous = true;
         let keyed = walk(vec![item("a", None, false)], &[], true);
 
-        let (yes, next) = certified(pf.clone(), &keyed, true, &[("b", Probe::Gone)]);
+        let (yes, next) = certified(pf.clone(), &keyed, &[("b", Probe::Gone)]);
         assert!(yes);
         assert!(next.continuous);
-        assert!(!certified(pf.clone(), &keyed, false, &[("b", Probe::Gone)]).0);
-        assert!(!certified(pf.clone(), &keyed, true, &[("b", Probe::Undecided)]).0);
+        assert!(!certified(pf.clone(), &keyed, &[("b", Probe::Undecided)]).0);
         let mut broken = pf.clone();
         broken.continuous = false;
-        assert!(!certified(broken, &keyed, true, &[("b", Probe::Gone)]).0);
+        assert!(!certified(broken, &keyed, &[("b", Probe::Gone)]).0);
+
+        // An unresolved row of a tracked id is a candidate the probe judged;
+        // one of an untracked id may be a live arrival the scan dropped, and
+        // nothing judged it.
+        let mut judged = keyed.clone();
+        judged.unresolved = vec!["b".to_string()];
+        assert!(certified(pf.clone(), &judged, &[("b", Probe::Gone)]).0);
+        let mut unjudged = keyed.clone();
+        unjudged.unresolved = vec!["stranger".to_string()];
+        assert!(!certified(pf.clone(), &unjudged, &[("b", Probe::Gone)]).0);
 
         let mut keyless_row = item("a", None, false);
         keyless_row.change_key = None;
         let keyless = walk(vec![keyless_row], &[], true);
-        let (yes, next) = certified(pf.clone(), &keyless, true, &[("b", Probe::Gone)]);
+        let (yes, next) = certified(pf.clone(), &keyless, &[("b", Probe::Gone)]);
         assert!(!yes, "an update comparison against no key is inconclusive");
         assert!(next.continuous);
         assert!(
@@ -3189,7 +3287,7 @@ mod tests {
             &[],
             true,
         );
-        let (yes, next) = certified(pf, &big, true, &[]);
+        let (yes, next) = certified(pf, &big, &[]);
         assert!(!yes);
         assert!(next.degraded);
         assert!(
@@ -3208,7 +3306,7 @@ mod tests {
             let poll = walk(Vec::new(), &[], true);
             let scan = walk(vec![row], &[], true);
             let probes = std::collections::HashMap::new();
-            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), true, &probes, 5) {
+            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), &probes, 5) {
                 PollOutcome::Apply {
                     certified,
                     cursor,
@@ -3275,7 +3373,7 @@ mod tests {
             let scan = walk(vec![item("a", None, false)], &[], true);
             let poll = walk(Vec::new(), &[], true);
             let probes = [("b".to_string(), probe)].into_iter().collect();
-            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), true, &probes, 5) {
+            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), &probes, 5) {
                 PollOutcome::Apply {
                     certified,
                     cursor,
@@ -3364,7 +3462,6 @@ mod tests {
             pf,
             &poll,
             Some(&scan),
-            false,
             &probes,
             5,
         ));
@@ -3398,7 +3495,6 @@ mod tests {
             pf,
             &poll,
             Some(&scan),
-            false,
             &probes,
             5,
         ));
@@ -3431,28 +3527,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_rebaseline_ews_requires_an_authoritative_single_response() {
+    /// A repair walk that cannot reach its last page (a page that does not
+    /// move the keyset bound, in either segment) or that reads a page not
+    /// accounting for its rows lists nothing: it terminates with no
+    /// checkpoint, and the demand stays owed.
+    async fn graph_rebaseline_ews_stops_on_a_walk_that_cannot_advance() {
         use bifrost_types::{Account, InventoryEvent};
         use futures::StreamExt;
 
-        for root in [
-            r#"<m:RootFolder TotalItemsInView="101" IncludesLastItemInRange="false" IndexedPagingOffset="100"/>"#,
-            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"/>"#,
-            r#"<m:RootFolder IncludesLastItemInRange="true"/>"#,
-            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items></m:RootFolder>"#,
-            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items><t:Message><t:ItemId Id="outside"/></t:Message></m:RootFolder>"#,
-            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message><t:ItemId Id="classless"/></t:Message></t:Items></m:RootFolder>"#,
+        let stalled = r#"<m:RootFolder TotalItemsInView="101" IncludesLastItemInRange="false"/>"#;
+        let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
+        // A "last" page that does not carry the rows its range counts, or a
+        // supported row the parser had to drop: completing on either would
+        // list a membership missing a live row.
+        let short = r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"/>"#;
+        let idless = r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items></m:RootFolder>"#;
+        // One response naming an id twice stands it in for a row it did not
+        // list, while its row count still matches.
+        let repeated = format!(
+            r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+            rows(&["A", "A"])
+        );
+        let limit = bifrost_types::AccountErrorKind::Internal(
+            bifrost_types::InternalErrorKind::LimitExceeded,
+        );
+        for (script_roots, requests, is_limit) in [
+            (vec![stalled], 1, true),
+            (vec![empty, stalled], 2, true),
+            // A reply that does not account for its rows is the server's
+            // malformation, not the crate's paging limit.
+            (vec![short], 1, false),
+            (vec![empty, idless], 2, false),
+            (vec![repeated.as_str()], 1, false),
         ] {
-            let (account, installed, script) = rebaseline_fixture([find_item_response(root)]);
+            let (account, installed, script) =
+                rebaseline_fixture(script_roots.into_iter().map(find_item_response));
             let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
-            let [InventoryEvent::Warning(warning), InventoryEvent::Done(done)] = repair.as_slice()
-            else {
-                panic!("expected an incomplete repair with a warning: {repair:?}");
+            let [InventoryEvent::Terminated(error)] = repair.as_slice() else {
+                panic!("expected a terminated repair: {repair:?}");
             };
-            assert!(matches!(warning.kind, WarningKind::StrategyDowngraded));
-            assert!(!done.coverage.is_complete());
-            assert!(done.checkpoint.offered().is_none());
-            assert_eq!(script.requests().len(), 1);
+            assert_eq!(error.kind() == &limit, is_limit, "{error:?}");
+            assert_eq!(script.requests().len(), requests);
         }
     }
 
@@ -3495,14 +3610,15 @@ mod tests {
     async fn nc2a_inventory_baseline_contains_only_returned_mail() {
         use futures::StreamExt;
         let (account, _) = scripted_ews_account([
-            ews_response(r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="2" IncludesLastItemInRange="true"><t:Items>
 <t:MeetingRequest><t:ItemId Id="meeting" ChangeKey="mail-v"/><t:ItemClass>IPM.Schedule.Meeting.Request</t:ItemClass><t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:MeetingRequest>
 <t:Contact><t:ItemId Id="contact" ChangeKey="contact-v"/><t:ItemClass>IPM.Contact</t:ItemClass><t:DateTimeReceived>2026-12-01T00:00:00Z</t:DateTimeReceived></t:Contact>
-</t:Items></m:RootFolder>"#.to_string()),
+</t:Items></m:RootFolder>"#,
+            ),
             // The untimestamped complement.
-            ews_response(
-                r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#
-                    .to_string(),
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
             ),
         ]);
         let folder = FolderId("pf".to_string());
@@ -4041,14 +4157,12 @@ mod tests {
             items: Vec::new(),
             unhandled_classes: Vec::new(),
             complete: true,
-            capped: false,
             unresolved: Vec::new(),
         };
         let scan = ItemWalk {
             items: vec![item("same", Some("2026-01-01T00:00:00Z"), true)],
             unhandled_classes: Vec::new(),
             complete: true,
-            capped: false,
             unresolved: Vec::new(),
         };
         let PollOutcome::Apply {
@@ -4085,80 +4199,21 @@ mod tests {
         assert!(scan_due(&cursor(None, Some(now - 3700), &["a"]), now));
     }
 
+    /// Every walk is a keyset walk, and where one stops (the page cap, a
+    /// dense instant, a page that does not move its bound) it stops again on
+    /// every poll, so it reports the crate's own limit instead of retrying
+    /// as a network fault forever.
     #[test]
-    fn page_walk_step_drives_off_server_rows() {
-        // Last page -> COMPLETE.
-        assert_eq!(
-            page_walk_step(true, Some(200), 100, 100, 1, 1_000),
-            PageStep::Complete
-        );
-        // Not last, server offset present -> continue at it (server wire
-        // rows, NOT the parsed-item count).
-        assert_eq!(
-            page_walk_step(false, Some(250), 100, 100, 1, 1_000),
-            PageStep::Continue(250)
-        );
-        // Not last, server omitted the offset -> advance by a full page.
-        assert_eq!(
-            page_walk_step(false, None, 100, 100, 1, 1_000),
-            PageStep::Continue(200)
-        );
-    }
-
-    #[test]
-    fn page_walk_step_stall_and_cap_are_incomplete() {
-        // A non-advancing server offset is INCOMPLETE, not a completion:
-        // the tail is unreachable, so the caller must not checkpoint/diff.
-        assert_eq!(
-            page_walk_step(false, Some(100), 100, 100, 1, 1_000),
-            PageStep::Incomplete
+    fn an_incomplete_walk_is_the_crates_limit() {
+        let error = super::super::graph_error::ews_error_to_account_error(
+            ItemWalk::incomplete_error("big-folder"),
+            GraphErrorContext::ews(AccountOperation::SyncChanges),
         );
         assert_eq!(
-            page_walk_step(false, Some(50), 100, 100, 1, 1_000),
-            PageStep::Incomplete
-        );
-        // Page cap reached before the last page -> its own step, even though
-        // the offset would otherwise advance: partial like a stall, but it
-        // recurs every poll rather than healing on a retry.
-        assert_eq!(
-            page_walk_step(false, Some(1_000), 900, 100, 3, 3),
-            PageStep::CapReached
-        );
-        // Last page on the final allowed page -> COMPLETE (cap not a stall).
-        assert_eq!(
-            page_walk_step(true, None, 900, 100, 3, 3),
-            PageStep::Complete
-        );
-    }
-
-    /// A capped walk and a stalled walk are both partial, but they recover
-    /// differently. A stalled offset is a transient worth re-polling; a
-    /// folder past the page cap reaches it on every poll, so it reports the
-    /// crate's own limit instead of retrying as a network fault forever.
-    #[test]
-    fn a_capped_walk_is_the_crates_limit_and_a_stalled_walk_is_a_transient() {
-        let classify = |capped: bool| {
-            let walk = ItemWalk {
-                items: Vec::new(),
-                unhandled_classes: Vec::new(),
-                complete: false,
-                capped,
-                unresolved: Vec::new(),
-            };
-            super::super::graph_error::ews_error_to_account_error(
-                walk.incomplete_error("big-folder"),
-                GraphErrorContext::ews(AccountOperation::SyncChanges),
-            )
-        };
-        assert_eq!(
-            classify(true).kind(),
+            error.kind(),
             &bifrost_types::AccountErrorKind::Internal(
                 bifrost_types::InternalErrorKind::LimitExceeded
             )
-        );
-        assert_eq!(
-            classify(false).kind(),
-            &bifrost_types::AccountErrorKind::Transport(bifrost_types::TransportErrorKind::Network)
         );
     }
 
@@ -4202,7 +4257,6 @@ mod tests {
             items,
             unhandled_classes: unhandled.iter().map(|s| (*s).to_string()).collect(),
             complete,
-            capped: false,
             unresolved: Vec::new(),
         }
     }
@@ -4224,7 +4278,7 @@ mod tests {
             .into_iter()
             .map(|id| (id, Probe::Gone))
             .collect();
-        super::reduce_public_folder_poll(pf, poll, scan, false, &probes, now)
+        super::reduce_public_folder_poll(pf, poll, scan, &probes, now)
     }
 
     #[test]
@@ -4643,7 +4697,7 @@ mod tests {
         // (c) bug-1 fix: folding an incremental emission that crosses the
         // hard cap degrades exactly like the scan path - empty baseline,
         // degraded set, one over-cap warning - instead of shipping a
-        // 10_001-id checkpoint with degraded == false.
+        // cap-plus-one-id checkpoint with degraded == false.
         let full: Vec<String> = (0..PUBLIC_FOLDER_LIVE_IDS_CAP)
             .map(|i| format!("id{i}"))
             .collect();
@@ -4687,7 +4741,7 @@ mod tests {
         // The cap is only a cap if every per-item vector it bounds empties
         // together. The first over-cap scan used to clear `live_ids` off the
         // new `degraded` value while sizing `live_versions` off the old one,
-        // persisting a 10_001-entry version map behind a "capped" cursor.
+        // persisting a cap-plus-one-entry version map behind a "capped" cursor.
         let pf = PublicFolderCursor {
             folder_id: "AAMkPF=".to_string(),
             routing: PublicFolderRouting {

@@ -214,8 +214,6 @@ fn get_folder_body(folder_id: &str) -> String {
 /// Which rows of a folder a `FindItem` page reads, and in what order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ItemRange<'a> {
-    /// Every row, newest received first. The single-response repair read.
-    Whole,
     /// Rows that carry a `DateTimeReceived`, at or after the bound when one
     /// is given, OLDEST first: the keyset walk. Ascending order puts new
     /// arrivals behind the read frontier and each page is a fresh query from
@@ -224,42 +222,70 @@ pub(crate) enum ItemRange<'a> {
     /// explicit because a comparison against a missing property is
     /// provider-dependent in MAPI restrictions.
     Received(Option<&'a str>),
-    /// Rows with no `DateTimeReceived`, the complement of `Received(None)`.
-    Unreceived,
+    /// Rows with no `DateTimeReceived` (the complement of `Received(None)`),
+    /// keyset-walked the same way on `DateTimeCreated`, at or after the bound
+    /// when one is given, oldest first. The store stamps a creation time on
+    /// every item, so the complement carries the same no-skipped-row
+    /// guarantee as the received walk instead of tearing under offset paging.
+    Unreceived(Option<&'a str>),
 }
 
 const RECEIVED_EXISTS: &str =
     r#"<t:Exists><t:FieldURI FieldURI="item:DateTimeReceived"/></t:Exists>"#;
+const CREATED_EXISTS: &str =
+    r#"<t:Exists><t:FieldURI FieldURI="item:DateTimeCreated"/></t:Exists>"#;
+
+fn at_or_after(field: &str, bound: &str) -> String {
+    let escaped = xml_escape(bound);
+    format!(
+        r#"<t:IsGreaterThanOrEqualTo>
+        <t:FieldURI FieldURI="{field}"/>
+        <t:FieldURIOrConstant>
+          <t:Constant Value="{escaped}"/>
+        </t:FieldURIOrConstant>
+      </t:IsGreaterThanOrEqualTo>"#
+    )
+}
 
 fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entries: u32) -> String {
-    let restriction = match range {
-        ItemRange::Whole => String::new(),
-        ItemRange::Received(None) => format!("<m:Restriction>{RECEIVED_EXISTS}</m:Restriction>"),
-        ItemRange::Received(Some(dt)) => {
-            let escaped_dt = xml_escape(dt);
+    let (restriction, sort_field) = match range {
+        ItemRange::Received(None) => (
+            format!("<m:Restriction>{RECEIVED_EXISTS}</m:Restriction>"),
+            "item:DateTimeReceived",
+        ),
+        ItemRange::Received(Some(dt)) => (
             format!(
                 r#"<m:Restriction>
     <t:And>
       {RECEIVED_EXISTS}
-      <t:IsGreaterThanOrEqualTo>
-        <t:FieldURI FieldURI="item:DateTimeReceived"/>
-        <t:FieldURIOrConstant>
-          <t:Constant Value="{escaped_dt}"/>
-        </t:FieldURIOrConstant>
-      </t:IsGreaterThanOrEqualTo>
+      {}
     </t:And>
-  </m:Restriction>"#
-            )
-        }
-        ItemRange::Unreceived => {
-            format!("<m:Restriction><t:Not>{RECEIVED_EXISTS}</t:Not></m:Restriction>")
-        }
+  </m:Restriction>"#,
+                at_or_after("item:DateTimeReceived", dt)
+            ),
+            "item:DateTimeReceived",
+        ),
+        ItemRange::Unreceived(None) => (
+            format!(
+                "<m:Restriction><t:And><t:Not>{RECEIVED_EXISTS}</t:Not>{CREATED_EXISTS}</t:And></m:Restriction>"
+            ),
+            "item:DateTimeCreated",
+        ),
+        ItemRange::Unreceived(Some(dt)) => (
+            format!(
+                r#"<m:Restriction>
+    <t:And>
+      <t:Not>{RECEIVED_EXISTS}</t:Not>
+      {CREATED_EXISTS}
+      {}
+    </t:And>
+  </m:Restriction>"#,
+                at_or_after("item:DateTimeCreated", dt)
+            ),
+            "item:DateTimeCreated",
+        ),
     };
-    let order = if matches!(range, ItemRange::Received(_)) {
-        "Ascending"
-    } else {
-        "Descending"
-    };
+    let order = "Ascending";
     let escaped_folder_id = xml_escape(folder_id);
     format!(
         r#"<m:FindItem Traversal="Shallow">
@@ -268,6 +294,7 @@ fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entri
     <t:AdditionalProperties>
       <t:FieldURI FieldURI="item:Subject"/>
       <t:FieldURI FieldURI="item:DateTimeReceived"/>
+      <t:FieldURI FieldURI="item:DateTimeCreated"/>
       <t:FieldURI FieldURI="item:Preview"/>
       <t:FieldURI FieldURI="item:Flag"/>
       <t:FieldURI FieldURI="item:Categories"/>
@@ -278,7 +305,7 @@ fn find_items_body(folder_id: &str, range: ItemRange<'_>, offset: u32, max_entri
   {restriction}
   <m:SortOrder>
     <t:FieldOrder Order="{order}">
-      <t:FieldURI FieldURI="item:DateTimeReceived"/>
+      <t:FieldURI FieldURI="{sort_field}"/>
     </t:FieldOrder>
   </m:SortOrder>
   <m:ParentFolderIds>
@@ -410,7 +437,7 @@ mod tests {
 
     #[test]
     fn nc2a_mixed_inventory_requests_no_message_properties() {
-        let body = find_items_body("folder", ItemRange::Whole, 0, 50);
+        let body = find_items_body("folder", ItemRange::Received(None), 0, 50);
         assert!(!body.contains("message:"));
         assert!(body.contains("item:ItemClass"));
         assert!(body.contains("<t:BaseShape>Default</t:BaseShape>"));
@@ -435,13 +462,37 @@ mod tests {
         assert!(!received.contains("IsGreaterThanOrEqualTo"));
         assert!(received.contains(r#"Order="Ascending""#));
 
-        let unreceived = find_items_body("AAMk=", ItemRange::Unreceived, 0, 50);
-        assert!(unreceived.contains("<t:Not><t:Exists>"));
+        assert!(received.contains(
+            r#"<t:FieldURI FieldURI="item:DateTimeReceived"/>
+    </t:FieldOrder>"#
+        ));
 
-        let whole = find_items_body("AAMk=", ItemRange::Whole, 0, 1000);
-        assert!(!whole.contains("Restriction"));
-        assert!(whole.contains(r#"Order="Descending""#));
-        assert!(whole.contains(r#"MaxEntriesReturned="1000""#));
+        // The complement is keyset-walked on the creation time: excluded
+        // from the received walk, guarded on `DateTimeCreated`, sorted and
+        // bounded on it, oldest first.
+        let unreceived = find_items_body("AAMk=", ItemRange::Unreceived(None), 0, 1000);
+        assert!(unreceived.contains("<t:Not><t:Exists>"));
+        assert!(unreceived.contains(r#"<t:Exists><t:FieldURI FieldURI="item:DateTimeCreated"/>"#));
+        assert!(!unreceived.contains("IsGreaterThanOrEqualTo"));
+        assert!(unreceived.contains(
+            r#"<t:FieldURI FieldURI="item:DateTimeCreated"/>
+    </t:FieldOrder>"#
+        ));
+        assert!(unreceived.contains(r#"Order="Ascending""#));
+        assert!(unreceived.contains(r#"MaxEntriesReturned="1000""#));
+
+        let after = find_items_body(
+            "AAMk=",
+            ItemRange::Unreceived(Some("2026-03-01T10:00:00Z")),
+            0,
+            1000,
+        );
+        assert!(after.contains("<t:Not><t:Exists>"));
+        assert!(after.contains(
+            r#"<t:FieldURI FieldURI="item:DateTimeCreated"/>
+        <t:FieldURIOrConstant>"#
+        ));
+        assert!(after.contains(r#"Value="2026-03-01T10:00:00Z""#));
     }
 
     #[test]
@@ -573,7 +624,6 @@ mod tests {
             find_folder_body("publicfoldersroot"),
             find_folder_body("AAMkAGFk="),
             get_folder_body("AAMkPF="),
-            find_items_body("AAMk=", ItemRange::Whole, 0, 50),
             find_items_body("AAMk=", ItemRange::Received(None), 0, 50),
             find_items_body(
                 "AAMk=",
@@ -581,7 +631,13 @@ mod tests {
                 0,
                 50,
             ),
-            find_items_body("AAMk=", ItemRange::Unreceived, 100, 50),
+            find_items_body("AAMk=", ItemRange::Unreceived(None), 0, 50),
+            find_items_body(
+                "AAMk=",
+                ItemRange::Unreceived(Some("2026-03-01T10:00:00Z")),
+                0,
+                50,
+            ),
             get_item_body("AAMkItem=", super::super::EwsItemShape::Message),
             get_item_body("AAMkItem=", super::super::EwsItemShape::NonMessage),
             get_attachment_body("AAMkAtt="),
