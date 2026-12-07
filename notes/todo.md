@@ -381,9 +381,16 @@ by the yardstick, then build.
   just before it went gets a `DeliveryGap` scope demand the repair drive can
   never sweep (it needs an installed cursor): it retries `NotReady` every 2 s
   and holds any account demand, until the scope returns or a topology
-  absence resolves it. Same shape as the entry below; whatever rediscovery
-  rule closes that one should cover this. (LIVEGAP spar
-  01a250e0-3d4f-7820-9fc2-7a790799fd32.)
+  absence resolves it. The deleted-folder case under an account demand is
+  the DEMANDHOLD chain (`notes/DEMANDHOLD-design.md`). Ruled to stay owed: a
+  deleted folder's gap with no account demand (no marker exists to commit
+  the removal) and a quarantined folder's (a quarantine proves no absence).
+  Residue: the flat 2 s `NotReady` retry; a scope-keyed backoff must not
+  delay a healthy replacement whose view moved mid-attempt (park on a
+  missing cursor and wake on installation, or reset the backoff on a new
+  demand id or continuation). (LIVEGAP spar
+  01a250e0-3d4f-7820-9fc2-7a790799fd32; DEMANDHOLD spar
+  01a251b5-1f29-7451-a3de-3b1cf6b825c2.)
 
 - **A live delivery gap is lost if the process ends before the writer
   records it.** `cursor::delivery_gap` keeps detected gaps in memory until
@@ -396,18 +403,14 @@ by the yardstick, then build.
   gaps"). (LIVEGAP spar 01a250e0-3d4f-7820-9fc2-7a790799fd32.)
 
 - **A provider-deleted folder holds the account rebaseline demand until the
-  next cutover.** Discovery lists folders A and B; the consumer answers
-  `Reconciled`; the provider deletes B before its sweep. The deletion removes
-  B's cursor and purges its lanes but leaves B's scope demand and the
-  installed discovery as they were, so the repair drive (which needs an
-  installed cursor) never sweeps B and the account demand keeps seeing B as
-  an unproven discovered child. It resolves at the next attach or cutover,
-  whose fresh discovery makes B absent; nothing on a healthy attachment
-  triggers one. Disappearing children are meant to resolve from fresh
-  topology evidence and never block forever (`reference/sync.md`). Proposed: a
-  provider deletion of a scope that has an outstanding child, while an
-  account demand is outstanding, requests a rediscovery. (CONSUMERSIG link 4c
-  cold review 01a24ed8-128d-7303-8688-6f67b40a93a3.)
+  next cutover.** Discovery lists A and B, the consumer answers
+  `Reconciled`, the provider deletes B before its sweep: B's child and the
+  installed discovery stay, so the parent waits for the next attach or
+  cutover. A deletion alone cannot resolve B (it delivers no removal to the
+  projection); the fix is an in-place topology cut with a fresh marker,
+  designed as a chain in `notes/DEMANDHOLD-design.md` (link 2 needs
+  `engine/reattach/`). (CONSUMERSIG link 4c cold review
+  01a24ed8-128d-7303-8688-6f67b40a93a3.)
 
 - **A reattach during cold start walks every remaining folder serially under
   the reopen lock.** `reattach/transaction.rs` runs `run_establish` inline,
@@ -599,25 +602,29 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **The shared contract still says `EventRecurrence::incomplete` is
-  ignored on writes.** `crates/types/src/calendar.rs` (field doc, and
-  `RecurrenceEdit`) and `reference/types.md` "Recurrence patches" say the
-  flag is ignored and that a `Set` with a rule or dates is a schedule write
-  even when copied from an incomplete read. Graph, Google, JMAP and CalDAV now read
-  the flag: an incomplete `Set` is refused unless the provider proves it an
-  echo or range edit (Graph). The types text should say so. Related, from
-  the same spar: `EventCreate` carrying an incomplete recurrence is not
-  refused anywhere; and an explicit rule-only or range-only edit (keep the
-  stored dates, change the rule or end) would let a consumer change the
-  schedule of a series read incomplete, which the refusals now block on
-  Google and JMAP for a series incomplete only through aliased keys. The
-  field doc also lists only date causes; Google now sets the flag for a
-  second RRULE, an EXRULE, a line of another name and a repeated or listed
-  `TZID`/`VALUE` on a date line (the shown schedule may not be the
-  series'), so the doc should name schedule loss generally. The JMAP
-  refusal message still says "drop the dates the read lost". Whether the
-  CalDAV, JMAP and Graph readers mark a second RRULE or EXRULE `incomplete`
-  was not checked.
+- **No rule-only or range-only recurrence edit exists.** Every provider
+  refuses a `RecurrenceEdit::Set` marked `incomplete` (Graph excepted for an
+  echo or end-only edit), so a consumer cannot change the rule or end of a
+  series read incomplete while keeping the stored dates, even on Google and
+  JMAP where the series is incomplete only through aliased keys. Needs an
+  edit shape that names what changes rather than restating the whole
+  schedule.
+
+- **CalDAV keeps a stored EXRULE across recurrence writes.** The stored-body
+  guard in `crates/caldav/src/ical.rs` `patch_to_ical` refuses a second RRULE
+  but not an EXRULE, and the splice replaces only RRULE, RDATE, EXDATE and
+  RECURRENCE-ID, so a fresh complete `Set` inherits the old exclusion rule,
+  `Clear` leaves it attached, and a kept-recurrence start move does not
+  consider it. Likely fix: refuse those writes as `UnrepresentableRecurrence`
+  when the master carries an EXRULE.
+
+- **CalDAV date lines with discarded parameters are not marked
+  `incomplete`.** The date reader (`crates/caldav/src/ical/recurrence_dates.rs`)
+  reads an EXDATE or RDATE with a repeated `TZID` by one of its values and
+  records the rest as `dropped` without setting `lost`, so with conflicting
+  zones the projection may name other occurrences while the read is unmarked,
+  and a copy (now refused only when marked) writes that interpretation. Google
+  marks the same shape incomplete.
 
 - **A Graph all-day patch mixing a copied bound with an edit writes the
   projected date.** Graph `update` reads under the UTC `Prefer`, so an
@@ -786,18 +793,6 @@ Narrow edge cases, audits with no known defect, and design work.
   queue they can list). Graph still inherits the refusal: listing the
   Outbox's deferred-send messages waits on its handle being a confirmed queue
   identity (see the Graph scheduled-send entry, owner-deferred).
-- **bifrost-sync: a payload-level schema refusal is met only after
-  establishment.** Attach preflight checks the outer cursor envelope alone
-  (`engine_errors::classify_envelope`), so a provider's
-  `SchemaIncompatible` (JMAP's v2-to-v3 id change, or a `Type(_)` cursor
-  bound to an account that is no longer primary) arrives at `changes_stream`
-  after the scope was established; the clear then re-establishes from a
-  fresh probe and the inventory re-walk waits for the next attach, so the
-  new primary's unchanged mail is missing for the rest of that session. A
-  store holding only completion markers (no change cursor) is never cleared
-  by such a refusal at all. Either the engine re-walks inventory after a
-  mid-session schema clear, or providers get a preflight door that judges
-  their payload before establishment.
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - sync: the operator-override warning moved from `user_safe` to
@@ -871,22 +866,21 @@ Narrow edge cases, audits with no known defect, and design work.
   (`engine/attach.rs`), and a resumed fusion publishes debt-only coverage even
   on a clean finish, so a release reaches only the orchestrated backfill; a
   fusion-owned scope gets no retry from it.
-- **A terminal checkpoint and the announcement before it are still two
-  records.** The live drive's pair now goes out in one fenced send under one
-  delivery lock (`crates/sync/src/delivery/mod.rs`
-  `publish_inventory_if_fence` with an announcement), which closes the
-  subscribe-between-sends race. What remains (a numbered receiver can no longer lose the
-  announcement to lag, its queue is lossless): fusion's terminal pair (`crates/sync/src/multiplexer/fusion.rs`, the
-  empty announcement page then `publish_page_claimed`) is still two sends, so
-  a receiver joining between them acknowledges the checkpoint without the
-  announcement. Folding fusion's lead into its terminal send would mint a
-  receipt even when the lead reached nobody (today it returns `Undelivered`
-  first), so it was not done. The consumer keeps stale rows until the next
-  live publication repeats the announcement. The indivisible fix is a terminal
-  record that carries items (a `SyncEvent::Done` with items, or a new terminal
-  shape, in `crates/types/src/events.rs`), which changes the consumer
-  contract; a terminal `Batch` plus `Done(None)` was considered and rejected,
-  since the unacked `Done(None)` can itself evict the batch from a small ring.
+- **An observer can acknowledge a destructive topology marker.** Source
+  audit, not reproduced. `SubscriberState::send_marker`
+  (`crates/sync/src/delivery/mod.rs`) puts every broadcast marker on the
+  observer ring; the ring copy has no `AckToken`, but
+  `MultiplexerEvent::topology_token()` derives a `TopologyToken` from the
+  marker's demand and issuance, and `Issuance::accept`
+  (`delivery/topology.rs`) and the writer's durable topology verdict
+  (`engine/writer/ledger_ops.rs`) never check that a numbered receiver held
+  it. A ring-only destructive marker can so reach `ack_topology` and record a
+  verdict. Candidate fix: send the ring a demand-free provenance snapshot and
+  keep the destructive marker on numbered queues only. Same rule as the
+  stripped `AckToken` on ring copies: observers certify nothing.
+- **`SyncEngine::account_changes_observer`'s doc still calls an observer ack a
+  contract violation** (`crates/sync/src/engine/mod.rs`); ring copies now
+  carry no `AckToken`, so there is nothing to acknowledge. Reword to say so.
 - **The raw-sender `ChangeDelivery` constructors (`new`, `with_numbered_capacity`)
   still exist, so a caller keeping a clone bypasses every send guard.**
   `crates/sync/src/delivery/mod.rs`. The owning constructors
