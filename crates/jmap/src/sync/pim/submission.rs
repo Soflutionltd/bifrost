@@ -215,15 +215,10 @@ fn named_submission(
 /// The Email leg is classified once, by [`email_leg`], for both paths: an
 /// identified create is a committed `Created` step (compensated on a proven
 /// refusal); one answered with no usable id is a committed `Created` with
-/// unknown targets, `Repeatable` beside a proven refusal (a replay can only
-/// duplicate a working copy, never the send) and `Blocking` beside an
-/// uncertain submission; an unproven create beside an uncertain submission
-/// is an uncertain `Created` sibling. Beside a proven refusal an unproven
-/// create is NOT recorded as a step: the plan derivation gates replay on any
-/// uncertain effect-bearing sibling, which would turn a retryable refusal
-/// into a check of a target nobody can name. It is kept as a support-only
-/// diagnostic on the refusal instead, as is a proven Email refusal that
-/// explains why the submission's result reference failed.
+/// unknown targets. Beside a proven refusal, an unidentified or unproven
+/// working copy is residual: the user can retry the send without first
+/// finding a draft that may not exist. With an uncertain submission the
+/// staging evidence participates in normal reconciliation.
 fn failed_submission(
     error: AccountError,
     rejected: bool,
@@ -245,14 +240,10 @@ fn failed_submission(
             EmailLeg::NotCreated(Some(cause)) => {
                 return note(error, "the message's Email was not created", cause);
             }
-            EmailLeg::Uncertain(cause) => {
-                return note(
-                    error,
-                    "the message's Email create was not answered, so a working copy may remain in Drafts",
-                    cause,
-                );
-            }
-            EmailLeg::Created(_) | EmailLeg::Listed { .. } | EmailLeg::Unidentified => {}
+            EmailLeg::Created(_)
+            | EmailLeg::Listed { .. }
+            | EmailLeg::Unidentified
+            | EmailLeg::Uncertain(_) => {}
         }
     }
     // The Email's answer said nothing; the record names the Email from
@@ -319,7 +310,7 @@ fn failed_submission(
                 StepEffect::Created,
                 StepTargets::unknown(),
                 if rejected {
-                    StepReplay::Repeatable
+                    StepReplay::AuxiliaryResidual
                 } else {
                     StepReplay::Blocking
                 },
@@ -330,7 +321,11 @@ fn failed_submission(
             record.failed_sibling(
                 Some(StepEffect::Created),
                 StepTargets::unknown(),
-                StepReplay::Repeatable,
+                if rejected {
+                    StepReplay::AuxiliaryResidual
+                } else {
+                    StepReplay::Repeatable
+                },
                 Application::Uncertain,
                 cause,
             );

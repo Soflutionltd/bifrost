@@ -438,6 +438,10 @@ engine applies before dispatching a stored cursor to a protocol account, and it
 is a strict equality check, never a range. Migration of an older persisted
 layout belongs entirely to `wire::cursor`'s envelope decoder, exposed through
 `bifrost-sync`'s storage API, which stamps the current version on the way out.
+Direct account consumers can call `bifrost_types::wire::cursor` without the
+engine. Store the whole `Checkpoint::Change` envelope with the owning account
+and scope, alongside the durable changes it acknowledges. The codec docs
+describe how to resume and when to re-establish the scope.
 A `ChangeCursor` a protocol crate is handed is always at the layout that crate
 compiles against. `ChangeCursorEnvelopeMismatch` reports `expected` and `found`.
 `OpaqueChangeState::envelope_version` is `PayloadVersion`, while the outer

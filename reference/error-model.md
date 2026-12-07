@@ -1109,6 +1109,11 @@ Blocking effects gate AfterObservation; observation must conclusively establish
 non-application before replay. Incomplete committed Blocking identities also
 gate. Uncertain Repeatable effects are residual, unless their leaf reconciles.
 Unconfirmed cleanup gates Blocking effects and retains Repeatable residuals.
+An `AuxiliaryResidual` sibling preserves its committed or uncertain effect
+and its original failure evidence, if any. Its recovery contributes no gates,
+prerequisites, directives or barriers to the operation plan. Successful
+compensation clears that residual. JMAP uses this role when a refused send may
+have left a draft the user cannot identify.
 InternalFailureAfterSend contributes a terminal InternalFailure barrier.
 
 A leg may be target-local (`PrimaryLeg::target_local`,

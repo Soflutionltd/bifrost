@@ -44,13 +44,65 @@ pub struct PendingPush {
     pub closed: bool,
 }
 
+/// Local causes are best-effort and bounded independently of hint intent.
+#[derive(Debug, Default)]
+pub(crate) struct PushLinks(Vec<tracing::Span>);
+
+impl PushLinks {
+    const LIMIT: usize = 8;
+
+    fn try_push(&mut self, span: tracing::Span) -> Option<tracing::Span> {
+        if self.0.len() < Self::LIMIT && !span.is_disabled() && !self.0.contains(&span) {
+            self.0.push(span);
+            None
+        } else {
+            Some(span)
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        for span in other.0 {
+            drop(self.try_push(span));
+        }
+    }
+
+    pub(crate) fn reconcile_span(self) -> tracing::Span {
+        if self.0.is_empty() {
+            return tracing::Span::none();
+        }
+        let span = tracing::info_span!(target: "bifrost.sync.push", "bifrost.sync.push.reconcile");
+        // Span IDs are subscriber-local. Check that the source's subscriber
+        // sees this reconcile as current before handing it a source ID.
+        span.in_scope(|| {
+            if let (Some(id), Some(metadata)) = (span.id(), span.metadata()) {
+                for source in self.0 {
+                    source.with_subscriber(|(source_id, dispatch)| {
+                        let current = dispatch.current_span();
+                        if current.id() == Some(&id) && current.metadata() == Some(metadata) {
+                            span.follows_from(source_id);
+                        }
+                    });
+                }
+            }
+        });
+        span
+    }
+}
+
+#[derive(Debug, Default)]
+struct IngressState {
+    pending: PendingPush,
+    links: PushLinks,
+}
+
 /// One account's pending push invalidations: distinct hinted scopes and
 /// memberships up to a capacity, past which they collapse into one full
-/// reconcile. Holds only invalidation intent; every method is synchronous
-/// and safe from any thread, on or off a Tokio runtime.
+/// reconcile. Holds invalidation intent and a bounded set of local causes.
+/// Every method is synchronous and safe from any thread, on or off a Tokio
+/// runtime.
 #[derive(Debug)]
 pub struct PushIngress {
-    state: Mutex<PendingPush>,
+    state: Mutex<IngressState>,
     wake: tokio::sync::Notify,
     capacity: usize,
     coarsened: Arc<AtomicU64>,
@@ -64,7 +116,7 @@ impl PushIngress {
     }
     pub(crate) fn with_counter(capacity: usize, coarsened: Arc<AtomicU64>) -> Self {
         Self {
-            state: Mutex::new(PendingPush::default()),
+            state: Mutex::new(IngressState::default()),
             wake: tokio::sync::Notify::new(),
             capacity: capacity.max(1),
             coarsened,
@@ -74,14 +126,22 @@ impl PushIngress {
     /// reconcile; exceeding the capacity collapses to one and counts one
     /// coarsening. A no-op once closed.
     pub fn invalidate(&self, payload: &HintPayload) {
+        self.invalidate_with_span(payload, tracing::Span::none());
+    }
+
+    pub(crate) fn invalidate_from_sink(&self, payload: &HintPayload) {
+        self.invalidate_with_span(payload, tracing::Span::current());
+    }
+
+    fn invalidate_with_span(&self, payload: &HintPayload, span: tracing::Span) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
+        if state.pending.closed {
             return;
         }
-        if let InvalidationIntent::Specific(hints) = &mut state.intent {
+        if let InvalidationIntent::Specific(hints) = &mut state.pending.intent {
             match payload {
                 HintPayload::SpecificCursorScope(scope) => {
                     hints.scopes.insert(scope.clone());
@@ -89,15 +149,18 @@ impl PushIngress {
                 HintPayload::SpecificMembership(scope) => {
                     hints.memberships.insert(scope.clone());
                 }
-                _ => state.intent = InvalidationIntent::Full,
+                _ => state.pending.intent = InvalidationIntent::Full,
             }
-            if state.intent.bound(self.capacity, |hints| {
+            if state.pending.intent.bound(self.capacity, |hints| {
                 hints.scopes.len() + hints.memberships.len()
             }) {
                 self.count_coarsening();
             }
         }
+        let unused = state.links.try_push(span);
         drop(state);
+        // A subscriber can run callbacks when the last span handle is dropped.
+        drop(unused);
         self.wake.notify_one();
     }
     pub fn request_full(&self) {
@@ -108,6 +171,7 @@ impl PushIngress {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
             .closed = true;
         self.wake.notify_one();
     }
@@ -115,18 +179,18 @@ impl PushIngress {
     /// preserved.
     #[must_use]
     pub fn take(&self) -> PendingPush {
+        self.take_with_links().0
+    }
+
+    pub(crate) fn take_with_links(&self) -> (PendingPush, PushLinks) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let closed = state.closed;
-        std::mem::replace(
-            &mut *state,
-            PendingPush {
-                closed,
-                ..PendingPush::default()
-            },
-        )
+        let closed = state.pending.closed;
+        let taken = std::mem::take(&mut *state);
+        state.pending.closed = closed;
+        (taken.pending, taken.links)
     }
     /// Wait for a wake. One permit is stored, so a push between the
     /// consumer's `take` and its next wait is never missed.

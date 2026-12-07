@@ -1,5 +1,18 @@
 //! Cursor envelope serialization and version-migration entry point.
 //!
+//! A direct [`crate::Account`] consumer can use this codec without the sync
+//! engine. Store [`Checkpoint::Change`] with the owning account and scope,
+//! and advance it in the same durable operation as the changes it covers.
+//! Resume by decoding the checkpoint and passing its change cursor back to
+//! the same account's [`crate::Account::changes_stream`]. Keep the entire
+//! envelope, including the opaque protocol payload and progress bytes.
+//!
+//! Decoding migrates supported outer versions to the current layout. The
+//! account still owns payload compatibility and server-state validity. If
+//! the saved cursor cannot be decoded or the account rejects it as stale or
+//! incompatible, re-establish the scope and rebuild the affected baseline
+//! before advancing it again.
+//!
 //! Cursors and backfill checkpoints share the envelope. The wire
 //! format is:
 //!
@@ -28,10 +41,8 @@ use super::{DecodeError as Error, read_bytes, read_string, write_bytes, write_st
 /// protocol-owned `OpaqueChangeState::bytes` changes.
 pub const ENGINE_VERSION: u32 = crate::CHANGE_CURSOR_ENVELOPE_VERSION;
 
-/// Lowest envelope version still readable by this engine. Engine
-/// rejects on-disk envelopes below this with
-/// `Error::SchemaIncompatible`; the consumer must clear the cursor
-/// and the engine restarts via inventory.
+/// Lowest outer envelope version readable by this codec. Versions outside
+/// the supported range return [`Error::SchemaIncompatible`].
 pub const MIN_MIGRATABLE: u32 = 1;
 
 const MAGIC: u8 = 0xB5;
@@ -83,7 +94,9 @@ pub struct CursorEnvelope {
 }
 
 /// Serialize a `Checkpoint` to envelope bytes. Stable across engine
-/// versions sharing the same `ENGINE_VERSION`.
+/// versions sharing the same `ENGINE_VERSION`. For direct account storage,
+/// pass `Checkpoint::Change(cursor)` and treat the returned bytes as opaque.
+/// Decode a saved historical envelope before re-encoding it.
 ///
 /// # Panics
 ///
@@ -149,7 +162,7 @@ fn pack_envelope(kind: EnvelopeKind, version: u32, scope: &[u8], payload: &[u8])
 ///
 /// Errors:
 /// - `Error::Malformed` for malformed bytes (missing magic, truncated
-///   header).
+///   header or invalid fields within a supported envelope).
 /// - `Error::SchemaIncompatible` for a version outside
 ///   `[MIN_MIGRATABLE, ENGINE_VERSION]`.
 ///
@@ -165,7 +178,11 @@ fn pack_envelope(kind: EnvelopeKind, version: u32, scope: &[u8], payload: &[u8])
 ///
 /// A version inside the window is migrated, not merely accepted: every
 /// `Checkpoint::Change` this returns satisfies `validate_envelope`. See
-/// `migrate_change_cursor` for why decode owns that boundary.
+/// `migrate_change_cursor` for why decode owns that boundary. Direct
+/// consumers should check for `Checkpoint::Change` and the expected scope.
+/// An unreadable or incompatible envelope requires a new baseline. Pass a
+/// decoded cursor to the account unchanged and follow the account's recovery
+/// advice if its protocol-owned payload is rejected.
 pub fn decode_envelope(bytes: &[u8]) -> Result<Checkpoint, Error> {
     let env = parse_envelope(bytes)?;
     if env.version < MIN_MIGRATABLE || env.version > ENGINE_VERSION {
@@ -609,6 +626,26 @@ mod migration_tests {
             advanced_through: None,
             envelope_version: crate::TraitEnvelopeVersion::new(version),
         }
+    }
+
+    #[test]
+    fn direct_account_cursor_storage_preserves_the_resume_checkpoint() {
+        let mut cursor = cursor_at(ENGINE_VERSION);
+        cursor.advanced_through = Some(OpaqueProgressBytes(vec![4, 5, 6]));
+        let mut bytes = encode_envelope(&Checkpoint::Change(cursor.clone()));
+        let Checkpoint::Change(decoded) = decode_envelope(&bytes).unwrap() else {
+            panic!("expected a resumable change checkpoint");
+        };
+        assert_eq!(decoded, cursor);
+        assert!(decoded.validate_envelope().is_ok());
+
+        bytes[4..8].copy_from_slice(&(ENGINE_VERSION + 1).to_le_bytes());
+        assert!(matches!(
+            decode_envelope(&bytes),
+            Err(Error::SchemaIncompatible)
+        ));
+        bytes.truncate(4);
+        assert!(matches!(decode_envelope(&bytes), Err(Error::Malformed(_))));
     }
 
     /// A cursor decoded from an older-but-accepted layout must leave the

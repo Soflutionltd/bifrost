@@ -31,6 +31,10 @@ pub enum StepEffect {
 pub enum StepReplay {
     /// Replay converges, or leaves only a by-product such as an orphan draft.
     Repeatable,
+    /// A sibling step can leave a by-product, but its recovery never controls replay
+    /// of the intended operation. Unresolved committed or uncertain effects
+    /// are reported as residual work.
+    AuxiliaryResidual,
     /// Replay duplicates the intended effect, addresses a changed identity, or
     /// violates a precondition this effect made false.
     Blocking,
@@ -441,6 +445,9 @@ impl PartialCommitBuilder {
         kind: &AccountErrorKind,
     ) -> Result<(PartialCommit, RecoveryClass), AccountErrorBuildError> {
         use AccountErrorBuildError as E;
+        if self.primary.replay == StepReplay::AuxiliaryResidual {
+            return Err(E::PartialCommitApplication { step: StepId(0) });
+        }
         validate_leg(
             StepId(0),
             self.primary.effect,
@@ -610,6 +617,12 @@ impl PartialCommit {
             }
         }
         for (id, effect, replay, app, r, target_local) in legs {
+            if replay == StepReplay::AuxiliaryResidual {
+                if effect.is_some() && app == Application::Uncertain && !resolved.contains(&id) {
+                    push_unique(&mut p.residual, id);
+                }
+                continue;
+            }
             // A target-local leg's recovery is its target's disposition (one
             // SMTP recipient refused for policy), not advice for the
             // operation. Only its application below reaches the plan.
@@ -655,7 +668,9 @@ impl PartialCommit {
                 if !p.gating.contains(&id) {
                     match replay {
                         StepReplay::Blocking => push_unique(&mut p.gating, id),
-                        StepReplay::Repeatable => push_unique(&mut p.residual, id),
+                        StepReplay::Repeatable | StepReplay::AuxiliaryResidual => {
+                            push_unique(&mut p.residual, id);
+                        }
                     }
                 }
                 p.may_duplicate |= replay == StepReplay::Blocking
@@ -666,7 +681,13 @@ impl PartialCommit {
             if resolved.contains(&s.id) {
                 continue;
             }
-            if matches!(s.outcome, StepOutcome::Committed) && s.replay == StepReplay::Blocking {
+            if !matches!(s.outcome, StepOutcome::Committed) {
+                continue;
+            }
+            if s.replay == StepReplay::AuxiliaryResidual {
+                push_unique(&mut p.residual, s.id);
+            }
+            if s.replay == StepReplay::Blocking {
                 if !s.targets.complete {
                     push_unique(&mut p.gating, s.id);
                 }
@@ -694,10 +715,12 @@ impl PartialCommit {
                 match replay {
                     StepReplay::Blocking => push_unique(&mut p.gating, *id),
                     // A leg already gating stays gating; it is never also residual.
-                    StepReplay::Repeatable if !p.gating.contains(id) => {
+                    StepReplay::Repeatable | StepReplay::AuxiliaryResidual
+                        if !p.gating.contains(id) =>
+                    {
                         push_unique(&mut p.residual, *id);
                     }
-                    StepReplay::Repeatable => {}
+                    StepReplay::Repeatable | StepReplay::AuxiliaryResidual => {}
                 }
             }
         }

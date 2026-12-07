@@ -71,6 +71,47 @@ fn partial_commit_repeatable_prefix_keeps_leg_retry() {
     );
 }
 #[test]
+fn partial_commit_auxiliary_uncertain_create_preserves_primary_retry() {
+    let leaf = throttle();
+    let uncertain = AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause {
+        kind: TransportErrorKind::Network,
+        message: None,
+    }))
+    .operation(AccountOperation::Send)
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::InFlight,
+    )))
+    .try_build()
+    .unwrap();
+    assert!(matches!(uncertain.recovery(), RecoveryClass::Reconcile(_)));
+
+    let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
+        StepEffect::Submitted,
+        StepTargets::unknown(),
+        StepReplay::Blocking,
+        Application::NotApplied,
+    ));
+    let step = record.failed_sibling(
+        Some(StepEffect::Created),
+        StepTargets::unknown(),
+        StepReplay::AuxiliaryResidual,
+        Application::Uncertain,
+        uncertain,
+    );
+    let expected = leaf.recovery().clone();
+    let error = leaf
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+        .unwrap();
+    assert_eq!(error.recovery(), &expected);
+    let plan = error.partial_commit().unwrap().plan();
+    assert_eq!(plan.residual, [step]);
+    assert!(plan.gating.is_empty());
+    assert_eq!(plan.replay, ReplaySafety::Safe);
+}
+
+#[test]
 fn partial_commit_local_refusal_after_blocking_prefix_is_terminal() {
     let leaf = AccountError::unsupported(AccountOperation::EventUpdate, Protocol::Gmail);
     let error = attach(leaf.clone(), StepReplay::Blocking, StepEffect::Moved);

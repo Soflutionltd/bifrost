@@ -26,7 +26,7 @@ use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 use crate::recovery::RecoveryPlan;
 use crate::throttle::ThrottleBucket;
 use crate::{InvalidationSink, SinkPush, WatchEvent};
-use bifrost_types::{AccountId, SyncEvent, Warning, WarningKind};
+use bifrost_types::{AccountId, HintPayload, SyncEvent, Warning, WarningKind};
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,7 +185,7 @@ impl InvalidationSink for InvalidationSinkInner {
                     // throttles included.
                     Attribution::Earlier => match event {
                         WatchEvent::Invalidated { .. } | WatchEvent::Reconnected => {
-                            target.ingress.request_full();
+                            target.ingress.invalidate_from_sink(&HintPayload::Unknown);
                             SinkPush::Accepted
                         }
                         _ => SinkPush::Superseded,
@@ -250,8 +250,8 @@ pub(crate) fn route_watch_event(
     stamp: Stamp,
 ) -> SinkPush {
     match event {
-        WatchEvent::Invalidated { hint } => target.ingress.invalidate(&hint.payload),
-        WatchEvent::Reconnected => target.ingress.request_full(),
+        WatchEvent::Invalidated { hint } => target.ingress.invalidate_from_sink(&hint.payload),
+        WatchEvent::Reconnected => target.ingress.invalidate_from_sink(&HintPayload::Unknown),
         WatchEvent::Disconnected => broadcast(
             target,
             SyncEvent::Warning(Warning::user_safe(

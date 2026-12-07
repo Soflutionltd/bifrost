@@ -6546,11 +6546,8 @@ async fn an_omitted_email_create_answer_is_a_partial_response() {
     );
 }
 
-/// Beside a proven submission refusal, a create that certainly landed
-/// without an id is recorded as an unidentified committed `Created` that
-/// does not gate a retry, and an unanswered create stays the plain refusal
-/// (with a support note), never a step that would gate it. Nothing
-/// unidentified is destroyed.
+/// A proven send refusal leaves unidentified or unproven working copies
+/// as residual evidence, without gating retry or destroying the Email.
 #[tokio::test]
 async fn a_refused_send_records_an_unidentified_email_without_gating_the_retry() {
     for raw in [false, true] {
@@ -6576,26 +6573,26 @@ async fn a_refused_send_records_an_unidentified_email_without_gating_the_retry()
                     .all(|call| call.get("destroy").is_none()),
                 "{reply}: nothing unidentified is destroyed"
             );
-            match reply {
-                "missing_email_id" => {
-                    let record = error
-                        .partial_commit()
-                        .expect("the created Email is recorded");
-                    assert_eq!(record.primary().application, Application::NotApplied);
-                    let step = &record.steps()[0];
-                    assert_eq!(step.effect(), Some(StepEffect::Created));
-                    assert!(step.targets().refs.is_empty() && !step.targets().complete);
-                    assert_eq!(step.replay(), bifrost_types::StepReplay::Repeatable);
-                    assert!(record.plan().gating.is_empty(), "{reply}: {record:?}");
-                }
-                _ => {
-                    assert!(error.partial_commit().is_none(), "{reply}: {error:?}");
-                    assert!(
-                        format!("{error:?}").contains("working copy may remain"),
-                        "{reply}: {error:?}"
-                    );
-                }
+            let record = error.partial_commit().expect("the Email leg is recorded");
+            assert_eq!(record.primary().application, Application::NotApplied);
+            let step = &record.steps()[0];
+            assert_eq!(step.effect(), Some(StepEffect::Created));
+            assert!(step.targets().refs.is_empty() && !step.targets().complete);
+            assert_eq!(step.replay(), bifrost_types::StepReplay::AuxiliaryResidual);
+            match (reply, step.outcome()) {
+                ("missing_email_id", bifrost_types::StepOutcome::Committed)
+                | (
+                    "omitted_email",
+                    bifrost_types::StepOutcome::Failed {
+                        application: Application::Uncertain,
+                        ..
+                    },
+                ) => {}
+                _ => panic!("{reply}: {step:?}"),
             }
+            assert_eq!(record.plan().residual, vec![step.id()]);
+            assert!(record.plan().gating.is_empty(), "{reply}: {record:?}");
+            assert_eq!(error.recovery(), error.leg_recovery());
         }
     }
 }

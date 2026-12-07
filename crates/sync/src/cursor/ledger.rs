@@ -34,7 +34,9 @@
 //! policy decision that never makes the proof terminal. See [`DischargeAudit`]
 //! for the full argument.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::cursor::WalkGeneration;
 
 mod rebaseline;
 
@@ -2185,28 +2187,19 @@ impl DebtLedger {
     /// The rule is "some open target has `generation <= proof generation` and
     /// `domains_may_join(proof, target)`". This runs on every accepted
     /// checkpoint, so it indexes the targets once instead of scanning every
-    /// target per proof: `domains_may_join` is false across scopes, so targets
-    /// are grouped by scope, and within a scope the coordinate kinds whose join
-    /// test is an equivalence (any target for `Full`, any `TimeRange` for a
-    /// `TimeRange`, equal UIDVALIDITY for a `UidRange`) reduce to "the oldest
-    /// such target is old enough". `PageRange` (snapshot identity, which is not
-    /// an equivalence for unstable snapshots) and `ProviderRegion` (`covers`)
-    /// fall back to a scan of their own scope's targets, which is exact by
-    /// construction because it calls `domains_may_join` itself.
+    /// target per proof. It keeps the oldest open generation for each scope
+    /// and join key.
     fn retain_contributing_proofs(&mut self) {
-        use std::collections::HashMap;
-
-        type Generation = crate::cursor::WalkGeneration;
-
         #[derive(Default)]
         struct ScopeTargets<'a> {
-            oldest_any: Option<Generation>,
-            oldest_time: Option<Generation>,
-            oldest_uid: Vec<(u32, Generation)>,
-            all: Vec<(Generation, &'a CoverageDomain)>,
+            oldest_any: Option<WalkGeneration>,
+            oldest_time: Option<WalkGeneration>,
+            oldest_uid: HashMap<u32, WalkGeneration>,
+            oldest_page: HashMap<&'a [u8], WalkGeneration>,
+            oldest_region: HashMap<RegionKey<'a>, WalkGeneration>,
         }
 
-        fn lower(slot: &mut Option<Generation>, generation: Generation) {
+        fn lower(slot: &mut Option<WalkGeneration>, generation: WalkGeneration) {
             *slot = Some(slot.map_or(generation, |current| current.min(generation)));
         }
 
@@ -2228,15 +2221,29 @@ impl DebtLedger {
             match &domain.coordinate {
                 CoverageCoordinate::TimeRange(_) => lower(&mut slot.oldest_time, generation),
                 CoverageCoordinate::UidRange(window) => {
-                    let validity = window.uid_validity();
-                    match slot.oldest_uid.iter_mut().find(|(v, _)| *v == validity) {
-                        Some((_, oldest)) => *oldest = (*oldest).min(generation),
-                        None => slot.oldest_uid.push((validity, generation)),
+                    keep_oldest(&mut slot.oldest_uid, window.uid_validity(), generation);
+                }
+                CoverageCoordinate::PageRange(_) => {
+                    if let Some(snapshot) = domain.snapshot.0.as_deref() {
+                        keep_oldest(&mut slot.oldest_page, snapshot, generation);
                     }
+                }
+                CoverageCoordinate::ProviderRegion { namespace, region } => {
+                    keep_oldest(&mut slot.oldest_region, (namespace, region), generation);
                 }
                 _ => {}
             }
-            slot.all.push((generation, domain));
+        }
+
+        fn keep_oldest<K: Eq + std::hash::Hash>(
+            index: &mut HashMap<K, WalkGeneration>,
+            key: K,
+            generation: WalkGeneration,
+        ) {
+            index
+                .entry(key)
+                .and_modify(|oldest| *oldest = (*oldest).min(generation))
+                .or_insert(generation);
         }
 
         self.proved.retain(|(proof_generation, proof)| {
@@ -2244,19 +2251,27 @@ impl DebtLedger {
                 return false;
             };
             let old_enough =
-                |oldest: Option<Generation>| oldest.is_some_and(|g| g <= *proof_generation);
+                |oldest: Option<WalkGeneration>| oldest.is_some_and(|g| g <= *proof_generation);
             match &proof.coordinate {
                 CoverageCoordinate::Full => old_enough(slot.oldest_any),
                 CoverageCoordinate::TimeRange(_) => old_enough(slot.oldest_time),
-                CoverageCoordinate::UidRange(window) => old_enough(
-                    slot.oldest_uid
-                        .iter()
-                        .find(|(v, _)| *v == window.uid_validity())
-                        .map(|(_, g)| *g),
+                CoverageCoordinate::UidRange(window) => {
+                    old_enough(slot.oldest_uid.get(&window.uid_validity()).copied())
+                }
+                CoverageCoordinate::PageRange(_) => old_enough(
+                    proof
+                        .snapshot
+                        .0
+                        .as_deref()
+                        .and_then(|snapshot| slot.oldest_page.get(snapshot))
+                        .copied(),
                 ),
-                _ => slot.all.iter().any(|(generation, target)| {
-                    *generation <= *proof_generation && domains_may_join(proof, target)
-                }),
+                CoverageCoordinate::ProviderRegion { namespace, region } => old_enough(
+                    slot.oldest_region
+                        .get(&(namespace.as_str(), region.as_slice()))
+                        .copied(),
+                ),
+                _ => false,
             }
         });
     }
@@ -2826,6 +2841,7 @@ impl DebtLedger {
     }
 }
 
+#[cfg(test)]
 fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
     if proof.scope != target.scope {
         return false;
@@ -2846,140 +2862,193 @@ fn domains_may_join(proof: &CoverageDomain, target: &CoverageDomain) -> bool {
     }
 }
 
-type ProofInterval<'a, K = u64> = (crate::cursor::WalkGeneration, &'a CoverageDomain, (K, K));
+type RegionKey<'a> = (&'a str, &'a [u8]);
 
-/// The retained proofs of one call to `record_proof`, grouped so that a target
-/// reads only the proofs that can bear on it.
-///
-/// Exact, not an approximation, because of three facts about
-/// [`CoverageDomain::covers`] and [`domains_may_join`]: neither relates
-/// domains in different scopes; `covers` implies `domains_may_join` for every
-/// coordinate pairing; and across coordinate kinds the only relation is a
-/// `Full` proof covering anything in its scope. So a target's verdict is
-/// decided by the newest `Full` proof of its scope plus the proofs of its own
-/// coordinate kind (and, for `UidRange`, its own UIDVALIDITY). Within a bucket
-/// the single-proof `covers` test and the union frontier scan are the same
-/// tests the unindexed scan ran; interval buckets are pre-sorted by the
-/// normalized key the frontier scan reads, so no target sorts anything.
-///
-/// What remains is a scan of the target's own bucket: O(targets x same-kind
-/// proofs of that scope), the same bound the retention sweep's index leaves
-/// for its `PageRange` / `ProviderRegion` arms.
+/// One index per walk coordinate and identity. A full proof is the only
+/// cross-coordinate answer. Unstable page snapshots never join, even with
+/// themselves, so positional evidence cannot clear debt in a different walk.
 struct ProofIndex<'a> {
-    scopes: std::collections::HashMap<&'a CursorScope, ScopeProofs<'a>>,
+    scopes: HashMap<&'a CursorScope, ScopeProofs<'a>>,
 }
 
 #[derive(Default)]
 struct ScopeProofs<'a> {
-    newest_full: Option<crate::cursor::WalkGeneration>,
-    time: Vec<ProofInterval<'a, i128>>,
-    uid: std::collections::HashMap<u32, Vec<ProofInterval<'a>>>,
-    page: Vec<ProofInterval<'a>>,
-    /// `ProviderRegion` proofs, and any coordinate kind added upstream later.
-    /// A target of an unknown kind is tested against this bucket (and the
-    /// newest `Full`) with `covers` alone. Exact while `covers` relates no new
-    /// kind to an existing one; a kind that does needs this index revisited.
-    other: Vec<(crate::cursor::WalkGeneration, &'a CoverageDomain)>,
+    newest_full: Option<WalkGeneration>,
+    time: IntervalBucket<i128>,
+    uid: HashMap<u32, IntervalBucket<u64>>,
+    page: HashMap<&'a [u8], IntervalBucket<u32>>,
+    regions: HashMap<RegionKey<'a>, WalkGeneration>,
+}
+
+type ProofInterval<K> = (K, K, WalkGeneration);
+
+struct IntervalBucket<K> {
+    intervals: Vec<ProofInterval<K>>,
+    root: Option<IntervalNode<K>>,
+}
+
+impl<K> Default for IntervalBucket<K> {
+    fn default() -> Self {
+        Self {
+            intervals: Vec::new(),
+            root: None,
+        }
+    }
+}
+
+impl<K: Ord + Copy> IntervalBucket<K> {
+    fn build(&mut self) {
+        self.intervals.sort_unstable();
+        self.root = (!self.intervals.is_empty()).then(|| IntervalNode::build(&self.intervals));
+        self.intervals = Vec::new();
+    }
+
+    fn covers(&self, generation: WalkGeneration, (from, to): (K, K)) -> bool {
+        let mut reached = None;
+        if let Some(root) = &self.root {
+            root.extend(generation, from, to, &mut reached);
+        }
+        reached.is_some_and(|end| end >= to)
+    }
+}
+
+/// A balanced tree ordered by interval start. Subtrees outside the frontier
+/// or generation cut are skipped. A subtree entirely eligible at the current
+/// frontier contributes its maximum end in one step, so a large bucket of
+/// old or overlapping proofs does not make every target read each interval.
+struct IntervalNode<K> {
+    first_start: K,
+    last_start: K,
+    max_end: K,
+    oldest: WalkGeneration,
+    newest: WalkGeneration,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl<K: Ord + Copy> IntervalNode<K> {
+    fn build(intervals: &[ProofInterval<K>]) -> Self {
+        match intervals {
+            [] => unreachable!("interval nodes hold a nonempty range"),
+            &[(from, to, generation)] => Self {
+                first_start: from,
+                last_start: from,
+                max_end: to,
+                oldest: generation,
+                newest: generation,
+                children: None,
+            },
+            _ => {
+                let (left, right) = intervals.split_at(intervals.len() / 2);
+                let left = Self::build(left);
+                let right = Self::build(right);
+                Self {
+                    first_start: left.first_start,
+                    last_start: right.last_start,
+                    max_end: left.max_end.max(right.max_end),
+                    oldest: left.oldest.min(right.oldest),
+                    newest: left.newest.max(right.newest),
+                    children: Some(Box::new([left, right])),
+                }
+            }
+        }
+    }
+
+    fn extend(&self, minimum: WalkGeneration, from: K, to: K, reached: &mut Option<K>) {
+        let frontier = reached.unwrap_or(from);
+        if self.newest < minimum
+            || self.first_start > frontier
+            || self.max_end < frontier
+            || reached.is_some_and(|end| end >= to || self.max_end <= end)
+        {
+            return;
+        }
+        if self.oldest >= minimum && self.last_start <= frontier {
+            *reached = Some(self.max_end);
+        } else if let Some(children) = &self.children {
+            for child in children.as_ref() {
+                child.extend(minimum, from, to, reached);
+            }
+        }
+    }
 }
 
 impl<'a> ProofIndex<'a> {
-    fn new(proofs: &'a [(crate::cursor::WalkGeneration, CoverageDomain)]) -> Self {
-        let mut scopes: std::collections::HashMap<&'a CursorScope, ScopeProofs<'a>> =
-            std::collections::HashMap::new();
+    fn new(proofs: &'a [(WalkGeneration, CoverageDomain)]) -> Self {
+        let mut scopes: HashMap<&CursorScope, ScopeProofs<'_>> = HashMap::new();
         for (generation, proof) in proofs {
             let slot = scopes.entry(&proof.scope).or_default();
             let generation = *generation;
             match &proof.coordinate {
                 CoverageCoordinate::Full => {
-                    slot.newest_full = Some(
-                        slot.newest_full
-                            .map_or(generation, |newest| newest.max(generation)),
-                    );
+                    slot.newest_full = slot.newest_full.max(Some(generation));
                 }
                 CoverageCoordinate::TimeRange(window) => {
-                    slot.time
-                        .push((generation, proof, time_key(window.from(), window.to())));
+                    let (from, to) = time_key(window.from(), window.to());
+                    slot.time.intervals.push((from, to, generation));
                 }
                 CoverageCoordinate::UidRange(window) => {
-                    slot.uid.entry(window.uid_validity()).or_default().push((
-                        generation,
-                        proof,
-                        (window.from(), window.to()),
-                    ));
+                    slot.uid
+                        .entry(window.uid_validity())
+                        .or_default()
+                        .intervals
+                        .push((window.from(), window.to(), generation));
                 }
-                CoverageCoordinate::PageRange(window) => slot.page.push((
-                    generation,
-                    proof,
-                    (u64::from(window.from()), u64::from(window.to())),
-                )),
-                _ => slot.other.push((generation, proof)),
+                CoverageCoordinate::PageRange(window) => {
+                    if let Some(snapshot) = proof.snapshot.0.as_deref() {
+                        slot.page.entry(snapshot).or_default().intervals.push((
+                            window.from(),
+                            window.to(),
+                            generation,
+                        ));
+                    }
+                }
+                CoverageCoordinate::ProviderRegion { namespace, region } => {
+                    slot.regions
+                        .entry((namespace, region))
+                        .and_modify(|newest| *newest = (*newest).max(generation))
+                        .or_insert(generation);
+                }
+                _ => {}
             }
         }
         for slot in scopes.values_mut() {
-            slot.time.sort_unstable_by_key(|(_, _, key)| *key);
-            slot.page.sort_unstable_by_key(|(_, _, key)| *key);
+            slot.time.build();
             for bucket in slot.uid.values_mut() {
-                bucket.sort_unstable_by_key(|(_, _, key)| *key);
+                bucket.build();
+            }
+            for bucket in slot.page.values_mut() {
+                bucket.build();
             }
         }
         Self { scopes }
     }
 
-    /// Whether a proof at least as new as `minimum_generation`, or a union of
-    /// such joinable proofs, covers `target`.
-    fn covers(
-        &self,
-        minimum_generation: crate::cursor::WalkGeneration,
-        target: &CoverageDomain,
-    ) -> bool {
+    fn covers(&self, generation: WalkGeneration, target: &CoverageDomain) -> bool {
         let Some(slot) = self.scopes.get(&target.scope) else {
             return false;
         };
-        if slot
-            .newest_full
-            .is_some_and(|newest| newest >= minimum_generation)
-        {
+        if slot.newest_full.is_some_and(|newest| newest >= generation) {
             return true;
         }
-        fn bucket_covers<K: Ord + Copy>(
-            bucket: &[ProofInterval<'_, K>],
-            minimum_generation: crate::cursor::WalkGeneration,
-            target: &CoverageDomain,
-            target_key: (K, K),
-        ) -> bool {
-            let eligible = || {
-                bucket.iter().filter(|(generation, proof, _)| {
-                    *generation >= minimum_generation && domains_may_join(proof, target)
-                })
-            };
-            eligible().any(|(_, proof, _)| proof.covers(target))
-                || sorted_union_covers(eligible().map(|(_, _, key)| *key), target_key)
-        }
-        let generation = minimum_generation;
         match &target.coordinate {
-            // Only a `Full` proof covers a `Full` target, and the newest one
-            // was checked above.
-            CoverageCoordinate::Full => false,
-            CoverageCoordinate::TimeRange(window) => bucket_covers(
-                &slot.time,
-                generation,
-                target,
-                time_key(window.from(), window.to()),
-            ),
-            CoverageCoordinate::UidRange(window) => {
-                slot.uid.get(&window.uid_validity()).is_some_and(|bucket| {
-                    bucket_covers(bucket, generation, target, (window.from(), window.to()))
-                })
-            }
-            CoverageCoordinate::PageRange(window) => bucket_covers(
-                &slot.page,
-                generation,
-                target,
-                (u64::from(window.from()), u64::from(window.to())),
-            ),
-            _ => slot.other.iter().any(|(generation, proof)| {
-                *generation >= minimum_generation && proof.covers(target)
-            }),
+            CoverageCoordinate::TimeRange(window) => slot
+                .time
+                .covers(generation, time_key(window.from(), window.to())),
+            CoverageCoordinate::UidRange(window) => slot
+                .uid
+                .get(&window.uid_validity())
+                .is_some_and(|bucket| bucket.covers(generation, (window.from(), window.to()))),
+            CoverageCoordinate::PageRange(window) => target
+                .snapshot
+                .0
+                .as_deref()
+                .and_then(|snapshot| slot.page.get(snapshot))
+                .is_some_and(|bucket| bucket.covers(generation, (window.from(), window.to()))),
+            CoverageCoordinate::ProviderRegion { namespace, region } => slot
+                .regions
+                .get(&(namespace.as_str(), region.as_slice()))
+                .is_some_and(|&newest| newest >= generation),
+            _ => false,
         }
     }
 }
@@ -2999,6 +3068,7 @@ fn time_key(from: Option<i64>, to: Option<i64>) -> (i128, i128) {
 
 /// Whether intervals, already sorted ascending, reach from `target.0` to
 /// `target.1` without a gap.
+#[cfg(test)]
 fn sorted_union_covers<K: Ord + Copy>(
     intervals: impl Iterator<Item = (K, K)>,
     target: (K, K),
@@ -5862,6 +5932,48 @@ mod tests {
         assert!(
             outcomes.iter().all(|count| *count > 0),
             "the workload must exercise both outcomes: {outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn proof_interval_index_skips_large_irrelevant_subtrees() {
+        use std::{cell::Cell, cmp::Ordering};
+
+        thread_local! {
+            static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct Endpoint(u32);
+        impl Ord for Endpoint {
+            fn cmp(&self, other: &Self) -> Ordering {
+                COMPARISONS.set(COMPARISONS.get() + 1);
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Endpoint {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let generation = crate::cursor::WalkGeneration::for_test;
+        let mut bucket = super::IntervalBucket::default();
+        for from in 0..4096 {
+            bucket
+                .intervals
+                .push((Endpoint(from * 2), Endpoint(from * 2 + 1), generation(1)));
+        }
+        bucket.build();
+
+        COMPARISONS.set(0);
+        assert!(bucket.covers(generation(1), (Endpoint(8188), Endpoint(8189))));
+        assert!(!bucket.covers(generation(1), (Endpoint(8188), Endpoint(8190))));
+        assert!(!bucket.covers(generation(2), (Endpoint(8188), Endpoint(8189))));
+        assert!(
+            COMPARISONS.get() < 200,
+            "three queries made {} interval comparisons",
+            COMPARISONS.get()
         );
     }
 

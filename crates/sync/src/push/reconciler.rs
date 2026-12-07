@@ -5,13 +5,14 @@
 //! cursor for each affected scope. Output flows to the multiplexer's
 //! broadcast so consumers see a single unified `Change` stream.
 
-use super::InvalidationIntent;
+use super::{InvalidationIntent, ingress::PushLinks};
 use crate::engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use bifrost_types::{Account, AccountId, CursorScope, HintPayload};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use arc_swap::ArcSwap;
 
@@ -48,6 +49,7 @@ pub struct Reconciler {
 struct WorkSet {
     intent: InvalidationIntent<HashSet<CursorScope>>,
     hold: Option<GenerationHold>,
+    links: PushLinks,
 }
 
 #[derive(Clone, Copy)]
@@ -59,33 +61,42 @@ struct GenerationHold {
 impl WorkSet {
     fn merge(
         &mut self,
-        pending: super::PendingPush,
+        (pending, links): (super::PendingPush, PushLinks),
         registry: &CursorRegistry,
         ingress: &super::PushIngress,
     ) -> bool {
-        match pending.intent {
-            InvalidationIntent::Full => self.intent = InvalidationIntent::Full,
+        let contributed = match pending.intent {
+            InvalidationIntent::Full => {
+                self.intent = InvalidationIntent::Full;
+                true
+            }
             InvalidationIntent::Specific(hints) => {
                 let hinted = !hints.scopes.is_empty() || !hints.memberships.is_empty();
                 if let InvalidationIntent::Specific(scopes) = &mut self.intent {
-                    for scope in hints.scopes {
-                        scopes.extend(scopes_for_hint(
-                            registry,
-                            &HintPayload::SpecificCursorScope(scope),
-                        ));
+                    let resolved = hints
+                        .scopes
+                        .into_iter()
+                        .flat_map(|scope| {
+                            scopes_for_hint(registry, &HintPayload::SpecificCursorScope(scope))
+                        })
+                        .chain(hints.memberships.into_iter().flat_map(|membership| {
+                            scopes_for_hint(registry, &HintPayload::SpecificMembership(membership))
+                        }));
+                    let mut resolved = resolved.peekable();
+                    let contributed = resolved.peek().is_some();
+                    scopes.extend(resolved);
+                    // An empty ingress must not re-bound a previously resolved full sweep.
+                    if hinted && self.intent.bound(ingress.capacity(), HashSet::len) {
+                        ingress.count_coarsening();
                     }
-                    for membership in hints.memberships {
-                        scopes.extend(scopes_for_hint(
-                            registry,
-                            &HintPayload::SpecificMembership(membership),
-                        ));
-                    }
-                }
-                // An empty ingress must not re-bound a previously resolved full sweep.
-                if hinted && self.intent.bound(ingress.capacity(), HashSet::len) {
-                    ingress.count_coarsening();
+                    contributed
+                } else {
+                    hinted
                 }
             }
+        };
+        if contributed {
+            self.links.merge(links);
         }
         pending.closed
     }
@@ -131,7 +142,7 @@ impl Reconciler {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            closed |= work.merge(ingress.take(), &self.cursors, &ingress);
+            closed |= work.merge(ingress.take_with_links(), &self.cursors, &ingress);
             if let Some(GenerationHold { generation, until }) = work.hold {
                 let current = *self.account_generation.borrow_and_update();
                 if generation != current || tokio::time::Instant::now() >= until {
@@ -149,9 +160,17 @@ impl Reconciler {
             }
             if work.hold.is_none() && work.has_work() {
                 work.resolve_full(&self.cursors);
-                if let Err(error) = self.drive_scopes(&mut work, &mut deferred).await {
-                    tracing::warn!(target: "bifrost.sync.reconcile", %error, "push reconcile failed");
+                // One local span covers the coalesced sweep under the worker.
+                // Spending links at dispatch bounds retention even when scope
+                // retry timers keep work alive after this attempt.
+                let span = std::mem::take(&mut work.links).reconcile_span();
+                async {
+                    if let Err(error) = self.drive_scopes(&mut work, &mut deferred).await {
+                        tracing::warn!(target: "bifrost.sync.reconcile", %error, "push reconcile failed");
+                    }
                 }
+                .instrument(span)
+                .await;
                 if closed {
                     return;
                 }
@@ -598,6 +617,7 @@ mod tests {
     use super::*;
     use crate::push::{PendingPush, PushIngress};
     use bifrost_types::{FolderId, MembershipScope};
+    use tracing::instrument::WithSubscriber as _;
     fn scope(name: &str) -> CursorScope {
         CursorScope::Folder(FolderId(name.into()))
     }
@@ -609,7 +629,7 @@ mod tests {
         task: tokio::task::JoinHandle<()>,
     }
     impl Harness {
-        fn new(parked: bool, missing: bool, refused: bool) -> Self {
+        fn new(parked: bool, missing: bool, refused: bool, worker: tracing::Span) -> Self {
             let account_id = AccountId("retained-work".into());
             let account: Arc<dyn Account> =
                 Arc::new(crate::test_common::StubAccount::new(vec![scope("one")]));
@@ -658,7 +678,12 @@ mod tests {
                 .1,
                 attempts: Some(Arc::clone(&attempts)),
             };
-            let task = tokio::spawn(reconciler.run(Arc::clone(&ingress)));
+            let task = tokio::spawn(
+                reconciler
+                    .run(Arc::clone(&ingress))
+                    .instrument(worker)
+                    .with_current_subscriber(),
+            );
             Self {
                 ingress,
                 boundary,
@@ -682,8 +707,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn coalesced_reconcile_links_distinct_webhooks_once_and_caps_the_batch() {
+        use std::sync::Mutex;
+        use tracing::span::Id;
+        use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
+
+        #[derive(Clone, Default)]
+        struct Links(Arc<Mutex<Vec<Id>>>);
+
+        impl Layer<Registry> for Links {
+            fn on_follows_from(&self, span: &Id, from: &Id, context: Context<'_, Registry>) {
+                let reconcile = context.span(span).unwrap();
+                assert_eq!(reconcile.name(), "bifrost.sync.push.reconcile");
+                let worker = reconcile.parent().unwrap();
+                assert_eq!(worker.name(), "bifrost.sync.worker");
+                assert_eq!(worker.parent().unwrap().name(), "test_attachment");
+                self.0.lock().unwrap().push(from.clone());
+            }
+        }
+
+        let links = Links::default();
+        let _subscriber = tracing::subscriber::set_default(Registry::default().with(links.clone()));
+        let attachment = tracing::info_span!("test_attachment");
+        let worker = tracing::info_span!(parent: &attachment, "bifrost.sync.worker");
+        let harness = Harness::new(false, false, false, worker);
+        harness.boundary.set(crate::cancel::BoundaryRequest::Pause);
+        let mut expected = Vec::new();
+        for i in 0..12 {
+            let webhook = tracing::info_span!("webhook", i);
+            webhook.in_scope(|| {
+                for _ in 0..2 {
+                    harness.ingress.invalidate_from_sink(&HintPayload::Unknown);
+                }
+            });
+            if i < 8 {
+                expected.push(webhook.id().unwrap());
+            }
+        }
+        harness.boundary.set(crate::cancel::BoundaryRequest::Run);
+        harness.settle().await;
+        assert_eq!(harness.attempts(), 1);
+        assert_eq!(*links.0.lock().unwrap(), expected);
+
+        harness.ingress.request_full();
+        harness.settle().await;
+        assert_eq!(harness.attempts(), 2);
+        assert_eq!(*links.0.lock().unwrap(), expected);
+        harness.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_held_checkpoint_now_allows_at_most_one_drive_attempt() {
-        let harness = Harness::new(false, false, false);
+        let harness = Harness::new(false, false, false, tracing::Span::none());
         harness
             .boundary
             .set(crate::cancel::BoundaryRequest::CheckpointNow);
@@ -706,7 +781,7 @@ mod tests {
             (false, true, false),
             (false, false, true),
         ] {
-            let harness = Harness::new(parked, missing, refused);
+            let harness = Harness::new(parked, missing, refused, tracing::Span::none());
             harness
                 .ingress
                 .invalidate(&HintPayload::SpecificCursorScope(scope("one")));
@@ -726,7 +801,7 @@ mod tests {
         ingress.invalidate(&HintPayload::SpecificMembership(membership.clone()));
         registry.link_membership(membership, scope("one"));
         let mut work = WorkSet::default();
-        work.merge(ingress.take(), &registry, &ingress);
+        work.merge(ingress.take_with_links(), &registry, &ingress);
         assert!(
             matches!(&work.intent, InvalidationIntent::Specific(scopes) if *scopes == HashSet::from([scope("one")]))
         );
@@ -745,12 +820,16 @@ mod tests {
                 }),
                 ..PendingPush::default()
             };
-            work.merge(pending, &registry, &ingress);
+            work.merge((pending, PushLinks::default()), &registry, &ingress);
         }
         assert!(matches!(work.intent, InvalidationIntent::Full));
         assert_eq!(ingress.coarsened(), 1);
         work.intent = InvalidationIntent::Specific(HashSet::from([scope("one"), scope("two")]));
-        work.merge(PendingPush::default(), &registry, &ingress);
+        work.merge(
+            (PendingPush::default(), PushLinks::default()),
+            &registry,
+            &ingress,
+        );
         assert!(matches!(&work.intent, InvalidationIntent::Specific(scopes) if scopes.len() == 2));
         assert_eq!(ingress.coarsened(), 1);
     }
