@@ -739,6 +739,15 @@ cursor forward, skipping the full depth-1 PROPFIND + diff. Otherwise it
 polls the current snapshot and diffs hrefs/etags. Full WebDAV
 `sync-collection` parity with CalDAV is a named follow-up.
 
+Establishments overlap through the shared establishment seeds
+(`bifrost_dav_core::establish_seeds`; the rules are in `reference/caldav.md`,
+"Establishment seeds"): once a second distinct address book establishes
+within 60 s of open, the next address books' snapshots are fetched ahead,
+bounded to four unclaimed. A seed is read earlier than its establishment, so
+the establishment rechecks the monotone directory guard before answering
+`Ready`: a directory marker observed since the seed's read still refuses the
+book, as a direct fetch would.
+
 The poll resolves the ctag **at most once**, and hands the value it already
 has to the snapshot as `CtagSource::Known` rather than letting the snapshot
 re-derive it. `contact_snapshot` takes a `CtagSource` for exactly this

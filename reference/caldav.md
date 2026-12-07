@@ -701,6 +701,16 @@ its scope and action.
   meeting, or a bare-`Z` start restated under a named `Etc/UTC`, is refused
   too, since proving a kept value still does its job needs an expansion (or
   a zone equivalence) the writer does not do.
+  A written rule (create, `Set` or `Rule`) that is proven not to generate the
+  `DTSTART` the body will carry (`RecurrenceRule::admits_start`, judged on the
+  wall clock that `DTSTART` is written in: `2026-06-01T00:30Z` under
+  `TZID=America/New_York` is a Sunday) is refused as `Request(Malformed)`, as
+  every provider refuses that pair: RFC 5545 leaves it undefined and an Outlook
+  user asking for every Tuesday from a Monday start does not expect a Monday
+  meeting. An `End` edit keeps the stored pattern and anchor and is not judged.
+  After the kept-values guard, a start moved under a kept `RRULE` onto a date
+  it does not select is refused `Request(Malformed)` naming `start`, unless
+  the stored start was already off that pattern.
   A genuinely written zoneless offset start uses UTC when its rule is absent
   or `rule_survives_rekey` proves that the rule expands alike in UTC
   (`reference/types.md`). Otherwise the writer keeps the caller's fixed-offset
@@ -1408,6 +1418,29 @@ collection `sync-token` with a depth-0 PROPFIND and builds a hybrid cursor from
 that token and a sorted href/etag snapshot. Inventory and tokenless polling use
 the same collection-scoped read; they do not rediscover the token from a home
 listing.
+
+**Establishment seeds** (`bifrost_dav_core::establish_seeds`, shared with
+CardDAV). The engine establishes scopes one at a time, in attach and under the
+reopen lock in a reattach, so an account with many calendars paid one snapshot
+after another on every cold attach or replacement. Once a second distinct
+calendar asks for an establishment within 60 s of open (once per opened
+account), the account starts the next calendars' establishment snapshots in
+discovery order, at most four unclaimed at once, each claim starting one more.
+A seed is the same snapshot the direct path builds (same partial-member and
+token-withholding rules), taken once, and only while its read started at most
+60 s ago; a failed or expired seed falls back to a direct fetch. A calendar
+whose `changes_stream` has started polling on this account is never served a
+seed, so a restart after an expired token always establishes fresh. `close`
+stops all seed work and a claim that loses to it sends nothing. A single
+scope's restart, or a retry of the same calendar, never speculates. The
+trade: when two calendars establish fresh beside many with stored cursors, up
+to four of those are listed for nothing. Choice settled by the enterprise
+yardstick: reconnecting an account with dozens of shared calendars should not
+take one round trip per calendar before the user's calendars resume, and a
+routine token expiry must not list the whole account. Pinned by
+`a_burst_of_calendar_establishments_overlaps_their_snapshots` and the
+`establish_seeds` unit tests.
+
 `changes_stream` uses WebDAV `sync-collection` when the cursor carries a
 sync token, issuing the REPORT with `Depth: 0` as required by RFC 6578,
 and applies returned href/etag/status entries to the snapshot

@@ -136,6 +136,19 @@ pub fn dav_script_empty() -> Arc<ScriptedDispatch> {
     ScriptedDispatch::new([])
 }
 
+/// A script that answers every request, in whatever order requests arrive,
+/// with one `207 Multi-Status` body. For callers whose requests run
+/// concurrently, where an ordered script would hand answers to the wrong
+/// request; read what was sent from `requests()`.
+#[must_use]
+pub fn dav_script_answering_all(body: &'static str) -> Arc<ScriptedDispatch> {
+    ScriptedDispatch::responding(move |_| {
+        Box::pin(async move {
+            bifrost_net::test_support::canned(StatusCode::MULTI_STATUS, body.as_bytes())
+        })
+    })
+}
+
 /// A script that yields once before answering, so `peak_in_flight` measures a
 /// caller's real fan-out. For the multiget leg-concurrency bounds.
 #[must_use]

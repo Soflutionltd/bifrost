@@ -6,6 +6,7 @@ use bifrost_dav_core::collection::{COLLECTION_PAGE_SIZE, Dialect};
 use bifrost_dav_core::collection_account::{
     CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure, RelocationSource,
 };
+use bifrost_dav_core::establish_seeds::{EstablishmentSeeds, SnapshotFetch};
 use bifrost_dav_core::worse_recovery;
 #[cfg(test)]
 use bifrost_dav_core::{slice_after_watermark, sorted_candidate_hrefs};
@@ -70,6 +71,9 @@ pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/te
 #[derive(Debug)]
 pub(crate) struct CardDavAccount {
     lifecycle: IdleLifecycle,
+    /// Overlaps the establishment snapshots of a burst of fresh address
+    /// books; see `bifrost_dav_core::establish_seeds`.
+    seeds: Arc<EstablishmentSeeds>,
     pub(crate) discovery_skips: Vec<SkippedScope>,
     client: Arc<CardDavClient>,
     capabilities: AccountCapabilities,
@@ -109,8 +113,15 @@ impl CardDavAccount {
         default_addressbook_url: &str,
         additional_addressbook_urls: Vec<String>,
     ) -> Self {
+        let addressbook_urls: Vec<String> = std::iter::once(default_addressbook_url.to_string())
+            .chain(additional_addressbook_urls.iter().cloned())
+            .collect();
         Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(
+                CardDavDialect::DAV,
+                addressbook_urls.clone(),
+            )),
             discovery_skips: Vec::new(),
             client,
             capabilities: carddav_capabilities(),
@@ -118,9 +129,7 @@ impl CardDavAccount {
             addressbook_home: default_addressbook_url.to_string(),
             page_owner: TEST_PAGE_OWNER.to_string(),
             default_addressbook_url: Some(default_addressbook_url.to_string()),
-            addressbook_urls: std::iter::once(default_addressbook_url.to_string())
-                .chain(additional_addressbook_urls.iter().cloned())
-                .collect(),
+            addressbook_urls,
         }
     }
 
@@ -132,6 +141,7 @@ impl CardDavAccount {
     pub(crate) fn for_tests_without_collections(client: Arc<CardDavClient>, home: &str) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(CardDavDialect::DAV, Vec::new())),
             discovery_skips: Vec::new(),
             client,
             capabilities: carddav_capabilities(),
@@ -215,6 +225,10 @@ impl CardDavAccount {
         capabilities.pim_methods.directory_search = !gateways.is_empty();
         Ok(Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(
+                CardDavDialect::DAV,
+                addressbook_urls.clone(),
+            )),
             discovery_skips,
             client: Arc::new(client),
             capabilities,
@@ -511,18 +525,32 @@ impl Account for CardDavAccount {
         scope: CursorScope,
     ) -> AccountFuture<Result<CursorEstablishment, AccountError>> {
         let client = Arc::clone(&self.client);
+        let fetch: SnapshotFetch = Arc::new({
+            let client = Arc::clone(&client);
+            move |collection: String| {
+                let client = Arc::clone(&client);
+                Box::pin(async move {
+                    Self::contact_snapshot(
+                        &client,
+                        CtagSource::Collection,
+                        &collection,
+                        AccountOperation::EstablishCursor,
+                    )
+                    .await
+                })
+            }
+        });
+        let seeds = Arc::clone(&self.seeds);
         Kernel::establish(
             scope,
             self.default_addressbook_url.clone(),
             self.addressbook_urls.clone(),
             move |collection| async move {
-                Self::contact_snapshot(
-                    &client,
-                    CtagSource::Collection,
-                    &collection,
-                    AccountOperation::EstablishCursor,
-                )
-                .await
+                let snapshot = seeds.snapshot(collection.clone(), fetch).await?;
+                // A seed was read earlier: a directory marker observed since
+                // then still refuses the book, as a direct fetch would.
+                client.refuse_directory_access(&collection, AccountOperation::EstablishCursor)?;
+                Ok(snapshot)
             },
         )
     }
@@ -587,7 +615,11 @@ impl Account for CardDavAccount {
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
         let (client, tally) = self.client.metered();
+        let seeds = Arc::clone(&self.seeds);
         Kernel::changes(cursor, tally, move |previous| async move {
+            // At the poll's first poll, before any request: from here this
+            // address book's restarts establish fresh.
+            seeds.invalidate(&previous.collection_url);
             changes_from_cursor(&client, &previous).await
         })
     }
@@ -1140,6 +1172,7 @@ impl Account for CardDavAccount {
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
         self.lifecycle.close();
+        self.seeds.close();
         Box::pin(async { Ok(()) })
     }
 }

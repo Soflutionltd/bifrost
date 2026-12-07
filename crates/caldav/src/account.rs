@@ -4,6 +4,7 @@ use bifrost_dav_core::collection::{COLLECTION_PAGE_SIZE, Dialect};
 use bifrost_dav_core::collection_account::{
     CollectionSnapshot, DavCollectionAccount, IdleLifecycle, RelocateFailure, RelocationSource,
 };
+use bifrost_dav_core::establish_seeds::{EstablishmentSeeds, SnapshotFetch};
 #[cfg(test)]
 use bifrost_dav_core::{encode_watermark_cursor, slice_after_watermark, sorted_candidate_hrefs};
 #[cfg(test)]
@@ -63,6 +64,9 @@ pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/te
 #[derive(Debug)]
 pub(crate) struct CalDavAccount {
     lifecycle: IdleLifecycle,
+    /// Overlaps the establishment snapshots of a burst of fresh calendars;
+    /// see `bifrost_dav_core::establish_seeds`.
+    seeds: Arc<EstablishmentSeeds>,
     pub(crate) discovery_skips: Vec<SkippedScope>,
     client: Arc<CalDavClient>,
     capabilities: AccountCapabilities,
@@ -101,6 +105,7 @@ impl CalDavAccount {
     pub(crate) fn for_tests_without_collections(client: Arc<CalDavClient>, home: &str) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(CalDavDialect::DAV, Vec::new())),
             discovery_skips: Vec::new(),
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
@@ -119,17 +124,22 @@ impl CalDavAccount {
         default_calendar_url: &str,
         additional_calendar_urls: Vec<String>,
     ) -> Self {
+        let calendar_urls: Vec<String> = std::iter::once(default_calendar_url.to_string())
+            .chain(additional_calendar_urls.iter().cloned())
+            .collect();
         Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(
+                CalDavDialect::DAV,
+                calendar_urls.clone(),
+            )),
             discovery_skips: Vec::new(),
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
             calendar_home: default_calendar_url.to_string(),
             page_owner: TEST_PAGE_OWNER.to_string(),
             default_calendar_url: Some(default_calendar_url.to_string()),
-            calendar_urls: std::iter::once(default_calendar_url.to_string())
-                .chain(additional_calendar_urls.iter().cloned())
-                .collect(),
+            calendar_urls,
             rsvp_email: None,
             schedule_outbox_url: None,
         }
@@ -183,6 +193,10 @@ impl CalDavAccount {
             Kernel::default_collection(calendar_urls.iter().map(String::as_str));
         Ok(Self {
             lifecycle: IdleLifecycle::default(),
+            seeds: Arc::new(EstablishmentSeeds::new(
+                CalDavDialect::DAV,
+                calendar_urls.clone(),
+            )),
             discovery_skips,
             client: Arc::new(client),
             capabilities: caldav_capabilities(event_rsvp),
@@ -422,13 +436,18 @@ impl Account for CalDavAccount {
         scope: CursorScope,
     ) -> AccountFuture<Result<CursorEstablishment, AccountError>> {
         let client = Arc::clone(&self.client);
+        let fetch: SnapshotFetch = Arc::new(move |collection: String| {
+            let client = Arc::clone(&client);
+            Box::pin(async move {
+                Self::event_snapshot(&client, &collection, AccountOperation::EstablishCursor).await
+            })
+        });
+        let seeds = Arc::clone(&self.seeds);
         Kernel::establish(
             scope,
             self.default_calendar_url.clone(),
             self.calendar_urls.clone(),
-            move |collection| async move {
-                Self::event_snapshot(&client, &collection, AccountOperation::EstablishCursor).await
-            },
+            move |collection| async move { seeds.snapshot(collection, fetch).await },
         )
     }
 
@@ -491,7 +510,11 @@ impl Account for CalDavAccount {
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
         let (client, tally) = self.client.metered();
+        let seeds = Arc::clone(&self.seeds);
         Kernel::changes(cursor, tally, move |previous| async move {
+            // At the poll's first poll, before any request: from here this
+            // calendar's restarts (an expired token) establish fresh.
+            seeds.invalidate(&previous.collection_url);
             changes_from_cursor(&client, &previous).await
         })
     }
@@ -1070,6 +1093,7 @@ impl Account for CalDavAccount {
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
         self.lifecycle.close();
+        self.seeds.close();
         Box::pin(async { Ok(()) })
     }
 }
@@ -2191,6 +2215,65 @@ mod tests {
             folder: FolderId("https://dav.example.test/cal/".to_string()),
             ty: ObjectType::CalendarEvent,
         }
+    }
+
+    /// A burst of fresh calendar establishments overlaps: once a second
+    /// calendar establishes, the next one's snapshot is already on the wire
+    /// and its establishment sends nothing of its own. A calendar whose live
+    /// poll has started is never seeded.
+    #[tokio::test]
+    async fn a_burst_of_calendar_establishments_overlaps_their_snapshots() {
+        let script = bifrost_dav_core::test_support::dav_script_answering_all(
+            "<D:multistatus xmlns:D=\"DAV:\"></D:multistatus>",
+        );
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let calendar = |name: &str| format!("https://dav.example.test/{name}/");
+        let scope = |name: &str| CursorScope::FolderType {
+            folder: FolderId(calendar(name)),
+            ty: ObjectType::CalendarEvent,
+        };
+        let account = CalDavAccount::for_tests_with_collections(
+            Arc::new(client),
+            &calendar("c0"),
+            vec![calendar("c1"), calendar("c2"), calendar("c3")],
+        );
+        let sent_to = |name: &str| {
+            script
+                .requests()
+                .iter()
+                .filter(|request| request.url.as_str().starts_with(&calendar(name)))
+                .count()
+        };
+        let settle = || async {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let established = account.establish_initial_cursor(scope("c0")).await;
+        assert!(matches!(established, Ok(CursorEstablishment::Ready(_))));
+        let live = Kernel::cursor_from_snapshot(
+            scope("c3"),
+            &EventSnapshot {
+                collection_url: calendar("c3"),
+                ..EventSnapshot::default()
+            },
+        );
+        let _ = account.changes_stream(live).collect::<Vec<_>>().await;
+        let polled = sent_to("c3");
+        let established = account.establish_initial_cursor(scope("c1")).await;
+        assert!(matches!(established, Ok(CursorEstablishment::Ready(_))));
+        settle().await;
+        let seeded = sent_to("c2");
+        assert!(
+            seeded > 0,
+            "c2's snapshot started ahead of its establishment"
+        );
+        let established = account.establish_initial_cursor(scope("c2")).await;
+        assert!(matches!(established, Ok(CursorEstablishment::Ready(_))));
+        assert_eq!(sent_to("c2"), seeded, "c2 was served from its seed");
+        settle().await;
+        assert_eq!(sent_to("c3"), polled, "a polled calendar is never seeded");
     }
 
     /// RestartScope must identify the cursor discovery actually advertised,

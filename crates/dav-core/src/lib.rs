@@ -31,6 +31,7 @@ pub mod content_line;
 mod discovery;
 mod dispatch;
 mod error;
+pub mod establish_seeds;
 mod etag;
 mod multistatus;
 mod query;
