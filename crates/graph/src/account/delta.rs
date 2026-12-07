@@ -1,6 +1,8 @@
 //! One REST delta walk for inventory and changes. Public-folder EWS polling
 //! has its own protocol and does not pass through this driver.
 
+use std::collections::HashMap;
+
 use bifrost_types::{
     AccountError, AccountOperation, AccountStream, Change, ChangeCursor, Checkpoint, CursorScope,
     ErrorScope, InventoryEntry, InventoryObligation, ObjectChange, ObjectChangeKind, ObjectId,
@@ -102,11 +104,12 @@ pub(super) fn walk(
             };
             let mut entries = Vec::new();
             let mut removed = Vec::new();
+            let mut last_inventory_position = HashMap::new();
             let mut changes = Vec::new();
             let mut obligations = Vec::new();
             let mut last_seen_id = None;
             let mut etag_observations = Vec::new();
-            for value in page.value {
+            for (position, value) in page.value.into_iter().enumerate() {
                 let item = GraphItem::decode(&value);
                 // Decide identity once for both lanes, live values and tombstones.
                 // An Outlook user expects valid siblings, but no cursor advance
@@ -146,13 +149,8 @@ pub(super) fn walk(
                     }
                     match &lane {
                         DeltaLane::Inventory { .. } => {
-                            // Wire order decides a repeated id: the engine
-                            // publishes sightings before tombstones, so the
-                            // earlier sighting must not survive this one.
-                            if rebaseline {
-                                entries.retain(|entry: &InventoryEntry| entry.id != object_id);
-                            }
-                            removed.push(object_id);
+                            last_inventory_position.insert(object_id.clone(), position);
+                            removed.push((position, object_id));
                         }
                         DeltaLane::Changes(_) => changes.push(Change::ScopeChange(ScopeChange {
                             id: object_id,
@@ -172,10 +170,8 @@ pub(super) fn walk(
                         if let Some(owner) = &owner {
                             entry.memberships.push(bifrost_types::MembershipScope::Owner(owner.clone()));
                         }
-                        if rebaseline {
-                            removed.retain(|gone| gone != &entry.id);
-                        }
-                        entries.push(entry);
+                        last_inventory_position.insert(object_id, position);
+                        entries.push((position, entry));
                     }
                     DeltaLane::Changes(_) => {
                         // Graph has no creation discriminator. Updated refreshes
@@ -190,6 +186,15 @@ pub(super) fn walk(
                     }
                 }
             }
+            // Outlook users expect a restored item to stay visible and a later
+            // removal to take effect. Keep the last wire observation before
+            // publishing sightings and removals in separate lists.
+            let entries = entries.into_iter().filter_map(|(position, entry)| {
+                (last_inventory_position.get(&entry.id) == Some(&position)).then_some(entry)
+            }).collect();
+            let removed = removed.into_iter().filter_map(|(position, id)| {
+                (last_inventory_position.get(&id) == Some(&position)).then_some(id)
+            }).collect();
             if !rebaseline && !etag_observations.is_empty() {
                 let mut cache = account.etag_index.lock();
                 // Preserve wire order: a re-added message must retain its new validator.
@@ -471,6 +476,31 @@ mod tests {
             .expect("a repair page");
         assert_eq!(batch.items.len(), 1);
         assert!(batch.removed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_inventory_wire_order_decides_repeated_ids() {
+        let (account, _) = account(json!({
+            "value": [
+                {"id": "restored", "@removed": {}},
+                {"id": "deleted", "changeKey": "CK1"},
+                {"id": "restored", "changeKey": "CK2"},
+                {"id": "untouched", "changeKey": "CK3"},
+                {"id": "deleted", "@removed": {}}
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
+        }));
+        let events: Vec<_> = inventory_stream(account, scope()).collect().await;
+        let [InventoryEvent::Batch(batch), InventoryEvent::Done(_)] = events.as_slice() else {
+            panic!("expected one completed inventory page: {events:?}");
+        };
+        let ids: Vec<_> = batch
+            .items
+            .iter()
+            .map(|entry| entry.id.0.as_str())
+            .collect();
+        assert_eq!(ids, ["restored", "untouched"]);
+        assert_eq!(batch.removed, [ObjectId("deleted".into())]);
     }
 
     #[tokio::test]

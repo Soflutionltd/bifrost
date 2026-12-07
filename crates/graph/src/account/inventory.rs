@@ -1650,8 +1650,8 @@ mod tests {
         for ty in [ObjectType::CalendarEvent, ObjectType::Contact] {
             let client = GraphClient::new("token");
             let page = json!({
-                "value": [{"id": "item", "changeKey": "CK1"},
-                    {"id": "item", "@removed": {"reason": "deleted"}}],
+                "value": [{"id": "item", "@removed": {"reason": "deleted"}},
+                    {"id": "item", "changeKey": "CK1"}],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
             });
             client.script_rest([
@@ -1681,6 +1681,7 @@ mod tests {
                 "collection::item"
             };
             assert_eq!(batch.items[0].id.0, expected);
+            assert!(batch.removed.is_empty());
             let bifrost_types::PageCheckpoint::Advance(Checkpoint::Change(cursor)) =
                 batch.checkpoint
             else {
