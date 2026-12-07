@@ -1,6 +1,6 @@
 //! The account's single durable ack writer and its handle.
 
-use crate::control::SyncControl;
+use crate::control::{SyncControl, WriterState};
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
 use crate::cursor::{ClaimLookup, PendingCoverage, PurgeLane};
 use crate::error::Error;
@@ -69,10 +69,56 @@ pub(crate) async fn restore_proof_order(
     Ok(coverage)
 }
 
+tokio::task_local! {
+    // FencedStore is also used by independent ingress tasks. Scope observation
+    // to the serial writer, so their calls cannot hide or impersonate its stall.
+    static STORE_PROGRESS: (tokio::sync::watch::Sender<WriterState>, std::cell::Cell<u64>);
+}
+
+struct StoreCall {
+    state: tokio::sync::watch::Sender<WriterState>,
+    sequence: u64,
+}
+
+impl StoreCall {
+    fn begin() -> Option<Self> {
+        STORE_PROGRESS
+            .try_with(|(state, sequence)| {
+                let next = sequence
+                    .get()
+                    .checked_add(1)
+                    .expect("writer store call sequence");
+                sequence.set(next);
+                state.send_replace(WriterState::StoreCall {
+                    sequence: next,
+                    started: tokio::time::Instant::now(),
+                });
+                Self {
+                    state: state.clone(),
+                    sequence: next,
+                }
+            })
+            .ok()
+    }
+}
+
+impl Drop for StoreCall {
+    fn drop(&mut self) {
+        self.state.send_if_modified(|state| {
+            if matches!(*state, WriterState::StoreCall { sequence, .. } if sequence == self.sequence) {
+                *state = WriterState::Idle;
+                return true;
+            }
+            false
+        });
+    }
+}
+
 struct SealAttempts(SyncControl);
 
 impl Drop for SealAttempts {
     fn drop(&mut self) {
+        self.0.writer_state().send_replace(WriterState::Exited);
         self.0.lane_retirements().seal();
     }
 }
@@ -97,14 +143,17 @@ pub(crate) fn ack_writer(
     // Arm before polling, so even dropping an unstarted writer seals
     // ingress attempts started through the already-bound control.
     let seal = SealAttempts(control.clone());
-    run_ack_writer(
-        account_id,
-        store,
-        control,
-        coverage,
-        inbox,
-        seal,
-        owns_live_exposure,
+    STORE_PROGRESS.scope(
+        (control.writer_state(), std::cell::Cell::new(0)),
+        run_ack_writer(
+            account_id,
+            store,
+            control,
+            coverage,
+            inbox,
+            seal,
+            owns_live_exposure,
+        ),
     )
 }
 

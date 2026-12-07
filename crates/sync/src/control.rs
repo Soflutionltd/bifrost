@@ -85,6 +85,17 @@ impl DurableStream {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WriterState {
+    #[default]
+    Idle,
+    StoreCall {
+        sequence: u64,
+        started: tokio::time::Instant,
+    },
+    Exited,
+}
+
 struct SyncControlInner {
     account: AccountId,
     engine_state: std::sync::Mutex<Option<watch::Sender<EngineState>>>,
@@ -94,6 +105,8 @@ struct SyncControlInner {
     /// Watch channel carrying the latest persisted checkpoint and the
     /// generation in which quiescence was observed.
     checkpoint_tx: watch::Sender<CheckpointSnapshot>,
+    writer_state: watch::Sender<WriterState>,
+    writer_step_budget: std::sync::OnceLock<std::time::Duration>,
     durable: std::sync::Mutex<HashMap<DurableStream, Checkpoint>>,
     /// Monotonic generation counter; bumped by `pause` /
     /// `checkpoint_now` AFTER their boundary request is in force (see
@@ -338,6 +351,8 @@ impl SyncControl {
                 control_events: std::sync::Mutex::new(None),
                 boundary,
                 checkpoint_tx,
+                writer_state: watch::Sender::new(WriterState::Idle),
+                writer_step_budget: Default::default(),
                 durable: std::sync::Mutex::new(HashMap::new()),
                 generation: AtomicU64::new(0),
                 active: AtomicU64::new(0),
@@ -946,6 +961,17 @@ impl SyncControl {
         }
     }
 
+    pub(crate) fn writer_state(&self) -> watch::Sender<WriterState> {
+        self.inner.writer_state.clone()
+    }
+
+    pub(crate) fn set_writer_step_budget(&self, budget: std::time::Duration) {
+        self.inner
+            .writer_step_budget
+            .set(budget)
+            .expect("writer step budget set once");
+    }
+
     fn is_quiescent(&self) -> bool {
         if self.inner.active.load(Ordering::SeqCst) != 0 {
             return false;
@@ -1029,12 +1055,29 @@ impl SyncControl {
         // generation we return immediately.
         let mut rx = self.inner.checkpoint_tx.subscribe();
         let mut boundary = self.inner.boundary.subscribe();
+        let mut writer = self.inner.writer_state.subscribe();
+        let budget = self
+            .inner
+            .writer_step_budget
+            .get()
+            .copied()
+            .unwrap_or_else(|| crate::EngineConfig::default().reopen_step_timeout);
         // Subscribe before checking quiescence so a concurrent sweep cannot
         // leave us parked. The wake belongs to the ledger, while each control
         // still certifies its own generation, activity and durable snapshot.
         let mut departure = self.inner.publications.departure_progress();
         self.publish_quiescence(generation);
         loop {
+            let writer_state = *writer.borrow_and_update();
+            let deadline = match writer_state {
+                WriterState::StoreCall { started, .. } => started.checked_add(budget),
+                WriterState::Idle | WriterState::Exited => None,
+            };
+            let stalled = deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+            let writer_failed = stalled || writer_state == WriterState::Exited;
+            if writer_failed {
+                self.publish_quiescence(generation);
+            }
             {
                 let snap = rx.borrow();
                 if boundary.peek() != BoundaryRequest::Stop
@@ -1051,7 +1094,21 @@ impl SyncControl {
                      persisted or to forfeit",
                 ));
             }
+            // Users expect a retry when storage cannot reach a safe boundary,
+            // while a healthy writer may take many steps to drain outstanding work.
+            if writer_failed && *writer.borrow() == writer_state {
+                return Err(crate::engine_errors::control_writer_unavailable(
+                    stalled, budget,
+                ));
+            }
             tokio::select! {
+                _ = writer.changed() => {}
+                () = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(control_wait_ended(
@@ -1672,6 +1729,38 @@ mod tests {
             control.wait_until_running(&CancellationToken::new()).await,
             "a dropped checkpoint request must not park the engine's workers"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_boundary_budget_restarts_for_each_store_call() {
+        use std::time::Duration;
+        use tokio::time::{Instant, advance};
+
+        let control = control();
+        let budget = Duration::from_secs(10);
+        control.set_writer_step_budget(budget);
+        let activity = control.begin_activity().expect("running activity");
+        let writer = control.writer_state();
+        writer.send_replace(WriterState::StoreCall {
+            sequence: 1,
+            started: Instant::now(),
+        });
+        let mut pause = control.pause();
+        assert!(futures::poll!(&mut pause).is_pending());
+
+        advance(budget / 2).await;
+        writer.send_replace(WriterState::StoreCall {
+            sequence: 2,
+            started: Instant::now(),
+        });
+        advance(budget / 2).await;
+        assert!(futures::poll!(&mut pause).is_pending());
+
+        writer.send_replace(WriterState::Idle);
+        advance(budget * 2).await;
+        assert!(futures::poll!(&mut pause).is_pending());
+        drop(activity);
+        assert!(pause.await.is_ok());
     }
 
     /// Two overlapping `checkpoint_now` calls share one latch. The one that

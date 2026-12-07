@@ -344,6 +344,34 @@ pub(crate) fn reopen_step_timeout(
     .expect("valid account error classification")
 }
 
+/// An unfinished control boundary may be retried after storage recovers.
+pub(crate) fn control_writer_unavailable(
+    stalled: bool,
+    budget: std::time::Duration,
+) -> AccountError {
+    use bifrost_types::{DiagnosticText, TransportCause, TransportErrorKind};
+
+    let (kind, detail) = if stalled {
+        (
+            TransportErrorKind::Timeout,
+            format!(
+                "control: a checkpoint store call exceeded the reopen step budget ({budget:?})"
+            ),
+        )
+    } else {
+        (
+            TransportErrorKind::Network,
+            "control: the checkpoint writer exited before reaching a safe boundary".into(),
+        )
+    };
+    AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause::new(
+        kind,
+        Some(DiagnosticText::support_only(detail)),
+    )))
+    .try_build()
+    .expect("valid account error classification")
+}
+
 /// The error a `pause` / `checkpoint_now` waiter returns when the account
 /// can no longer reach the boundary it asked for.
 pub(crate) fn control_wait_ended(detail: &'static str) -> AccountError {

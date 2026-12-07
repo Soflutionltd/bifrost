@@ -1349,6 +1349,67 @@ async fn a_refused_reattach_delete_keeps_the_row_unresumable_across_a_detach() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn control_boundary_reports_a_stalled_store_call_and_writer_exit() {
+    use crate::Control;
+    use bifrost_types::RecoveryClass;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary.clone(), priority, bandwidth);
+    let budget = Duration::from_secs(7);
+    control.set_writer_step_budget(budget);
+    let activity = control.begin_activity().expect("running activity");
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(ack_writer(
+        account,
+        Arc::clone(&store) as Arc<DynCheckpointStore>,
+        control.clone(),
+        Arc::new(PendingCoverage::new()),
+        rx,
+    ));
+
+    insert_reattach_row(&tx, 91).await;
+    store.stall_cursor_deletes.store(true, Ordering::SeqCst);
+    let (done, _wait) = oneshot::channel();
+    tx.send(WriterRequest::ReattachAbort {
+        attempt: crate::engine::ReattachAttempt::for_test(91),
+        done,
+    })
+    .await
+    .expect("writer alive");
+    store.cursor_delete_entered.notified().await;
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(budget * 2, control.checkpoint_now())
+        .await
+        .expect("the checkpoint wait answers on a stalled store call")
+        .expect_err("activity is still outstanding");
+    assert!(matches!(error.recovery(), RecoveryClass::Retry(_)));
+    assert_eq!(started.elapsed(), budget);
+    assert_eq!(boundary.snapshot(), crate::cancel::BoundaryRequest::Run);
+
+    let mut pause = control.pause();
+    assert!(matches!(
+        futures::poll!(&mut pause),
+        std::task::Poll::Ready(Err(_))
+    ));
+    assert_eq!(boundary.snapshot(), crate::cancel::BoundaryRequest::Pause);
+
+    task.abort();
+    let _ = task.await;
+    assert!(matches!(
+        futures::poll!(control.checkpoint_now()),
+        std::task::Poll::Ready(Err(error)) if matches!(error.recovery(), RecoveryClass::Retry(_))
+    ));
+    drop(activity);
+    assert!(control.checkpoint_now().await.is_ok());
+}
+
 /// A verdict whose delete is still pending when detach aborts the writer
 /// never answers `Err`, so the mark must be durable before the delete starts.
 #[tokio::test]

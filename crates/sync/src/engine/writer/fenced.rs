@@ -12,6 +12,11 @@ use crate::cursor::store::{CheckpointTransition, DynCheckpointStore, LineageBegi
 use crate::cursor::{AttachmentFence, DebtLedger, PurgeLane, ScopeLineage};
 use crate::error::Error;
 
+async fn store_call<F: std::future::Future>(call: impl FnOnce() -> F) -> F::Output {
+    let _call = super::StoreCall::begin();
+    call().await
+}
+
 /// The store as one attachment's writer holds it: the fence its attachment
 /// claimed rides every mutation, so a write the store lands after a later
 /// claim is refused where it takes effect (see `cursor::store`'s "attachment
@@ -217,6 +222,7 @@ impl FencedStore {
                 .or_default(),
         );
         let admitted = admission.lock_owned().await;
+        let _call = super::StoreCall::begin();
         let task = tokio::spawn({
             let store = Arc::clone(&store);
             let account = account.clone();
@@ -276,7 +282,7 @@ impl FencedStore {
         account: &AccountId,
         scope: &CursorScope,
     ) -> Result<crate::ChangeRowMetadata, Error> {
-        self.store.read_change_metadata(account, scope).await
+        store_call(|| self.store.read_change_metadata(account, scope)).await
     }
 
     /// All ledger replacements pass this gate, including the second write
@@ -385,11 +391,9 @@ impl FencedStore {
                 _ => None,
             }
         };
-        let durable = self.store.get_ledger(account).await?;
+        let durable = store_call(|| self.store.get_ledger(account)).await?;
         let lineage_committed = match lineage {
-            Some((scope, id)) => self
-                .store
-                .get_scope_lineage(account, &scope)
+            Some((scope, id)) => store_call(|| self.store.get_scope_lineage(account, &scope))
                 .await?
                 .is_some_and(|lineage| lineage.id == id),
             None => true,
@@ -470,10 +474,8 @@ impl FencedStore {
             bifrost_types::Checkpoint::Change(cursor) => LedgerEffect::Change(cursor.scope.clone()),
             _ => LedgerEffect::Marks,
         };
-        let result = self
-            .store
-            .apply_transition(account, self.fence, transition)
-            .await;
+        let result =
+            store_call(|| self.store.apply_transition(account, self.fence, transition)).await;
         self.observe_ledger(result, submitted, effect)
     }
 
@@ -484,10 +486,11 @@ impl FencedStore {
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
-        let result = self
-            .store
-            .clear_account_checkpoints(account, self.fence, ledger)
-            .await;
+        let result = store_call(|| {
+            self.store
+                .clear_account_checkpoints(account, self.fence, ledger)
+        })
+        .await;
         self.observe_ledger(result, submitted, LedgerEffect::Clear)
     }
 
@@ -498,7 +501,7 @@ impl FencedStore {
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
-        let result = self.store.put_ledger(account, self.fence, ledger).await;
+        let result = store_call(|| self.store.put_ledger(account, self.fence, ledger)).await;
         self.observe_ledger(result, submitted, LedgerEffect::Marks)
     }
 
@@ -510,9 +513,11 @@ impl FencedStore {
         lanes: &[PurgeLane],
     ) -> Result<(), Error> {
         self.observe(
-            self.store
-                .invalidate_scope(account, self.fence, op, scopes, lanes)
-                .await,
+            store_call(|| {
+                self.store
+                    .invalidate_scope(account, self.fence, op, scopes, lanes)
+            })
+            .await,
         )
     }
 
@@ -524,9 +529,11 @@ impl FencedStore {
         expect: crate::RetireExpect,
     ) -> Result<bool, Error> {
         self.observe(
-            self.store
-                .retire_lane(account, self.fence, scope, lane, expect)
-                .await,
+            store_call(|| {
+                self.store
+                    .retire_lane(account, self.fence, scope, lane, expect)
+            })
+            .await,
         )
     }
 
@@ -550,15 +557,16 @@ impl FencedStore {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
         let effect = LedgerEffect::Lineage(begin.scope.clone(), begin.lineage.id);
-        let result = self
-            .store
-            .begin_scope_lineage(account, self.fence, begin, ledger)
-            .await;
+        let result = store_call(|| {
+            self.store
+                .begin_scope_lineage(account, self.fence, begin, ledger)
+        })
+        .await;
         self.observe_ledger(result, submitted, effect)
     }
 
     pub(crate) async fn get_ledger(&self, account: &AccountId) -> Result<DebtLedger, Error> {
-        let ledger = self.store.get_ledger(account).await?;
+        let ledger = store_call(|| self.store.get_ledger(account)).await?;
         let mut state = self.ledger_state();
         state.confirmed = purge_marks(&ledger);
         state.confirmed_ops = retirement_marks(&ledger);
@@ -571,7 +579,7 @@ impl FencedStore {
         account: &AccountId,
         scope: &CursorScope,
     ) -> Result<crate::ChangeLaneRead, Error> {
-        self.store.read_change_lane(account, scope).await
+        store_call(|| self.store.read_change_lane(account, scope)).await
     }
 
     pub(crate) async fn read_backfill_lane(
@@ -579,7 +587,7 @@ impl FencedStore {
         account: &AccountId,
         scope: &CursorScope,
     ) -> Result<crate::LaneRead<BackfillCheckpoint>, Error> {
-        self.store.read_backfill_lane(account, scope).await
+        store_call(|| self.store.read_backfill_lane(account, scope)).await
     }
 
     pub(crate) async fn get_scope_lineage(
@@ -587,7 +595,7 @@ impl FencedStore {
         account: &AccountId,
         scope: &CursorScope,
     ) -> Result<Option<ScopeLineage>, Error> {
-        self.store.get_scope_lineage(account, scope).await
+        store_call(|| self.store.get_scope_lineage(account, scope)).await
     }
 }
 

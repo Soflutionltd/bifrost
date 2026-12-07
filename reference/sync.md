@@ -23,6 +23,18 @@ scopes and backfill partitions for the account. It keeps the last checkpoint
 per durable lane, compares independently of lane order, and is empty before
 any checkpoint becomes durable. Its private lane identity helper lives with it.
 
+While a boundary is outstanding, an individual checkpoint store call that
+exceeds `EngineConfig::reopen_step_timeout`, or an exited writer, returns a
+retryable error. The writer tracks each store call separately, including
+calls during retirement drains. A slow overall drain can still succeed when
+its store calls keep making progress. Enterprise users can retry a pause
+whose save stalled without resuming sync or receiving a false durability
+confirmation. Pause stays in force and each failed `checkpoint_now` releases
+its own share of the checkpoint latch. The store call continues under its
+existing owner. Direct writer operations such as acknowledgements and lane
+reads still await their writer reply. Detach takes precedence, and a
+quiescent account can return its durable set even if the writer has exited.
+
 `InvalidationSink::push` is synchronous so a webhook or Pub/Sub receiver can
 inject `WatchEvent` from a non-async thread; `push_attributed` additionally
 names the `TopologyRevision` the watch was bound to, so a retired watch cannot
@@ -1091,8 +1103,7 @@ A `restart_account` dispatch holds the listener through its retry budget and
 then pauses with operator attention, which is the retry-then-error a user
 expects. What remains visible is tracked as separate defects: a committed
 reconnect whose tail stalls does not answer its caller although `Replaced` is
-published; pause and `checkpoint_now` wait for a quiescence a stalled repair
-or tail never gives; and a listener stuck long enough fills its staging and
+published; and a listener stuck long enough fills its staging and
 channel, blocking the lifecycle reader before later deletions reach their
 writer-free first retirement.
 

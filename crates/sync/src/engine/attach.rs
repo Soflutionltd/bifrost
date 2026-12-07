@@ -487,6 +487,7 @@ impl SyncEngine {
             Arc::clone(&pending_coverage),
         );
 
+        control.set_writer_step_budget(self.config.reopen_step_timeout);
         control.bind_control_events(account_control_tx);
         control.bind_retirement_store(&fenced);
         cursors.bind_retirement_control(&control);
