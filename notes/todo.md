@@ -210,15 +210,12 @@ by the yardstick, then build.
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
 - **A zoneless offset start's rule is refused wherever UTC changes its
   meaning; writing the offset as a zone would keep it.** JMAP and CalDAV
-  write a zoneless offset start in UTC and now refuse a rule not proven to
-  expand alike there (`rule_survives_rekey`), so `BYDAY=MO` from Monday
-  `00:30+01:00` cannot be saved without a zone. A fixed-offset clock on the
-  wire would carry it losslessly: a synthetic fixed-offset VTIMEZONE in CalDAV
-  (the reader must then resolve it from the resource, which `parse_vevents`
-  does not read today), `Etc/GMT-N` in JMAP for whole-hour offsets (fractional
-  offsets have no IANA zone and JSCalendarbis drops custom `timeZones`). It
-  reverses the "written in UTC" choice the keys and `UNTIL` conversion rely
-  on, so it is a design change, not a fix.
+  write a zoneless offset start in UTC and refuse a rule not proven to expand
+  alike there (`rule_survives_rekey`), so `BYDAY=MO` from Monday `00:30+01:00`
+  (a copied legacy CalDAV offset series, say) cannot be saved. Ruled: fall
+  back to a fixed-offset zone only where the UTC proof fails. In flight as a
+  chain, design and remaining links in `notes/ZONELESS-design.md` (link 1, the
+  CalDAV fixed-zone echo, landed).
 
 ### Error model and published surface
 
@@ -249,33 +246,34 @@ by the yardstick, then build.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **JMAP generic mail doors do not protect a held schedule's Email.** A
-  scheduled no-Sent-copy send keeps its Email held in Drafts
-  (`crates/jmap/src/sync/pim/held_send.rs`). The generic flag, move and
-  destroy doors (`crates/jmap/src/sync/mutation.rs`,
-  `pim/mail_mutation.rs`) act on it like any message: a `FlagOp::Set` can
-  strip the hold and add `$draft`, opening `draft_send` on a message whose
-  schedule may still be live or mid-reschedule (a duplicate needs the
-  provider to also purge that send's submission before the reschedule's
-  rival query); a destroy between a reschedule's cancel and its replacement
-  strands the schedule, as destroying a filed schedule's Sent copy already
-  does; `check_editable` does not refuse the hold keyword. The digest
-  keyword stops a copied marker from authorizing the sweep or a restore.
-  Decide whether held Emails (and filed schedules' Emails) are refused or
-  routed through cancel by those doors, and whether the `$bifrost-` keyword
-  namespace is reserved against caller flag writes. Found while building
-  the held send (spar 01a250d2).
-- **A JMAP cancel that withdrew a held schedule but failed to restore its
-  draft reports plain success.** `cancel_held`
-  (`crates/jmap/src/sync/pim/submission.rs`) returns `Ok(())` when its
-  owning cancel landed and `held_send::restore` failed, leaving the message
-  held in Drafts as a non-draft no door edits, with no signal to the user;
-  `reschedule_send` likewise drops a failed restore beside its own error.
-  The spar partner argued for a partial outcome ("stopped, draft not
-  restored"); the cancel door's `Result<(), AccountError>` has no slot for
-  one short of an error that would read as "not cancelled". Decide the
-  shape (a receipt type for cancel, or a warning channel). Found while
-  building the held send.
+- **A JMAP cancel cannot say "cancelled, draft restoration unconfirmed".**
+  The cancel door returns `Result<(), AccountError>` and, after a proven
+  withdrawal of a held schedule, returns `Ok` whatever the draft restore did,
+  because an Outlook user must never be told a landed cancel failed. When
+  the restore stays unconfirmed the message remains held in Drafts and the
+  user gets no signal. The honest shape is a cancel receipt that carries the
+  restoration state. It changes the `Account` trait and so reaches
+  `crates/sync`, which is why it is not built in the JMAP crate alone.
+- **JMAP filed schedules stay unprotected at the generic mail doors.** A
+  schedule whose Email was filed into Sent carries no hold marker, so the
+  generic flag, move and destroy doors treat it as any message. Destroying or
+  moving that Sent copy strands the schedule. Protecting it needs a way to
+  recognise a filed schedule's Email, which the hold keyword does not
+  provide; decide the mechanism and whether those doors refuse or route
+  through cancel.
+- **JMAP withdrawal has no durable intent for crash recovery.** A cancel or
+  reschedule that withdraws a held schedule and then crashes before the
+  draft restore leaves the Email held with nothing recording that a
+  withdrawal was in flight. A canceled-only recovery sweep is unsafe, since
+  a held Email named only by a canceled submission is also a reschedule
+  between its cancel and its replacement, and restoring it there opens the
+  draft doors to a duplicate. A durable withdrawal intent, written before the
+  cancel, would let recovery tell the two apart.
+- **JMAP hold digest is not bound to the native Email id.** The digest
+  keyword stops a copied marker from authorizing the destroying sweep or a
+  restore, but it is not bound to the Email's native id, so a marker copied
+  with its digest onto another message is not distinguished by identity.
+  Binding the digest to the native Email id would close that.
 - **JMAP plan derivation has no non-gating role for an unproven staging
   create beside a refused send.** `failed_submission`
   (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
@@ -466,12 +464,17 @@ by the yardstick, then build.
   floor (later of local backoff and the server deadline) would space
   resubmissions. (RETRY spar.)
 
-- **Push-ask admission loses the refusal's budget identity.**
-  `PushAskAdmission::refused_until` (`crates/sync/src/push/subscription.rs`)
-  keeps the max of account and budget deadlines, so a refusal from budget A
-  blocks a later ask that consumes budget B. Declaring the budgets a push ask
-  consumes would allow keyed admission; keep the reservation and late-refusal
-  ordering. (RETRY spar; the three throttle stores themselves were kept.)
+- **A reopen's RECREATE ask ignores the push registration's declared budget
+  keys.** `ask_replacement` (`crates/sync/src/engine/reattach/transaction.rs`)
+  uses the reservation-only `PushAsk::spawn`, and repair pacing
+  (`engine/recovery/pacing.rs`) reads the repaired scope's keys and the
+  account-wide hold, never `ThrottleWork::PushRegistration`. So a sibling's
+  Graph mailbox budget hold (for example a per-id `ErrorServerBusy` from
+  `translateExchangeIds`, which answers HTTP 200 and installs no transport
+  hold) does not stop a reopen from sending another EWS translation POST
+  that a consumer `subscribe_push` would be refused with `Held`. This
+  predates the declaration. The fix probably reads the registration keys at
+  the recreate boundary. (PUSHTHROTTLE spar lateral.)
 
 - **The observer lag warning tells a consumer to reconcile from a durable
   checkpoint an observer does not hold.** `ChangesReceiver` observer lag
@@ -652,16 +655,6 @@ by the yardstick, then build.
   replayed against a repaired or different snapshot can rewrite the series
   with the partial dates.
 
-- **The zoneless-offset-rule entry names a CalDAV reader gap that is closed.**
-  "A zoneless offset start's rule is refused wherever UTC changes its
-  meaning" (section 4) says the CalDAV reader would have to resolve a
-  synthetic fixed-offset VTIMEZONE from the resource "which `parse_vevents`
-  does not read today". CALDAVZONE gave CalDAV one zone context per resource,
-  its own VTIMEZONE read for projection, DURATION ends, recurrence dates and
-  writes, so the parenthesis is stale; the remaining CalDAV question is only
-  whether to write the synthetic definition. Reword that sentence when the
-  entry is next touched (CALDAVZONE accounting, scout neighbours).
-
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
   splits values and tombstones into separate vectors
@@ -765,49 +758,41 @@ Narrow edge cases, audits with no known defect, and design work.
   other work rather than how long a healthy discovery takes, or preparation
   moved outside the lock with a fenced publication. Not established whether
   each provider's own transport timeouts already bound these calls.
-- **Writer waits under the reopen lock that are still unbounded.** A
-  reattach's provisional inserts (`crates/sync/src/engine/reattach/transaction.rs`,
-  `insert_deadline`), rollback and commit (`reattach/guard.rs`) are bounded by
-  the close budget, but every other writer wait under the same lock is not, so
-  a stalled checkpoint store still holds the reopen listener, detach's lock
-  wait and `restart_account`. (1) `run_establish`'s requests
-  (`crates/sync/src/engine/establish.rs`: the claiming read and its verdict
-  flush, lineage load and begin, `ReattachConfirm`, `persist_established_at`,
-  restart resets), shared with every scoped repair and the discovery
-  revalidation. (2) The scoped repairs' own requests
-  (`engine/recovery/scoped.rs`: `establish_if_absent`'s read and restart reset,
-  quarantine's `Disable`), schema recovery's account reset
-  (`engine/recovery/schema.rs`), and `handle_deletion`'s two-lane reset
-  (`engine/supervisor.rs`). (3) The post-cutover vanished-scope
-  `reset_scope_for_disable` loop (`reattach/transaction.rs`). A timeout on the
-  reply is not enough: an enqueued request runs whether or not its caller still
-  waits, so each mutating request needs a contract for landing after its caller
-  gave up, and moving the wait into a task that keeps the lock only hides the
-  stall. For `Disable` that contract must protect a newer incarnation of the
-  scope through the whole writer operation, not only at dequeue: it forgets the
-  scope's durable backfill lanes, runs two publication invalidation passes, and
-  can turn a recorded backfill loss into an owed backfill purge
-  (`engine/writer/reset.rs`), none of which FIFO orders against a successor, so
-  bounding it needs a conditional cleanup fenced to the retired state. The
-  contracts live in `engine/writer/`.
-- **Push registration work declares no throttle keys.** `ThrottleWork`
-  (`crates/types/src/error/recovery.rs`) has no push-subscribe variant, so
-  `SyncEngine::subscribe_push` honours only the account-wide hold and the
-  account-wide or budget holds its own account id's push refusals named
-  (`PushAskAdmission`, `crates/sync/src/push/subscription.rs`). A budget a
-  sibling account recorded that a push registration also consumes (Graph's
-  EWS push uses the Graph budget for id translation on primary-mailbox
-  scopes; webhook create and renew are unmetered) is not consulted. The fix
-  is a `ThrottleWork` variant for push registration, declared per provider,
-  read through `declared_keys` at admission. Scope keys are the wrong
-  substitute: they describe polling and would refuse a webhook on a
-  mailbox-budget hold it never consumes.
-- **`HealAccount`'s `bad_boundary_batches` and `live_checkpoint_batch` knobs
-  are now set by no test.** `crates/sync/tests/common/recovery.rs`: the two
-  external tests that enabled them moved in-crate
-  (`crates/sync/src/multiplexer/drive_tests.rs`) when the public
-  `drive_changes_stream` was removed, so every constructor passes `None` /
-  `false`. Delete the knobs and their stream arms. (NARROW lateral.)
+- **A stalled checkpoint store, through writer waits under the reopen lock,
+  holds work that needs no writer.** Per-request reply timeouts were refused
+  (the reasons are at `run_establish` in `crates/sync/src/engine/establish.rs`
+  and in `reference/sync.md` on writer waits under the lock; detach is already
+  bounded without them). What the inline waits still hold: (a)
+  `subscribe_push` / `unsubscribe_push` (`engine/mod.rs`), which take the lock
+  unbounded and make no writer request; (b) writer-free lifecycle work queued
+  behind the listener's current dispatch, such as a registered retirement's
+  local `handle_deletion` work (`engine/supervisor.rs`); (c) past a cutover,
+  the old account's push drain and close, which wait behind
+  `activate_topology` and the vanished-scope `reset_scope_for_disable` loop
+  (`reattach/transaction.rs`). Releasing the mutex while the dispatch still
+  waits inline frees only (a); (b) needs the dispatch to end or suspend with a
+  safe hand-off. Direction from the spar: pre-cutover work that waits off the
+  lock carries an attempt identity and revalidates incarnation, scope epochs
+  and subscription state before publication; post-cutover obligations transfer
+  to the writer while the old account retires independently, with the retired
+  scope's identity carried through `Disable`'s lane forget, both invalidation
+  passes and `carry_backfill_loss` (`engine/writer/reset.rs`) so it cannot act
+  on a successor. A bounded lock wait in the push controls alone is a valid
+  smaller step if it distinguishes a timeout before the lock from one after
+  provider deletes began.
+- **A Graph shared route's concurrency key moves when a reopen reads a new
+  primary address.** `GraphClient::mailbox_identity`
+  (`crates/graph/src/client.rs`) resolves a `/users/{key}` route whose key
+  matches the primary address to the primary's concurrency limit, reading the
+  address slot `open` rewrites. If a reopen reads a renamed `mail` while the
+  route still names the old address, permits already held on the primary
+  semaphore stay there and the route's next request claims a separate one, so
+  one mailbox can see a fifth concurrent request; two `batch_owner` snapshots
+  of the same route either side of the reopen can also share a budget with
+  different concurrency keys, and the partitioner keeps the first claim. The
+  budget no longer moves (it is the routing key), only the claim does.
+  Pre-existing; the fix needs a decision on who owns a semaphore across a
+  reopen. (GRAPHBUDGET spar lateral.)
 
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
@@ -823,23 +808,18 @@ Narrow edge cases, audits with no known defect, and design work.
   retires its webhook rows and EWS ids (`reference/graph.md`, "`close()`
   certifies push cleanup"). Whether the sentence is meant generically needs
   rewording at the sync side. Found by the GRAPHEWS scout.
-- **`scheduled_sends_list` is served by JMAP only.** The door exists on
-  `Account` (default `Unsupported(ScheduledSendsList)`, no capability flag)
-  and JMAP walks every Submission owner (`reference/jmap.md`). Still to do:
-  Graph (the Outbox's deferred-send messages, once its handle is a confirmed
-  queue identity, see the Graph scheduled-send entry), IMAP (no listing for
-  FUTURERELEASE; refusal is correct) and Gmail (no scheduled send); and a
-  `SyncEngine` passthrough in `crates/sync/src/engine/passthrough.rs`, which
-  forwards no new trait method automatically. The passthrough must land with
-  a ledger vocabulary bump: `AccountOperation::ScheduledSendsList` took
-  ledger tag 83 without advancing `wire::ledger::VOCABULARY_VERSION` (19) or
-  gating its decode, because the bump forces the sync ledger version
-  (compile-time assert in crates/sync). No engine path records the operation
-  today, so the tag cannot reach a stored ledger yet. The graph, google and imap
-  capability contract tests still assert `scheduled_send` gates cancel and
-  reschedule; that holds for their implementations but is no longer the
-  shared contract (`PimMethodSupport::scheduled_send` doc), so their comments
-  want rewording.
+- **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
+  is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
+  IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
+  queue they can list). Graph still inherits the refusal: listing the
+  Outbox's deferred-send messages waits on its handle being a confirmed queue
+  identity (see the Graph scheduled-send entry, owner-deferred). Two stale
+  texts remain in files owned elsewhere when this was narrowed:
+  `crates/graph/src/account/capability_contract_tests.rs` still says
+  "`scheduled_send` gates two primitives outright" (reword as google, imap,
+  caldav and carddav were: it gates only `SendRequest::scheduled`), and
+  `reference/jmap.md` still says "`SyncEngine` has no passthrough for it
+  yet".
 - **bifrost-sync: a payload-level schema refusal is met only after
   establishment.** Attach preflight checks the outer cursor envelope alone
   (`engine_errors::classify_envelope`), so a provider's
