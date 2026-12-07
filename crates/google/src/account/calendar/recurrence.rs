@@ -25,7 +25,10 @@
 //! of any other name or one that does not tokenise, and an RDATE/EXDATE
 //! parameter other than one single-valued `TZID` and one `VALUE`. A Google recurrence patch
 //! replaces the whole array, so the update path refuses one over a lossy
-//! server state rather than delete what the projection could not show.
+//! server state rather than delete what the projection could not show. A loss
+//! that leaves the shown schedule unequal to the series' also marks the read
+//! [`Recurrence::incomplete`], so a copy of it is refused as update input
+//! (create does not read the flag yet, on any provider).
 
 use bifrost_types::calendar::recurrence_dates::{
     self as rules, DateProperty, DateValueType, DateWriteRefusal, LineZone,
@@ -41,8 +44,12 @@ pub(super) struct Recurrence {
     pub(super) exdate: Vec<OccurrenceKey>,
     /// Some line was not carried whole (see the module doc).
     pub(super) lossy: bool,
-    /// A date value was dropped, or two keys name one instant: the shared
-    /// `EventRecurrence::incomplete`.
+    /// The shown schedule may not be the series': a date value was dropped,
+    /// two keys name one instant, a date line's `TZID` or `VALUE` is
+    /// ambiguous, or a second RRULE, an EXRULE or a line of another name (or
+    /// one that does not tokenise) was left out. The shared
+    /// `EventRecurrence::incomplete`. A loss that leaves the schedule intact
+    /// (an extension parameter, a parameter on the RRULE) is only `lossy`.
     pub(super) incomplete: bool,
 }
 
@@ -67,11 +74,22 @@ pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence
             continue;
         };
         let property = if name.eq_ignore_ascii_case("RRULE") {
-            if out.rrule.is_some() || !params.is_empty() {
+            if out.rrule.is_some() {
                 // RFC 5545 deprecates several RRULEs and leaves the set they
                 // make undefined, but other clients still write them; the
                 // shared model holds one, so the projection shows the first.
-                // A parameter on the rule is not carried either.
+                // The shown schedule is then not the series', so the read is
+                // incomplete: a copy of it written onto another series (or
+                // onto this one after a repair) would replace a schedule with
+                // one rule of it, and an Outlook user would see meetings
+                // vanish. The input refusal reads this flag.
+                out.lossy = true;
+                out.incomplete = true;
+            }
+            if !params.is_empty() {
+                // A parameter on the rule is not carried, but RRULE has no
+                // schedule-defining parameter (its parts follow the colon), so
+                // the shown rule is still the schedule: lossy, not incomplete.
                 out.lossy = true;
             }
             if out.rrule.is_none() {
@@ -84,16 +102,30 @@ pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence
             DateProperty::Exdate
         } else {
             // EXRULE (which Google documents) or anything else the shared
-            // model has no field for.
+            // model has no field for. An EXRULE removes occurrences and an
+            // unknown line's meaning is unknown, so the shown schedule may
+            // not be the series': incomplete, as for a second RRULE.
             out.lossy = true;
+            out.incomplete = true;
             continue;
         };
-        if !has_only_date_params(&params) {
-            tracing::warn!(
-                line,
-                "Google recurrence line carries a parameter a replacement would not write back"
-            );
-            out.lossy = true;
+        match date_params(&params) {
+            DateParams::Carried => {}
+            DateParams::Extra => {
+                tracing::warn!(
+                    line,
+                    "Google recurrence line carries a parameter a replacement would not write back"
+                );
+                out.lossy = true;
+            }
+            DateParams::Ambiguous => {
+                tracing::warn!(
+                    line,
+                    "Google recurrence line repeats TZID or VALUE or lists several; which one its values are under is ambiguous"
+                );
+                out.lossy = true;
+                out.incomplete = true;
+            }
         }
         let mut read = Vec::new();
         if !read_line(&params, values, property, series, &mut read) {
@@ -120,26 +152,45 @@ pub(super) fn read(lines: Option<&[String]>, series: &SeriesClock) -> Recurrence
     out
 }
 
-/// Whether a date line's parameters are at most one `TZID` and one `VALUE`,
-/// each single-valued: the only ones the shared writer emits. Anything else
-/// (an `X-` parameter, a repeated `TZID`, `VALUE=DATE-TIME,DATE-TIME`) the
-/// values still read past, but a replacement would rewrite the line without
-/// it, so the line is not carried whole. `param` alone would pass over a
-/// repeat silently. The same rule as CalDAV's.
-fn has_only_date_params(params: &[(&str, &str)]) -> bool {
+/// How a date line's parameters stand against the shared writer, which emits
+/// at most one `TZID` and one `VALUE`, each single-valued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateParams {
+    /// Only what the writer emits.
+    Carried,
+    /// Any other parameter (`X-ORIGIN=sync`). Google documents no parameter
+    /// beyond `TZID` and `VALUE` that changes what a date line means, so the
+    /// values are taken to mean what they say and a copy reproduces the
+    /// schedule; but a replacement would rewrite the line without it, so
+    /// the line is not carried whole.
+    Extra,
+    /// A repeated or multi-valued `TZID` or `VALUE`. For a repeat `param`
+    /// reads the first, and a reader taking another would put the values on
+    /// another clock or type; a comma list is passed whole and names no one
+    /// zone or type. Either way the dates read are not known to be the
+    /// series' own.
+    Ambiguous,
+}
+
+/// Classifies a date line's parameters. The carried-whole rule is CalDAV's.
+fn date_params(params: &[(&str, &str)]) -> DateParams {
     let mut tzid = false;
     let mut value = false;
-    params.iter().all(|(name, text)| {
+    let mut out = DateParams::Carried;
+    for (name, text) in params {
         let slot = if name.eq_ignore_ascii_case("TZID") {
             &mut tzid
         } else if name.eq_ignore_ascii_case("VALUE") {
             &mut value
         } else {
-            return false;
+            out = DateParams::Extra;
+            continue;
         };
-        let first = !std::mem::replace(slot, true);
-        first && !text.contains(',')
-    })
+        if std::mem::replace(slot, true) || text.contains(',') {
+            return DateParams::Ambiguous;
+        }
+    }
+    out
 }
 
 /// Pushes the line's values; false when any of them was dropped.
@@ -463,6 +514,23 @@ mod tests {
         assert!(read(Some(&lines(&["RRULE;X-FOO=1:FREQ=DAILY"]))).lossy);
     }
 
+    /// A line left out that changes the schedule marks the read incomplete,
+    /// so a copy is refused as input; a parameter on the rule does not.
+    #[test]
+    fn a_left_out_schedule_line_marks_it_incomplete() {
+        for extra in [
+            "RRULE:FREQ=MONTHLY",
+            "EXRULE:FREQ=WEEKLY;BYDAY=FR",
+            "X-SOMETHING:FREQ=DAILY",
+        ] {
+            let read = read(Some(&lines(&["RRULE:FREQ=WEEKLY", extra])));
+            assert!(read.incomplete, "{extra:?}");
+        }
+        let param = read(Some(&lines(&["RRULE;X-FOO=1:FREQ=DAILY"])));
+        assert!(param.lossy);
+        assert!(!param.incomplete);
+    }
+
     /// A date line's values read past a parameter the writer would not emit
     /// back, but the line is then not carried whole.
     #[test]
@@ -477,7 +545,18 @@ mod tests {
             assert!(read.lossy, "{line:?}");
             // The values themselves still read.
             assert_eq!(read.exdate.len() + read.rdate.len(), 1, "{line:?}");
+            // An extension parameter leaves the values meaning what they
+            // say; a repeated TZID or VALUE leaves which clock or type they
+            // are on open.
+            let ambiguous = !line.contains("X-");
+            assert_eq!(read.incomplete, ambiguous, "{line:?}");
         }
+        // A UTC value reads under any zone, so only the classifier marks it.
+        let listed = read(Some(&lines(&[
+            "EXDATE;TZID=\"Europe/Oslo,UTC\":20260330T090000Z",
+        ])));
+        assert_eq!(listed.exdate.len(), 1);
+        assert!(listed.incomplete);
         // A multi-valued VALUE is no value type at all, so that line's
         // values are dropped as well.
         assert!(

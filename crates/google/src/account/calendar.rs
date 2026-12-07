@@ -485,11 +485,12 @@ pub(crate) fn update(
 }
 
 /// A recurrence write marked `incomplete` is refused `Unsupported` before any
-/// I/O. Its RDATE and EXDATE lists are what a read could carry, not what the
-/// series holds, and a replacement writes the whole `recurrence[]` array from
-/// them: replayed onto the series after its dates were repaired, or onto
-/// another series, it would delete the dates the read lost, and an Outlook
-/// user would see cancelled meetings come back. The snapshot guard in
+/// I/O. Its rule and RDATE and EXDATE lists are what a read could carry, not
+/// what the series holds (a lost date, or a second RRULE or EXRULE the shared
+/// model cannot show), and a replacement writes the whole `recurrence[]` array
+/// from them: replayed onto the series after it was repaired, or onto another
+/// series, it would delete what the read lost, and an Outlook user would see
+/// cancelled meetings come back or meetings vanish. The snapshot guard in
 /// `write_snapshot` cannot see this, since the snapshot it reads may be
 /// complete. A caller changing the schedule sends a recurrence it built,
 /// which is not marked incomplete. A copied read with no rule and no dates is
@@ -503,7 +504,7 @@ fn refuse_partial_recurrence(patch: &EventPatch) -> Result<(), AccountError> {
         return Err(error::into_account_error(
             crate::error::Error::unsupported_with(
                 operation,
-                "Google event recurrence was copied from an incomplete read; replacing the series from it would drop the dates the read lost",
+                "Google event recurrence was copied from an incomplete read; replacing the series from it would drop what the read lost",
             ),
             GmailErrorContext::calendar_collection(operation),
         ));

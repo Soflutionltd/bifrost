@@ -776,6 +776,18 @@ names / emails / phones / metadata), stamping each card
 name (`otherContacts/*` -> auto-collected). The discriminator lets the
 consumer route the two corpora to distinct local stores without matching
 on the provider.
+`contact_update` returns the contact's id afterwards in `ContactUpdated`.
+People documents that an edit linking a contact to a profile (a verified
+email or phone) can change its `resourceName`, so the `updateContact` answer's
+name is the reported id and the target of a following photo leg. An answer
+without a usable name is an unidentified success (`UpdatedWithoutIdentity`,
+with the `Protocol(MissingField)` leaf); if a photo was still to send, it is
+not sent to a guessed name, and the error carries a partial-commit record of
+the committed fields leg (`Blocking`, targets incomplete). A photo failure
+after a fields leg that renamed the contact records that leg `Blocking`
+against the new name, since the original request addresses the old one. A
+photo-only update returns the input id. Address-book moves are refused, so
+nothing else changes the id.
 `contact_create` reads the successful response's `resourceName`; an absent or
 empty value is an acknowledged success without an id (`Created` with a
 `CreatedWithoutIdentity` warning carrying the `Protocol(MissingField)` leaf with
@@ -2462,6 +2474,16 @@ its payload or property, a malformed or empty value, and a value that must be
 converted through a TZID the bundled tzdb cannot resolve are dropped with a
 warning and mark the recurrence `incomplete`; a floating guess could name a
 different meeting. The RRULE is matched case-insensitively; the first is kept.
+A second RRULE, an EXRULE, a line of any other name or one that does not
+tokenise, and an RDATE/EXDATE line with a repeated or multi-valued `TZID` or
+`VALUE` (a repeat is read under the first, a list names no one zone or type)
+also mark the recurrence `incomplete`: the shown schedule may not be the
+series', and a copy written over another series would make an Outlook user's
+meetings vanish or come back. A loss that leaves the schedule intact marks it
+only as not carried whole, below: a parameter on the RRULE (its rule parts
+follow the colon) and any other date-line parameter (`X-`), since Google
+documents no parameter beyond `TZID` and `VALUE` that changes what a date
+line means. `EventCreate` does not read the flag (on any provider).
 The writer emits each key with `TZID=` the start's `timeZone` (in UTC, `Z`,
 when the start names none, rekeyed from the start's own offset),
 `;VALUE=DATE:` for a date and `RDATE;VALUE=PERIOD:` for a period, and refuses
@@ -2478,9 +2500,9 @@ any other name or one that does not tokenise. An Outlook-style user who only
 changed the repeat rule must not see a cancelled meeting come back; scalar
 edits stay available. That check sees only the snapshot, so a recurrence write
 whose input is marked `incomplete` (copied from a read that lost dates or
-aliased keys) is refused `Unsupported` before any request: replayed after the
-series was repaired, or onto another series, it would rewrite the array
-without the dates the read lost. A caller changing the schedule sends a
+lines, or aliased keys) is refused `Unsupported` before any request: replayed
+after the series was repaired, or onto another series, it would rewrite the
+array without what the read lost. A caller changing the schedule sends a
 recurrence it built. A rule or a clear on a snapshot that names a series
 (`recurringEventId` or `originalStartTime`) is `Unsupported` too, checked
 before the move and on its destination: the schedule belongs to the series,
