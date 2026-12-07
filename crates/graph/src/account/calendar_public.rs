@@ -772,17 +772,26 @@ fn mailbox(node: &Node) -> Option<(String, Option<String>)> {
     }
     Some((m.value("EmailAddress")?, m.value("Name")))
 }
-fn recurrence_rule(node: &Node) -> Result<Option<RuleProjection>, ews::EwsError> {
+/// The series an EWS `Recurrence` describes, read the way the REST lane reads
+/// Graph's `patternedRecurrence`: a part that cannot be read is left out and
+/// the recurrence marked `incomplete`, never a failed row. An Outlook user
+/// expects a meeting the server holds as recurring on the calendar, as a
+/// series, however oddly the server spells it. A pattern element this crate
+/// does not know (or none at all), and a master that omits its `Recurrence`,
+/// read as a series with no rule; a missing or unknown range element leaves
+/// the end unknown and the rule inexact.
+fn recurrence_rule(node: &Node) -> Result<Option<SeriesProjection>, ews::EwsError> {
     let Some(rule) = node.child("Recurrence") else {
         if node.value("CalendarItemType").as_deref() == Some("RecurringMaster") {
-            return Err(malformed("recurring master omitted Recurrence"));
+            tracing::warn!("EWS recurring master omitted Recurrence; delivered with no rule");
+            return Ok(Some(SeriesProjection::Unreadable));
         }
         return Ok(None);
     };
-    let pattern = rule
-        .children
-        .first()
-        .ok_or_else(|| malformed("empty recurrence"))?;
+    let Some(pattern) = rule.children.first() else {
+        tracing::warn!("EWS Recurrence is empty; delivered with no rule");
+        return Ok(Some(SeriesProjection::Unreadable));
+    };
     let kind = match pattern.name.as_str() {
         "DailyRecurrence" => "daily",
         "WeeklyRecurrence" => "weekly",
@@ -790,7 +799,13 @@ fn recurrence_rule(node: &Node) -> Result<Option<RuleProjection>, ews::EwsError>
         "RelativeMonthlyRecurrence" => "relativeMonthly",
         "AbsoluteYearlyRecurrence" => "absoluteYearly",
         "RelativeYearlyRecurrence" => "relativeYearly",
-        _ => return Err(malformed("unknown calendar recurrence pattern")),
+        other => {
+            tracing::warn!(
+                pattern = other,
+                "unknown EWS recurrence pattern; delivered with no rule"
+            );
+            return Ok(Some(SeriesProjection::Unreadable));
+        }
     };
     let days = pattern.value("DaysOfWeek").map(|days| {
         days.split_whitespace()
@@ -830,16 +845,15 @@ fn recurrence_rule(node: &Node) -> Result<Option<RuleProjection>, ews::EwsError>
         .position(|name| *name == month)
         .map(|n| n + 1)
     });
-    let range = rule
-        .children
-        .get(1)
-        .ok_or_else(|| malformed("recurrence missing range"))?;
-    let range_kind = match range.name.as_str() {
-        "NoEndRecurrence" => "noEnd",
-        "NumberedRecurrence" => "numbered",
-        "EndDateRecurrence" => "endDate",
-        _ => return Err(malformed("unknown recurrence range")),
-    };
+    let range = rule.children.get(1);
+    // An unknown range element is sent as a range with no kind, which the
+    // projection reads as an unknown end, like a missing range.
+    let range_kind = range.and_then(|range| match range.name.as_str() {
+        "NoEndRecurrence" => Some("noEnd"),
+        "NumberedRecurrence" => Some("numbered"),
+        "EndDateRecurrence" => Some("endDate"),
+        _ => None,
+    });
     let number = |node: &Node, field: &str| node.value(field).and_then(|n| n.parse::<u32>().ok());
     // EWS yearly patterns have no Interval element: they recur every year.
     // Elsewhere a missing or unreadable interval stays absent, and the
@@ -853,11 +867,9 @@ fn recurrence_rule(node: &Node) -> Result<Option<RuleProjection>, ews::EwsError>
             "dayOfMonth": number(pattern,"DayOfMonth"), "daysOfWeek": days,
             "firstDayOfWeek": pattern.value("FirstDayOfWeek").map(|d|d.to_ascii_lowercase()),
             "index": pattern.value("DayOfWeekIndex").map(|d|d.to_ascii_lowercase()) },
-        "range": { "type": range_kind, "startDate": range.value("StartDate"), "endDate": range.value("EndDate"), "numberOfOccurrences": number(range,"NumberOfOccurrences") }
+        "range": range.map(|range| json!({ "type": range_kind, "startDate": range.value("StartDate"), "endDate": range.value("EndDate"), "numberOfOccurrences": number(range,"NumberOfOccurrences") }))
     })).map_err(|_|malformed("invalid calendar recurrence"))?;
-    project_graph_rule(&wire)
-        .map(Some)
-        .ok_or_else(|| malformed("unrepresentable calendar recurrence"))
+    Ok(Some(project_graph_rule(&wire)))
 }
 
 fn project(
@@ -1011,12 +1023,15 @@ fn project(
         recurrence: EventRecurrence {
             rrule: projection
                 .as_ref()
-                .map(|projection| projection.rule.clone()),
+                .and_then(SeriesProjection::rule)
+                .map(str::to_string),
             // An occurrence whose original slot has no key lost its link to
             // the series; a rule that could not name the stored series
-            // exactly is partial too.
+            // exactly, or a series with no readable rule, is partial too.
             incomplete: (is_instance(node) && recurrence_id.is_none())
-                || projection.is_some_and(|projection| !projection.exact),
+                || projection
+                    .as_ref()
+                    .is_some_and(SeriesProjection::incomplete),
             recurrence_id,
             ..Default::default()
         },
@@ -1555,6 +1570,66 @@ mod tests {
         );
         // A master is not an instance: no lookup for its own master.
         assert_eq!(script.requests().len(), 1);
+    }
+
+    /// A master whose recurrence cannot be read in full is delivered as an
+    /// incomplete series, never a failed row: an unknown or missing pattern
+    /// with no rule, an unknown or missing range with the pattern's rule.
+    #[tokio::test]
+    async fn unreadable_master_recurrence_is_delivered_incomplete() {
+        let daily = "<t:DailyRecurrence><t:Interval>1</t:Interval></t:DailyRecurrence>";
+        let no_end = "<t:NoEndRecurrence><t:StartDate>2026-10-20</t:StartDate></t:NoEndRecurrence>";
+        let cases = [
+            (None, None),
+            (Some(String::new()), None),
+            (
+                Some(format!(
+                    "<t:DailyRegeneration><t:Interval>1</t:Interval></t:DailyRegeneration>{no_end}"
+                )),
+                None,
+            ),
+            (Some(daily.to_string()), Some("FREQ=DAILY")),
+            (
+                Some(format!(
+                    "{daily}<t:LunarRecurrence><t:StartDate>2026-10-20</t:StartDate></t:LunarRecurrence>"
+                )),
+                Some("FREQ=DAILY"),
+            ),
+            (
+                Some(format!(
+                    "{daily}<t:NumberedRecurrence><t:StartDate>2026-10-20</t:StartDate><t:NumberOfOccurrences>many</t:NumberOfOccurrences></t:NumberedRecurrence>"
+                )),
+                Some("FREQ=DAILY"),
+            ),
+        ];
+        for (recurrence, rule) in cases {
+            let mut master = item("m", "RecurringMaster");
+            if let Some(recurrence) = &recurrence {
+                master = master.replace(
+                    "<t:Subject>",
+                    &format!("<t:Recurrence>{recurrence}</t:Recurrence><t:Subject>"),
+                );
+            }
+            let (_, a) = account(vec![get_soap(&master)]);
+            seed(&a, "cal", "IPF.Appointment", true).await;
+            let event = super::super::get(a, foreign::public_event("cal", "m"))
+                .await
+                .unwrap();
+            assert_eq!(event.recurrence.rrule.as_deref(), rule, "{recurrence:?}");
+            assert!(event.recurrence.incomplete, "{recurrence:?}");
+        }
+        // The readable series stays complete.
+        let master = item("m", "RecurringMaster").replace(
+            "<t:Subject>",
+            &format!("<t:Recurrence>{daily}{no_end}</t:Recurrence><t:Subject>"),
+        );
+        let (_, a) = account(vec![get_soap(&master)]);
+        seed(&a, "cal", "IPF.Appointment", true).await;
+        let event = super::super::get(a, foreign::public_event("cal", "m"))
+            .await
+            .unwrap();
+        assert_eq!(event.recurrence.rrule.as_deref(), Some("FREQ=DAILY"));
+        assert!(!event.recurrence.incomplete);
     }
 
     #[tokio::test]

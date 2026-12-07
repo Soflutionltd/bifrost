@@ -156,7 +156,19 @@ change kind through an instant sampled before its first request: the
 incremental poll completed, the deletion scan ran as that same one-response
 read (a folder that does not fit falls back to the paged walk and certifies
 nothing), every listed mail row carried a ChangeKey, and every deletion probe
-decided. It also needs a continuous cursor (`PublicFolderCursor::continuous`).
+decided. A tracked item the scan did not list is point-read twice: a
+class-only read that is valid for any item type, then, if the answer is mail,
+a flag read-back. An item that is still mail counts as decided only when
+that read-back carried a ChangeKey and complete flags: the same evidence a
+listed row gives. The probe compares them against the baseline and emits
+`Updated` on a difference. The ChangeKey alone is not enough, because EWS is
+not proven to move it on per-user read state in a public folder. A kept item
+without that evidence emits nothing, keeps its prior observations, and stops
+the cycle certifying. An Outlook user must not be told they are up to date
+while holding a version older than the frontier. A property refusal of the
+read-back (`ErrorInvalidPropertyRequest`, when the item changed class between
+the two reads) leaves the probe undecided. It also needs a continuous cursor
+(`PublicFolderCursor::continuous`).
 A repair sets that flag; its single response must also carry a ChangeKey on
 every mail row, or the repair is refused like a paged one and the demand stays
 owed. Degrading over the cap clears it until the next repair, and so
@@ -572,8 +584,17 @@ review-only rounds and immediately caught four defects, and the marginal gain
 Calendar/contact primitives live in `calendar.rs` and `contacts.rs`. Graph
 calendar `color` is a provider token (not projected); reads request `Prefer:
 outlook.timezone="UTC"`. Inbound, Graph's daily/weekly/monthly/yearly
-patterns map to an RRULE and an unrecognised inbound pattern shape is omitted.
-Every field is read the way Graph holds it, by one set of readers that the
+patterns map to an RRULE. A present recurrence whose pattern, or pattern kind,
+is absent or unrecognised has nothing to write even a frequency from: it is
+delivered with no rule and its recurrence marked `incomplete`, still a series
+and not a one-off. A rule requested over such a stored series on a startless
+patch sets the pattern, so it is compiled as a full replacement, its end
+included; refusing it would leave the user no way to re-set the schedule
+without moving the start. The EWS public-folder lane reads the same way: an
+unknown or missing pattern element, an empty `Recurrence` and a
+`RecurringMaster` that omits its `Recurrence` deliver the row with no rule
+and `incomplete`, and a missing or unknown range element is an unknown end,
+never a failed row. Every field is read the way Graph holds it, by one set of readers that the
 write path's admission check shares: weekday, `index` and `firstDayOfWeek`
 names in any case (Graph's own examples capitalise weekdays), an absent
 relative `index` as Graph's documented default `first` (`BYSETPOS=1`), an

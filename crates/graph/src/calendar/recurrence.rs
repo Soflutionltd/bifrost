@@ -21,9 +21,52 @@ pub(crate) struct RuleProjection {
     pub(crate) exact: bool,
 }
 
+/// What a consumer reads for a Graph `patternedRecurrence` that is present:
+/// always a recurring series, with a rule when its pattern kind could be
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SeriesProjection {
+    /// The pattern kind was read: the rule, exact or not.
+    Rule(RuleProjection),
+    /// The pattern, or its kind, is absent or unrecognised, so no RRULE can
+    /// name even the frequency. The event is still a series: it is delivered
+    /// with no rule and its recurrence marked `incomplete`, never as a
+    /// one-off, since an Outlook user expects a meeting Graph holds as
+    /// recurring to stay recurring however oddly it is spelled.
+    Unreadable,
+}
+
+impl SeriesProjection {
+    /// The rule, when the pattern kind was read.
+    pub(crate) fn into_rule(self) -> Option<RuleProjection> {
+        match self {
+            Self::Rule(projection) => Some(projection),
+            Self::Unreadable => None,
+        }
+    }
+
+    /// The RRULE text a consumer reads, if any.
+    pub(crate) fn rule(&self) -> Option<&str> {
+        match self {
+            Self::Rule(projection) => Some(&projection.rule),
+            Self::Unreadable => None,
+        }
+    }
+
+    /// Whether the delivered recurrence is partial: an inexact rule or none.
+    pub(crate) fn incomplete(&self) -> bool {
+        match self {
+            Self::Rule(projection) => !projection.exact,
+            Self::Unreadable => true,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
-    project_graph_rule(recurrence).map(|projection| projection.rule)
+    project_graph_rule(recurrence)
+        .into_rule()
+        .map(|projection| projection.rule)
 }
 
 /// Graph's pattern as an RRULE. Every field is read through the same readers
@@ -35,9 +78,14 @@ pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
 /// takes from DTSTART, and the projection is marked inexact; the caller flags
 /// the event's recurrence `incomplete`. An Outlook user expects a recurring
 /// meeting Graph returned oddly to still show as recurring, so an unreadable
-/// field never turns the series into a one-off. `None` only for an absent or
-/// unrecognised pattern kind.
-pub(crate) fn project_graph_rule(recurrence: &GraphRecurrence) -> Option<RuleProjection> {
+/// field never turns the series into a one-off. An absent or unrecognised
+/// pattern kind leaves nothing to write a rule from, and reads as
+/// [`SeriesProjection::Unreadable`] for the same reason.
+pub(crate) fn project_graph_rule(recurrence: &GraphRecurrence) -> SeriesProjection {
+    project_known_kind(recurrence).map_or(SeriesProjection::Unreadable, SeriesProjection::Rule)
+}
+
+fn project_known_kind(recurrence: &GraphRecurrence) -> Option<RuleProjection> {
     let pattern = recurrence.pattern.as_ref()?;
     let mut parts = Vec::new();
     let mut exact = true;
@@ -658,7 +706,12 @@ pub(crate) fn match_stored_rule(
         }
         Some(out)
     }
-    let Some(projection) = project_graph_rule(stored) else {
+    // A stored pattern whose kind cannot be read was shown with no rule, so
+    // any rule requested over it spells parts the shown rule left out: the
+    // caller is setting the pattern, and it is compiled as a replacement,
+    // its end included. Refusing would leave an Outlook user no way to
+    // re-set such a series' schedule without also moving its start.
+    let Some(projection) = project_graph_rule(stored).into_rule() else {
         return Ok(StoredRuleMatch::Replace);
     };
     // Comparison normalizes part values. Validate the original text first
@@ -1991,7 +2044,7 @@ mod tests {
             zone_name: Some("Europe/Oslo".to_string()),
             clocks: vec![civil::time(10, 0, 0, 0)],
         };
-        let shown = project_graph_rule(&stored).expect("weekly");
+        let shown = project_graph_rule(&stored).into_rule().expect("weekly");
         assert!(!shown.exact);
         assert_eq!(shown.rule, "FREQ=WEEKLY;UNTIL=20260429");
         let check = |rule: &str, anchor: Option<&RecurrenceAnchor>, stored: &GraphRecurrence| {
@@ -2089,7 +2142,9 @@ mod tests {
             pattern.first_day_of_week = Some("someday".to_string());
         }
         assert_eq!(
-            project_graph_rule(&unread_week_start).map(|projection| projection.rule),
+            project_graph_rule(&unread_week_start)
+                .into_rule()
+                .map(|projection| projection.rule),
             Some("FREQ=WEEKLY;INTERVAL=2;UNTIL=20260429".to_string())
         );
         assert_eq!(
@@ -2152,7 +2207,9 @@ mod tests {
         };
         let numbered = stored("numbered", Some("0001-01-01"), Some(10));
         assert_eq!(
-            project_graph_rule(&numbered).map(|projection| projection.rule),
+            project_graph_rule(&numbered)
+                .into_rule()
+                .map(|projection| projection.rule),
             Some("FREQ=WEEKLY;COUNT=10".to_string())
         );
         for (rule, expected) in [
@@ -2212,6 +2269,30 @@ mod tests {
     /// A field that cannot be read is left out, the rule stays a valid RRULE
     /// (no lone BYSETPOS, no out-of-range number, no BYMONTHDAY without its
     /// yearly month), and the projection is inexact.
+    /// An absent pattern, an absent kind and an unknown kind leave no rule,
+    /// and the series reads as such rather than as a one-off; a rule
+    /// requested over it sets the pattern, a replacement.
+    #[test]
+    fn unreadable_pattern_kind_projects_no_rule_and_is_replaced() {
+        for recurrence in [
+            serde_json::json!({ "range": { "type": "noEnd", "startDate": "2026-03-23" } }),
+            serde_json::json!({ "pattern": { "interval": 1 },
+                "range": { "type": "noEnd", "startDate": "2026-03-23" } }),
+            serde_json::json!({ "pattern": { "type": "fortnightlyLunar", "interval": 1 },
+                "range": { "type": "endDate", "startDate": "2026-03-23", "endDate": "2026-08-31" } }),
+        ] {
+            let stored: GraphRecurrence = serde_json::from_value(recurrence).unwrap();
+            let projection = project_graph_rule(&stored);
+            assert_eq!(projection, SeriesProjection::Unreadable);
+            assert_eq!(projection.rule(), None);
+            assert!(projection.incomplete());
+            assert!(matches!(
+                match_stored_rule("FREQ=WEEKLY;BYDAY=MO", &stored, None),
+                Ok(StoredRuleMatch::Replace)
+            ));
+        }
+    }
+
     #[test]
     fn read_projection_keeps_or_flags_every_date_deciding_field() {
         let project = |pattern: GraphRecurrencePattern, range: Option<GraphRecurrenceRange>| {
@@ -2219,6 +2300,7 @@ mod tests {
                 pattern: Some(pattern),
                 range,
             })
+            .into_rule()
             .expect("known kind");
             (projection.rule, projection.exact)
         };

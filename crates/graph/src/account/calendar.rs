@@ -1123,7 +1123,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             is_all_day,
         )
     });
-    let projection = event.recurrence.as_ref().and_then(project_graph_rule);
+    let projection = event.recurrence.as_ref().map(project_graph_rule);
     CalendarEvent {
         id: EventId(native.clone()),
         calendar_id: CalendarId(calendar_id.clone()),
@@ -1179,7 +1179,8 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         recurrence: EventRecurrence {
             rrule: projection
                 .as_ref()
-                .map(|projection| projection.rule.clone()),
+                .and_then(SeriesProjection::rule)
+                .map(str::to_string),
             // The shared model documents `recurrence_id` as identifying
             // an OVERRIDDEN OCCURRENCE (iCalendar RECURRENCE-ID
             // semantics). Graph's `originalStart` is that identity;
@@ -1187,10 +1188,13 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             // series and misled consumers following the docstring.
             // An occurrence whose original slot has no key lost its link to
             // the series; say so rather than look like a standalone event.
-            // A rule that could not name the stored series exactly is
-            // partial recurrence data too.
+            // A rule that could not name the stored series exactly, or a
+            // series whose pattern kind could not be read at all, is partial
+            // recurrence data too.
             incomplete: (event.original_start.is_some() && recurrence_id.is_none())
-                || projection.is_some_and(|projection| !projection.exact),
+                || projection
+                    .as_ref()
+                    .is_some_and(SeriesProjection::incomplete),
             recurrence_id,
             ..EventRecurrence::default()
         },
@@ -2697,6 +2701,37 @@ mod tests {
         );
         assert_eq!(custom.start.timezone(), Some("Europe/Berlin"));
         assert_eq!(custom.start.local_datetime(), Some(start));
+    }
+
+    /// A series whose pattern kind is unknown, or absent, is still a series:
+    /// no rule, recurrence `incomplete`, never a plain one-off.
+    #[test]
+    fn unreadable_pattern_kind_reads_as_an_incomplete_series() {
+        for pattern in [
+            serde_json::json!({ "type": "fortnightlyLunar", "interval": 1 }),
+            serde_json::json!({ "interval": 1 }),
+        ] {
+            let event: GraphEvent = serde_json::from_value(serde_json::json!({
+                "id": "series",
+                "start": { "dateTime": "2026-03-23T08:00:00.0000000", "timeZone": "UTC" },
+                "recurrence": {
+                    "pattern": pattern,
+                    "range": { "type": "noEnd", "startDate": "2026-03-23" }
+                }
+            }))
+            .unwrap();
+            let event = event_from_graph("calendar".to_string(), event);
+            assert_eq!(event.recurrence.rrule, None);
+            assert!(event.recurrence.incomplete);
+        }
+        // A one-off stays complete.
+        let single: GraphEvent =
+            serde_json::from_value(serde_json::json!({ "id": "single" })).unwrap();
+        assert!(
+            !event_from_graph("calendar".to_string(), single)
+                .recurrence
+                .incomplete
+        );
     }
 
     #[test]
