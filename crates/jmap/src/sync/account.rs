@@ -89,6 +89,92 @@ pub(crate) struct JmapAccount {
     // owns sidebar progress; a local write must never fast-forward it.
     pub(crate) lifecycle_topology: Arc<Mutex<discover::LifecycleTopology>>,
     held_sweep_positions: Arc<Mutex<HashMap<String, u64>>>,
+    /// The states open probed for each seeded scope, each spendable once as
+    /// that scope's fresh establishment (see [`OpenSeeds`]).
+    open_seeds: Arc<OpenSeeds>,
+}
+
+/// How long after open began its probes a seeded state still answers
+/// `establish_initial_cursor` without a round trip. Attach and reattach
+/// establish right after the open they stage, so this only has to cover
+/// them; anything later probes fresh.
+const OPEN_SEED_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Open-time states, each usable once as a scope's establishment cursor.
+///
+/// Open already probes the primary Email and Mailbox states and every
+/// seeded share's Email state, concurrently and bounded by the server's
+/// `maxConcurrentRequests`. Reprobing each one in `establish_initial_cursor`
+/// made every attach and every reopen pay one serial round trip per scope
+/// (under the reopen lock, for a reattach), so an account with many shared
+/// mailboxes reconnected slowly: an enterprise user expects a reconnect to
+/// be as quick as the server allows. The first establishment of a scope
+/// within [`OPEN_SEED_FRESHNESS`] of the open's probes takes its seed
+/// instead.
+///
+/// Taken, never reinserted, whatever the establishment's outcome: a fresh
+/// probe exists because a `RestartScope` handed the same expired state again
+/// would repeat `cannotCalculateChanges` forever, and a seed spent once
+/// bounds that to one extra restart (the next establishment probes). The
+/// first caller can be such a restart (a resumed or carried cursor failing
+/// right after open); it then gets a seconds-old state, which is the
+/// bounded cost of not telling bootstrap from repair here.
+///
+/// An older state is a valid delta origin: the fresh cursor still carries
+/// the engine's `MissingCheckpoint` rebaseline demand. The seed never
+/// touches the Email state cache, which mutations may have advanced past it.
+/// A share revoked between open and establishment now fails on its first
+/// live drive, which disables that scope, rather than failing the whole
+/// attach or reopen in establishment.
+pub(crate) struct OpenSeeds {
+    probed_at: Option<tokio::time::Instant>,
+    unused: std::sync::Mutex<HashMap<CursorScope, bifrost_types::OpaqueChangeState>>,
+}
+
+impl OpenSeeds {
+    fn none() -> Self {
+        Self {
+            probed_at: None,
+            unused: std::sync::Mutex::default(),
+        }
+    }
+
+    fn from_registry(
+        registry: &super::registry::Registry,
+        probed_at: tokio::time::Instant,
+    ) -> Self {
+        let unused = registry
+            .primary
+            .scopes
+            .iter()
+            .chain(registry.shared().flat_map(|(_, slot)| slot.scopes.iter()))
+            .cloned()
+            .collect();
+        Self {
+            probed_at: Some(probed_at),
+            unused: std::sync::Mutex::new(unused),
+        }
+    }
+
+    /// Spend `scope`'s seed: `Some` only on its first take while fresh.
+    fn take(&self, scope: &CursorScope, now: tokio::time::Instant) -> Option<ChangeCursor> {
+        let state = self
+            .unused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(scope)?;
+        let fresh = self
+            .probed_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= OPEN_SEED_FRESHNESS);
+        fresh.then(|| ChangeCursor {
+            scope: scope.clone(),
+            server_state: state,
+            advanced_through: None,
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                state::OUTER_CURSOR_ENVELOPE_VERSION,
+            ),
+        })
+    }
 }
 
 impl JmapAccount {
@@ -113,7 +199,15 @@ impl JmapAccount {
             close_completion: Arc::new(std::sync::OnceLock::new()),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
             held_sweep_positions: Arc::default(),
+            open_seeds: Arc::new(OpenSeeds::none()),
         }
+    }
+
+    /// Arm the open-time seeds of this account's registry, probed starting
+    /// at `probed_at` (see [`OpenSeeds`]).
+    pub(crate) fn with_open_seeds(mut self, probed_at: tokio::time::Instant) -> Self {
+        self.open_seeds = Arc::new(OpenSeeds::from_registry(&self.registry, probed_at));
+        self
     }
 
     /// The authenticated user's own addresses in discovery order (configured
@@ -436,10 +530,10 @@ fn partitioning_for_scope(
     InventoryPartitioning::Full
 }
 
-/// Probe the selected account immediately before returning a cursor.
-/// The open-time seed is only the membership gate: reusing its state for a
-/// later `RestartScope` can repeat `cannotCalculateChanges` forever after the
-/// server expires that old position.
+/// Probe the selected account immediately before returning a cursor, once
+/// the scope's open-time seed is spent or stale (see [`OpenSeeds`]):
+/// reusing that state for every later `RestartScope` could repeat
+/// `cannotCalculateChanges` forever after the server expires it.
 async fn fresh_cursor_establishment(
     mail: MailAccount,
     scope: CursorScope,
@@ -630,6 +724,9 @@ impl Account for JmapAccount {
     ) -> AccountFuture<Result<CursorEstablishment, AccountError>> {
         if !self.registry.seeded(&scope) {
             return Box::pin(async move { Err(unseeded_scope_error(scope)) });
+        }
+        if let Some(cursor) = self.open_seeds.take(&scope, tokio::time::Instant::now()) {
+            return Box::pin(async move { Ok(CursorEstablishment::Ready(cursor)) });
         }
         let mail = self.slot_for_scope(&scope).clone();
         Box::pin(fresh_cursor_establishment(mail, scope))
@@ -2079,8 +2176,9 @@ mod tests {
 
     use super::super::{foreign, state};
     use super::{
-        SubmissionAccount, describe_cursor_support, draft_mail_account, fresh_cursor_establishment,
-        partitioning_for_scope, route_send_as, unseeded_scope_error,
+        OPEN_SEED_FRESHNESS, OpenSeeds, SubmissionAccount, describe_cursor_support,
+        draft_mail_account, fresh_cursor_establishment, partitioning_for_scope, route_send_as,
+        unseeded_scope_error,
     };
     use bifrost_types::{ChangeCursor, CostClass, SyncStrategy};
 
@@ -2253,6 +2351,46 @@ mod tests {
             "state": "session-1"
         }))
         .expect("session parses")
+    }
+
+    #[tokio::test]
+    async fn an_open_seed_is_used_once_and_only_while_fresh() {
+        let scope = CursorScope::Type(ObjectType::Email);
+        let seed =
+            state::encode_for_scope(&scope, "primary", "open-state".to_owned()).expect("encodable");
+        let probed_at = tokio::time::Instant::now();
+        let seeds = |at| OpenSeeds {
+            probed_at: Some(at),
+            unused: std::sync::Mutex::new(HashMap::from([(scope.clone(), seed.clone())])),
+        };
+
+        let fresh = seeds(probed_at);
+        let cursor = fresh
+            .take(&scope, probed_at + OPEN_SEED_FRESHNESS)
+            .expect("a fresh seed answers");
+        assert_eq!(
+            state::decode_cursor(&cursor).expect("decodes").2,
+            "open-state"
+        );
+        assert!(
+            fresh.take(&scope, probed_at).is_none(),
+            "a used seed is never offered again"
+        );
+
+        let stale = seeds(probed_at);
+        let late = probed_at + OPEN_SEED_FRESHNESS + std::time::Duration::from_secs(1);
+        assert!(
+            stale.take(&scope, late).is_none(),
+            "a stale seed is not used"
+        );
+        assert!(
+            stale.take(&scope, probed_at).is_none(),
+            "and is spent by the refusal"
+        );
+        assert!(
+            OpenSeeds::none().take(&scope, probed_at).is_none(),
+            "an account built without open seeds always probes"
+        );
     }
 
     #[tokio::test]

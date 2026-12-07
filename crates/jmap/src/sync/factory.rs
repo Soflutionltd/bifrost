@@ -254,6 +254,8 @@ impl AccountFactory for JmapAccountFactory {
                 max_delayed_send,
             } = resolve_optional_families(&client);
             let session = client.session();
+            // Before the probes: a seed's age counts from the earliest of them.
+            let probed_at = tokio::time::Instant::now();
             let SeededOpenState {
                 mut registry,
                 lifecycle_mailbox_state,
@@ -323,7 +325,8 @@ impl AccountFactory for JmapAccountFactory {
                     position: Some(lifecycle_mailbox_state),
                     names: mailbox_names,
                 },
-            );
+            )
+            .with_open_seeds(probed_at);
 
             Ok(OpenedAccount {
                 account: bifrost_types::ClosingAccount::wrap(Arc::new(account) as Arc<dyn Account>),
@@ -1314,15 +1317,36 @@ mod tests {
             "discovery and the open probes reached the wire"
         );
 
-        let established = opened
+        let email = bifrost_types::CursorScope::Type(bifrost_types::ObjectType::Email);
+        let seeded_state = |established| match established {
+            bifrost_types::CursorEstablishment::Ready(cursor) => {
+                crate::sync::state::decode_cursor(&cursor)
+                    .expect("the cursor decodes")
+                    .2
+            }
+            other => panic!("expected a Ready cursor, got {other:?}"),
+        };
+        // The first establishment right after open spends the open probe's
+        // state: an attach or reopen pays no round trip per scope.
+        let first = opened
             .account
-            .establish_initial_cursor(bifrost_types::CursorScope::Type(
-                bifrost_types::ObjectType::Email,
-            ))
+            .establish_initial_cursor(email.clone())
             .await
             .expect("an Email cursor establishes");
+        assert_eq!(seeded_state(first), "Email/get-state");
+        assert_eq!(
+            script.requests().len(),
+            before,
+            "the first establishment is answered from the open-time seed"
+        );
+        // The seed is spent: a later establishment (a RestartScope) probes.
+        let second = opened
+            .account
+            .establish_initial_cursor(email)
+            .await
+            .expect("an Email cursor establishes again");
         assert!(matches!(
-            established,
+            second,
             bifrost_types::CursorEstablishment::Ready(_)
         ));
         assert!(
