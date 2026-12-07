@@ -329,6 +329,24 @@ impl CursorRegistry {
             .deleted();
     }
 
+    /// Run a synchronous post-install action while the scope is live in
+    /// this epoch. The registry guard excludes account cutover, and the
+    /// epoch guard orders the action against lifecycle retirement at ingress.
+    pub(crate) fn with_live_scope(
+        &self,
+        scope: &CursorScope,
+        epoch: LifecycleEpoch,
+        action: impl FnOnce(),
+    ) {
+        let state = self.state.read().expect("poisoned");
+        let epochs = self.lifecycle_epochs.lock().expect("poisoned");
+        if state.cursors.contains_key(scope)
+            && epochs.get(scope).copied().unwrap_or(LifecycleEpoch(0)) == epoch
+        {
+            action();
+        }
+    }
+
     /// Replace the latest cursor for a scope, returning false while its
     /// change lane has a pending or owed retirement.
     ///

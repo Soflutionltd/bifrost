@@ -2218,6 +2218,18 @@ async fn walk_deferred_item(
                     inventory.kind = DeferredKind::Start(scope.clone());
                 }
             }
+            if matches!(result, Ok(crate::multiplexer::FusionOutcome::Established)) {
+                // Outlook users expect push as soon as the folder starts
+                // syncing, even if a push refusal excluded it while it
+                // had no cursor. Restore on the same account under the
+                // establishment owner, before refreshing memberships.
+                cursors.with_live_scope(&scope, inventory.epoch, || {
+                    if account.load().generation() == walked_generation && !shutdown.is_cancelled()
+                    {
+                        acc.push_restore_scope(&scope);
+                    }
+                });
+            }
             drop(admitted.activity);
             if matches!(result, Err(Error::Paused)) {
                 continue;

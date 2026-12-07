@@ -35,6 +35,44 @@ fn established(scope: &CursorScope) -> Vec<InventoryEvent> {
     )]
 }
 
+/// A provider can exclude a folder from push while it has no live cursor.
+/// Establishment restores eligibility even when membership discovery stalls.
+#[tokio::test(start_paused = true)]
+async fn deferred_inventory_restores_push_before_refreshing_memberships() {
+    use bifrost_types::Account;
+
+    let scope = folder("shared");
+    let mut account = common::StubAccount::new(vec![scope.clone()]);
+    account.establishment = |_| bifrost_types::CursorEstablishment::EstablishViaInventory;
+    account.inventory_hook = Some(Arc::new(established));
+    let account = Arc::new(account);
+    let id = AccountId("deferred-push-restore".into());
+    let (engine, _) = engine();
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(&account)])),
+        )
+        .await
+        .expect("attach");
+    account.push_withdraw_scope(&scope);
+    let (probe, parked, _) = common::StallProbe::install();
+    let release = Arc::new(tokio::sync::Notify::new());
+    *account.memberships_stall.lock().expect("stall lock") =
+        Some((Arc::clone(&release), Some(probe)));
+    let _reader = engine.account_changes_stream(&id).expect("subscribe");
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("membership refresh after cursor install")
+        .expect("refresh parked");
+    assert_eq!(
+        *account.push_log.eligibility.lock().expect("eligibility"),
+        [(scope.clone(), true), (scope, false)],
+    );
+    release.notify_one();
+    engine.detach(&id).await.expect("detach");
+}
+
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !done() {

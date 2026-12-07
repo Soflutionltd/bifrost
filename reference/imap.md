@@ -2591,7 +2591,10 @@ handles, so admission keeps its IDLE slot reserved; `push_restore_scope`
 returns it to push without evicting a folder admitted meanwhile, and clears
 its own exclusion even when the folder was never withdrawn. An Outlook user
 expects push to resume when a folder restart installs a fresh cursor before
-the earlier refusal can be applied. Each withdraw or restore bumps a
+the earlier refusal can be applied. Deferred inventory also restores push
+when it installs a live cursor, before refreshing memberships. The restore
+belongs to the installing account and folder lifecycle, so deletion,
+quarantine and account replacement can supersede it. Each withdraw or restore bumps a
 transition counter separate from the subscription version: a SELECT or NOTIFY refusal whose
 attempt read the assignment before a transition neither excludes nor reports
 `UnitFailed` (which would re-quarantine a freshly restored cursor), and only
