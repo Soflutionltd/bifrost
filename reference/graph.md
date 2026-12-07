@@ -4177,7 +4177,13 @@ the engine then records ALONE.
   follows `client_for_owner` (public-folder items declare nothing), and a move
   destination declares its folder owner's budget.
   `a_mailbox_declares_the_budget_its_throttles_stamp` pins that the declared and
-  stamped budgets agree and that two mailboxes never share one.
+  stamped budgets agree and that two mailboxes never share one. A push
+  registration (`ThrottleWork::PushRegistration`) declares the primary
+  mailbox's budget in EWS mode when some scope has an EWS folder id, because
+  the `translateExchangeIds` POST spends it, and nothing in webhook mode,
+  whose create is unmetered; so a sibling's mailbox hold refuses an EWS
+  subscribe but never a webhook one. Pinned by
+  `push_registration_declares_the_translation_budget_only_in_ews_mode`.
 - **Not attributed.** EWS (`ErrorServerBusy`), Autodiscover `ServerBusy`, the
   subscription service and webhook renewal keep the `Account` fallback, a chosen
   approximation rather than a claim about how those services meter. Renewal and

@@ -493,6 +493,8 @@ pub struct StubAccount {
     pub scope_keys: Option<ScopeKeysHook>,
     /// Optional per-target mutation declarations, including replacement routing.
     pub object_keys: Option<ObjectKeysHook>,
+    /// Throttle keys declared for a push registration. Default: none.
+    pub push_keys: Vec<bifrost_types::ThrottleKey>,
     /// Answers one `repair_inventory` request. Mapped over the request
     /// stream, so an answer always carries the attempt id it belongs to -
     /// which a canned outcome list cannot, since attempt ids are minted at
@@ -826,6 +828,7 @@ impl StubAccount {
             defer_changes_hook: None,
             scope_keys: None,
             object_keys: None,
+            push_keys: Vec::new(),
             repair_hook: None,
             memberships: Vec::new(),
             memberships_error: Mutex::new(None),
@@ -971,6 +974,7 @@ impl Account for StubAccount {
                 .as_ref()
                 .map(|hook| hook(ids))
                 .unwrap_or_default(),
+            bifrost_types::ThrottleWork::PushRegistration(_) => self.push_keys.clone(),
             _ => Vec::new(),
         }
     }

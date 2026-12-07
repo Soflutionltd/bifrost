@@ -131,19 +131,23 @@ pub struct SubscriptionRegistry {
 /// of a provider that never answers is one task per account.
 ///
 /// It also remembers the latest deadline a push subscribe refusal named for
-/// the account as a whole or for a provider budget the request was charged
-/// to, so a consumer asking again during that hold is told so instead of
-/// reaching the provider. Folder and owner holds are left out (they name one
-/// resource, and a request for another must not wait on them), and so are
-/// operation-local hints and local gate refusals, which pace only the call
-/// that saw them. The deadline is written by the ask task before it releases
-/// the slot and read under the same lock as the reservation, so a retry can
-/// never be admitted between a late refusal and its hold. It is kept here
-/// rather than read back from the throttle bucket because the keys a push
-/// subscribe consumes are not declared (the declared scope keys describe
-/// polling work, which can hold budgets a push registration never uses), and
-/// because a refusal that lands after its attachment retired cannot write
-/// account holds into the bucket.
+/// the account as a whole, so a consumer asking again during that hold is
+/// told so instead of reaching the provider. It is kept here rather than read
+/// back from the throttle bucket because a refusal that lands after its
+/// attachment retired cannot write account holds into the bucket.
+///
+/// Budget holds are deliberately NOT kept here: one merged deadline lost which
+/// budget refused, so a refusal on budget A held off an ask that spends only
+/// budget B. The bucket records budget keys even from a retired attachment,
+/// and the caller's `other_hold` reads them through the keys the account
+/// declares for the registration (`ThrottleWork::PushRegistration`), which
+/// also brings in a budget a sibling account exhausted. Folder and owner holds
+/// are left out (they name one resource, and a request for another must not
+/// wait on them), and so are operation-local hints and local gate refusals,
+/// which pace only the call that saw them. The ask task writes the bucket and
+/// this deadline before it releases the slot, and `other_hold` is read under
+/// the same lock as the reservation, so a retry can never be admitted between
+/// a late refusal and its hold.
 #[derive(Debug, Default)]
 pub(crate) struct PushAskAdmission {
     state: Mutex<AdmissionState>,

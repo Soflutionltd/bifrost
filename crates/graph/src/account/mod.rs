@@ -697,6 +697,24 @@ impl Account for GraphAccount {
                 .budget_for_owner(foreign::folder_owner(folder).as_deref())
                 .into_iter()
                 .collect(),
+            // EWS push spends the primary mailbox's budget on the
+            // `translateExchangeIds` POST (`push::ews::translate_ews_scopes`),
+            // sent only when some scope has an EWS folder id. Webhook create
+            // and renew are unmetered, so webhook mode declares nothing: a
+            // mailbox hold from polling must not refuse a registration that
+            // never touches the mailbox budget.
+            ThrottleWork::PushRegistration(scopes) => {
+                let translates = matches!(self.push_config, PushConfig::EwsStreaming)
+                    && scopes.iter().any(|scope| {
+                        scope::GraphScope::parse(scope)
+                            .is_ok_and(|parsed| parsed.ews_folder_id().is_some())
+                    });
+                if translates {
+                    vec![self.mailboxes.primary().mailbox_budget()]
+                } else {
+                    Vec::new()
+                }
+            }
             // Labels, mailbox tags and queries name no folder a request is
             // routed to; `ThrottleWork` is `#[non_exhaustive]`.
             _ => Vec::new(),
@@ -1723,6 +1741,47 @@ mod tests {
             panic!("Graph declares budget keys");
         };
         assert_eq!(stamped.throttle_budgets(), std::slice::from_ref(declared));
+    }
+
+    /// EWS push spends the primary mailbox budget on its id translation, so
+    /// a registration with a translatable scope declares it; webhook create
+    /// is unmetered and declares nothing, as does an EWS request with no
+    /// scope that reaches the translation POST.
+    #[test]
+    fn push_registration_declares_the_translation_budget_only_in_ews_mode() {
+        let id = AccountId("graph".into());
+        let inbox = CursorScope::FolderType {
+            folder: FolderId("inbox".into()),
+            ty: ObjectType::Email,
+        };
+        let shared = CursorScope::FolderType {
+            folder: foreign::encode_foreign("a@contoso.com", "inbox"),
+            ty: ObjectType::Email,
+        };
+        let build = |mode| {
+            let client = GraphClient::new("token");
+            client.set_primary_address(Some("me@contoso.com".into()));
+            GraphAccount::new_for_tests_with_shared(client, mode, &["a@contoso.com".to_string()])
+        };
+
+        let ews = build(PushMode::EwsStreaming);
+        let primary = ews.mailboxes.primary().mailbox_budget();
+        let declared = Account::throttle_keys(
+            &ews,
+            &id,
+            ThrottleWork::PushRegistration(&[shared.clone(), inbox.clone()]),
+        );
+        assert_eq!(declared, vec![ThrottleKey::Budget(primary)]);
+        assert!(
+            Account::throttle_keys(&ews, &id, ThrottleWork::PushRegistration(&[shared])).is_empty(),
+            "a shared mailbox is refused before translation"
+        );
+
+        let webhook = build(PushMode::GraphSubscriptions);
+        assert!(
+            Account::throttle_keys(&webhook, &id, ThrottleWork::PushRegistration(&[inbox]))
+                .is_empty()
+        );
     }
 
     #[test]

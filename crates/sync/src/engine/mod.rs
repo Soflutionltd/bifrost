@@ -2182,19 +2182,30 @@ impl SyncEngine {
         // recorded. See `reattach::ask`.
         //
         // A pending hold refuses the call before the provider is asked: the
-        // account-wide throttle deadline, or the deadline the last push
-        // subscribe refusal on this account id named (in time or late, on
-        // this attachment or an earlier one). An enterprise user asking for
+        // account-wide throttle deadline, a budget hold on a key the account
+        // declares for this registration, or the account-wide deadline the
+        // last push subscribe refusal on this account id named (in time or
+        // late, on this attachment or an earlier one). An enterprise user asking for
         // live updates while the server has said "not yet" expects to be
         // told when to try again with mail still syncing, not to be blocked
         // for the server's chosen wait, which would also hold the reopen lock
         // every reconnect and detach queues on.
+        //
+        // Budget holds are read from the throttle bucket through the keys
+        // the account declares for this registration, so a budget a sibling
+        // account (or this account's polling) exhausted refuses the ask only
+        // when the registration itself would spend it.
         let ask_ctx = reattach::ask::AskContext::of_slot(&slot);
+        let declared = crate::throttle::declared_keys(
+            account.account().as_ref(),
+            account_id,
+            bifrost_types::ThrottleWork::PushRegistration(scopes),
+        );
         let mut ask = match reattach::ask::PushAsk::spawn_unless_held(
             &ask_ctx,
             Arc::clone(account.account()),
             scopes.to_vec(),
-            || crate::throttle::account_throttle_wait(&slot.throttles, account_id),
+            || crate::throttle::throttle_wait(&slot.throttles, account_id, &declared),
         ) {
             Ok(ask) => ask,
             Err(crate::push::subscription::NotAdmitted::Busy) => {

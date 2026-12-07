@@ -57,9 +57,10 @@ use tokio::time::Instant;
 /// including direct consumer calls and other accounts on the same Net (and a
 /// net `LocalHold` is translated as operation-only pacing so its deadline is
 /// not recorded here twice). `PushAskAdmission::refused_until` decides whether
-/// a fresh push subscription ask may take the account's slot after a refusal,
-/// including one that arrived after detach, when a retired attachment may no
-/// longer write account holds here. They can hold the same instant; reading
+/// a fresh push subscription ask may take the account's slot after an
+/// account-wide refusal, including one that arrived after detach, when a
+/// retired attachment may no longer write account holds here (a refusal's
+/// budget holds land here and are read back through declarations). They can hold the same instant; reading
 /// one in place of another would lose a decision.
 #[derive(Debug, Default)]
 pub struct ThrottleBucket {

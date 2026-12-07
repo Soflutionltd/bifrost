@@ -98,20 +98,19 @@ impl AskContext {
 #[derive(Debug)]
 pub(in crate::engine) struct Backpressure;
 
-/// The latest deadline among a push subscribe refusal's account-wide and
-/// budget holds, anchored as the throttle bucket anchors them.
+/// The latest deadline among a push subscribe refusal's account-wide holds,
+/// anchored as the throttle bucket anchors them. Budget holds are left to the
+/// bucket, which records them even after the attachment retired; admission
+/// reads them back through the keys the account declares for the next
+/// registration, so a refusal on budget A never holds an ask that spends
+/// only budget B.
 fn admission_hold(error: &AccountError) -> Option<tokio::time::Instant> {
     let now = tokio::time::Instant::now();
     let wall = std::time::SystemTime::now();
     error
         .throttle_holds()
         .into_iter()
-        .filter(|(target, _)| {
-            matches!(
-                target,
-                bifrost_types::HoldTarget::Account | bifrost_types::HoldTarget::Budget(_)
-            )
-        })
+        .filter(|(target, _)| matches!(target, bifrost_types::HoldTarget::Account))
         .map(|(_, hint)| hint.deadline(wall, now))
         .max()
 }
@@ -245,10 +244,12 @@ impl PushAsk {
                 .as_ref()
                 .err()
                 .and_then(|error| ctx.throttles.observe(&ctx.account_id, error));
-            // Its account-wide and budget holds also go on the account id's
-            // admission, before the slot can be released, so the next
-            // consumer ask is held off by them even when this attachment
-            // retired (see `PushAskAdmission` for what is left out).
+            // Its account-wide hold also goes on the account id's admission,
+            // before the slot can be released, so the next consumer ask is
+            // held off by it even when this attachment retired (the bucket
+            // write above is fenced for account keys after retirement; its
+            // budget keys are not, and are read back through declarations).
+            // See `PushAskAdmission` for what is left out.
             if let Some(until) = result.as_ref().err().and_then(admission_hold) {
                 ctx.registry.admission().note_refusal(until);
             }

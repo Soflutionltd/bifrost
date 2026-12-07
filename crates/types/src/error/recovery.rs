@@ -497,6 +497,12 @@ pub enum ThrottleWork<'a> {
     Objects(&'a [crate::ids::ObjectId]),
     /// A move destination, or a move's supplied source.
     Membership(&'a crate::cursor::MembershipScope),
+    /// A push subscription request (`Account::push_subscribe`) for these
+    /// scopes: only what the registration itself sends, never the polling
+    /// the scopes also get. A webhook create that is unmetered declares
+    /// nothing even where polling the same scope consumes a budget, so a
+    /// polling hold does not refuse a registration that never touches it.
+    PushRegistration(&'a [crate::cursor::CursorScope]),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -353,8 +353,9 @@ exactly `ThrottleKey::Budget(_)` for each and does NOT also lift the
 mailbox the budget exists to keep running); a stamped budget with no retry
 hint is held for the one-second local retry fallback. The other half of the
 contract is `Account::throttle_keys(account, ThrottleWork)`: the keys a unit of
-work (`ThrottleWork::{Scope, Objects, Membership}`) consumes, defaulting to
-none. A crate that stamps a budget must declare it for the same work, through
+work (`ThrottleWork::{Scope, Objects, Membership, PushRegistration}`)
+consumes, defaulting to none. `PushRegistration` names only what the push
+subscribe request itself spends, not the polling of its scopes. A crate that stamps a budget must declare it for the same work, through
 the same function of the same routing decision, or the hold is recorded where
 no wait site looks. Budgets survive `into_builder`.
 

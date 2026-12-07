@@ -464,6 +464,10 @@ impl Account for GoogleAccount {
             ThrottleWork::Scope(CursorScope::Account) => true,
             ThrottleWork::Objects(ids) => !ids.is_empty(),
             ThrottleWork::Membership(MembershipScope::Label(_)) => true,
+            // `users.watch` goes through the Gmail funnel and is charged to
+            // the project, but only a request naming `Account` sends one
+            // (every other scope is refused locally).
+            ThrottleWork::PushRegistration(scopes) => scopes.contains(&CursorScope::Account),
             _ => false,
         };
         self.client
@@ -1612,6 +1616,24 @@ mod tests {
                     ThrottleWork::Objects(&[ObjectId("message".into())])
                 ),
                 expected
+            );
+            // `users.watch` is sent only for an `Account` scope.
+            assert_eq!(
+                account.throttle_keys(
+                    &account_id,
+                    ThrottleWork::PushRegistration(&[CursorScope::Account])
+                ),
+                expected
+            );
+            assert!(
+                account
+                    .throttle_keys(
+                        &account_id,
+                        ThrottleWork::PushRegistration(&[CursorScope::Folder(
+                            bifrost_types::FolderId("INBOX".into())
+                        )])
+                    )
+                    .is_empty()
             );
             assert_eq!(
                 account.throttle_keys(

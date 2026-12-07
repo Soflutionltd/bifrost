@@ -129,7 +129,9 @@ Google's error decoration, so the engine paces the operation without installing
 or extending another shared hold for the same refusal.
 
 `GoogleAccount::throttle_keys` declares the project budget for
-`CursorScope::Account`, nonempty generic `ObjectId` work, and label memberships.
+`CursorScope::Account`, nonempty generic `ObjectId` work, label memberships,
+and a push registration naming `CursorScope::Account` (the only request that
+sends `users.watch`, which the project hold gate also refuses).
 Those generic object hydration and mutation paths route only to Gmail;
 Calendar and People have separate typed `EventId` and `ContactId` APIs.
 Other cursor scopes and membership kinds declare no Gmail project budget.
