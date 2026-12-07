@@ -248,9 +248,9 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    target scope's incarnation from the batch's snapshot: a scope deleted or
    re-established meanwhile gets no edge back, and a refresh from an account
    a cutover replaced links nothing and ends quietly. The deferred worker
-   samples generation and account handle together under the registry lock;
-   the entry-sampling form is sound only for a private registry or a caller
-   holding `reopen_lock` from account load through refresh.
+   and scope re-establishment sample generation and account handle together
+   under the registry lock and pass that generation into the refresh.
+   Attaching and staging use the entry-sampling form on private registries.
 6. Spawn workers: ack writer, control applier, push reconciler,
    push lane supervisor, multiplexer,
    backfill orchestrator, deferred-inventory worker (if any),
@@ -1277,9 +1277,9 @@ fence), so neither walks under a deletion's fence. Pinned by
 landing while the insert is queued or in the store write leaves no resumable
 row: the row is born with its purge mark, and the commit's epoch check refuses
 to pardon it. A live `PersistEstablished` carries an `EstablishedStamp` (its
-walk fence and the lifecycle epoch `run_establish` sampled after confirming
-that fence), which the writer checks before its purge settle and again at the
-store write, reading the epoch after the fence, so one queued behind a
+walk fence and its caller's baseline lifecycle epoch), which the writer checks
+before its purge settle and again at the store write, reading the epoch after
+the fence, so one queued behind a
 retirement is refused `Superseded` and writes nothing (pinned by
 `a_persist_queued_behind_a_retirement_is_refused`). An acknowledgement whose
 claim lookup runs after the retirement is fenced there too. For an
@@ -1294,18 +1294,15 @@ deletion with no replay position to withhold: a restart is decided again
 only if the provider rejects the old row again, and a deleted scope's rows
 stay orphaned until a scope of the same id is discovered and resumes from
 them (see `SyncControl::retire_at_ingress`). A plain deletion request from a consumer-built reader still depends on
-delivery to the supervisor. A retirement whose epoch bump precedes `run_establish`'s sample but
-whose fence raise lags past the write passes both stamp checks; for a
-provider deletion the lifecycle reader marks the scope pending before that
-bump, and nothing but the listener (under the reopen lock every caller of
-`run_establish` holds) or a reader whose send failed after its retirement
-releases the mark, so a fresh live establishment declines `Superseded` while
-the mark is held, before it persists (pinned by
-`a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothing`).
-A quarantine retires under the reopen lock and cannot interleave. Still open
-for a deletion that took no mark (a consumer-built `ReopenSender`): the
-stamp's epoch is `run_establish`'s own, not the walk's baseline its caller
-holds.
+delivery to the supervisor. The establishment rejects a stale caller epoch
+even when the retirement has yet to raise the fence and took no pending mark.
+It also declines fresh live persistence while a deletion is pending, so a
+folder already known to be deleted cannot acquire a fresh durable cursor.
+Pinned by `an_unmarked_retirement_invalidates_the_establishments_baseline_epoch`
+and `a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothing`.
+Without a durable ingress ordering point, a consumer-built deletion can still
+race a write already inside the store and leave an unmarked row if the
+process exits before the queued purge.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -7870,7 +7867,8 @@ The operator warning retains the bounded `UnsupportedRecoveryClassification`
 reason and the original error. Its support-only message and protocol detail
 include the rejected recovery classification's debug representation, so an
 operator can identify which advice the engine could not handle. Classification
-text remains diagnostic evidence, never a new dispatch input.
+text remains diagnostic evidence, never a new dispatch input. Operator
+override is IT configuration, so the warning stays in support diagnostics.
 `Engine(EngineDirective::*)` directives drive
 `restart-scope` / `restart-account` / `downgrade-strategy` /
 `downgrade-capability` / `schema-clear` / `operator-override` /

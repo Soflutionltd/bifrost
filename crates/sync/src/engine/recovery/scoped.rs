@@ -1,6 +1,7 @@
 //! Scope restart, establish-if-absent and quarantine.
 
 use super::{pacing::*, *};
+use crate::engine::attach::link_discovered_memberships_at;
 use crate::engine::establish::{PurgeEvidence, finish_classified_restart, run_establish};
 
 /// The `EstablishIfAbsent` arm, called under the reopen lock: establish
@@ -36,6 +37,9 @@ pub(crate) async fn establish_if_absent(
         || deletion_pending(ctx, &scope)
     {
         return RecoveryFollowUp::None;
+    }
+    if clear_pending(ctx) {
+        return park_declined_restart(ctx, scope, epoch).await;
     }
     if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart).await {
         return RecoveryFollowUp::None;
@@ -133,6 +137,29 @@ pub(crate) async fn establish_if_absent(
     RecoveryFollowUp::None
 }
 
+/// Whether an account schema clear is pending for the installed incarnation,
+/// so a cursorless establishment about to run yields to it rather than walk
+/// ahead of the queued `SchemaReset` wake.
+///
+/// Establishing first costs a walk the clear then throws away, and shows the
+/// folder's old row until the clear re-walks it; an enterprise user whose
+/// account is being rebuilt expects each folder to fill in once, from the
+/// rebuilt state. Every one-shot establishment (`ScopeCreated`, discovery
+/// revalidation, a recorded `EstablishIfAbsent`, a superseded walk's
+/// `Restart` fallback) funnels through [`establish_if_absent`] or
+/// [`establish_without_reset`], which yield here exactly as they decline a
+/// pause: a `Restart` records its condemnation under the scope's owner
+/// ([`park_declined_restart`]) and parks in the scope table with the binding
+/// a pause decline gets, so a reattach that discards the clear's observation
+/// leaves the obligation on its own wake. A clear that commits takes it
+/// (`take_for_clear`, at commit, so an exhausted clear leaves it parked).
+/// The clear's own post-commit establishment never reaches this check: the
+/// commit has already made the clear no longer pending.
+fn clear_pending(ctx: &RecoveryContext<'_>) -> bool {
+    ctx.deferred_schema_reset
+        .clear_pending(ctx.current.load().generation())
+}
+
 /// Whether the lifecycle reader has raised a deletion of `scope` that the
 /// reopen listener has not handled yet. Every fresh establishment checks it
 /// after sampling the epoch it acts at, and declines while it holds: the
@@ -217,6 +244,9 @@ pub(in crate::engine) async fn establish_without_reset(
         || deletion_pending(ctx, &scope)
     {
         return RecoveryFollowUp::None;
+    }
+    if clear_pending(ctx) {
+        return RecoveryFollowUp::ParkScope { scope, epoch };
     }
     if defer_scope_establishment(ctx, &scope, epoch, repair).await {
         return RecoveryFollowUp::None;
@@ -852,7 +882,9 @@ async fn re_establish_scope_inner(
                 return;
             }
         }
-        let acc_arc = ctx.current.load_full();
+        let (topology_generation, acc_arc) = ctx
+            .cursors
+            .topology_generation_with(|| ctx.current.load_full());
         let acc: &dyn Account = acc_arc.as_ref().as_ref();
         let mut purge = PurgeEvidence::None;
         let result = run_establish(
@@ -870,6 +902,7 @@ async fn re_establish_scope_inner(
             ctx,
             &mut pacing,
             &mut walk_fence,
+            continuation.epoch,
             &mut purge,
             crate::engine::establish::WalkPolicy::Walk,
         )
@@ -963,7 +996,9 @@ async fn re_establish_scope_inner(
                 if ctx.cursors.snapshot(&scope).is_some() {
                     acc.push_restore_scope(&scope);
                 }
-                if let Err(err) = link_discovered_memberships(acc, &ctx.cursors).await {
+                if let Err(err) =
+                    link_discovered_memberships_at(acc, &ctx.cursors, topology_generation).await
+                {
                     if let Error::Account(error) = &err {
                         pacing.observe(ctx, error);
                     }

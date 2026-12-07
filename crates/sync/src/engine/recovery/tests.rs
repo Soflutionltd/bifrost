@@ -30,6 +30,8 @@ struct RefusingPurgeStore {
     fail: Arc<AtomicBool>,
     /// Every op an invalidation was attempted under, refused or not.
     ops: std::sync::Mutex<Vec<crate::RetirementOp>>,
+    /// The account clear is refused while set, deleting nothing.
+    fail_clear: AtomicBool,
 }
 
 impl CheckpointStore for RefusingPurgeStore {
@@ -59,6 +61,9 @@ impl CheckpointStore for RefusingPurgeStore {
         fence: crate::cursor::AttachmentFence,
         ledger: crate::cursor::DebtLedger,
     ) -> StoreFuture<'a, Result<(), Error>> {
+        if self.fail_clear.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(Error::CheckpointStore("clear refused".into())) });
+        }
         self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
@@ -236,6 +241,7 @@ async fn a_failed_restart_reset_walks_nothing_and_the_purge_stays_owed() {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
         ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());
@@ -295,6 +301,7 @@ async fn a_deferred_restart_reuses_the_retirement_that_blocked_its_read() {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
         ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
     });
     let scope = folder("retry-original");
     let account = Arc::new(inventory_account(vec![]));
@@ -349,6 +356,7 @@ async fn a_refused_purge_blocks_only_its_own_folder_at_attach_and_is_retried() {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
         ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
     });
     let blocked = folder("blocked");
     let sibling = folder("sibling");
@@ -406,6 +414,7 @@ async fn a_restored_retirement_refused_at_attach_is_retried_under_its_own_op() {
         inner: Arc::clone(&inner),
         fail: Arc::clone(&fail),
         ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
     });
     let blocked = folder("restored");
     let id = AccountId("obligations".into());
@@ -561,6 +570,145 @@ async fn a_parked_scope_wake_yields_to_a_pending_schema_clear() {
         "the clear owes the scope"
     );
     assert_eq!(slot.deferred_repairs.parked_repair(&waiting), None);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// One-shot establishments that reach the listener while an account clear is
+/// pending yield to it as well: a provider `ScopeCreated` (through
+/// `establish_if_absent`) and a recorded `Resume` obligation (through
+/// `establish_without_reset`) each park in the scope table with the repair
+/// they carried, and the clear takes and establishes both once it commits.
+///
+/// Ablation: removing the `clear_pending` checks in the scoped recovery
+/// module registers both scopes at the direct dispatch.
+#[tokio::test(start_paused = true)]
+async fn one_shot_establishments_yield_to_a_pending_schema_clear() {
+    let created = folder("created");
+    let recorded = folder("recorded");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    let slot = &harness.slot;
+    let generation = slot.current.load().generation();
+    slot.deferred_schema_reset.park(
+        HashMap::new(),
+        generation,
+        false,
+        slot.control.clone(),
+        slot.shutdown.clone(),
+        slot.reopen_tx.clone(),
+    );
+    // Both dispatched ahead of the clear's wake.
+    crate::engine::supervisor::dispatch(
+        slot,
+        SupervisorRequest::from(crate::ReopenRequest::ScopeCreated {
+            scope: created.clone(),
+        }),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    crate::engine::supervisor::dispatch(
+        slot,
+        SupervisorRequest::EstablishIfAbsent {
+            scope: recorded.clone(),
+            epoch: slot.cursors.lifecycle_epoch(&recorded),
+            generation: Some(generation),
+            repair: ScopeRepair::Resume,
+        },
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    for scope in [&created, &recorded] {
+        assert!(
+            slot.cursors.snapshot(scope).is_none(),
+            "{scope:?} must not be established ahead of the pending clear"
+        );
+    }
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&created),
+        Some(ScopeRepair::Restart)
+    );
+    assert_eq!(
+        slot.deferred_repairs.parked_repair(&recorded),
+        Some(ScopeRepair::Resume)
+    );
+    for _ in 0..4 {
+        step(30).await;
+    }
+    for scope in [&created, &recorded] {
+        assert!(
+            slot.cursors.snapshot(scope).is_some(),
+            "the clear owes {scope:?}"
+        );
+        assert_eq!(slot.deferred_repairs.parked_repair(scope), None);
+    }
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// An account clear takes the scope table's obligations only once it commits:
+/// one that exhausts its budget leaves each parked entry with its own binding
+/// and wake, so a reattach that discards the parked reset's owed map (an
+/// observation of one incarnation) cannot lose a scope whose obligation is
+/// bound to no connection. The clear that later commits still takes it.
+///
+/// Ablation: taking the entries before the clear, as before, leaves nothing
+/// parked after the exhaustion.
+#[tokio::test(start_paused = true)]
+async fn an_exhausted_schema_clear_leaves_parked_obligations_in_the_scope_table() {
+    let waiting = folder("waiting");
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let store = Arc::new(RefusingPurgeStore {
+        inner: Arc::clone(&inner),
+        fail: Arc::new(AtomicBool::new(false)),
+        ops: Default::default(),
+        fail_clear: AtomicBool::new(true),
+    });
+    let account = Arc::new(inventory_account(vec![]));
+    let dyn_store: Arc<DynCheckpointStore> = Arc::clone(&store) as Arc<DynCheckpointStore>;
+    let harness = Harness::new(Some(dyn_store), vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    let epoch = harness.slot.cursors.lifecycle_epoch(&waiting);
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        // Unbound, as a pause-declined or yielded `ScopeCreated` parks.
+        ctx.deferred_repairs.park(waiting.clone(), epoch, ctx.slot);
+        let followup = handle_schema_incompatible(&ctx, HashMap::new()).await;
+        let RecoveryFollowUp::ParkSchemaReset {
+            scopes, started, ..
+        } = &followup
+        else {
+            panic!("the clear should exhaust");
+        };
+        assert!(*started);
+        assert!(
+            !scopes.contains_key(&waiting),
+            "the owed map must not carry the table's obligation"
+        );
+        ctx.park_followup(followup);
+    }
+    assert_eq!(
+        harness.slot.deferred_repairs.parked_repair(&waiting),
+        Some(ScopeRepair::Restart),
+        "an exhausted clear must leave the obligation parked"
+    );
+    assert!(harness.slot.cursors.snapshot(&waiting).is_none());
+    store.fail_clear.store(false, Ordering::SeqCst);
+    harness.engine.resume_account(&harness.id).expect("resume");
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(harness.slot.cursors.snapshot(&waiting).is_some());
+    assert_eq!(harness.slot.deferred_repairs.parked_repair(&waiting), None);
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
@@ -887,6 +1035,7 @@ async fn a_reattach_honours_a_restart_parked_before_any_reset_ran() {
         inner: Arc::clone(&inner),
         fail: Arc::new(AtomicBool::new(false)),
         ops: Default::default(),
+        fail_clear: AtomicBool::new(false),
     });
     let scope = folder("condemned");
     let id = AccountId("obligations".into());

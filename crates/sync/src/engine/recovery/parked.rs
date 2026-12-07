@@ -599,11 +599,12 @@ impl DeferredScopeRepairs {
         self.guard().purges.clear();
     }
 
-    /// Take every parked obligation an account clear about to run can serve:
+    /// Take every parked obligation a just-committed account clear serves:
     /// those of the current incarnation or of none (an older incarnation's are
     /// declined at dispatch anyway). Their revisions go with them, so a wake
     /// already queued claims nothing. The clear owes each scope establishment
-    /// only; the purge records stay until the clear commits.
+    /// only. Called after the commit, never before the clear runs: an
+    /// exhausted clear must leave each entry its own binding and wake.
     pub(in crate::engine) fn take_for_clear(
         &self,
         generation: crate::types::AccountGeneration,

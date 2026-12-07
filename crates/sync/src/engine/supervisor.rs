@@ -559,10 +559,14 @@ pub(super) async fn dispatch(
             // folder. The entry stays in the scope table behind a fresh
             // `Run` wake rather than joining the clear's owed map, so it
             // keeps its own incarnation binding: the clear takes it when it
-            // runs, and a clear observation a reattach discards leaves it
-            // exactly as it was. The re-armed wake queues behind the reset's,
-            // whose task is armed whenever a clear is pending. A wake of a
-            // replaced incarnation is not yielded; its claim declines it.
+            // commits, and a clear observation a reattach discards leaves it
+            // exactly as it was. The reset's task is armed whenever a clear is
+            // pending, and once its wake is in the queue no re-armed wake
+            // overtakes it, so the clear runs first eventually (a re-arm may
+            // win the race to the queue more than once before that). A wake
+            // of a replaced incarnation is not yielded; its claim declines it.
+            // The one-shot establishments yield in the shared establishment
+            // bodies instead (`clear_pending` in the scoped recovery module).
             let installed = reopen_ctx.current.load().generation();
             if reopen_ctx.deferred_schema_reset.clear_pending(installed)
                 && reopen_ctx
