@@ -19,7 +19,7 @@
 //! checkpoint lanes so a returning key establishes fresh, and evidence
 //! activation gives it a new child before that evidence can settle anything.
 
-use bifrost_types::{CursorScope, NamespaceId, ScopePresence, TopologyEvidence, TopologyVerdict};
+use bifrost_types::{CursorScope, NamespaceId, ScopePresence, TopologyEvidence};
 
 use super::{DebtLedger, RebaselineDemand, RebaselineReason, RebaselineTarget};
 
@@ -29,8 +29,6 @@ pub(crate) struct TopologyAckOutcome {
     /// Children resolved as authoritatively absent. The writer owes both purge
     /// lanes for each in the same write, before the key can be admitted again.
     pub(crate) absent: Vec<CursorScope>,
-    /// The account demand settled in this write.
-    pub(crate) parent_cleared: bool,
 }
 
 impl DebtLedger {
@@ -106,17 +104,22 @@ impl DebtLedger {
     }
 
     /// A Topology marker for `demand` under the CURRENT `evidence` was
-    /// acknowledged with `verdict`. The caller has already refused a receipt
-    /// whose evidence id is not current. Applies the absence rule to
-    /// outstanding and repaired children alike, then settles the parent if
-    /// every proof holds. `validated` answers whether the current incarnation
-    /// has validated the installed continuation backing a repaired scope.
+    /// acknowledged. The caller has already refused a receipt whose evidence
+    /// id is not current. Applies the absence rule to outstanding and
+    /// repaired children alike, whatever the verdict: an `Unresolved` one
+    /// still certifies the consumer committed the removals the marker
+    /// authorized.
+    ///
+    /// It never settles the parent. That is the writer's one decision
+    /// (`Writer::parent_settles`), which also reads what the ledger cannot
+    /// see: the remembered verdict, the registry's validated continuations
+    /// and any live delivery gap not yet recorded. Deciding it here as well
+    /// once cleared the parent over a pending gap whenever the evidence
+    /// listed no scope, since the children check is then vacuously true.
     pub(crate) fn apply_topology_ack(
         &mut self,
         demand: uuid::Uuid,
         evidence: &TopologyEvidence,
-        verdict: TopologyVerdict,
-        validated: impl Fn(&CursorScope) -> bool,
     ) -> TopologyAckOutcome {
         let mut outcome = TopologyAckOutcome::default();
         if self.account_demand().map(|parent| parent.id) != Some(demand) {
@@ -150,20 +153,13 @@ impl DebtLedger {
                 true
             }
         });
-        outcome.parent_cleared = verdict == TopologyVerdict::Reconciled
-            && self.account_rebaseline_settles(evidence, &validated);
-        if outcome.parent_cleared {
-            self.rebaseline_demands
-                .retain(|current| current.target != RebaselineTarget::Account);
-            self.rebaseline_repaired.clear();
-        }
         outcome
     }
 
     /// The discovery and children proofs for the current evidence. The
     /// projection proof (a `Reconciled` verdict on the current evidence) is
-    /// the caller's: when it precedes the last child's End, that End's write
-    /// asks this again and clears the parent in the same write.
+    /// the caller's, and so is the parent clear: the writer asks this after a
+    /// topology acknowledgement, an End and a re-evaluation alike.
     pub(crate) fn account_rebaseline_settles(
         &self,
         evidence: &TopologyEvidence,
@@ -182,8 +178,7 @@ impl DebtLedger {
             })
     }
 
-    /// Clear the account demand once every proof holds; the End-side twin
-    /// of the settlement inside `apply_topology_ack`.
+    /// Clear the account demand once every proof holds.
     pub(crate) fn clear_account_rebaseline(&mut self, demand: uuid::Uuid) -> bool {
         if self.account_demand().map(|parent| parent.id) != Some(demand) {
             return false;
@@ -200,6 +195,8 @@ mod tests {
     use bifrost_types::{
         FolderId, NamespaceDisposition, NamespaceFamily, RebaselineNamespace, SkippedScope,
     };
+
+    use bifrost_types::TopologyVerdict;
 
     use super::*;
 
@@ -251,6 +248,24 @@ mod tests {
         ledger.account_demand().expect("account demand").id
     }
 
+    /// The writer's sequence on a topology acknowledgement: resolve the
+    /// children, then clear the parent only on a `Reconciled` verdict with
+    /// every proof holding. Answers the absent children and the clear.
+    fn ack(
+        ledger: &mut DebtLedger,
+        demand: uuid::Uuid,
+        evidence: &TopologyEvidence,
+        verdict: TopologyVerdict,
+        validated: impl Fn(&CursorScope) -> bool,
+    ) -> (Vec<CursorScope>, bool) {
+        let outcome = ledger.apply_topology_ack(demand, evidence);
+        let cleared = verdict == TopologyVerdict::Reconciled
+            && ledger.account_demand().map(|parent| parent.id) == Some(demand)
+            && ledger.account_rebaseline_settles(evidence, validated)
+            && ledger.clear_account_rebaseline(demand);
+        (outcome.absent, cleared)
+    }
+
     fn child(ledger: &DebtLedger, scope: &CursorScope) -> Option<uuid::Uuid> {
         ledger
             .rebaseline_demands()
@@ -274,24 +289,26 @@ mod tests {
         // A later discovery: X is gone from the complete primary namespace.
         let second = evidence(false, &["inbox"]);
         ledger.activate_topology_evidence(&second);
-        let outcome = ledger.apply_topology_ack(
-            parent(&ledger),
+        let id = parent(&ledger);
+        let (absent, cleared) = ack(
+            &mut ledger,
+            id,
             &second,
             TopologyVerdict::Reconciled,
             |_| true,
         );
-        assert_eq!(outcome.absent, vec![folder("x")]);
-        assert!(!outcome.parent_cleared, "the shared namespace failed");
+        assert_eq!(absent, vec![folder("x")]);
+        assert!(!cleared, "the shared namespace failed");
         assert!(child(&ledger, &folder("x")).is_none());
 
         // The shared namespace recovers: new evidence, and the parent clears.
         let third = evidence(true, &["inbox"]);
         ledger.activate_topology_evidence(&third);
-        let outcome =
-            ledger.apply_topology_ack(parent(&ledger), &third, TopologyVerdict::Reconciled, |_| {
-                true
-            });
-        assert!(outcome.parent_cleared);
+        let id = parent(&ledger);
+        let (_, cleared) = ack(&mut ledger, id, &third, TopologyVerdict::Reconciled, |_| {
+            true
+        });
+        assert!(cleared);
         assert!(ledger.rebaseline_demands().is_empty());
         assert!(ledger.rebaseline_repaired().is_empty());
     }
@@ -309,20 +326,52 @@ mod tests {
         assert!(ledger.settle_scope_rebaseline(inbox));
         let id = parent(&ledger);
         assert!(
-            !ledger
-                .apply_topology_ack(id, &evidence, TopologyVerdict::Unresolved, |_| true)
-                .parent_cleared
+            !ack(
+                &mut ledger,
+                id,
+                &evidence,
+                TopologyVerdict::Unresolved,
+                |_| true
+            )
+            .1
         );
         assert!(
-            !ledger
-                .apply_topology_ack(id, &evidence, TopologyVerdict::Reconciled, |_| false)
-                .parent_cleared
+            !ack(
+                &mut ledger,
+                id,
+                &evidence,
+                TopologyVerdict::Reconciled,
+                |_| false
+            )
+            .1
         );
         assert!(
-            ledger
-                .apply_topology_ack(id, &evidence, TopologyVerdict::Reconciled, |_| true)
-                .parent_cleared
+            ack(
+                &mut ledger,
+                id,
+                &evidence,
+                TopologyVerdict::Reconciled,
+                |_| true
+            )
+            .1
         );
+    }
+
+    /// An acknowledgement resolves children only. On evidence that lists no
+    /// scope the children proof is vacuously true, so a ledger that also
+    /// settled the parent here cleared it past the writer's check for a live
+    /// delivery gap not yet recorded as a demand.
+    #[test]
+    fn an_acknowledgement_never_clears_the_parent_by_itself() {
+        let mut ledger = DebtLedger::new();
+        ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);
+        let empty = evidence(true, &[]);
+        ledger.activate_topology_evidence(&empty);
+        let id = parent(&ledger);
+        assert!(ledger.account_rebaseline_settles(&empty, |_| true));
+        let outcome = ledger.apply_topology_ack(id, &empty);
+        assert!(outcome.absent.is_empty());
+        assert_eq!(ledger.account_demand().map(|demand| demand.id), Some(id));
     }
 
     /// An absence removes a repaired child outright, so the same key's
@@ -335,11 +384,11 @@ mod tests {
         let x = child(&ledger, &folder("x")).expect("x child");
         assert!(ledger.settle_scope_rebaseline(x));
         let gone = evidence(false, &[]);
-        let outcome =
-            ledger.apply_topology_ack(parent(&ledger), &gone, TopologyVerdict::Reconciled, |_| {
-                true
-            });
-        assert_eq!(outcome.absent, vec![folder("x")]);
+        let id = parent(&ledger);
+        let (absent, _) = ack(&mut ledger, id, &gone, TopologyVerdict::Reconciled, |_| {
+            true
+        });
+        assert_eq!(absent, vec![folder("x")]);
         assert!(ledger.rebaseline_repaired().is_empty());
         ledger.activate_topology_evidence(&evidence(false, &["x"]));
         assert!(child(&ledger, &folder("x")).is_some());
@@ -373,7 +422,7 @@ mod tests {
         // resolve it as absent.
         ledger.activate_topology_evidence(&evidence);
         let gone = self::evidence(true, &[]);
-        let outcome = ledger.apply_topology_ack(old, &gone, TopologyVerdict::Reconciled, |_| true);
+        let outcome = ledger.apply_topology_ack(old, &gone);
         assert_eq!(outcome, TopologyAckOutcome::default());
         assert!(ledger.account_demand().is_some());
         assert!(child(&ledger, &folder("inbox")).is_some());

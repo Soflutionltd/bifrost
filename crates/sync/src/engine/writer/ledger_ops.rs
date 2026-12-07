@@ -295,12 +295,14 @@ impl Writer {
         // reads it only through `parent_settles`, which needs the remembered
         // value, so it is staged here and kept only if the write lands.
         let previous = self.swap_reconciled(reconciled.then(|| (demand, Arc::clone(&evidence))));
-        let mut outcome = staged.apply_topology_ack(demand, &evidence, verdict, |_| false);
+        let outcome = staged.apply_topology_ack(demand, &evidence);
+        // The parent is the writer's one decision, which also refuses while a
+        // live delivery gap is pending.
         let parent = self.parent_settles(&staged, &pins);
         if let Some(parent) = parent {
             staged.clear_account_rebaseline(parent);
-            outcome.parent_cleared = true;
         }
+        let parent_cleared = parent.is_some();
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         // Purge marks are sticky accruals on the live ledger, as a provider
         // deletion's are: owing them for a scope with no installed cursor
@@ -323,9 +325,9 @@ impl Writer {
         // demand once its holders depart.
         delivery
             .topology_verdict_resolved(token, crate::delivery::VerdictWrite::Landed { reconciled });
-        self.after_parent_cleared(outcome.parent_cleared);
+        self.after_parent_cleared(parent_cleared);
         Ok(crate::TopologyAckOutcome::Recorded {
-            account_settled: outcome.parent_cleared,
+            account_settled: parent_cleared,
         })
     }
 
