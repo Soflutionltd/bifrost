@@ -46,14 +46,6 @@ before working it, as always.
 
 Specific rulings:
 
-- **Low-level public doors that bypass lineage bookkeeping, and standalone
-  `InventoryFusion` walks:** narrow them. `InventoryFusion::run`,
-  `run_with_broadcast` and `run_resume_with_broadcast`, plus
-  `drive_changes_stream`, become `pub(crate)`. The engine calls all of them
-  internally and always passes a control and holds the establishment owner.
-  `BackfillCheckpointTarget::direct` is narrowed too, or deleted if nothing
-  in the workspace uses it. Removing these consumer doors is approved: the
-  owner is fine with dropping a published door the engine does not need.
 - **Graph scheduled-send cancel:** still deferred. If no provider-backed
   abort turns up, withdrawing cancel is a capability removal and goes back
   to the owner.
@@ -129,33 +121,20 @@ happen, plus one surface gap that matters if the consumer relies on it.
   classified restart and reattach cutover advance the drive or topology
   generation before store work; keep that ordering when wiring any new
   classified-restart ingress.
-- **A cancelled attach can fence its own retry (cold review P2).** If `attach`
-  is cancelled while `claim_attachment` is pending, cleanup has no claim task
-  to join and releases the account reservation; a retry can claim and install
-  before the abandoned claim lands, and the late claim advances the epoch so
-  the retry's writer is fenced out at its next mutation
-  (`crates/sync/src/engine/attach.rs`, `crates/sync/src/cursor/store.rs`). The
-  reservation needs to cover the claim's terminal outcome.
-- **A stalled ingress store write can freeze lifecycle processing (cold review
-  P2).** `retire_at_ingress` (`crates/sync/src/control.rs`) awaits its own
-  `invalidate_scope` without a deadline after posting the retirement to the
-  writer; if the writer's copy succeeds and the ingress reply stalls, the
-  lifecycle reader holds its deletion marks, never reaches `send_deletion` and
-  stops polling later events (`crates/sync/src/multiplexer/lifecycle.rs`).
-- **A transient store failure can leave a lane gated until detach (cold review
-  P2).** If both invalidation attempts fail and the writer cannot load the
-  ledger or persist the fallback mark, the op stays pending; the writer drains
-  retirements only on a wake or at close, so a recreated folder keeps getting
-  `LaneRetirementPending` after the store recovers
-  (`crates/sync/src/engine/writer/retirements.rs`, `provisional.rs`). Needs a
-  retry trigger on ordinary requests or a timed wake.
-- **Lost-reply reconciliation can undo committed coverage proof (cold review
-  P2; the design left general debt and proof reconciliation out of scope).** A
-  transition that commits and then errors leaves its staged ledger out of the
-  in-memory ledger; reconciliation copies back only purge and retirement
-  marks, so the next ledger write can restore debt the committed checkpoint
-  discharged (`crates/sync/src/engine/writer/acknowledge.rs`, `fenced.rs`).
-  Costs redundant repair or blocked backfill completion.
+- **Retirement drains serialize every op on the writer.** `drain_retirements`
+  (`crates/sync/src/engine/writer/retirements.rs`) resolves all registered
+  ops in one writer turn, on the posted wake, the timed retry and at close, so
+  one op whose store call hangs holds every other op and every queued request
+  (cold review lateral, 2026-12-07). Per-op scheduling, or a bound on the
+  invalidation await, would isolate a folder whose store call never answers.
+- **A standalone ack writer claims the attachment inside its own task.**
+  `ack_writer`'s `WriterStore::Unclaimed` arm
+  (`crates/sync/src/engine/writer/mod.rs`) awaits `FencedStore::claim` in the
+  spawned writer task, so a writer aborted mid-claim can land a late
+  `claim_attachment` and advance the epoch past a successor's claim, fencing
+  it out. `attach` closed this shape by holding the account until its claim
+  answers; this door has no such reservation. Latent: the door assumes one
+  owner per account and store. (CKPTP2 accounting.)
 
 ## 2. Blocked on a live probe
 
@@ -241,31 +220,65 @@ by the yardstick, then build.
 
 ### Recurrence date keys
 
-- **Graph projects a recurring master on the UTC clock, so it drifts across
-  DST against its exceptions' keys (P2).** `event_from_graph`
-  (`crates/graph/src/account/calendar.rs`) projects the master `start` as read
-  under `Prefer: outlook.timezone="UTC"` and the rule expands on that clock;
-  `occurrence_key` keys each `originalStart` on the same UTC clock. A Monday
-  09:00 Europe/Oslo weekly series from 2026-03-23 projects at 08:00Z; the
-  2026-03-30 exception's `originalStart` is 07:00Z (summer), keyed
-  `2026-03-30T07:00:00`, while the projected master generates 08:00Z, so the
-  exception neither replaces nor cancels its slot and an Outlook user sees the
-  old slot beside the moved meeting. Changing only the key cannot fix it: the
-  master must project in its series zone (`recurrenceTimeZone`, else
-  `originalStartTimeZone`), and keys follow. Acceptance: an Oslo weekly stays
-  at 09:00 local across DST and a moved instance suppresses exactly its
-  original slot. Neighbour of BUG-645 (the write side of the same UTC clock).
-- **A CalDAV legacy offset `DTSTART` is treated as if written in UTC by a
-  recurrence-only patch.** `crates/caldav/src/ical.rs` `push_recurrence`
-  computes the written clock from the merged start (`wire_clock`: UTC for a
-  zoneless offset), but a patch that carries only `recurrence` keeps the
-  stored `DTSTART:20260601T003000+0100` line as it is. So the rule is checked
-  against a UTC start the patch never writes (`FREQ=WEEKLY;BYDAY=MO;COUNT=4`
-  over that start is refused `Unsupported` though it would expand on the
-  unchanged +01:00 clock), and RDATE / EXDATE values are rekeyed onto UTC
-  under a `DTSTART` still on +01:00 (the rekeying predates the rule check).
-  The written clock should be the stored `DTSTART`'s when the patch does not
-  rewrite it.
+- **Live probe: which clock Exchange expands a Graph series on when its
+  range zone and creation zone differ.** `event_from_graph`
+  (`crates/graph/src/account/calendar.rs`) projects a timed master in
+  `recurrenceTimeZone`, else `originalStartTimeZone`, and keys occurrences on
+  `originalStartTimeZone` (they carry no range). When both resolve and differ
+  the master and its exceptions' keys are on different clocks; this is an
+  accepted limit in `reference/graph.md`. Probe: create a series, move it to
+  another zone so `recurrenceTimeZone` diverges, read the server-expanded
+  `originalStart` values across a DST boundary and a date boundary. If master
+  metadata decides the right key, hydrate the master by `seriesMasterId`
+  (not selected today). Also check whether an echoed projected start, now an
+  IANA-named wall clock, round-trips through the restart path without
+  rewriting the range.
+- **ratatoskr cannot yet suppress a Graph exception's slot.** Consumer side,
+  for the ratatoskr repository: its override matching pairs by shared UID,
+  while bifrost-graph sets `uid` to each row's own event id and links an
+  occurrence by `recurrence_id` alone; and its `event_time_to_epoch` treats an
+  unrecognised zone name as UTC. bifrost now projects a Graph master on an
+  IANA-named series clock with the instant attached, so the zone half is
+  served; the linkage (series id or shared uid on occurrence rows) is not.
+- **The Graph Search API lane's series clock is assumed, not pinned.**
+  `search_with_graph_api` (`crates/graph/src/account/calendar.rs`) sends no
+  `Prefer`, and `occurrence_key` and the series-zone master projection assume
+  its rows arrive on the clock the code comment and `reference/graph.md` name
+  ("the zone Graph sent on the Search path"). No test drives a Search-lane
+  master or occurrence with an `originalStart`, so a Search hit on a
+  non-UTC series could key off its master unnoticed. Needs a live check of
+  what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
+- **CalDAV writes check bounds through the resource VTIMEZONE; the rest of
+  the codec still uses the tz database.** `check_written_bounds` and
+  `ical/vtimezone.rs` (`crates/caldav/src/ical.rs`) read a written body's
+  bounds through its own VTIMEZONE, but the projection, the explicit-instant
+  encoder and the second-pass fallback still resolve through the tz
+  database. Consequences, each a safe refusal or a read-side mismatch rather
+  than a wrong write: a patch the resource definition makes valid can read
+  back inverted (03:15 -> 02:45 under a definition whose gap is a day early);
+  a second-pass end written as `DURATION` is computed from the tz-database
+  start, so under a differing definition it is refused `ZONE_DEFINITION`
+  though the resource could carry it; an explicit instant the tz database
+  calls a fold second pass is refused before the resource definition is
+  consulted; a caller-built `EventTime::zoned_at` with an attached instant is
+  checked as a wall clock (the attachment is indistinguishable from the one
+  `resolve_bound` adds). Closing it is giving the codec one zone context per
+  resource, which is also the open read-side defect of the resource
+  VTIMEZONE not being read. (CALDAVPATCH review.)
+- **A CalDAV patch writes the canonical IANA TZID beside a VTIMEZONE kept
+  under its Windows name.** The projection canonicalises `W. Europe Standard
+  Time` to `Europe/Berlin`, so an edited bound is written under a TZID the
+  body does not define while the stored component keeps the Windows name
+  (RFC 5545 section 3.2.19). Pre-existing; the written-bounds check resolves
+  the new TZID by the tz database. Writing the TZID the stored line spells
+  would close it. (CALDAVPATCH review.)
+- **The CalDAV range guard treats a timed event with no end as unbounded.**
+  RFC 5545 section 3.6.1 ends a timed VEVENT with neither `DTEND` nor
+  `DURATION` at its start, and the writer now emits that zero-length form for
+  an end equal to the start, but the projection yields `end: None` and the
+  local range guard (`select_range_resource`, `crates/caldav/src/account.rs`)
+  admits it to any window on the collection-listing fallback. Treat a timed
+  missing end as zero-length there. (CALDAVPATCH review.)
 - **JMAP refuses a start edit that keeps its named clock when the start is
   spelled in another offset.** `refuse_rekeyed_overrides`
   (`crates/jmap/src/sync/calendar_mapping.rs`) gates on `start_clock_moves`,
@@ -294,12 +307,6 @@ by the yardstick, then build.
   the instance's all-day mode differs from its series'. Closing it needs the
   base event's `showWithoutTime` (a lookup by `uid` the projection does not
   make).
-- **The shared date-line writer emits an EXDATE period its reader drops.**
-  `bifrost_types::calendar::recurrence_dates::write_lines` with
-  `DateProperty::Exdate` and a `RecurrenceDate::Period` writes
-  `EXDATE;VALUE=PERIOD:...`, which `read_value` rejects. No caller passes a
-  period for EXDATE today (CalDAV and Google pass typed keys); the public
-  writer should refuse it.
 - **An EWS exception moved to another zone is keyed on its own clock.**
   `calendar_public.rs` keys `OriginalStart` on the row's `StartTimeZone`
   because `CalendarView` returns no master and no series zone; recorded as an
@@ -384,23 +391,26 @@ by the yardstick, then build.
   near `u64::MAX` can panic the next walk; it should be refused before it
   merges. (LEDGERWEDGE spar.)
 
-- **IMAP mail opens are not ranked ahead of walks.** Net admission now ranks
-  requests by `WorkClass` (Interactive ahead of live and backfill, a reserved
-  unit at each limit), but IMAP mail never goes through net: the session pool
-  (`imap/src/account/pool.rs` `acquire_member`) is FIFO and blind to class, and
-  a walk holding the only data session must reach a safe yield point before an
-  open can run. Needs class-aware checkout (the class does reach the pool's
-  callers inline, but inventory and hydration start provider workers it would
-  have to be carried into) and a decision on walk yield points. (PRIO spar,
-  filed not built.)
+- **Some IMAP walks still do not give their session to a queued open.** The
+  pool ranks returned sessions by class and an ordinary inventory walk yields
+  to a queued Interactive checkout (`imap/src/account/inventory.rs`
+  `WalkSession`), but three paths hold on: a walk on the one-shot UIDNOTSTICKY
+  fallback selection (`walk_held` on an ordinary session; yielding would void
+  the generation its ids carry, so it would have to end the walk and restart
+  after the open), the `UID SEARCH` series that stands in for a missing
+  UIDNEXT, and fresh capacity, which stays on the FIFO shared semaphore so a
+  sibling incarnation or push can take a freed slot before a queued open.
+  (IMAPPOOL spar, recorded as limits in `reference/imap.md`.)
 
-- **Graph background `$batch` claims spend the Interactive reserve.**
-  `graph/src/client.rs` `claims` caps a per-mailbox batch claim at 4 against a
-  shared limit of 4, so a full-width backfill batch runs as net's serialized
-  exception and an open waits for the whole exchange. Claiming 3 while the
-  server runs 4 would overcommit the mailbox; the fix is for Graph to split
-  non-Interactive batches to at most `limit - 1` sub-requests per mailbox.
-  (PRIO spar.)
+- **A one-session IMAP account can deadlock an inventory consumer that
+  hydrates before draining.** Pre-existing, found by the IMAPPOOL review: a
+  dense walk fills the 64-page channel, the consumer reads one page and awaits
+  a Backfill or Live `get_stream` before polling inventory again; inventory
+  waits for channel space holding the only session, and hydration's checkout
+  is not Interactive, so the walk's demand-driven release does not fire.
+  Fix candidates: release the session whenever a send would block (not only
+  on Interactive demand), or have any queued checkout count as demand while
+  the walk is blocked on output.
 
 - **A request's concurrency claim is held through credential waits and
   absorbed retry sleeps.** `net/src/request.rs` takes claims once before the
@@ -441,20 +451,30 @@ by the yardstick, then build.
   `inventory_walk.rs`). Seed the bookkeeping from the admitted cursor, without
   granting completion proof. Costs repair work, loses nothing. (ESTAB spar.)
 
-- **An absorbed short Graph 429 publishes no sibling hold.** Net still sleeps
-  a 429 whose wait is under `RetryPolicy::max_absorbed_wait` and retries; Gmail
-  records a project hold from its observer, but Graph does not, so sibling
-  requests on the same mailbox keep dispatching inside the server's wait. A
-  known budget hold should reach wire admission and engine scheduling
-  whoever retries, including refusals inside a Graph `$batch` response
-  (`crates/graph/src/account/batch.rs`). (RETRY spar, filed not built.)
+- **A Graph batch mixing mailboxes ignores a held mailbox.** Graph gates
+  Outlook requests and single-mailbox `$batch` envelopes on the mailbox hold
+  (`GraphClient::gate_budget`), but a mixed envelope is not gated, since
+  withholding it would fail the healthy mailboxes' legs too; it can dispatch
+  into a hold it helped publish. The fix is partition-before-send at the
+  four batch front ends: withheld legs go to the failed lane as typed local
+  refusals with the holding mailbox's budget, the rest are sent.
+  (GRAPHTHROTTLE spar.)
 
-- **A diagnostic drain timeout loses a received 503's hint.** Once a 5xx's
-  headers and `Retry-After` arrived, a deadline or inactivity expiry while
-  draining its body (`read_capped_response_body`, `crates/net/src/request.rs`)
-  returns a bare `Timeout` before the retry decision, so the server's timing
-  is lost. Return the received status and hint, recording the truncated body
-  separately. Pre-existing. (RETRY spar.)
+- **Graph downloads neither honour nor publish mailbox holds.**
+  `GraphClient::download_stream` bypasses `execute_wire`, so a download 429
+  publishes no hold and a held mailbox's downloads still dispatch. The error
+  observer also runs after net's diagnostic body drain, so a sibling can
+  dispatch while a 429's body is still arriving; a header-time observer
+  would close that window. (GRAPHTHROTTLE spar.)
+
+- **A Graph envelope-level error loses lane-correct outcomes.** A
+  single-mailbox `$batch` refused by a long mailbox hold (`LocalHold`, proven
+  unsent) is now a routine envelope error. Hydration (`account/get.rs`
+  `fetch_batch`, `?`) terminates the stream and discards EWS and routing
+  outcomes already collected for the chunk; reactions (`account/reactions.rs`)
+  puts every envelope error, a proven-unsent refusal included, in the
+  uncertain lane. Both should file a proven-unsent refusal per item in the
+  failed lane. (GRAPHTHROTTLE spar.)
 
 - **A mutation campaign can resubmit at once after a zero or elapsed hint.**
   Net floors its own waits at local backoff, but the terminal attempt does not
@@ -470,14 +490,6 @@ by the yardstick, then build.
   consumes would allow keyed admission; keep the reservation and late-refusal
   ordering. (RETRY spar; the three throttle stores themselves were kept.)
 
-- **A standalone `drive_changes_stream` with no control and no receivers
-  returns `Done` on a provider warning, progress or termination.** The status
-  branch treats `NoReceivers` as a reason to exit before the event outcome is
-  processed (`crates/sync/src/multiplexer/changes.rs`), so a provider
-  `Terminated` surfaces as `Done` and hides its `AccountError`. The engine
-  always holds a sentinel receiver, so only direct callers see it. (TLAG cold
-  review, P3.)
-
 - **The observer lag warning tells a consumer to reconcile from a durable
   checkpoint an observer does not hold.** `ChangesReceiver` observer lag
   (`crates/sync/src/delivery/mod.rs`, the lag warning text) says "reconcile
@@ -491,17 +503,6 @@ by the yardstick, then build.
   from its last durable checkpoint" and the `next_action` "re-read from the
   last durable checkpoint", `crates/sync/src/delivery/mod.rs`); reword that
   one, and the observer half of this entry is moot.
-
-- **bifrost-sync still compiles an HTTP stack for bandwidth types only.** Its
-  one normal edge to `bifrost-net` is for `BandwidthMeter`, `BandwidthRegistry`
-  and `BandwidthBudget` (`crates/sync/src/engine/mod.rs`, `engine/attach.rs`,
-  `engine/context.rs`, `control.rs`), all of which now live in
-  `bifrost-net-core` and are only re-exported by net. Switching the
-  `crates/sync/Cargo.toml` dependency and the `bifrost_net::` paths to
-  `bifrost-net-core` drops reqwest, hyper and h2 from sync's install graph
-  (tests keep net through the protocol dev-dependencies). Not done in the
-  net split because `crates/sync/` was owned by another item at the time;
-  add sync to `scripts/check_http_free.py` when it lands.
 
 - **A stored backfill completion marker can hide debt a prior attachment's
   change receipt reopens.** After any completion marker exists, a change
@@ -670,14 +671,6 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
-- **JMAP inventory reports a missing Email size as zero.** Now that
-  inventory entries reach consumers (`Change::Inventory`), the JMAP
-  projection (`crates/jmap/src/sync/inventory.rs`) fills
-  `Fingerprint::size` through the Email size accessor
-  (`crates/jmap/src/email/get.rs`), which maps an absent `size` to 0, so the
-  entry claims `Some(0)` rather than an unknown size. Preserve absence, or
-  refuse the field's absence, before a consumer trusts the value. Found by
-  the inventory-content spar.
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
   splits values and tombstones into separate vectors
@@ -687,14 +680,6 @@ by the yardstick, then build.
   reconciling the conflict at the producer, would make it so. Found by the
   inventory-content spar.
 
-- **Graph writes a References entry verbatim.** The shared entry rule
-  (`bifrost_types::message_id`) now refuses lone brackets and `<>()"\` inside
-  an id, and the MIME renderer writes every entry as one `<id>`, so a bare
-  entry survives an IMAP or Gmail read-back. Graph's draft writer
-  (`crates/graph/src/account/pim/drafts.rs`) still joins entries as given,
-  so a bare `a@b` reaches the header unbracketed; it should write
-  `<{reference_id(entry)}>` like the renderer. Found while working the
-  References entry; Graph was another agent's.
 - **Raw IMAP submission ignores `Resent-*` routing.** The envelope comes from
   From/Sender/To/Cc/Bcc (`HeaderMap::submission_envelope`) even when the raw
   message carries a resent block (RFC 5322 section 3.6.6), so a resend goes
@@ -764,27 +749,6 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **Low-level public doors can hand the engine a position from outside its
-  lineage bookkeeping (needs a ruling: guard or narrow).** The engine's own
-  paths cannot reach these (stored resume rows are purged at every lineage
-  begin, engine drives carry a control and the registry's cursor, and the
-  attached backfill writer's permits are revoked by a begin), but a consumer
-  calling the published low-level APIs directly can. The direct backfill
-  route is no longer one of them: it takes the caller's attachment fence,
-  compares the lane generation and settles owed marks before writing. Still
-  open: (1)
-  `InventoryFusion::run_resume_with_broadcast`
-  (`crates/sync/src/multiplexer/fusion.rs`) with a resume cursor kept from a
-  first G lineage, after G -> H -> G and with the current fence, passes
-  `decide_lineage` (it compares generations, not lineage ids) and can publish
-  and make durable a second-G receipt for a position that skips G's prefix;
-  (2) `drive_changes_stream` (`crates/sync/src/multiplexer/changes.rs`) with
-  `control: None` over a delivery gate whose ledger mirrors a lineage sends
-  through `publish_acknowledgeable` with no lineage gate and installs its
-  output cursor in the registry. Guarding them means
-  a lineage id on resume cursors or a mirror check on every door; narrowing
-  them removes a published capability. Reported by a cold review of the
-  lineage change (round 7).
 - **A live change-cursor write racing a scope retirement can still land
   unmarked.** A provider deletion or quarantine retires a scope in memory
   (epoch bump, then fence raise) before its purge reaches the writer. Reattach
@@ -861,16 +825,12 @@ Narrow edge cases, audits with no known defect, and design work.
   read through `declared_keys` at admission. Scope keys are the wrong
   substitute: they describe polling and would refuse a webhook on a
   mailbox-budget hold it never consumes.
-- **Two standalone `InventoryFusion` walks of one scope can overwrite each
-  other's terminal cursor.** `crates/sync/src/multiplexer/fusion.rs` (`run`,
-  `run_with_broadcast`, `run_resume_with_broadcast` take no establishment
-  owner). The engine's own callers hold `PendingCoverage::establishment_owner`
-  around a walk; a caller building fusions directly over a shared publisher and
-  registry can run two concurrently, and when neither begins a lineage (both
-  select the current generation) neither moves the fence, so the older walk's
-  terminal cursor can land after the newer one's. Predates scope lineages;
-  reported by a cold review of the lineage change. Either take the owner
-  inside the public entry points or narrow them.
+- **`HealAccount`'s `bad_boundary_batches` and `live_checkpoint_batch` knobs
+  are now set by no test.** `crates/sync/tests/common/recovery.rs`: the two
+  external tests that enabled them moved in-crate
+  (`crates/sync/src/multiplexer/drive_tests.rs`) when the public
+  `drive_changes_stream` was removed, so every constructor passes `None` /
+  `false`. Delete the knobs and their stream arms. (NARROW lateral.)
 
 - **`HydratedObjectKind::FlagsOnly` has no carrier for a server version.**
   A flags-only hydration (`crates/jmap/src/sync/hydrate.rs`) cannot return the
@@ -901,63 +861,38 @@ Narrow edge cases, audits with no known defect, and design work.
   the retention sweep's `PageRange` / `ProviderRegion` arms scan their scope's
   targets. Fine while one scope holds few same-kind proofs; revisit if a
   provider makes one bucket large.
-- **A Graph EWS Subscribe response the executor rejects loses the ids it
-  named.** `subscribe` (`crates/graph/src/account/ews_stream.rs`) records
-  and releases every id of a response it can read, but `EwsClient::execute`
-  (`crates/graph/src/ews/client.rs`) runs `check_response_error` and XML
-  validation before returning the body, so a mixed envelope (a success
-  naming an id beside an error result) or a malformed suffix reaches the
-  Subscribe task as an error with no ids, and Exchange keeps that streaming
-  subscription until it times out. Our request has one
-  `StreamingSubscriptionRequest`, so this needs a server answering it with
-  two response messages. Fix shape: a Subscribe-specific response
-  interpretation at the executor boundary that returns trustworthy ids
-  alongside the verdict; test it through the production interpretation, not
-  the scripted `EwsExecute`.
-- **EWS keeps retrying Unsubscribe for an id Exchange says is gone** (low).
-  A failed Unsubscribe now stays `Orphaned` even on a retired ledger, so every
-  later Subscribe or close retries it once. `ErrorSubscriptionNotFound` is
-  definitive, but `SoapFaultCode::parse` (`crates/graph/src/ews/mod.rs`) folds
-  it into `ErrorStreamingSubscriptionInvalid` with
-  `ErrorInternalServerTransientError`, so retiring the bucket would drop real
-  retry debt. Fix shape: a distinct not-found code that `ReleaseClaim::settle`
-  retires like an ownership denial.
-- **A Graph close walk waits out a stalled withdrawal pass** (low). The
-  retirement root (`push_tasks::close_account`) awaits every subscribe and
-  withdrawal pass admitted before the seal before its walk starts; a
-  withdrawal pass awaiting a slow DELETE (lock already dropped) therefore
-  holds the walk off unrelated rows until the close budget runs out. The
-  barrier exists because a withdrawal pass can install a lease after its
-  token check. Fix shape: have the pass re-check the token under the state
-  lock at its install, so only its install, not its DELETE wait, needs the
-  barrier.
-- **A multi-resource Graph subscribe holds all its resource locks while a
-  joined prerequisite DELETE is slow** (low). `lease_row`
-  (`crates/graph/src/account/push/webhook.rs`) joins an in-flight release's
-  DELETE of an unowned row while the transaction holds its whole lock set, so
-  a replacement subscribe for inbox and calendar stalls calendar row work
-  behind an old inbox DELETE. Narrower than the factory-wide stall it
-  replaced; fix shape would be to plan prerequisite DELETEs before taking the
-  set, or release and retake the set around the join.
-- **The EWS Subscribe parser accepts a `SubscriptionId` at any depth under a
-  `SubscribeResponseMessage`** (low). `parse_subscribe_response`
-  (`crates/graph/src/ews/streaming.rs`) checks only that an id sits inside a
-  result message, not that its parent is the message (or a
-  `StreamingSubscription` in it), so an id nested in an unrelated child
-  would be counted. Fix: track the element stack and accept only result
-  positions.
-- **Graph push teardown tests that do not pin their change** (low, test
-  bite). `fail_subscribe` (`crates/graph/src/account/ews_stream.rs`) logs a
-  Subscribe failure no session acked, and nothing in-process observes the
-  log. The two-id test puts its ids in separate result messages (the old
-  parser already returned both), so it does not pin the per-message
-  overwrite fix; the stopped-session-held-unpolled test lets stop win before
-  the answer, so it does not reach the handoff-end drop; the shared-DELETE
-  test scripts a success, so a joiner returning `Ok` regardless of the
-  verdict passes; `close_attempts_one_delete_per_server_id` passes with the
-  old walk's dedupe; and the orphan-ordering test passes with the old
-  session-start release. Each needs the interleaving that tells the old
-  behaviour from the new.
+- **EWS folds `ErrorInternalServerTransientError` into a streaming-named
+  code for every operation** (low). `SoapFaultCode::parse`
+  (`crates/graph/src/ews/mod.rs`) maps it to
+  `ErrorStreamingSubscriptionInvalid`, and the shared `check_response_error`
+  / `check_soap_fault` scans apply to FindFolder, FindItem, GetFolder,
+  GetItem and the writes too, so a transient server error on any of them
+  reaches the account boundary under a variant documented as "the worker
+  reconnects and creates a fresh subscription". The resulting
+  `Server(Unavailable)` is retryable either way; the naming and the
+  classification's evidence are what is wrong. Found by the GRAPHEWS scout.
+- **A failed disposal DELETE of a withdrawal pass waits for another
+  subscribe or close** (low). When a restoring withdrawal pass's install is
+  refused (superseded or retired) and the DELETE of the row it created
+  fails, the row stays as unleased debt (`reconcile_scopes`,
+  `crates/graph/src/account/push/webhook.rs`). The pass's own retry walks
+  intents and no longer sees it, so it waits for the next subscribe of the
+  resource or any close of the factory, exactly like a subscribe's failed
+  rollback. Whether an open account should sweep unleased debt on its own
+  timer is a separate decision. Raised by the GRAPHEWS cold review.
+- **`subscribing_on_a_closed_account_creates_nothing` does not pin its
+  guard** (low, test bite). Removing the early `shutdown` refusal in
+  `subscribe_graph` still passes: `create_and_register` refuses on the token
+  after taking the locks, with the same zero wire attempts. The test pins the
+  no-I/O outcome, not refusal before the lock wait. Raised by the GRAPHEWS
+  cold review.
+- **`reference/sync.md` says `close()` deletes no server-side
+  subscriptions** (low, docs). Its reopen-teardown paragraph states that
+  `close()` does not delete server-side subscriptions, so a forgotten handle
+  is an orphan until the provider expires it, while Graph's `close()`
+  retires its webhook rows and EWS ids (`reference/graph.md`, "`close()`
+  certifies push cleanup"). Whether the sentence is meant generically needs
+  rewording at the sync side. Found by the GRAPHEWS scout.
 - **Other crates hold the push lane lease across the terminal yield.**
   `crates/jmap/src/sync/push.rs`, `crates/google/src/account/push.rs` and
   `crates/imap/src/account/push.rs` each keep `_lease` from
@@ -996,24 +931,25 @@ Narrow edge cases, audits with no known defect, and design work.
   by such a refusal at all. Either the engine re-walks inventory after a
   mid-session schema clear, or providers get a preflight door that judges
   their payload before establishment.
-- **JMAP cancel maps `cannotUnsend` to `Request(PreconditionFailed)`.**
-  `Account::cancel_scheduled_send` documents `NotFound` / `ConcurrencyConflict`
-  for a send that already left the queue; JMAP sends the update with no
-  preflight read and an RFC 8621 `cannotUnsend` set error lands as
-  `PreconditionFailed` (`sync/error.rs` set-error mapping). Keep a schedule
-  the server confirms gone apart from one it can no longer withdraw, both
-  scoped to the submission. Found by the spar on the cancel gate.
-- **JMAP `send_message` drops a known schedule handle when the Email id is
-  missing.** When the Email create answers without a usable id,
-  `acknowledged_send_error` returns before the submission id is read, so a
-  scheduled send whose submission id IS known reports a partial error rather
-  than a receipt with its handle. Build the receipt identity and the implicit
-  outcome independently. Found by the spar on the unidentified schedule.
-- **JMAP `draft_send` does not check for a pending or final submission.** It
-  requires `$draft` only; a failed Sent move leaves `$draft` set on an
-  already-submitted Email, and a stale handle can submit it again.
-  `draft_update::check_editable` is the shared check `draft_update` and
-  `draft_discard` run. Found by the spar on `draft_discard`.
+- **A JMAP reschedule can race a `draft_send` of the same Email into a
+  double send.** `reschedule_send` cancels the pending submission under
+  `ifInState`, then creates the replacement unguarded. A `draft_send` of the
+  same Email (whose `$draft` survived a failed Sent move) that reads the
+  post-cancel EmailSubmission state passes its eligibility query (which
+  excludes `canceled`) and its guarded create lands; the replacement then
+  submits the Email a second time. Guarding the replacement with the cancel's
+  `newState` alone would let unrelated submission churn cancel a schedule
+  with nothing queued, so it needs a re-query on mismatch (is the Email
+  already pending or final?) with a bounded retry, or per-Email
+  serialization of both doors. Found by the spar on draft_send's guarded
+  submission.
+- **JMAP sends could recover an unnamed Email id from `createdIds`.** A send
+  whose Email create answered no usable id and whose submission echoed none
+  is now a correlated receipt with a target-less staging record. Sending
+  `"createdIds": {}` on the send request and reading the response map for
+  `c0` / `i0` (RFC 8620 s3.3) would be a third identity source, subject to
+  the same contradiction checks as the echo, and would let the per-item
+  implicit answer be attributed. Found by the same spar.
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - sync: the operator-override warning moved from `user_safe` to
@@ -1044,14 +980,6 @@ Narrow edge cases, audits with no known defect, and design work.
   continues a different walk (CalDAV can skip newly eligible resources, Graph
   keeps fetching the old interval). Pre-existing for bounds; the viewer zone
   adds one more input.
-
-- **CalDAV event writes emit a one-offset VTIMEZONE.** `push_vtimezones`
-  writes a single STANDARD block at the event's own offset (documented
-  limit in `reference/caldav.md`), so a server that trusts the supplied
-  component misreads a recurring event across a DST change.
-  `viewer_timezone_calendar` (the range query's VTIMEZONE) now builds the
-  zone's full transition history from jiff; the writer could use the same
-  builder.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the

@@ -499,7 +499,6 @@ pub(in crate::engine) async fn run_establish(
         }
         let fusion = crate::multiplexer::InventoryFusion {
             expected_fence: *walk_fence,
-            account_id: account_id.clone(),
             cursors: Arc::clone(&cursors),
             publisher: PagePublisher::new(
                 delivery,

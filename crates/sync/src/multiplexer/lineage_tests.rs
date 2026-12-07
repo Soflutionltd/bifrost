@@ -175,7 +175,6 @@ impl Harness {
             .unwrap();
         InventoryFusion {
             expected_fence: self.coverage.scope_fence(&scope()),
-            account_id: self.account.clone(),
             cursors: Arc::new(CursorRegistry::new()),
             publisher: crate::delivery::PagePublisher::new(
                 Arc::clone(&self.delivery),
@@ -459,8 +458,8 @@ async fn ckpt_live_drive_keeps_fusion_authority_through_cutover() {
             Arc::clone(&fusion.cursors),
             Arc::clone(&h.delivery),
             view.clone(),
-            Some(h.control.clone()),
-            Some(fusion.cursors.drive_generation(&scope())),
+            h.control.clone(),
+            fusion.cursors.drive_generation(&scope()),
         )
         .await
         .expect("live drive");
@@ -703,8 +702,8 @@ async fn a_live_drive_announces_its_input_generation_and_stops_after_a_begin() {
             Arc::clone(&registry),
             Arc::clone(&h.delivery),
             view.clone(),
-            Some(h.control.clone()),
-            Some(registry.drive_generation(&scope())),
+            h.control.clone(),
+            registry.drive_generation(&scope()),
         )
     };
     drive(&h).await.expect("drive");
@@ -768,8 +767,8 @@ async fn a_live_drive_on_a_closed_gate_installs_no_cursor() {
         Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view.clone(),
-        Some(h.control.clone()),
-        Some(registry.drive_generation(&scope())),
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");
@@ -883,15 +882,17 @@ async fn a_provider_supplied_retirement_is_refused() {
         })]
     }));
     let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
     let outcome = crate::multiplexer::changes::drive_changes_stream(
         &account,
         scope(),
         cursor(b"G1"),
-        Arc::new(CursorRegistry::new()),
+        Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view,
-        Some(h.control.clone()),
-        None,
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");
@@ -948,15 +949,17 @@ async fn a_provider_supplied_inventory_entry_is_refused() {
         })]
     }));
     let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
+    registry.put(cursor(b"G1"));
     let outcome = crate::multiplexer::changes::drive_changes_stream(
         &account,
         scope(),
         cursor(b"G1"),
-        Arc::new(CursorRegistry::new()),
+        Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view,
-        Some(h.control.clone()),
-        None,
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");
@@ -1046,83 +1049,36 @@ async fn a_drive_of_a_cursor_outside_the_registry_mints_nothing() {
         })]
     }));
     let (_boundary, view) = crate::cancel::Boundary::new();
-    // No registry generation at all; then a current registry generation
-    // paired with a cursor the caller kept, which is not the registry's.
+    // A current registry generation paired with a cursor the caller kept,
+    // which is not the registry's.
     let registry = Arc::new(CursorRegistry::new());
     registry.put(cursor(b"G9"));
-    for generation in [None, Some(registry.drive_generation(&scope()))] {
-        let outcome = crate::multiplexer::changes::drive_changes_stream(
-            &account,
-            scope(),
-            cursor(b"G1"),
-            Arc::clone(&registry),
-            Arc::clone(&h.delivery),
-            view.clone(),
-            Some(h.control.clone()),
-            generation,
-        )
-        .await
-        .expect("drive");
-        assert!(
-            matches!(
-                outcome,
-                crate::multiplexer::changes::ChangesEvent::Terminated(_)
-            ),
-            "{generation:?}: {outcome:?}"
-        );
-        assert_eq!(h.coverage.pending_checkpoints(), 0, "no receipt was minted");
-        assert!(
-            h.drain()
-                .iter()
-                .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_)))
-        );
-        assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G9")));
-    }
-}
-
-/// A drive with no control has no lineage authority: it announces nothing,
-/// and an identity-bearing output cursor is not judged against an
-/// announcement it never made.
-#[tokio::test]
-async fn a_standalone_drive_announces_nothing() {
-    let (mut h, _) = Harness::seeded().await;
-    let mut account = crate::test_common::StubAccount::new(vec![scope()]);
-    account.cursor_identity = Some(classify);
-    account.changes_hook = Some(Arc::new(|_| {
-        vec![SyncEvent::Batch(bifrost_types::Batch {
-            items: Vec::new(),
-            page_boundary: bifrost_types::PageBoundary::Final,
-            server_latency: std::time::Duration::ZERO,
-            bytes_in: 0,
-            checkpoint: Some(Checkpoint::Change(cursor(b"G2"))),
-        })]
-    }));
-    let (_boundary, view) = crate::cancel::Boundary::new();
     let outcome = crate::multiplexer::changes::drive_changes_stream(
         &account,
         scope(),
         cursor(b"G1"),
-        Arc::new(CursorRegistry::new()),
+        Arc::clone(&registry),
         Arc::clone(&h.delivery),
-        view,
-        None,
-        None,
+        view.clone(),
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");
     assert!(
-        !matches!(
+        matches!(
             outcome,
             crate::multiplexer::changes::ChangesEvent::Terminated(_)
         ),
         "{outcome:?}"
     );
-    let events = h.drain();
-    assert!(!events.is_empty());
+    assert_eq!(h.coverage.pending_checkpoints(), 0, "no receipt was minted");
     assert!(
-        events.iter().all(|event| announced(event).is_none()),
-        "{events:?}"
+        h.drain()
+            .iter()
+            .all(|event| !matches!(event.event.as_ref(), SyncEvent::Batch(_)))
     );
+    assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G9")));
 }
 
 /// An empty backfill partition publishes no page, so nothing admits its
@@ -1306,8 +1262,8 @@ async fn a_live_checkpoint_naming_another_scope_is_refused() {
         Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view,
-        Some(h.control.clone()),
-        Some(registry.drive_generation(&scope())),
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");
@@ -1337,15 +1293,16 @@ async fn a_live_drive_of_another_scopes_cursor_is_refused() {
     let (h, _) = Harness::seeded().await;
     let account = crate::test_common::StubAccount::new(vec![scope()]);
     let (_boundary, view) = crate::cancel::Boundary::new();
+    let registry = Arc::new(CursorRegistry::new());
     let result = crate::multiplexer::changes::drive_changes_stream(
         &account,
         scope(),
         crate::test_common::cursor_for(&other_scope(), b"G1"),
-        Arc::new(CursorRegistry::new()),
+        Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view,
-        Some(h.control.clone()),
-        None,
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await;
     assert!(
@@ -1423,8 +1380,8 @@ async fn a_live_done_checkpoint_follows_its_announcement() {
         Arc::clone(&registry),
         Arc::clone(&h.delivery),
         view,
-        Some(h.control.clone()),
-        Some(registry.drive_generation(&scope())),
+        h.control.clone(),
+        registry.drive_generation(&scope()),
     )
     .await
     .expect("drive");

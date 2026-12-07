@@ -11,11 +11,13 @@
 //! Output is a unified `SyncEvent<Change>` stream on the account's
 //! broadcast channel.
 
-pub mod changes;
+pub(crate) mod changes;
 mod deletions;
 #[cfg(test)]
 mod disturbance_tests;
-pub mod fusion;
+#[cfg(test)]
+mod drive_tests;
+pub(crate) mod fusion;
 mod lifecycle;
 pub mod poll;
 use crate::cursor::membership::membership_to_cursor_scopes;
@@ -48,9 +50,11 @@ use crate::error::Error;
 use crate::types::MultiplexerConfig;
 
 pub(crate) use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent, PagePublisher};
-pub use changes::{ChangesEvent, drive_changes_stream};
+pub(crate) use changes::ChangesEvent;
+#[cfg(test)]
+pub(crate) use changes::drive_changes_stream;
 pub(crate) use deletions::{DeletionMark, PendingDeletions, Revalidation};
-pub use fusion::{FusionOutcome, InventoryFusion};
+pub(crate) use fusion::{FusionOutcome, InventoryFusion};
 pub use poll::{AdaptiveCadence, PollSchedule};
 
 /// Handle the engine stashes in the per-account slot for the
@@ -694,8 +698,8 @@ async fn spawn_scope_poll_inner(
                         drive_cursors,
                         delivery,
                         boundary,
-                        Some(control.clone()),
-                        Some(registry_generation),
+                        control.clone(),
+                        registry_generation,
                             Some(crate::engine::drive_start::StreamAdmission {
                                 scheduler: &scheduler,
                                 account_id: &account_id,
@@ -935,7 +939,7 @@ async fn handle_drive_outcome(
         other => other,
     };
     match outcome {
-        Ok(ChangesEvent::Advanced | ChangesEvent::Done) => DriveRecovery {
+        Ok(ChangesEvent::Done) => DriveRecovery {
             advanced,
             exit: None,
         },

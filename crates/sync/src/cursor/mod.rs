@@ -227,10 +227,10 @@ pub struct DriveGeneration {
 }
 
 impl DriveGeneration {
-    /// Construct a fence pair. The type is `#[non_exhaustive]`, so this
-    /// is how a consumer outside the crate names one - `drive_changes_stream`
-    /// takes it, and a caller driving that surface directly needs to be
-    /// able to build one.
+    /// Construct a fence pair. The type is `#[non_exhaustive]`, so this is how
+    /// a consumer outside the crate names one for the public registry fences
+    /// that take it (`publish_if_drive_generation`, `park_scope_for_drive`).
+    /// The registry's own leases and snapshots issue current ones.
     #[must_use]
     pub fn new(registry: TopologyGeneration, scope: ScopeDeleteGeneration) -> Self {
         Self { registry, scope }

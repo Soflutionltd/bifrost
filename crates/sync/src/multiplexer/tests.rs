@@ -68,7 +68,11 @@ async fn fresh_bad_checkpoint_terminates_only_its_cursor_scope() {
     cursors.put(cursor.clone());
     let (tx, mut rx) = broadcast::channel(4);
     let delivery = Arc::new(ChangeDelivery::new(tx));
-    let (_boundary, view) = crate::cancel::Boundary::new();
+    let (boundary, view) = crate::cancel::Boundary::new();
+    let (priority, _priority) = watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _bandwidth) = watch::channel(None);
+    let control = SyncControl::new(AccountId("fresh".into()), boundary, priority, bandwidth);
+    let generation = cursors.drive_generation(&scope);
     let result = drive_changes_stream(
         &account,
         scope.clone(),
@@ -76,8 +80,8 @@ async fn fresh_bad_checkpoint_terminates_only_its_cursor_scope() {
         cursors,
         delivery,
         view,
-        None,
-        None,
+        control,
+        generation,
     )
     .await;
     let Err(Error::Account(error)) = result else {

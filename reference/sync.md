@@ -1554,8 +1554,8 @@ helper
 built after a reset for work begun before it is indistinguishable from fresh
 work; the method's doc makes that ordering the caller's. A completion partition
 the ledger does not permit (`completion_permitted`) is answered
-`AckOutcome::Withheld(CompletionRefusal::OpenDebt)` with nothing written, on
-both routes: the marker is what makes the next attach skip the scope, and the
+`AckOutcome::Withheld(CompletionRefusal::OpenDebt)` with nothing written: the
+marker is what makes the next attach skip the scope, and the
 debt it would hide is mail the user is owed. The helper is the published door,
 built by `SyncEngine::backfill_checkpoint_writer` or, for a standalone writer,
 by `WriterHandle::backfill_checkpoint_writer`.
@@ -1577,13 +1577,13 @@ holds its strong sender until it is polled or dropped. Pinned by
 `engine::reattach_tests::a_retained_backfill_helper_does_not_hold_detach_open`
 and `a_standalone_backfill_helper_does_not_keep_its_writer_alive`.
 
-`BackfillCheckpointTarget::direct(store, fence, scope, generation)` takes the
-caller's attachment fence and the generation returned by `read_backfill_lane`
-at the start of the attempt. Claim ownership before reading the position and
-serialize writes made under that fence. Both routes compare the attempt's
-generation when the store writes. A write under a retired generation returns
-`Error::Superseded`. The direct route also settles any owed purge marks for
-the scope and returns `Error::Superseded`. Begin a new attempt from a fresh read.
+Those two doors are the only way to obtain a target: the writer issues it.
+A bare-store route (`BackfillCheckpointTarget::direct`, writing straight at a
+store under the caller's own attachment fence) was removed by owner ruling
+(2026-12-06) as a door that bypassed the writer's lineage bookkeeping. An
+engine-less caller loses nothing it needs: `WriterHandle::spawn` claims the
+attachment itself, and its helper settles owed marks and tracks delivery loss
+as the engine's does. `loss_baseline` is therefore always present.
 
 A `SyncEngine::reattach` call or an engine-initiated reopen queues behind `Pause` and runs after
 resume: pause is a quiescence boundary, not permission to open a
@@ -1752,13 +1752,21 @@ wider scope is evidence and nothing more. For a folder scope:
   and retains the shared slot through dequeue of the terminal event. An
   observer can lose the announcement to ring overflow. Every later live
   publication of the scope repeats the announcement.
-- Only an engine-owned live drive announces: `drive_changes_stream` with a
-  control and a registry generation, whose input is the registry's current
-  cursor (checked, not inferred from the generation). A drive without a
-  control, or handed a cursor other than the registry's,
+- Every live drive is engine-owned: `drive_changes_stream_admitted` takes a
+  control and a registry drive generation, not optional ones. It announces
+  only when its input is the registry's current cursor (checked, not inferred
+  from the generation). A drive handed a cursor other than the registry's
   announces nothing and judges no output cursor's generation; on a scope with
   a lineage the gate refuses it, so it mints no receipt and asks for a restart.
-  A retained cursor of a retired lineage cannot be re-minted that way.
+  A retained cursor of a retired lineage cannot be re-minted that way. The
+  public control-less `drive_changes_stream` and the public `InventoryFusion`
+  run methods were removed by owner ruling (2026-12-06): a control-less drive
+  sent through no lineage gate and installed its cursor unconditionally, a
+  consumer's resume cursor kept across G -> H -> G passed `decide_lineage`
+  (which compares generations, not lineage ids), and a consumer's fusion took
+  no establishment owner, so two walks of one scope could overwrite each
+  other's terminal cursor. A custom change producer now reaches consumers by
+  implementing `Account`.
 - A resumed walk that asks for its scope's restart (a condemned resume
   position) has its stored row deleted by `run_establish` before it returns,
   under the owner, so the retry walks the scope fresh instead of failing on the
@@ -1799,7 +1807,6 @@ The pins: `an_empty_renumbered_folder_announces_its_generation_and_retires_the_o
 `a_resume_never_begins_over_a_present_lineage`,
 `a_drive_of_a_cursor_outside_the_registry_mints_nothing`,
 `a_failed_walk_hands_back_the_fence_its_begin_minted`,
-`a_standalone_drive_announces_nothing`,
 `an_empty_backfill_of_another_generation_concludes_nothing`,
 `a_page_checkpoint_of_another_generation_is_refused_at_the_page`,
 `an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks`, the
@@ -1997,8 +2004,7 @@ ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
 - Each publication of a lease-holding live drive (the multiplexer poll and the
   push reconciler, through `CursorRegistry::with_drive_entry`) carries the
   next position of the chain of the entry the lease captured, and installs it.
-  A public `drive_changes_stream` carries none: two callers can start from one
-  entry. A batch of changes that reached no numbered receiver ends the chain:
+  A drive without a lease carries none (only tests build one). A batch of changes that reached no numbered receiver ends the chain:
   its installed entry starts a new rootless one, so no later receipt is
   adopted past changes no consumer committed (resuming from the older row
   offers them again). A checkpoint-free page of changes that reached nobody
@@ -2061,7 +2067,7 @@ retirement a prior attachment decided (a raised fence) but died before making
 durable, which adoption cannot see. Pinned by `crates/sync/tests/
 snapshot_diff_ghost.rs` and the `cursor::chain` unit tests.
 
-`InventoryFusion::run_with_broadcast` follows the same shape for
+The engine's inventory fusion (`InventoryFusion::run_admitted`, crate-private) follows the same shape for
 `EstablishViaInventory` scopes: inventory batches stream as the
 cursor-establishment pass progresses. A provider may attach a page checkpoint
 before its terminal cursor exists; that checkpoint persists only after the
@@ -3388,8 +3394,8 @@ typed handle onto the attached account's single writer, bound to one consumer
 backfill attempt on one scope (see "Lifecycle" for the permit). The runner no
 longer persists (the ack writer does), so the wrapper is unused on the hot path
 today; consumers obtain one through `SyncEngine::backfill_checkpoint_writer`
-when they need the published helper, or build one over a bare store with
-`BackfillCheckpointTarget::direct`.
+when they need the published helper, or from a standalone writer through
+`WriterHandle::backfill_checkpoint_writer`.
 
 `BackfillPartitionOutcome` carries counts and one `PartitionVerdict`:
 `Exhausted { degraded }`, `MoreBeyond { degraded }`, `EndedUnannounced`, or
@@ -6492,9 +6498,14 @@ Custom change producers read the cursor and generation together via
 settles owed purges and checks retirement admission before returning authority,
 including for an empty lane. Install that generation with
 `CursorRegistry::put_with_generation`, `Multiplexer::register_cursor`, or
-`Multiplexer::fuse_inventory_done` as appropriate. When driving changes
-directly, pass the cursor and drive generation supplied by the same
-`CursorRegistry::with_drive` invocation to `drive_changes_stream`.
+`Multiplexer::fuse_inventory_done` as appropriate. There is no public one-shot
+change driver any more: the public `drive_changes_stream` was removed by owner
+ruling (2026-12-06), so a producer whose changes should flow through the
+engine's delivery and checkpoint machinery does so as an `Account`, polled by
+the engine or by a `Multiplexer` it runs. `CursorRegistry::with_drive` stays a
+registry primitive for caller-managed work, with
+`publish_if_drive_generation` for caller-managed publication; that install
+writes no lane generation and no row ancestry.
 
 Custom backfill producers obtain the resume row and permit through
 `backfill_checkpoint_writer`. Stamp the permit's `lane_generation()` on the
@@ -7371,8 +7382,9 @@ crates/sync/src/
     lifecycle.rs          // LifecycleWorker, reconnect policy and ordered transitions
     lifecycle_tests.rs    // lifecycle and topology projection contract tests
     tests.rs              // polling, cadence and token ownership contract tests
-    changes.rs            // drive_changes_stream + ChangesEvent
-    fusion.rs             // InventoryFusion::run_with_broadcast
+    changes.rs            // drive_changes_stream_admitted + ChangesEvent (crate-private)
+    drive_tests.rs        // live drive poll-arm and checkpoint contract tests
+    fusion.rs             // InventoryFusion::run_admitted (crate-private)
     poll.rs               // adaptive cadence helper
   backfill/
     mod.rs                // account-keyed read-only BackfillRegistry projection

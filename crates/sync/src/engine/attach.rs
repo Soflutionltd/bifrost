@@ -1665,7 +1665,6 @@ async fn walk_deferred_item(
             }
             let fusion = crate::multiplexer::InventoryFusion {
                 expected_fence: inventory.fence,
-                account_id: account_id.clone(),
                 cursors: Arc::clone(&cursors),
                 publisher: crate::delivery::PagePublisher::new(
                     Arc::clone(&ctx.delivery),

@@ -330,8 +330,8 @@ impl Reconciler {
                             cursors,
                             delivery,
                             boundary,
-                            Some(control.clone()),
-                            Some(registry_generation),
+                            control.clone(),
+                            registry_generation,
                             Some(crate::engine::drive_start::StreamAdmission {
                                 scheduler: &scheduler,
                                 account_id: &account_id,
@@ -394,10 +394,7 @@ impl Reconciler {
                 }
             };
             match outcome {
-                ChangesEvent::Advanced
-                | ChangesEvent::Done
-                | ChangesEvent::Deferred
-                | ChangesEvent::Stopped => {}
+                ChangesEvent::Done | ChangesEvent::Deferred | ChangesEvent::Stopped => {}
                 ChangesEvent::Paused => {
                     work.restore(scope);
                     return Ok(());

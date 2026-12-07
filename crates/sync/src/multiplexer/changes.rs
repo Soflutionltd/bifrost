@@ -52,8 +52,6 @@ use super::{ChangeDelivery, EventScope, MultiplexerEvent};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ChangesEvent {
-    /// Driver advanced past a `Batch` with a cursor checkpoint.
-    Advanced,
     /// Driver saw a `Done` and exited cleanly.
     Done,
     /// The provider deferred the drive before opening the stream. The
@@ -94,30 +92,29 @@ pub enum ChangesEvent {
 /// is not a sound basis for suppressing the object's inventory copy;
 /// see the `LiveSupersedes` type docs for the full argument.
 ///
-/// A published change checkpoint always carries its `AckToken`. The claim
-/// that it does not was raised and REFUTED with evidence, so do not re-file it:
-/// the `publish` closure sets the publication whenever `control` and
-/// `checkpoint` are both present, both production callers
-/// (`multiplexer/mod.rs` and `push/reconciler.rs`) pass `Some(control)`, and
-/// `emit_backfill_complete` publishes unconditionally. The invariant is now
-/// pinned by `a_published_change_checkpoint_always_carries_its_publication_id`
-/// (ablated - it bites), which is what makes it enforced rather than merely
-/// observed. New evidence, not a re-reading, is what would reopen this.
+/// A published change checkpoint always carries its `AckToken`: every drive
+/// has a control, and the `publish` closure mints the publication whenever
+/// the event carries a checkpoint. Pinned by
+/// `a_published_change_checkpoint_always_carries_its_publication_id`.
 ///
 /// Takes the account's `ChangeDelivery` rather than its raw sender because a
 /// published checkpoint registers a claim that only a NUMBERED receiver can
 /// answer for, and only the delivery gate knows whether one took delivery.
 /// Checkpoint-free data follows the same reservation path as checkpointed data.
+///
+/// The test door: a drive with no scheduler admission and no leased chain
+/// position. Production enters through `drive_changes_stream_admitted`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn drive_changes_stream(
+pub(crate) async fn drive_changes_stream(
     account: &dyn Account,
     scope: CursorScope,
     cursor: ChangeCursor,
     cursors: Arc<CursorRegistry>,
     delivery: Arc<ChangeDelivery>,
     boundary: BoundaryView,
-    control: Option<SyncControl>,
-    registry_generation: Option<crate::cursor::DriveGeneration>,
+    control: SyncControl,
+    registry_generation: crate::cursor::DriveGeneration,
 ) -> Result<ChangesEvent, Error> {
     drive_changes_stream_admitted(
         account,
@@ -137,9 +134,17 @@ pub async fn drive_changes_stream(
 /// `leased` is the registry entry the drive's lease captured
 /// (`CursorRegistry::with_drive_entry`), whose row ancestry
 /// (`cursor::chain`) the drive's publications extend. Only the engine's own
-/// lease-holding drives pass one: a public caller can start two drives from one
-/// entry, so its publications carry no position and a saved acknowledgement of
-/// one never becomes durable after a restart.
+/// lease-holding drives pass one: a drive without a lease can be one of two
+/// started from one entry, so its publications carry no position and a saved
+/// acknowledgement of one never becomes durable after a restart.
+///
+/// Every drive carries a control and a registry drive generation. A public
+/// `drive_changes_stream` taking both as optional existed and was removed by
+/// owner ruling (2026-12-06): a control-less drive sent through no lineage
+/// gate and installed its output cursor unconditionally, and on a status event
+/// that reached no receiver it answered `Done`, hiding a provider
+/// `Terminated`. The engine always passed both, so those branches were a
+/// shape only tests built, and they went with the door.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_changes_stream_admitted(
     account: &dyn Account,
@@ -148,17 +153,13 @@ pub(crate) async fn drive_changes_stream_admitted(
     cursors: Arc<CursorRegistry>,
     delivery: Arc<ChangeDelivery>,
     mut boundary: BoundaryView,
-    control: Option<SyncControl>,
-    registry_generation: Option<crate::cursor::DriveGeneration>,
+    control: SyncControl,
+    registry_generation: crate::cursor::DriveGeneration,
     mut admission: Option<crate::engine::drive_start::StreamAdmission<'_>>,
     leased: Option<crate::cursor::RegisteredCursor>,
 ) -> Result<ChangesEvent, Error> {
-    let _activity = match &control {
-        Some(control) => match control.begin_activity() {
-            Some(activity) => Some(activity),
-            None => return Ok(refused_activity_outcome(boundary.peek())),
-        },
-        None => None,
+    let Some(_activity) = control.begin_activity() else {
+        return Ok(refused_activity_outcome(boundary.peek()));
     };
     // The drive repeats its INPUT cursor's generation on every batch (see
     // `crate::cursor::lineage`): a consumer that missed the establishment's
@@ -166,14 +167,13 @@ pub(crate) async fn drive_changes_stream_admitted(
     // fence and the lineage are captured with the input position, so a drive
     // that outlives a reset or a lineage begin publishes nothing more.
     //
-    // Only an engine-owned drive announces: one with a control (whose coverage
-    // ledger admits the announcement against the scope's lineage) AND a
-    // registry generation (whose input is the registry's cursor, installed
-    // under the current lineage). A standalone drive has no lineage authority,
-    // and a drive handed a retained cursor cannot prove which lineage wrote
-    // it: after G -> H -> G its generation matches the current lineage while
-    // its position predates it. Such a drive announces nothing, so on a scope
-    // with a lineage the gate refuses it and it asks for a restart.
+    // Only a drive of the registry's cursor announces: its control's coverage
+    // ledger admits the announcement against the scope's lineage, and its
+    // input was installed under the current lineage. A drive handed a retained
+    // cursor cannot prove which lineage wrote it: after G -> H -> G its
+    // generation matches the current lineage while its position predates it.
+    // Such a drive announces nothing, so on a scope with a lineage the gate
+    // refuses it and it asks for a restart.
     //
     // "The registry's cursor" is checked, not assumed from the generation: a
     // caller could pair a current drive generation with a cursor it kept.
@@ -191,19 +191,12 @@ pub(crate) async fn drive_changes_stream_admitted(
         .snapshot_registered(&scope)
         .filter(|entry| entry.cursor == cursor);
     let from_registry = registered.is_some();
-    let lane_generation = registry_generation
-        .and(registered)
-        .and_then(|entry| entry.lane_generation);
+    let lane_generation = registered.and_then(|entry| entry.lane_generation);
     // The position the next publication extends. Only from the entry the lease
-    // captured, and only for an engine-owned drive: a position is never
-    // inferred from a byte-equal registry lookup.
+    // captured: a position is never inferred from a byte-equal registry
+    // lookup.
     let mut position = leased
-        .filter(|entry| {
-            entry.cursor == cursor
-                && registry_generation.is_some()
-                && control.is_some()
-                && lane_generation.is_some()
-        })
+        .filter(|entry| entry.cursor == cursor && lane_generation.is_some())
         .and_then(|entry| entry.chain);
     // A deferred turn returns before the establishment-window check below, on
     // purpose: a scope whose window was voided is restarted by its first
@@ -220,36 +213,28 @@ pub(crate) async fn drive_changes_stream_admitted(
         return Ok(refused_activity_outcome(request));
     }
     if from_registry
-        && registry_generation
-            .is_some_and(|generation| cursors.drive_generation(&scope) == generation)
+        && cursors.drive_generation(&scope) == registry_generation
         && account.defer_changes(&cursor)
     {
         return Ok(ChangesEvent::Deferred);
     }
-    let announced = control
-        .as_ref()
-        .zip(registry_generation)
-        .filter(|_| from_registry)
-        .and_then(|_| {
+    let announced = from_registry
+        .then(|| {
             crate::cursor::lineage::announced_generation(
                 &scope,
                 account.cursor_identity(&cursor).as_ref(),
             )
-        });
-    let gate = control.as_ref().map(|control| {
-        let coverage = control.publication_ledger();
-        let fence = coverage.scope_fence(&scope);
-        (coverage, fence)
-    });
+        })
+        .flatten();
+    let coverage = control.publication_ledger();
+    let fence = coverage.scope_fence(&scope);
     // A control whose ledger is not the one this gate numbers receivers
     // against cannot publish here at all: every checkpoint it registered
     // would be counted against receivers that can never acknowledge it. Only
-    // a standalone caller can pair them wrongly, so it gets the wiring error
-    // before the provider stream is opened. An unbound gate is claimed for
-    // this ledger here, so the pair holds for the whole drive.
-    if let Some((coverage, _)) = &gate
-        && !delivery.claim_ledger(coverage)
-    {
+    // a wiring error can pair them wrongly, so it is refused before the
+    // provider stream is opened. An unbound gate is claimed for this ledger
+    // here, so the pair holds for the whole drive.
+    if !delivery.claim_ledger(&coverage) {
         return Err(Error::DeliveryLedgerMismatch);
     }
     // An establishment window a delivery disturbance voided refuses every
@@ -259,10 +244,8 @@ pub(crate) async fn drive_changes_stream_admitted(
     // catches a voided cursor a reattach staged and cut over) and on any
     // disturbance while it waits on the provider. Subscribed before the first
     // question, so a disturbance landing between the two still wakes it.
-    let mut disturbances = gate.as_ref().map(|(coverage, _)| coverage.disturbances());
-    if let Some((coverage, _)) = &gate
-        && coverage.establishment_disturbed(&scope)
-    {
+    let mut disturbances = coverage.disturbances();
+    if coverage.establishment_disturbed(&scope) {
         return Ok(disturbed_outcome(
             &cursors,
             &delivery,
@@ -281,12 +264,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         if let Some(admission) = &mut admission {
             let resumed = tokio::select! {
                 biased;
-                () = async {
-                    match &gate {
-                        Some((coverage, fence)) => coverage.fence_moved(&scope, *fence).await,
-                        None => std::future::pending().await,
-                    }
-                } => return Ok(ChangesEvent::Done),
+                () = coverage.fence_moved(&scope, fence) => return Ok(ChangesEvent::Done),
                 resumed = admission.resume() => resumed,
             };
             match resumed {
@@ -296,12 +274,11 @@ pub(crate) async fn drive_changes_stream_admitted(
                 Err(error) => return Err(error),
             }
         }
-        if registry_generation
-            .is_some_and(|generation| cursors.drive_generation(&scope) != generation)
-        {
+        if cursors.drive_generation(&scope) != registry_generation {
             return Ok(ChangesEvent::Done);
         }
-        let event = match poll_next_event(&mut stream, &mut boundary, disturbances.as_mut()).await {
+        let event = match poll_next_event(&mut stream, &mut boundary, Some(&mut disturbances)).await
+        {
             PolledEvent::Event(event) => event,
             PolledEvent::StreamEnded => return Ok(ChangesEvent::Done),
             PolledEvent::Boundary(outcome) => return Ok(outcome),
@@ -313,9 +290,7 @@ pub(crate) async fn drive_changes_stream_admitted(
                 if matches!(request, BoundaryRequest::Pause | BoundaryRequest::Stop) {
                     return Ok(refused_activity_outcome(request));
                 }
-                if let Some((coverage, _)) = &gate
-                    && coverage.establishment_disturbed(&scope)
-                {
+                if coverage.establishment_disturbed(&scope) {
                     return Ok(disturbed_outcome(
                         &cursors,
                         &delivery,
@@ -391,8 +366,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         // A BACKFILL checkpoint on the live changes stream is refused, exactly as
         // the fusion path refuses one, and for the same structural reason: this
         // driver is not a walk, so a backfill entry it registered would carry no
-        // walk's reading and could go unstamped (the standalone branch sends
-        // through `publish_acknowledgeable`, which never stamps). An unsent stamp is
+        // walk's reading and could go unstamped. An unsent stamp is
         // deliberately never swept, so a `PublicationStream::Backfill` entry minted here is
         // charged against the account's backfill bound until an acknowledgement,
         // departure or reset frees it - a permanent slot of the bound spent per
@@ -494,8 +468,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         // travels on a checkpoint-free page of its own just before it, sent in
         // the same fenced send under the same delivery lock so the pair has one
         // admission and one reach answer (`publish_inventory_if_fence`). Only an
-        // announcing drive has a head, and only a drive with a control
-        // announces, so the control-less send never has a lead.
+        // announcing drive has a head.
         let lead = match (&head, &event) {
             (Some(head), SyncEvent::Done(Some(_))) => Some(head.clone()),
             _ => None,
@@ -521,23 +494,14 @@ pub(crate) async fn drive_changes_stream_admitted(
             me.event.as_ref(),
             SyncEvent::Progress(_) | SyncEvent::Warning(_) | SyncEvent::Terminated(_)
         ) {
-            let publish = || {
-                if let Some((coverage, fence)) = &gate {
-                    delivery.publish_status_if_fence(me, coverage, &scope, *fence, &lineage)
-                } else {
-                    !matches!(
-                        delivery.publish_unacked(me),
-                        crate::delivery::UnackedPublication::NoReceivers
-                    )
-                }
-            };
-            let current = match registry_generation {
-                Some(generation) => {
-                    cursors.publish_if_drive_generation(None, &scope, generation, publish)
-                        == Some(true)
-                }
-                None => publish(),
-            };
+            // `true` when the fence admitted the event, whether or not any
+            // receiver took it: a `Terminated` nobody received still owns
+            // recovery, and is answered below.
+            let publish =
+                || delivery.publish_status_if_fence(me, &coverage, &scope, fence, &lineage);
+            let current =
+                cursors.publish_if_drive_generation(None, &scope, registry_generation, publish)
+                    == Some(true);
             if !current {
                 return Ok(ChangesEvent::Done);
             }
@@ -549,8 +513,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         let reservation = match delivery
             .reserve_until(
                 &mut boundary,
-                gate.as_ref()
-                    .map(|(coverage, fence)| (coverage.as_ref(), &scope, *fence)),
+                Some((coverage.as_ref(), &scope, fence)),
                 None,
                 || {
                     if let Some(admission) = &mut admission {
@@ -592,15 +555,12 @@ pub(crate) async fn drive_changes_stream_admitted(
                     interrupted.set(Some(request));
                     return None;
                 }
-                let Some((coverage, fence)) = &gate else {
-                    return Some((admission.publish_acknowledgeable(me), None));
-                };
                 let mut me = me;
-                let expected = match (&control, &checkpoint) {
-                    (Some(control), Some(checkpoint)) => {
+                let expected = match &checkpoint {
+                    Some(checkpoint) => {
                         let id = control.publish_live_checkpoint(
                             checkpoint.clone(),
-                            *fence,
+                            fence,
                             &lineage,
                             lane_generation,
                             next_position,
@@ -608,14 +568,14 @@ pub(crate) async fn drive_changes_stream_admitted(
                         me.publication = Some(id.clone());
                         Some(id)
                     }
-                    _ => None,
+                    None => None,
                 };
                 match admission
-                    .publish_inventory_if_fence(me, coverage, &scope, *fence, &lineage, lead)
+                    .publish_inventory_if_fence(me, &coverage, &scope, fence, &lineage, lead)
                 {
                     FencedSend::Sent(reached) => Some((reached, expected)),
                     refused => {
-                        if let (Some(control), Some(id)) = (&control, expected) {
+                        if let Some(id) = expected {
                             control.retire_publication(id);
                         }
                         mismatch.set(refused == FencedSend::LedgerMismatch);
@@ -630,27 +590,16 @@ pub(crate) async fn drive_changes_stream_admitted(
             Some(Checkpoint::Change(cursor)) => Some(cursor.clone()),
             _ => None,
         };
-        let published = match registry_generation {
-            Some(generation) => cursors.publish_if_drive_generation_gated(
-                change_cursor.map(|cursor| crate::cursor::RegisteredCursor {
-                    cursor,
-                    lane_generation,
-                    chain: next_position,
-                }),
-                &scope,
-                generation,
-                publish,
-            ),
-            None => {
-                let result = publish();
-                if result.is_some()
-                    && let Some(cursor) = change_cursor
-                {
-                    cursors.put(cursor);
-                }
-                Some(result)
-            }
-        };
+        let published = cursors.publish_if_drive_generation_gated(
+            change_cursor.map(|cursor| crate::cursor::RegisteredCursor {
+                cursor,
+                lane_generation,
+                chain: next_position,
+            }),
+            &scope,
+            registry_generation,
+            publish,
+        );
         let Some(published) = published else {
             return Ok(ChangesEvent::Done);
         };
@@ -712,7 +661,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         } else if !reached && carries_changes {
             unseen_changes = true;
         }
-        if !reached && let (Some(control), Some(expected)) = (&control, expected) {
+        if !reached && let Some(expected) = expected {
             // No numbered receiver saw this batch - only the slot's sentinel
             // and any observers - so no consumer ack is coming for it.
             //
@@ -760,7 +709,7 @@ fn disturbed_outcome(
     cursors: &CursorRegistry,
     delivery: &ChangeDelivery,
     scope: &CursorScope,
-    registry_generation: Option<crate::cursor::DriveGeneration>,
+    registry_generation: crate::cursor::DriveGeneration,
 ) -> ChangesEvent {
     if delivery.is_closed() {
         return ChangesEvent::Done;
@@ -894,21 +843,15 @@ fn publish_contract_termination(
     cursors: &CursorRegistry,
     delivery: &ChangeDelivery,
     scope: &CursorScope,
-    generation: Option<crate::cursor::DriveGeneration>,
+    generation: crate::cursor::DriveGeneration,
     error: &AccountError,
 ) -> bool {
     let publish = || {
         delivery.publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
     };
-    match generation {
-        Some(generation) => cursors
-            .publish_if_drive_generation(None, scope, generation, publish)
-            .is_some(),
-        None => {
-            publish();
-            true
-        }
-    }
+    cursors
+        .publish_if_drive_generation(None, scope, generation, publish)
+        .is_some()
 }
 
 fn post_publish_boundary(request: BoundaryRequest, has_checkpoint: bool) -> Option<ChangesEvent> {
@@ -937,6 +880,26 @@ fn checkpoint_for(event: &SyncEvent<Change>) -> Option<&Checkpoint> {
 mod tests {
     use super::{ChangesEvent, post_publish_boundary, refused_activity_outcome};
     use crate::cancel::BoundaryRequest;
+
+    type Keepalive = (
+        crate::cancel::BoundaryView,
+        tokio::sync::watch::Receiver<bifrost_types::Priority>,
+        tokio::sync::watch::Receiver<Option<bifrost_types::BandwidthCap>>,
+    );
+
+    /// A control whose boundary the returned view watches, as every drive's.
+    fn control() -> (crate::control::SyncControl, Keepalive) {
+        let (boundary, view) = crate::cancel::Boundary::new();
+        let (priority, p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, b) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new(
+            bifrost_types::AccountId("changes".into()),
+            boundary,
+            priority,
+            bandwidth,
+        );
+        (control, (view, p, b))
+    }
 
     // Exercise the real drive with an Account double. The hook cuts over
     // after generation capture but before the malformed event is consumed.
@@ -1001,16 +964,16 @@ mod tests {
                 }));
                 let (tx, mut rx) = tokio::sync::broadcast::channel(4);
                 let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
-                let (_boundary, view) = crate::cancel::Boundary::new();
+                let (control, keep) = control();
                 let result = super::drive_changes_stream(
                     &account,
                     scope,
                     initial,
                     cursors,
                     delivery,
-                    view,
-                    None,
-                    Some(generation),
+                    keep.0.clone(),
+                    control,
+                    generation,
                 )
                 .await;
                 if cutover == 0 {
@@ -1067,9 +1030,17 @@ mod tests {
         }));
         let (tx, mut rx) = tokio::sync::broadcast::channel(4);
         let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
-        let (_boundary, view) = crate::cancel::Boundary::new();
+        let (control, keep) = control();
+        let generation = cursors.drive_generation(&scope);
         super::drive_changes_stream(
-            &account, scope, initial, cursors, delivery, view, None, None,
+            &account,
+            scope,
+            initial,
+            cursors,
+            delivery,
+            keep.0.clone(),
+            control,
+            generation,
         )
         .await
         .expect("drive");

@@ -67,8 +67,8 @@ impl Harness {
             Arc::clone(&self.cursors),
             Arc::clone(&self.delivery),
             self._views.0.clone(),
-            Some(self.control.clone()),
-            Some(generation),
+            self.control.clone(),
+            generation,
         )
         .await
         .expect("drive")

@@ -43,7 +43,7 @@ use super::{ChangeDelivery, EventScope, MultiplexerEvent};
 /// Outcome of an inventory fusion pass.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum FusionOutcome {
+pub(crate) enum FusionOutcome {
     /// Inventory completed and the in-memory cursor was established.
     Established,
     /// A reset or deletion of the scope closed while the walk ran; no
@@ -66,18 +66,17 @@ pub enum FusionOutcome {
     Terminated(AccountError),
 }
 
-pub struct InventoryFusion {
+pub(crate) struct InventoryFusion {
     /// Snapshot before any await belonging to this walk.
-    pub expected_fence: crate::cursor::ScopeFence,
-    pub account_id: bifrost_types::AccountId,
-    pub cursors: Arc<CursorRegistry>,
-    pub publisher: super::PagePublisher,
-    pub generation: crate::cursor::WalkGeneration,
+    pub(crate) expected_fence: crate::cursor::ScopeFence,
+    pub(crate) cursors: Arc<CursorRegistry>,
+    pub(crate) publisher: super::PagePublisher,
+    pub(crate) generation: crate::cursor::WalkGeneration,
     /// Both lane generations from the read that classified this walk.
-    pub lane_generations: crate::ScopeGenerations,
+    pub(crate) lane_generations: crate::ScopeGenerations,
     /// The fence this walk's lineage begin minted, if it began one (see
     /// [`InventoryFusion::adopted_fence`]). Start it empty.
-    pub adopted:
+    pub(crate) adopted:
         std::sync::Mutex<Option<(crate::cursor::ScopeFence, Option<crate::ScopeGenerations>)>>,
 }
 
@@ -88,7 +87,7 @@ impl InventoryFusion {
     /// its own begin as a reset that superseded it, and give the scope up with
     /// no cursor and no retry queued.
     #[must_use]
-    pub fn adopted_fence(&self) -> Option<crate::cursor::ScopeFence> {
+    pub(crate) fn adopted_fence(&self) -> Option<crate::cursor::ScopeFence> {
         self.adopted_lineage().map(|(fence, _)| fence)
     }
 
@@ -101,38 +100,29 @@ impl InventoryFusion {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drive an `inventory_stream(scope)` to completion. On the
-    /// terminal `Done`, register the cursor carried in its checkpoint.
-    /// Every batch is forwarded through the required publisher; mid-stream
-    /// checkpoints do not establish the live change cursor.
-    pub async fn run(
-        &self,
-        account: &dyn Account,
-        scope: CursorScope,
-    ) -> Result<FusionOutcome, Error> {
-        self.run_with_broadcast(account, scope).await
-    }
-
-    /// Same contract as `run`: each `Batch` of inventory entries
-    /// is fanned out on the account's change delivery as
-    /// `Change::Inventory` items BEFORE the terminal cursor is
-    /// acknowledged. This is the only path inventory data flows to consumers
-    /// for `EstablishViaInventory` scopes - dropping it would lose every
-    /// Graph object and every IMAP-Basic / CONDSTORE-only folder's
-    /// cold-start contents.
+    /// Drive an `inventory_stream(scope)` to completion. On the terminal
+    /// `Done`, register the cursor carried in its checkpoint; mid-stream
+    /// checkpoints do not establish the live change cursor. Each `Batch` of
+    /// inventory entries is fanned out on the account's change delivery as
+    /// `Change::Inventory` items BEFORE the terminal cursor is acknowledged.
+    /// This is the only path inventory data flows to consumers for
+    /// `EstablishViaInventory` scopes - dropping it would lose every Graph
+    /// object and every IMAP-Basic / CONDSTORE-only folder's cold-start
+    /// contents.
     ///
     /// The delivery gate rather than the raw sender, because every
     /// checkpoint-bearing page this walk publishes registers a claim that only
     /// a NUMBERED receiver can answer for, and only the gate knows whether one
     /// took delivery.
-    pub async fn run_with_broadcast(
-        &self,
-        account: &dyn Account,
-        scope: CursorScope,
-    ) -> Result<FusionOutcome, Error> {
-        self.run_admitted(account, scope, None).await
-    }
-
+    ///
+    /// Crate-private, with every caller holding the scope's
+    /// `PendingCoverage::establishment_owner` around the walk. The public
+    /// `run`, `run_with_broadcast` and `run_resume_with_broadcast` were removed
+    /// by owner ruling (2026-12-06): a consumer running a fusion took no
+    /// establishment owner, so two walks of one scope could overwrite each
+    /// other's terminal cursor, and a resume cursor kept across G -> H -> G
+    /// passed `decide_lineage` (which compares generations, not lineage ids)
+    /// and could make durable a position that skips the second G's prefix.
     pub(crate) async fn run_admitted(
         &self,
         account: &dyn Account,
@@ -147,14 +137,6 @@ impl InventoryFusion {
     /// Resume a provider-owned inventory page cursor. The account returns
     /// `None` for a cursor it does not own, so a stale or cross-provider row
     /// cannot be accidentally reinterpreted as a fresh inventory walk.
-    pub async fn run_resume_with_broadcast(
-        &self,
-        account: &dyn Account,
-        cursor: bifrost_types::ChangeCursor,
-    ) -> Result<FusionOutcome, Error> {
-        self.run_resume_admitted(account, cursor, None).await
-    }
-
     pub(crate) async fn run_resume_admitted(
         &self,
         account: &dyn Account,
@@ -1114,7 +1096,6 @@ mod tests {
         (
             InventoryFusion {
                 expected_fence: crate::cursor::PendingCoverage::initial_fence(),
-                account_id: bifrost_types::AccountId("guarded".into()),
                 cursors: Arc::new(CursorRegistry::new()),
                 publisher: super::super::PagePublisher::new(
                     Arc::clone(&delivery),
