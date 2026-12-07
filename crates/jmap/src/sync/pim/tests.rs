@@ -4076,6 +4076,8 @@ async fn send_advances_email_state_from_implicit_email_set_response() {
     .await
     .expect("submission succeeds");
 
+    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
+    assert_eq!(submit["emailId"], "#c0");
     assert_eq!(sent.id, message_ref("email-created"));
     assert!(matches!(
         sent.sent_copy,
@@ -4096,7 +4098,6 @@ async fn send_advances_email_state_from_implicit_email_set_response() {
     );
     // The From names no listed identity, so the user's own identity is the
     // association and the author stays for the server to judge.
-    let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
     assert_eq!(submit["identityId"], "identity-primary");
 }
 
@@ -4164,6 +4165,7 @@ async fn raw_send_advances_email_state_from_implicit_email_set_response() {
     // lane included; with no parseable From it is the user's own identity.
     let submit = &transport.calls("EmailSubmission/set")[0]["create"]["submit0"];
     assert_eq!(submit["identityId"], "identity-primary");
+    assert_eq!(submit["emailId"], "#i0");
 }
 
 #[tokio::test]
