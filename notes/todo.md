@@ -405,24 +405,6 @@ by the yardstick, then build.
   snapshot diff from R never mentions it. The general inventory/live race;
   explicitly not closed by the rebaseline observation gate (same spar).
 
-- **A DeliveryGap demand for a scope with no installed cursor waits for
-  ever.** Live exposure and gaps survive fences on purpose (a fence proves no
-  absence), so a provider-deleted or quarantined folder that lost live data
-  just before it went gets a `DeliveryGap` scope demand the repair drive can
-  never sweep (it needs an installed cursor): it retries `NotReady` every 2 s
-  and holds any account demand, until the scope returns or a topology
-  absence resolves it. The deleted-folder case under an account demand is
-  closed by the topology cut (`reference/sync.md`, "Topology markers"). Ruled
-  to stay owed: a deleted folder's gap with no account demand (no marker
-  exists to commit the removal) and a quarantined folder's (a quarantine
-  proves no absence).
-  Residue: the flat 2 s `NotReady` retry; a scope-keyed backoff must not
-  delay a healthy replacement whose view moved mid-attempt (park on a
-  missing cursor and wake on installation, or reset the backoff on a new
-  demand id or continuation). (LIVEGAP spar
-  01a250e0-3d4f-7820-9fc2-7a790799fd32; DEMANDHOLD spar
-  01a251b5-1f29-7451-a3de-3b1cf6b825c2.)
-
 - **A live delivery gap is lost if the process ends before the writer
   records it.** `cursor::delivery_gap` keeps detected gaps in memory until
   the repair worker (woken at once), the next change row of the scope, or the
@@ -442,33 +424,6 @@ by the yardstick, then build.
   the consumer's removal (durable bars, or a rule that a fresh attachment
   publishes a newly known scope only after a marker lists it). Attach path,
   not the cutover. (CUTOVERBAR spar 01a25207-ac24-7333-82c1-321c8a73b843.)
-
-- **A barred return retries forever when the provider never binds the
-  folder.** `revalidate_discovery` now keeps a return of a barred scope owed
-  while reads list it only unclassified or `Unknown`, rereading discovery on
-  every capacity recheck. A provider that permanently reports the folder
-  unclassified keeps it unavailable and costs a discovery read per recheck,
-  with no backoff beyond the recheck interval. (CUTOVERBAR spar.)
-
-- **Scope re-establishment's membership refresh pairs its fence by a lock,
-  not by its signature.** `engine/recovery/scoped.rs` loads its account
-  handle long before calling `link_discovered_memberships`, which samples
-  the topology generation at entry. Sound today only because the caller
-  holds `reopen_lock` from account load through the refresh and reattach
-  takes that lock before cutover. Sample the generation with the account
-  load (`CursorRegistry::topology_generation_with`) and call
-  `link_discovered_memberships_at`, so the pairing does not rest on a lock
-  the signature cannot express. Hardening, no live defect. (ENGINEMISC spar.)
-
-- **A stored backfill completion marker can hide debt a prior attachment's
-  change receipt reopens.** After any completion marker exists, a change
-  receipt minted by an earlier attachment can import coverage debt onto the
-  scope, but a backfill scan that has already settled does not reopen on that
-  debt, so the marker keeps the scope from being walked again. This already
-  applied to markers the backfill orchestrator writes; fused scopes now earn
-  a marker too (`Writer::record_fused_completion`,
-  `crates/sync/src/engine/writer/acknowledge.rs`), where the old second walk
-  used to repair it by accident. (TDOUBLE implementer lateral.)
 
 - **A cursorless scope can hold a bounded push slot a healthy sibling
   wanted, and push re-admission has no trigger for scopes that gain a cursor,
@@ -550,14 +505,6 @@ by the yardstick, then build.
   move and field legs address the contact as `{prefix}/contacts/{id}` in any
   folder, as every Graph contact read and write already does, where Graph
   documents folder-qualified routes for non-default folders.
-- **`event_update` does not return a moved event's id.** A CalDAV move to
-  another calendar gives the event a new resource URL (its `EventId`), and
-  Google's `events.move` inside `event_update` can too; the trait returns
-  `()`, so the consumer learns the new id only through sync as a destroy plus
-  a create. `contact_update` now returns `ContactUpdated` with the post-update
-  id, and the shared `DavCollectionAccount::relocate` already returns the URL
-  the resource landed at (CalDAV discards it in `relocate_event`). Build: the
-  event twin of `ContactUpdated`, with the same unidentified-success rule.
 - **Detach can discard completed bulk verdicts a provider already holds.**
   The engine stops polling a bulk stream on detach shutdown (ruled: no drain,
   so no further targets are fed). But Gmail can hold a completed item batch
@@ -587,26 +534,6 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
-
-- **A Graph all-day one-off gaining a rule from its read copy anchors on the
-  UTC-projected date.** On a non-master all-day event, a full read copy
-  sent back with a new rule keeps its copied start (only a series master
-  drops copied all-day bounds beside a recurrence write), and
-  `patch_recurrence` anchors the new rule on it via `from_event_time`: the
-  UTC projection's date, a day early on a UTC+12 calendar, and the same
-  projected bounds go on the wire. `read_all_day_clock` could supply the
-  civil date (and the civil bounds). Found by the GRAPHALLDAY pass.
-- **A Graph mixed all-day pair with a timed edited bound writes all-day
-  midnights.** On a stored all-day event, a timed edited start beside a
-  copied date-only end with `is_all_day` unset is classified a mixed pair;
-  planning infers timed mode from the start and emits `isAllDay: false`,
-  then `update` overwrites both bounds with all-day midnights, truncating the
-  authored start. Predates GRAPHALLDAY; found by its spar.
-- **A Graph mixed all-day pair beside a recurrence change is refused even on
-  a series master.** `update` refuses it before reading because a one-off
-  would anchor the new rule on the projected copy; a master now dates the
-  rule from the civil read the pair already makes, so the refusal could be
-  lifted there (and for one-offs once the item above lands).
 
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
@@ -654,28 +581,14 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **A live change-cursor write racing a scope retirement can still land
-  unmarked.** A provider deletion or quarantine retires a scope in memory
-  (epoch bump, then fence raise) before its purge reaches the writer. Reattach
-  rows are born condemned (their insert writes the change-lane purge mark,
-  only an epoch-checked commit releases it), and a live `PersistEstablished`
-  carries an `EstablishedStamp` (walk fence plus lifecycle epoch) the writer
-  checks before its settle and at the store write
-  (`crates/sync/src/engine/writer/provisional.rs`). Two windows remain, each
-  leaving a durable unmarked row the queued purge must delete, kept by a
-  process exit in between: a retirement landing while the write (or an
-  acknowledgement's, or a commit's pardon) is inside the store, which has no
-  durable ordering point under the current retirement ordering; and, for a
-  deletion that took no pending mark (one raised through a consumer-built
-  `ReopenSender`), a retirement whose epoch bump preceded `run_establish`'s
-  epoch sample (`crates/sync/src/engine/establish.rs`) but whose fence raise
-  is delayed past the write. A marked deletion no longer opens the second:
-  the fresh live establishment declines while the mark is held. The unmarked
-  case closes if the callers that own the walk's baseline epoch
-  (`establish_if_absent` in `crates/sync/src/engine/recovery/scoped.rs`)
-  pass it in instead of `run_establish` sampling its own. Moving the
-  retirement's commit point ahead of in-store writes is a separate, unruled
-  design.
+- **A live change-cursor write already inside the store can outlast a
+  scope retirement.** Where retirement has no durable ingress ordering point,
+  a live establishment or acknowledgement write, or a reattach commit's
+  pardon, can already be inside the store when the scope retires in memory.
+  A process exit before the queued purge is durable can leave an unmarked row.
+  Closing this window requires ordering retirement durably against in-flight
+  store writes. The caller's baseline epoch fences writes that have yet to
+  enter the store.
 - **A reattach awaits the replacement's open with no bound and no shutdown
   arm, and its discovery and membership read with no time bound.**
   `open_replacement_admitted` (`crates/sync/src/engine/reattach/transaction.rs`)
@@ -746,13 +659,6 @@ Narrow edge cases, audits with no known defect, and design work.
   queue they can list). Graph still inherits the refusal: listing the
   Outbox's deferred-send messages waits on its handle being a confirmed queue
   identity (see the Graph scheduled-send entry, owner-deferred).
-- **Lateral findings from the review of the design-hunt batch, unverified.**
-  Each wants its own check and, where marked, a ruling.
-  - sync: the operator-override warning moved from `user_safe` to
-    `support_only` (ruling). **Recommendation (yardstick, not a ruling):** keep `support_only`. An
-    operator override is admin configuration; an enterprise user is not shown
-    their IT department's tuning, and support is.
-
 - **Graph range reads can miss an all-day row from a far-off calendar
   zone.** `EventRange` now carries a required viewer zone, and Graph's
   `calendarView` and the EWS public `CalendarView` receive the viewer's timed

@@ -5111,6 +5111,78 @@ async fn a_prior_attachments_change_receipt_does_not_rewind_the_durable_cursor()
 }
 
 #[tokio::test]
+async fn imported_change_debt_reopens_a_settled_backfill() {
+    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
+    let scope = email_scope();
+    let completion =
+        backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
+    let sentinel = publish_a_marker(
+        &coverage,
+        &completion,
+        coverage.undelivered_watermark(&scope),
+    );
+    assert_eq!(
+        ack(&tx, completion.clone(), sentinel)
+            .await
+            .expect("marker ack"),
+        crate::AckOutcome::Durable,
+    );
+    let cursors = crate::cursor::CursorRegistry::new();
+    cursors.put(change_cursor(b"current"));
+    let live = cursors.all_scope_incarnations();
+    let key = live[0].clone();
+    let mut scan = crate::backfill::scan::BackfillScan::default();
+    scan.begin_walk(&key, &coverage);
+    scan.settled(key);
+    let now = tokio::time::Instant::now();
+    let no_fusion = std::collections::HashSet::new();
+    assert!(
+        scan.select(live.clone(), &no_fusion, now, &coverage)
+            .is_empty()
+    );
+
+    let previous = crate::cursor::PendingCoverage::new();
+    let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"previous"));
+    let receipt = register(&previous, &checkpoint, degraded_claim("missing"));
+    assert_eq!(
+        ack(&tx, checkpoint, receipt).await.expect("foreign ack"),
+        crate::AckOutcome::Withheld(crate::CompletionRefusal::Unvouchable),
+    );
+    assert_eq!(scan.select(live.clone(), &no_fusion, now, &coverage), live);
+    assert!(
+        !control
+            .durable_snapshot()
+            .checkpoints()
+            .contains(&completion)
+    );
+    let fusion_owned = std::collections::HashSet::from([scope.clone()]);
+    let mut first_scan = crate::backfill::scan::BackfillScan::default();
+    assert_eq!(
+        first_scan.select(live.clone(), &fusion_owned, now, &coverage),
+        live,
+    );
+    first_scan.begin_walk(&live[0], &coverage);
+    assert!(first_scan.restarts_from_scratch(&live[0]));
+
+    let ledger = store.get_ledger(&account).await.expect("ledger read");
+    assert!(!ledger.completion_permitted(&scope));
+    assert!(ledger.purge_owed(&scope, crate::PurgeLane::Backfill));
+    let handle = WriterHandle::new(tx.clone());
+    assert!(
+        handle
+            .read_backfill_lane(scope)
+            .await
+            .expect("resume read")
+            .checkpoint
+            .is_none()
+    );
+
+    drop(handle);
+    drop(tx);
+    writer.await.expect("writer exits");
+}
+
+#[tokio::test]
 async fn departed_writer_is_shutdown_for_reads_and_writes() {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     drop(rx);

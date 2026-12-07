@@ -693,10 +693,11 @@ Graph keeps the series as it holds it, range start and interval phase included,
 so an Outlook user editing a series' title never has its schedule rewritten or
 refused. Graph keeps the end as a date, so the rule read back carries a DATE
 `UNTIL` where the client may have written a timed one; a timed `UNTIL` matches
-the stored end when the cutoff rule below, judged against the fetched event
-start (the anchor a replacement would use) and the stored pattern, lands on
-exactly the stored end date, so a client re-sending the rule it wrote keeps
-its series. It is not an echo where that start cannot be dated or the cutoff
+the stored end when the cutoff rule below, judged against the series' clock
+(the fetched event start's time of day in the series zone, midnight for an
+all-day series, whose date is not needed for it) and the stored pattern, lands
+on exactly the stored end date, so a client re-sending the rule it wrote keeps
+its series. It is not an echo where that clock cannot be read or the cutoff
 is undeterminable. An echo of an inexact projection (the read projection could
 not read a stored field that decides which dates occur) is still an echo, DATE
 or timed: the client re-sending exactly the rule it was shown is not asking to
@@ -746,10 +747,28 @@ has no knowable local date. A master holding no stored range (or no
 recurrence object) needs none: its start is dated in `originalStartTimeZone`
 and that zone is written on the new range as `recurrenceTimeZone`, there
 being no reading of Graph's to keep, so Graph reads `startDate` on the clock
-it was dated on. That path requires a reported timed mode and a resolvable
-zone; an all-day master (whose UTC-read start does not establish its civil
-date) or an unreported `isAllDay` is `Unsupported`, and a restated start
-anchors it. A range edit still needs the stored range start. The echo is recognised before the rule is
+it was dated on. That path requires a reported mode and a resolvable
+zone; an unreported `isAllDay` is `Unsupported`, and a restated start
+anchors it. An all-day series (with a range or without) is never dated from
+its UTC-read start, which need not show the civil date Graph holds (a UTC+12
+calendar's Tuesday series reads as Monday): its first date is the civil date
+of its start read again on its own clock (`read_all_day_clock`, the read
+described below for mixed pairs), and its clock is midnight. That read is made
+only when the plan consumes the date - a replacement, a start move judged
+against the stored start, an `UNTIL` that does not move a stored end later and
+does not already empty the range from its stored start - so an echo, a clear,
+and an end edit keeping the stored pattern and range start (`COUNT`, `NoEnd`,
+a later end) send no second read; a changed rule that compiles as a
+replacement needs the date even where only its end differs
+(planning stops with `PatchPlanError::NeedsCivilStart` and is run again on the
+same snapshot once read). A read that cannot establish the date, an
+originalStartTimeZone that does not resolve, or a range whose explicit
+`recurrenceTimeZone` is not the event's own zone (the event's date need not be
+the range's there) leaves no date, and the write that needs one is
+`Unsupported` asking for a restated start; a read under another change key is
+`ConcurrencyConflict`, and a failed read keeps its own error. When a patch
+copies an all-day master's start, recurrence uses the stored civil date. A range edit still needs the stored
+range start. The echo is recognised before the rule is
 compiled, both before the fetch (where only a malformed rule is refused) and
 after it, since Graph may hold a series in a shape this writer would refuse to
 produce (a relative yearly pattern with an `index` the projection cannot read
@@ -829,8 +848,11 @@ pattern cannot select (a Monday series moved to a Tuesday) is
 `Request(Malformed)` naming `start`: an Outlook user moving a series onto
 another weekday restates the pattern. It is judged against the stored event
 start (the series' first meeting, not `range.startDate`, which may lie before
-it) and refused only where that start was itself on the pattern, so a series
-Graph already holds off its pattern is not refused for it. An end
+it; on an all-day series its civil date) and refused only where that start was
+itself on the pattern, so a series Graph already holds off its pattern is not
+refused for it. Where the stored start cannot be dated, whether the
+disagreement is the caller's is unknown, and the move is `Unsupported` (restate
+the recurrence with it) rather than `Request(Malformed)`. An end
 before the start is still refused first as `Request(Malformed)`. An ordered
 range in which no date can carry an occurrence of the pattern (a Monday-only
 series from a Tuesday start to the Wednesday after) is
@@ -962,27 +984,25 @@ dragging only the last day of a multi-day event keeps its first. A lone bound
 named on a zone other than the event's own keeps the refusal (`Unsupported`,
 send both bounds), as does any one-bound all-day patch outside those
 conditions, since the untouched bound's zone and civil date are then unknown.
-Copied all-day bounds are left off the wire when every bound an all-day update
-carries copies the read and the patch has no recurrence write, or its
-recurrence write lands on a series master with a stored anchor (which plans
-the write from that anchor whether the copied start is sent or not, so the full
-read of an all-day series sent back with its shown rule is a title edit, not a
-date write); a title edit from an all-day read copy (whole, or start only)
-therefore rewrites no dates, which matters because a UTC-projected date need
-not be the civil date Graph holds. A pair mixing a copied all-day bound with an edited
-one reads the event again under `Prefer: outlook.timezone` naming its
-`originalStartTimeZone` (`civil_all_day_bounds`), which returns the stored
-midnights whatever Graph does to all-day bounds under UTC, and writes the copy
-as that civil date and the edit as the date the caller named, both at
-midnight in that zone, ordered on those dates: an Outlook user extending an
-all-day event expects its first day kept, and the projected copy (June 1 for
-a June 2 event kept in UTC+14) moved it a day under a valid `If-Match`. The
-assumption is that Exchange keeps all-day dates on the creation zone. Refused
-`Unsupported` with no PATCH: a recurrence change in the same patch, no usable
-zone, a zone that does not go back on the wire under its own name, a second
-read whose start and end zones disagree or that is not this all-day event at
-midnight on that zone; a second read under another change key is
-`ConcurrencyConflict`, one with no usable key `Protocol(MissingField)`. A timed
+When every supplied all-day bound copies the read and the mode stays the
+same, the bounds stay off the wire. Adding a rule to a one-off from its read
+copy anchors on its stored civil start, so making it repeat keeps the first
+day an Outlook user sees. A pair mixing a copied all-day bound with an edit
+reads the event again under `Prefer: outlook.timezone` naming its
+`originalStartTimeZone` (`read_all_day_clock`). The pair uses the copied
+bound's civil date at midnight in that zone. An all-day edit uses the date
+the caller named at midnight in the same zone. A timed edit retains its
+authored time and zone, with the edited bound determining the mode when the
+caller omits `is_all_day`. Ordering and recurrence planning use the restored
+bounds. A mixed pair can change the rule on a series master or add one to a
+one-off, sharing the guarded civil read with recurrence planning. This keeps
+the day the user left alone and the time they entered. Exchange is assumed to
+keep all-day dates in the creation zone. No usable zone, a zone that cannot
+be written under its own name, a second read identifying a different event
+or mode, mismatched start/end zones, or a copied bound without a proven
+civil midnight produce `Unsupported` before PATCH. A different change key
+produces `ConcurrencyConflict` and a missing usable key produces
+`Protocol(MissingField)`. A timed
 patch carrying one bound is ordered against the other bound as fetched, by the
 instant the sent value names on the wire (after mode conversion and Windows
 zone mapping, a Windows id read through its canonical IANA row), and an

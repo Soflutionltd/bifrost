@@ -650,21 +650,6 @@ pub(crate) async fn update(
     };
     let shown_start = shown(&current.start);
     let shown_end = shown(&current.end);
-    // A series master with a stored anchor plans any recurrence write the
-    // same with or without a copied start (`patch_recurrence` prefers the
-    // stored anchor to an echoed start), so copied all-day bounds beside one
-    // can stay off the wire.
-    let recurrence_keeps_anchor = {
-        let probe = CurrentSeries {
-            recurrence: current.recurrence.as_ref(),
-            time_zone: current.original_start_time_zone.as_deref(),
-            start: current.start.as_ref(),
-            is_all_day: current.is_all_day,
-            row_type: current.row_type.as_deref(),
-            ..CurrentSeries::default()
-        };
-        probe.is_master() && probe.start_anchor().is_some()
-    };
     if snapshot_written {
         complete_one_all_day_bound(
             &mut patch,
@@ -680,23 +665,50 @@ pub(crate) async fn update(
             shown_start.as_ref(),
             shown_end.as_ref(),
             stored_all_day,
-            recurrence_keeps_anchor,
         )
     } else {
         Echoes::default()
     };
-    // A mixed all-day pair is ordered on the dates it is written as, below.
-    if echoes.mixed_all_day.is_none() {
-        reject_inverted_pair(operation, patch.start.as_ref(), patch.end.as_ref())?;
+    // An all-day event's own clock is read once, shared by the copied
+    // bound and any recurrence anchor that needs the stored civil start.
+    let writes_back = echoes.mixed_all_day.is_some();
+    let read_clock = || {
+        read_all_day_clock(
+            &account,
+            &event_calendar_id,
+            &native_event_id,
+            &current,
+            writes_back,
+        )
+    };
+    let mut clock = None;
+    if let Some(copied) = echoes.mixed_all_day {
+        let own_clock = read_clock().await?;
+        restore_copied_all_day_bound(own_clock.as_ref().map_err(|why| *why), &mut patch, copied)?;
+        clock = Some(own_clock);
     }
+    reject_inverted_pair(operation, patch.start.as_ref(), patch.end.as_ref())?;
     reject_lost_pass(
         operation,
         patch.start.as_ref(),
         patch.end.as_ref(),
         patch.is_all_day == Some(true),
     )?;
+    let civil_start = |clock: &Option<Result<AllDayClock, &str>>| match clock {
+        _ if !stored_all_day => CivilStart::Unavailable,
+        None => CivilStart::Unread,
+        Some(Ok(AllDayClock {
+            start: Some(date), ..
+        })) => CivilStart::Known(*date),
+        Some(_) => CivilStart::Unavailable,
+    };
     let series = CurrentSeries {
-        shown_start: shown_start.as_ref(),
+        // A recovered start is still an echo in the stored mode.
+        shown_start: if echoes.mixed_all_day == Some(CopiedBound::Start) {
+            patch.start.as_ref()
+        } else {
+            shown_start.as_ref()
+        },
         recurrence: current.recurrence.as_ref(),
         time_zone: current.original_start_time_zone.as_deref(),
         start: current.start.as_ref(),
@@ -707,21 +719,33 @@ pub(crate) async fn update(
         }),
         row_type: current.row_type.as_deref(),
         unsent_copy: echoes.unsent_start.as_ref(),
+        civil_start: civil_start(&clock),
     };
-    let mut body = graph_event_from_patch(&patch, series)?;
-    if let Some(copied) = echoes.mixed_all_day {
-        let (start, end) = civil_all_day_bounds(
-            &account,
-            &event_calendar_id,
-            &native_event_id,
-            &current,
-            &patch,
-            copied,
-        )
-        .await?;
-        body.start = Some(start);
-        body.end = Some(end);
-    }
+    let planned = match plan_event_patch(&patch, series) {
+        // Provisional: the plan consumed an all-day series' first date
+        // before it was read. Planned again on the same snapshot with the
+        // date the event's own clock shows, or with it unavailable, which
+        // the date-needing step then refuses as `Unsupported`.
+        Err(PatchPlanError::NeedsCivilStart) => {
+            clock = Some(read_clock().await?);
+            plan_event_patch(
+                &patch,
+                CurrentSeries {
+                    civil_start: civil_start(&clock),
+                    ..series
+                },
+            )
+        }
+        planned => planned,
+    };
+    let body = planned.map_err(|error| match error {
+        PatchPlanError::Refused(error) => error,
+        // `civil_start` is no longer `Unread`, so this cannot repeat.
+        PatchPlanError::NeedsCivilStart => unsupported_error(
+            operation,
+            "Graph all-day series date could not be established".to_string(),
+        ),
+    })?;
     // Nothing left to send (every field a copy the snapshot already holds,
     // or a restated rule matching the stored one) under a version that names
     // that snapshot: the event already is what was asked, so no PATCH goes
@@ -802,14 +826,14 @@ enum CopiedBound {
 /// Outlook user dragging only the last day of a multi-day event expects the
 /// first kept, not a demand to restate it. With the copy beside it the pair
 /// takes the mixed path (`drop_unwritable_echoes`, then
-/// `civil_all_day_bounds`): the kept bound is written as the civil date read
+/// `restore_copied_all_day_bound`): the kept bound is written as the civil date read
 /// on the event's own clock, the edited one as given, ordered on those dates.
 /// A lone bound that itself copies the read is then a whole copy and stays
 /// off the wire, as before.
 ///
 /// Only in the stored all-day mode, under a write guarded by the snapshot
-/// (the caller checks), with no recurrence change (the mixed path refuses
-/// one), for an all-day bound with no zone or the event's own zone: a date
+/// (the caller checks), with no recurrence change, for an all-day bound
+/// with no zone or the event's own zone: a date
 /// named on another zone's clock would be a zone change folded into a date
 /// edit, and keeps the refusal that asks for both bounds.
 fn complete_one_all_day_bound(
@@ -864,27 +888,21 @@ fn complete_one_all_day_bound(
 ///   not be the civil date Graph holds, and writing it back could move the
 ///   event a day. When every bound the patch carries is a copy they all stay
 ///   off, so a title edit from an all-day copy (whole, or start only) rewrites
-///   no dates. Beside a recurrence write only when `recurrence_keeps_anchor`
-///   (a series master with a stored anchor): `patch_recurrence` then plans
-///   the write from the stored anchor whether the copied start is sent or
-///   not, so the full read of an all-day series sent back with its shown
-///   rule (an echo) rewrites no dates either. Elsewhere the copied start is
-///   the only anchor a new rule has, and it stays. A pair mixing a copied
-///   all-day bound with an edited one keeps both (the two-bound rule needs
-///   them) and is reported in `mixed_all_day`: `update` then writes the copy
-///   as the civil date Graph holds (`civil_all_day_bounds`).
+///   no dates. A new rule from a one-off's read copy also keeps the bounds
+///   off the wire and uses the stored civil start. An Outlook user making
+///   an event repeat expects its first day to stay put. A pair mixing a
+///   copied bound with an edit keeps both for civil-date recovery.
 fn drop_unwritable_echoes(
     patch: &mut EventPatch,
     shown_start: Option<&EventTime>,
     shown_end: Option<&EventTime>,
     stored_all_day: bool,
-    recurrence_keeps_anchor: bool,
 ) -> Echoes {
     let mut echoes = Echoes::default();
-    if patch
+    let mode_changed = patch
         .is_all_day
-        .is_some_and(|all_day| all_day != stored_all_day)
-    {
+        .is_some_and(|all_day| all_day != stored_all_day);
+    if mode_changed && !stored_all_day {
         return echoes;
     }
     let copied = |time: &Option<EventTime>, shown: Option<&EventTime>| {
@@ -896,8 +914,8 @@ fn drop_unwritable_echoes(
         let end_supplied = patch.end.as_ref().is_some_and(|end| !is_blank_time(end));
         let any = patch.start.is_some() || end_supplied;
         let all_copied = (patch.start.is_none() || start_copied) && (!end_supplied || end_copied);
-        if any && all_copied && (!patch.changes_recurrence() || recurrence_keeps_anchor) {
-            patch.start = None;
+        if any && all_copied && !mode_changed {
+            echoes.unsent_start = patch.start.take();
             if end_supplied {
                 patch.end = None;
             }
@@ -936,55 +954,55 @@ struct AllDayClockRead {
     original_end_time_zone: Option<String>,
 }
 
-/// The bounds a mixed all-day pair is written as: the copied bound as the
-/// civil date Graph holds, the edited one as the date the caller named,
-/// both at midnight in the zone the event keeps (Graph wants an all-day
-/// event's bounds at midnight in one zone). The date a copy shows is the
-/// UTC projection's, which need not be the civil one (a calendar in UTC+14
-/// shows a June 2 event as June 1), so writing it back moved the event a
-/// day under a valid `If-Match`. An Outlook user extending an all-day event
-/// expects its first day kept.
+/// An all-day event as its own clock shows it (`read_all_day_clock`): the
+/// zone it was read on and the civil dates of its bounds there, each `None`
+/// when that bound did not come back at midnight on that zone.
+#[derive(Debug)]
+struct AllDayClock {
+    zone: String,
+    start: Option<jiff::civil::Date>,
+    end: Option<jiff::civil::Date>,
+}
+
+/// Reads an all-day event again under `Prefer: outlook.timezone` naming
+/// `originalStartTimeZone`, the zone it was created in: it is the only clock
+/// Graph names for an all-day event's midnights, and the assumption is that
+/// Exchange keeps the dates on it. Whatever Graph does to an all-day bound
+/// under the UTC `Prefer`, on that clock it returns the stored midnights, so
+/// their dates are the civil dates Graph holds. One read serves every
+/// consumer of an update (a mixed pair's copied bound, a series' first
+/// date).
 ///
-/// The zone is `originalStartTimeZone`, the zone the event was created in:
-/// it is the only clock Graph names for an all-day event's midnights, and
-/// the assumption is that Exchange keeps the dates on it. Everything that
-/// would make the recovered date a guess is refused, `Unsupported` unless
-/// named otherwise: a recurrence change in the same patch (its anchor would
-/// come from the projected copy while the wire carries the civil date), no
-/// zone, a start zone the end zone contradicts, a zone that does not go back
-/// on the wire under its own name, and a second read that is not this event,
-/// all-day, on that zone at midnight. A second read under another usable
-/// change key is a `ConcurrencyConflict` (the event changed between reads),
-/// and one with none is `Protocol(MissingField)`; neither sends a PATCH.
-async fn civil_all_day_bounds(
+/// The outer error is the read itself failing (transport, throttling,
+/// authentication keep their own mapping, so an outage is retried, not
+/// answered with "restate the schedule"), a second read under another usable
+/// change key (`ConcurrencyConflict`: the event changed between the reads)
+/// and one with none (`Protocol(MissingField)`). The inner error names why a
+/// read, or a zone, cannot establish the dates, and no request is sent when
+/// the zone alone settles that: no usable zone, or (`writes_back`) one that
+/// does not go back on the wire under its own name. A second read that is not this
+/// event, all-day, or whose start and end zones disagree is inner too.
+async fn read_all_day_clock(
     account: &GraphAccount,
     calendar_id: &str,
     event_id: &str,
     current: &GraphEvent,
-    patch: &EventPatch,
-    copied: CopiedBound,
-) -> Result<(GraphDateTime, GraphDateTime), AccountError> {
+    writes_back: bool,
+) -> Result<Result<AllDayClock, &'static str>, AccountError> {
     let operation = AccountOperation::EventUpdate;
-    let refuse = |why: &str| {
-        unsupported_error(
-            operation,
-            format!(
-                "Graph all-day update mixing a copied bound with an edited one cannot establish \
-                 the civil date Graph holds: {why}; send both bounds as edits"
-            ),
-        )
-    };
-    if patch.changes_recurrence() {
-        return Err(refuse("the patch also changes the recurrence"));
-    }
-    let zone = current
+    let Some(zone) = current
         .original_start_time_zone
         .as_deref()
         .filter(|zone| !zone.is_empty() && zone.bytes().all(|byte| (0x20..0x7f).contains(&byte)))
         .filter(|zone| !zone.contains('"'))
-        .ok_or_else(|| refuse("the event reports no usable time zone"))?;
-    if graph_time_zone_name(Some(zone)) != Some(zone) {
-        return Err(refuse(
+    else {
+        return Ok(Err("the event reports no usable time zone"));
+    };
+    // Only a caller writing bounds on this zone (`writes_back`, a mixed
+    // pair) needs it to go back on the wire under its own name; a series'
+    // first date read on an IANA-spelled zone sends no bound.
+    if writes_back && graph_time_zone_name(Some(zone)) != Some(zone) {
+        return Ok(Err(
             "the event's time zone cannot be written back under its own name",
         ));
     }
@@ -1023,7 +1041,7 @@ async fn civil_all_day_bounds(
         Some(_) => {}
     }
     if read.id.as_deref() != Some(current.id.as_str()) || read.is_all_day != Some(true) {
-        return Err(refuse(
+        return Ok(Err(
             "the read on the event's own clock is not this all-day event",
         ));
     }
@@ -1036,7 +1054,7 @@ async fn civil_all_day_bounds(
             .as_deref()
             .is_some_and(|reported| reported != zone)
     {
-        return Err(refuse("the event's start and end time zones disagree"));
+        return Ok(Err("the event's start and end time zones disagree"));
     }
     let civil = |time: Option<&GraphDateTime>| {
         let time = time?;
@@ -1050,44 +1068,55 @@ async fn civil_all_day_bounds(
             .ok()?;
         (local.time() == jiff::civil::Time::midnight()).then_some(local.date())
     };
-    let stored = match copied {
-        CopiedBound::Start => civil(read.start.as_ref()),
-        CopiedBound::End => civil(read.end.as_ref()),
-    }
-    .ok_or_else(|| refuse("the read on the event's own clock is not at midnight there"))?;
-    let edited = match copied {
-        CopiedBound::Start => patch.end.as_ref(),
-        CopiedBound::End => patch.start.as_ref(),
-    }
-    .and_then(|time| {
-        time.converted(true)
-            .value()
-            .parse::<jiff::civil::Date>()
-            .ok()
-    })
-    .ok_or_else(|| {
-        graph_error::invalid_argument_account_error(
-            operation,
-            "end",
-            "Graph all-day event bound is not a date",
-        )
+    Ok(Ok(AllDayClock {
+        zone: zone.to_string(),
+        start: civil(read.start.as_ref()),
+        end: civil(read.end.as_ref()),
+    }))
+}
+
+/// Restore the copied endpoint before recurrence anchoring and encoding.
+fn restore_copied_all_day_bound(
+    clock: Result<&AllDayClock, &str>,
+    patch: &mut EventPatch,
+    copied: CopiedBound,
+) -> Result<(), AccountError> {
+    let clock = clock.map_err(mixed_pair_refusal)?;
+    let (copied_bound, date, edited) = match copied {
+        CopiedBound::Start => (&mut patch.start, clock.start, &mut patch.end),
+        CopiedBound::End => (&mut patch.end, clock.end, &mut patch.start),
+    };
+    let date = date.ok_or_else(|| {
+        mixed_pair_refusal("the read on the event's own clock is not at midnight there")
     })?;
-    let (start, end) = match copied {
-        CopiedBound::Start => (stored, edited),
-        CopiedBound::End => (edited, stored),
+    let edited = edited.as_mut().expect("mixed pair has an edited bound");
+    // Outlook users entering a time expect it to survive. A copied date
+    // contributes midnight on its own civil clock, while the edited bound
+    // supplies its own time and zone in timed mode.
+    let all_day = patch.is_all_day.unwrap_or_else(|| edited.is_all_day());
+    patch.is_all_day = Some(all_day);
+    let zone = Some(clock.zone.clone());
+    *copied_bound = Some(
+        EventTime::from(date)
+            .with_timezone(zone.clone())
+            .converted(all_day),
+    );
+    *edited = if all_day {
+        edited.converted(true).with_timezone(zone)
+    } else {
+        edited.converted(false)
     };
-    if end <= start {
-        return Err(graph_error::invalid_argument_account_error(
-            operation,
-            "end",
-            "Graph event end must follow start in the same time domain",
-        ));
-    }
-    let midnight = |date: jiff::civil::Date| GraphDateTime {
-        date_time: Some(format!("{date}T00:00:00.0000000")),
-        time_zone: Some(zone.to_string()),
-    };
-    Ok((midnight(start), midnight(end)))
+    Ok(())
+}
+
+fn mixed_pair_refusal(why: &str) -> AccountError {
+    unsupported_error(
+        AccountOperation::EventUpdate,
+        format!(
+            "Graph all-day update mixing a copied bound with an edited one cannot establish the \
+             civil date Graph holds: {why}; send both bounds as edits"
+        ),
+    )
 }
 
 /// Graph has no move for events: PATCHing an event under another calendar's
@@ -1873,6 +1902,50 @@ struct CurrentSeries<'a> {
     /// zone, which the range then carries, never on the UTC clock the read
     /// spelled it in.
     unsent_copy: Option<&'a EventTime>,
+    /// The civil date of an all-day event's first day, as its own clock
+    /// shows it (`read_all_day_clock`). An all-day series is dated only from
+    /// this, never from `start`, whose UTC projection need not show the
+    /// civil date Graph holds.
+    civil_start: CivilStart,
+}
+
+/// What `update` knows of an all-day event's civil first date.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CivilStart {
+    /// Not established, and not to be asked for: the event is timed, or the
+    /// read on its own clock could not establish the date.
+    #[default]
+    Unavailable,
+    /// Not read yet. A plan that needs the date stops with
+    /// `PatchPlanError::NeedsCivilStart`, and `update` reads the event on
+    /// its own clock and plans again.
+    Unread,
+    /// The date the event's own clock shows.
+    Known(jiff::civil::Date),
+}
+
+/// Why planning a patch stopped.
+#[derive(Debug)]
+enum PatchPlanError {
+    /// The patch is refused.
+    Refused(AccountError),
+    /// The plan needs an all-day series' civil first date, which is
+    /// `CivilStart::Unread`. Provisional by construction: it is raised only
+    /// at the point the date is consumed, so planning again with the date
+    /// (or with it `Unavailable`) settles it.
+    NeedsCivilStart,
+}
+
+impl From<AccountError> for PatchPlanError {
+    fn from(error: AccountError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<RecurrenceRefusal> for PatchPlanError {
+    fn from(refusal: RecurrenceRefusal) -> Self {
+        Self::Refused(refusal.into_account_error(AccountOperation::EventUpdate))
+    }
 }
 
 /// The fetched event's bounds, as Graph projected them in UTC.
@@ -1931,19 +2004,67 @@ fn reject_inverted_one_bound(
 
 impl CurrentSeries<'_> {
     /// The anchor of a rule replacing this series' rule without moving its
-    /// start: the fetched event start, the rule's DTSTART (see
-    /// `RecurrenceAnchor::of_stored_start`), in the stored mode: a startless
-    /// patch cannot change the mode (`graph_event_from_patch` refuses that),
-    /// so a timed `UNTIL` is judged against the clock the series keeps. `None`
-    /// when the start cannot be decoded, or the series holds no range and its
-    /// date cannot be proved (see below).
-    fn start_anchor(&self) -> Option<RecurrenceAnchor> {
-        let start = self.start?;
+    /// start: the series' first date and the clock it keeps, in the stored
+    /// mode (a startless patch cannot change the mode;
+    /// `graph_event_from_patch` refuses that). A timed series is dated from
+    /// the fetched event start, the rule's DTSTART
+    /// (`RecurrenceAnchor::of_stored_start`). An all-day series is dated only
+    /// from its civil date read on its own clock (`civil_start`), never from
+    /// the UTC-projected start: a calendar in UTC+14 shows a Tuesday series
+    /// as Monday, and an Outlook user changing such a series' pattern
+    /// expects it judged and anchored on the Tuesday they see. While that
+    /// date is unread this asks for it (`NeedsCivilStart`); where it cannot
+    /// be read, or where the range is read on a clock other than the one the
+    /// date was read on (an explicit `recurrenceTimeZone` that is not the
+    /// event's own zone, so the event's date need not be the range's), the
+    /// answer is `None` and a date-needing write asks for a restated start.
+    /// Also `None` when a timed start cannot be decoded, or the series holds
+    /// no range and its date cannot be proved (see below).
+    ///
+    /// Called only where the date is consumed: an echo, a clear, a `COUNT`
+    /// or a later end never needs it, and must not cost a second read.
+    fn start_anchor(&self) -> Result<Option<RecurrenceAnchor>, PatchPlanError> {
         let stored_all_day = self.is_all_day.unwrap_or(false);
         let range = self
             .recurrence
             .and_then(|recurrence| recurrence.range.as_ref());
         let zone = self.zone();
+        if stored_all_day {
+            let own = self
+                .time_zone
+                .and_then(crate::calendar::time_zone::resolve_time_zone);
+            let Some(own) = own else {
+                return Ok(None);
+            };
+            let zone_name = match range {
+                // The range's own zone stands, as for a timed series; the
+                // date read on the event's clock names the range start only
+                // where that is the clock the range is read on.
+                Some(range) => {
+                    let same_clock = range.recurrence_time_zone.as_deref().is_none_or(|name| {
+                        crate::calendar::time_zone::resolve_time_zone(name)
+                            .is_some_and(|range_zone| range_zone == own)
+                    });
+                    if !same_clock {
+                        return Ok(None);
+                    }
+                    range.recurrence_time_zone.clone()
+                }
+                // A master with no range: its date was read on the zone it
+                // was created in, which is written on the new range.
+                None => match zone.name.clone() {
+                    Some(name) => Some(name),
+                    None => return Ok(None),
+                },
+            };
+            return match self.civil_start {
+                CivilStart::Known(date) => Ok(Some(RecurrenceAnchor::of_civil_date(
+                    &zone, zone_name, date,
+                ))),
+                CivilStart::Unread => Err(PatchPlanError::NeedsCivilStart),
+                CivilStart::Unavailable => Ok(None),
+            };
+        }
         let zone_name = match range {
             // The event's start is not moving, so Graph's own reading of the
             // range stands: only a range zone it already holds is sent back,
@@ -1954,19 +2075,41 @@ impl CurrentSeries<'_> {
             // was created in, and that zone is written on the new range so
             // Graph reads `startDate` on the clock it was dated on, rather
             // than refusing a rule an Outlook user re-sets on such a series.
-            // An all-day start read under the UTC `Prefer` does not establish
-            // its civil date, a timed one with no resolvable zone has no date
-            // to give, and an unreported `isAllDay` proves neither mode: all
-            // stay refused, and a restated start anchors.
-            None if self.is_all_day != Some(false) || zone.zone.is_none() => return None,
-            None => Some(zone.name.clone()?),
+            // A timed start with no resolvable zone has no date to give, and
+            // an unreported `isAllDay` proves neither mode: both stay
+            // refused, and a restated start anchors.
+            None if self.is_all_day != Some(false) || zone.zone.is_none() => return Ok(None),
+            None => match zone.name.clone() {
+                Some(name) => Some(name),
+                None => return Ok(None),
+            },
         };
-        RecurrenceAnchor::of_stored_start(
+        let Some(start) = self.start else {
+            return Ok(None);
+        };
+        let Some(value) = start.date_time.as_deref() else {
+            return Ok(None);
+        };
+        Ok(RecurrenceAnchor::of_stored_start(
             &zone,
             zone_name,
-            (start.date_time.as_deref()?, start.time_zone.as_deref()),
-            stored_all_day,
-        )
+            (value, start.time_zone.as_deref()),
+        ))
+    }
+
+    /// The clock a timed `UNTIL` is placed with on this series as it is
+    /// kept (an echo, a range edit): midnight in the series zone for an
+    /// all-day series, which needs no date and so no read on its own clock,
+    /// else the timed start anchor's clock.
+    fn stored_clock(&self) -> Option<UntilClock> {
+        if self.is_all_day.unwrap_or(false) {
+            return Some(UntilClock::all_day(&self.zone()));
+        }
+        // A timed anchor never asks for the civil date.
+        self.start_anchor()
+            .ok()
+            .flatten()
+            .map(|anchor| anchor.clock)
     }
 
     /// Whether the event is a series master: Graph's `type` when it names
@@ -2023,20 +2166,23 @@ fn patch_recurrence(
     start: Option<&EventTime>,
     echoed: Option<&EventTime>,
     series: CurrentSeries<'_>,
-) -> Result<Option<Option<GraphRecurrence>>, AccountError> {
+) -> Result<Option<Option<GraphRecurrence>>, PatchPlanError> {
     let operation = AccountOperation::EventUpdate;
-    let refuse = |refusal: RecurrenceRefusal| refusal.into_account_error(operation);
-    // A copied start on an event that is not a series master has no series
-    // to keep: it anchors a new rule as the restated start it is. One left off
-    // the wire anchors below, on the event's own clock.
-    let (start, echoed) = if series.is_master() {
+    // A timed one-off can use its supplied start directly. A copied all-day
+    // start needs the event's own civil clock, just like a series master.
+    let copied_all_day_start = series.is_all_day == Some(true)
+        && (series.unsent_copy.is_some() || (series.stored_bounds.is_some() && echoed.is_some()));
+    let (start, echoed) = if series.is_master() || copied_all_day_start {
         (start, echoed)
     } else if start.is_none() && series.unsent_copy.is_some() {
         (None, None)
     } else {
         (start.or(echoed), None)
     };
-    let stored_anchor = series.start_anchor();
+    // Keeping the series (an echo, a range edit) needs only the clock a
+    // timed `UNTIL` is placed with; the series' first date is asked for
+    // (`start_anchor`) only where it is consumed.
+    let stored_clock = series.stored_clock();
     if let Some(end) = patch.end_edit() {
         // Outlook users changing when a series stops expect its pattern and
         // count origin kept, even when the pattern has no shared projection.
@@ -2052,29 +2198,30 @@ fn patch_recurrence(
         let end = match end.kind() {
             RecurrenceEndKind::Never => RangeEnd::NoEnd,
             RecurrenceEndKind::Count(count) => RangeEnd::Count(count),
-            RecurrenceEndKind::Until(until) => RangeEnd::Until(
-                stored_until_end(until, stored, stored_anchor.as_ref()).map_err(refuse)?,
-            ),
+            RecurrenceEndKind::Until(until) => {
+                RangeEnd::Until(stored_until_end(until, stored, stored_clock.as_ref())?)
+            }
             _ => {
                 return Err(unsupported_error(
                     operation,
                     "Unsupported Graph recurrence end".to_string(),
-                ));
+                )
+                .into());
             }
         };
-        return Ok(Some(Some(
-            stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
-        )));
+        return Ok(Some(Some(stored_range_moved(stored, end, || {
+            series.start_anchor()
+        })?)));
     }
     let rule = if let Some(rule) = patch.rule_edit() {
         // An authored Rule requests replacement even when its text matches
         // the projection of the series Graph holds.
-        compile_recurrence_rule(rule).map_err(refuse)?
+        compile_recurrence_rule(rule)?
     } else {
         let Some(requested) = patch.recurrence_write() else {
-            return Ok(restarted_series(start, series).map_err(refuse)?.map(Some));
+            return Ok(restarted_series(start, series)?.map(Some));
         };
-        validate_recurrence_dates(requested).map_err(refuse)?;
+        validate_recurrence_dates(requested)?;
         let Some(rrule) = requested.rrule.as_deref() else {
             // `recurrence_write` yields an empty recurrence only for
             // `RecurrenceEdit::Clear`: the event becomes a one-off again.
@@ -2083,19 +2230,19 @@ fn patch_recurrence(
         // The rule the consumer read, sent back with no start: the series stays
         // as Graph holds it (see `match_stored_rule`). Decided before the rule is
         // compiled, since Graph may hold a series in a shape this writer would
-        // refuse to produce. A timed `UNTIL` is judged against the same anchor a
+        // refuse to produce. A timed `UNTIL` is judged against the same clock a
         // replacement would be compiled on. The shown rule of a series read
         // inexactly, with only its range changed, keeps the stored pattern rather
         // than compiling the lossy rule over it.
         if start.is_none()
             && let Some(stored) = series.recurrence
         {
-            match match_stored_rule(rrule, stored, stored_anchor.as_ref()).map_err(refuse)? {
+            match match_stored_rule(rrule, stored, stored_clock.as_ref())? {
                 StoredRuleMatch::Echo => return Ok(None),
                 StoredRuleMatch::RangeEdit(end) => {
-                    return Ok(Some(Some(
-                        stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
-                    )));
+                    return Ok(Some(Some(stored_range_moved(stored, end, || {
+                        series.start_anchor()
+                    })?)));
                 }
                 StoredRuleMatch::Replace => {}
             }
@@ -2112,32 +2259,46 @@ fn patch_recurrence(
                 "Graph recurrence copied from an incomplete read can only be sent back unchanged or \
                  with a new end; replacing the series needs a complete recurrence"
                     .to_string(),
-            ));
+            )
+            .into());
         }
-        graph_recurrence_rule(rrule).map_err(refuse)?
+        graph_recurrence_rule(rrule)?
     };
     // A master Graph types as one recurs even when its recurrence object
     // came back missing: it is anchored like any series, never refused as a
     // one-off.
     let anchor = match (start, series.is_master()) {
-        (Some(start), true) => {
-            RecurrenceAnchor::in_series_zone(start, &series.zone()).map_err(refuse)?
-        }
-        (Some(start), false) => RecurrenceAnchor::from_event_time(start).map_err(refuse)?,
-        (None, true) => match (stored_anchor, echoed) {
+        (Some(start), true) => RecurrenceAnchor::in_series_zone(start, &series.zone())?,
+        (Some(start), false) => RecurrenceAnchor::from_event_time(start)?,
+        // A copied start anchors a timed master only. An all-day copy shows
+        // the UTC projection's date, which need not be the civil one: the
+        // very date `start_anchor` refuses to anchor on. It reaches here
+        // whenever `update` could not leave the copy off the wire (a caller
+        // version naming an older read), so it is refused here too.
+        (None, true) => match (series.start_anchor()?, echoed) {
             (Some(anchor), _) => anchor,
-            (None, Some(echoed)) => {
-                RecurrenceAnchor::in_series_zone(echoed, &series.zone()).map_err(refuse)?
+            (None, Some(echoed)) if !series.is_all_day.unwrap_or(false) => {
+                RecurrenceAnchor::in_series_zone(echoed, &series.zone())?
             }
-            (None, None) => {
+            _ => {
                 return Err(unsupported_error(
                     operation,
                     "Graph recurrence replacement needs the event's start date in the series' \
                      time zone, which could not be read: restate the start in the same patch"
                         .to_string(),
-                ));
+                )
+                .into());
             }
         },
+        (None, false) if copied_all_day_start => {
+            series.start_anchor()?.ok_or_else(|| {
+                unsupported_error(
+                    operation,
+                    "Graph recurrence on an all-day event needs its civil start date: restate the start in the same patch"
+                        .to_string(),
+                )
+            })?
+        }
         // A one-off gaining a rule from a full read copy: its start, spelled
         // on the UTC clock, stays off the wire, and the rule is dated in the
         // zone the event keeps, which the range names. An Outlook user making
@@ -2151,7 +2312,8 @@ fn patch_recurrence(
                     "Graph recurrence on an event that does not recur yet needs start in the same \
                      patch: the range start is the event's local start date"
                         .to_string(),
-                ));
+                )
+                .into());
             };
             let zone = series.zone();
             if zone.zone.is_none() || zone.name.is_none() {
@@ -2160,12 +2322,13 @@ fn patch_recurrence(
                     "Graph recurrence on an event that does not recur yet needs the event's own \
                      time zone, which could not be resolved: restate the start in that zone"
                         .to_string(),
-                ));
+                )
+                .into());
             }
-            RecurrenceAnchor::in_series_zone(copy, &zone).map_err(refuse)?
+            RecurrenceAnchor::in_series_zone(copy, &zone)?
         }
     };
-    Ok(Some(Some(rule.anchored(&anchor).map_err(refuse)?)))
+    Ok(Some(Some(rule.anchored(&anchor)?)))
 }
 
 /// The stored recurrence with only its range end rewritten to `end`. The
@@ -2179,11 +2342,16 @@ fn patch_recurrence(
 /// refused too, since the event start is the series' first occurrence and
 /// such an end would leave it none. Only a pattern this crate can read proves
 /// the range otherwise empty.
+///
+/// `anchor` yields the series' first date (`CurrentSeries::start_anchor`).
+/// It is asked for only by an `endDate` that does not move a stored end
+/// later, the one case that consumes the date, so a `COUNT`, `NoEnd` or later
+/// end on an all-day series never costs a read on its own clock.
 fn stored_range_moved(
     stored: &GraphRecurrence,
     end: RangeEnd,
-    anchor: Option<&RecurrenceAnchor>,
-) -> Result<GraphRecurrence, RecurrenceRefusal> {
+    anchor: impl FnOnce() -> Result<Option<RecurrenceAnchor>, PatchPlanError>,
+) -> Result<GraphRecurrence, PatchPlanError> {
     let mut recurrence = stored.clone();
     // The whole value is read, not a date prefix: the stored start goes back
     // on the wire as it is.
@@ -2204,7 +2372,8 @@ fn stored_range_moved(
                 return Err(malformed_rrule(format!(
                     "Graph recurrence UNTIL ends on {end}, before the series starts on \
                      {range_start}"
-                )));
+                ))
+                .into());
             }
             // Only an `endDate` range's end is a stored end: Graph fills the
             // field with a placeholder on the other kinds.
@@ -2219,27 +2388,42 @@ fn stored_range_moved(
             // start, so an end moved earlier, or put on a series that had
             // none, could leave the series empty. Moving a stored end later
             // keeps a range Graph already holds valid.
-            let first = match anchor {
-                Some(anchor) => anchor.start.max(range_start),
-                None if stored_end.is_some_and(|stored_end| end >= stored_end) => range_start,
-                None => {
-                    return Err(unexpressible(
-                        "Graph recurrence end cannot be moved earlier, or added, on a series \
-                         whose start could not be read",
-                    ));
+            // A range already empty from its own start needs no first date
+            // to refuse (any first date only narrows it), so the date, which
+            // may cost a second read, is not asked for.
+            let empty_from_range_start = recurrence
+                .pattern
+                .as_ref()
+                .is_some_and(|pattern| range_provably_empty(pattern, range_start, end));
+            let first = if empty_from_range_start
+                || stored_end.is_some_and(|stored_end| end >= stored_end)
+            {
+                range_start
+            } else {
+                match anchor()? {
+                    Some(anchor) => anchor.start.max(range_start),
+                    None => {
+                        return Err(unexpressible(
+                            "Graph recurrence end cannot be moved earlier, or added, on a series \
+                             whose start could not be read",
+                        )
+                        .into());
+                    }
                 }
             };
             if end < first {
                 return Err(malformed_rrule(format!(
                     "Graph recurrence UNTIL ends on {end}, before the series starts on {first}"
-                )));
+                ))
+                .into());
             }
             if let Some(pattern) = recurrence.pattern.as_ref()
                 && range_provably_empty(pattern, first, end)
             {
                 return Err(unexpressible(format!(
                     "Graph recurrence from {first} to {end} holds no date its pattern selects"
-                )));
+                ))
+                .into());
             }
             ("endDate", Some(end.to_string()), None)
         }
@@ -2264,7 +2448,7 @@ fn stored_range_moved(
 fn restarted_series(
     start: Option<&EventTime>,
     series: CurrentSeries<'_>,
-) -> Result<Option<GraphRecurrence>, RecurrenceRefusal> {
+) -> Result<Option<GraphRecurrence>, PatchPlanError> {
     let (Some(start), Some(current)) = (start, series.recurrence) else {
         return Ok(None);
     };
@@ -2294,7 +2478,8 @@ fn restarted_series(
                  recurrence with a later end",
                 anchor.start
             ),
-        });
+        }
+        .into());
     }
     // A start moved inside the range can still leave no date the pattern
     // selects before the end (a Monday-only series moved to a Tuesday with a
@@ -2310,7 +2495,8 @@ fn restarted_series(
                  {end}: choose a start with an occurrence or restate the recurrence",
                 anchor.start
             ),
-        });
+        }
+        .into());
     }
     // A start moved onto a date the kept pattern cannot select (a Monday
     // series moved to a Tuesday) would be written with that meeting dropped,
@@ -2321,21 +2507,40 @@ fn restarted_series(
     // series' first meeting (the stored event start, not `range.startDate`,
     // which may lie before it), and only where that meeting was itself on
     // the pattern, so an already unsynchronized series is not refused for a
-    // disagreement it held before the move.
+    // disagreement it held before the move. The stored start is asked for
+    // only once the move is off the pattern (on an all-day series it is the
+    // civil date read on the event's own clock, never the UTC projection,
+    // which could make an on-pattern Tuesday series look unsynchronized and
+    // let the move through). Where it cannot be established, whether the
+    // disagreement is the caller's is unknown, so the move is `Unsupported`
+    // rather than blamed on the caller: restating the recurrence beside the
+    // move writes it.
     if let Some(pattern) = recurrence.pattern.as_ref()
         && pattern_may_admit(pattern, anchor.start) == Some(false)
-        && series
-            .start_anchor()
-            .is_none_or(|stored| pattern_may_admit(pattern, stored.start) != Some(false))
     {
-        return Err(RecurrenceRefusal::Malformed {
-            field: "start",
-            message: format!(
-                "the moved start falls on {}, which the series' repeat pattern does not select: \
-                 move the start onto the pattern or restate the recurrence",
-                anchor.start
-            ),
-        });
+        let Some(stored) = series.start_anchor()? else {
+            return Err(unsupported_error(
+                AccountOperation::EventUpdate,
+                format!(
+                    "the moved start falls on {}, which the series' repeat pattern does not \
+                     select, and the series' own first date could not be read to tell whether it \
+                     already disagreed: restate the recurrence with the move",
+                    anchor.start
+                ),
+            )
+            .into());
+        };
+        if pattern_may_admit(pattern, stored.start) != Some(false) {
+            return Err(RecurrenceRefusal::Malformed {
+                field: "start",
+                message: format!(
+                    "the moved start falls on {}, which the series' repeat pattern does not \
+                     select: move the start onto the pattern or restate the recurrence",
+                    anchor.start
+                ),
+            }
+            .into());
+        }
     }
     let Some(range) = recurrence.range.as_mut() else {
         return Ok(None);
@@ -2345,10 +2550,28 @@ fn restarted_series(
     Ok(Some(recurrence))
 }
 
+/// `plan_event_patch` for a series whose civil start is never `Unread`, as
+/// every test-built `CurrentSeries` is.
+#[cfg(test)]
 fn graph_event_from_patch(
     patch: &EventPatch,
     series: CurrentSeries<'_>,
 ) -> Result<GraphEventPatch, AccountError> {
+    plan_event_patch(patch, series).map_err(|error| match error {
+        PatchPlanError::Refused(error) => error,
+        PatchPlanError::NeedsCivilStart => panic!("the series leaves its civil start unread"),
+    })
+}
+
+/// The PATCH body for `patch` against the fetched event `series`. Every
+/// refusal decidable from the patch and the fetch alone is made before the
+/// recurrence is planned, so a plan stopping for the civil start
+/// (`PatchPlanError::NeedsCivilStart`) never hides one behind the read it
+/// asks for.
+fn plan_event_patch(
+    patch: &EventPatch,
+    series: CurrentSeries<'_>,
+) -> Result<GraphEventPatch, PatchPlanError> {
     // Effective all-day flag for the time emission. With no explicit
     // `is_all_day`, a date-only start/end value infers all-day. The same
     // value must then drive both the `start`/`end` dateTime shape AND the
@@ -2388,7 +2611,8 @@ fn graph_event_from_patch(
             AccountOperation::EventUpdate,
             "Graph event all-day/timed change needs both start and end in the same patch"
                 .to_string(),
-        ));
+        )
+        .into());
     }
     let effective_all_day = requested_all_day.unwrap_or(stored_all_day);
     // One all-day bound in the stored all-day mode is refused for the same
@@ -2404,7 +2628,8 @@ fn graph_event_from_patch(
             AccountOperation::EventUpdate,
             "Graph all-day event bounds must be changed together: send both start and end"
                 .to_string(),
-        ));
+        )
+        .into());
     }
     // The recurrence is anchored on the start as it is sent, after the
     // all-day conversion: a date sent as a timed midnight, or a timed value
@@ -2427,7 +2652,6 @@ fn graph_event_from_patch(
     } else {
         (emitted_start.as_ref(), None)
     };
-    let recurrence = patch_recurrence(patch, moved_start, echoed_start, series)?;
     // `isAllDay` goes out only beside both bounds. A partial patch has been
     // checked to keep the stored mode, so restating the flag would only let a
     // conversion made between the fetch and this write be undone by a flag
@@ -2441,6 +2665,7 @@ fn graph_event_from_patch(
     if let Some(stored) = series.stored_bounds {
         reject_inverted_one_bound(start_out.as_ref(), end_out.as_ref(), stored)?;
     }
+    let recurrence = patch_recurrence(patch, moved_start, echoed_start, series)?;
     Ok(GraphEventPatch {
         subject: patch.title.clone().map(|value| match value {
             Some(value) => Value::String(value),
@@ -4445,6 +4670,7 @@ mod tests {
             row_type: None,
             shown_start: None,
             unsent_copy: None,
+            civil_start: CivilStart::Unavailable,
         };
 
         let anchored = graph_event_from_patch(&patch, series).expect("series start anchors");
@@ -4551,6 +4777,7 @@ mod tests {
             row_type: None,
             shown_start: None,
             unsent_copy: None,
+            civil_start: CivilStart::Unavailable,
         };
         for (rule, end) in [
             ("FREQ=WEEKLY;UNTIL=20260615", "2026-06-15"),
@@ -4670,6 +4897,7 @@ mod tests {
             row_type: None,
             shown_start: None,
             unsent_copy: None,
+            civil_start: CivilStart::Unavailable,
         };
         let sent = |rule: &str, series: CurrentSeries<'_>| {
             let patch =
@@ -5147,6 +5375,7 @@ mod tests {
             row_type: None,
             shown_start: None,
             unsent_copy: None,
+            civil_start: CivilStart::Unavailable,
         };
         let end = |rrule: &str, series| {
             let patch = graph_event_from_patch(&restated(rrule), series).expect("patch payload");
@@ -5177,7 +5406,8 @@ mod tests {
             Some("2026-03-15")
         );
         // An all-day series starts at midnight, so any cutoff on a date
-        // keeps it.
+        // keeps it. Its replacement is dated on the civil date its own clock
+        // shows.
         let all_day_start = GraphDateTime {
             date_time: Some("2026-03-02T00:00:00.0000000".to_string()),
             time_zone: Some("UTC".to_string()),
@@ -5185,6 +5415,8 @@ mod tests {
         let all_day = CurrentSeries {
             is_all_day: Some(true),
             start: Some(&all_day_start),
+            time_zone: Some("Europe/Oslo"),
+            civil_start: CivilStart::Known(jiff::civil::date(2026, 3, 2)),
             ..read
         };
         assert_eq!(
@@ -6025,8 +6257,7 @@ mod tests {
     /// written as the civil date Graph holds, read again on the event's own
     /// clock, both bounds at midnight in its zone; a pair empty in the
     /// projection but valid on the civil dates goes through. A key changed
-    /// between the reads is a conflict, a recurrence change beside the pair
-    /// is refused, and neither sends a PATCH.
+    /// between the reads is a conflict and sends no PATCH.
     #[tokio::test]
     async fn a_mixed_all_day_pair_writes_the_copied_bound_as_its_civil_date() {
         const ZONE: &str = "Line Islands Standard Time";
@@ -6121,22 +6352,23 @@ mod tests {
         );
         assert_eq!(script.requests().len(), 2);
 
-        let (account, script) = scripted_search_account_pages(vec![projected]);
+        let timed_start = EventTime::from_observed("2026-06-03T15:30:00", Some(ZONE.into()));
+        let (account, script) =
+            scripted_search_account_pages(vec![projected, own_clock, json!({})]);
         let patch = EventPatch {
-            recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY".parse().expect("rule"))),
-            ..extended
+            start: Some(timed_start),
+            end: read.end,
+            ..EventPatch::default()
         };
-        let error = update(account, EventId("calendar::e1".to_string()), patch)
+        update(account, EventId("calendar::e1".to_string()), patch)
             .await
-            .expect_err("recurrence beside a mixed pair");
-        assert!(
-            matches!(
-                error.kind(),
-                bifrost_types::AccountErrorKind::Unsupported(_)
-            ),
-            "{error:?}"
-        );
-        assert_eq!(script.requests().len(), 1);
+            .expect("timed conversion");
+        let body: Value = serde_json::from_slice(script.requests()[2].body.as_ref().expect("body"))
+            .expect("json");
+        assert_eq!(body["isAllDay"], false);
+        assert_eq!(body["start"]["dateTime"], "2026-06-03T15:30:00");
+        assert_eq!(body["end"]["dateTime"], "2026-06-04T00:00:00");
+        assert_eq!(body["end"]["timeZone"], ZONE);
     }
 
     /// A one-bound all-day edit is completed into a pair: the kept bound is
@@ -6262,6 +6494,260 @@ mod tests {
         let body: Value =
             serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
         assert_eq!(body, json!({"subject": "Renamed"}));
+    }
+
+    /// A Tuesday-only all-day series kept on the New Zealand clock (UTC+12
+    /// in June), whose UTC read shows its first day as Monday June 1.
+    fn auckland_tuesday_series() -> (Value, Value) {
+        const ZONE: &str = "New Zealand Standard Time";
+        let projected = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "type": "seriesMaster",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-01T12:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-02T12:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["tuesday"],
+                    "firstDayOfWeek": "monday"},
+                "range": {"type": "endDate", "startDate": "2026-06-02",
+                    "endDate": "2026-06-30", "recurrenceTimeZone": ZONE},
+            },
+        });
+        let own_clock = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "originalEndTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": ZONE},
+            "end": {"dateTime": "2026-06-03T00:00:00.0000000", "timeZone": ZONE},
+        });
+        (projected, own_clock)
+    }
+
+    #[tokio::test]
+    async fn an_all_day_rule_and_copied_bounds_share_the_civil_start() {
+        let (master, own_clock) = auckland_tuesday_series();
+        let mut one_off = master.clone();
+        one_off["type"] = json!("singleInstance");
+        one_off["recurrence"] = Value::Null;
+
+        for (projected, edit_end) in [(one_off.clone(), false), (one_off, true), (master, true)] {
+            let read = event_from_graph(
+                "calendar".to_string(),
+                serde_json::from_value(projected.clone()).expect("graph event"),
+            );
+            let patch = EventPatch {
+                start: Some(read.start),
+                end: if edit_end {
+                    Some(EventTime::from_observed("2026-06-05", None))
+                } else {
+                    read.end
+                },
+                recurrence: Some(RecurrenceEdit::Rule(
+                    "FREQ=WEEKLY;BYDAY=TU,TH".parse().expect("rule"),
+                )),
+                ..EventPatch::default()
+            };
+            let (account, script) =
+                scripted_search_account_pages(vec![projected, own_clock.clone(), json!({})]);
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("rule anchored on Tuesday");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2].headers["if-match"], "W/\"ck1\"");
+            let body: Value =
+                serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+            assert_eq!(body["recurrence"]["range"]["startDate"], "2026-06-02");
+            assert_eq!(
+                body["recurrence"]["range"]["recurrenceTimeZone"],
+                "New Zealand Standard Time"
+            );
+            if edit_end {
+                assert_eq!(body["start"]["dateTime"], "2026-06-02T00:00:00.0000000");
+                assert_eq!(body["end"]["dateTime"], "2026-06-05T00:00:00.0000000");
+            } else {
+                assert!(body.get("start").is_none());
+                assert!(body.get("end").is_none());
+            }
+        }
+    }
+
+    /// A startless rule replacing an all-day series is judged against, and
+    /// anchored on, the civil date its own clock shows (Tuesday June 2), a
+    /// day the UTC+12 calendar's UTC read shows as Monday:
+    /// never the UTC projection's Monday, which would refuse a Tuesday rule
+    /// as off its start. Keeping the series (an echo, a new `COUNT`, a later
+    /// end) needs no date and sends no second read.
+    #[tokio::test]
+    async fn an_all_day_replacement_anchors_on_the_civil_date() {
+        let (projected, own_clock) = auckland_tuesday_series();
+        let (account, script) =
+            scripted_search_account_pages(vec![projected.clone(), own_clock.clone(), json!({})]);
+        update(
+            account,
+            EventId("calendar::e1".to_string()),
+            recurrence_patch("FREQ=WEEKLY;BYDAY=TU,TH", None),
+        )
+        .await
+        .expect("a Tuesday replacement");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1]
+                .headers
+                .get("prefer")
+                .and_then(|value| value.to_str().ok()),
+            Some("outlook.timezone=\"New Zealand Standard Time\"")
+        );
+        let body: Value =
+            serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+        assert_eq!(body["recurrence"]["range"]["startDate"], "2026-06-02");
+        assert!(body.get("start").is_none(), "{body}");
+
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(projected.clone()).expect("graph event"),
+        );
+        for patch in [
+            EventPatch {
+                title: Some(Some("Renamed".to_string())),
+                start: Some(read.start.clone()),
+                end: read.end.clone(),
+                recurrence: Some(RecurrenceEdit::Set(read.recurrence.clone())),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::End(RecurrenceEnd::count(3).expect("count"))),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::End(
+                    RecurrenceEnd::until("20260714".parse().expect("cutoff")).expect("end"),
+                )),
+                ..EventPatch::default()
+            },
+        ] {
+            let (account, script) =
+                scripted_search_account_pages(vec![projected.clone(), json!({})]);
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("the series kept");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2, "no read on the event's own clock");
+            assert!(requests[1].headers.get("prefer").is_none());
+        }
+
+        // A range read on another clock than the event's: the event's civil
+        // date need not be the range's, so a replacement asks for a start,
+        // before any second read.
+        let mut other_clock = projected.clone();
+        other_clock["recurrence"]["range"]["recurrenceTimeZone"] = json!("UTC");
+        let (account, script) = scripted_search_account_pages(vec![other_clock]);
+        let error = update(
+            account,
+            EventId("calendar::e1".to_string()),
+            recurrence_patch("FREQ=WEEKLY;BYDAY=TU,TH", None),
+        )
+        .await
+        .expect_err("no date on the range's clock");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(script.requests().len(), 1);
+
+        // The event changed between the reads: a conflict, no PATCH.
+        let mut changed = own_clock;
+        changed["changeKey"] = json!("ck2");
+        let (account, script) = scripted_search_account_pages(vec![projected, changed]);
+        let error = update(
+            account,
+            EventId("calendar::e1".to_string()),
+            recurrence_patch("FREQ=WEEKLY;BYDAY=TU,TH", None),
+        )
+        .await
+        .expect_err("changed between reads");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// An all-day master with no stored range is anchored on its civil date
+    /// once its own clock is read, and that zone is written on the range.
+    #[tokio::test]
+    async fn a_rangeless_all_day_master_anchors_on_its_civil_date() {
+        let (mut projected, own_clock) = auckland_tuesday_series();
+        projected
+            .as_object_mut()
+            .expect("event")
+            .remove("recurrence");
+        let (account, script) =
+            scripted_search_account_pages(vec![projected, own_clock, json!({})]);
+        update(
+            account,
+            EventId("calendar::e1".to_string()),
+            recurrence_patch("FREQ=WEEKLY;BYDAY=TU", None),
+        )
+        .await
+        .expect("anchored on the civil Tuesday");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        let body: Value =
+            serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+        assert_eq!(body["recurrence"]["range"]["startDate"], "2026-06-02");
+        assert_eq!(
+            body["recurrence"]["range"]["recurrenceTimeZone"],
+            "New Zealand Standard Time"
+        );
+    }
+
+    /// An all-day series' start moved off its pattern is judged against the
+    /// civil first date: the Tuesday series moved to a Wednesday is the
+    /// caller's malformed move. The projected Monday would have made the
+    /// series look already off its pattern and let the move through.
+    #[tokio::test]
+    async fn an_all_day_start_move_is_judged_against_the_civil_date() {
+        let (projected, own_clock) = auckland_tuesday_series();
+        let (account, script) =
+            scripted_search_account_pages(vec![projected.clone(), own_clock, json!({})]);
+        let patch = EventPatch {
+            start: Some(EventTime::from_observed("2026-06-03", None)),
+            end: Some(EventTime::from_observed("2026-06-04", None)),
+            ..EventPatch::default()
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch.clone())
+            .await
+            .expect_err("a Wednesday start under a Tuesday pattern");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                )
+            ),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 2, "no PATCH");
+
+        // A clock that cannot establish the date: whether the series already
+        // disagreed is unknown, so the move is Unsupported, not blamed.
+        let mut not_midnight = auckland_tuesday_series().1;
+        not_midnight["start"]["dateTime"] = json!("2026-06-02T09:00:00.0000000");
+        let (account, script) = scripted_search_account_pages(vec![projected, not_midnight]);
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("undeterminable");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(script.requests().len(), 2);
     }
 
     /// A start moved off the kept weekly pattern is refused on `start`; one

@@ -384,15 +384,29 @@ pub(crate) struct GraphRecurrenceRule {
 /// `UNTIL` on its UTC date. `zone_name` is `None` for a series being created,
 /// whose range zone Graph takes from the event start.
 ///
-/// `clocks` is the series' local start time of day in that same zone, which a
-/// timed `UNTIL` is compared against: one clock, or two when a DST fold leaves
-/// the start's instant with two readings there, and empty when it cannot be
-/// determined. An all-day series starts at midnight.
+/// `clock` is what a timed `UNTIL` is placed with (see `UntilClock`).
 #[derive(Debug, Clone)]
 pub(crate) struct RecurrenceAnchor {
     pub(crate) start: civil::Date,
-    pub(crate) zone: Option<TimeZone>,
     pub(crate) zone_name: Option<String>,
+    pub(crate) clock: UntilClock,
+}
+
+/// What a timed `UNTIL` is placed with on a series, and nothing more: the
+/// zone a UTC cutoff is read in and the series' local start time of day in
+/// that zone. It carries no date on purpose. Keeping an existing series' end
+/// needs only this, while a replacement needs the series' first date too
+/// (`RecurrenceAnchor`), and an all-day series' date can be unknown where its
+/// clock is not (its UTC-projected read need not show the civil date), so a
+/// placeholder date can never reach a cutoff or a range from here.
+///
+/// `zone` is `None` when the zone cannot be resolved, which leaves a UTC
+/// cutoff undeterminable. `clocks` holds one clock, or two when a DST fold
+/// leaves the start's instant with two readings there, and is empty when it
+/// cannot be determined. An all-day series starts at midnight.
+#[derive(Debug, Clone)]
+pub(crate) struct UntilClock {
+    pub(crate) zone: Option<TimeZone>,
     pub(crate) clocks: Vec<civil::Time>,
 }
 
@@ -453,9 +467,11 @@ impl RecurrenceAnchor {
         })?;
         Ok(Self {
             start: local.date(),
-            zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
             zone_name: None,
-            clocks: vec![local.time()],
+            clock: UntilClock {
+                zone: resolve_time_zone(time.timezone().unwrap_or("UTC")),
+                clocks: vec![local.time()],
+            },
         })
     }
 
@@ -491,9 +507,11 @@ impl RecurrenceAnchor {
         })?;
         let anchor = |start, clocks| Self {
             start,
-            zone: series.zone.clone(),
             zone_name: series.name.clone(),
-            clocks,
+            clock: UntilClock {
+                zone: series.zone.clone(),
+                clocks,
+            },
         };
         if time.is_all_day() {
             return Ok(anchor(local.date(), vec![civil::Time::midnight()]));
@@ -547,15 +565,12 @@ impl RecurrenceAnchor {
         Ok(anchor(first.date(), clocks))
     }
 
-    /// The anchor of a rule that replaces a stored series' rule without
+    /// The anchor of a rule that replaces a stored TIMED series' rule without
     /// moving its start: the fetched event's start, which is the rule's
     /// DTSTART, read as its date and time of day in the series zone.
     /// `stored_start` is that start, a wall clock in its own `timeZone` (UTC
-    /// under the read's `Prefer`). It is decoded under the event's fetched
-    /// all-day mode (`all_day`), since that is how Graph wrote it, and that
-    /// mode also decides the clock a timed `UNTIL` is judged against
-    /// (midnight for all-day): a patch that does not restate the start cannot
-    /// change the mode, since a partial all-day/timed conversion is refused.
+    /// under the read's `Prefer`), turned into its instant; that instant
+    /// names the series' first date wherever it is read.
     ///
     /// The stored range start is not the anchor. Graph may hold one earlier
     /// than the event start, and a replacement anchored there would let
@@ -563,29 +578,55 @@ impl RecurrenceAnchor {
     /// DTSTART, never has, push the first meeting out of a `COUNT`, and take
     /// pattern defaults and the interval phase from the wrong date. `None`
     /// when the start cannot be decoded: the caller refuses rather than
-    /// anchoring on a guess.
+    /// anchoring on a guess. An all-day series is anchored by
+    /// `of_civil_date` instead, since its UTC-read start is no instant and
+    /// need not show the civil date Graph holds.
     pub(crate) fn of_stored_start(
         series: &SeriesZone,
         zone_name: Option<String>,
         stored_start: (&str, Option<&str>),
-        all_day: bool,
     ) -> Option<Self> {
         let (value, zone) = stored_start;
-        let (date, clock) = if all_day {
-            (parse_start_date(value)?, civil::Time::midnight())
-        } else {
-            let local: civil::DateTime = value.parse().ok()?;
-            let own = resolve_time_zone(zone?)?;
-            let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
-            let there = series.zone.as_ref()?.to_datetime(instant);
-            (there.date(), there.time())
-        };
+        let local: civil::DateTime = value.parse().ok()?;
+        let own = resolve_time_zone(zone?)?;
+        let instant = own.to_ambiguous_timestamp(local).unambiguous().ok()?;
+        let there = series.zone.as_ref()?.to_datetime(instant);
         Some(Self {
-            start: date,
-            zone: series.zone.clone(),
+            start: there.date(),
             zone_name,
-            clocks: vec![clock],
+            clock: UntilClock {
+                zone: series.zone.clone(),
+                clocks: vec![there.time()],
+            },
         })
+    }
+
+    /// The anchor of a rule that replaces a stored ALL-DAY series' rule
+    /// without moving its start: the civil date Graph holds for the event's
+    /// first day (read on the event's own clock by the caller, never taken
+    /// from the UTC projection), at midnight.
+    pub(crate) fn of_civil_date(
+        series: &SeriesZone,
+        zone_name: Option<String>,
+        date: civil::Date,
+    ) -> Self {
+        Self {
+            start: date,
+            zone_name,
+            clock: UntilClock::all_day(series),
+        }
+    }
+}
+
+impl UntilClock {
+    /// An all-day series' clock: midnight in the series zone. No date is
+    /// needed for it, so it is known even where the series' civil date is
+    /// not.
+    pub(crate) fn all_day(series: &SeriesZone) -> Self {
+        Self {
+            zone: series.zone.clone(),
+            clocks: vec![civil::Time::midnight()],
+        }
     }
 }
 
@@ -593,10 +634,10 @@ impl RecurrenceAnchor {
 pub(crate) fn rrule_echoes(
     requested: &str,
     stored: &GraphRecurrence,
-    anchor: Option<&RecurrenceAnchor>,
+    clock: Option<&UntilClock>,
 ) -> bool {
     matches!(
-        match_stored_rule(requested, stored, anchor),
+        match_stored_rule(requested, stored, clock),
         Ok(StoredRuleMatch::Echo)
     )
 }
@@ -640,8 +681,9 @@ pub(crate) enum RangeEnd {
 /// Graph keeps a series end as a date, so the rule read back carries a DATE
 /// `UNTIL` where the consumer may have written a timed one. A timed `UNTIL`
 /// echoes the stored end when the write path's own cutoff rule
-/// (`timed_until_end`), judged against `anchor` (the fetched event start, the
-/// anchor a replacement would use) and the STORED pattern, lands on exactly
+/// (`timed_until_end`), judged against `clock` (the fetched event start's
+/// clock in the series zone, the clock a replacement would use) and the
+/// STORED pattern, lands on exactly
 /// the stored end date: the client re-sending the rule it wrote gets its
 /// series untouched, as an Outlook user re-saving a meeting expects. Cutting
 /// the stored series at that cutoff leaves it as it is, so this holds over an
@@ -657,14 +699,14 @@ pub(crate) enum RangeEnd {
 /// ([`StoredRuleMatch::RangeEdit`]): an Outlook user changing when a series
 /// ends expects its days kept. The stored range is rewritten whole, so its
 /// old kind and an unreadable old end do not matter. Such a request whose
-/// cutoff cannot be placed on the stored series (no anchor, an
+/// cutoff cannot be placed on the stored series (no clock, an
 /// undeterminable cutoff) or whose `COUNT` is out of range is refused rather
 /// than compiled into the lossy rule; a caller that does mean to replace the
 /// pattern says so by spelling a part the shown rule left out.
 pub(crate) fn match_stored_rule(
     requested: &str,
     stored: &GraphRecurrence,
-    anchor: Option<&RecurrenceAnchor>,
+    clock: Option<&UntilClock>,
 ) -> Result<StoredRuleMatch, RecurrenceRefusal> {
     fn parts(rule: &str) -> Option<std::collections::BTreeMap<String, String>> {
         let mut out = std::collections::BTreeMap::new();
@@ -785,7 +827,7 @@ pub(crate) fn match_stored_rule(
                 // Only a timed UNTIL landing on the stored end is an echo.
                 return Ok(match (until, projected_until) {
                     (Some(until), Some(_))
-                        if stored_until_end(until, stored, anchor)
+                        if stored_until_end(until, stored, clock)
                             .is_ok_and(|end| Some(end) == range_end_date_of(stored)) =>
                     {
                         StoredRuleMatch::Echo
@@ -802,7 +844,7 @@ pub(crate) fn match_stored_rule(
             // the echo above.
             let end = match until {
                 Some(until) => {
-                    let end = stored_until_end(until, stored, anchor)?;
+                    let end = stored_until_end(until, stored, clock)?;
                     if Some(end) == range_end_date_of(stored) {
                         return Ok(StoredRuleMatch::Echo);
                     }
@@ -827,14 +869,14 @@ fn range_end_date_of(stored: &GraphRecurrence) -> Option<civil::Date> {
 
 /// The inclusive end date `until` puts on the STORED series: a DATE is its
 /// own end, a timed cutoff is placed by the write path's cutoff rule
-/// (`timed_until_end`) against the stored pattern and `anchor`. The stored
+/// (`timed_until_end`) against the stored pattern and `clock`. The stored
 /// pattern is the series being kept, and its admission check proves only
 /// from fields it could read, so an unreadable field makes the placement more
 /// conservative, never wrong.
 pub(crate) fn stored_until_end(
     until: RecurrenceUntil,
     stored: &GraphRecurrence,
-    anchor: Option<&RecurrenceAnchor>,
+    clock: Option<&UntilClock>,
 ) -> Result<civil::Date, RecurrenceRefusal> {
     match project_until(until)? {
         RRuleUntil::Date(date) => Ok(date),
@@ -843,10 +885,10 @@ pub(crate) fn stored_until_end(
                 .pattern
                 .as_ref()
                 .ok_or_else(|| undeterminable_end("the stored series has no pattern"))?;
-            let anchor = anchor.ok_or_else(|| {
+            let clock = clock.ok_or_else(|| {
                 undeterminable_end("the event's start in the series' time zone could not be read")
             })?;
-            timed_until_end(until, anchor, pattern)
+            timed_until_end(until, clock, pattern)
         }
     }
 }
@@ -967,7 +1009,7 @@ fn undeterminable_end(reason: &str) -> RecurrenceRefusal {
 /// no date bound separates the occurrences before it from those after.
 fn timed_until_end(
     until: RRuleUntil,
-    anchor: &RecurrenceAnchor,
+    clock: &UntilClock,
     pattern: &GraphRecurrencePattern,
 ) -> Result<civil::Date, RecurrenceRefusal> {
     // Each verdict says whether one reading of the occurrence on the
@@ -996,11 +1038,11 @@ fn timed_until_end(
             if pattern_may_admit(pattern, date) == Some(false) {
                 return Ok(date);
             }
-            let verdicts = anchor.clocks.iter().map(|clock| *clock <= at.time());
+            let verdicts = clock.clocks.iter().map(|clock| *clock <= at.time());
             decide(date, verdicts.collect())
         }
         RRuleUntil::Utc(at) => {
-            let zone = anchor.zone.as_ref().ok_or_else(|| {
+            let zone = clock.zone.as_ref().ok_or_else(|| {
                 undeterminable_end(
                     "a UTC cutoff has no local date while the series' time zone cannot be \
                      resolved",
@@ -1037,8 +1079,8 @@ fn timed_until_end(
                 return Ok(date);
             }
             let mut verdicts = Vec::new();
-            for clock in &anchor.clocks {
-                let ambiguous = zone.to_ambiguous_timestamp(date.to_datetime(*clock));
+            for start_clock in &clock.clocks {
+                let ambiguous = zone.to_ambiguous_timestamp(date.to_datetime(*start_clock));
                 if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
                     return Err(undeterminable_end(
                         "a DST gap skips the series' start time on the cutoff date",
@@ -1220,7 +1262,7 @@ impl GraphRecurrenceRule {
         pattern.kind = Some(kind.to_string());
         let until = self
             .until
-            .map(|until| timed_until_end(until, anchor, &pattern))
+            .map(|until| timed_until_end(until, &anchor.clock, &pattern))
             .transpose()?;
         if let Some(end) = until {
             // A range ending before it starts holds no occurrence, and Graph
@@ -1303,9 +1345,11 @@ pub(crate) fn graph_recurrence_from_rrule(
         parse_start_date(start_date).ok_or_else(|| malformed_rrule("test start is not a date"))?;
     let anchor = RecurrenceAnchor {
         start,
-        zone: resolve_time_zone("UTC"),
         zone_name: None,
-        clocks: vec![civil::Time::midnight()],
+        clock: UntilClock {
+            zone: resolve_time_zone("UTC"),
+            clocks: vec![civil::Time::midnight()],
+        },
     };
     graph_recurrence_rule(rrule)?.anchored(&anchor)
 }
@@ -1731,11 +1775,9 @@ mod tests {
         value.parse().expect("test date")
     }
 
-    fn anchor(zone: TimeZone, clock: &str) -> RecurrenceAnchor {
-        RecurrenceAnchor {
-            start: date("2026-01-05"),
+    fn anchor(zone: TimeZone, clock: &str) -> UntilClock {
+        UntilClock {
             zone: Some(zone),
-            zone_name: None,
             clocks: vec![clock.parse().expect("test clock")],
         }
     }
@@ -1960,10 +2002,8 @@ mod tests {
                 number_of_occurrences: None,
             }),
         };
-        let anchor = RecurrenceAnchor {
-            start: civil::date(2026, 4, 1),
+        let anchor = UntilClock {
             zone: resolve_time_zone("Europe/Oslo"),
-            zone_name: Some("Europe/Oslo".to_string()),
             clocks: vec![civil::time(10, 0, 0, 0)],
         };
         // 07:00 UTC on the 30th is before that day's 10:00 meeting.
@@ -2044,16 +2084,14 @@ mod tests {
                 number_of_occurrences: None,
             }),
         };
-        let anchor = RecurrenceAnchor {
-            start: civil::date(2026, 4, 1),
+        let anchor = UntilClock {
             zone: resolve_time_zone("Europe/Oslo"),
-            zone_name: Some("Europe/Oslo".to_string()),
             clocks: vec![civil::time(10, 0, 0, 0)],
         };
         let shown = project_graph_rule(&stored).into_rule().expect("weekly");
         assert!(!shown.exact);
         assert_eq!(shown.rule, "FREQ=WEEKLY;UNTIL=20260429");
-        let check = |rule: &str, anchor: Option<&RecurrenceAnchor>, stored: &GraphRecurrence| {
+        let check = |rule: &str, anchor: Option<&UntilClock>, stored: &GraphRecurrence| {
             match_stored_rule(rule, stored, anchor).map_err(|refusal| format!("{refusal:?}"))
         };
         for (rule, expected) in [

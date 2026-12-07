@@ -231,6 +231,12 @@ impl BackfillScan {
                 && entry.retry.is_none()
                 && fusion_skipped.insert(key.0.clone())
             {
+                // A receipt imported before the first scan can already have
+                // invalidated the fusion walk's coverage.
+                if coverage.backfill_loss_outstanding(&key.0) {
+                    pending.push(key);
+                    continue;
+                }
                 entry.baseline = Some(watermark);
                 entry.phase = ScanPhase::Settled;
                 entry.lost_pages = false;

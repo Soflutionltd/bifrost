@@ -50,12 +50,9 @@ impl Writer {
             Some(error) => Err(error),
             None => {
                 let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
-                let now = jiff::Timestamp::now().as_second();
-                for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
-                    self.store.accrue(ledger).replay_ack_debt(report, now);
+                if import_foreign_change_debt(&self.store, &self.coverage, ledger, &req) {
+                    self.control.forget_lanes_durable(&req.scope, false, true);
                 }
-                self.coverage
-                    .raise_generation_floor(ledger.latest_generation());
                 tracing::warn!(
                     target: "bifrost.sync.changes",
                     account = ?self.account_id,
@@ -235,6 +232,12 @@ impl Writer {
             &gap,
         )
         .await;
+        if matches!(req.checkpoint, Checkpoint::Change(_))
+            && !coverage.minted_here(&req.publication)
+            && ledger.purge_owed(&req.scope, PurgeLane::Backfill)
+        {
+            control.forget_lanes_durable(&req.scope, false, true);
+        }
         match &result {
             Ok(AckPersistOutcome::Committed(_)) => {
                 checkpoint_decision("committed");
@@ -483,6 +486,37 @@ impl Writer {
     }
 }
 
+/// Import only the receipt's debt, even across a change-lane fence.
+/// Returns whether it invalidated the scope's backfill progress.
+pub(super) fn import_foreign_change_debt(
+    store: &super::FencedStore,
+    coverage: &PendingCoverage,
+    ledger: &mut crate::cursor::DebtLedger,
+    req: &AckRequest,
+) -> bool {
+    let reports = crate::cursor::coverage::receipt_debt(&req.publication);
+    let now = jiff::Timestamp::now().as_second();
+    for report in &reports {
+        store.accrue(ledger).replay_ack_debt(report, now);
+    }
+    coverage.raise_generation_floor(ledger.latest_generation());
+    let reopen = !ledger.completion_permitted(&req.scope)
+        && reports
+            .iter()
+            .any(|report| !report.completion_permitted(&req.scope));
+    if reopen {
+        // A returning user expects missing mail to arrive even when the
+        // folder previously finished syncing. Reopen the live scan and save
+        // the purge with the debt so a restart before the replay must also
+        // start from the beginning.
+        store
+            .accrue(ledger)
+            .owe_purge(&req.scope, PurgeLane::Backfill);
+        coverage.reopen_backfill_for_debt(&req.scope);
+    }
+    reopen
+}
+
 /// Everything an acknowledgement can be refused for by looking at the request
 /// alone, before the store or the ledger is asked anything: the scope matches
 /// the checkpoint, a change cursor's envelope is valid, and the receipt names
@@ -710,26 +744,20 @@ pub(super) async fn persist_ack_with_gap(
     gap: &super::rebaseline::GapStage,
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
-    // A prior attachment's BACKFILL receipt is withheld before the claim
-    // lookup, so none of its evidence is imported. Not for the repair binding
-    // (a repair result binds to the entry revision it was planned against, see
-    // `EntryRevision`, so an import can no longer let a stale result close
-    // newer debt) but for what imported backfill debt meets on this lane: a
-    // completion marker already stored reads the scope back as complete and
-    // the scanner skips it, so reopened debt there would wait on nothing.
-    // Opening this lane needs that answered first. (A receipt's generation
-    // raised above walks already issued no longer blinds folded admission:
-    // `admit_folded_debt` reopens a discharged entry whatever its stamp.) Why
-    // neither lane writes the position is at the withhold after the lookup.
-    if matches!(&req.checkpoint, Checkpoint::Backfill(_)) && !coverage.minted_here(&req.publication)
-    {
+    if !coverage.minted_here(&req.publication) {
+        // A foreign backfill receipt has no authority to resume a walk.
+        // A foreign change receipt also cannot order its position against
+        // the live row. On snapshot-diff providers, rewinding that row can
+        // hide deletions. Saved receipts can recover an ordered position
+        // during attach (see adopt.rs).
+        if matches!(&req.checkpoint, Checkpoint::Change(_)) {
+            import_foreign_change_debt(store, coverage, ledger, req);
+        }
         tracing::warn!(
-            target: "bifrost.sync.backfill",
+            target: "bifrost.sync.changes",
             account = ?account_id,
             scope = ?req.scope,
-            "withholding a backfill row acknowledged from a prior attachment's \
-             publication; the next walk must not resume from a position this \
-             attachment cannot vouch for"
+            "withholding a position acknowledged from a prior attachment"
         );
         persist_ledger_only(account_id, store, ledger)
             .await
@@ -863,23 +891,6 @@ pub(super) async fn persist_ack_with_gap(
                 jiff::Timestamp::now().as_second(),
             );
         }
-        // A receipt bound to this checkpoint of this account that another
-        // attachment minted resolves `Unknown` only behind a reset or discard
-        // fence. Its DEBT is imported all the same, as for an unfenced one, and
-        // it is withheld below like every other foreign receipt. The fence
-        // exists to stop a pre-reset position, and debt is not a position:
-        // this attachment's own pending debt crosses the same reset (the
-        // invalidation carries it), and an object the departed attachment
-        // could not fetch is a message an enterprise user never sees if the
-        // receipt is the only record and it is dropped. A receipt of a retired
-        // lineage was refused before the lookup, so no key read here names an
-        // object of a different identity epoch.
-        ClaimLookup::Unknown if !coverage.minted_here(&req.publication) => {
-            let now = jiff::Timestamp::now().as_second();
-            for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
-                store.accrue(ledger).replay_ack_debt(report, now);
-            }
-        }
         ClaimLookup::Unknown => {
             // Emphatically NOT treated as complete coverage. An unknown
             // publication is a stale or buggy caller, and inventing a
@@ -889,62 +900,6 @@ pub(super) async fn persist_ack_with_gap(
                 AckRejection::UnknownPublication,
             )));
         }
-    }
-
-    // A change acknowledgement whose publication this ledger did not mint
-    // writes no position. The receipt travels with the id the consumer
-    // persisted, so it can replay across a detach, and by then this attachment
-    // may already have made a LATER position of the same scope durable. The
-    // write carries no order against that row: a change cursor written back
-    // over it rewinds the scope, and a snapshot-diff provider (CardDAV, CalDAV
-    // without a sync token, the IMAP known-UID diff) then diffs the server
-    // against the older snapshot - an object the consumer committed in between
-    // and the server has since deleted is in neither, so its deletion is never
-    // reported. Comparing against the stored row cannot tell which is newer
-    // either: a snapshot cursor can return to the exact bytes of an earlier one.
-    // A backfill row is worse still (it is the position the next WALK begins
-    // at, so replaying one a discard removed resumes past a hole), and was
-    // withheld before the lookup. The window is ordinary: the orchestrator
-    // parks on the subscriber gate at attach, which is exactly when a
-    // returning consumer flushes what it never got to acknowledge.
-    //
-    // What a late acknowledgement loses is the newer position: the fresh
-    // attachment re-reads from the older row it holds. That is not always
-    // invisible. On a snapshot-diff provider an object the consumer committed
-    // after that row's snapshot and the server deleted before the next diff is
-    // in neither snapshot, so its deletion is never reported - the same window
-    // a crash before the ack leaves. A rewound cursor would be worse: it opens
-    // that window over every position this attachment has made durable since.
-    // The window is closed at the next attach instead, where the consumer
-    // hands its saved tokens before anything rests on the stored row and the
-    // receipt's row ancestry orders it (`adopt.rs`, `cursor::chain`).
-    // Answered `Ok` with nothing durable, as `Unvouchable` is: the
-    // consumer did receive that batch, and the engine has nothing to reproach
-    // it with.
-    //
-    // For a change receipt, after the claim lookup, deliberately. The arms
-    // above already put the receipt's DEBT into the live ledger, fenced or not
-    // (never its proof, which stays in the dropped candidate): a receipt can be the only surviving record of a
-    // repair obligation - an object a reattach inventory could not fetch - and
-    // withholding the position must not forgive it. The imported debt can be
-    // stamped with a generation this attachment's walks have not reached, so
-    // the allocator is raised past it, or no walk of this attachment could
-    // discharge it. Only for a receipt bound to this exact checkpoint of this
-    // account (`validate_ack_request`): any other is evidence about the caller.
-    if !coverage.minted_here(&req.publication) {
-        coverage.raise_generation_floor(ledger.latest_generation());
-        tracing::warn!(
-            target: "bifrost.sync.changes",
-            account = ?account_id,
-            scope = ?req.scope,
-            "withholding a position acknowledged from a prior attachment's \
-             publication; this attachment cannot order it against what it \
-             has made durable since"
-        );
-        persist_ledger_only(account_id, store, ledger)
-            .await
-            .map_err(AckFailure::Store)?;
-        return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
     }
 
     // An unversioned position cannot identify the lane that issued it.

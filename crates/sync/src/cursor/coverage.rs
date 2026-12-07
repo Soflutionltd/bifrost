@@ -3077,6 +3077,15 @@ impl PendingCoverage {
         drop(ledger);
     }
 
+    /// Imported debt invalidates a walk's coverage and resume position just
+    /// like an undelivered page. Use the same fence and replay request so an
+    /// in-flight or settled walk cannot certify the old coverage.
+    pub(crate) fn reopen_backfill_for_debt(&self, scope: &CursorScope) {
+        let ledger = self.guard();
+        self.loss
+            .record(scope, 1, self.segment, ledger.fences.scope_fence(scope));
+    }
+
     /// Inject a current loss in tests that do not model publication delivery.
     #[cfg(test)]
     pub(crate) fn note_undelivered(&self, scope: &CursorScope, count: usize) {
