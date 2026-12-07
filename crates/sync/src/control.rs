@@ -310,7 +310,7 @@ impl SyncControl {
     pub(crate) fn apply_to(
         &self,
         account: &dyn bifrost_types::Account,
-        budget: Option<&bifrost_net::BandwidthBudget>,
+        budget: Option<&bifrost_net_core::BandwidthBudget>,
     ) {
         let priority = self.inner.priority.borrow();
         account.set_priority(*priority);
@@ -687,7 +687,7 @@ impl SyncControl {
     }
 
     /// Apply the latest policy while holding the control snapshot stable.
-    pub(crate) fn apply_bandwidth_budget(&self, budget: &bifrost_net::BandwidthBudget) {
+    pub(crate) fn apply_bandwidth_budget(&self, budget: &bifrost_net_core::BandwidthBudget) {
         budget.set_cap(
             self.inner
                 .bandwidth_cap
@@ -1039,7 +1039,7 @@ mod tests {
     fn replacement_bandwidth_application_serializes_control_changes() {
         let control = control();
         control.bandwidth_cap(bifrost_types::BandwidthCap::new(7));
-        let budget = bifrost_net::BandwidthBudget::new(Some(7));
+        let budget = bifrost_net_core::BandwidthBudget::new(Some(7));
         let (start_tx, start_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let changing = control.clone();

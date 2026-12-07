@@ -171,11 +171,11 @@ pub struct SyncEngine {
     sink: Arc<InvalidationSinkInner>,
     scheduler: Scheduler,
     root_cancel: CancellationToken,
-    /// Optional bandwidth meter wired through `bifrost-net`. When
+    /// Optional bandwidth meter wired through `bifrost-net-core`. When
     /// present, `attach` spawns a periodic bandwidth-feed task per
     /// account so `Control::bandwidth_observed` returns a real reading.
-    bandwidth_meter: Option<Arc<bifrost_net::BandwidthMeter>>,
-    bandwidth_registry: Option<Arc<bifrost_net::BandwidthRegistry>>,
+    bandwidth_meter: Option<Arc<bifrost_net_core::BandwidthMeter>>,
+    bandwidth_registry: Option<Arc<bifrost_net_core::BandwidthRegistry>>,
     /// Per-account in-flight lifecycle guard, held for the whole of
     /// `attach` AND the whole of `detach`.
     ///
@@ -221,8 +221,8 @@ impl std::fmt::Debug for SyncEngine {
 pub struct SyncEngineBuilder {
     config: EngineConfig,
     checkpoints: Arc<DynCheckpointStore>,
-    bandwidth_meter: Option<Arc<bifrost_net::BandwidthMeter>>,
-    bandwidth_registry: Option<Arc<bifrost_net::BandwidthRegistry>>,
+    bandwidth_meter: Option<Arc<bifrost_net_core::BandwidthMeter>>,
+    bandwidth_registry: Option<Arc<bifrost_net_core::BandwidthRegistry>>,
 }
 
 impl SyncEngineBuilder {
@@ -248,11 +248,11 @@ impl SyncEngineBuilder {
         self
     }
 
-    /// Wire a `bifrost-net` `BandwidthMeter` so the engine can feed
+    /// Wire a `bifrost-net-core` `BandwidthMeter` so the engine can feed
     /// `Control::bandwidth_observed`. When this is unset,
     /// `bandwidth_observed` returns 0 for every account.
     #[must_use]
-    pub fn with_bandwidth_meter(mut self, meter: Arc<bifrost_net::BandwidthMeter>) -> Self {
+    pub fn with_bandwidth_meter(mut self, meter: Arc<bifrost_net_core::BandwidthMeter>) -> Self {
         self.bandwidth_meter = Some(meter);
         self
     }
@@ -261,7 +261,7 @@ impl SyncEngineBuilder {
     #[must_use]
     pub fn with_bandwidth_registry(
         mut self,
-        registry: Arc<bifrost_net::BandwidthRegistry>,
+        registry: Arc<bifrost_net_core::BandwidthRegistry>,
     ) -> Self {
         self.bandwidth_registry = Some(registry);
         self
@@ -1062,7 +1062,7 @@ impl SyncEngine {
     #[must_use]
     pub fn with_bandwidth_registry(
         mut self,
-        registry: Arc<bifrost_net::BandwidthRegistry>,
+        registry: Arc<bifrost_net_core::BandwidthRegistry>,
     ) -> Self {
         self.bandwidth_registry = Some(registry);
         self

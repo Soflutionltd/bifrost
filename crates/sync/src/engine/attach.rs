@@ -25,7 +25,7 @@ struct AttachingWriter {
     writer: Option<tokio::task::JoinHandle<()>>,
     close_timeout: Duration,
     runtime: tokio::runtime::Handle,
-    bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+    bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
     /// The attachment's `bifrost.sync.account` span, carried into the
     /// cleanup owner, which can outlive the attach call.
     span: tracing::Span,
@@ -272,7 +272,7 @@ impl SyncEngine {
         factory: Arc<dyn AccountFactory>,
         opened: Arc<dyn Account>,
         skipped_scopes: Vec<SkippedScope>,
-        bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+        bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         saved: Vec<crate::cursor::AckToken>,
         cleanup: &mut AttachingWriter,
     ) -> Result<(SyncControl, Vec<crate::cursor::AckToken>), Error> {

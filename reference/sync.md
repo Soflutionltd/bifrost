@@ -4,9 +4,9 @@ Current architecture of the sync engine.
 
 Scope: scheduler, multiplexer, backfill orchestrator, push
 reconciler, mutation pipeline, and checkpoint envelope versioning. The
-engine uses `bifrost-types` for account contracts and `bifrost-net` for
-shared bandwidth controls. Consumers wire one `Arc<dyn AccountFactory>`
-per account.
+engine uses `bifrost-types` for account contracts and `bifrost-net-core` for
+shared bandwidth controls. The engine's normal dependency graph is HTTP-free.
+Consumers wire one `Arc<dyn AccountFactory>` per account.
 
 ## Consumer controls and injected push
 
@@ -127,13 +127,13 @@ Builder methods:
 
 - `budget(ConcurrencyBudget)` - sets `EngineConfig::budget`.
 - `config(EngineConfig)` - replaces the whole config.
-- `with_bandwidth_registry(Arc<bifrost_net::BandwidthRegistry>)` on the
+- `with_bandwidth_registry(Arc<bifrost_net_core::BandwidthRegistry>)` on the
   builder or engine configures slot-owned payload budgets. Configure it before
   attaching accounts, using ONE registry across every Net and the IMAP factory.
   Each account has independent inbound and outbound budgets shared across its
   protocol legs. Without a registry, cap forwarding behaves as before. The
   payload smoothing bound is defined in `reference/net.md`.
-- `with_bandwidth_meter(Arc<bifrost_net::BandwidthMeter>)` -
+- `with_bandwidth_meter(Arc<bifrost_net_core::BandwidthMeter>)` -
   accepts `net.meter()` to share the HTTP counters with the engine and the IMAP
   factory. When unset, `Control::bandwidth_observed`
   returns 0 for every account.
@@ -7208,8 +7208,10 @@ The fields are local diagnostics. Span ancestry carries `account_id` and
 honour the diagnostics consent tiers (`reference/error-model.md`) redacts them
 at its export boundary.
 
-Behind the optional `metrics` feature (which enables `bifrost-net/metrics`),
-counters through the `metrics` facade, labels bounded, none naming an account:
+The optional `metrics` feature enables engine counters and
+`bifrost-net-core/metrics` for token-refresh counters. Enable
+`bifrost-net/metrics` separately for HTTP request metrics. Engine counters
+use the `metrics` facade with bounded labels that carry no account IDs:
 
 | Name | Labels | Counted |
 |---|---|---|

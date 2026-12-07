@@ -16,13 +16,13 @@ workspace = true
 
 [features]
 # Engine counters through the `metrics` facade (see reference/sync.md).
-# Enables bifrost-net's request metrics too.
-metrics = ["dep:metrics", "bifrost-net/metrics"]
+# Enables net-core's token-refresh metrics too.
+metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 
 [dependencies]
 metrics = { workspace = true, optional = true }
 bifrost-types = { path = "../types" }
-bifrost-net = { path = "../net" }
+bifrost-net-core = { path = "../net-core" }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["rt"] }
 futures = { workspace = true }
@@ -44,6 +44,8 @@ sha2 = { workspace = true }
 # `SyncEngine::attach`. The test only mints factories and the
 # never-polled future; no network round-trip runs.
 [dev-dependencies]
+# Exercise the HTTP hold projection and net bandwidth re-exports in tests.
+bifrost-net = { path = "../net" }
 async-stream = { workspace = true }
 # `start_paused = true` (virtual-time tests: reopen backoff schedule,
 # bounded lifecycle park) needs `test-util`. Declared here rather than

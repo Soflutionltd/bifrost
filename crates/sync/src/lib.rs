@@ -13,7 +13,7 @@
 //! owns account lifecycle, scheduling, change delivery, backfill, push
 //! reconciliation, and mutation processing.
 //!
-//! The engine uses `bifrost-net` for shared bandwidth controls.
+//! The engine uses `bifrost-net-core` for shared bandwidth controls.
 
 #![forbid(unsafe_code)]
 

@@ -37,7 +37,7 @@ pub(crate) struct AccountSlot {
     pub registrations: std::sync::Mutex<Option<SlotRegistrations>>,
     pub deferred_schema_reset: Arc<crate::engine::DeferredSchemaReset>,
     /// Strong owner across replacement opens, released with the slot.
-    pub bandwidth_budget: Option<bifrost_net::BandwidthBudget>,
+    pub bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
     pub scheduler: Scheduler,
     pub factory: Arc<dyn AccountFactory>,
     pub current: Arc<ArcSwap<crate::types::Incarnation>>,
@@ -306,7 +306,7 @@ pub(super) struct SlotRegistrations {
     pub sink: Arc<InvalidationSinkInner>,
     pub budget: BudgetGate,
     pub backfill_registry: Arc<BackfillRegistry>,
-    pub bandwidth_meter: Option<Arc<bifrost_net::BandwidthMeter>>,
+    pub bandwidth_meter: Option<Arc<bifrost_net_core::BandwidthMeter>>,
 }
 
 impl Drop for SlotRegistrations {

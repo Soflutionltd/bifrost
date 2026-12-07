@@ -1,11 +1,11 @@
-"""Fail if a socket-protocol crate reaches the HTTP stack.
+"""Fail if a socket-protocol crate or the sync engine reaches the HTTP stack.
 
 bifrost-smtp and bifrost-imap speak SMTP, LMTP, IMAP and ManageSieve over
 their own sockets. The account plumbing they share with the HTTP clients
 (credentials, token sources, bandwidth budgets, the transport error) lives in
 bifrost-net-core so they need not compile reqwest, hyper or h2. imap's default
 `dav` feature composes CardDAV and CalDAV, which are HTTP, so imap is checked
-with default features off.
+with default features off. bifrost-sync uses net-core for bandwidth controls.
 
 Each shape is resolved on its own (`cargo tree -p`), over normal edges only,
 so neither a sibling member nor a dev-dependency can enable a feature that
@@ -24,6 +24,7 @@ FORBIDDEN = {"reqwest", "hyper", "hyper-util", "h2"}
 SHAPES = [
     ("bifrost-smtp, all features", ["-p", "bifrost-smtp", "--all-features"], False),
     ("bifrost-imap, no default features", ["-p", "bifrost-imap", "--no-default-features"], False),
+    ("bifrost-sync, all features", ["-p", "bifrost-sync", "--all-features"], False),
     ("bifrost-imap with dav (control)", ["-p", "bifrost-imap"], True),
 ]
 
