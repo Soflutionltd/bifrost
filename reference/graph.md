@@ -875,9 +875,16 @@ Malformed touched bounds and incompatible or reversed bound pairs are refused
 through shared validation before I/O, each bound first resolved in its zone
 (a floating one in UTC, the zone written beside it) so the pair orders by
 instant. A timed zoned bound carrying an instant its wall clock does not
-resolve to (the second pass of a fall-back hour, attached by another provider)
-is refused `Unsupported`: a Graph `dateTime` names that wall clock's earlier
-hour. A range is read on the viewer's clock (`EventRange::window`,
+resolve to in the zone it goes out in (the Windows name `graph_time_zone` maps
+it to, read through that name's canonical IANA row), such as the second pass of
+a fall-back hour, is refused `Unsupported`: a Graph `dateTime` names that wall
+clock's earlier hour. On a create the refusal runs before I/O; on an update it
+runs after the fetch, because a bound that copies the read (equal to the read
+projection's value for it, instant included, in the stored mode) is left off
+the wire instead (`drop_unwritable_echoes`): Graph already holds it, and an
+Outlook user renaming a series that starts in that hour expects the rename to
+land, not a refusal over a time they never touched. An edited bound there is
+still refused. A range is read on the viewer's clock (`EventRange::window`,
 `reference/types.md`, planned in `graph_range_window`): a floating or date
 bound is the viewer's wall clock or start of day, a zoned bound resolves in
 its zone (Windows names included), and one nothing resolves is refused
@@ -913,13 +920,21 @@ alone; a startless recurrence replacement is therefore always in the stored
 mode, and its timed `UNTIL` is judged against the stored clock. A patch
 carrying exactly one all-day bound is `Unsupported` even in the stored mode,
 for the same reason: neither the untouched bound's zone nor its civil date is
-known, so the sent date could name another zone or an empty range. A timed
+known, so the sent date could name another zone or an empty range. Copied
+all-day bounds are the exception: when every bound an all-day update carries
+copies the read and the patch has no recurrence write, they are all left off
+the wire, so a title edit from an all-day read copy (whole, or start only)
+rewrites no dates, which matters because a UTC-projected date need not be the
+civil date Graph holds. A patch mixing a copied all-day bound with an edited
+one still sends both, the copied date included (an accepted limit: the
+projected date is not proven civil). A timed
 patch carrying one bound is ordered against the other bound as fetched, by the
 instant the sent value names on the wire (after mode conversion and Windows
 zone mapping, a Windows id read through its canonical IANA row), and an
-inversion is `Request(Malformed)` like an inverted pair. The check runs only
-when the write is guarded by that fetch (no caller version, or a caller
-version equal to the fetched change key's etag), so a stale caller version
+inversion is `Request(Malformed)` like an inverted pair. The check, like
+leaving a copied bound off the wire, runs only when the outgoing `If-Match`
+names that fetch (no caller version and a usable fetched change key, or a
+caller version equal to the fetched change key's etag), so a stale caller version
 reaches `If-Match` and is reported as a conflict; and only when both instants
 are established, so an unmapped zone or a wall clock in a daylight-saving
 fold or gap is left to Graph.
@@ -1011,12 +1026,32 @@ says the write may have landed, carries an uncertain `Moved` primary leg
 follow as a second PATCH on the answered id under the answered etag; a failure there, or an answer without a usable id or etag for that leg,
 carries a partial-commit record of the committed `Moved` step (`Blocking`),
 and the edit leg is itself `Blocking`, since it may have consumed its etag.
-`contact_update` returns `()`, so a moved contact's new id reaches the
-consumer through sync, as with CardDAV moves. Calendar update still reads series content for
+`contact_update` returns the contact's id afterwards in `ContactUpdated`: the
+answered id after a move, the input id for a field-only or same-folder edit.
+A move-only answer that verifies the destination but carries no usable id is
+an unidentified success (a `WarningKind::UpdatedWithoutIdentity` warning with
+the `Protocol(MissingField)` leaf as evidence): the move landed and must not
+be repeated, and after a real move the old id is not reported as the new one.
+Only a guarded same-folder PATCH, which the source read showed moves nothing,
+falls back to the input id. Calendar update still reads series content for
 recurrence serialization, but never substitutes that read's change key for the
 caller token. Its preflight read failure is attributed to `EventUpdate`, since
 the read is part of the update operation. An absent version retains the existing
-immediate-read guard. Graph accepts HTTP entity-tag syntax and forwards the
+immediate-read guard: the fetched change key, when usable (non-empty, no quote
+or control character), goes out as `W/"<changeKey>"`. It guards only the
+interval between that read and the PATCH; a copy taken before a delegate's
+earlier change still overwrites it. Without a usable change key, a patch that
+touches the schedule (a start, a non-empty end or a recurrence write) is
+refused `Protocol(MissingField)`, `Unsent`, before the PATCH: its body is
+decided by the fetch (a copied bound recognised, the stored recurrence sent
+back by a range edit or a moved start, a replacement anchored on the stored
+start, a restated rule matched as unchanged), and unguarded a delegate's change
+in between would be silently overwritten or taken as already done. Graph
+returns a change key on every event, so only a broken read is refused; a
+metadata-only patch reads nothing off the fetch and still goes out
+unconditionally. Under a version naming the fetch, a body left empty (every
+field a copy Graph holds, or a restated rule matching the stored one) sends no
+PATCH. Graph accepts HTTP entity-tag syntax and forwards the
 accepted token verbatim. Shared validation recognizes the weak-tag prefix as
 `W/` or `w/` (see `reference/types.md`), so a lowercase `w/` tag is admitted
 and forwarded with its original spelling.

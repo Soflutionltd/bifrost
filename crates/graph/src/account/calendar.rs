@@ -234,6 +234,11 @@ pub(crate) async fn create(
         AccountOperation::EventCreate,
         Some(&event.start),
         Some(&event.end),
+    )?;
+    reject_lost_pass(
+        AccountOperation::EventCreate,
+        Some(&event.start),
+        Some(&event.end),
         event.is_all_day(),
     )?;
     validate_event_create_timezones(&event)?;
@@ -315,7 +320,6 @@ fn reject_unusable_write_times(
     operation: AccountOperation,
     start: Option<&EventTime>,
     end: Option<&EventTime>,
-    all_day: bool,
 ) -> Result<(), AccountError> {
     if start.is_some_and(is_blank_time) {
         return Err(graph_error::invalid_argument_account_error(
@@ -339,19 +343,6 @@ fn reject_unusable_write_times(
                     "Graph event time is malformed",
                 )
             })?;
-        }
-    }
-    // An all-day write sends only each bound's date, so the pass of a
-    // repeated hour is not on the wire.
-    for (field, time) in [("start", start), ("end", end)] {
-        if !all_day && time.is_some_and(wall_clock_loses_instant) {
-            return Err(unsupported_error(
-                operation,
-                format!(
-                    "Graph event `{field}` falls in the repeated hour of a daylight-saving change \
-                     in its time zone; a Graph dateTime names that wall clock's earlier hour"
-                ),
-            ));
         }
     }
     if let (Some(start), Some(end)) = (start, end.filter(|end| !end.is_unspecified())) {
@@ -435,8 +426,10 @@ fn resolve_bound(time: &EventTime) -> EventTime {
 /// Whether a zoned wall clock carries an instant (attached by the provider
 /// that projected it, such as an end in the second pass of a fall-back hour)
 /// that the same wall clock, sent as a Graph `dateTime` in its zone, would
-/// not name. Graph resolves a repeated wall clock to the earlier hour, so
-/// such a value is refused rather than written an hour early.
+/// not name. Graph resolves a repeated wall clock to the earlier hour. The
+/// zone is judged as it goes on the wire: the Windows name `graph_time_zone`
+/// maps it to, resolved through that name's canonical IANA row, since that is
+/// the zone Graph reads and its rules may differ from the input zone's.
 fn wall_clock_loses_instant(time: &EventTime) -> bool {
     let (bifrost_types::EventTimeKind::Zoned(local), Some(at)) =
         (time.kind(), time.resolved_instant())
@@ -444,8 +437,35 @@ fn wall_clock_loses_instant(time: &EventTime) -> bool {
         return false;
     };
     time.timezone()
-        .and_then(crate::calendar::time_zone::resolve_time_zone)
+        .map(|name| graph_time_zone(Some(name)))
+        .and_then(|name| crate::calendar::time_zone::resolve_time_zone(&name))
         .is_some_and(|zone| zone.to_timestamp(local).ok() != Some(at))
+}
+
+/// A timed bound whose wall clock loses its instant on the wire (see
+/// `wall_clock_loses_instant`) is refused rather than written an hour early.
+/// An all-day write sends only each bound's date, so the pass of a repeated
+/// hour is not on the wire. On update this runs after the fetch, once a
+/// copied bound has been told apart from an edited one: a copied bound Graph
+/// already holds is left off the wire instead (see `drop_unwritable_echoes`).
+fn reject_lost_pass(
+    operation: AccountOperation,
+    start: Option<&EventTime>,
+    end: Option<&EventTime>,
+    all_day: bool,
+) -> Result<(), AccountError> {
+    for (field, time) in [("start", start), ("end", end)] {
+        if !all_day && time.is_some_and(wall_clock_loses_instant) {
+            return Err(unsupported_error(
+                operation,
+                format!(
+                    "Graph event `{field}` falls in the repeated hour of a daylight-saving change \
+                     in its time zone; a Graph dateTime names that wall clock's earlier hour"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_event_create_timezones(event: &EventCreate) -> Result<(), AccountError> {
@@ -484,18 +504,13 @@ pub(crate) async fn update(
     event: EventId,
     patch: EventPatch,
 ) -> Result<(), AccountError> {
-    let patch = patch.without_recurrence_echo();
+    let mut patch = patch.without_recurrence_echo();
     let operation = AccountOperation::EventUpdate;
     public::reject_event(&event, operation)?;
     if let Some(calendar) = &patch.calendar_id {
         public::reject_calendar(calendar, operation)?;
     }
-    reject_unusable_write_times(
-        operation,
-        patch.start.as_ref(),
-        patch.end.as_ref(),
-        patch.is_all_day == Some(true),
-    )?;
+    reject_unusable_write_times(operation, patch.start.as_ref(), patch.end.as_ref())?;
     validate_event_patch_timezones(&patch)?;
     if let Some(status) = patch.status {
         reject_unwritable_status(status, operation)?;
@@ -520,9 +535,12 @@ pub(crate) async fn update(
         .expected_version
         .as_ref()
         .map(|version| {
-            version.expected_etag(bifrost_types::error::Protocol::Graph, operation, false)
+            version
+                .expected_etag(bifrost_types::error::Protocol::Graph, operation, false)
+                .map(ToOwned::to_owned)
         })
         .transpose()?;
+    let etag = etag.as_deref();
     // Recurrence serialization may need the existing series anchor. This
     // read supplies content only; it never replaces the caller's validator.
     let current =
@@ -530,14 +548,41 @@ pub(crate) async fn update(
     let legacy_etag = current
         .change_key
         .as_deref()
+        .filter(|key| usable_change_key(key))
         .map(super::inventory::graph_change_key_etag);
-    // The fetched bounds judge a one-bound patch only when the write is
-    // guarded by this snapshot: with no caller version (the write then sends
-    // the fetched change key, or goes unconditional), or with a caller version
-    // naming this very snapshot. A caller version from an older read skips the
-    // check, so the stale edit is reported as the conflict it is by
-    // `If-Match`, not as a range error against bounds the caller never saw.
-    let snapshot_written = etag.is_none_or(|caller| legacy_etag.as_deref() == Some(caller));
+    // Whether the outgoing `If-Match` names this very snapshot: no caller
+    // version and a usable fetched change key, or a caller version equal to
+    // it. Only then may anything read off the fetch decide the write: the
+    // one-bound order check, and leaving a copied bound off the wire. A caller
+    // version from an older read skips both, so the stale edit is reported as
+    // the conflict it is by `If-Match`, not judged against bounds the caller
+    // never saw.
+    let snapshot_written = legacy_etag
+        .as_deref()
+        .is_some_and(|fetched| etag.is_none_or(|caller| caller == fetched));
+    // A patch touching the schedule (either bound or the recurrence) is
+    // written from the fetch: a copied bound is told apart from an edit by
+    // comparing it with the read, a range edit or a moved start sends the
+    // stored recurrence back, a replacement anchors on the stored start, and a
+    // restated rule matching the stored one is left off. Unguarded, a change a
+    // delegate made between the fetch and the write would be silently
+    // overwritten or taken as already done, which an Outlook user sharing a
+    // calendar does not expect. Graph returns a change key on every event, so
+    // this refuses only a read that broke that; a metadata-only edit (title,
+    // notes, attendees, ...) reads nothing off the fetch and keeps the
+    // unconditional write.
+    let touches_schedule = patch.start.is_some()
+        || patch.end.as_ref().is_some_and(|end| !is_blank_time(end))
+        || patch.recurrence_write().is_some();
+    if touches_schedule && etag.is_none() && legacy_etag.is_none() {
+        return Err(graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::MissingField,
+            operation,
+            None,
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+            "Graph event read carried no usable changeKey to guard a schedule edit",
+        ));
+    }
     // The repeat schedule belongs to the series master. An Outlook user
     // editing one meeting of a series expects only that meeting touched, so a
     // rule or a clear sent on an occurrence or exception is refused rather
@@ -559,13 +604,27 @@ pub(crate) async fn update(
                 .to_string(),
         ));
     }
-    let shown_start = current.start.clone().map(|time| {
-        shown_bound(
-            time,
-            current.is_all_day.unwrap_or(false),
-            shown_series_zone(&current).as_ref(),
-        )
-    });
+    let series_zone = shown_series_zone(&current);
+    let stored_all_day = current.is_all_day.unwrap_or(false);
+    let shown = |time: &Option<GraphDateTime>| {
+        time.clone()
+            .map(|time| shown_bound(time, stored_all_day, series_zone.as_ref()))
+    };
+    let shown_start = shown(&current.start);
+    if snapshot_written {
+        drop_unwritable_echoes(
+            &mut patch,
+            shown_start.as_ref(),
+            shown(&current.end).as_ref(),
+            stored_all_day,
+        );
+    }
+    reject_lost_pass(
+        operation,
+        patch.start.as_ref(),
+        patch.end.as_ref(),
+        patch.is_all_day == Some(true),
+    )?;
     let series = CurrentSeries {
         shown_start: shown_start.as_ref(),
         recurrence: current.recurrence.as_ref(),
@@ -579,6 +638,13 @@ pub(crate) async fn update(
         row_type: current.row_type.as_deref(),
     };
     let body = graph_event_from_patch(&patch, series)?;
+    // Nothing left to send (every field a copy the snapshot already holds,
+    // or a restated rule matching the stored one) under a version that names
+    // that snapshot: the event already is what was asked, so no PATCH goes
+    // out rather than relying on how Graph treats an empty one.
+    if snapshot_written && graph_patch_is_empty(&body) {
+        return Ok(());
+    }
     let path = event_url(&account, &event_calendar_id, &native_event_id);
     let etag = etag.or(legacy_etag.as_deref());
     let result = if let Some(etag) = etag {
@@ -606,6 +672,80 @@ pub(crate) async fn update(
             .await
     };
     result.map_err(|error| into_error(error, operation))
+}
+
+/// A change key this crate can send back as `W/"<key>"`: an empty one, or one
+/// holding a quote or a control character, would not make a valid entity tag,
+/// and is treated as no change key.
+fn usable_change_key(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(|c| c == '"' || c.is_control())
+}
+
+fn graph_patch_is_empty(body: &GraphEventPatch) -> bool {
+    serde_json::to_value(body)
+        .ok()
+        .and_then(|value| value.as_object().map(serde_json::Map::is_empty))
+        .unwrap_or(false)
+}
+
+/// Leaves off the wire a copied bound Graph already holds but this crate
+/// cannot write back faithfully. Runs only under an `If-Match` naming the
+/// snapshot the bounds were compared with, so "already holds" stays true up
+/// to the write. A bound is copied when it equals the read projection's
+/// value for it (`shown_bound`: value, zone and attached instant) in the
+/// stored mode.
+///
+/// - Timed: a copied bound in the second pass of a fall-back hour carries an
+///   instant a Graph `dateTime` cannot name (see `wall_clock_loses_instant`).
+///   Refusing it failed a title edit made from a full read copy; leaving it
+///   off keeps it exactly. An edited bound there is still refused.
+/// - All-day: the read is projected on the UTC clock, so a shown date need
+///   not be the civil date Graph holds, and writing it back could move the
+///   event a day. When every bound the patch carries is a copy they all stay
+///   off, so a title edit from an all-day copy (whole, or start only, which
+///   the one-bound all-day rule otherwise refuses) rewrites no dates. Only
+///   without a recurrence write: a series rule replaced alongside would then
+///   anchor on the stored start, the same UTC-projected date, by a path
+///   this change does not open. A patch mixing a copied all-day bound with an
+///   edited one keeps both (the two-bound rule needs them).
+///
+/// A dropped bound is gone from the patch, so it neither anchors a rule nor
+/// restarts a series.
+fn drop_unwritable_echoes(
+    patch: &mut EventPatch,
+    shown_start: Option<&EventTime>,
+    shown_end: Option<&EventTime>,
+    stored_all_day: bool,
+) {
+    if patch
+        .is_all_day
+        .is_some_and(|all_day| all_day != stored_all_day)
+    {
+        return;
+    }
+    let copied = |time: &Option<EventTime>, shown: Option<&EventTime>| {
+        time.as_ref().is_some_and(|time| Some(time) == shown)
+    };
+    let start_copied = copied(&patch.start, shown_start);
+    let end_copied = copied(&patch.end, shown_end);
+    if stored_all_day {
+        let end_supplied = patch.end.as_ref().is_some_and(|end| !is_blank_time(end));
+        let any = patch.start.is_some() || end_supplied;
+        let all_copied = (patch.start.is_none() || start_copied) && (!end_supplied || end_copied);
+        if any && all_copied && patch.recurrence_write().is_none() {
+            patch.start = None;
+            if end_supplied {
+                patch.end = None;
+            }
+        }
+        return;
+    }
+    if start_copied && patch.start.as_ref().is_some_and(wall_clock_loses_instant) {
+        patch.start = None;
+    }
+    if end_copied && patch.end.as_ref().is_some_and(wall_clock_loses_instant) {
+        patch.end = None;
+    }
 }
 
 /// Graph has no move for events: PATCHing an event under another calendar's
@@ -3027,7 +3167,8 @@ mod tests {
             "Europe/Oslo",
             "2026-10-25T01:15:00Z".parse().unwrap(),
         );
-        let error = reject_unusable_write_times(op, Some(&start), Some(&second_pass), false)
+        assert!(reject_unusable_write_times(op, Some(&start), Some(&second_pass)).is_ok());
+        let error = reject_lost_pass(op, Some(&start), Some(&second_pass), false)
             .expect_err("a Graph dateTime cannot carry the second pass");
         assert!(matches!(
             error.kind(),
@@ -3035,13 +3176,13 @@ mod tests {
         ));
         let offset = EventTime::from_observed("2026-06-02T10:00:00Z", Some("Europe/Oslo".into()));
         let end = EventTime::from_observed("2026-06-02T13:00:00", Some("Europe/Oslo".into()));
-        assert!(reject_unusable_write_times(op, Some(&offset), Some(&end), false).is_ok());
+        assert!(reject_unusable_write_times(op, Some(&offset), Some(&end)).is_ok());
         let early = EventTime::from_observed("2026-06-02T11:30:00", Some("Europe/Oslo".into()));
-        assert!(reject_unusable_write_times(op, Some(&offset), Some(&early), false).is_err());
+        assert!(reject_unusable_write_times(op, Some(&offset), Some(&early)).is_err());
         // A floating end goes out in UTC, so 12:00 is before 15:00 Oslo (13:00Z).
         let afternoon = EventTime::from_observed("2026-06-02T15:00:00", Some("Europe/Oslo".into()));
         let floating = EventTime::from_observed("2026-06-02T12:00:00", None);
-        assert!(reject_unusable_write_times(op, Some(&afternoon), Some(&floating), false).is_err());
+        assert!(reject_unusable_write_times(op, Some(&afternoon), Some(&floating)).is_err());
     }
 
     #[test]
@@ -5015,6 +5156,182 @@ mod tests {
             assert_eq!(result.is_err(), incomplete, "{result:?}");
             assert_eq!(script.requests().len(), requests);
         }
+    }
+
+    /// With no caller version and a read carrying no usable change key, a
+    /// patch touching the schedule is refused before the write (it would send
+    /// the stored recurrence back unguarded); a metadata-only patch still goes
+    /// out unconditionally.
+    #[tokio::test]
+    async fn update_refuses_an_unguarded_schedule_edit() {
+        let mut current = series_with_an_earlier_range();
+        for key in [None, Some(""), Some("a\"b")] {
+            match key {
+                Some(key) => current["changeKey"] = json!(key),
+                None => {
+                    current.as_object_mut().unwrap().remove("changeKey");
+                }
+            }
+            let moved = EventPatch {
+                start: Some(timed("2026-05-11T09:00:00")),
+                ..EventPatch::default()
+            };
+            for patch in [moved, recurrence_patch("FREQ=WEEKLY;BYDAY=TU", None)] {
+                let (account, script) =
+                    scripted_search_account_pages(vec![current.clone(), json!({})]);
+                let error = update(account, EventId("calendar::e1".to_string()), patch)
+                    .await
+                    .expect_err("an unguarded schedule edit");
+                assert!(
+                    matches!(
+                        error.kind(),
+                        bifrost_types::AccountErrorKind::Protocol(
+                            bifrost_types::ProtocolErrorKind::MissingField
+                        )
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(script.requests().len(), 1, "only the fetch");
+            }
+            let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+            let patch = EventPatch {
+                title: Some(Some("Renamed".to_string())),
+                ..EventPatch::default()
+            };
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("a metadata edit needs no guard");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].headers.get("if-match").is_none());
+        }
+    }
+
+    /// A series shown on its Oslo clock whose start is in the second pass of
+    /// the October fall-back hour. A full read copy with a new title leaves
+    /// the start off the wire (Graph holds it; its wall clock would name the
+    /// first pass), while an edited start in that pass is still refused.
+    #[tokio::test]
+    async fn update_leaves_a_copied_second_pass_start_off_the_wire() {
+        let current = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "type": "seriesMaster",
+            "isAllDay": false,
+            "originalStartTimeZone": "W. Europe Standard Time",
+            "start": {"dateTime": "2026-10-25T01:15:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-25T02:15:00.0000000", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["sunday"],
+                    "firstDayOfWeek": "monday"},
+                "range": {"type": "noEnd", "startDate": "2026-10-25",
+                    "recurrenceTimeZone": "W. Europe Standard Time"}
+            }
+        });
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(current.clone()).expect("graph event"),
+        );
+        let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+        let patch = EventPatch {
+            title: Some(Some("Renamed".to_string())),
+            start: Some(read.start.clone()),
+            end: read.end.clone(),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("a copied start is kept, not refused");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let body: Value =
+            serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
+        assert!(body.get("start").is_none(), "{body}");
+        assert!(body.get("recurrence").is_none(), "{body}");
+        assert!(body.get("isAllDay").is_none(), "{body}");
+        assert_eq!(body["subject"], "Renamed");
+
+        let edited = EventTime::zoned_at(
+            "2026-10-25T02:20:00".parse().unwrap(),
+            read.start.timezone().expect("zoned"),
+            "2026-10-25T01:20:00Z".parse().unwrap(),
+        );
+        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        let patch = EventPatch {
+            start: Some(edited),
+            ..EventPatch::default()
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("an edited second-pass start cannot be written");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// A title edit from an all-day read copy (start only, or both bounds)
+    /// rewrites no dates: the UTC-projected dates need not be the civil ones
+    /// Graph holds. A copy with nothing else to say sends no PATCH at all.
+    /// An edited end beside a copied start still sends both.
+    #[tokio::test]
+    async fn update_leaves_copied_all_day_bounds_off_the_wire() {
+        let current = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "start": {"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-03T00:00:00.0000000", "timeZone": "UTC"},
+        });
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(current.clone()).expect("graph event"),
+        );
+        for end in [None, read.end.clone()] {
+            let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+            let patch = EventPatch {
+                title: Some(Some("Renamed".to_string())),
+                start: Some(read.start.clone()),
+                end,
+                ..EventPatch::default()
+            };
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("a copied all-day start is kept");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2);
+            let body: Value =
+                serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
+            assert_eq!(body, json!({"subject": "Renamed"}));
+        }
+
+        let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+        let patch = EventPatch {
+            start: Some(read.start.clone()),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("nothing to change");
+        assert_eq!(script.requests().len(), 1, "no PATCH");
+
+        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        let patch = EventPatch {
+            start: Some(read.start.clone()),
+            end: Some(EventTime::from_observed("2026-06-05", None)),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("an edited end");
+        let requests = script.requests();
+        let body: Value =
+            serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
+        assert!(
+            body.get("start").is_some() && body.get("end").is_some(),
+            "{body}"
+        );
     }
 
     #[tokio::test]
