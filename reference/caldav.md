@@ -436,8 +436,10 @@ its scope and action.
   floating event has no instant, so the range guard retains it on the
   list-and-filter fallback; the range query selects it on the viewer's clock
   (`events_in_range` below); Microsoft/Windows zone names
-  (e.g. `W. Europe Standard Time`) are mapped to IANA via caldata's
-  proprietary-TZID table. A non-ASCII DATE or DATE-TIME grammar value is
+  (e.g. `W. Europe Standard Time`) are labelled with their IANA name via
+  caldata's proprietary-TZID table; the label is for the consumer, and every
+  computation inside the crate keeps the TZID exactly as the wire spells it
+  (see "One zone context per resource" below). A non-ASCII DATE or DATE-TIME grammar value is
   preserved verbatim rather than sliced at fixed byte offsets. `DTSTART`
   plus `DURATION` projects an end when `DTEND` is absent, splitting the
   duration the way RFC 5545 s3.3.6 does, the same split bifrost-jmap makes:
@@ -447,17 +449,73 @@ its scope and action.
   `P1DT1H` from 01:30 the day before a spring-forward ends at 03:30, not in
   the gap. Days run from the RESOLVED start, as the RDATE period rule below
   does; bifrost-jmap adds them to the written wall clock, so the two differ
-  only for a start written inside a gap. A floating start or an unknown zone
-  adds both parts on the wall clock; an instant start adds both as elapsed
-  time. The duration grammar is the strict RFC one (bifrost-types
+  only for a start written inside a gap. A floating start or a zone nothing
+  defines adds both parts on the wall clock; an instant start adds both as
+  elapsed time. Under a definition this crate cannot evaluate the end is
+  unknown (`None`), not a wall-clock sum: across a fall-back the sum names the
+  wrong pass, and an echo of it as an explicit end would move the meeting; a
+  patch keeps the stored DURATION. The duration grammar is the strict RFC one (bifrost-types
   `recurrence_dates::RfcDuration::parse`): a negative or malformed duration, or a time part on a
-  DATE start, projects no end. A DTSTART or DTEND under a TZID the tz
-  database knows projects with the instant it names attached
-  (`EventTime::resolved_instant`, compatible resolution), and a DURATION end
-  with the exact instant it lands on, so one in the second pass of a
-  fall-back hour stays the second pass. The resource's own VTIMEZONE is not
-  evaluated: these instants are the tz database's, as every TZID resolution in
-  this crate is. A patch that echoes the projected end unchanged over an
+  DATE start, projects no end. A DTSTART or DTEND under a TZID the
+  resource's zone context resolves projects with the instant it names
+  attached (`EventTime::resolved_instant`, compatible resolution), and a
+  DURATION end with the exact instant it lands on, so one in the second pass of
+  a fall-back hour stays the second pass.
+
+  **One zone context per resource** (`ical/vtimezone.rs`, `Zones`). Every
+  TZID of a resource - the projected bounds, a DURATION end, RDATE / EXDATE /
+  RECURRENCE-ID conversion, the patch writer's encoder, its second-pass
+  DURATION and the written-bounds check - resolves through one context: the
+  body's own VTIMEZONE of that exact TZID spelling when it carries one with
+  observances, since that is the definition the server reads the resource by
+  (RFC 5545 section 3.6.5); the tz database through the Windows alias table
+  when it carries a bare one or none; nothing for a component in a form the
+  evaluator does not read. So a resource redefining `Europe/Oslo` as a fixed
+  `+0100` projects its July 09:00 at 08:00Z, an Outlook "customized time
+  zone" (`TZID:Office`) resolves and its RDATE / EXDATE values read, and an
+  explicit instant a patch writes is encoded on the clock the resource
+  carries. An evaluated definition is compiled into a jiff `TimeZone`
+  (synthesised TZif data) so the shared bifrost-types helpers apply to it;
+  jiff's compatible resolution is RFC 5545 section 3.3.5's reading (a repeated
+  wall clock takes its earlier pass, one in a gap is read in the offset before
+  it). The compile refuses, as unevaluable, two onsets on one instant naming
+  different offsets and two transitions whose skipped or repeated wall-clock
+  spans overlap (jiff would read such a wall clock by an offset not in force).
+  An open-ended rule is expanded through jiff's last year, so nothing inside
+  jiff's range reads a held-over offset. A ruled observance whose `DTSTART` is not an
+  instance of its own rule, the form Exchange writes
+  (`DTSTART:16010101T030000` beside `BYMONTH=10;BYDAY=-1SU`), contributes its
+  rule alone: RFC 5545 section 3.8.5.3 leaves that set undefined, and keeping
+  the onset puts a STANDARD and a DAYLIGHT onset on one instant. After the
+  earliest onset an observance's `TZOFFSETFROM` only places its onset; the
+  offset in force is the previous onset's `TZOFFSETTO`. Compiled definitions
+  are cached process-wide (bounded), since a collection's resources repeat a
+  few identical components. Under an unevaluable definition nothing is
+  attached on read and a bound written under it is refused `Unsupported`
+  (`DataRepresentation`, `ZONE_DEFINITION`).
+
+  A clock's identity inside the crate is the TZID exactly as the wire spells
+  it: a series clock is named by its `DTSTART` line's TZID, and an EXDATE
+  under `Europe/Berlin` beside a master on a `W. Europe Standard Time`
+  definition is converted through instants rather than read as the same wall
+  clock. Only the bound handed to the consumer carries the canonical label.
+  A patch binds each bound back to the clock its own stored line spells: a
+  start to `DTSTART`'s TZID, an end to `DTEND`'s (to `DTSTART`'s when the end
+  is a DURATION), when the patch's label is that line's canonical name. A patch
+  naming the canonical label of the event's own clock is read as keeping that
+  clock, because the projection hands out exactly that label and an Outlook
+  user editing a meeting's time does not mean to change its zone; the bound
+  is then written under the stored spelling, beside the VTIMEZONE of that name
+  the body keeps, rather than as a `TZID=Europe/Berlin` nothing in the body
+  defines. The consequence is that a patch cannot switch such a bound to the
+  tz database's rules under the same label. Any other label is written as
+  given (`a_patch_keeps_the_stored_tzid_spelling`). A zoned bound carrying an
+  attached instant must name it under the resource's definition: the later
+  pass of a fold at that same wall clock is the repeated-hour case (written as
+  a DURATION end, refused as a start), and any other disagreement is refused
+  `ZONE_DEFINITION`.
+
+  A patch that echoes the projected end unchanged over an
   unchanged start keeps the stored `DURATION` instead of materialising it as
   `DTEND`, so a nominal day keeps following DST in later occurrences
   (`an_echoed_end_keeps_the_stored_duration`); an explicit end change removes
@@ -485,7 +543,8 @@ its scope and action.
   writes a bound under it is refused `Unsupported` (`DataRepresentation`),
   and one that writes no bound is not checked. A bound written from an
   explicit instant under a TZID must read back as that instant through the
-  body's definition (the writer encodes through the tz database), and a
+  body's definition (the writer encodes through that same definition, so
+  this holds rather than catches a disagreement), and a
   second-pass `DURATION` must land on the asked instant from the start as
   read; otherwise the write is refused the same way. A timed `DTEND` naming
   the same time as `DTSTART` is not valid (RFC 5545 section 3.8.2.2), so such
@@ -495,8 +554,7 @@ its scope and action.
   reminder relative to its end refuses that zero-length write, since such a
   reminder needs an end (section 3.6.6). A kept DURATION
   with no DTEND is not ordered against the stale projected end, only checked
-  for shape (an hour DURATION under a DATE start is no valid end). The
-  projection still resolves through the tz database alone. A resource with no VEVENT
+  for shape (an hour DURATION under a DATE start is no valid end). A resource with no VEVENT
   (a VTODO or VJOURNAL sharing the collection) maps to
   `NotFound(Calendar)` for `event_get`/`event_update` - stamped with an
   acknowledged attempt, since it is read out of the server's answer, and scoped
@@ -535,12 +593,12 @@ its scope and action.
   this crate keeps only the caldata parameters and TZID lookup). The shared
   `EventRecurrence.rdate` / `exdate` are typed keys on the series clock (the
   VEVENT's `DTSTART` clock; see `reference/types.md`, "Recurrence date keys"),
-  so the reader puts each value there: a value whose `TZID` (Windows names
-  through the same alias table) is the `DTSTART` zone keeps its written wall
-  clock without resolving the zone, so a zone only the resource's VTIMEZONE
-  defines still reads; a UTC value or one in another zone goes through its
-  instant and the series zone's wall clock, accepted only when that wall clock
-  names the instant back; a floating value is series-local; a `VALUE=DATE`
+  so the reader puts each value there: a value whose `TZID` is spelled as the
+  `DTSTART` zone keeps its written wall clock without resolving the zone, so
+  it reads even under a definition this crate cannot evaluate; a UTC value or
+  one under another TZID goes through its instant (the resource's zone
+  context) and the series zone's wall clock, accepted only when that wall
+  clock names the instant back; a floating value is series-local; a `VALUE=DATE`
   value is a date; an RDATE `VALUE=PERIOD` keeps both ends, a nominal duration
   on another clock becoming its end; a comma-packed line yields one value per
   member. The writer emits one line per value on the clock `DTSTART` is written
@@ -549,7 +607,7 @@ its scope and action.
   (a zoneless `09:00+01:00` start is written in UTC, and so are its keys), and
   refuses as `WriteError` a key it cannot convert and a period that does not run
   forwards. A value the reader cannot put on the series clock - one that must be
-  converted through a TZID the tzdb does not know, a value type the property
+  converted through a TZID nothing resolves, a value type the property
   does not allow, a malformed or empty member, the second pass of a fall-back
   hour, a period whose ends are unordered - is dropped with a warning and marks
   the recurrence `incomplete`, never guessed: read as floating it would name a
@@ -710,8 +768,11 @@ Supported calendar primitives:
   duration overlaps a half-open `[start, end)` window when it starts before
   `end` and ends after `start`; an explicit zero-length timed instant
   overlaps when `start <= DTSTART < end`, so an instant sitting exactly on the
-  window's start is IN the window. Missing ends remain uncertain and are
-  retained rather than assumed to be zero-length. Invalid time bounds fail locally
+  window's start is IN the window. A VEVENT with neither `DTEND` nor
+  `DURATION` is compared by the end RFC 5545 section 3.6.1 gives it - a timed
+  one is the instant it starts, a DATE one its day - while its projected `end`
+  stays `None`; a present but unusable end (an unresolvable DURATION) remains
+  uncertain and is retained. Invalid time bounds fail locally
   before a REPORT is sent, and the encoder preserves legal one-sided ranges.
   **The window is the viewer's** (`EventRange::viewer_zone`,
   `reference/types.md`): a floating or date bound is the viewer's wall clock
@@ -831,13 +892,21 @@ Supported calendar primitives:
   is kept whole, a recurring master with every override VEVENT it holds, when
   any of them is admitted, and dropped whole otherwise. Filtering an override
   that moved out of the window while keeping its master would let a consumer's
-  expansion put the meeting back at its original slot. The guard here reads
-  only explicit offsets, never the tz-database instants attached to TZID wall
-  clocks: the server selected the resource through its own VTIMEZONE, which
-  can disagree, and a meeting it returned is not dropped on that guess. It
-  compares explicit nonrecurring instant intervals and all-day date labels,
-  retaining recurring masters (RRULE or RDATE), floating and zoned times and
-  unknown ends for the provider's decision.
+  expansion put the meeting back at its original slot. Which instants the
+  guard reads depends on the lane. On the REPORT lane it reads only explicit
+  offsets, never the instants attached to TZID wall clocks: a server resolving
+  a known name by its own rules can disagree with the resource's definition,
+  and a meeting it matched is not dropped on that disagreement. On the listing
+  fallback there is no server match to defer to, and ignoring them let every
+  non-recurring zoned meeting in the collection into every window, so the
+  attached instants are used: the resource's own evaluated definition, or the
+  tz database through the Windows alias table (a best effort that can disagree
+  with a server's own Windows mapping in a narrow window); an unevaluable
+  definition attaches none and is retained. Both lanes compare nonrecurring
+  intervals and all-day date labels, with the RFC 5545 implied end above
+  (`fill_implied_ends`), retaining recurring masters (RRULE or RDATE),
+  floating times, unresolved zoned times and unknown ends for the provider's
+  decision (`an_event_without_an_end_is_judged_by_the_end_rfc_5545_implies`).
   UNTIL bounds occurrence starts, not ends, and explicit dates can extend a
   series. Without recurrence expansion a listing fallback can include extra
   candidates; discarding a matching meeting would be worse for a calendar user.

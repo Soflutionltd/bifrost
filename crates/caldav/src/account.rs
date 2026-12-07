@@ -583,16 +583,17 @@ impl Account for CalDavAccount {
                 // find them by label.
                 None => FilteredHrefs::FilterUnsupported,
             };
-            let candidates = match filtered {
-                FilteredHrefs::Matched(query) => query,
+            let (candidates, lane) = match filtered {
+                FilteredHrefs::Matched(query) => (query, RangeLane::Report),
                 // A server that will not run the filter must not fail the
                 // call. Listing the collection is the degrade: it costs one
                 // depth-1 PROPFIND, still hydrates only the page, and returns
                 // the same events for the same cursor.
-                FilteredHrefs::FilterUnsupported => {
+                FilteredHrefs::FilterUnsupported => (
                     listing_candidates(&client, &calendar_url, AccountOperation::EventsInRange)
-                        .await?
-                }
+                        .await?,
+                    RangeLane::Listing,
+                ),
             };
             hydrated_event_page(
                 &client,
@@ -601,7 +602,7 @@ impl Account for CalDavAccount {
                 watermark.as_deref(),
                 page_size,
                 AccountOperation::EventsInRange,
-                |events| select_range_resource(&window, events),
+                |events| select_range_resource(&window, events, lane),
             )
             .await
         })
@@ -1021,18 +1022,43 @@ async fn listing_candidates(
 /// a resource is admitted when any of its events is (the JMAP lane admits a
 /// series the same way).
 ///
-/// The guard reads only explicit offsets here, never the instants this crate
-/// attaches to TZID wall clocks: those come from the tz database, while the
-/// server selected the resource by its own VTIMEZONE, and the two can
-/// disagree. A meeting the server returned is not dropped on that guess.
+/// Which lane named a range's candidates: the server's time-range REPORT, or
+/// the whole-collection listing a server that refuses the filter degrades to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeLane {
+    Report,
+    Listing,
+}
+
+/// On the REPORT lane the guard reads only explicit offsets, never the
+/// instants this crate attaches to TZID wall clocks: those come from the
+/// resource's own VTIMEZONE (or the tz database without one), and a server
+/// that resolves a known name by its own rules can disagree. A meeting the
+/// server matched is not dropped on that disagreement. On the listing lane
+/// there is no server match to defer to, and without the attached instants
+/// every non-recurring zoned meeting in the collection would pass every
+/// window, so they are used: the resource's own definition where it carries
+/// one this crate evaluates, the tz database through the Windows alias table
+/// otherwise (a best effort that can disagree with the server's mapping of a
+/// Windows name), and an unevaluable definition attaches nothing and stays
+/// retained.
+///
+/// On both lanes the comparison sees the end RFC 5545 implies for a VEVENT
+/// with neither `DTEND` nor `DURATION` (`fill_implied_ends`): a timed meeting
+/// is the instant it starts, a DATE one its day. The projected event keeps no
+/// end.
 fn select_range_resource(
     window: &bifrost_types::calendar::RangeWindow,
     events: Vec<CalendarEvent>,
+    lane: RangeLane,
 ) -> Vec<CalendarEvent> {
-    let admitted = events.iter().any(|event| {
-        let mut event = event.clone();
-        event.start = event.start.without_resolution();
-        event.end = event.end.map(EventTime::without_resolution);
+    let mut judged = events.clone();
+    crate::ical::fill_implied_ends(&mut judged);
+    let admitted = judged.into_iter().any(|mut event| {
+        if lane == RangeLane::Report {
+            event.start = event.start.without_resolution();
+            event.end = event.end.map(EventTime::without_resolution);
+        }
         window.admits(&event)
     });
     if admitted { events } else { Vec::new() }
@@ -3134,8 +3160,9 @@ mod tests {
     /// BITES whole-resource selection: an override VEVENT moved out of the
     /// window travels with its admitted recurring master, so a consumer's
     /// expansion does not put the meeting back at its original slot. A
-    /// resource none of whose events overlaps is dropped whole, and a TZID
-    /// wall clock's tz-database instant never excludes one.
+    /// resource none of whose events overlaps is dropped whole. A TZID wall
+    /// clock's attached instant never excludes one the server's REPORT
+    /// matched, and does exclude one from a whole-collection listing.
     #[test]
     fn a_range_keeps_a_recurring_resource_whole() {
         let window = utc_range(
@@ -3153,9 +3180,9 @@ mod tests {
         moved.recurrence.rrule = None;
         moved.recurrence.recurrence_id = Some("2026-06-02T12:00:00".parse().unwrap());
         assert!(!window.admits(&moved));
-        let kept = select_range_resource(&window, vec![master, moved.clone()]);
+        let kept = select_range_resource(&window, vec![master, moved.clone()], RangeLane::Report);
         assert_eq!(kept.len(), 2);
-        assert!(select_range_resource(&window, vec![moved]).is_empty());
+        assert!(select_range_resource(&window, vec![moved], RangeLane::Report).is_empty());
 
         let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
         let mut zoned = recurring_event("2026-07-20T12:00:00Z", "2026-07-20T13:00:00Z", "");
@@ -3167,7 +3194,53 @@ mod tests {
                 .resolved_in(&oslo),
         );
         assert!(!window.admits(&zoned));
-        assert_eq!(select_range_resource(&window, vec![zoned]).len(), 1);
+        assert_eq!(
+            select_range_resource(&window, vec![zoned.clone()], RangeLane::Report).len(),
+            1
+        );
+        assert!(select_range_resource(&window, vec![zoned], RangeLane::Listing).is_empty());
+    }
+
+    /// BITES the implied end: a timed VEVENT with neither DTEND nor DURATION
+    /// is the instant it starts (RFC 5545 section 3.6.1), so a listing does
+    /// not admit it to every window; a DATE one is its day. A present but
+    /// unresolvable DURATION stays an unknown end and is retained.
+    #[test]
+    fn an_event_without_an_end_is_judged_by_the_end_rfc_5545_implies() {
+        let window = utc_range(
+            CalendarId("/cal/".to_string()),
+            time("2026-06-01T00:00:00Z"),
+            time("2026-06-08T00:00:00Z"),
+        );
+        let project = |body: &str| {
+            crate::ical::events_from_ical(
+                "/cal/a.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                body,
+            )
+            .expect("projects")
+        };
+        let body = |dtstart: &str, extra: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\n{dtstart}\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let outside = project(&body("DTSTART:20260720T120000Z", ""));
+        assert!(outside[0].end.is_none());
+        assert!(select_range_resource(&window, outside, RangeLane::Listing).is_empty());
+        let inside = project(&body("DTSTART:20260602T120000Z", ""));
+        assert_eq!(
+            select_range_resource(&window, inside, RangeLane::Listing).len(),
+            1
+        );
+        let day_outside = project(&body("DTSTART;VALUE=DATE:20260720", ""));
+        assert!(select_range_resource(&window, day_outside, RangeLane::Report).is_empty());
+        let unknown = project(&body("DTSTART:20260720T120000Z", "DURATION:P1X\r\n"));
+        assert_eq!(
+            select_range_resource(&window, unknown, RangeLane::Listing).len(),
+            1
+        );
     }
 
     #[test]

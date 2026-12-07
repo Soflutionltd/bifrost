@@ -6,15 +6,16 @@
 //! from the caller's clock to the written DTSTART's, the RFC 5545 duration
 //! split) live in `bifrost_types::calendar::recurrence_dates`, which every
 //! provider shares. What stays here is the CalDAV side: the line's parameters
-//! off the caldata tokenizer, and `TZID` resolution through the Windows alias
-//! table `DTSTART` uses, so a line names the series' zone by the same
-//! canonical name the projected start carries.
+//! off the caldata tokenizer, and `TZID` resolution through the resource's
+//! zone context (`super::vtimezone::Zones`: its own VTIMEZONE, else the tz
+//! database through the Windows alias table), the context `DTSTART` is read
+//! by. A line's clock is named by its TZID exactly as spelled, as the series
+//! clock is, so a value under another spelling is converted through instants.
 //!
 //! A value in the series' own zone keeps its written wall clock without
-//! resolving the zone, so a zone the resource defines only in its own
-//! VTIMEZONE still reads (`parse_vevents` does not read VTIMEZONE
-//! components). A value that must be converted through a zone the tzdb cannot
-//! resolve is dropped. A drop is reported in [`DateValues::dropped`], and the
+//! resolving the zone, so it reads even under a definition this crate cannot
+//! evaluate. A value that must be converted through a zone nothing resolves is
+//! dropped. A drop is reported in [`DateValues::dropped`], and the
 //! patch writer refuses to REPLACE the recurrence of a resource whose dates
 //! did not all read: the replacement is built from the projection, so it would
 //! silently delete the dropped exclusion and an Outlook-style user who only
@@ -26,9 +27,10 @@ use bifrost_types::calendar::recurrence_dates::{
     self as rules, DateValueType, DateWriteRefusal, LineZone,
 };
 use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
-use jiff::tz::{Offset, TimeZone};
+use jiff::tz::Offset;
 
-use super::{Prop, canonical_tzid};
+use super::Prop;
+use super::vtimezone::Zones;
 
 fn field(property: DateProperty) -> &'static str {
     match property {
@@ -53,20 +55,27 @@ pub(super) fn read<'a>(
     props: impl IntoIterator<Item = &'a Prop>,
     property: DateProperty,
     series: &SeriesClock,
+    zones: &Zones,
 ) -> DateValues {
     let mut out = DateValues::default();
     for prop in props {
         if !prop.name.eq_ignore_ascii_case(property.name()) {
             continue;
         }
-        read_line(prop, property, series, &mut out);
+        read_line(prop, property, series, zones, &mut out);
     }
     out
 }
 
-fn read_line(prop: &Prop, property: DateProperty, series: &SeriesClock, out: &mut DateValues) {
-    let tzid = prop.text_param("TZID").map(|id| canonical_tzid(&id));
-    let zone = tzid.as_deref().and_then(zone_for);
+fn read_line(
+    prop: &Prop,
+    property: DateProperty,
+    series: &SeriesClock,
+    zones: &Zones,
+    out: &mut DateValues,
+) {
+    let tzid = prop.text_param("TZID");
+    let zone = tzid.as_deref().and_then(|name| zones.zone(name));
     let Some(value_type) = DateValueType::from_param(property, prop.param("VALUE")) else {
         tracing::warn!(
             property = property.name(),
@@ -117,9 +126,9 @@ fn read_line(prop: &Prop, property: DateProperty, series: &SeriesClock, out: &mu
 
 /// A `RECURRENCE-ID` property as the key it names on `series`, or `None` when
 /// it cannot be represented there.
-pub(super) fn read_key(prop: &Prop, series: &SeriesClock) -> Option<OccurrenceKey> {
+pub(super) fn read_key(prop: &Prop, series: &SeriesClock, zones: &Zones) -> Option<OccurrenceKey> {
     let mut values = DateValues::default();
-    read_line(prop, DateProperty::Exdate, series, &mut values);
+    read_line(prop, DateProperty::Exdate, series, zones, &mut values);
     match values.values.as_slice() {
         [RecurrenceDate::Occurrence(key)] if !values.lost => Some(*key),
         _ => None,
@@ -129,10 +138,10 @@ pub(super) fn read_key(prop: &Prop, series: &SeriesClock) -> Option<OccurrenceKe
 /// The clock a `RECURRENCE-ID` states for itself: its `TZID`, `Z`, or
 /// floating. A lone override (no master in the resource) is read on it, since
 /// RFC 5545 has the identifier spelled in the master's `DTSTART` basis.
-pub(super) fn own_clock(prop: &Prop) -> SeriesClock {
-    match prop.text_param("TZID").map(|id| canonical_tzid(&id)) {
+pub(super) fn own_clock(prop: &Prop, zones: &Zones) -> SeriesClock {
+    match prop.text_param("TZID") {
         Some(name) => {
-            let zone = zone_for(&name);
+            let zone = zones.zone(&name);
             SeriesClock::named(name, zone)
         }
         None if prop.value.ends_with(['Z', 'z']) => SeriesClock::fixed(Offset::UTC),
@@ -159,9 +168,4 @@ pub(super) fn write_lines(
         })?;
     lines.extend(written);
     Ok(())
-}
-
-/// The tzdb zone for a canonical TZID.
-pub(super) fn zone_for(tzid: &str) -> Option<TimeZone> {
-    TimeZone::get(&canonical_tzid(tzid)).ok()
 }

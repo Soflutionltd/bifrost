@@ -1,11 +1,28 @@
-//! A resource's own VTIMEZONE components, evaluated (RFC 5545 section 3.6.5).
+//! A resource's own VTIMEZONE components, evaluated (RFC 5545 section 3.6.5),
+//! and the one zone context (`Zones`) every TZID of that resource is resolved
+//! through: the projection, the duration end, RDATE / EXDATE / RECURRENCE-ID
+//! conversion, the patch writer's encoder and the written-bounds check.
 //!
-//! The writers check the bounds they put on the wire against the definitions
-//! the written body carries, because that is what the server reads them by: a
-//! patch keeps the resource's VTIMEZONE verbatim, and an event created by a
-//! client whose zone differs from the tz database's means what its component
-//! says. The projection does not use this yet: every projected instant is
-//! still the tz database's (see `event_time_from_property`).
+//! A TZID resolves by the body's own VTIMEZONE of that exact spelling when it
+//! carries one with observances, because that is the definition the server
+//! reads the resource by: a resource redefining `Europe/Oslo` as a fixed
+//! `+0100`, or an Outlook "customized time zone" named `Office`, means what
+//! its component says. A bare component, or none, falls to the tz database
+//! through the Windows alias table. A component in a form this module does not
+//! evaluate resolves to nothing: no instant is attached on read, and a bound
+//! written under it is refused, never guessed.
+//!
+//! An evaluated definition is compiled into a `jiff` `TimeZone` (synthesised
+//! TZif data), so the shared helpers in bifrost-types that take a `TimeZone`
+//! (`SeriesClock`, `zoned_end`, compatible resolution) apply to it unchanged.
+//! jiff's compatible resolution is RFC 5545 section 3.3.5's reading: a
+//! repeated wall clock takes its earlier pass, one in a gap is read in the
+//! offset before the gap. The compile refuses (unevaluable) any definition
+//! jiff could not look up exactly: two onsets at one instant naming different
+//! offsets, or two transitions whose skipped or repeated wall-clock spans
+//! overlap. An
+//! open-ended rule is expanded through the last year jiff represents, so no
+//! instant inside jiff's range reads a held-over offset.
 //!
 //! Evaluation covers the observance forms calendar clients write: discrete
 //! onsets (`DTSTART` plus `RDATE` lists, the form this crate's own
@@ -17,22 +34,32 @@
 //! refuses rather than guesses.
 
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use caldata::{ContentLineParser, LineReader};
-use jiff::tz::Offset;
+use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, civil};
 
 use super::Prop;
 
-/// How far past the asked-about year transitions are generated: a value in
-/// late December can sit before an onset of the next year's rule in UTC.
-const YEARS_AHEAD: i16 = 1;
+/// The last year transitions are generated through: jiff's last, so no
+/// instant it represents reads a held-over offset.
+const LAST_YEAR: i16 = 9999;
 
-/// One VTIMEZONE's transitions, or why it cannot be evaluated.
+/// How many compiled definitions are kept. Compiling an open-ended rule
+/// expands eight thousand years of onsets, and the resources of a collection
+/// overwhelmingly carry a few identical components (every Outlook event in a
+/// Berlin mailbox repeats the same `W. Europe Standard Time` block).
+const CACHE_LIMIT: usize = 64;
+
+static COMPILED: LazyLock<Mutex<HashMap<Vec<Observance>, Option<TimeZone>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One VTIMEZONE, or why it cannot be evaluated.
 #[derive(Debug, Clone)]
 pub(super) enum Definition {
-    /// Observances this module evaluates.
-    Rules(Vec<Observance>),
+    /// Observances this module evaluates, compiled.
+    Zone(TimeZone),
     /// A component with no observance at all (the bare form a writer emits
     /// for a zone it cannot describe): it names the TZID and defines nothing,
     /// so the server resolves the name itself.
@@ -41,8 +68,58 @@ pub(super) enum Definition {
     Unevaluable,
 }
 
-/// One STANDARD or DAYLIGHT block.
+/// How a TZID of one resource resolves (see the module doc).
 #[derive(Debug, Clone)]
+pub(super) enum Lookup {
+    /// The body's evaluated definition, or the tz database's zone.
+    Zone(TimeZone),
+    /// A body definition in a form this module does not evaluate.
+    Unevaluable,
+    /// Neither the body nor the tz database defines it.
+    Unknown,
+}
+
+/// The zone context of one resource: its VTIMEZONE definitions by exact TZID
+/// spelling, with the tz database behind them.
+#[derive(Debug, Default)]
+pub(super) struct Zones {
+    defined: HashMap<String, Definition>,
+}
+
+impl Zones {
+    /// The context of `body`.
+    pub(super) fn of(body: &str) -> Self {
+        Self {
+            defined: definitions(body),
+        }
+    }
+
+    /// The tz database alone: what a create writes its own VTIMEZONE from.
+    pub(super) fn tzdb() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn lookup(&self, tzid: &str) -> Lookup {
+        match self.defined.get(tzid) {
+            Some(Definition::Zone(zone)) => Lookup::Zone(zone.clone()),
+            Some(Definition::Unevaluable) => Lookup::Unevaluable,
+            Some(Definition::Bare) | None => {
+                super::known_zone(Some(tzid)).map_or(Lookup::Unknown, Lookup::Zone)
+            }
+        }
+    }
+
+    /// The rules `tzid` resolves by, when there are any.
+    pub(super) fn zone(&self, tzid: &str) -> Option<TimeZone> {
+        match self.lookup(tzid) {
+            Lookup::Zone(zone) => Some(zone),
+            Lookup::Unevaluable | Lookup::Unknown => None,
+        }
+    }
+}
+
+/// One STANDARD or DAYLIGHT block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Observance {
     start: civil::DateTime,
     from: Offset,
@@ -52,13 +129,13 @@ pub(super) struct Observance {
 }
 
 /// An `RDATE` onset: local (read in the offset before it) or UTC.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Onset {
     Local(civil::DateTime),
     Utc(Timestamp),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct YearlyRule {
     month: Option<i8>,
     weekday: Option<(i8, civil::Weekday)>,
@@ -67,7 +144,7 @@ struct YearlyRule {
     end: RuleEnd,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RuleEnd {
     Never,
     Count(u32),
@@ -144,7 +221,7 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
                 let definition = if broken {
                     Definition::Unevaluable
                 } else {
-                    evaluate(&observances)
+                    evaluate(&tzid, &observances)
                 };
                 found
                     .entry(tzid)
@@ -168,15 +245,32 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
     found
 }
 
-fn evaluate(observances: &[Vec<Prop>]) -> Definition {
+fn evaluate(tzid: &str, observances: &[Vec<Prop>]) -> Definition {
     if observances.is_empty() {
         return Definition::Bare;
     }
-    observances
+    let Some(parsed) = observances
         .iter()
         .map(|props| observance(props))
         .collect::<Option<Vec<_>>>()
-        .map_or(Definition::Unevaluable, Definition::Rules)
+    else {
+        return Definition::Unevaluable;
+    };
+    let mut cache = COMPILED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let compiled = match cache.get(&parsed) {
+        Some(compiled) => compiled.clone(),
+        None => {
+            let compiled = compile(tzid, &parsed);
+            if cache.len() >= CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(parsed, compiled.clone());
+            compiled
+        }
+    };
+    compiled.map_or(Definition::Unevaluable, Definition::Zone)
 }
 
 fn single<'a>(props: &'a [Prop], name: &str) -> Option<&'a Prop> {
@@ -406,7 +500,7 @@ impl YearlyRule {
     }
 }
 
-/// A transition: the instant it happens and the offsets either side of it.
+/// An onset: the instant it happens and the offsets its observance states.
 #[derive(Debug, Clone, Copy)]
 struct Transition {
     at: Timestamp,
@@ -414,112 +508,171 @@ struct Transition {
     to: Offset,
 }
 
-impl Definition {
-    /// The instant a wall clock under this definition names, by RFC 5545
-    /// section 3.3.5: a repeated wall clock takes its earlier pass, one in a
-    /// gap is read in the offset before the gap. `None` for a definition that
-    /// is not `Rules`, or a wall clock out of range.
-    pub(super) fn resolve(&self, wall: civil::DateTime) -> Option<Timestamp> {
-        let Self::Rules(observances) = self else {
-            return None;
-        };
-        let transitions = transitions(observances, wall.year().saturating_add(YEARS_AHEAD));
-        let offset_at = |at: Timestamp| -> Option<Offset> {
-            match transitions
-                .iter()
-                .rev()
-                .find(|transition| transition.at <= at)
-            {
-                Some(transition) => Some(transition.to),
-                None => transitions
-                    .first()
-                    .map(|transition| transition.from)
-                    .or_else(|| {
-                        // No onset generated at all: an observance whose first
-                        // onset lies past the asked-about year; its FROM offset
-                        // is what was in force.
-                        observances
-                            .iter()
-                            .min_by_key(|item| item.start)
-                            .map(|item| item.from)
-                    }),
-            }
-        };
-        let mut offsets: Vec<Offset> = transitions
-            .iter()
-            .flat_map(|transition| [transition.from, transition.to])
-            .chain(observances.iter().flat_map(|item| [item.from, item.to]))
-            .collect();
-        offsets.sort();
-        offsets.dedup();
-        let mut passes = offsets
-            .iter()
-            .filter_map(|&offset| {
-                let at = offset.to_timestamp(wall).ok()?;
-                (offset_at(at)? == offset).then_some(at)
-            })
-            .collect::<Vec<_>>();
-        passes.sort();
-        if let Some(first) = passes.first() {
-            return Some(*first);
-        }
-        // A gap: the transition whose skipped local interval holds the wall
-        // clock, read in the offset in force just before it.
-        transitions.iter().find_map(|transition| {
-            let before = offset_at(
-                transition
-                    .at
-                    .checked_sub(jiff::SignedDuration::from_nanos(1))
-                    .ok()?,
-            )?;
-            let after = offset_at(transition.at)?;
-            let skipped_from = before.to_datetime(transition.at);
-            let skipped_to = after.to_datetime(transition.at);
-            (skipped_from <= wall && wall < skipped_to)
-                .then(|| before.to_timestamp(wall).ok())
-                .flatten()
-        })
-    }
+/// An onset that changes the offset in force, from `before` to `after`.
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    at: Timestamp,
+    before: Offset,
+    after: Offset,
 }
 
-/// Every transition the observances generate up to the end of `last_year`,
-/// sorted by instant.
-fn transitions(observances: &[Observance], last_year: i16) -> Vec<Transition> {
+/// The observances as a `jiff` zone, or `None` when they cannot be looked up
+/// exactly (see the module doc).
+fn compile(tzid: &str, observances: &[Observance]) -> Option<TimeZone> {
+    let mut all = transitions(observances, LAST_YEAR)?;
+    all.sort_by_key(|transition| (transition.at, transition.to));
+    // Identical onsets (an RDATE repeating DTSTART) are one; two at one instant
+    // naming different offsets leave the offset in force undefined.
+    let mut onsets: Vec<Transition> = Vec::with_capacity(all.len());
+    for transition in all {
+        match onsets.last() {
+            Some(last) if last.at == transition.at => {
+                if last.to != transition.to {
+                    return None;
+                }
+            }
+            _ => onsets.push(transition),
+        }
+    }
+    // Before the earliest onset the definition is read in its FROM offset.
+    // After it, an onset's FROM only places the onset (RFC 5545 section
+    // 3.8.3.3); what is in force is the previous onset's TO, which is what a
+    // wall clock is read in. A definition whose FROM disagrees (a rule set cut
+    // short, two DAYLIGHT onsets in a row) is read that way too, as the
+    // evaluator this replaced read it.
+    let base = onsets.first()?.from;
+    let mut changes: Vec<Change> = Vec::with_capacity(onsets.len());
+    let mut in_force = base;
+    for onset in onsets {
+        if onset.to != in_force {
+            changes.push(Change {
+                at: onset.at,
+                before: in_force,
+                after: onset.to,
+            });
+            in_force = onset.to;
+        }
+    }
+    // jiff finds a wall clock's transition by its skipped or repeated span; two
+    // spans that overlap would read a wall clock by an offset not in force.
+    let span = |change: &Change| {
+        let before = change.before.to_datetime(change.at);
+        let after = change.after.to_datetime(change.at);
+        (before.min(after), before.max(after))
+    };
+    if changes
+        .windows(2)
+        .any(|pair| span(&pair[0]).1 > span(&pair[1]).0)
+    {
+        return None;
+    }
+    tzif(tzid, base, &changes)
+}
+
+/// RFC 9636 version 2 data: a placeholder version 1 block, then the 64-bit
+/// block holding every change and an empty footer (past the last change its
+/// offset holds, which jiff applies). Every local time type shares one
+/// designation; nothing here reads abbreviations or the DST flag.
+fn tzif(tzid: &str, base: Offset, changes: &[Change]) -> Option<TimeZone> {
+    const DESIGNATION: &[u8] = b"VTZ\0";
+    let mut offsets = vec![base];
+    for change in changes {
+        if !offsets.contains(&change.after) {
+            offsets.push(change.after);
+        }
+    }
+    let types = changes
+        .iter()
+        .map(|change| {
+            offsets
+                .iter()
+                .position(|offset| *offset == change.after)
+                .and_then(|index| u8::try_from(index).ok())
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    let header = |bytes: &mut Vec<u8>, transitions: usize, kinds: usize| -> Option<()> {
+        bytes.extend_from_slice(b"TZif2");
+        bytes.extend_from_slice(&[0; 15]);
+        for count in [0, 0, 0, transitions, kinds, DESIGNATION.len()] {
+            bytes.extend_from_slice(&u32::try_from(count).ok()?.to_be_bytes());
+        }
+        Some(())
+    };
+    let record = |bytes: &mut Vec<u8>, offset: Offset| {
+        bytes.extend_from_slice(&offset.seconds().to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+    };
+    let mut bytes = Vec::new();
+    header(&mut bytes, 0, 1)?;
+    record(&mut bytes, base);
+    bytes.extend_from_slice(DESIGNATION);
+    header(&mut bytes, changes.len(), offsets.len())?;
+    for change in changes {
+        bytes.extend_from_slice(&change.at.as_second().to_be_bytes());
+    }
+    bytes.extend_from_slice(&types);
+    for offset in &offsets {
+        record(&mut bytes, *offset);
+    }
+    bytes.extend_from_slice(DESIGNATION);
+    bytes.extend_from_slice(b"\n\n");
+    TimeZone::tzif(tzid, &bytes).ok()
+}
+
+/// Every onset the observances generate up to the end of `last_year`, or
+/// `None` when one of them does not convert to an instant.
+fn transitions(observances: &[Observance], last_year: i16) -> Option<Vec<Transition>> {
     let mut all = Vec::new();
     for item in observances {
         let at_local = |local: civil::DateTime| item.from.to_timestamp(local).ok();
-        let mut push = |at: Option<Timestamp>| {
-            if let Some(at) = at {
-                all.push(Transition {
-                    at,
-                    from: item.from,
-                    to: item.to,
-                });
-            }
+        let mut push = |at: Option<Timestamp>| -> Option<()> {
+            all.push(Transition {
+                at: at?,
+                from: item.from,
+                to: item.to,
+            });
+            Some(())
         };
         // Every observance's first onset is kept, however late: before the
         // earliest onset the definition is read in that onset's FROM offset,
         // and dropping a late DTSTART while keeping a later RDATE would pick
-        // the wrong one.
-        push(at_local(item.start));
+        // the wrong one. The exception is a ruled observance whose DTSTART is
+        // not an instance of its own rule, the form Exchange writes
+        // (`DTSTART:16010101T030000` beside `BYMONTH=10;BYDAY=-1SU`): RFC 5545
+        // section 3.8.5.3 leaves such a set undefined, Exchange means the rule
+        // alone, and keeping the onset puts a STANDARD and a DAYLIGHT onset on
+        // one instant.
+        let synchronized = item.rule.as_ref().is_none_or(|rule| {
+            rule.in_year(item.start.year(), item.start)
+                .contains(&item.start)
+        });
+        if synchronized {
+            push(at_local(item.start))?;
+        }
         for rdate in &item.rdates {
             push(match *rdate {
                 Onset::Local(local) => at_local(local),
                 Onset::Utc(at) => Some(at),
-            });
+            })?;
         }
         let Some(rule) = &item.rule else {
             continue;
         };
         // DTSTART is the rule's first instance (RFC 5545 section 3.8.5.3),
-        // counted by COUNT, so the expansion starts after it.
-        let mut emitted: u32 = 1;
+        // counted by COUNT, so the expansion starts after it; an
+        // unsynchronized DTSTART contributes no onset and is not counted.
+        let mut emitted = u32::from(synchronized);
         'years: for year in item.start.year()..=last_year {
             for local in rule.in_year(year, item.start) {
                 if local <= item.start {
                     continue;
                 }
                 let at = at_local(local);
+                // An onset past the instants jiff represents, late in its last
+                // year, changes nothing jiff can be asked about.
+                if at.is_none() && year == last_year {
+                    break 'years;
+                }
                 let within = match rule.end {
                     RuleEnd::Never => true,
                     RuleEnd::Count(count) => emitted < count,
@@ -530,12 +683,11 @@ fn transitions(observances: &[Observance], last_year: i16) -> Vec<Transition> {
                     break 'years;
                 }
                 emitted = emitted.saturating_add(1);
-                push(at);
+                push(at)?;
             }
         }
     }
-    all.sort_by_key(|transition| transition.at);
-    all
+    Some(all)
 }
 
 #[cfg(test)]
@@ -559,31 +711,88 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// The compatible reading jiff gives the compiled definition.
+    fn resolve(definition: &Definition, wall: civil::DateTime) -> Option<Timestamp> {
+        match definition {
+            Definition::Zone(zone) => zone.to_timestamp(wall).ok(),
+            Definition::Bare | Definition::Unevaluable => None,
+        }
+    }
+
+    /// The form Exchange writes: both observances start on 1601-01-01, off
+    /// their own rules, so their onsets share one instant. The rules alone
+    /// define the zone; a later year resolves as the tz database does.
+    #[test]
+    fn an_exchange_definition_with_unsynchronized_starts_evaluates() {
+        let zone = oslo(
+            "BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nRRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=-1SU;BYMONTH=3\r\nEND:DAYLIGHT\r\n",
+        );
+        assert_eq!(
+            resolve(&zone, wall("2026-07-15T09:00")),
+            Some(at("2026-07-15T07:00Z"))
+        );
+        assert_eq!(
+            resolve(&zone, wall("2026-01-15T09:00")),
+            Some(at("2026-01-15T08:00Z"))
+        );
+        // An open rule holds through jiff's last year.
+        assert_eq!(
+            resolve(&zone, wall("9999-07-15T09:00")),
+            Some(at("9999-07-15T07:00Z"))
+        );
+        // An unsynchronized DTSTART is not counted: COUNT=1 is the March
+        // onset itself.
+        let counted = oslo(
+            "BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20260101T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;COUNT=1\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n",
+        );
+        assert_eq!(
+            resolve(&counted, wall("2026-07-01T09:00")),
+            Some(at("2026-07-01T07:00Z"))
+        );
+    }
+
+    /// Definitions jiff could not look up exactly are refused: two onsets on
+    /// one instant naming different offsets, and transitions whose wall-clock
+    /// spans overlap.
+    #[test]
+    fn inconsistent_definitions_are_unevaluable() {
+        let clash = oslo(
+            "BEGIN:DAYLIGHT\r\nDTSTART:20260329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:20260329T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n",
+        );
+        assert!(matches!(clash, Definition::Unevaluable));
+        // +00:00 -> +02:00 at 02:00Z, back to +00:00 at 02:30Z: the gap
+        // [02:00, 04:00) and the fold [02:30, 04:30) overlap.
+        let overlapping = oslo(
+            "BEGIN:STANDARD\r\nDTSTART:20260101T000000\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20260601T020000\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:20260601T043000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        );
+        assert!(matches!(overlapping, Definition::Unevaluable));
+    }
+
     /// The Outlook-style yearly rules give the tz database's answers,
     /// including the spring-forward gap and the fall-back fold.
     #[test]
     fn a_yearly_rule_resolves_gap_and_fold() {
         let zone = oslo(RULED);
         assert_eq!(
-            zone.resolve(wall("2026-01-15T09:00")),
+            resolve(&zone, wall("2026-01-15T09:00")),
             Some(at("2026-01-15T08:00Z"))
         );
         assert_eq!(
-            zone.resolve(wall("2026-07-15T09:00")),
+            resolve(&zone, wall("2026-07-15T09:00")),
             Some(at("2026-07-15T07:00Z"))
         );
         // 2026-03-29 02:45 is in the gap: read in +01:00, so 01:45Z.
         assert_eq!(
-            zone.resolve(wall("2026-03-29T02:45")),
+            resolve(&zone, wall("2026-03-29T02:45")),
             Some(at("2026-03-29T01:45Z"))
         );
         assert_eq!(
-            zone.resolve(wall("2026-03-29T03:15")),
+            resolve(&zone, wall("2026-03-29T03:15")),
             Some(at("2026-03-29T01:15Z"))
         );
         // 2026-10-25 02:30 repeats: the earlier pass, +02:00.
         assert_eq!(
-            zone.resolve(wall("2026-10-25T02:30")),
+            resolve(&zone, wall("2026-10-25T02:30")),
             Some(at("2026-10-25T00:30Z"))
         );
     }
@@ -596,11 +805,11 @@ mod tests {
             "BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n",
         );
         assert_eq!(
-            zone.resolve(wall("2026-07-15T09:00")),
+            resolve(&zone, wall("2026-07-15T09:00")),
             Some(at("2026-07-15T08:00Z"))
         );
         assert_eq!(
-            zone.resolve(wall("2026-03-29T02:45")),
+            resolve(&zone, wall("2026-03-29T02:45")),
             Some(at("2026-03-29T01:45Z"))
         );
     }
@@ -612,15 +821,15 @@ mod tests {
             "BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20260329T020000\r\nRDATE:20270328T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:20261025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n",
         );
         assert_eq!(
-            zone.resolve(wall("2026-03-29T03:15")),
+            resolve(&zone, wall("2026-03-29T03:15")),
             Some(at("2026-03-29T01:15Z"))
         );
         assert_eq!(
-            zone.resolve(wall("2026-12-01T09:00")),
+            resolve(&zone, wall("2026-12-01T09:00")),
             Some(at("2026-12-01T08:00Z"))
         );
         assert_eq!(
-            zone.resolve(wall("2027-04-01T09:00")),
+            resolve(&zone, wall("2027-04-01T09:00")),
             Some(at("2027-04-01T07:00Z"))
         );
     }
@@ -633,30 +842,30 @@ mod tests {
             "BEGIN:DAYLIGHT\r\nDTSTART:20200329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=SU;BYSETPOS=-1;UNTIL=20250330T010000Z\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:20201025T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=25,26,27,28,29,30,31;BYDAY=SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n",
         );
         assert_eq!(
-            zone.resolve(wall("2025-07-01T09:00")),
+            resolve(&zone, wall("2025-07-01T09:00")),
             Some(at("2025-07-01T07:00Z"))
         );
         // BYSETPOS=-1 picks the last March Sunday (31st in 2024), not every
         // one; BYMONTHDAY=25..31 with SU picks 27 October 2024 alone.
-        let check = |text: &str, utc: &str| assert_eq!(zone.resolve(wall(text)), Some(at(utc)));
+        let check = |text: &str, utc: &str| assert_eq!(resolve(&zone, wall(text)), Some(at(utc)));
         check("2024-03-24T09:00", "2024-03-24T08:00Z");
         check("2024-03-31T09:00", "2024-03-31T07:00Z");
         check("2024-10-20T09:00", "2024-10-20T07:00Z");
         check("2024-10-27T09:00", "2024-10-27T08:00Z");
         // The daylight rule ended in 2025: July 2026 stays on +01:00.
         assert_eq!(
-            zone.resolve(wall("2026-07-01T09:00")),
+            resolve(&zone, wall("2026-07-01T09:00")),
             Some(at("2026-07-01T08:00Z"))
         );
         let counted = oslo(
             "BEGIN:DAYLIGHT\r\nDTSTART:20240331T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU;COUNT=2\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:20231029T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n",
         );
         assert_eq!(
-            counted.resolve(wall("2025-07-01T09:00")),
+            resolve(&counted, wall("2025-07-01T09:00")),
             Some(at("2025-07-01T07:00Z"))
         );
         assert_eq!(
-            counted.resolve(wall("2026-07-01T09:00")),
+            resolve(&counted, wall("2026-07-01T09:00")),
             Some(at("2026-07-01T08:00Z"))
         );
     }

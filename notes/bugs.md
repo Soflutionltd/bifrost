@@ -693,35 +693,17 @@ request under the same reset fence after an earlier discard settled it.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
 
-## BUG-689 - CalDAV does not read a resource's own VTIMEZONE, and JMAP counts duration days differently
+## BUG-689 - JMAP counts duration days differently from the shared rule
 
 **Reported by:** T-caldav implementer, lateral; narrowed by T-rdnorm, which
 moved the RDATE/EXDATE value rules and the duration split into bifrost-types
-(`calendar::recurrence_dates`). Read from source, not run.
+(`calendar::recurrence_dates`), and by CALDAVZONE, which gave CalDAV one zone
+context per resource (its own VTIMEZONE read everywhere). Read from source,
+not run.
 
-`parse_vevents` (`crates/caldav/src/ical.rs`) skips VTIMEZONE, and TZIDs
-resolve through the tzdb only (`recurrence_dates::zone_for`). A custom zone a
-resource defines itself (`TZID:Office`, an Outlook "customized time zone")
-drops its RDATE/EXDATE values, which blocks a recurrence replacement. Worse, a
-resource whose VTIMEZONE redefines a known name (`TZID:Europe/Oslo` with a
-fixed `+0100`) resolves through the tzdb's rules, so the projection silently
-names a different instant and is NOT marked dropped. A fix builds a jiff
-`TimeZone` from the observances (a POSIX TZ string covers a single
-STANDARD/DAYLIGHT pair with yearly BYMONTH/BYDAY rules) and prefers it over
-the tzdb, with DTSTART resolution on the same path. Since T-calzone the
-projection also attaches these tzdb instants to every TZID wall clock
-(`EventTime::resolved_instant`), so a cross-provider copy carries the tzdb
-instant. The writer computes a second-pass DURATION from the tzdb instant of
-the written DTSTART. `check_written_bounds` in `ical.rs` already uses the
-written body's VTIMEZONE for bound ordering when it can evaluate the definition,
-and refuses a newly written second-pass DURATION if it lands at a different
-instant under that definition. The range guard (`select_range_resource` in
-`crates/caldav/src/account.rs`) still ignores the attached tzdb instants. It
-could use resource-defined instants once read projection resolves them.
-Separately, bifrost-jmap
-adds a duration's days to the written start wall clock while the shared
-`zoned_end` counts from the resolved start, so the two differ for a start
-written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.
+bifrost-jmap adds a duration's days to the written start wall clock while the
+shared `zoned_end` counts from the resolved start, so the two differ for a
+start written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.
 
 ## BUG-731 - A DAV MOVE answered 207 Multi-Status with an unreadable body is taken as a committed move
 
