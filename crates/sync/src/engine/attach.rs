@@ -525,6 +525,29 @@ impl SyncEngine {
         // handed to a parked restart once the slot exists (see `blocked`
         // below). Any other read failure, an unloadable ledger included, is
         // the account's and still fails the attach.
+        //
+        // The schema verdict comes first, from the raw rows, before any
+        // classified read: that read settles an owed change purge before it
+        // reads, and the op-ordered retirement it replays deletes the row
+        // asynchronously, so a condemned unreadable row (the only evidence,
+        // say, on an account whose other folders hold no change row yet) was
+        // deleted unclassified and the clear never ran. The writer serves the
+        // raw pass before it loads its ledger, so nothing has been submitted
+        // that could delete a row yet. A row that cannot be fetched fails the
+        // attach like any failed preflight read; the verdict on every
+        // surviving discovered row is the guarantee. Runtime classified reads
+        // still purge a condemned row unread: account-wide schema detection is
+        // this preflight's, and a runtime reader meets an unreadable row it
+        // is handed as a decode failure.
+        if writer.inspect_change_rows(scopes.clone()).await? {
+            tracing::warn!(
+                target: "bifrost.sync.attach",
+                account = ?account_id,
+                "an unreadable durable cursor; clearing every durable row of the account \
+                 and establishing every scope fresh"
+            );
+            writer.reset_account_for_schema_recovery().await?;
+        }
         let mut stored = HashMap::new();
         let mut unreadable = false;
         let mut blocked = HashMap::new();
@@ -576,37 +599,10 @@ impl SyncEngine {
                 Err(ChangeRead::Failed(error)) => return Err(error),
             }
         }
-        // A refused classified read hands out no row, but the row behind it
-        // is evidence all the same: inspected for its schema verdict only, so
-        // one unreadable row on a held-back folder still clears the account
-        // before any sibling establishes over completion markers the clear
-        // exists to remove. A failed inspection fails the attach like any
-        // failed preflight read; a row the refused read's own settlement
-        // already purged is gone, as on every other scope.
-        if !unreadable {
-            for scope in blocked.keys().chain(deferred.keys()) {
-                match writer.inspect_change_row(scope.clone()).await {
-                    Ok(row) => {
-                        if row.as_ref().is_some_and(|cursor| {
-                            crate::engine_errors::classify_envelope(
-                                cursor,
-                                crate::engine_errors::CursorOrigin::Stored,
-                                bifrost_types::AccountOperation::EstablishCursor,
-                                scope,
-                            )
-                            .is_err()
-                        }) {
-                            unreadable = true;
-                        }
-                    }
-                    Err(Error::SchemaIncompatible) => unreadable = true,
-                    Err(error) => return Err(error),
-                }
-                if unreadable {
-                    break;
-                }
-            }
-        }
+        // A refused classified read hands out no row; the raw pass above
+        // already judged the row behind it. A row the classified pass finds
+        // unreadable after a clean raw pass (a row that changed under it)
+        // still takes the clear below.
         if unreadable {
             tracing::warn!(
                 target: "bifrost.sync.attach",
@@ -1854,6 +1850,17 @@ async fn walk_deferred_item(
                         }
                         return Step::Finished;
                     }
+                    Reread::Pending => {
+                        drop(owner_guard);
+                        return requeue(
+                            inventory,
+                            tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
+                            parked_generation,
+                            provenance,
+                            failures,
+                            true,
+                        );
+                    }
                     Reread::Failed => {
                         drop(owner_guard);
                         return requeue(
@@ -2085,6 +2092,19 @@ async fn walk_deferred_item(
                     reread,
                 )
             }
+            // The walk's lineage begin found the item's lane read stale (a
+            // lane retirement pending, registered or settled since it): no
+            // verdict about the row and no lost ownership, so the item waits
+            // out the retirement and reads the lane again under its owner. A
+            // moved fence was answered as `Invalidated` above.
+            Ok(crate::multiplexer::FusionOutcome::Deferred) => requeue(
+                inventory,
+                tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
+                parked_generation,
+                provenance,
+                failures,
+                true,
+            ),
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
             // scope is absent and its lifecycle epoch has not moved since attach.
@@ -2227,6 +2247,11 @@ enum Reread {
     Listener,
     /// The row is condemned and unpurged: the scope needs a restart.
     Invalidated,
+    /// A lane retirement still awaiting its store confirmation refused the
+    /// read: the writer finishes it on its own, so wait it out and read again.
+    /// A restart requested over it carried no fence and could condemn the
+    /// scope again for a retirement already in flight.
+    Pending,
     /// The read failed; try again later.
     Failed,
 }
@@ -2245,7 +2270,12 @@ async fn reread_deferred(
         .await
     {
         Ok(lane) => lane,
-        // A condemned row whose purge is refused: a restart owns the scope.
+        // A retirement in flight: nothing to condemn again. (An owed restart
+        // of this item's own is caught by the walk loop's `owes_purge` check
+        // once the read succeeds.)
+        Err(ChangeRead::PurgeBlocked(Error::LaneRetirementPending, _)) => return Reread::Pending,
+        // A condemned row whose purge the store refuses: a restart owns the
+        // scope.
         Err(ChangeRead::PurgeBlocked(..)) => return Reread::Invalidated,
         // Only an unsettled backfill retirement refused the read: the row is
         // not condemned, so retry the walk later rather than restart it.

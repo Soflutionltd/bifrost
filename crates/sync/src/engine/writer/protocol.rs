@@ -395,14 +395,19 @@ pub(crate) enum WriterRequest {
         receipts: Vec<crate::cursor::AckToken>,
         done: oneshot::Sender<Result<super::adopt::SavedClassification, Error>>,
     },
-    /// Read `scope`'s stored change row for its schema verdict only: no lane
-    /// admission, no purge settled, and the answer is never a position,
-    /// lineage input or receipt ancestor. Attach preflight uses it on a scope
-    /// whose classified read was refused, so an unreadable row there still
-    /// triggers the account-wide clear before any sibling establishes.
-    InspectChangeRow {
-        scope: CursorScope,
-        done: oneshot::Sender<Result<Option<ChangeCursor>, Error>>,
+    /// Read every listed scope's stored change row for its schema verdict
+    /// only, answering whether any is unreadable: no lane admission, no purge
+    /// settled, no ledger loaded, and nothing read is ever a position, lineage
+    /// input or receipt ancestor (a provisional row included: its birth mark
+    /// still decides whether it is resumed). Dispatched ahead of the ledger
+    /// load, so it is the first thing a fresh writer does: with no ledger
+    /// there are no owed retirements, no timed retry armed and no
+    /// invalidation submitted, so every row the attachment claim left is seen
+    /// before anything can delete it. Attach preflight's first step; see
+    /// `Writer::inspect_change_rows`.
+    InspectChangeRows {
+        scopes: Vec<CursorScope>,
+        done: oneshot::Sender<Result<bool, Error>>,
     },
     /// Persist an established live cursor without making a coverage claim.
     PersistEstablished {
@@ -569,7 +574,8 @@ pub(crate) enum WriterRequest {
 ///
 /// `reread` marks a refusal of the caller's AUTHORITY rather than of its
 /// ownership: a lane retirement pending at admission or registered while the
-/// begin ran, an owed retirement or purge the begin settled itself, or the
+/// begin ran, an owed retirement or purge the begin settled itself (or found
+/// still awaiting its store confirmation), or the
 /// store refusing the generations or row identity the caller classified. The
 /// caller still owns the scope and its classified read is merely stale: a
 /// fresh read decides again. Without the mark these answered a plain error or
@@ -711,9 +717,9 @@ impl std::fmt::Debug for WriterRequest {
                 .field("scope", scope)
                 .field("receipts", &receipts.len())
                 .finish(),
-            Self::InspectChangeRow { scope, .. } => f
-                .debug_struct("InspectChangeRow")
-                .field("scope", scope)
+            Self::InspectChangeRows { scopes, .. } => f
+                .debug_struct("InspectChangeRows")
+                .field("scopes", &scopes.len())
                 .finish(),
             Self::IssueBackfillPermit { scope, .. } => f
                 .debug_struct("IssueBackfillPermit")
@@ -807,7 +813,7 @@ impl WriterRequest {
             WriterRequest::ClassifySaved { done, .. } => {
                 let _ = done.send(Err(error));
             }
-            WriterRequest::InspectChangeRow { done, .. } => {
+            WriterRequest::InspectChangeRows { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::BeginLineage { done, .. } => {

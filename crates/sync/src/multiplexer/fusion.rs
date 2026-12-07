@@ -52,6 +52,13 @@ pub(crate) enum FusionOutcome {
     /// between the fence raise and the walk's next comparison did go out; it
     /// makes nothing durable.) The engine broadcasts a scoped warning.
     Invalidated,
+    /// The walk's lineage begin refused its classified read as stale
+    /// (`BeginFailure::reread`) before anything was published: a lane
+    /// retirement is pending, registered or was settled since that read. The
+    /// walk still owns the scope (a lineage the begin committed moved the fence
+    /// to the one [`InventoryFusion::adopted_fence`] answers) and nothing about
+    /// the row is condemned: the owner parks a retry that reads the lane again.
+    Deferred,
     /// Inventory completed without yielding a cursor; the engine emits
     /// a Warning.
     NoCursor,
@@ -291,6 +298,18 @@ impl InventoryFusion {
                     Err(failure) => {
                         if let Some(minted) = failure.minted {
                             self.adopt(minted, None);
+                        }
+                        // A refusal of the classified read's authority (a lane
+                        // retirement pending, registered or settled since it),
+                        // not of the walk's ownership: nothing is published
+                        // yet, and the owner parks a retry that reads the lane
+                        // again. Read as a lost walk it condemned the row (the
+                        // deferred worker restarted the scope) or left a
+                        // scoped repair with nothing parked; an enterprise
+                        // user expects a folder whose history is being rebuilt
+                        // to resume shortly, not to re-download.
+                        if failure.reread {
+                            return Ok(Err(FusionOutcome::Deferred));
                         }
                         match failure.error {
                             Error::Superseded => {

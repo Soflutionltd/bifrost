@@ -582,7 +582,42 @@ impl Writer {
         }
     }
 
+    /// The schema verdict over the listed scopes' stored change rows (see
+    /// `WriterRequest::InspectChangeRows`). A row the store cannot decode, or
+    /// whose envelope fails classification, is unreadable; any other read
+    /// failure is the answer, as a failed preflight read is.
+    async fn inspect_change_rows(&self, scopes: &[CursorScope]) -> Result<bool, Error> {
+        for scope in scopes {
+            match self.store.read_change_lane(&self.account_id, scope).await {
+                Ok(lane) => {
+                    if lane.checkpoint.as_ref().is_some_and(|cursor| {
+                        crate::engine_errors::classify_envelope(
+                            cursor,
+                            crate::engine_errors::CursorOrigin::Stored,
+                            bifrost_types::AccountOperation::EstablishCursor,
+                            scope,
+                        )
+                        .is_err()
+                    }) {
+                        return Ok(true);
+                    }
+                }
+                Err(Error::SchemaIncompatible) => return Ok(true),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
     async fn dispatch(&mut self, request: WriterRequest) {
+        // Ahead of the ledger load, deliberately: see the request.
+        let request = match request {
+            WriterRequest::InspectChangeRows { scopes, done } => {
+                let _ = done.send(self.inspect_change_rows(&scopes).await);
+                return;
+            }
+            request => request,
+        };
         if self.ledger.is_none() {
             // A deletion or restart still owes a purge when the ledger
             // cannot load. Its intent follows the first successful load.
@@ -810,9 +845,8 @@ impl Writer {
             } => {
                 let _ = done.send(self.classify_saved(&scope, receipts).await);
             }
-            WriterRequest::InspectChangeRow { scope, done } => {
-                let read = self.store.read_change_lane(&self.account_id, &scope).await;
-                let _ = done.send(read.map(|lane| lane.checkpoint));
+            WriterRequest::InspectChangeRows { scopes, done } => {
+                let _ = done.send(self.inspect_change_rows(&scopes).await);
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;

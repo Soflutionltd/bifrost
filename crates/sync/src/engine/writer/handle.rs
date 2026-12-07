@@ -637,13 +637,14 @@ impl WriterHandle {
         .await?
     }
 
-    /// Read a stored change row for its schema verdict only; see
-    /// `WriterRequest::InspectChangeRow`. Attach preflight only.
-    pub(crate) async fn inspect_change_row(
+    /// Whether any listed scope's stored change row is unreadable, read for
+    /// the schema verdict only; see `WriterRequest::InspectChangeRows`.
+    /// Attach preflight only, before any other request.
+    pub(crate) async fn inspect_change_rows(
         &self,
-        scope: CursorScope,
-    ) -> Result<Option<ChangeCursor>, Error> {
-        self.request(|done| WriterRequest::InspectChangeRow { scope, done })
+        scopes: Vec<CursorScope>,
+    ) -> Result<bool, Error> {
+        self.request(|done| WriterRequest::InspectChangeRows { scopes, done })
             .await?
     }
 

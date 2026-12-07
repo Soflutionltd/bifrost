@@ -554,7 +554,7 @@ pub(in crate::engine) async fn run_establish(
                 {
                     ReadyLineage::Adopted => {}
                     ReadyLineage::Deferred => {
-                        *purge = PurgeEvidence::Deferred { reset: false };
+                        *purge = purge.deferred();
                         return Err(Error::LaneRetirementPending);
                     }
                     ReadyLineage::Condemned => {
@@ -714,6 +714,17 @@ pub(in crate::engine) async fn run_establish(
                 deferred: false,
             }),
             crate::multiplexer::FusionOutcome::Invalidated => Err(Error::Superseded),
+            // The walk's lineage begin found the classified read stale: park
+            // a retry that reads again, as for a `Ready` cursor's bootstrap
+            // begin. Only while this establishment still owns the fence it
+            // adopted; a moved fence is another owner's, and outranks it.
+            crate::multiplexer::FusionOutcome::Deferred => {
+                if coverage.scope_fence(&scope) != *walk_fence {
+                    return Err(Error::Superseded);
+                }
+                *purge = purge.deferred();
+                Err(Error::LaneRetirementPending)
+            }
             // Lost delivery is unfinished establishment, not successful NoCursor.
             // Keep it in the owner's bounded retry policy.
             crate::multiplexer::FusionOutcome::Undelivered => Err(Error::InventoryUndelivered),
@@ -783,6 +794,14 @@ impl PurgeEvidence {
             Self::Committed
         } else {
             Self::Failed(op)
+        }
+    }
+
+    /// A stale-authority deferral after whatever this call already did: a
+    /// restart reset it committed first is served all the same.
+    fn deferred(self) -> Self {
+        Self::Deferred {
+            reset: matches!(self, Self::Committed | Self::Deferred { reset: true }),
         }
     }
 }

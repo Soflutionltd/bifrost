@@ -93,12 +93,11 @@ impl Writer {
                     lane,
                 )
                 .await;
-                // Settled: the caller's read predates it and rereads. A
-                // failed settle keeps its own error and the owed mark.
-                let _ = done.send(Err(match settled {
-                    Ok(()) => BeginFailure::stale(Error::Superseded, None),
-                    Err(error) => error.into(),
-                }));
+                // Settled: the caller's read predates it and rereads. An op
+                // still awaiting confirmation is the same stale authority (the
+                // writer finishes it on its own), so it rereads too. A failed
+                // settle keeps its own error and the owed mark.
+                let _ = done.send(Err(stale_settle(settled)));
                 return;
             }
         }
@@ -124,10 +123,7 @@ impl Writer {
                     PurgeLane::Change,
                 )
                 .await;
-                let _ = done.send(Err(match settled {
-                    Ok(()) => BeginFailure::stale(Error::Superseded, None),
-                    Err(error) => error.into(),
-                }));
+                let _ = done.send(Err(stale_settle(settled)));
                 return;
             }
         }
@@ -252,5 +248,19 @@ impl Writer {
                 }));
             }
         }
+    }
+}
+
+/// A begin's own settle of an owed purge or retirement, as its refusal: a
+/// settled one, or an op-ordered one still awaiting confirmation
+/// (`LaneRetirementPending`), leaves the caller's read stale; any other
+/// failure is the store's.
+fn stale_settle(settled: Result<(), Error>) -> BeginFailure {
+    match settled {
+        Ok(()) => BeginFailure::stale(Error::Superseded, None),
+        Err(Error::LaneRetirementPending) => {
+            BeginFailure::stale(Error::LaneRetirementPending, None)
+        }
+        Err(error) => error.into(),
     }
 }

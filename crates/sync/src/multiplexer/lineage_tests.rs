@@ -345,9 +345,17 @@ async fn ckpt_fusion_deleting_begin_compares_both_classified_lanes() {
             .run_stream(scope(), empty_walk(H, b"H1"))
             .await
             .expect("walk");
+        // The store's refusal of the classified generations, under the fence
+        // the begin minted, is a stale read: the walk still owns the scope and
+        // its owner reads the lane again, rather than losing the walk.
         assert!(
-            matches!(outcome, FusionOutcome::Invalidated),
+            matches!(outcome, FusionOutcome::Deferred),
             "{lane:?}: {outcome:?}"
+        );
+        assert_eq!(
+            fusion.adopted_fence(),
+            Some(h.coverage.scope_fence(&scope())),
+            "{lane:?}: the owner keeps the fence its begin minted"
         );
         assert_eq!(h.lineage().await, Some(original));
         assert!(h.drain().iter().all(|event| event.ack_token().is_none()));

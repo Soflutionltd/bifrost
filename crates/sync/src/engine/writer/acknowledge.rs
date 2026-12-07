@@ -3,6 +3,72 @@
 use super::*;
 
 impl Writer {
+    /// A change receipt another attachment minted (a consumer's saved token
+    /// handed to attach, or one replayed across a detach). Such a receipt
+    /// writes no position (see `persist_ack_request`); only its debt lands.
+    fn foreign_change_receipt(&self, req: &AckRequest) -> bool {
+        matches!(req.checkpoint, Checkpoint::Change(_))
+            && !self.coverage.minted_here(&req.publication)
+    }
+
+    /// Acknowledge a foreign change receipt while its change lane awaits a
+    /// retirement: import its debt and withhold its position, as the
+    /// ordinary path does for every foreign change receipt.
+    ///
+    /// The retirement gate fences positions, not debt: a lane invalidation
+    /// leaves the ledger as it is, and a foreign receipt's debt is imported
+    /// across reset and discard fences on the ordinary path too. Refusing it
+    /// here as a store failure failed the whole attach over one folder whose
+    /// history was being retired, and a live acknowledgement lost the only
+    /// record of an object a departed attachment could not fetch; an
+    /// enterprise user expects the mailbox to open and that message to
+    /// arrive. Nothing here reads the gated row or claims coverage: the
+    /// receipt's own reports are replayed with no proof, which is what every
+    /// foreign arm of the claim lookup imports. A retired lineage is refused
+    /// first, as on the ordinary path, since its debt names objects of
+    /// another identity epoch.
+    async fn ack_foreign_debt(&mut self, req: AckRequest) {
+        let refusal = match self
+            .lineage_mismatch(&req.scope, req.publication.1.lineage)
+            .await
+        {
+            Some(Error::Superseded) => Some(Error::AckRejected(AckRejection::RetiredLineage)),
+            Some(error) => Some(Error::AckStore(Box::new(error))),
+            None => None,
+        };
+        let answer = match refusal {
+            Some(error) => Err(error),
+            None => {
+                let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+                let now = jiff::Timestamp::now().as_second();
+                for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
+                    self.store.accrue(ledger).replay_ack_debt(report, now);
+                }
+                self.coverage
+                    .raise_generation_floor(ledger.latest_generation());
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?self.account_id,
+                    scope = ?req.scope,
+                    "a prior attachment's change receipt reached a lane awaiting its \
+                     retirement; its debt is kept and its position withheld"
+                );
+                persist_ledger_only(&self.account_id, &self.store, ledger)
+                    .await
+                    .map(|()| AckOutcome::Withheld(CompletionRefusal::Unvouchable))
+                    .map_err(|error| Error::AckStore(Box::new(error)))
+            }
+        };
+        // Retired as the ordinary path retires a withheld or failed one; a
+        // rejection retires nothing.
+        if !matches!(answer, Err(Error::AckRejected(_))) {
+            self.control.retire_publication(req.publication);
+        }
+        if let Some(done) = req.complete {
+            let _ = done.send(answer);
+        }
+    }
+
     pub(super) async fn ack(&mut self, req: AckRequest) {
         // The request is checked against itself first: scope, envelope, and
         // whether the receipt names exactly this checkpoint of this account.
@@ -34,6 +100,10 @@ impl Writer {
         };
         let admission = match retirements.admit(&req.scope, &[lane]) {
             Ok(admission) => admission,
+            Err(Error::LaneRetirementPending) if self.foreign_change_receipt(&req) => {
+                self.ack_foreign_debt(req).await;
+                return;
+            }
             Err(error) => {
                 self.control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
@@ -55,6 +125,10 @@ impl Writer {
             )
             .await
         {
+            if matches!(error, Error::LaneRetirementPending) && self.foreign_change_receipt(&req) {
+                self.ack_foreign_debt(req).await;
+                return;
+            }
             self.control.retire_publication(req.publication);
             if let Some(done) = req.complete {
                 let _ = done.send(Err(Error::AckStore(Box::new(error))));

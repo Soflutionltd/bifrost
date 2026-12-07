@@ -3380,6 +3380,51 @@ async fn an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_at
     engine.detach(&id).await.expect("detach");
 }
 
+/// An unreadable row condemned by an owed change-lane purge still triggers the
+/// account-wide clear at attach: preflight judges the raw row before the
+/// classified read settles the purge. Bites: judged only by the classified
+/// read, the settle deletes the row unclassified and no clear runs.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_condemned_row_still_clears_the_account_at_attach() {
+    use crate::cursor::CheckpointStore;
+    let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let id = AccountId("repair".into());
+    let fence = store.claim_attachment(&id).await.expect("seed ownership");
+    let mut invalid = common::cursor_for(&SCOPE, b"legacy-page");
+    invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    store
+        .put_change_cursor(&id, fence, invalid)
+        .await
+        .expect("seed unreadable row");
+    let mut ledger = store.get_ledger(&id).await.expect("ledger");
+    ledger.owe_purge(&SCOPE, crate::cursor::PurgeLane::Change);
+    store
+        .put_ledger(&id, fence, ledger)
+        .await
+        .expect("seed mark");
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<crate::cursor::DynCheckpointStore>)
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(
+                common::StubAccount::new(vec![SCOPE]),
+            )])),
+        )
+        .await
+        .expect("attach");
+    let ledger = store.get_ledger(&id).await.expect("ledger");
+    assert!(
+        ledger
+            .rebaseline_demands()
+            .iter()
+            .any(|demand| demand.target == crate::RebaselineTarget::Account),
+        "the unreadable condemned row cleared the account"
+    );
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A folder the first account never discovered, whose durable change-lane
 /// purge mark the store refuses to settle, does not fail a reattach that
 /// discovers it: the replacement cuts over with its sibling, the folder is

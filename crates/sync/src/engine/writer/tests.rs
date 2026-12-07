@@ -3982,6 +3982,62 @@ async fn a_fenced_prior_attachment_receipt_still_imports_its_debt() {
     );
 }
 
+/// A prior attachment's change receipt acknowledged while its change lane
+/// awaits a retirement imports its debt and is answered `Withheld`, not
+/// refused as a store failure: the gate fences positions, and this receipt
+/// writes none. Refused, a saved token handed to attach failed the whole
+/// attach. Bites: without the foreign-receipt path the ack answers
+/// `AckStore(LaneRetirementPending)` and the debt never lands.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_change_receipt_keeps_its_debt_under_a_pending_retirement() {
+    use crate::cursor::LedgerEntry;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    store
+        .stall_invalidations
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_fence, control, writer, task) = retirement_writer(&store, &account).await;
+    control
+        .retire_at_ingress(std::slice::from_ref(&scope), &[PurgeLane::Change])
+        .await
+        .expect("registered");
+
+    let prior = PendingCoverage::new();
+    let receipt = prior.register(
+        Checkpoint::Change(change_cursor(b"before-retirement")),
+        crate::cursor::CoverageClaim::new(
+            bifrost_types::InventoryCoverageReport::degraded(
+                bifrost_types::CoverageDomain::full(scope.clone()),
+                vec![unrepresentable("lost")],
+            ),
+            crate::cursor::WalkGeneration::for_test(1),
+        ),
+    );
+    assert_eq!(
+        writer.ack(receipt).await.expect("answered, not refused"),
+        AckOutcome::Withheld(CompletionRefusal::Unvouchable)
+    );
+    let lost = bifrost_types::ObligationKey(b"lost".to_vec());
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("read")
+            .entry(&lost)
+            .is_some_and(LedgerEntry::is_open),
+        "the receipt's debt is persisted"
+    );
+    // The lane was gated throughout: its stalled invalidation never confirms.
+    assert!(matches!(
+        writer.read_change_lane(scope).await,
+        Err(Error::LaneRetirementPending)
+    ));
+    drop(writer);
+    task.abort();
+}
+
 async fn commit_reattach(tx: &mpsc::Sender<WriterRequest>, attempt: u64, admit: bool) {
     let admitted = if admit {
         HashSet::from([email_scope()])
