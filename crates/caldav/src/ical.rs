@@ -485,7 +485,7 @@ pub(crate) fn patch_to_ical(
     // test `events_from_ical` applies when it mints an override's id - so one
     // nested inside a VALARM or a skipped component is not an override here
     // either.
-    if patch.recurrence.is_some() && blocks.iter().any(is_override_block) {
+    if patch.recurrence_write().is_some() && blocks.iter().any(is_override_block) {
         return Err(PatchError::RecurrenceOverride);
     }
     // The VEVENT `event_from_ical` projected, by the same selection: the event
@@ -532,7 +532,7 @@ pub(crate) fn patch_to_ical(
     // than written. This guards the body the writer inspected, and both write
     // paths replace only that body: in place under its validator, and after a
     // MOVE only when the destination still reads byte-identical to it.
-    if patch.recurrence.is_some()
+    if patch.recurrence_write().is_some()
         && (master
             .props
             .iter()
@@ -641,7 +641,7 @@ pub(crate) fn patch_to_ical(
         }
         replace_names.push("CLASS");
     }
-    if patch.recurrence.is_some() {
+    if patch.recurrence_write().is_some() {
         // The recurrence lines are written on the clock of the `DTSTART` the
         // body will carry. A patch that does not rewrite it keeps the stored
         // line, so its clock is the stored start's: a legacy
@@ -712,7 +712,7 @@ pub(crate) fn patch_to_ical(
     // it is proven not to matter: refused, so the caller restates it. An
     // all-day patch that flips the mode rewrites `DTSTART` too (see above), so
     // it is checked the same way.
-    if start_written && patch.recurrence.is_none() {
+    if start_written && patch.recurrence_write().is_none() {
         let keys = series_clock(&merged.start, &zones);
         let wire = wire_clock(&merged.start, &zones);
         // A start rewritten on the stored start's own clock at the same
@@ -1030,7 +1030,7 @@ fn master_unmoved(before: &[VeventBlock], after: &[VeventBlock], zones: &vtimezo
 /// series moved to 10:00Z under `UNTIL=...T090000Z` silently loses its last
 /// meeting.
 fn keeps_rule_until(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
-    patch.recurrence.is_none()
+    patch.recurrence_write().is_none()
         && blocks
             .iter()
             .filter(|block| !is_override_block(block))
@@ -1099,7 +1099,7 @@ fn canonical_label(time: EventTime) -> EventTime {
 /// no recurrence replacement for.
 fn keeps_recurrence_values(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
     blocks.iter().any(is_override_block)
-        || (patch.recurrence.is_none()
+        || (patch.recurrence_write().is_none()
             && blocks
                 .iter()
                 .filter(|block| !is_override_block(block))
@@ -1152,9 +1152,9 @@ pub(crate) fn patch_event(current: &CalendarEvent, patch: &EventPatch) -> EventC
             .clone()
             .unwrap_or_else(|| current.attendees.clone()),
         recurrence: patch
-            .recurrence
-            .clone()
-            .unwrap_or_else(|| current.recurrence.clone()),
+            .recurrence_write()
+            .unwrap_or(&current.recurrence)
+            .clone(),
     }
 }
 
@@ -3216,6 +3216,7 @@ fn physical_lines(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bifrost_types::RecurrenceEdit;
 
     /// Test shim: the production writer refuses unwritable values; the older
     /// tests feed writable ones and read the body. The refusal tests call
@@ -3893,7 +3894,7 @@ mod tests {
                 )),
                 // A move over kept RDATE values is refused unless the
                 // recurrence is restated with it.
-                recurrence: Some(stored.recurrence.clone()),
+                recurrence: Some(RecurrenceEdit::Set(stored.recurrence.clone())),
                 ..EventPatch::default()
             },
         )
@@ -4079,10 +4080,10 @@ mod tests {
             body,
         );
         let patch = EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=DAILY".to_string()),
                 ..current.recurrence.clone()
-            }),
+            })),
             ..EventPatch::default()
         };
         assert_eq!(
@@ -4118,10 +4119,10 @@ mod tests {
         let replaced = patch_to_ical(
             &current,
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=WEEKLY".to_string()),
                     ..current.recurrence.clone()
-                }),
+                })),
                 ..EventPatch::default()
             },
         );
@@ -4160,10 +4161,10 @@ mod tests {
             patch_to_ical(
                 &current,
                 &EventPatch {
-                    recurrence: Some(EventRecurrence {
+                    recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                         rrule: Some("FREQ=WEEKLY".to_string()),
                         ..current.recurrence.clone()
-                    }),
+                    })),
                     ..EventPatch::default()
                 },
             )
@@ -4758,19 +4759,19 @@ mod tests {
         // A recurrence replacement in the same patch rewrites the lines on
         // the new clock, so it passes, on the same clock as on another.
         let restated = EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=WEEKLY".to_string()),
                 ..EventRecurrence::default()
-            }),
+            })),
             ..utc.clone()
         };
         assert!(patch_to_ical(&excluded, &restated).is_ok());
         assert!(patch_to_ical(&until, &restated).is_ok());
         let rewritten = EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=WEEKLY".to_string()),
                 ..EventRecurrence::default()
-            }),
+            })),
             ..onto("America/New_York")
         };
         assert!(patch_to_ical(&excluded, &rewritten).is_ok());
@@ -4823,7 +4824,7 @@ mod tests {
         assert!(patch_to_ical(&stored, &moved(nine)).is_ok());
         // Restating the rule in the same patch is the way through.
         let restated = EventPatch {
-            recurrence: Some(rule("FREQ=WEEKLY;BYDAY=SU")),
+            recurrence: Some(RecurrenceEdit::Set(rule("FREQ=WEEKLY;BYDAY=SU"))),
             ..moved(EventTime::parse("2026-05-31T23:30:00Z", None).unwrap())
         };
         assert!(patch_to_ical(&stored, &restated).is_ok());
@@ -4854,7 +4855,7 @@ mod tests {
         // With the unchanged rule restated beside it, the rule is anchored on
         // the kept Monday line, not the echo's Sunday spelling.
         let restated_echo = EventPatch {
-            recurrence: Some(rule("FREQ=WEEKLY;BYDAY=MO")),
+            recurrence: Some(RecurrenceEdit::Set(rule("FREQ=WEEKLY;BYDAY=MO"))),
             ..moved(EventTime::parse("2026-05-31T23:30:00Z", None).unwrap())
         };
         let body = patch_to_ical(&legacy, &restated_echo).expect("the rule is unchanged");
@@ -4888,11 +4889,11 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u3\r\nDTSTART:20260601T003000+0100\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
         let patch = EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=WEEKLY;BYDAY=MO;COUNT=4".to_string()),
                 exdate: vec![key("2026-06-08T00:30:00")],
                 ..EventRecurrence::default()
-            }),
+            })),
             ..EventPatch::default()
         };
         let body = patch_to_ical(&legacy, &patch).expect("the rule expands on the kept clock");
@@ -5631,13 +5632,13 @@ mod tests {
         let body = patch_to_ical(
             &current,
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
                     incomplete: false,
-                }),
+                })),
                 ..EventPatch::default()
             },
         )
@@ -5662,13 +5663,13 @@ mod tests {
         let error = patch_to_ical(
             &current,
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
                     incomplete: false,
-                }),
+                })),
                 ..EventPatch::default()
             },
         )
@@ -5706,13 +5707,13 @@ mod tests {
         let error = patch_to_ical(
             &current,
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
                     incomplete: false,
-                }),
+                })),
                 ..EventPatch::default()
             },
         )
@@ -5803,12 +5804,23 @@ mod tests {
         assert!(!patched.contains("SUMMARY:Alone"));
 
         let recurrence = EventPatch {
-            recurrence: Some(EventRecurrence::default()),
+            recurrence: Some(RecurrenceEdit::Clear),
             ..EventPatch::default()
         };
         assert_eq!(
             patch_to_ical(&current, &recurrence),
             Err(PatchError::RecurrenceOverride)
+        );
+        // The override's own recurrence copied back with a title edit writes
+        // no schedule, so it splices like the title alone.
+        let copied = EventPatch {
+            title: Some(Some("Edited".to_string())),
+            recurrence: Some(RecurrenceEdit::Set(current.recurrence.clone())),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            patch_to_ical(&current, &copied),
+            patch_to_ical(&current, &title_patch("Edited"))
         );
     }
 
@@ -6223,13 +6235,13 @@ mod tests {
         let body = patch_to_ical(
             &current,
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
                     rdate: Vec::new(),
                     exdate: Vec::new(),
                     recurrence_id: None,
                     incomplete: false,
-                }),
+                })),
                 ..EventPatch::default()
             },
         )
@@ -6605,10 +6617,10 @@ mod tests {
     fn patch_refuses_line_breaks_in_unescapable_values() {
         let current = patch_target();
         let recurrence = EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some(INJECTION.to_string()),
                 ..EventRecurrence::default()
-            }),
+            })),
             ..EventPatch::default()
         };
         let Err(PatchError::Write(error)) = patch_to_ical(&current, &recurrence) else {

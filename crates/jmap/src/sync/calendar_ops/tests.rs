@@ -10,7 +10,8 @@ use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarEvent, CalendarId,
     CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer,
     EventPatch, EventRange, EventRecurrence, EventSearchRequest, EventStatus, EventTime,
-    EventVisibility, Page, ProtocolKind, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    EventVisibility, Page, ProtocolKind, RecurrenceEdit, ReminderRelativeTo, ReminderTrigger,
+    RsvpStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -1089,7 +1090,7 @@ fn rekey_gate(
         start: Some(start.clone()),
         // An empty end keeps the stored duration (the time patch rule).
         end: Some(EventTime::from_observed(String::new(), None)),
-        recurrence: supplied.cloned(),
+        recurrence: supplied.cloned().map(RecurrenceEdit::Set),
         ..EventPatch::default()
     };
     let encoded =
@@ -1097,7 +1098,7 @@ fn rekey_gate(
     refuse_rekeyed_overrides(
         &encoded,
         patch.start.as_ref(),
-        patch.recurrence.as_ref(),
+        patch.recurrence_write(),
         stored,
         op,
     )?;
@@ -2392,10 +2393,10 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
     // A patch that touches nothing but the RRULE cannot supply the start
     // timezone or the all-day flag, so `update` must read them back.
     let recurrence_only = EventPatch {
-        recurrence: Some(EventRecurrence {
+        recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
             rrule: Some("FREQ=DAILY;UNTIL=20260601T070000Z".to_string()),
             ..EventRecurrence::default()
-        }),
+        })),
         ..EventPatch::default()
     };
     assert!(event_patch_needs_context(&recurrence_only));
@@ -2405,7 +2406,7 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
     // an early door, not the only thing standing between a bad patch and
     // an erased recurrence.)
     let error = validate_shared_recurrence(
-        recurrence_only.recurrence.as_ref().expect("recurrence"),
+        recurrence_only.recurrence_write().expect("recurrence"),
         None,
         false,
         AccountOperation::EventUpdate,
@@ -2418,10 +2419,10 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
 
     // A recurrence patch with no UNTIL needs nothing extra.
     let countable = EventPatch {
-        recurrence: Some(EventRecurrence {
+        recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
             rrule: Some("FREQ=DAILY;COUNT=3".to_string()),
             ..EventRecurrence::default()
-        }),
+        })),
         ..EventPatch::default()
     };
     assert!(!event_patch_needs_context(&countable));
@@ -2439,10 +2440,10 @@ fn recurrence_context_falls_back_to_the_current_event() {
         .expect("event"),
     };
     let patch = EventPatch {
-        recurrence: Some(EventRecurrence {
+        recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
             rrule: Some("FREQ=DAILY;UNTIL=20260601T070000Z".to_string()),
             ..EventRecurrence::default()
-        }),
+        })),
         ..EventPatch::default()
     };
     let context = event_context_from_patch(&patch, Some(&current));
@@ -2851,10 +2852,10 @@ async fn a_recurrence_write_over_an_unreadable_stored_key_is_refused() {
         transport.account(),
         EventId("e1".into()),
         EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=WEEKLY".into()),
                 ..EventRecurrence::default()
-            }),
+            })),
             ..Default::default()
         },
     )
@@ -3066,7 +3067,7 @@ fn a_scoped_walk_projects_its_own_calendar_and_rechecks_membership() {
 fn recurrence_patch_clears_or_writes_recurrence_rules() {
     let clear = patch_with_patch_context(
         &EventPatch {
-            recurrence: Some(EventRecurrence::default()),
+            recurrence: Some(RecurrenceEdit::Clear),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -3078,15 +3079,31 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
         Some(&Value::Null)
     );
 
+    // A recurrence read back with no rule and no dates and copied into a
+    // patch writes no schedule: nothing recurrence-shaped reaches the wire.
+    let copied = patch_with_patch_context(
+        &EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                incomplete: true,
+                ..EventRecurrence::default()
+            })),
+            ..EventPatch::default()
+        },
+        AccountOperation::EventUpdate,
+    )
+    .expect("patch");
+    assert_eq!(copied.properties.get("recurrenceRules"), None);
+    assert_eq!(copied.properties.get("recurrenceOverrides"), None);
+
     let write = patch_with_patch_context(
         &EventPatch {
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
                 rdate: vec![okey("2026-06-03T12:00:00").into()],
                 exdate: vec![okey("2026-06-04T12:00:00")],
                 recurrence_id: None,
                 incomplete: false,
-            }),
+            })),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -3124,7 +3141,7 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
 
     let error = patch_with_patch_context(
         &EventPatch {
-            recurrence: Some(bad_recurrence.clone()),
+            recurrence: Some(RecurrenceEdit::Set(bad_recurrence.clone())),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -3135,10 +3152,10 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
         bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
     ));
 
-    // An explicit no-rule recurrence still clears.
+    // An explicit clear still clears.
     let clear = patch_with_patch_context(
         &EventPatch {
-            recurrence: Some(EventRecurrence::default()),
+            recurrence: Some(RecurrenceEdit::Clear),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,

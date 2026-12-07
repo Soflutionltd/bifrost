@@ -731,6 +731,9 @@ impl Account for CalDavAccount {
         event: EventId,
         patch: EventPatch,
     ) -> AccountFuture<Result<(), AccountError>> {
+        // Before the relocation content test and the splice read it: a copied
+        // recurrence that writes no schedule is no change.
+        let patch = patch.without_recurrence_echo();
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
         Box::pin(async move {

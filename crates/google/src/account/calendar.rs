@@ -274,6 +274,9 @@ pub(crate) fn update(
     event: EventId,
     patch: EventPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
+    // Before the versioned no-field check and the snapshot planning read it:
+    // a copied recurrence that writes no schedule is no change.
+    let patch = patch.without_recurrence_echo();
     Box::pin(async move {
         let expected = patch
             .expected_version
@@ -326,14 +329,14 @@ pub(crate) fn update(
         let recurrence_awaits_clock = google_patch
             .as_ref()
             .is_some_and(|wire| wire.recurrence.is_none())
-            && patch.recurrence.is_some();
+            && patch.recurrence_write().is_some();
         // A recurrence patch replaces Google's whole `recurrence[]` array from
         // the shared projection, and a patch with fewer than both bounds keeps
         // the other bound's stored shape, so each is checked against the
         // server state it writes over and conditioned on exactly the version
         // that passed: see `write_snapshot`. The source is checked before any
         // move, so a refusal leaves nothing committed.
-        let check_recurrence = patch.recurrence.is_some() && google_patch.is_some();
+        let check_recurrence = patch.recurrence_write().is_some() && google_patch.is_some();
         let needs_snapshot = check_recurrence || partial_mode.is_some();
         let mut if_match = expected.clone();
         if needs_snapshot {
@@ -349,7 +352,8 @@ pub(crate) fn update(
                     event_error(error, AccountOperation::EventUpdate, event.0.clone())
                 })?;
             if recurrence_awaits_clock
-                && let (Some(wire), Some(recurrence)) = (google_patch.as_mut(), &patch.recurrence)
+                && let (Some(wire), Some(recurrence)) =
+                    (google_patch.as_mut(), patch.recurrence_write())
             {
                 let stored = current
                     .start
@@ -408,7 +412,7 @@ pub(crate) fn update(
                 // would otherwise go out under keys for the old clock.
                 if recurrence_awaits_clock
                     && let (Some(wire), Some(recurrence)) =
-                        (google_patch.as_mut(), &patch.recurrence)
+                        (google_patch.as_mut(), patch.recurrence_write())
                 {
                     let stored = destination
                         .start
@@ -1593,11 +1597,12 @@ fn google_event_from_patch(
             .as_ref()
             .map(|attendees| google_attendee_vec(attendees, AccountOperation::EventUpdate))
             .transpose()?,
-        // A present recurrence patch always emits the key. An empty
-        // `EventRecurrence` produces an empty array, which is how the
-        // Google API clears an existing RRULE/RDATE/EXDATE; an absent
-        // patch omits the key and leaves the server value untouched.
-        recurrence: match (&patch.recurrence, series_start) {
+        // A recurrence write always emits the key. `RecurrenceEdit::Clear`
+        // reaches here as an empty recurrence and produces an empty array,
+        // which is how the Google API clears an existing RRULE/RDATE/EXDATE;
+        // no write (absent, or a `Set` with no schedule) omits the key and
+        // leaves the server value untouched.
+        recurrence: match (patch.recurrence_write(), series_start) {
             (Some(recurrence), Some(start)) => Some(
                 recurrence_lines(recurrence, start, AccountOperation::EventUpdate)?
                     .unwrap_or_default(),
@@ -2041,7 +2046,7 @@ fn event_patch_has_non_move_fields(patch: &EventPatch) -> bool {
         || patch.availability.is_some()
         || patch.visibility.is_some()
         || patch.attendees.is_some()
-        || patch.recurrence.is_some()
+        || patch.recurrence_write().is_some()
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2320,6 +2325,7 @@ mod tests {
     use reqwest::StatusCode;
 
     use super::*;
+    use bifrost_types::RecurrenceEdit;
 
     /// Caller input Google Calendar cannot express is refused before any
     /// request, as the caller's fault - never `Protocol(MissingField)`, which
@@ -2438,7 +2444,7 @@ mod tests {
             .is_err()
         );
         let patch = EventPatch {
-            recurrence: Some(recurrence),
+            recurrence: Some(RecurrenceEdit::Set(recurrence)),
             ..Default::default()
         };
         assert!(google_event_from_patch(&patch, None).is_err());
@@ -2633,10 +2639,10 @@ mod tests {
                 )
             }),
             calendar_id: calendar.map(|id| CalendarId(id.into())),
-            recurrence: Some(EventRecurrence {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                 rrule: Some("FREQ=DAILY".into()),
                 ..EventRecurrence::default()
-            }),
+            })),
             ..Default::default()
         }
     }
@@ -2713,7 +2719,10 @@ mod tests {
             canned_json(StatusCode::OK, json!({})),
         ]);
         let mut patch = recurrence_patch(None, None);
-        patch.recurrence.as_mut().unwrap().exdate = vec![OccurrenceKey::DateTime(
+        let Some(RecurrenceEdit::Set(recurrence)) = patch.recurrence.as_mut() else {
+            unreachable!("recurrence_patch sets a rule");
+        };
+        recurrence.exdate = vec![OccurrenceKey::DateTime(
             "2026-06-09T09:00:00".parse().unwrap(),
         )];
         update(client, EventId(join_event_id("primary", "e1")), patch)
@@ -2775,7 +2784,10 @@ mod tests {
             canned_json(StatusCode::OK, json!({})),
         ]);
         let mut patch = recurrence_patch(None, Some("other"));
-        patch.recurrence.as_mut().unwrap().exdate = vec![OccurrenceKey::DateTime(
+        let Some(RecurrenceEdit::Set(recurrence)) = patch.recurrence.as_mut() else {
+            unreachable!("recurrence_patch sets a rule");
+        };
+        recurrence.exdate = vec![OccurrenceKey::DateTime(
             "2026-06-09T09:00:00".parse().unwrap(),
         )];
         update(client, EventId(join_event_id("primary", "e1")), patch)
@@ -4699,7 +4711,7 @@ mod tests {
     fn google_event_patch_clears_recurrence_with_empty_array() {
         let patch = google_event_from_patch(
             &EventPatch {
-                recurrence: Some(EventRecurrence::default()),
+                recurrence: Some(RecurrenceEdit::Clear),
                 ..EventPatch::default()
             },
             None,
@@ -4713,6 +4725,38 @@ mod tests {
                 .and_then(serde_json::Value::as_array),
             Some(&Vec::new())
         );
+    }
+
+    /// A recurrence read back with no rule and no dates (a one-off, an
+    /// occurrence, a series whose dates were all unreadable) and copied into a
+    /// title edit writes no schedule: the key is left out, never `[]`.
+    #[test]
+    fn google_event_patch_omits_a_copied_recurrence_with_no_schedule() {
+        for copied in [
+            EventRecurrence::default(),
+            EventRecurrence {
+                recurrence_id: Some(OccurrenceKey::DateTime(
+                    "2026-06-09T09:00:00".parse().unwrap(),
+                )),
+                ..EventRecurrence::default()
+            },
+            EventRecurrence {
+                incomplete: true,
+                ..EventRecurrence::default()
+            },
+        ] {
+            let patch = google_event_from_patch(
+                &EventPatch {
+                    title: Some(Some("Planning".to_string())),
+                    recurrence: Some(RecurrenceEdit::Set(copied.clone())),
+                    ..EventPatch::default()
+                },
+                None,
+            )
+            .expect("patch is expressible");
+            let value = serde_json::to_value(&patch).expect("patch json");
+            assert!(value.get("recurrence").is_none(), "{copied:?}");
+        }
     }
 
     #[test]
@@ -4734,10 +4778,10 @@ mod tests {
     fn google_event_patch_emits_recurrence_lines_when_present() {
         let patch = google_event_from_patch(
             &EventPatch {
-                recurrence: Some(EventRecurrence {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
                     rrule: Some("FREQ=WEEKLY".to_string()),
                     ..EventRecurrence::default()
-                }),
+                })),
                 ..EventPatch::default()
             },
             None,
@@ -4772,7 +4816,7 @@ mod tests {
                 .recurrence
         };
         let patch = EventPatch {
-            recurrence: Some(recurrence.clone()),
+            recurrence: Some(RecurrenceEdit::Set(recurrence.clone())),
             ..EventPatch::default()
         };
         assert_eq!(lines(&patch, None), None);
@@ -4793,7 +4837,7 @@ mod tests {
                 "2026-06-02T10:00:00+01:00".to_string(),
                 None,
             )),
-            recurrence: Some(recurrence),
+            recurrence: Some(RecurrenceEdit::Set(recurrence)),
             ..EventPatch::default()
         };
         assert_eq!(

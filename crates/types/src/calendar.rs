@@ -614,7 +614,9 @@ pub struct EventRecurrence {
     /// an occurrence whose original start has no key on its series' clock, so
     /// `recurrence_id` is absent though the row belongs to a series. The
     /// recurrence data is then partial, and the source (`raw_ical` where the
-    /// provider has one) is authoritative. Ignored on writes.
+    /// provider has one) is authoritative. Ignored on writes: a recurrence
+    /// with no rule and no dates is no edit whatever this says (see
+    /// [`RecurrenceEdit`]).
     pub incomplete: bool,
 }
 
@@ -765,7 +767,80 @@ pub struct EventPatch {
     pub availability: Option<EventAvailability>,
     pub visibility: Option<EventVisibility>,
     pub attendees: Option<Vec<EventAttendee>>,
-    pub recurrence: Option<EventRecurrence>,
+    /// `None` leaves the recurrence alone; see [`RecurrenceEdit`].
+    pub recurrence: Option<RecurrenceEdit>,
+}
+
+/// A patch's recurrence change.
+///
+/// Clearing is its own operation, never an empty value: a recurrence read
+/// back with no rule and no dates is how a one-off, an occurrence, and a
+/// series whose rule the provider could not read (`incomplete`) are all
+/// delivered, and a consumer copying the event it read into a patch while
+/// editing only its title must not turn a meeting series into a one-off.
+/// An Outlook user editing a meeting's title expects its schedule untouched,
+/// neither cleared nor refused, so [`Set`](Self::Set) of such a value is no
+/// edit at all. A `Set` carrying a rule or dates is a schedule write, which a
+/// provider may still refuse (or, for Graph, recognise as an echo of what it
+/// holds); an editor should leave `recurrence` out when the user did not
+/// touch the schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecurrenceEdit {
+    /// Write this recurrence. One with no rule, no RDATE and no EXDATE is no
+    /// edit (see the type docs).
+    Set(EventRecurrence),
+    /// Make the event a one-off. A provider may refuse where removing the
+    /// rule would lose data it holds (edited occurrences, dates it could not
+    /// read).
+    Clear,
+}
+
+/// What every provider writer sees for [`RecurrenceEdit::Clear`]: a
+/// recurrence with nothing in it. Inside a provider an empty recurrence
+/// means "clear", an invariant [`EventPatch::recurrence_write`] establishes.
+static CLEARED_RECURRENCE: EventRecurrence = EventRecurrence {
+    rrule: None,
+    rdate: Vec::new(),
+    exdate: Vec::new(),
+    recurrence_id: None,
+    incomplete: false,
+};
+
+impl EventRecurrence {
+    /// No rule and no dates: what a one-off, an occurrence, or a series whose
+    /// rule could not be read carries.
+    #[must_use]
+    pub fn is_schedule_empty(&self) -> bool {
+        self.rrule.is_none() && self.rdate.is_empty() && self.exdate.is_empty()
+    }
+}
+
+impl EventPatch {
+    /// Drop a [`RecurrenceEdit::Set`] that writes no schedule, so the patch's
+    /// presence checks (is anything changing, does a snapshot need reading)
+    /// see what it really changes. Every provider applies this at its update
+    /// entry before reading the patch.
+    #[must_use]
+    pub fn without_recurrence_echo(mut self) -> Self {
+        if matches!(&self.recurrence, Some(RecurrenceEdit::Set(recurrence)) if recurrence.is_schedule_empty())
+        {
+            self.recurrence = None;
+        }
+        self
+    }
+
+    /// The recurrence a provider writes: `None` leaves it alone, an empty
+    /// value (no rule, no dates) clears it, anything else is the schedule to
+    /// write. A `Set` that writes no schedule reads as `None`.
+    #[must_use]
+    pub fn recurrence_write(&self) -> Option<&EventRecurrence> {
+        match self.recurrence.as_ref()? {
+            RecurrenceEdit::Set(recurrence) if recurrence.is_schedule_empty() => None,
+            RecurrenceEdit::Set(recurrence) => Some(recurrence),
+            RecurrenceEdit::Clear => Some(&CLEARED_RECURRENCE),
+        }
+    }
 }
 
 /// Provider-side event search request.

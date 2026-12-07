@@ -993,9 +993,12 @@ The operation recovery protects replay with PartialCommit, CheckTarget and
 ObserveOnly for retryable leaves, while leg_recovery preserves the PATCH advice.
 Auth/permission and terminal leaves retain their class with the record.
 No compensating move is issued.
-A present `EventPatch.recurrence` always writes the `recurrence` key; an
-empty `EventRecurrence` sends `[]` (the Google idiom for clearing
-RRULE/RDATE/EXDATE), while an absent recurrence patch omits the key.
+A recurrence write (`EventPatch::recurrence_write`) always writes the
+`recurrence` key; `RecurrenceEdit::Clear` sends `[]` (the Google idiom for
+clearing RRULE/RDATE/EXDATE), while an absent recurrence, or a
+`RecurrenceEdit::Set` carrying no rule and no dates (a copied read of a
+one-off or an occurrence), omits the key. `update` drops such a `Set` before
+its versioned no-field check and snapshot planning, so it is no change.
 Google carries the timed/all-day distinction in the `start`/`end` shape
 (`date` vs `dateTime`), not a flag. A patch with fewer than both bounds (an
 empty `end` echo does not count) that asks for a mode - its explicit
@@ -2439,7 +2442,7 @@ for storage; existing wire values are unchanged.
 
 Calendar create and recurrence patch rendering call `EventRecurrence::parsed_rule`
 before writing RRULE text. A malformed rule is a local malformed-request refusal;
-an omitted patch still leaves recurrence alone, and an empty recurrence patch
+an omitted patch still leaves recurrence alone, and `RecurrenceEdit::Clear`
 still clears it. Users expect invalid meeting rules to fail before a write.
 
 The `recurrence[]` array is read by `account/calendar/recurrence.rs`, which

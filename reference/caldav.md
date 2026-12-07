@@ -689,6 +689,14 @@ its scope and action.
   UTC instants they name (no RFC 5545 spelling exists for a zoneless non-UTC
   offset; a reader matching by instant, as this crate's does, gets the same
   occurrences back).
+  A patch's recurrence is read through `EventPatch::recurrence_write`
+  (`reference/types.md`): `RecurrenceEdit::Clear` removes the recurrence
+  lines, subject to the override and dropped-date refusals, and a
+  `RecurrenceEdit::Set` with no rule and no dates (a copied read of an
+  override or a one-off) is no edit. `event_update` drops it before the
+  relocation content test and the splice, so a title edit carrying it
+  splices like the title alone instead of being refused as a recurrence
+  replacement.
   `RECURRENCE-ID` is read with its `TZID` and `VALUE` onto the master's clock
   (see the recurrence-qualified ids above) and never written by this writer: a
   create mints a fresh UID, so a supplied `recurrence_id` would name a slot of

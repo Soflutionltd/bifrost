@@ -780,8 +780,7 @@ pub(super) struct EventContext {
 
 pub(super) fn rrule_has_until(patch: &EventPatch) -> bool {
     patch
-        .recurrence
-        .as_ref()
+        .recurrence_write()
         .and_then(|recurrence| recurrence.rrule.as_deref())
         .is_some_and(|rrule| {
             rrule.split(';').any(|part| {
@@ -814,7 +813,7 @@ pub(super) fn event_patch_touches_series(patch: &EventPatch) -> bool {
     patch.start.is_some()
         || patch.end.is_some()
         || patch.is_all_day.is_some()
-        || patch.recurrence.is_some()
+        || patch.recurrence_write().is_some()
         || patch.location.is_some()
         || patch.attendees.is_some()
 }
@@ -1002,7 +1001,7 @@ pub(super) fn jmap_patch_from_event_patch(
             attendees,
         ));
     }
-    if let Some(recurrence) = &patch.recurrence {
+    if let Some(recurrence) = patch.recurrence_write() {
         recurrence
             .parsed_rule()
             .map_err(|error| malformed_time(operation, "recurrence.rrule", error.to_string()))?;

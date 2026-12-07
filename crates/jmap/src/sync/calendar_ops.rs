@@ -273,6 +273,7 @@ pub(crate) fn update(
     event: EventId,
     patch: EventPatch,
 ) -> AccountFuture<Result<(), AccountError>> {
+    let patch = patch.without_recurrence_echo();
     Box::pin(async move {
         let operation = AccountOperation::EventUpdate;
         refuse_occurrence_write(&calendars, &event, operation)?;
@@ -324,7 +325,7 @@ pub(crate) fn update(
             Some((_, read_state)) if !read_state.is_empty() => Some(read_state.clone()),
             _ => expected,
         };
-        if let Some(recurrence) = &patch.recurrence {
+        if let Some(recurrence) = patch.recurrence_write() {
             validate_shared_recurrence(
                 recurrence,
                 context.start.as_ref(),
@@ -332,7 +333,7 @@ pub(crate) fn update(
                 AccountOperation::EventUpdate,
             )?;
         }
-        if patch.recurrence.is_some()
+        if patch.recurrence_write().is_some()
             && let Some((raw, _)) = &current
             && stored_keys_unreadable(raw)
         {
@@ -351,7 +352,7 @@ pub(crate) fn update(
             refuse_rekeyed_overrides(
                 &jmap_patch,
                 patch.start.as_ref(),
-                patch.recurrence.as_ref(),
+                patch.recurrence_write(),
                 raw,
                 operation,
             )?;

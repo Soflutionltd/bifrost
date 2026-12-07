@@ -93,6 +93,32 @@ pub(crate) struct GraphEvent {
     /// The zone the event was created in (a Windows id, usually): the zone a
     /// UTC RRULE `UNTIL` is read in when a patch does not restate `start`.
     pub(crate) original_start_time_zone: Option<String>,
+    /// Graph's `type`: `singleInstance`, `occurrence`, `exception` or
+    /// `seriesMaster`. Kept as text so an unknown value still reads; absent on
+    /// a row from a list link minted before it was selected.
+    #[serde(rename = "type")]
+    pub(crate) row_type: Option<String>,
+}
+
+/// How a Graph row's `type` and recurrence evidence classify it. A recognised
+/// `type` decides; without one the recurrence object (a master) and
+/// `originalStart` (an instance) are the evidence, as before `type` was read.
+pub(crate) fn graph_row_is_master(row_type: Option<&str>, has_recurrence: bool) -> bool {
+    match row_type {
+        Some("seriesMaster") => true,
+        Some("singleInstance" | "occurrence" | "exception") => false,
+        _ => has_recurrence,
+    }
+}
+
+/// Whether a Graph row is one occurrence of a series (see
+/// [`graph_row_is_master`]).
+pub(crate) fn graph_row_is_instance(row_type: Option<&str>, has_original_start: bool) -> bool {
+    match row_type {
+        Some("occurrence" | "exception") => true,
+        Some("singleInstance" | "seriesMaster") => false,
+        _ => has_original_start,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

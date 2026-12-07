@@ -1532,10 +1532,12 @@ mod tests {
             .event_update(
                 bifrost_types::EventId("https://dav.example.test/calendar/one.ics".to_string()),
                 bifrost_types::EventPatch {
-                    recurrence: Some(bifrost_types::EventRecurrence {
-                        rrule: Some("FREQ=DAILY\nX-EVIL:1".to_string()),
-                        ..Default::default()
-                    }),
+                    recurrence: Some(bifrost_types::RecurrenceEdit::Set(
+                        bifrost_types::EventRecurrence {
+                            rrule: Some("FREQ=DAILY\nX-EVIL:1".to_string()),
+                            ..Default::default()
+                        },
+                    )),
                     ..Default::default()
                 },
             )

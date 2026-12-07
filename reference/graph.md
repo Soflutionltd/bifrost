@@ -155,8 +155,9 @@ An EWS public-folder live poll ends in `CaughtUp` only when it observed every
 change kind through an instant sampled before its first request: the
 incremental poll completed, the deletion scan ran as that same one-response
 read (a folder that does not fit falls back to the paged walk and certifies
-nothing), every listed mail row carried a ChangeKey, and every deletion probe
-decided. A tracked item the scan did not list is point-read twice: a
+nothing), every listed mail row carried a ChangeKey and complete flags (a
+read bit, a known flag status and readable categories, the
+`ews_complete_flags` rule), and every deletion probe decided. A tracked item the scan did not list is point-read twice: a
 class-only read that is valid for any item type, then, if the answer is mail,
 a flag read-back. An item that is still mail counts as decided only when
 that read-back carried a ChangeKey and complete flags: the same evidence a
@@ -174,8 +175,9 @@ every mail row, or the repair is refused like a paged one and the demand stays
 owed. Degrading over the cap clears it until the next repair, and so
 does a tracked id with no recorded ChangeKey, because either baseline can
 absorb a change the consumer never got. Every other cycle ends in `Done`. A
-repaired folder's first poll scans at once, so it certifies the continuation
-the account demand's children proof waits for. `Account::cursor_continuity_lost`
+repaired folder's first poll scans at once, so it can certify the continuation
+the account demand's children proof waits for (when that scan carries the
+evidence above). `Account::cursor_continuity_lost`
 answers `!continuous` for a public-folder cursor (same decode and scope/payload
 match as `rebaseline_domain`, `false` on a decode failure), so a repaired
 folder whose cursor later loses continuity is reopened by the engine and
@@ -183,6 +185,31 @@ swept again rather than held with nothing scheduled. A folder that cannot be
 certified, such as a degraded or over-1,000-row folder, keeps the account demand
 owed, and its scope repair stays owed and retried. A scan row whose ChangeKey went unobserved keeps the prior key in the
 baseline, so the next keyed scan still reports an update made meanwhile.
+
+The cursor stores only complete flag observations (`known_flags`); an item
+whose flags were never completely observed is unknown, and its first complete
+observation emits `Updated`. A listed row with incomplete flags stops the cycle certifying. Under a
+known observation it also emits `Updated` and drops the item to unknown: a
+field it did read may have moved, and the refresh leaves the consumer holding
+flags the cursor never observed, so the next complete row is reported again. A repair
+does not refuse such rows: they enter the baseline unknown. A cursor written
+before this rule carried hashes that could stand for a missing read bit; its
+old field is not read, so its tracked items are refreshed once.
+
+What the certificate covers is the scan-based reconciliation: every
+difference between the cursor's baseline and the observations the cycle made
+after its frontier is announced. It does not cover a state the consumer
+fetched itself in between. A hydration that returns an intermediate read
+state which reverts before the next scan, under an unchanged ChangeKey,
+leaves the baseline and the listing equal, and nothing is announced while the
+consumer shows the intermediate state. Graph sees what it fetched, not what
+the consumer applied or in what order, so it cannot close this alone. It
+closes for this case if live Exchange is shown to move the ChangeKey on
+per-user read state (the round trip then differs from the baseline key), and
+in general only with a consumer apply fence. Re-announcing every observed
+item at each certifying scan would close the silent comparison at the cost
+of a full-folder refresh every scan interval; it was not taken against an
+unverified premise.
 
 ## Module layout
 
@@ -594,7 +621,17 @@ without moving the start. The EWS public-folder lane reads the same way: an
 unknown or missing pattern element, an empty `Recurrence` and a
 `RecurringMaster` that omits its `Recurrence` deliver the row with no rule
 and `incomplete`, and a missing or unknown range element is an unknown end,
-never a failed row. Every field is read the way Graph holds it, by one set of readers that the
+never a failed row. The REST lane reads Graph's `type` (selected beside
+`recurrence`; `fetch_graph_event` takes every field) for the same reason: a
+row typed `seriesMaster` whose `recurrence` is absent or null is delivered
+with no rule and `incomplete` on its series clock, and a row typed
+`occurrence` or `exception` with no readable `originalStart` is keyless and
+`incomplete`. A recognised `type` decides the row's kind; without one (a list
+link minted before `type` was selected) the recurrence object and
+`originalStart` are the evidence, as before. The writer classifies the fetched
+row the same way, so a startless rule on a master Graph returned without its
+recurrence object is a replacement anchored on the fetched start, not the
+"does not recur yet" refusal. Every field is read the way Graph holds it, by one set of readers that the
 write path's admission check shares: weekday, `index` and `firstDayOfWeek`
 names in any case (Graph's own examples capitalise weekdays), an absent
 relative `index` as Graph's documented default `first` (`BYSETPOS=1`), an
@@ -705,7 +742,14 @@ rule does not have, push the first meeting out of a `COUNT`, and take pattern
 defaults and the interval phase from the wrong date. A fetched start that
 cannot be dated makes a replacement `Unsupported` rather than anchored on a
 guess, including on a series reporting no zone at all, whose UTC-read start
-has no knowable local date. The echo is recognised before the rule is
+has no knowable local date. A master holding no stored range (or no
+recurrence object) needs none: its start is dated in `originalStartTimeZone`
+and that zone is written on the new range as `recurrenceTimeZone`, there
+being no reading of Graph's to keep, so Graph reads `startDate` on the clock
+it was dated on. That path requires a reported timed mode and a resolvable
+zone; an all-day master (whose UTC-read start does not establish its civil
+date) or an unreported `isAllDay` is `Unsupported`, and a restated start
+anchors it. A range edit still needs the stored range start. The echo is recognised before the rule is
 compiled, both before the fetch (where only a malformed rule is refused) and
 after it, since Graph may hold a series in a shape this writer would refuse to
 produce (a relative yearly pattern with an `index` the projection cannot read
@@ -784,8 +828,11 @@ is `Request(Malformed)` naming `start`; the caller restates the recurrence
 with a later end. An end on the start date is valid when that date can carry
 an occurrence, and a stored end or pattern this crate cannot read is sent back
 unchecked.
-A patch recurrence carrying no rule and no dates clears the series
-(`"recurrence": null`). An empty attendee list in a patch is sent as `[]` and
+`RecurrenceEdit::Clear` clears the series (`"recurrence": null`); a
+`RecurrenceEdit::Set` carrying no rule and no dates, as a series whose pattern
+could not be read is delivered, is a copied read and leaves the series alone
+(`reference/types.md`, "Recurrence patches"), so a title edit never turns
+such a meeting into a one-off. An empty attendee list in a patch is sent as `[]` and
 clears the attendees, where omitting it had left them in place. Outbound times map a conservative IANA
 -> Windows table, refused pre-payload by what the refusal is about: a
 slash-shaped (IANA) id missing from the table may be a real zone this crate
@@ -2010,8 +2057,9 @@ item, replayed whole if the poll fails late), and a folder already at
 `PUBLIC_FOLDER_LIVE_IDS_CAP` that keeps an unsettled id degrades like any
 over-cap folder.
 `FindItem` requests flag status and categories and observes read state when
-the default shape supplies it. EWS inventory and polling use the same
-provider-state hash as REST inventory. Incremental
+the default shape supplies it; a folder whose listing lacks it never
+certifies a frontier (see the certification text above). EWS inventory and
+polling use the same provider-state hash as REST inventory. Incremental
 admissions join all three capped baselines before checkpointing, so a later
 scan does not re-emit them. Only emitted arrivals replace those observations during an incremental
 poll, preserving pending in-place changes for the next complete scan.

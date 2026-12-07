@@ -1241,6 +1241,30 @@ it before writing RECUR text. Malformed caller rules are request faults;
 valid rules a provider cannot express remain Unsupported. This does not change
 `RangeWindow::admits`, which retains recurring masters without expanding them.
 
+**Recurrence patches.** `EventPatch::recurrence` is an
+`Option<RecurrenceEdit>`: absent leaves the recurrence alone,
+`RecurrenceEdit::Clear` makes the event a one-off, and
+`RecurrenceEdit::Set` writes a schedule. Clearing is its own operation, never
+an empty value, because an empty value is what a read delivers for a one-off,
+for an occurrence (only `recurrence_id`), and for a series whose rule the
+provider could not read (no rule, `incomplete`, as Graph and its EWS lane
+deliver an unknown pattern kind). A consumer copying the event it read into a
+patch while editing the title must not turn a meeting series into a one-off;
+an Outlook user editing a meeting's title expects its schedule untouched,
+neither cleared nor refused. So a `Set` with no rule, no RDATE and no EXDATE
+is no edit, whatever `incomplete` and `recurrence_id` say. Every provider
+applies `EventPatch::without_recurrence_echo` at its update entry, so its
+presence checks (is anything changing, which snapshot to read, whether a move
+carries content) see the real change, and reads the recurrence only through
+`EventPatch::recurrence_write`, which yields `None` for no edit and an empty
+recurrence for `Clear`; inside a provider an empty recurrence therefore means
+"clear". A `Set` carrying a rule or dates is a schedule write even when copied
+from an `incomplete` read: providers keep their own guards for that (Graph's
+echo and range-edit matching, the Google, CalDAV and JMAP snapshot refusals),
+and `Clear` stays subject to the refusals a provider makes where removing the
+rule would lose data it holds. An editor should leave `recurrence` out when
+the user did not touch the schedule.
+
 **Recurrence date keys.** `EventRecurrence::rdate`, `exdate` and
 `recurrence_id` are typed keys (`OccurrenceKey`: a date, or a wall clock;
 `RecurrenceDate` adds an RDATE `Period`), in one syntax and on one clock for
