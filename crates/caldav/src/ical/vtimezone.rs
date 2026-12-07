@@ -36,6 +36,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use caldata::{ContentLineParser, LineReader};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, civil};
@@ -59,7 +60,7 @@ static COMPILED: LazyLock<Mutex<HashMap<Vec<Observance>, Option<TimeZone>>>> =
 #[derive(Debug, Clone)]
 pub(super) enum Definition {
     /// Observances this module evaluates, compiled.
-    Zone(TimeZone),
+    Zone(TimeZone, Vec<String>),
     /// A component with no observance at all (the bare form a writer emits
     /// for a zone it cannot describe): it names the TZID and defines nothing,
     /// so the server resolves the name itself.
@@ -101,11 +102,93 @@ impl Zones {
 
     pub(super) fn lookup(&self, tzid: &str) -> Lookup {
         match self.defined.get(tzid) {
-            Some(Definition::Zone(zone)) => Lookup::Zone(zone.clone()),
+            Some(Definition::Zone(zone, _)) => Lookup::Zone(zone.clone()),
             Some(Definition::Unevaluable) => Lookup::Unevaluable,
             Some(Definition::Bare) | None => {
                 super::known_zone(Some(tzid)).map_or(Lookup::Unknown, Lookup::Zone)
             }
+        }
+    }
+
+    /// An Outlook user copying a series expects the source's meeting times.
+    /// EventCreate carries bounds but no source body, so the projected TZID
+    /// carries the validated definition to the CalDAV writer when needed.
+    pub(super) fn copy_label(&self, name: &str, at: Timestamp) -> Option<String> {
+        let Definition::Zone(zone, lines) = self.defined.get(name)? else {
+            return None;
+        };
+        let tzdb = TimeZone::get(name).ok()?;
+        let mut changes = offset_changes(zone, Timestamp::MIN);
+        let first = changes.next()?;
+        // Recognize the tables produced by our writer. Their finite tail
+        // is intentional, and ordinary reads of those tables keep the IANA
+        // label while the bound is covered.
+        if lines.iter().all(|line| !line.starts_with("RRULE:")) {
+            let last = changes.last().unwrap_or(first);
+            let before_first = first
+                .0
+                .checked_sub(jiff::SignedDuration::from_secs(1))
+                .unwrap_or(Timestamp::MIN);
+            let floor = at.min(before_first);
+            if at <= last.0
+                && zone.to_offset(floor) == tzdb.to_offset(floor)
+                && super::vtimezone_component(&lines[1]["TZID:".len()..], &tzdb, floor, last.0)
+                    == *lines
+            {
+                return None;
+            }
+        }
+        // Earlier RDATEs can precede DTSTART, so compare the whole clock
+        // for resource definitions. Comparing only the bounds would miss a
+        // rule that changes on a different day later in the series.
+        let floor = Timestamp::MIN;
+        (zone.to_offset(floor) != tzdb.to_offset(floor)
+            || !offset_changes(zone, floor).eq(offset_changes(&tzdb, floor)))
+        .then(|| {
+            format!(
+                "{COPY_PREFIX}{}",
+                URL_SAFE_NO_PAD.encode(lines.join("\r\n"))
+            )
+        })
+    }
+
+    pub(super) fn for_create(labels: [Option<&str>; 2]) -> Option<(Self, [Option<String>; 2])> {
+        let mut zones = Self::tzdb();
+        let mut names = [None, None];
+        for (label, name) in labels.into_iter().zip(&mut names) {
+            let Some(encoded) = label.and_then(|label| label.strip_prefix(COPY_PREFIX)) else {
+                continue;
+            };
+            let body = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+            let decoded = definitions(&body);
+            if decoded.len() != 1 {
+                return None;
+            }
+            let (tzid, definition) = decoded.into_iter().next()?;
+            TimeZone::get(&tzid).ok()?;
+            let Definition::Zone(_, lines) = &definition else {
+                return None;
+            };
+            // Require the normalized representation that projection emits.
+            // Only its allowlisted observance properties reach the PUT.
+            if body != lines.join("\r\n") {
+                return None;
+            }
+            if let Some(Definition::Zone(_, previous)) = zones.defined.get(&tzid)
+                && previous != lines
+            {
+                return None;
+            }
+            *name = Some(tzid.clone());
+            zones.defined.insert(tzid, definition);
+        }
+        Some((zones, names))
+    }
+
+    pub(super) fn component(&self, name: &str) -> Option<&[String]> {
+        match self.defined.get(name)? {
+            Definition::Zone(_, lines) => Some(lines),
+            _ => None,
         }
     }
 
@@ -117,7 +200,7 @@ impl Zones {
 
     /// An explicit definition that keeps this offset over the whole range.
     pub(super) fn defines_fixed(&self, tzid: &str, offset: Offset) -> bool {
-        matches!(self.defined.get(tzid), Some(Definition::Zone(zone))
+        matches!(self.defined.get(tzid), Some(Definition::Zone(zone, _))
             if zone.following(Timestamp::MIN).next().is_none()
                 && zone.to_offset(Timestamp::MIN) == offset)
     }
@@ -129,6 +212,23 @@ impl Zones {
             Lookup::Unevaluable | Lookup::Unknown => None,
         }
     }
+}
+
+pub(super) fn is_copy_label(name: &str) -> bool {
+    name.starts_with(COPY_PREFIX)
+}
+
+const COPY_PREFIX: &str = "Bifrost-CalDAV-VTIMEZONE-v1-";
+
+fn offset_changes(
+    zone: &TimeZone,
+    floor: Timestamp,
+) -> impl Iterator<Item = (Timestamp, Offset)> + '_ {
+    let mut offset = zone.to_offset(floor);
+    zone.following(floor).filter_map(move |transition| {
+        let next = transition.offset();
+        (std::mem::replace(&mut offset, next) != next).then_some((transition.timestamp(), next))
+    })
 }
 
 /// One STANDARD or DAYLIGHT block.
@@ -170,8 +270,15 @@ enum RuleEnd {
 /// twice is unevaluable, since nothing says which one a server reads.
 pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
     let mut found: HashMap<String, Definition> = HashMap::new();
-    let mut component: Option<(Option<String>, Vec<Vec<Prop>>, bool)> = None;
-    let mut observance: Option<Vec<Prop>> = None;
+    #[derive(Default)]
+    struct Component {
+        tzid: Option<String>,
+        observances: Vec<(String, Vec<Prop>)>,
+        broken: bool,
+    }
+
+    let mut component: Option<Component> = None;
+    let mut observance: Option<(String, Vec<Prop>)> = None;
     let mut depth_other: usize = 0;
     for line in LineReader::from_slice(body.as_bytes()) {
         let Ok(line) = line else {
@@ -183,16 +290,21 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
         let normalized = super::normalize_exchange_cn_param(line.as_str());
         let mut parser = ContentLineParser::from_slice(normalized.as_bytes());
         let Some(Ok(line)) = parser.next() else {
-            if let Some((_, _, broken)) = component.as_mut() {
-                *broken = true;
+            if let Some(component) = component.as_mut() {
+                component.broken = true;
             }
             continue;
         };
         let name = line.name;
         let value = line.value;
-        let Some((tzid, observances, broken)) = component.as_mut() else {
+        let Some(Component {
+            tzid,
+            observances,
+            broken,
+        }) = component.as_mut()
+        else {
             if name == "BEGIN" && value.eq_ignore_ascii_case("VTIMEZONE") {
-                component = Some((None, Vec::new(), false));
+                component = Some(Component::default());
             }
             continue;
         };
@@ -208,7 +320,7 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
             value.eq_ignore_ascii_case("STANDARD") || value.eq_ignore_ascii_case("DAYLIGHT")
         };
         if name == "BEGIN" && is_observance(&value) && observance.is_none() {
-            observance = Some(Vec::new());
+            observance = Some((value.to_ascii_uppercase(), Vec::new()));
             continue;
         }
         if name == "END" && is_observance(&value) {
@@ -227,7 +339,11 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
             continue;
         }
         if name == "END" && value.eq_ignore_ascii_case("VTIMEZONE") {
-            let (tzid, observances, mut broken) = component.take().expect("inside a component");
+            let Component {
+                tzid,
+                observances,
+                mut broken,
+            } = component.take().expect("inside a component");
             // An observance still open is a definition cut short.
             broken |= observance.is_some();
             if let Some(tzid) = tzid {
@@ -250,7 +366,7 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
             value,
         };
         match observance.as_mut() {
-            Some(props) => props.push(prop),
+            Some((_, props)) => props.push(prop),
             None if prop.name == "TZID" => *tzid = Some(super::unescape_text(&prop.value)),
             None => {}
         }
@@ -258,13 +374,13 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
     found
 }
 
-fn evaluate(tzid: &str, observances: &[Vec<Prop>]) -> Definition {
+fn evaluate(tzid: &str, observances: &[(String, Vec<Prop>)]) -> Definition {
     if observances.is_empty() {
         return Definition::Bare;
     }
     let Some(parsed) = observances
         .iter()
-        .map(|props| observance(props))
+        .map(|(_, props)| observance(props))
         .collect::<Option<Vec<_>>>()
     else {
         return Definition::Unevaluable;
@@ -283,7 +399,31 @@ fn evaluate(tzid: &str, observances: &[Vec<Prop>]) -> Definition {
             compiled
         }
     };
-    compiled.map_or(Definition::Unevaluable, Definition::Zone)
+    drop(cache);
+    let Some(zone) = compiled else {
+        return Definition::Unevaluable;
+    };
+    let Ok(name) = super::text_value("vtimezone tzid", tzid) else {
+        return Definition::Unevaluable;
+    };
+    let mut lines = vec!["BEGIN:VTIMEZONE".to_owned(), format!("TZID:{name}")];
+    for (kind, props) in observances {
+        lines.push(format!("BEGIN:{kind}"));
+        for prop in props.iter().filter(|prop| {
+            matches!(
+                prop.name.as_str(),
+                "DTSTART" | "TZOFFSETFROM" | "TZOFFSETTO" | "RRULE" | "RDATE"
+            )
+        }) {
+            let Ok(value) = super::plain_value("vtimezone observance", &prop.value) else {
+                return Definition::Unevaluable;
+            };
+            lines.push(format!("{}:{value}", prop.name));
+        }
+        lines.push(format!("END:{kind}"));
+    }
+    lines.push("END:VTIMEZONE".to_owned());
+    Definition::Zone(zone, lines)
 }
 
 fn single<'a>(props: &'a [Prop], name: &str) -> Option<&'a Prop> {
@@ -727,7 +867,7 @@ mod tests {
     /// The compatible reading jiff gives the compiled definition.
     fn resolve(definition: &Definition, wall: civil::DateTime) -> Option<Timestamp> {
         match definition {
-            Definition::Zone(zone) => zone.to_timestamp(wall).ok(),
+            Definition::Zone(zone, _) => zone.to_timestamp(wall).ok(),
             Definition::Bare | Definition::Unevaluable => None,
         }
     }

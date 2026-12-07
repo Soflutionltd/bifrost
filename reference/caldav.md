@@ -498,7 +498,8 @@ its scope and action.
   it: a series clock is named by its `DTSTART` line's TZID, and an EXDATE
   under `Europe/Berlin` beside a master on a `W. Europe Standard Time`
   definition is converted through instants rather than read as the same wall
-  clock. Only the bound handed to the consumer carries the canonical label.
+  clock. The bound handed to the consumer carries the canonical label when
+  that label represents its clock.
   A patch binds each bound back to the clock its own stored line spells: a
   start to `DTSTART`'s TZID, an end to `DTEND`'s (to `DTSTART`'s when the end
   is a DURATION), when the patch's label is that line's canonical name. A patch
@@ -738,16 +739,18 @@ its scope and action.
   over the name. "From the bound onward" keeps the label on a constant
   definition the tz database agrees with for everything the bound reaches,
   such as the finite table this crate writes for `Asia/Kolkata`. A
-  tz-database name redefined with an offset-changing definition, and a
-  custom zone that changes offset, keep their label, since no one offset
-  means them. A create reads such a name by the tz database, and a copied
-  bound still carries the instant the resource gave it, so a copy whose
-  bound the tz database would move is refused `ZONE_DEFINITION`; a copied
-  series whose bounds agree but whose later occurrences the definitions
-  place differently is written under the tz database's rules and those
-  occurrences move. The REPORT lane's range guard judges the labelled form
-  (`restore_resource_local_labels`), so it still defers to the server's
-  match. A patch judges echoes and kept-start recurrence against the stored
+  changing-offset VTIMEZONE under a tz-database name can project an opaque
+  CalDAV time-zone label containing the resource's observances. Keep that
+  label on the bounds when copying through CalDAV `event_create`. The writer
+  restores the original TZID and emits the validated observances beside the
+  copy, so an Outlook user's copied meetings keep the source times even
+  in weeks where its daylight rules differ from the tz database. DTSTART,
+  DTEND and recurrence dates are encoded using that definition. CalDAV uses
+  the same stored clock when a patch echoes the projected label. Its own
+  finite transition tables that agree with the tz database over their
+  generated coverage keep the ordinary IANA label. A range REPORT still
+  defers to the server for TZID bounds.
+  A patch judges echoes and kept-start recurrence against the stored
   `DTSTART` line, not this projection, so a same-instant UTC restatement is
   written rather than taken for an echo.
   A supplied local DATE-TIME `UNTIL` beside a timed start with a fixed TZID
@@ -1186,13 +1189,15 @@ Supported calendar primitives:
   seconds when they have them, and the component keeps the TZID the DTSTART
   spells (a Windows name resolves through the alias table). An unknown zone
   emits the bare VTIMEZONE with no observance: asserting an offset for it
-  would invent one. Because the written definition is the tzdb's, the
-  written-body check orders a create's same-TZID pair by instant (Oslo 02:45
+  would invent one. A CalDAV copy label supplies the source observances
+  described above. The written-body check orders a pair with a resolved TZID
+  by instant (Oslo 02:45
   -> 03:15 on the spring-forward day is refused, since the server reads 02:45
   as 03:45), and under an unknown TZID by the wall clocks it emits.
   A TZID-bearing time whose value is an explicit instant (`...Z` or a numeric
   offset alike) renders as that instant's wall clock in the named zone,
-  projected through the tzdb: the value's own clock under the zone label would move the
+  projected through the written definition: the value's own clock under the
+  zone label would move the
   meeting by the difference between the two offsets. A repeated wall clock
   resolves to its earlier instant (RFC 5545 section 3.3.5), so an instant in
   the second pass of a fall-back hour is refused as `Unsupported`

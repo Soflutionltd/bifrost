@@ -270,12 +270,10 @@ pub(crate) fn restore_resource_local_labels(events: &mut [CalendarEvent]) {
     }
 }
 
-/// Every bound is resolved through the resource's own zone context
-/// (`vtimezone::Zones`) under the TZID exactly as the line spells it, which is
-/// also the name its series clock carries; the bound handed to the consumer is
-/// then relabelled with the canonical IANA name (`canonical_label`), keeping
-/// the instant the resource's definition gave it, or, under a resource-local
-/// fixed zone, handed out as the offset time it means (`consumer_bound`).
+/// Resolve every bound through the resource's own zone context under the
+/// stored TZID. The consumer projection preserves that instant and carries
+/// an offset or the definition itself when the name cannot preserve the
+/// schedule (`consumer_bound`).
 fn project_event(
     id: EventId,
     uri: String,
@@ -444,11 +442,19 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
         "location",
         event.location.as_deref(),
     )?;
-    // A create writes the tz database's definition for every zone it names
-    // (`push_vtimezones`), so it encodes through the tz database too.
-    let zones = vtimezone::Zones::tzdb();
-    let start = resolve_in(event.start.clone(), &zones);
-    let end = resolve_in(event.end.clone(), &zones);
+    let (zones, [start_name, end_name]) =
+        vtimezone::Zones::for_create([event.start.timezone(), event.end.timezone()]).ok_or(
+            WriteError {
+                field: "timezone",
+                reason: ZONE_DEFINITION,
+            },
+        )?;
+    let bind = |time: &EventTime, name: Option<String>| {
+        let time = name.map_or_else(|| time.clone(), |name| relabel(time.clone(), Some(name)));
+        resolve_in(time, &zones)
+    };
+    let start = bind(&event.start, start_name);
+    let end = bind(&event.end, end_name);
     let rule = parsed_write_rule(&event.recurrence)?;
     let wire = wire_clock(&start, &zones);
     let fixed = fallback_offset(&start, &wire, &zones)
@@ -484,14 +490,13 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     for attendee in &event.attendees {
         vevent.push(attendee_to_line(attendee)?);
     }
-    push_vtimezones(&mut lines, event, fixed.as_ref())?;
+    push_vtimezones(&mut lines, event, [&start, &end], &zones, fixed.as_ref())?;
     lines.extend(vevent);
     lines.extend(["END:VEVENT".to_string(), "END:VCALENDAR".to_string()]);
     let body = fold_ical_lines(lines);
     // Checked on the body as the server will read it, through the VTIMEZONE
-    // written beside the bounds (the tz database's transitions for a known
-    // zone, so a known-zone pair orders by instant; a bare component for an
-    // unknown one, so by the wall clocks written).
+    // written beside the bounds. Resolved zones order by instant. A bare
+    // component for an unknown zone orders by the wall clocks written.
     let end_written = (!end.value().is_empty()).then_some(&end);
     let written_start = fixed.as_ref().map(|fixed| fixed.label(&start));
     check_written_bounds(
@@ -667,10 +672,22 @@ pub(crate) fn patch_to_ical(
         Some(dtend) => dtend.text_param("TZID"),
         None => stored_start_tzid.clone(),
     };
-    let bind_start =
-        |time: EventTime| resolve_in(bind_to_stored(time, stored_start_tzid.as_deref()), &zones);
-    let bind_end =
-        |time: EventTime| resolve_in(bind_to_stored(time, stored_end_tzid.as_deref()), &zones);
+    let bind_start = |time| {
+        resolve_in(
+            bind_to_stored(time, stored_start_tzid.as_deref(), current.start.timezone()),
+            &zones,
+        )
+    };
+    let bind_end = |time| {
+        resolve_in(
+            bind_to_stored(
+                time,
+                stored_end_tzid.as_deref(),
+                current.end.as_ref().and_then(EventTime::timezone),
+            ),
+            &zones,
+        )
+    };
     // The stored start is the line itself, not its projection: a
     // resource-local fixed zone is handed out as an offset time
     // (`resource_local_offset`), and an echo or a kept-start recurrence write
@@ -681,6 +698,17 @@ pub(crate) fn patch_to_ical(
     let current_end = current.end.clone().map(bind_end);
     merged.start = bind_start(merged.start);
     merged.end = bind_end(merged.end);
+    // A projected definition is safe to echo on its own resource. Copying it
+    // into a different resource uses create, where the zone can be installed
+    // without changing the meaning of any retained TZID references.
+    for (field, bound) in [("start", &merged.start), ("end", &merged.end)] {
+        if bound.timezone().is_some_and(vtimezone::is_copy_label) {
+            return Err(PatchError::Write(WriteError {
+                field,
+                reason: ZONE_DEFINITION,
+            }));
+        }
+    }
     // A replacement is built from the projected RRULE and RDATE / EXDATE
     // lists, so a value the reader had to drop, or an RRULE past the first
     // (the shared model holds one; RFC 5545 deprecates several and leaves the
@@ -1294,14 +1322,14 @@ fn keeps_rule_until(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
 /// database's `Europe/Berlin` under the same label; a different label is
 /// needed to say that. The attached instant, if any, is kept: the projected
 /// one was read through the stored line's definition.
-fn bind_to_stored(time: EventTime, stored: Option<&str>) -> EventTime {
+fn bind_to_stored(time: EventTime, stored: Option<&str>, projected: Option<&str>) -> EventTime {
     let (Some(label), Some(stored)) = (time.timezone(), stored) else {
         return time;
     };
     // Only the projected label itself: a caller naming another spelling the
     // body defines (`W. Europe Standard Time` beside a stored
     // `Europe/Berlin`) names that definition, however it canonicalises.
-    if label == stored || label != canonical_tzid(stored) {
+    if label == stored || (Some(label) != projected && label != canonical_tzid(stored)) {
         return time;
     }
     let stored = stored.to_owned();
@@ -1323,13 +1351,21 @@ fn relabel(time: EventTime, timezone: Option<String>) -> EventTime {
     }
 }
 
-/// A projected bound as the consumer gets it: a resource-local fixed zone
-/// (`resource_local_offset`) as the zoneless offset time it means, any other
-/// TZID label canonicalised (`canonical_label`).
+/// Present a resource-local fixed zone as an offset and a redefined changing
+/// zone with its portable CalDAV definition. Other labels are canonicalized.
 fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
     match resource_local_offset(&time, zones) {
         Some(offset) => offset,
-        None => canonical_label(time),
+        None => {
+            let label = time
+                .timezone()
+                .zip(time.resolved_instant())
+                .and_then(|(name, at)| zones.copy_label(name, at));
+            match label {
+                Some(label) => relabel(time, Some(label)),
+                None => canonical_label(time),
+            }
+        }
     }
 }
 
@@ -1366,13 +1402,8 @@ fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
 /// reads as constant for `Asia/Kolkata`, whose tz-database history is not)
 /// keeps its label and a zone insertion does not see the bound change.
 ///
-/// A tz-database name redefined with a definition that changes offset, and a
-/// custom zone that changes offset, keep their label: one offset would move
-/// half the occurrences. A create still refuses a copied
-/// bound the tz database would move (`ZONE_DEFINITION`), but agreement at the
-/// bounds proves nothing about later occurrences, so a copy of a series whose
-/// redefinition disagrees only later is written under the tz database's
-/// rules and those occurrences move.
+/// Changing definitions need the whole clock. The consumer bound can carry
+/// it in a CalDAV copy label instead (see `vtimezone::Zones::copy_label`).
 ///
 /// The time-range REPORT lane's guard judges the labelled form
 /// (`restore_resource_local_labels`), deferring to the server's match as for
@@ -3212,6 +3243,8 @@ fn push_optional(
 fn push_vtimezones(
     lines: &mut Vec<String>,
     event: &EventCreate,
+    bounds: [&EventTime; 2],
+    zones: &vtimezone::Zones,
     fixed: Option<&FixedStart>,
 ) -> Result<(), WriteError> {
     if let Some(component) = fixed.and_then(FixedStart::component) {
@@ -3221,26 +3254,23 @@ fn push_vtimezones(
         return Ok(());
     }
     let mut tzids = Vec::new();
-    // An empty end writes no DTEND, so its zone has nothing to describe.
-    let end_zone = if event.end.value().is_empty() {
-        &None
-    } else {
-        &event.end.timezone()
-    };
-    for tzid in [&event.start.timezone(), end_zone]
+    for tzid in bounds
         .into_iter()
-        .flatten()
+        .filter(|bound| !bound.value().is_empty())
+        .filter_map(EventTime::timezone)
         .filter(|tzid| !tzid.is_empty())
     {
-        if !fixed.is_some_and(|fixed| fixed.name == *tzid)
-            && !tzids.iter().any(|known: &String| known == tzid)
-        {
-            tzids.push((*tzid).to_string());
+        if !fixed.is_some_and(|fixed| fixed.name == tzid) && !tzids.contains(&tzid) {
+            tzids.push(tzid);
         }
     }
-    let (floor, ceiling) = vtimezone_coverage(event);
+    let (floor, ceiling) = vtimezone_coverage(&event.recurrence, bounds, zones);
     for tzid in tzids {
-        let text = text_value("vtimezone tzid", &tzid)?;
+        if let Some(component) = zones.component(tzid) {
+            lines.extend_from_slice(component);
+            continue;
+        }
+        let text = text_value("vtimezone tzid", tzid)?;
         // The zone's real transitions from the tz database, the rules every
         // bifrost reader resolves the TZID by, so a server that trusts the
         // supplied component reads every occurrence of a series on the offset
@@ -3250,7 +3280,7 @@ fn push_vtimezones(
         // tz database does not know gets a bare VTIMEZONE: asserting an offset
         // for it would be inventing one, and the bare component still names
         // the TZID for a server that resolves it itself.
-        match known_zone(Some(&tzid)) {
+        match known_zone(Some(tzid)) {
             Some(zone) => lines.extend(vtimezone_component(&text, &zone, floor, ceiling)),
             None => lines.extend([
                 "BEGIN:VTIMEZONE".to_string(),
@@ -3281,11 +3311,14 @@ const VTIMEZONE_OPEN_SERIES: jiff::SignedDuration =
 /// earliest civil date it writes (start, end, RDATE / EXDATE values and
 /// period ends) to after the latest of those, its rule's `UNTIL`, and the
 /// cushion past its start.
-fn vtimezone_coverage(event: &EventCreate) -> (Timestamp, Timestamp) {
-    let tzdb = vtimezone::Zones::tzdb();
+fn vtimezone_coverage(
+    recurrence: &EventRecurrence,
+    bounds: [&EventTime; 2],
+    zones: &vtimezone::Zones,
+) -> (Timestamp, Timestamp) {
     let mut dates: Vec<civil::Date> = Vec::new();
-    for time in [&event.start, &event.end] {
-        if let Some(wall) = event_naive_local(time, &tzdb) {
+    for time in bounds {
+        if let Some(wall) = event_naive_local(time, zones) {
             dates.push(wall.date());
         }
     }
@@ -3296,7 +3329,7 @@ fn vtimezone_coverage(event: &EventCreate) -> (Timestamp, Timestamp) {
         OccurrenceKey::DateTime(wall) => Some(wall.date()),
         _ => None,
     };
-    for value in &event.recurrence.rdate {
+    for value in &recurrence.rdate {
         match value {
             RecurrenceDate::Occurrence(key) => dates.extend(key_date(key)),
             RecurrenceDate::Period(period) => {
@@ -3321,8 +3354,8 @@ fn vtimezone_coverage(event: &EventCreate) -> (Timestamp, Timestamp) {
             _ => {}
         }
     }
-    dates.extend(event.recurrence.exdate.iter().filter_map(key_date));
-    let rule = event.recurrence.parsed_rule().ok().flatten();
+    dates.extend(recurrence.exdate.iter().filter_map(key_date));
+    let rule = recurrence.parsed_rule().ok().flatten();
     let mut open_series = false;
     if let Some(rule) = &rule {
         match rule.until().and_then(until_date) {
@@ -3337,7 +3370,7 @@ fn vtimezone_coverage(event: &EventCreate) -> (Timestamp, Timestamp) {
     };
     let earliest = dates.iter().min().copied().and_then(at_midnight);
     let latest = dates.iter().max().copied().and_then(at_midnight);
-    let start = event_naive_local(&event.start, &tzdb)
+    let start = event_naive_local(bounds[0], zones)
         .and_then(|wall| at_midnight(wall.date()))
         .or(earliest)
         .unwrap_or(Timestamp::UNIX_EPOCH);
@@ -5448,6 +5481,78 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Asia/Kolkata\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u6\r\nDTSTART;TZID=Asia/Kolkata:20260601T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
         assert_eq!(kolkata.start.timezone(), Some("Asia/Kolkata"));
+    }
+
+    #[test]
+    fn copy_keeps_changing_resource_timezone() {
+        let source = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VTIMEZONE\r\nTZID:America/New_York\r\n",
+            "BEGIN:DAYLIGHT\r\nDTSTART:20000402T020000\r\n",
+            "TZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\n",
+            "RRULE:FREQ=YEARLY;BYMONTH=4;BYDAY=1SU\r\nEND:DAYLIGHT\r\n",
+            "BEGIN:STANDARD\r\nDTSTART:20001029T020000\r\n",
+            "TZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\n",
+            "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\n",
+            "END:VTIMEZONE\r\n",
+            "BEGIN:VEVENT\r\nUID:source\r\n",
+            "DTSTART;TZID=America/New_York:20260301T090000\r\n",
+            "DTEND;TZID=America/New_York:20260301T100000\r\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=SU\r\n",
+            "RDATE;TZID=America/New_York;VALUE=PERIOD:20260310T090000/PT2H\r\n",
+            "EXDATE:20260322T140000Z\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let project = |body| {
+            parse_event(
+                "/cal/series.ics".to_owned(),
+                CalendarId("/cal/".to_owned()),
+                None,
+                body,
+            )
+        };
+        let original = project(source);
+        assert!(!original.recurrence.incomplete);
+        let copy = EventCreate {
+            start: original.start.clone(),
+            end: original.end.clone().unwrap(),
+            recurrence: original.recurrence.clone(),
+            ..writable_create()
+        };
+        let body = super::create_to_ical(&copy, "copied").expect("copied series");
+        let zones = super::vtimezone::Zones::of(&body);
+        let zone = zones.zone("America/New_York").unwrap();
+        for (wall, expected) in [
+            ("2026-03-01T09:00", "2026-03-01T14:00:00Z"),
+            ("2026-03-15T09:00", "2026-03-15T14:00:00Z"),
+            ("2026-04-12T09:00", "2026-04-12T13:00:00Z"),
+        ] {
+            assert_eq!(
+                zone.to_timestamp(wall.parse().unwrap()).unwrap(),
+                expected.parse::<Timestamp>().unwrap(),
+                "{wall}",
+            );
+        }
+        let readback = project(&body);
+        assert_eq!(readback.start, original.start);
+        assert_eq!(readback.end, original.end);
+        assert_eq!(readback.recurrence, original.recurrence);
+        assert_eq!(readback.uid.as_deref(), Some("copied"));
+
+        let patched = super::patch_to_ical(
+            &original,
+            &EventPatch {
+                start: Some(copy.start),
+                end: Some(copy.end),
+                title: Some(Some("Renamed".to_owned())),
+                ..EventPatch::default()
+            },
+        )
+        .expect("patch echo");
+        let readback = project(&patched);
+        assert_eq!(readback.start, original.start);
+        assert_eq!(readback.end, original.end);
+        assert_eq!(readback.recurrence, original.recurrence);
     }
 
     /// A parameter the projection does not keep - an `X-` one, a second
