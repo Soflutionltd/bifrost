@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Fixture {
     stub: Arc<StubAccount>,
+    cursors: Arc<crate::cursor::CursorRegistry>,
     ingress: Arc<PushIngress>,
     generation: watch::Sender<crate::types::AccountGeneration>,
     topology: watch::Sender<crate::engine::PushTopologyGeneration>,
@@ -101,10 +102,11 @@ impl Fixture {
         });
         let throttles = Arc::new(ThrottleBucket::default());
         let shutdown = CancellationToken::new();
+        let cursors = Arc::new(crate::cursor::CursorRegistry::new());
         let supervisor = PushSupervisor {
             account_id: bifrost_types::AccountId("lanes".into()),
             current,
-            cursors: Arc::new(crate::cursor::CursorRegistry::new()),
+            cursors: Arc::clone(&cursors),
             generation: gen_rx,
             topology: topo_rx,
             ingress: Arc::clone(&ingress),
@@ -121,6 +123,7 @@ impl Fixture {
         settle().await;
         Self {
             stub,
+            cursors,
             ingress,
             generation,
             topology,
@@ -190,6 +193,51 @@ async fn a_lane_failing_restart_account_through_a_long_pause_submits_one_request
     assert!(f.recovery.try_recv().is_err());
     f.finish().await;
 }
+#[tokio::test(start_paused = true)]
+async fn scope_attribution_preserves_the_provider_push_observation_on_receipt() {
+    let scope = bifrost_types::CursorScope::Folder(bifrost_types::FolderId("shared".into()));
+    let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::ScopeRevoked {
+            scope: scope.clone(),
+        },
+    ))
+    .try_build()
+    .unwrap();
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![vec![
+            S::FailObserved {
+                scope: scope.clone(),
+                error: error.clone(),
+                observed: Arc::clone(&observed),
+                release: Arc::clone(&release),
+            },
+            S::AwaitStop,
+        ]],
+        0,
+        false,
+        false,
+    )
+    .await;
+    observed.notified().await;
+    let generation = *f.generation.borrow();
+    let before = Stamp::at_receipt(generation, &f.cursors, Some(&scope), &error);
+    assert!(
+        f.cursors
+            .put(crate::test_common::cursor_for(&scope, b"restored"))
+    );
+    release.notify_one();
+    let request = f.recovery.recv().await.expect("scoped recovery");
+    assert!(
+        matches!(request, SupervisorRequest::Worker(ReopenRequest::Recovery {
+        stamp, scope: Some(target), ..
+    }) if stamp == before && target == scope)
+    );
+    f.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_reopen_queue_does_not_stop_session_polling_or_stop() {
     let f = Fixture::new(

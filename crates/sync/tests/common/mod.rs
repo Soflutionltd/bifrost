@@ -274,6 +274,13 @@ pub enum SessionStep {
     Emit(bifrost_types::PushSessionEvent),
     /// Wait for the notify before the next step.
     Park(Arc<tokio::sync::Notify>),
+    /// Observe an engine scope, wait, then return the provider refusal.
+    FailObserved {
+        scope: CursorScope,
+        error: AccountError,
+        observed: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
     /// Wait for stop, then end `Stopped`.
     AwaitStop,
     /// Wait for stop, spend the duration on cleanup, then end `Stopped`.
@@ -1494,6 +1501,12 @@ impl Account for StubAccount {
                         yield event;
                     }
                     SessionStep::Park(notify) => notify.notified().await,
+                    SessionStep::FailObserved { scope, error, observed, release } => {
+                        let observation = gate.observe_scope(&scope);
+                        observed.notify_one();
+                        release.notified().await;
+                        yield bifrost_types::PushScopeObservation::unit_failed(observation, error);
+                    }
                     SessionStep::AwaitStop | SessionStep::AwaitStopFor(_) => {
                         stop.stopped().await;
                         log.lock().unwrap()[index].stopped = true;

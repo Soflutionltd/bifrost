@@ -248,6 +248,65 @@ async fn restored_scope_walk_quarantine_rechecks_vacancy_under_the_establishment
     engine.detach(&id).await.expect("detach");
 }
 
+#[tokio::test]
+async fn scope_attribution_spares_a_cursor_restored_after_an_inline_refusal() {
+    fn refusal() -> AccountError {
+        revoked(&folder("shared"))
+    }
+
+    let scope = folder("shared");
+    let mut account = common::StubAccount::new(vec![]);
+    account.establish_error = Some(refusal);
+    let (engine, slot, id) = attach(
+        "inline-recovery-owner",
+        Arc::new(common::StubFactory::queue(vec![Arc::new(account)])),
+    )
+    .await;
+    let writer = slot.writer();
+    let ctx = slot.recovery(&writer);
+    let epoch = ctx.cursors.lifecycle_epoch(&scope);
+    let fence = ctx.coverage.scope_fence(&scope);
+    let reopen = ctx.reopen_lock.lock().await;
+    let mut repair = std::pin::pin!(re_establish_scope_with_backoff(
+        &ctx,
+        scope.clone(),
+        &ctx.control,
+        fence,
+        Continuation {
+            epoch,
+            origin: Origin::Resume
+        },
+    ));
+    // The repair holds the owner across its first writer exchange. Queue the
+    // install before it can return the refusal and reacquire the owner.
+    assert!(futures::poll!(&mut repair).is_pending());
+    let owner = ctx.coverage.establishment_owner(&scope);
+    let mut install = std::pin::pin!(owner.acquire_preempting());
+    assert!(futures::poll!(&mut install).is_pending());
+    let restored = common::cursor_for(&scope, b"restored");
+    tokio::join!(repair, async {
+        let _owner = install.await;
+        assert!(ctx.cursors.put(restored.clone()));
+    });
+    assert_eq!(ctx.cursors.snapshot(&scope), Some(restored));
+    assert_eq!(ctx.cursors.lifecycle_epoch(&scope), epoch);
+    // A refusal of the current registration still takes the folder offline.
+    re_establish_scope_with_backoff(
+        &ctx,
+        scope.clone(),
+        &ctx.control,
+        fence,
+        Continuation {
+            epoch,
+            origin: Origin::Resume,
+        },
+    )
+    .await;
+    assert!(ctx.cursors.snapshot(&scope).is_none());
+    drop(reopen);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// Receipt stamps require an exact target even when the scope is vacant.
 #[test]
 fn a_receipt_stamp_names_only_the_directive_target() {

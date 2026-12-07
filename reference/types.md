@@ -192,6 +192,11 @@ Push streams also drain: the provider owns session cleanup and its terminal
 `Failed` or `Ended` event. Draining means continued polling by the consumer,
 not a background task or a guarantee that a stalled provider finishes.
 Provider shutdown guards remain active inside these admitted streams.
+A push caller can supply a scope observer through `PushGate`. Providers
+sample before a request and attach the opaque identity to the matching
+`ObservedUnitFailed` event. The sync engine uses that earlier identity to
+keep a user's restored folder online if an old refusal is delayed. Without
+an observer the provider yields `UnitFailed`.
 
 This is the gate's policy, not a promise that every consumer drains. The sync
 engine, as consumer, stops polling a bulk campaign's stream when its own detach

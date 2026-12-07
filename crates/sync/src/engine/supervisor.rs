@@ -168,8 +168,7 @@ impl Stamp {
     /// safe, because the restored cursor's own poll reports a revocation
     /// that still holds, stamped with its own drive. What the sample cannot
     /// fence is a replacement between the provider's observation and
-    /// receipt; the IMAP push lane fences that side itself (its transition
-    /// stamp, rechecked per yielded refusal).
+    /// receipt. IMAP attaches the scope stamp it sampled before its request.
     pub(crate) fn at_receipt(
         generation: crate::types::AccountGeneration,
         cursors: &crate::cursor::CursorRegistry,
@@ -188,7 +187,7 @@ impl Stamp {
         }
     }
 
-    pub(super) fn for_scope(
+    pub(crate) fn for_scope(
         generation: crate::types::AccountGeneration,
         cursors: &crate::cursor::CursorRegistry,
         scope: &CursorScope,

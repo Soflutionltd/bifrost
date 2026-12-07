@@ -14,7 +14,8 @@ use crate::{
 use arc_swap::ArcSwap;
 use bifrost_types::{
     Account, AccountError, AccountId, EngineDirective, PushGate, PushLaneKind, PushLaneSpec,
-    PushSessionEnd, PushSessionEvent, SessionStop, SyncEvent, Warning, WarningKind,
+    PushScopeObservation, PushSessionEnd, PushSessionEvent, SessionStop, SyncEvent, Warning,
+    WarningKind,
 };
 use futures::{FutureExt, StreamExt};
 use std::{
@@ -28,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PushSupervisor {
     pub account_id: AccountId,
     pub current: Arc<ArcSwap<crate::types::Incarnation>>,
-    /// Read only to stamp a scoped directive with the cursor it found
-    /// registered on receipt ([`Stamp::at_receipt`]).
+    /// Supplies scope identities before provider work or on receipt when
+    /// a provider supplies no prior observation.
     pub cursors: Arc<crate::cursor::CursorRegistry>,
     pub generation: watch::Receiver<crate::types::AccountGeneration>,
     pub topology: watch::Receiver<crate::engine::PushTopologyGeneration>,
@@ -182,6 +183,7 @@ impl PushSupervisor {
         &self,
         error: AccountError,
         generation: crate::types::AccountGeneration,
+        observation: Option<PushScopeObservation>,
         pending: &mut VecDeque<ReopenRequest>,
         index: usize,
         park: bool,
@@ -205,14 +207,27 @@ impl PushSupervisor {
             RecoveryPlan::Engine(d) => {
                 let restart = matches!(d, EngineDirective::RestartAccount);
                 let scope = d.target_scope();
-                // Sampled on receipt: a refusal queued behind a re-establishment
-                // of its folder must not quarantine or reset the fresh cursor.
-                let stamp = Stamp::at_receipt(generation, &self.cursors, scope.as_ref(), &error);
-                pending.push_back(ReopenRequest::Recovery {
-                    scope,
-                    error,
-                    stamp,
-                });
+                let stamp = match (&scope, observation) {
+                    (Some(target), Some(observation)) => observation
+                        .identity::<(bifrost_types::CursorScope, Stamp)>()
+                        .filter(|(observed, _)| observed == target)
+                        .map(|(_, stamp)| *stamp),
+                    _ => Some(Stamp::at_receipt(
+                        generation,
+                        &self.cursors,
+                        scope.as_ref(),
+                        &error,
+                    )),
+                };
+                // Never relabel a provider observation with a new cursor,
+                // even if the provider returned it for a different scope.
+                if let Some(stamp) = stamp {
+                    pending.push_back(ReopenRequest::Recovery {
+                        scope,
+                        error,
+                        stamp,
+                    });
+                }
                 LaneDisposition {
                     delay: Duration::ZERO,
                     action: if restart {
@@ -422,6 +437,12 @@ impl PushSupervisor {
                 }
                 .boxed()
             });
+            let cursors = Arc::clone(&self.cursors);
+            let gate = gate.with_scope_observer(move |scope| {
+                let stamp =
+                    Stamp::for_scope(generation, &cursors, scope, cursors.lifecycle_epoch(scope));
+                PushScopeObservation::new((scope.clone(), stamp))
+            });
             let mut session = account.push_stream(spec.lane, session_stop, gate);
             let mut established = false;
             let mut max_hint = Duration::ZERO;
@@ -468,7 +489,11 @@ impl PushSupervisor {
                         Some(PushSessionEvent::Warning(w)) => broadcast(&self.target(), SyncEvent::Warning(w)),
                         Some(PushSessionEvent::UnitFailed(e)) => {
                             last_error = Some(e.clone());
-                            max_hint = max_hint.max(self.failure(e, generation, &mut pending, index, false).delay);
+                            max_hint = max_hint.max(self.failure(e, generation, None, &mut pending, index, false).delay);
+                        }
+                        Some(PushSessionEvent::ObservedUnitFailed(e, observation)) => {
+                            last_error = Some(e.clone());
+                            max_hint = max_hint.max(self.failure(e, generation, Some(observation), &mut pending, index, false).delay);
                         }
                         Some(e @ (PushSessionEvent::Failed(_) | PushSessionEvent::Ended(_))) => break e,
                         None => {
@@ -508,7 +533,7 @@ impl PushSupervisor {
                     let LaneDisposition {
                         delay: hint,
                         action,
-                    } = self.failure(e, generation, &mut pending, index, true);
+                    } = self.failure(e, generation, None, &mut pending, index, true);
                     if connection {
                         owe = true;
                     }

@@ -668,6 +668,22 @@ pub(in crate::engine) async fn restart_scope_admitted(
     .await;
 }
 
+/// The reopen lock does not serialize deferred inventory installs. Check the
+/// failed walk or drive again under the scope owner so a shared folder a user
+/// just regained keeps its fresh cursor.
+pub(super) async fn quarantine_attributed(
+    ctx: &RecoveryContext<'_>,
+    scope: CursorScope,
+    error: AccountError,
+) {
+    let Some(_owner) = scope_owner(ctx, &scope).await else {
+        return;
+    };
+    if !stale_attribution(ctx, &EngineDirective::DisableScope(scope.clone())) {
+        disable_scope(ctx, scope, error).await;
+    }
+}
+
 /// Quarantine a single scope: delete its in-memory and durable cursor and
 /// drop it from the membership index (`CursorRegistry::delete` does both),
 /// then broadcast a scoped operator warning. The per-scope poll loop
@@ -909,6 +925,7 @@ async fn re_establish_scope_inner(
             .topology_generation_with(|| ctx.current.load_full());
         let acc: &dyn Account = acc_arc.as_ref().as_ref();
         let mut purge = PurgeEvidence::None;
+        let mut failed_scope = None;
         let result = run_establish(
             &ctx.account_id,
             acc,
@@ -927,6 +944,7 @@ async fn re_establish_scope_inner(
             continuation.epoch,
             &mut purge,
             crate::engine::establish::WalkPolicy::Walk,
+            Some(&mut failed_scope),
         )
         .await;
         match purge {
@@ -1066,7 +1084,13 @@ async fn re_establish_scope_inner(
                     RecoveryPlan::Engine(EngineDirective::DisableScope(quarantined))
                         if quarantined == scope =>
                     {
-                        disable_scope(ctx, quarantined, err.clone()).await;
+                        if let Some(stamp) = failed_scope {
+                            // This verdict belongs to the repair just run,
+                            // with its own scope identity.
+                            let mut failed = ctx.slot.recovery(ctx.writer);
+                            stamp.apply(&mut failed, Some(&quarantined));
+                            quarantine_attributed(&failed, quarantined, err).await;
+                        }
                         return;
                     }
                     RecoveryPlan::Engine(EngineDirective::SchemaIncompatible) => {

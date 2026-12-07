@@ -270,8 +270,6 @@ impl Campaign {
         remaining: Vec<bifrost_types::ObjectId>,
         report: Option<crate::mutation::readback::ReadbackReport>,
         reassertion: &bifrost_types::MutationReassertion,
-        throttles: &crate::throttle::ThrottleBucket,
-        account_id: &AccountId,
     ) -> Vec<crate::ReopenRequest> {
         let mut directives = Vec::new();
         if let Some(report) = report {
@@ -292,9 +290,6 @@ impl Campaign {
                 }
             }
             if let Some(error) = report.termination {
-                if let Error::Account(error) = &error {
-                    crate::recovery::observe_failure_throttles(throttles, account_id, error);
-                }
                 self.first_error.get_or_insert(error);
             }
             self.read_back(index, remaining, Some(&report.objects), reassertion);

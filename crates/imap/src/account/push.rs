@@ -518,8 +518,9 @@ pub(crate) fn push_stream(
     account: ImapAccount,
     lane: bifrost_types::PushLane,
     stop: bifrost_types::SessionStop,
+    gate: bifrost_types::PushGate,
 ) -> AccountStream<bifrost_types::PushSessionEvent> {
-    use bifrost_types::{PushSessionEnd as End, PushSessionEvent as E};
+    use bifrost_types::{PushScopeObservation, PushSessionEnd as End, PushSessionEvent as E};
     let Some(lease) = account.push.leases.get(usize::from(lane.0)).cloned() else {
         let error = bifrost_types::push_lane_contract_error(
             bifrost_types::Protocol::Imap,
@@ -574,6 +575,9 @@ pub(crate) fn push_stream(
                 if current != folder { walk = retained(&current); }
                 let folder = current;
                 let observation = walk.entry.as_ref().map(|entry| (entry, entry.begin_selection()));
+                // Retain what the engine knew before SELECT. A folder restored
+                // after we yield its refusal should keep its new cursor.
+                let scope_observation = gate.observe_scope(&folder_scope(&folder));
                 let selected = tokio::select! {
                     () = stop.stopped() => break,
                     () = account.shutdown.cancelled() => break,
@@ -586,8 +590,14 @@ pub(crate) fn push_stream(
                         let e = walk.error(e, ImapErrorContext::operation(AccountOperation::PushStream));
                         // A stale refusal only re-chooses: the next attempt
                         // reports the folder's current state instead.
-                        if select_excludes(&e, &folder) { if exclude(&account, &folder, stamp) { yield E::UnitFailed(e); } yield E::Ended(End::Reconfigure); }
-                        else { yield E::Failed(e); }
+                        if select_excludes(&e, &folder) {
+                            if exclude(&account, &folder, stamp) {
+                                yield PushScopeObservation::unit_failed(scope_observation, e);
+                            }
+                            yield E::Ended(End::Reconfigure);
+                        } else {
+                            yield E::Failed(e);
+                        }
                         return;
                     }
                 };
@@ -604,6 +614,18 @@ pub(crate) fn push_stream(
                     // topology changes, and a refusal of THIS list is judged
                     // against what the list was built from.
                     let (mut watched, notify_stamp) = { let scopes = account.push.scopes.lock().expect("push scopes lock poisoned"); (scopes.watched_folders(), scopes.stamp()) };
+                    let mut observations = HashMap::new();
+                    if account.push.supports_notify && conn.server_profile().supports_notify()
+                        && watched.iter().any(|name| *name != folder)
+                    {
+                        let targets = std::iter::once(&folder)
+                            .chain(watched.iter().filter(|name| **name != folder));
+                        for name in targets {
+                            if let Some(identity) = gate.observe_scope(&folder_scope(name)) {
+                                observations.insert(name.clone(), identity);
+                            }
+                        }
+                    }
                     let notify = tokio::select! { () = stop.stopped() => break 'assignment, () = account.shutdown.cancelled() => break 'assignment, result = register_notify(&conn, &folder, &watched, registered_others, account.push.supports_notify, account.command_timeout()) => result };
                     let (registered, denied) = match notify {
                         Ok(Some(registration)) => registration,
@@ -654,7 +676,9 @@ pub(crate) fn push_stream(
                                 // refusal before the next is pulled, so a
                                 // quarantine and restore can land between two.
                                 for (target, error) in excluded {
-                                    if still_excluded(&account, &target, notify_stamp) { yield E::UnitFailed(error); }
+                                    if still_excluded(&account, &target, notify_stamp) {
+                                        yield PushScopeObservation::unit_failed(observations.remove(&target), error);
+                                    }
                                 }
                                 yield E::Ended(End::Reconfigure);
                                 return;
@@ -1633,7 +1657,12 @@ mod assignment_tests {
         exclude(&account, &folder, version);
         assert!(choose_assignment(&account, 0).is_none());
         let (stopper, stop) = bifrost_types::SessionStop::pair();
-        let mut session = push_stream(account.clone(), bifrost_types::PushLane(0), stop);
+        let mut session = push_stream(
+            account.clone(),
+            bifrost_types::PushLane(0),
+            stop,
+            bifrost_types::PushGate::open(),
+        );
         let mut next = Box::pin(session.next());
         assert!(futures::poll!(&mut next).is_pending());
         stopper.stop();

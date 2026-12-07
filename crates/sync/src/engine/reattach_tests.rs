@@ -734,6 +734,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
+        None,
     );
     tokio::pin!(establish);
     if exhaust {
@@ -856,6 +857,7 @@ async fn the_resume_read_refusals_report_their_own_evidence() {
             ctx.cursors.lifecycle_epoch(&SCOPE),
             &mut purge,
             crate::engine::establish::WalkPolicy::Walk,
+            None,
         )
         .await;
         assert!(result.is_err());
@@ -898,6 +900,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
+        None,
     );
     tokio::pin!(establish);
 
@@ -1652,6 +1655,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
             ctx.cursors.lifecycle_epoch(&SCOPE),
             &mut crate::engine::establish::PurgeEvidence::None,
             crate::engine::establish::WalkPolicy::Walk,
+            None,
         )
         .await;
         assert!(matches!(result, Err(Error::Superseded)));
@@ -2284,6 +2288,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         ctx.cursors.lifecycle_epoch(&SCOPE),
         &mut purge,
         crate::engine::establish::WalkPolicy::Walk,
+        None,
     );
     tokio::pin!(establish);
     tokio::select! {

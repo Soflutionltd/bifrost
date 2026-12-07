@@ -403,8 +403,6 @@ impl SyncEngine {
                     remaining,
                     result,
                     &account.capabilities().mutation.reassertion,
-                    &slot.throttles,
-                    account_id,
                 );
                 drop(activity);
                 drop(admission);

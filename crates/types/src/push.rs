@@ -2,7 +2,8 @@
 //! `Account::push_stream`, plus the shared single-driver lease.
 
 use crate::{
-    Account, AccountError, AccountOperation, InvalidationHint, Protocol, PushCapability, Warning,
+    Account, AccountError, AccountOperation, CursorScope, InvalidationHint, Protocol,
+    PushCapability, Warning,
 };
 use futures::{
     FutureExt,
@@ -75,6 +76,8 @@ pub enum PushSessionEvent {
     /// One unit of the session failed (a Graph row, an IMAP folder); the
     /// session continues or ends per the `push_stream` contract.
     UnitFailed(AccountError),
+    /// A unit failure tied to the scope observed before the provider request.
+    ObservedUnitFailed(AccountError, PushScopeObservation),
     /// The session ended on a classified failure. Always the last item.
     Failed(AccountError),
     /// The session ended without a classified failure. Always the last item.
@@ -154,27 +157,82 @@ impl std::fmt::Debug for SessionStopper {
     }
 }
 
-/// Engine-to-provider throttle gate. A Registration session awaits `clear()`
-/// (selecting on its `SessionStop` and the account shutdown) before every
+/// Opaque, consumer-supplied scope identity that a provider returns with a
+/// failure of the request it observed.
+#[derive(Debug, Clone)]
+pub struct PushScopeObservation(Arc<dyn std::any::Any + Send + Sync>);
+
+impl PushScopeObservation {
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(identity: T) -> Self {
+        Self(Arc::new(identity))
+    }
+
+    #[must_use]
+    pub fn identity<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+
+    /// Callers without an observation still receive the ordinary unit failure.
+    #[must_use]
+    pub fn unit_failed(observation: Option<Self>, error: AccountError) -> PushSessionEvent {
+        match observation {
+            Some(observation) => PushSessionEvent::ObservedUnitFailed(error, observation),
+            None => PushSessionEvent::UnitFailed(error),
+        }
+    }
+}
+
+type ScopeObserver = dyn Fn(&CursorScope) -> PushScopeObservation + Send + Sync;
+
+/// Engine-to-provider throttle gate and optional scope observer.
+/// A Registration session awaits `clear()` (selecting on its `SessionStop`
+/// and the account shutdown) before every
 /// maintenance request, so an engine throttle hold recorded while the session
 /// is live holds that session's next request. `bifrost-types` has no Tokio
 /// dependency, so the engine supplies the waiting future.
 #[derive(Clone)]
-pub struct PushGate(Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>);
+pub struct PushGate {
+    clear: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
+    observe_scope: Option<Arc<ScopeObserver>>,
+}
 impl PushGate {
     /// A gate that never holds, for callers without an engine.
     #[must_use]
     pub fn open() -> Self {
-        Self(None)
+        Self {
+            clear: None,
+            observe_scope: None,
+        }
     }
     #[must_use]
     pub fn new(clear: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
-        Self(Some(Arc::new(clear)))
+        Self {
+            clear: Some(Arc::new(clear)),
+            observe_scope: None,
+        }
+    }
+
+    /// Supply the scope identity to be captured before provider requests that
+    /// can issue scoped recovery directives.
+    #[must_use]
+    pub fn with_scope_observer(
+        mut self,
+        observe: impl Fn(&CursorScope) -> PushScopeObservation + Send + Sync + 'static,
+    ) -> Self {
+        self.observe_scope = Some(Arc::new(observe));
+        self
+    }
+
+    /// Observe the given scope before issuing the provider request.
+    #[must_use]
+    pub fn observe_scope(&self, scope: &CursorScope) -> Option<PushScopeObservation> {
+        self.observe_scope.as_ref().map(|observe| observe(scope))
     }
     /// Resolves once no engine hold covers this lane's work (at once for
     /// `open()`).
     pub fn clear(&self) -> BoxFuture<'static, ()> {
-        self.0
+        self.clear
             .as_ref()
             .map_or_else(|| futures::future::ready(()).boxed(), |clear| clear())
     }
@@ -182,7 +240,7 @@ impl PushGate {
 impl std::fmt::Debug for PushGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PushGate")
-            .field("open", &self.0.is_none())
+            .field("open", &self.clear.is_none())
             .finish()
     }
 }
@@ -226,7 +284,7 @@ impl Drop for LaneLeaseGuard {
 /// first drives the lane); a claim that fails yields one
 /// `push_lane_contract_error(protocol, lane, "already driven")` and ends.
 /// `inner` is built only after a successful claim. On a terminal item
-/// (`Failed` or `Ended`; `UnitFailed` is not terminal) the inner stream is
+/// (`Failed` or `Ended`) the inner stream is
 /// dropped first, so whatever it guards (a connection, a live subscription)
 /// is disposed of before a replacement can claim the lane, then the lease,
 /// and only then is the item returned. A body that ends without a terminal

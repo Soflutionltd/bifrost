@@ -69,6 +69,7 @@ async fn assert_retired_establishment_writes_nothing(mark_pending: bool) {
         epoch,
         &mut PurgeEvidence::None,
         super::WalkPolicy::Walk,
+        None,
     )
     .await;
     assert!(
@@ -146,6 +147,7 @@ async fn a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read() {
             // The deferred walk leaves the claimed row unconfirmed too; the
             // fusion arm pins the same outcome on the walking path.
             super::WalkPolicy::Walk,
+            None,
         )
         .await;
         writer

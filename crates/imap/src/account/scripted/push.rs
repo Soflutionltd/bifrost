@@ -340,8 +340,15 @@ async fn a_refused_push_dial_fails_the_session_without_redialing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_nonexistent_selected_folder_is_excluded_and_the_session_reconfigures() {
+    for observed in [false, true] {
+        assert_nonexistent_selected_folder_is_excluded(observed).await;
+    }
+}
+
+async fn assert_nonexistent_selected_folder_is_excluded(observed: bool) {
     use bifrost_types::{
-        Account, PushGate, PushLane, PushSessionEnd as End, PushSessionEvent as E, SessionStop,
+        Account, PushGate, PushLane, PushScopeObservation, PushSessionEnd as End,
+        PushSessionEvent as E, SessionStop,
     };
     use futures::StreamExt;
     let (account, peer, mut dials) = session_account(2, 1, false).await;
@@ -349,12 +356,26 @@ async fn a_nonexistent_selected_folder_is_excluded_and_the_session_reconfigures(
         .push_subscribe(&[push_folder("gone")])
         .await
         .unwrap();
-    let mut session = account.push_stream(PushLane(0), SessionStop::never(), PushGate::open());
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let identity = Arc::new(AtomicUsize::new(1));
+    let mut gate = PushGate::open();
+    if observed {
+        let identity = Arc::clone(&identity);
+        gate = gate.with_scope_observer(move |scope| {
+            assert_eq!(*scope, push_folder("gone"));
+            PushScopeObservation::new(identity.load(Ordering::SeqCst))
+        });
+    }
+    let mut session = account.push_stream(PushLane(0), SessionStop::never(), gate);
     let script = async {
         let mut server = dials.servers.recv().await.unwrap();
         let auth = read_line(&mut server).await;
         session_auth(&mut server, &auth).await;
         let select = read_line(&mut server).await;
+        identity.store(2, Ordering::SeqCst);
         respond(
             &mut server,
             &format!("{} NO [NONEXISTENT] gone\r\n", tag_of(&select)),
@@ -363,7 +384,12 @@ async fn a_nonexistent_selected_folder_is_excluded_and_the_session_reconfigures(
         server
     };
     let (event, server) = tokio::join!(session.next(), script);
-    assert!(matches!(event, Some(E::UnitFailed(_))));
+    if observed {
+        assert!(matches!(event, Some(E::ObservedUnitFailed(_, observation))
+            if observation.identity::<usize>() == Some(&1)));
+    } else {
+        assert!(matches!(event, Some(E::UnitFailed(_))));
+    }
     assert!(matches!(
         session.next().await,
         Some(E::Ended(End::Reconfigure))

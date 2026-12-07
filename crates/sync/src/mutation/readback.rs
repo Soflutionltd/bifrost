@@ -41,7 +41,7 @@ pub async fn run_readback_guard(
     guard_outcome(account, ids, ReadbackTarget::Flags(op)).await
 }
 
-/// Where a read-back pass reports every per-item hydration failure it
+/// Where a read-back pass reports every hydration failure it
 /// absorbs. The guards count such a failure as `uncertain` and move on, which
 /// is right for the ACCOUNTING - but a hydration that failed on a 429 carries
 /// a provider throttle deadline, and absorbing it silently hid that deadline
@@ -162,11 +162,20 @@ pub(crate) struct ReadbackReport {
     /// One entry per requested id, pre-filled `Unresolved`; the placeholder is
     /// not an observation.
     pub(crate) objects: HashMap<ObjectId, ObjectReadback>,
-    /// Per-item hydration failures whose recovery is `Engine(_)`, including
+    /// Hydration failures whose recovery is `Engine(_)`, including
     /// failures for ids that were never requested.
     pub(crate) engine_failures: Vec<(bifrost_types::AccountError, crate::Stamp)>,
     /// A stream-level termination, returned as before.
     pub(crate) termination: Option<Error>,
+}
+
+impl ReadbackReport {
+    fn record_failure(&mut self, error: &bifrost_types::AccountError, sink: ReadbackErrorSink<'_>) {
+        let stamp = sink.map_or(crate::Stamp::Unattributed, |record| record(error));
+        if matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(_)) {
+            self.engine_failures.push((error.clone(), stamp));
+        }
+    }
 }
 
 pub(crate) async fn run_object_readback(
@@ -203,10 +212,7 @@ pub(crate) async fn run_object_readback(
                         ItemOutcome::Succeeded(_) => None,
                     };
                     if let Some(error) = error {
-                        let stamp = sink.map_or(crate::Stamp::Unattributed, |record| record(error));
-                        if matches!(error.recovery(), bifrost_types::RecoveryClass::Engine(_)) {
-                            report.engine_failures.push((error.clone(), stamp));
-                        }
+                        report.record_failure(error, sink);
                     }
                     let (id, observation) = match item {
                         ItemOutcome::Succeeded(success) => {
@@ -272,6 +278,9 @@ pub(crate) async fn run_object_readback(
             }
             SyncEvent::Done(_) => break,
             SyncEvent::Terminated(error) => {
+                // A failed read can reveal the same stale folder or connection
+                // as a failed item. Repair it even if no object verdict arrived.
+                report.record_failure(&error, sink);
                 report.termination = Some(Error::Account(error));
                 break;
             }

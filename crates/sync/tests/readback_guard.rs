@@ -3894,6 +3894,34 @@ async fn a_campaigns_read_back_directive_is_declined_after_its_account_restart()
     second_campaign_establishes_account(&engine, &id, &state).await;
 }
 #[tokio::test(start_paused = true)]
+async fn scope_attribution_forwards_a_readback_stream_termination() {
+    let state = reassert_state(
+        &["a"],
+        vec![round(&["a"], ItemScript::Uncertain(retryable_transport()))],
+    );
+    *state.readback_termination.lock().unwrap() = Some(engine_error());
+    let (engine, id) = reassert_engine(&state, 3, 10, true, None).await;
+    let report = cohort_run(&engine, &id, &["a"]).await.unwrap();
+    assert!(
+        matches!(report.error.as_deref(), Some(Error::Account(error)) if matches!(
+            error.recovery(),
+            bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(CursorScope::Account))
+        ))
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state.establishes.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("read-back termination reaches scope recovery");
+    assert_eq!(
+        *state.establishes.lock().unwrap(),
+        vec![CursorScope::Account]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_guarded_stream_state_refresh_termination_still_retries_with_frozen_versions() {
     let state = reassert_state(
         &["g", "u"],

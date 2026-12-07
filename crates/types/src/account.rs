@@ -822,9 +822,9 @@ pub trait Account: Send + Sync {
     /// - S2. A session never retries after a failure. A `Connection` session
     ///   ends at its first failure (`Failed` or `Ended(Lost)`), except that a
     ///   failure local to one unit of its assignment is reported as
-    ///   `UnitFailed`, the unit is removed, and the session ends
-    ///   `Ended(Reconfigure)`; and a retryable failure of an optional
-    ///   coverage extension is reported as `UnitFailed` while the session
+    ///   `UnitFailed` or `ObservedUnitFailed`, the unit is removed, and the
+    ///   session ends `Ended(Reconfigure)`; and a retryable failure of an
+    ///   optional coverage extension is reported as `UnitFailed` while the session
     ///   continues on its base coverage.
     /// - S3. A `Registration` session runs maintenance passes, the first at
     ///   session start. A pass attempts every due unit once, reports every
@@ -847,7 +847,9 @@ pub trait Account: Send + Sync {
     ///   must outlive a drop run in account-owned tasks, and `close()`
     ///   settles them, bounded.
     /// - S9. `Established` precedes any coverage-dependent progress.
-    /// - S10. `UnitFailed` errors carry their own scope attribution.
+    /// - S10. Unit failures carry their own error scope. A provider that
+    ///   samples `PushGate::observe_scope` before a request returns that
+    ///   observation with the matching unit failure.
     /// - S11. One live session per lane: a second concurrent session on a
     ///   driven lane, or a session on a lane not in `push_lanes()`, yields
     ///   one `Failed(push_lane_contract_error(..))` and ends.

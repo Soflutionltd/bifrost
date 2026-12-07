@@ -1204,9 +1204,9 @@ impl Account for ImapAccount {
         &self,
         lane: bifrost_types::PushLane,
         stop: bifrost_types::SessionStop,
-        _gate: bifrost_types::PushGate,
+        gate: bifrost_types::PushGate,
     ) -> AccountStream<bifrost_types::PushSessionEvent> {
-        push::push_stream(self.clone(), lane, stop)
+        push::push_stream(self.clone(), lane, stop, gate)
     }
 
     // IMAP does not yet mint BlobHandles from BODYSTRUCTURE part metadata.

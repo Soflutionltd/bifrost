@@ -366,15 +366,7 @@ async fn handle_engine_directive(
             engine_pause(ctx, PauseReason::OperatorOverrideRequired);
         }
         EngineDirective::DisableScope(directive_scope) => {
-            // A deferred inventory install is serialized by the scope owner,
-            // independently of the reopen lock. Validate again after acquiring
-            // it so a folder restored while we waited keeps its new cursor.
-            let Some(_owner) = super::scoped::scope_owner(ctx, &directive_scope).await else {
-                return RecoveryFollowUp::None;
-            };
-            if !stale_attribution(ctx, &EngineDirective::DisableScope(directive_scope.clone())) {
-                disable_scope(ctx, directive_scope, error).await;
-            }
+            super::scoped::quarantine_attributed(ctx, directive_scope, error).await;
         }
         // EngineDirective is #[non_exhaustive] from bifrost-types; new
         // variants land here unhandled and require explicit dispatch

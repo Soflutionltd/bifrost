@@ -2600,8 +2600,13 @@ list is built. A refusal naming several folders is validated once and yielded
 one at a time, and the engine may act on one before pulling the next, so each
 is rechecked before its yield (`still_excluded`): a folder withdrawn or
 restored since is not reported, and its own next poll reports a revocation
-that still holds. A same-connection round whose list shrank to the selected
-mailbox (the last other folder withdrawn or unsubscribed) sends `NOTIFY NONE`
+that still holds. When the push caller supplies a scope observer, SELECT and
+NOTIFY sample that identity for each target before sending the command and
+attach it to the corresponding refusal. A restart after the provider yields the
+event still leaves the user's restored folder online because sync evaluates the
+refusal against the observed cursor. A same-connection round whose list shrank
+to the selected mailbox (the last other folder withdrawn or unsubscribed)
+sends `NOTIFY NONE`
 before the next IDLE, so the server stops pushing for the dropped folder. Account-wide directives and repairable scope failures end
 `Failed` without excluding. BYE and IDLE errors never exclude. Lanes take
 their slot from the filtered lexical assignment list, so an exclusion shifts
