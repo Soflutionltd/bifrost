@@ -279,16 +279,6 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
-- **Graph recurrence edits can persist a malformed COUNT.** For an
-  inexactly read weekly series with COUNT=10, a patch containing
-  `FREQ=WEEKLY;COUNT=12,12` sends a numbered range of 12 to Graph: the
-  matcher deduplicates the two values before classifying the request as a
-  range edit, and the new branch (`crates/graph/src/account/calendar.rs`,
-  `crates/graph/src/calendar/recurrence.rs`) bypasses the shared recurrence
-  parser, which rejects comma-separated counts. Validate the original COUNT
-  value before normalization. (GRAPHCOUNT cold review
-  01a25092-12b7-74d0-aa26-4ddcfaf03693, P2, filed per the scope-fence rule.)
-
 - **A transient ledger failure can lose a successful cutover's commit
   verdict.** If the store rejects the write that removes a reattach's
   attempt-owned undo records, `pardon_rows`
@@ -858,11 +848,13 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-- **`Page::truncated` does not reach the engine's page-loss warning.**
-  `announce_page_loss` in `crates/sync/src/engine/passthrough.rs` warns only
-  on `failed_ids` or `skipped_scopes`, so a terminal page a provider marked
-  `truncated` (Graph mail search at the 1,000-result ceiling) reads through
-  the engine as an ordinary end of results. Found by the zero-limit spar.
+- **A forwarded page's warning can land on a reattached account's stream.**
+  `direct_call` in `crates/sync/src/engine/passthrough.rs` captures the
+  account slot before awaiting the provider, then `announce_page_loss` looks
+  the slot up again by `AccountId`. A detach plus reattach under the same id
+  during the call publishes the old attachment's `IncompletePage` on the new
+  attachment's change stream. Fix shape: publish through the delivery handle
+  captured for the call. Found by the PAGETRUNC spar.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the
