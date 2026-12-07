@@ -6101,6 +6101,11 @@ a row it read completely; attach discards on it (see the attach preflight
 above). An acknowledgement token's nested reports decode through the codec's
 own split, so a token never answers `LedgerUnreadable`.
 
+The version history below names the codec's internal classifications:
+`Error::SchemaIncompatible` for a version outside the window and `Error::Other`
+for a corrupt row. The public `decode_ledger`, and so `get_ledger`, reports
+them as `LedgerUnreadable(TooOld | TooNew)` and `LedgerUnreadable(Corrupt)`.
+
 The discharge audit table and the lineage budget table are appended to the
 PAYLOAD rather than widening the header, so the header keeps one shape. The
 lineage table's version moved the retry budget off the discharged root entry;
@@ -6371,9 +6376,17 @@ store.
 
 A lane's identity is the pair of account reset generation and scope lane
 generation. Read both counters and the optional row in the same backend
-snapshot. `invalidate_scope` increments each named lane once, even when
-empty, and makes its old rows unreadable in a single transaction across all
-named scopes. The in-memory store deletes those rows in that transaction.
+snapshot. The engine compares generations for equality only, so the binding
+rule is uniqueness, not arithmetic: a pair never recurs for the same
+`(account, scope, lane)`. Every successful retirement gives each affected lane
+a generation unequal to every one previously exposed for it, and an account
+clear advances the reset identity so every generation the account exposed is
+invalid; lane counters may restart under the new reset. A clear that deleted
+generation records without advancing the reset, or advanced only lanes holding
+rows, would let a writer holding the still-current fence write under a token
+read before the clear. `invalidate_scope` advances each named lane once, even
+when empty, and makes its old rows unreadable in a single transaction across
+all named scopes. The in-memory store deletes those rows in that transaction.
 Each call names its retirement with a `RetirementOp` (the attachment epoch it
 was registered under, then a per-attachment sequence; totally ordered per
 account). The store keeps the highest op applied per lane, durably and across
@@ -6512,7 +6525,12 @@ protect a newer walk retain the evidence. A cold attachment cannot detect an uno
 hidden row: the trait offers selection, not row enumeration.
 
 `put_change_cursor` and `put_backfill` are provided convenience methods and
-must not be overridden. `apply_transition` atomically advances a checkpoint
+must not be overridden. They read the ledger and write it back with the row,
+so a ledger write landing between the two calls is undone. The engine never
+calls them (its single writer uses `apply_transition`); they exist for seeding
+and tests, and a caller must not race them with another write of the same
+account. Their stale-fence refusal comes from the `apply_transition` they
+call, so an unreadable ledger can answer first. `apply_transition` atomically advances a checkpoint
 with its ledger. Required `clear_account_checkpoints` atomically deletes all
 change and backfill rows for one account and persists the supplied ledger;
 backends need a transaction over all three row families and account-wide row
@@ -6551,6 +6569,52 @@ is a legitimate choice for a test double, which is what
 
 `InMemoryCheckpointStore` is the test backend (HashMap-backed). No
 sled / sqlite default; storage is consumer-owned.
+
+### Store conformance suite
+
+`bifrost_sync::store_conformance` checks a consumer's store against this
+contract through the trait. The consumer implements `StoreHarness`: `store()`
+is required, and five optional hooks reach below the trait - `reopen` (a new
+handle over the same durable state, after the harness released the old one),
+`write_raw_ledger`, `fail_next_ledger_read`, `corrupt_change_row` and
+`corrupt_backfill_rows` (replace payload bytes at the codec boundary, keeping
+key, tag and generation). `run` executes every entry of `CHECKS` and returns a
+`Report` of per-check `Outcome`s: `Passed`, `Failed` with every violation
+observed, `Skipped` for a missing hook, or `Inconclusive` when a setup
+operation failed (the trait permits a refused claim) or an operation under test
+returned a plain `Error::CheckpointStore`, which the contract permits even
+after a commit. Inconclusive is not a pass; a typed answer where success was
+owed (`Superseded`, `AttachmentFenced`, a decode classification) is a failure. `run_check` runs one check by its
+stable id. `Report::assert_conforms` accepts skips; a consumer wanting full
+coverage also asserts `skipped()` is empty. Every check mints fresh
+`bifrost-conformance-<uuid>` accounts and leaves its rows, epochs and op
+history behind, so the suite belongs on a disposable namespace.
+
+The checks cover attachment epochs and stale-fence refusal on every mutator
+(including that a refused invalidation did not record its op), transition
+round trips with opaque chain tags, generation authority as equality tokens
+(stale tokens from before a retirement, a lineage begin or either of two
+clears), backfill selection against a model of `backfill_checkpoint_is_later`
+over the rows `backfill_checkpoint_compacts` and same-partition replacement
+leave, written in every order, per-lane retirement-op history across
+`retire_lane`, lineage begins, clears and attachments, `retire_lane`
+semantics, lineage begin comparison and adoption, ledger round trips,
+`LedgerUnreadable` faults that match `decode_ledger`, historical ledger rows
+inside the readable window, retrieval faults that must be `CheckpointStore`
+errors, decode-free metadata, retirement and clear over unreadable rows, and
+durability across a reopen. What a green run cannot show is stated in the
+module doc: crash atomicity, terminality after return, a raw-byte calendar
+tag 3 versus 6 index, and compaction hidden behind a completion marker.
+
+`crates/sync/tests/store_conformance.rs` runs the suite against the in-memory
+store, against a wrapper implementing every hook, and against wrappers with
+one defect each (fence ignored, selection by `items_done`, account-wide op
+high-water, dropped row tags, a lineage begin ignoring its generations or its
+row identity, retrieval fault
+reported as unreadable, decoding before retirement, lineages kept across a
+clear, a reopen that forgets), each asserting its check fails.
+
+### Backfill row selection and compaction
 
 `get_backfill` uses `cursor::store::backfill_checkpoint_is_later`, the public
 engine-owned comparison helper. It compares one lexicographic sort key, so the
@@ -7298,6 +7362,8 @@ crates/sync/src/
     ledger_envelope.rs    // encode_ledger / decode_ledger + error digest
     store.rs              // CheckpointStore trait +
                           // InMemoryCheckpointStore
+  store_conformance.rs    // exported CheckpointStore conformance suite:
+                          // StoreHarness, CHECKS, run / run_check, Report
   scheduler/
     mod.rs                // four-lane Scheduler + admission dispatcher
     lanes.rs              // public LaneQueue + LaneShedPolicy
@@ -7310,6 +7376,7 @@ crates/sync/src/
 
 crates/sync/tests/
   cross_crate_conformance.rs  // cross-crate trait/contract checks
+  store_conformance.rs        // the suite against in-memory, hooked and broken stores
   envelope_roundtrip.rs       // cursor envelope encode/decode tests
   ledger_envelope_roundtrip.rs // durable DebtLedger encode/decode tests
   partition_planner.rs        // backfill partitioner unit tests

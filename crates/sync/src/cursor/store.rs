@@ -3,7 +3,8 @@
 //! The engine's only persistence contract. Consumers wire their own backing
 //! store; the engine never assumes sled / sqlite / rocksdb / anything specific.
 //! The in-memory backend is for tests and for consumers happy to lose state on
-//! process restart.
+//! process restart. [`crate::store_conformance`] checks any implementation
+//! against this contract.
 //!
 //! Four kinds of stored object:
 //! - `ChangeCursor` per `(account, scope)`.
@@ -119,7 +120,12 @@ pub enum ChangeRowIdentity {
 }
 
 /// Durable identity of a lane, including when it has no checkpoint.
-/// Backends may clear lane counters when the account reset counter advances.
+///
+/// Compared for equality only. A pair never recurs for the same
+/// `(account, scope, lane)`: a retirement gives the lane a generation unequal
+/// to every one exposed for it before, and an account clear advances
+/// `account_reset`, invalidating every generation the account exposed.
+/// Backends may restart lane counters when the account reset advances.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LaneGeneration {
     pub account_reset: u64,
@@ -231,8 +237,8 @@ pub trait CheckpointStore: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
     /// Retire every listed scope and lane in one atomic write. This makes old
-    /// rows unreadable and advances even empty lanes. Repeated inputs retire
-    /// the lane once. Retirement leaves the ledger unchanged.
+    /// rows unreadable and gives even empty lanes a new generation. Repeated
+    /// inputs retire the lane once. Retirement leaves the ledger unchanged.
     ///
     /// `op` names the retirement, so one retirement submitted more than once
     /// (by provider ingress and by the writer resolving it, or by a successor
@@ -326,8 +332,8 @@ pub trait CheckpointStore: Send + Sync {
     /// backfill entry per call (O(n) on total partitions per account).
     /// Production backends backing onto a real store should maintain a
     /// per-`(account, scope)` "latest" index for constant-time reads; the trait
-    /// does not require it because the engine calls this infrequently (resume
-    /// path, observability), not on the hot path.
+    /// does not require it because resume reads (through
+    /// [`Self::read_backfill_lane`], which this wraps) are not on the hot path.
     fn get_backfill<'a>(
         &'a self,
         account: &'a AccountId,
@@ -378,8 +384,13 @@ pub trait CheckpointStore: Send + Sync {
     ///
     /// Not atomic in the strict sense - it is two store calls - but it does not
     /// need to be: the ledger it writes back is the one it just read, so a
-    /// crash between them loses nothing. Anything that CHANGES the ledger must
-    /// use [`Self::apply_transition`].
+    /// crash between them loses nothing. A ledger write by someone else between
+    /// the two calls is undone, though, so the caller must not race it with
+    /// another write of the same account; the engine never calls it (its
+    /// writer uses [`Self::apply_transition`]), it exists for seeding and
+    /// tests. A stale fence is refused by that inner call, after the ledger
+    /// read, so an unreadable ledger answers first. Anything that CHANGES the
+    /// ledger must use [`Self::apply_transition`].
     fn put_change_cursor<'a>(
         &'a self,
         account: &'a AccountId,

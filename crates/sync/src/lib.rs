@@ -34,6 +34,7 @@ pub mod push;
 mod recovery;
 pub mod repair;
 pub mod scheduler;
+pub mod store_conformance;
 pub mod throttle;
 pub mod types;
 

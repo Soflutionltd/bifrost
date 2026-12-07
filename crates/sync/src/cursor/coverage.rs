@@ -132,7 +132,7 @@ impl WalkGeneration {
         self.0.to_le_bytes()
     }
 
-    pub(super) const fn restore(value: u64) -> Self {
+    pub(crate) const fn restore(value: u64) -> Self {
         Self(value)
     }
 

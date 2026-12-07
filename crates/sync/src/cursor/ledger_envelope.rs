@@ -196,9 +196,8 @@ fn encode_ledger_v20(ledger: &DebtLedger) -> Vec<u8> {
 }
 
 /// The v21 layout (both purge tables, one domain per entry), labelled
-/// version 21.
-#[cfg(test)]
-fn encode_ledger_v21(ledger: &DebtLedger) -> Vec<u8> {
+/// version 21. Also the store conformance suite's historical fixture.
+pub(crate) fn encode_ledger_v21(ledger: &DebtLedger) -> Vec<u8> {
     let mut bytes =
         encode_ledger_layout(ledger, encode_unsupported_reason, PurgeTables::Both, true);
     bytes[4..8].copy_from_slice(&21u32.to_le_bytes());

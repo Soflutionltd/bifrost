@@ -1,12 +1,13 @@
 //! `InMemoryCheckpointStore` contract tests.
 //!
-//! The in-memory store is the reference `CheckpointStore` every
-//! engine test rides on, and its `get_backfill` "latest by
-//! `items_done`" selection is load-bearing for backfill resume
+//! The in-memory store is the reference `CheckpointStore` every engine test
+//! rides on, and its `get_backfill` selection by
+//! `backfill_checkpoint_is_later` is load-bearing for backfill resume
 //! (`open_pages_resume` / `backfill_complete_recorded` in backfill/plan.rs).
-//! Equal-progress ties are pinned as well: the furthest page upper
-//! bound wins, making resume deterministic and preventing a needless
-//! re-walk from an earlier equal-sized window.
+//! Equal-progress ties are pinned as well: the furthest page upper bound wins,
+//! making resume deterministic and preventing a needless re-walk from an
+//! earlier equal-sized window. The exported conformance suite runs against
+//! this store too, in `store_conformance.rs`.
 
 use bifrost_sync::{CheckpointStore, InMemoryCheckpointStore};
 use bifrost_types::{
