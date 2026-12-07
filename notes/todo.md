@@ -436,13 +436,6 @@ by the yardstick, then build.
   `link_discovered_memberships_at`, so the pairing does not rest on a lock
   the signature cannot express. Hardening, no live defect. (ENGINEMISC spar.)
 
-- **Drive and push retries still take a zero or elapsed hint as no wait.**
-  `recovery::retry_delay` returns the hint's remainder, zero once elapsed,
-  for its non-campaign readers (`multiplexer/mod.rs` drive retry,
-  `push/supervisor.rs`, `multiplexer/lifecycle.rs`). The campaign now floors
-  its writes at `HINTLESS_RETRY_WAIT`; whether a read retry needs the same
-  floor, or its poll cadence already spaces it, was not checked. (ENGINEMISC.)
-
 - **The observer lag warning tells a consumer to reconcile from a durable
   checkpoint an observer does not hold.** `ChangesReceiver` observer lag
   (`crates/sync/src/delivery/mod.rs`, the lag warning text) says "reconcile
@@ -468,31 +461,38 @@ by the yardstick, then build.
   used to repair it by accident. (TDOUBLE implementer lateral.)
 
 - **A cursorless scope can hold a bounded push slot a healthy sibling
-  wanted, and nothing re-admits push between reopens.** Reattach asks push for
-  every discovered intent scope, including one its establishment skipped
+  wanted, and push re-admission has no trigger for scopes that gain a cursor,
+  return, or stop being refused.** Reattach asks push for every discovered
+  intent scope, including one its establishment skipped
   (`crates/sync/src/engine/reattach/transaction.rs`, the RECREATE / RETRY
   asks), because withdrawing it would lose push for good on establishment
   paths that never call `push_restore_scope`. Under IMAP's IDLE budget that
   scope can take the slot a later healthy scope needed, which then polls.
-  Separately, a refused or vanished intent scope, and coverage a degraded
-  restart attempt left owed (including a RECREATE ask withheld by a pending
-  registration hold, which degrades on every attempt, so a short hold
-  leaves push polled until the next reopen though the hold has expired),
-  is asked again only by a reopen: a scope that returns, or a provider that stops refusing, during a
-  steady attachment gets no new admission. Both need an engine-side
-  admission trigger (a fresh definitive refusal as an eligibility rule, and a
-  route back into admission when access returns), distinct from the deferral
-  evidence of a reader, purge or capacity wait.
-- **A long push hold can still pause the account before the degraded
-  restart attempt runs.** `restart_account`'s final attempt commits with push
-  polled when only the recreate ask fails (`RecreateFault::Degrade` in
-  `crates/sync/src/engine/reattach/transaction.rs`), but a recreate `Err`
-  carrying a throttle hold longer than `RepairPacing`'s remaining wait
-  allowance (or several shorter ones) ends the restart with
-  `WaitBudgetExhausted` and pauses `RetryBudgetExhausted` before that attempt
-  is reached. Whether a push-only hold should count against the account
-  repair allowance at all is a pacing ruling. Reported by the spar on the
-  degraded-restart change.
+  Push re-admission (`engine/reattach/readmit.rs`) now re-asks owed coverage
+  and held or stalled RETRY scopes between reopens when the reopen knows when
+  to ask again, but only scopes that have a live cursor at that moment; a scope
+  that gains a cursor later, one that returns to discovery during a steady
+  attachment, and one refused with no hold are asked again only by a reopen.
+  Withdrawing cursorless scopes from the asks becomes safe once every
+  establishment path that installs a live cursor wakes re-admission; that
+  hook (and a definitive-refusal eligibility rule) is the remaining work.
+- **A late operation-local hold on a reopen's push ask does not pace the
+  re-admission that inherits the request.** A reopen that stopped waiting for
+  its RECREATE or RETRY ask (`TimedOut`) commits and arms re-admission on a
+  30 s backoff; the late answer is cleaned up by the guard, and a refusal's
+  operation-local hold lives only on that `Answer`, so the re-admission can
+  ask again before it. Bucket and account-wide holds still apply. A per-id
+  deadline was tried and reverted: it widened holds across budgets and
+  attachments and raced reservation. The timing has to travel with the
+  inherited request across the guard's late cleanup and the generation
+  handoff. (PUSHRETRY spar.)
+- **An old-side push teardown DELETE refusal still spends the account repair
+  allowance.** A reopen's teardown of the old handles feeds a DELETE
+  refusal's hold into `RepairPacing` (`reattach/transaction.rs`, old-side
+  teardown), so a long push-only hold there can still exhaust the allowance
+  and pause the restart, although a RECREATE refusal with a hold no longer
+  can. A held old handle needs a disposition (carry it as an owned orphan
+  where the provider permits overlap). (PUSHRETRY spar.)
 - **A queued push, deferred-walk or campaign `DisableScope` can still
   quarantine a cursor restored since.** Poll and push-reconciler drives now stamp
   `Stamp::Scope` (scope incarnation and epoch, `reference/sync.md`), so their
@@ -822,14 +822,6 @@ Narrow edge cases, audits with no known defect, and design work.
   documents how a direct `Account` consumer persists and migrates a cursor.
   Design work, no consumer asking today.
 
-- **The push sink admits pushes for an account whose detach has begun.**
-  `SyncEngine::detach` removes the slot from `accounts` before
-  `SlotRegistrations` unregisters the sink entry at the end of teardown, so
-  in between `InvalidationSink::push` and `push_attributed` still route to
-  the detaching target and can report `Accepted` for an invalidation its
-  stopping reconciler never acts on, or queue a directive its listener never
-  reads. Retire sink admission when detach begins (or have the detaching
-  target refuse). Found while sparring consumer push attribution.
 - **A restart refused by an unloaded ledger does not fence its condemned
   walk.** `Writer::dispatch` (`crates/sync/src/engine/writer/mod.rs`) latches
   a refused `Restart`'s change mark but does not `invalidate_scope` the
@@ -881,28 +873,28 @@ Narrow edge cases, audits with no known defect, and design work.
 - **`SyncEngine::account_changes_observer`'s doc still calls an observer ack a
   contract violation** (`crates/sync/src/engine/mod.rs`); ring copies now
   carry no `AckToken`, so there is nothing to acknowledge. Reword to say so.
-- **The raw-sender `ChangeDelivery` constructors (`new`, `with_numbered_capacity`)
-  still exist, so a caller keeping a clone bypasses every send guard.**
-  `crates/sync/src/delivery/mod.rs`. The owning constructors
-  `with_ring_capacity(ring)` and `with_capacities(ring, numbered)` build the
-  channel inside the gate; a sentinel or test reader is `observe()`. Remaining
-  raw-sender callers to migrate, then delete the two old doors and rename the
-  owning ones to `new` / `with_numbered_capacity`: `engine/attach.rs` (pass
-  `changes_capacity` to BOTH arguments, and change `SlotContext::_sentinel_rx`
-  in `engine/context.rs` to a `ChangesReceiver` from `observe()` before any
-  producer can publish, with its fixture in `engine/parking_tests.rs`),
-  `multiplexer/` (changes, disturbance_tests, drive_tests, fusion,
-  lifecycle_tests, lineage_tests, tests), `push/` (mod, reconciler,
-  supervisor_tests), `inventory_walk.rs`, `engine/writer/tests.rs`,
-  `engine/writer/repair_publication_tests.rs`, and `cursor/coverage.rs`, whose
-  `a_ledger_cannot_share_receiver_numbers_between_delivery_gates` should become
-  two independently built gates (it never subscribes or publishes, so the
-  shared sender adds no coverage). A reader that polls an `observe()` receiver
-  gets `Ok(ChangeStreamLagged)` where a raw one got `Err(Lagged)`, so a
-  `while let Ok(..) = rx.try_recv()` loop migrated from a raw receiver must be
-  checked for overflow. The same pass could replace `subscribe`'s separate
-  `control` and `coverage` arguments (checked to match) with a door that
-  derives the ledger from the control.
+- **The push unit tests still build `ChangeDelivery` over a raw sender.**
+  `crates/sync/src/delivery/mod.rs` keeps `ChangeDelivery::new(tx)` as a
+  `#[cfg(test)] pub(crate)` door only for `push/mod.rs`, `push/reconciler.rs`
+  and `push/supervisor_tests.rs`. Move them to `with_ring_capacity` plus
+  `observe()` (a `while let Ok(..) = rx.try_recv()` loop must be checked for
+  the observer's `Ok(ChangeStreamLagged)` on overflow), then delete `new`. The
+  owning constructors keep their names: renaming `with_capacities(ring,
+  numbered)` to `with_numbered_capacity` would misname its first argument.
+- **Two `SyncControl`s over one ledger can split a departure's wake target.**
+  `SyncControl::new_with_publications` (`crates/sync/src/control.rs`) can wrap
+  one `PendingCoverage` in two controls with separate checkpoint watches; a
+  receiver subscribed under one wakes only that one, so a `pause` waiter on the
+  other sleeps. Crate-internal only (the engine shares clones of one control).
+  Candidate fix: bind the delivery gate to one canonical control when wiring
+  producer, writer and gate, and let `subscribe` inherit it.
+- **A numbered receiver that outlives the last `ChangeDelivery` Arc sweeps
+  nothing when it drops.** `ChangesReceiver::drop`
+  (`crates/sync/src/delivery/mod.rs`) upgrades a weak gate first, so a
+  standalone caller that drops the gate while keeping the receiver and the
+  control leaves a publication stamped for that receiver outstanding on the
+  surviving ledger. The engine closes delivery at detach; standalone teardown
+  has no defined path.
 
 ## Coverage gaps from the October 2026 hunt
 
