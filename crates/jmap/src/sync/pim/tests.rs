@@ -6084,6 +6084,171 @@ async fn a_refused_send_records_an_unidentified_email_without_gating_the_retry()
     }
 }
 
+/// A refused send whose Email create answered no id has the Email named
+/// from `createdIds`, so the user can find the working copy, and it is still
+/// never destroyed: only an id the create's own answer named is cleaned up.
+/// The refusal stays a retryable refusal.
+#[tokio::test]
+async fn a_refused_send_names_its_email_from_created_ids_without_destroying_it() {
+    for raw in [false, true] {
+        let listed: &'static str = if raw {
+            r#"{"i0":"email-created"}"#
+        } else {
+            r#"{"c0":"email-created"}"#
+        };
+        let mut transport = SendTransport::new(true, false, false, false);
+        transport.submission_reply = Some("missing_email_id");
+        transport.created_ids_reply = Some(listed);
+        let slot = crate::sync::registry::Slot::from_test(
+            send_account(transport.clone()),
+            send_state_map(),
+        )
+        .view::<crate::core::capability::Submission>()
+        .unwrap();
+        let error = if raw {
+            send_raw_message(slot, Bytes::from_static(b"raw message"), None).await
+        } else {
+            send_message(slot, 0, None, basic_send_request()).await
+        }
+        .expect_err("the submission was refused");
+        assert!(
+            transport
+                .calls("Email/set")
+                .iter()
+                .all(|call| call.get("destroy").is_none()),
+            "{raw}: an Email named only by createdIds is never destroyed"
+        );
+        let record = error
+            .partial_commit()
+            .expect("the created Email is recorded");
+        assert_eq!(record.primary().application, Application::NotApplied);
+        let step = &record.steps()[0];
+        assert_eq!(step.effect(), Some(StepEffect::Created));
+        assert!(
+            step.targets().complete && format!("{:?}", step.targets()).contains("email-created"),
+            "{raw}: {record:?}"
+        );
+        assert!(record.plan().gating.is_empty(), "{raw}: {record:?}");
+    }
+}
+
+/// A submission refusal beside a `createdIds` entry for the submission is
+/// contradicted by the server's own record of a create: the send may be
+/// queued, so it is uncertain and its Email is not cleaned up. A map that
+/// is not an object names no submission and leaves the refusal standing;
+/// as identity evidence for the Email it is contradictory, so the Email is
+/// not cleaned up either.
+#[tokio::test]
+async fn a_refusal_beside_a_listed_submission_is_uncertain() {
+    for (listed, uncertain) in [
+        (r#"{"submit0":"new-submission","c0":"email-created"}"#, true),
+        (r#"{"submit0":42,"c0":"email-created"}"#, true),
+        ("[]", false),
+    ] {
+        let mut transport = SendTransport::new(true, false, false, false);
+        transport.created_ids_reply = Some(listed);
+        let error = send_message(
+            crate::sync::registry::Slot::from_test(
+                send_account(transport.clone()),
+                send_state_map(),
+            )
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+            0,
+            None,
+            basic_send_request(),
+        )
+        .await
+        .expect_err("not a success");
+        let destroyed = transport
+            .calls("Email/set")
+            .iter()
+            .any(|call| call.get("destroy").is_some());
+        assert!(!destroyed, "{listed}: {error:?}");
+        let record = error.partial_commit().expect("a record");
+        let expected = if uncertain {
+            Application::Uncertain
+        } else {
+            Application::NotApplied
+        };
+        assert_eq!(record.primary().application, expected, "{listed}");
+    }
+    // The same refusal with no map cleans up the Email its answer named.
+    let transport = SendTransport::new(true, false, false, false);
+    send_message(
+        crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        0,
+        None,
+        basic_send_request(),
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        transport
+            .calls("Email/set")
+            .iter()
+            .any(|call| call.get("destroy").is_some())
+    );
+}
+
+/// A scheduled send whose submission create answered no id takes its handle
+/// from the `createdIds` entry for `submit0`; an entry that disagrees with
+/// the answer, or an empty one, names no handle and the send stays a queued
+/// `ScheduledUnidentified`.
+#[tokio::test]
+async fn a_scheduled_send_recovers_its_handle_from_created_ids() {
+    let schedule = |reply: &'static str, created_ids: &'static str| {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_reply = Some(reply);
+        transport.implicit_email_state = Some("email-after-send");
+        transport.created_ids_reply = Some(created_ids);
+        let mut request = basic_send_request();
+        request.scheduled =
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800));
+        async move {
+            send_message(
+                crate::sync::registry::Slot::from_test(send_account(transport), send_state_map())
+                    .view::<crate::core::capability::Submission>()
+                    .unwrap(),
+                usize::MAX,
+                None,
+                request,
+            )
+            .await
+            .expect("an acknowledged schedule is a queued send")
+            .id
+        }
+    };
+    assert_eq!(
+        schedule(
+            "missing_submission_id",
+            r#"{"submit0":"listed-submission"}"#
+        )
+        .await,
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(pq(
+            "listed-submission"
+        )))
+    );
+    assert_eq!(
+        schedule("named", r#"{"submit0":"new-submission"}"#).await,
+        bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(pq(
+            "new-submission"
+        )))
+    );
+    for (reply, created_ids) in [
+        ("named", r#"{"submit0":"other-submission"}"#),
+        ("missing_submission_id", r#"{"submit0":""}"#),
+    ] {
+        let id = schedule(reply, created_ids).await;
+        assert!(
+            matches!(id, bifrost_types::SubmissionRef::ScheduledUnidentified(_)),
+            "{created_ids}: {id:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn failed_raw_send_submission_best_effort_destroys_imported_email() {
     let transport = SendTransport::new(true, false, false, false);
@@ -6845,6 +7010,64 @@ async fn a_rival_send_racing_the_replacement_create_is_found_on_the_retry() {
     let sets = transport.calls("EmailSubmission/set");
     assert_eq!(sets.len(), 2, "cancel, mismatched create");
     assert_eq!(transport.calls("EmailSubmission/query").len(), 2);
+}
+
+/// A guarded create answered `stateMismatch` while `createdIds` lists the
+/// submission may have queued it, so neither door retries into a second
+/// submission: the result is uncertain. A reschedule replacement answered
+/// with no id takes its handle from the map.
+#[tokio::test]
+async fn a_mismatch_beside_a_listed_submission_is_not_retried() {
+    let transport = SendTransport::new(false, false, false, false);
+    transport
+        .create_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let mut transport = transport;
+    transport.created_ids_reply = Some(r#"{"submit0":"new-submission"}"#);
+    let error = draft_send_against(&transport)
+        .await
+        .expect_err("a possibly queued send is not a success");
+    assert_eq!(transport.calls("EmailSubmission/set").len(), 1);
+    assert_eq!(
+        error
+            .partial_commit()
+            .expect("an uncertain submission")
+            .primary()
+            .application,
+        Application::Uncertain
+    );
+
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport
+        .create_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    transport.created_ids_reply = Some(r#"{"submit0":"new-submission"}"#);
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("a possibly queued replacement is not a success");
+    assert_eq!(
+        transport.calls("EmailSubmission/set").len(),
+        2,
+        "cancel and one create"
+    );
+    assert_eq!(
+        error
+            .partial_commit()
+            .expect("the cancel is recorded")
+            .primary()
+            .application,
+        Application::Uncertain
+    );
+
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_reply = Some("missing_submission_id");
+    transport.created_ids_reply = Some(r#"{"submit0":"listed-submission"}"#);
+    assert_eq!(
+        reschedule_against(&transport)
+            .await
+            .expect("the schedule moves"),
+        bifrost_types::ScheduledSendHandle(pq("listed-submission"))
+    );
 }
 
 /// Unrelated submission traffic after the cancel moves the state too: the

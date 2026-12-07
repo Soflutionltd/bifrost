@@ -2427,6 +2427,30 @@ pub(crate) fn submitted_email_contradicted(operation: AccountOperation) -> Accou
     .expect("valid contradicted submitted email classification")
 }
 
+/// A submission create the method answer refused while the response's
+/// `createdIds` holds an entry under its creation id. The two disagree about
+/// whether a message was queued, so neither may decide: the send is
+/// uncertain, never a refusal that invites a resend or a cleanup.
+pub(crate) fn submission_refusal_contradicted(operation: AccountOperation) -> AccountError {
+    build(
+        PrimaryCause::Protocol {
+            kind: ProtocolErrorKind::ContractViolation,
+            wire: WireCause::MalformedResponse {
+                protocol: Protocol::Jmap,
+                detail: Some(DiagnosticText::support_only(
+                    "JMAP EmailSubmission/set refused a submission create that createdIds names",
+                )),
+            },
+        },
+        &JmapErrorContext::new(operation),
+    )
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::Acknowledged,
+    )))
+    .try_build()
+    .expect("valid contradicted submission refusal classification")
+}
+
 /// The usable server id of a create result, or [`created_id_unusable`].
 pub(crate) fn require_created_id(
     id: Option<&str>,

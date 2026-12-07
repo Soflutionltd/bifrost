@@ -2336,66 +2336,101 @@ fn start_clock_moves(start: &EventTime) -> bool {
     Some(Offset::UTC.to_datetime(instant)) != start.local_datetime()
 }
 
-/// Refuse a write whose `start` is moved onto another wall clock while the
-/// series KEEPS its stored RDATE / EXDATE keys.
+/// Refuse an update that moves the series' written `start` or `timeZone`
+/// while the series KEEPS stored recurrence data written on the old clock.
+///
+/// Judged on the encoded `patch`, the values that will actually reach the
+/// server: a member the patch omits keeps its stored value, an explicit
+/// `null` clears it. A start that lands on the stored pair passes however
+/// the caller spelled it (`09:00+01:00` annotated `Etc/UTC` over a stored
+/// `08:00 Etc/UTC` start changes nothing), and so does a `showWithoutTime`
+/// toggle that leaves the start alone.
 ///
 /// Keys the write supplies are on the clock of the start the caller spelled
 /// (the shared rule) and are rekeyed onto the written clock
-/// (`recurrence_overrides_from_shared`), so they never reach here. Keys the
-/// write leaves stored are another matter: a JSCalendar override key is a
-/// LocalDateTime on the stored series' clock, and nothing in the write says
-/// which clock the caller means them on once the start moves. A caller that
-/// spells the stored `08:00 Etc/UTC` start as `09:00+01:00` changed nothing,
-/// and its exclusions must stay put; one that moves a `09:00 Europe/Paris`
-/// series to `09:00+01:00` (written `08:00 Etc/UTC`) means its `09:00`
-/// exclusions to follow to `08:00`. Guessing either way can bring back a
-/// cancelled meeting, so the write is refused: the caller sends the start in
-/// its zone, or sends the recurrence with it. Only a write whose written
-/// `start` and `timeZone` differ from the stored pair is at risk, so one that
-/// lands on the stored clock passes however its start was spelled.
+/// (`recurrence_overrides_from_shared`), so a restated recurrence passes.
+/// Data the write leaves stored is another matter: a JSCalendar override key
+/// and a rule's `until` are LocalDateTimes on the stored series' clock, and
+/// nothing in the write says what the caller means them to name once the
+/// series moves. A `09:00 Europe/Paris` series moved to `10:00` (or to
+/// `10:00 America/New_York`) keeps a `09:00` exclusion that names no
+/// occurrence any more, so the cancelled meeting comes back; an `until` at
+/// `09:00` on its last day drops the last meeting. Shifting every key by the
+/// start's delta is a guess too: keys are not all occurrence-aligned (an
+/// added date at its own time, a date move under `byDay`), and a uniform
+/// shift can turn a deliberate extra meeting into a different one. An
+/// Outlook user moving a series expects its exceptions to stay attached to
+/// the meetings they were made on, which only the caller can say, so the
+/// write is refused and the caller restates the recurrence on the new clock.
+/// The refusal rests on that ambiguity, not on every kept key being orphaned,
+/// so a date-only move is refused the same way. `excludedRecurrenceRules`,
+/// which the shared model does not carry, stays stored even when the
+/// recurrence is restated and refuses the move either way.
+///
+/// A zoneless explicit-offset start is also written in `Etc/UTC` while the
+/// caller spelled another clock, so a kept rule whose BY parts are not proven
+/// to expand alike there is refused too (`stored_rule_off_clock`).
 pub(super) fn refuse_rekeyed_overrides(
+    patch: &CalendarEventPatch,
     start: Option<&EventTime>,
     supplied: Option<&EventRecurrence>,
-    stored: Option<&JmapCalendarEvent>,
+    stored: &JmapCalendarEvent,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
-    let Some(start) = start.filter(|start| start_clock_moves(start)) else {
-        return Ok(());
+    fn effective_value<'a>(
+        patch: &'a CalendarEventPatch,
+        stored: &'a JmapCalendarEvent,
+        name: &str,
+    ) -> Option<&'a Value> {
+        match patch.properties.get(name) {
+            Some(Value::Null) => None,
+            Some(written) => Some(written),
+            None => stored.property(name).filter(|value| !value.is_null()),
+        }
+    }
+    let effective = |name: &str| effective_value(patch, stored, name);
+    let wall = |value: Option<&Value>| {
+        value.and_then(Value::as_str).map(|text| {
+            text.parse::<LocalDateTime>()
+                .map(|value| value.civil())
+                .ok()
+        })
     };
-    // A supplied recurrence replaces the rules and keys, but not
-    // `excludedRecurrenceRules`, which the shared model does not carry: those
-    // stay stored and are checked either way.
-    let keyed = stored.is_some_and(|event| {
-        let has_keys = |name| {
-            event
-                .property(name)
-                .and_then(Value::as_object)
-                .is_some_and(|keys| !keys.is_empty())
-        };
-        let Ok((wire_start, wire_zone)) = jmap_time_from_shared(start, false, operation) else {
-            // The writer refuses this start itself.
-            return false;
-        };
-        let stored_pair = (
-            event
-                .property("start")
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse::<LocalDateTime>().ok())
-                .map(|value| value.civil()),
-            event.property("timeZone").and_then(Value::as_str),
-        );
-        let moved = stored_pair != (Some(wire_start.civil()), wire_zone.as_deref());
-        moved
-            && (stored_rules(event, "excludedRecurrenceRules").is_some()
-                || (supplied.is_none()
-                    && (has_keys("recurrenceOverrides")
-                        || has_keys("excludedDates")
-                        || stored_rule_off_clock(event, start))))
-    });
+    fn zone(value: Option<&Value>) -> Option<&str> {
+        value.and_then(Value::as_str)
+    }
+    let stored_start = stored.property("start").filter(|value| !value.is_null());
+    let stored_zone = stored.property("timeZone").filter(|value| !value.is_null());
+    let moved = wall(effective("start")) != wall(stored_start)
+        || zone(effective("timeZone")) != zone(stored_zone);
+    if !moved {
+        return Ok(());
+    }
+    let has_keys = |name| {
+        stored
+            .property(name)
+            .and_then(Value::as_object)
+            .is_some_and(|keys| !keys.is_empty())
+    };
+    let kept_until = || {
+        stored_rules(stored, "recurrenceRules")
+            .is_some_and(|rules| rules.iter().any(|rule| rule.get("until").is_some()))
+    };
+    let off_clock = || {
+        start
+            .filter(|start| start_clock_moves(start))
+            .is_some_and(|start| stored_rule_off_clock(stored, start))
+    };
+    let keyed = stored_rules(stored, "excludedRecurrenceRules").is_some()
+        || (supplied.is_none()
+            && (has_keys("recurrenceOverrides")
+                || has_keys("excludedDates")
+                || kept_until()
+                || off_clock()));
     if keyed {
         return Err(unsupported(
             operation,
-            "JMAP calendar event `start` is written on a different wall clock than its offset spells, which would orphan the series' recurrence date keys or move the meetings its kept rule generates; give the start in its time zone, or send the recurrence with it",
+            "JMAP calendar event `start` or `timeZone` moves a series that keeps recurrence dates, an end date or an exclusion rule written on its old clock; send the recurrence with the move",
         ));
     }
     Ok(())
@@ -2486,6 +2521,16 @@ fn resolve_wall(datetime: civil::DateTime, zone: Option<&TimeZone>) -> Option<Ti
 /// wall clock, the time part as exact elapsed time to the instant that
 /// results. Flattening both into one civil addition ends any exact-hours
 /// event crossing a DST change an hour off.
+///
+/// The days count from the WRITTEN start wall clock, as `local_end_at` and
+/// the inverse in `event_duration` do too: RFC 8984 adds them to the
+/// LocalDateTime's date before resolving it in the zone. That deliberately
+/// differs from bifrost-types `zoned_end`, which counts from the RESOLVED
+/// start under RFC 5545 for iCalendar. The two part only for a start written
+/// inside a gap: Oslo `2026-03-29T02:30` plus `P1D` ends at `02:30` on March
+/// 30 here, where resolving first (`03:30`) would end at `03:30`. A JMAP
+/// server computes the RFC 8984 end, so following it keeps a read-modify-write
+/// on the server's own meaning.
 fn local_end(
     start: civil::DateTime,
     days: i64,

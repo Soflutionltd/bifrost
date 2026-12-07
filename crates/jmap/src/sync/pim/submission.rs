@@ -131,20 +131,69 @@ pub(super) fn write_leg_error(
     };
     (error, application)
 }
+/// Classify a submission create that did not succeed: the mapped error and
+/// whether it is a proven refusal. `listed` is the response's `createdIds`
+/// entry for the submission's creation id: a refusal beside an entry there
+/// (usable or malformed) is contradicted by the server's own record of a
+/// create, so it is not a refusal. A user must not be told a message that
+/// may be queued was refused, nor have its Email cleaned up or the send
+/// retried; it is an uncertain submission the outbox checks before resending.
+/// A map that is not an object names nothing under the id and leaves the
+/// refusal standing.
 fn submission_create_error(
     error: crate::Error,
+    listed: &crate::core::response::CreatedId,
     operation: AccountOperation,
 ) -> (AccountError, bool) {
-    let rejected = match &error {
+    if refusal_contradicted(&error, listed) {
+        return (
+            crate::sync::error::submission_refusal_contradicted(operation),
+            false,
+        );
+    }
+    let rejected = is_refusal(&error);
+    // An omitted submission create is not a refusal: it may have landed.
+    (answer_error(operation)(error), rejected)
+}
+
+fn is_refusal(error: &crate::Error) -> bool {
+    match error {
         crate::Error::Set(_) => true,
         crate::Error::Method(e) => !matches!(
             e.error_type(),
             crate::core::error::MethodErrorType::ServerPartialFail
         ),
         _ => false,
-    };
-    // An omitted submission create is not a refusal: it may have landed.
-    (answer_error(operation)(error), rejected)
+    }
+}
+
+/// Whether `listed` contradicts a submission create refusal.
+fn refusal_contradicted(error: &crate::Error, listed: &crate::core::response::CreatedId) -> bool {
+    is_refusal(error) && listed.claims_created()
+}
+
+/// The submission an acknowledged create named, from its own answer and the
+/// response's `createdIds` entry for its creation id (`submit0`). Every
+/// source that names an id must name the same one, as for the submitted
+/// Email (`submitted_email_id`): agreeing sources, or one alone, name it; two
+/// that disagree, or a malformed or unreadable map, name nothing. Naming
+/// nothing never fails the send (the submission was acknowledged), it only
+/// costs the handle, so a disputed id is never handed to a consumer to
+/// cancel or reschedule.
+fn named_submission(
+    submission: &crate::email_submission::EmailSubmission,
+    listed: crate::core::response::CreatedId,
+) -> Option<String> {
+    use crate::core::response::CreatedId;
+    let answered = submission
+        .id()
+        .map(crate::email_submission::EmailSubmissionId::as_str)
+        .filter(|id| !id.is_empty());
+    match listed {
+        CreatedId::Absent => answered.map(str::to_owned),
+        CreatedId::Named(id) => answered.is_none_or(|answered| answered == id).then_some(id),
+        CreatedId::Malformed | CreatedId::Unattributable => None,
+    }
 }
 /// A send whose submission did not succeed. `rejected` is a proven refusal
 /// (`notCreated`, or any method error except `serverPartialFail`): the
@@ -154,6 +203,9 @@ fn submission_create_error(
 /// built from a received response and carries no `Unsent` evidence. `email`
 /// is the Email this call created, recorded as a committed `Created` step;
 /// `cleanup` is the destroy compensation, which only a proven refusal runs.
+///
+/// An Email named only by `createdIds` (`EmailLeg::Listed`) is recorded
+/// like an identified create but never compensated.
 ///
 /// The Email leg is classified once, by [`email_leg`], for both paths: an
 /// identified create is a committed `Created` step (compensated on a proven
@@ -195,16 +247,28 @@ fn failed_submission(
                     cause,
                 );
             }
-            EmailLeg::Created(_) | EmailLeg::Unidentified => {}
+            EmailLeg::Created(_) | EmailLeg::Listed { .. } | EmailLeg::Unidentified => {}
         }
     }
+    // The Email's answer said nothing; the record names the Email from
+    // `createdIds`, and the silence stays on as support evidence.
+    let error = match &leg {
+        EmailLeg::Listed {
+            cause: Some(cause), ..
+        } => note(
+            error,
+            "the message's Email create was not answered; createdIds named it",
+            cause,
+        ),
+        _ => error,
+    };
     let application = if rejected {
         Application::from_leaf(&error)
     } else {
         Application::Uncertain
     };
     let email = match &leg {
-        EmailLeg::Created(id) => Some(id),
+        EmailLeg::Created(id) | EmailLeg::Listed { id, .. } => Some(id),
         _ => None,
     };
     let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
@@ -221,6 +285,15 @@ fn failed_submission(
             if let Some(outcome) = cleanup {
                 record.compensation(StepEffect::Deleted, targets, vec![create], outcome);
             }
+        }
+        EmailLeg::Listed { id, .. } => {
+            // Recorded as an answer-named create is, but never compensated:
+            // see `EmailLeg::Listed`.
+            record.committed(
+                StepEffect::Created,
+                email_targets(Some(&id)),
+                StepReplay::Repeatable,
+            );
         }
         EmailLeg::Unidentified => {
             record.committed(
@@ -251,28 +324,87 @@ fn failed_submission(
 /// The Email create or import of a send whose submission did not succeed.
 #[derive(Debug)]
 enum EmailLeg {
-    /// Created, with this id.
+    /// Created, with this id, named by the create's own answer (and not
+    /// disputed by `createdIds`). The only leg a refused send cleans up.
     Created(EmailId),
-    /// Certainly created, but answered with no usable id.
+    /// Created, named only by the response's `createdIds` entry: the answer
+    /// proved the create but named no id, or said nothing at all (`cause`:
+    /// an unanswered id, a missing call, `serverPartialFail`). The record
+    /// names the Email so the user can find the working copy in Drafts, but
+    /// it is never destroyed: only an id the create's answer named is
+    /// proof enough to delete a message on the user's behalf.
+    Listed {
+        id: EmailId,
+        cause: Option<crate::Error>,
+    },
+    /// Certainly created, but answered with no usable id, or with one the
+    /// `createdIds` entry disputes.
     Unidentified,
     /// Nothing proves whether it was created: the create was answered in
     /// neither map, contradicted, undecodable, or the call failed without a
-    /// refusal (`serverPartialFail`, a missing response).
+    /// refusal (`serverPartialFail`, a missing response), and `createdIds`
+    /// names nothing usable; or a refusal sits beside a `createdIds` entry
+    /// that claims the create.
     Uncertain(crate::Error),
     /// Proven not created: `notCreated`, or a method-level refusal that RFC
     /// 8620 s3.6.2 guarantees made no change.
     NotCreated(Option<crate::Error>),
 }
 
-/// Classify an Email create or import answer for the failure path.
-fn email_leg(answer: Result<Email, crate::Error>) -> EmailLeg {
+/// Classify an Email create or import answer for the failure path, with the
+/// response's `createdIds` entry for its creation id (both send doors ask
+/// for the map, RFC 8620 s3.3, and send it empty, so every entry is this
+/// request's). The map is weighed as for an acknowledged send
+/// (`submitted_email_id`): agreeing with the answer it changes nothing, a
+/// disputed or malformed entry demotes a named create to unidentified, and
+/// a usable entry names an Email the answer proved created without naming,
+/// or one whose answer was silence. Beside affirmative evidence that is not
+/// silence (a contradicted or undecodable answer) it names nothing.
+fn email_leg(
+    answer: Result<Email, crate::Error>,
+    listed: crate::core::response::CreatedId,
+) -> EmailLeg {
+    use crate::core::response::CreatedId;
     match answer {
-        Ok(email) => email
-            .id()
-            .filter(|id| !id.as_str().is_empty())
-            .map_or(EmailLeg::Unidentified, |id| EmailLeg::Created(id.clone())),
-        Err(error) if proves_not_created(&error) => EmailLeg::NotCreated(Some(error)),
-        Err(error) => EmailLeg::Uncertain(error),
+        Ok(email) => match (email.id().filter(|id| !id.as_str().is_empty()), listed) {
+            (Some(id), CreatedId::Absent) => EmailLeg::Created(id.clone()),
+            (Some(id), CreatedId::Named(listed)) if listed == id.as_str() => {
+                EmailLeg::Created(id.clone())
+            }
+            (None, CreatedId::Named(listed)) => EmailLeg::Listed {
+                id: EmailId::new(listed),
+                cause: None,
+            },
+            _ => EmailLeg::Unidentified,
+        },
+        Err(error) if proves_not_created(&error) => {
+            if listed.claims_created() {
+                EmailLeg::Uncertain(error)
+            } else {
+                EmailLeg::NotCreated(Some(error))
+            }
+        }
+        Err(error) => match listed {
+            CreatedId::Named(listed) if answer_was_silent(&error) => EmailLeg::Listed {
+                id: EmailId::new(listed),
+                cause: Some(error),
+            },
+            _ => EmailLeg::Uncertain(error),
+        },
+    }
+}
+
+/// An Email answer that said nothing about the create, as opposed to one
+/// that said something unusable: the id unanswered, the call missing, or a
+/// `serverPartialFail`.
+fn answer_was_silent(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::IdUnanswered { .. } | crate::Error::CallNotFound(_) => true,
+        crate::Error::Method(e) => matches!(
+            e.error_type(),
+            crate::core::error::MethodErrorType::ServerPartialFail
+        ),
+        _ => false,
     }
 }
 
@@ -294,6 +426,10 @@ impl EmailLeg {
     fn public(self, public: impl Fn(&str) -> String) -> Self {
         match self {
             Self::Created(id) => Self::Created(EmailId::new(public(id.as_str()))),
+            Self::Listed { id, cause } => Self::Listed {
+                id: EmailId::new(public(id.as_str())),
+                cause,
+            },
             other => other,
         }
     }
@@ -389,20 +525,6 @@ pub(super) fn require_created_email_id(
         "Email/set or Email/import",
     )
     .map(EmailId::new)
-}
-
-fn require_created_submission_id(
-    submission: &crate::email_submission::EmailSubmission,
-    op: AccountOperation,
-) -> Result<crate::email_submission::EmailSubmissionId, AccountError> {
-    crate::sync::error::require_created_id(
-        submission
-            .id()
-            .map(crate::email_submission::EmailSubmissionId::as_str),
-        op,
-        "EmailSubmission/set",
-    )
-    .map(crate::email_submission::EmailSubmissionId::new)
 }
 
 /// What a send asked the server to do to its Email once the submission
@@ -569,7 +691,7 @@ fn submitted_email_id(
     let listed = match listed {
         CreatedId::Absent => None,
         CreatedId::Named(id) => Some(EmailId::new(id)),
-        CreatedId::Malformed => {
+        CreatedId::Malformed | CreatedId::Unattributable => {
             return contradicted(matches!(
                 created,
                 CreateEvidence::Named(_) | CreateEvidence::Unnamed
@@ -614,18 +736,16 @@ enum SubmittedEmail {
 }
 
 /// The correlation token of an acknowledged send whose Email the server never
-/// named: the owner-qualified EmailSubmission id when the create answered
-/// one, else a token minted here. The prefixes keep both apart from the bare
-/// Email-id tokens [`submitted_email_ref`] issues, which always hold the
-/// owner codec's separator.
+/// named: the owner-qualified EmailSubmission id when the server named one
+/// ([`named_submission`]), else a token minted here. The prefixes keep both
+/// apart from the bare Email-id tokens [`submitted_email_ref`] issues, which
+/// always hold the owner codec's separator.
 fn unidentified_token(
-    submission: &crate::email_submission::EmailSubmission,
+    handle: Option<&str>,
     public: impl Fn(&str) -> String,
 ) -> bifrost_types::CorrelationToken {
-    match submission.id().filter(|id| !id.as_str().is_empty()) {
-        Some(id) => {
-            bifrost_types::CorrelationToken(format!("jmap-submission:{}", public(id.as_str())))
-        }
+    match handle {
+        Some(id) => bifrost_types::CorrelationToken(format!("jmap-submission:{}", public(id))),
         None => local_token(),
     }
 }
@@ -683,9 +803,10 @@ fn submitted_email_ref(
 }
 
 /// The receipt id of a scheduled JMAP send whose submission create the
-/// server correlated and acknowledged: its handle, or, when the answer names
-/// no usable id, `ScheduledUnidentified` over the submitted Email's id, or
-/// over a token minted here when the Email is unnamed too.
+/// server correlated and acknowledged: its handle ([`named_submission`]:
+/// the create's answer or the `createdIds` entry), or, when neither names a
+/// usable id or they disagree, `ScheduledUnidentified` over the submitted
+/// Email's id, or over a token minted here when the Email is unnamed too.
 ///
 /// An acknowledged create is a queued send. Reporting it as an error would
 /// read as a failed send and invite a duplicate, and would drop the Sent
@@ -693,16 +814,15 @@ fn submitted_email_ref(
 /// to see the message as scheduled, and only loses the handle to cancel it
 /// through this receipt.
 fn scheduled_ref(
-    submission: &crate::email_submission::EmailSubmission,
+    handle: Option<&str>,
     email: Option<&ObjectId>,
     public: impl Fn(&str) -> String,
-    op: AccountOperation,
 ) -> bifrost_types::SubmissionRef {
-    match require_created_submission_id(submission, op) {
-        Ok(id) => bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(
-            public(id.as_str()),
-        )),
-        Err(_) => bifrost_types::SubmissionRef::ScheduledUnidentified(
+    match handle {
+        Some(id) => {
+            bifrost_types::SubmissionRef::Scheduled(bifrost_types::ScheduledSendHandle(public(id)))
+        }
+        None => bifrost_types::SubmissionRef::ScheduledUnidentified(
             email.map_or_else(local_token, |email| {
                 bifrost_types::CorrelationToken(email.0.clone())
             }),
@@ -1033,10 +1153,13 @@ pub(crate) fn send_message(
         // Inspect the submission outcome before extracting the preceding
         // Email create. A malformed Email result must not hide that the
         // submission create was acknowledged and may already be live.
+        let listed_submission = response.created_id(SUBMISSION_CREATE_ID);
         let submission_result = response
             .get(&submission_handle)
             .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
-            .map_err(|error| submission_create_error(error, AccountOperation::Send));
+            .map_err(|error| {
+                submission_create_error(error, &listed_submission, AccountOperation::Send)
+            });
         let email_result = response.get(&email_handle).map(|result| {
             let new_state = state_cache::set_transition(result.old_state(), result.new_state());
             (result, new_state)
@@ -1050,6 +1173,7 @@ pub(crate) fn send_message(
             Err((error, rejected)) => {
                 let leg = email_leg(
                     email_result.and_then(|(mut result, _)| result.created(&email_create_id)),
+                    response.created_id(&email_create_id),
                 );
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
@@ -1078,6 +1202,7 @@ pub(crate) fn send_message(
             &submission,
             AccountOperation::Send,
         );
+        let handle = named_submission(&submission, listed_submission);
         // RFC 8621 appends the implicit Email/set result under the
         // submission call id. Its state follows the initial Email create,
         // and is observed as a separate oldState -> newState transition.
@@ -1095,7 +1220,7 @@ pub(crate) fn send_message(
             SubmittedEmail::Identified(email_id) => email_id,
             SubmittedEmail::Unidentified => {
                 return Ok(unidentified_receipt(
-                    &submission,
+                    handle.as_deref(),
                     implicit,
                     on_success,
                     scheduled.is_some(),
@@ -1103,7 +1228,7 @@ pub(crate) fn send_message(
                 ));
             }
             SubmittedEmail::Contradicted { error, created } => {
-                let public_submission = submission.id().map(|id| public(id.as_str()));
+                let public_submission = handle.as_deref().map(public);
                 return Err(acknowledged_send_error(
                     error,
                     created,
@@ -1118,12 +1243,7 @@ pub(crate) fn send_message(
         // cancel/reschedule (scheduled send-as is refused upstream, so this
         // arm is primary-only). An immediate send returns the Email.
         let id = if scheduled.is_some() {
-            scheduled_ref(
-                &submission,
-                Some(&public_object),
-                public,
-                AccountOperation::Send,
-            )
+            scheduled_ref(handle.as_deref(), Some(&public_object), public)
         } else {
             submitted_email_ref(Some(&implicit), on_success, &public_object)
         };
@@ -1153,16 +1273,16 @@ pub(crate) fn send_message(
 /// no id to attribute its answer to, and the staging record keeps its
 /// warning with no target.
 fn unidentified_receipt(
-    submission: &crate::email_submission::EmailSubmission,
+    handle: Option<&str>,
     implicit: ImplicitOutcome,
     on_success: OnSuccess,
     scheduled: bool,
     public: impl Fn(&str) -> String,
 ) -> bifrost_types::SendReceipt {
     let id = if scheduled {
-        scheduled_ref(submission, None, public, AccountOperation::Send)
+        scheduled_ref(handle, None, public)
     } else {
-        bifrost_types::SubmissionRef::Correlation(unidentified_token(submission, public))
+        bifrost_types::SubmissionRef::Correlation(unidentified_token(handle, public))
     };
     let (sent_copy, staging) = implicit_sent_copy(implicit, on_success, None, scheduled);
     receipt(id, sent_copy, staging)
@@ -1312,10 +1432,13 @@ pub(crate) fn send_raw_message(
             .send()
             .await
             .map_err(send_boundary_error(AccountOperation::Send, None))?;
+        let listed_submission = response.created_id(SUBMISSION_CREATE_ID);
         let submission_result = response
             .get(&submission_handle)
             .and_then(|mut result| result.created(SUBMISSION_CREATE_ID))
-            .map_err(|error| submission_create_error(error, AccountOperation::Send));
+            .map_err(|error| {
+                submission_create_error(error, &listed_submission, AccountOperation::Send)
+            });
         let email_result = response.get(&import_handle).map(|result| {
             let imported_state =
                 state_cache::set_transition(result.old_state(), Some(result.new_state()));
@@ -1330,6 +1453,7 @@ pub(crate) fn send_raw_message(
             Err((error, rejected)) => {
                 let leg = email_leg(
                     email_result.and_then(|(mut result, _)| result.created(&import_create_id)),
+                    response.created_id(&import_create_id),
                 );
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
@@ -1357,6 +1481,7 @@ pub(crate) fn send_raw_message(
             &submission,
             AccountOperation::Send,
         );
+        let handle = named_submission(&submission, listed_submission);
         // The implicit Email/set's state follows the import; its per-item
         // answer for the imported Email decides the Sent copy.
         let (implicit_email_state, implicit) = match &email_result {
@@ -1370,7 +1495,7 @@ pub(crate) fn send_raw_message(
             SubmittedEmail::Identified(email_id) => email_id,
             SubmittedEmail::Unidentified => {
                 return Ok(unidentified_receipt(
-                    &submission,
+                    handle.as_deref(),
                     implicit,
                     on_success,
                     false,
@@ -1378,7 +1503,7 @@ pub(crate) fn send_raw_message(
                 ));
             }
             SubmittedEmail::Contradicted { error, created } => {
-                let public_submission = submission.id().map(|id| mail.public_id(id.as_str()));
+                let public_submission = handle.as_deref().map(|id| mail.public_id(id));
                 return Err(acknowledged_send_error(
                     error,
                     created,
@@ -1497,7 +1622,7 @@ pub(crate) fn draft_send(
         // either side: the replacement is guarded the same way and queries
         // for this send first (`reschedule_send`).
         let mut attempts_left = DRAFT_SEND_ATTEMPTS;
-        let (submission, mut response, submission_handle, prior_state) = loop {
+        let (submission, listed_submission, mut response, submission_handle, prior_state) = loop {
             attempts_left -= 1;
             let submission_state = submission
                 .call(
@@ -1629,6 +1754,9 @@ pub(crate) fn draft_send(
             }
             let prior_state = email_states.guard().await;
             let mut request = mail.build();
+            // Asks for `createdIds`, as the other send doors do: its
+            // `submit0` entry can name a handle the create answer left out.
+            request.created_ids = Some(std::collections::HashMap::new());
             let submission_handle = request
                 .call_as(submission_set)
                 .map_err(to_acct_err(AccountOperation::DraftSend))?;
@@ -1639,18 +1767,23 @@ pub(crate) fn draft_send(
             // A proven refusal is the plain leaf (a lone `NotApplied` primary);
             // anything else is an uncertain submission of the caller's draft,
             // which `draft_send` never compensates.
+            let listed = response.created_id(SUBMISSION_CREATE_ID);
             let created = response
                 .get(&submission_handle)
                 .and_then(|mut result| result.created(SUBMISSION_CREATE_ID));
             match created {
                 Ok(created) => {
-                    break (created, response, submission_handle, prior_state);
+                    break (created, listed, response, submission_handle, prior_state);
                 }
+                // A mismatch the map contradicts may have queued this
+                // attempt: it is never retried into a second submission.
                 Err(error)
-                    if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) => {}
+                    if attempts_left > 0
+                        && crate::sync::error::is_state_mismatch(&error)
+                        && !refusal_contradicted(&error, &listed) => {}
                 Err(error) => {
                     let (error, rejected) =
-                        submission_create_error(error, AccountOperation::DraftSend);
+                        submission_create_error(error, &listed, AccountOperation::DraftSend);
                     return Err(if rejected {
                         error
                     } else {
@@ -1678,10 +1811,9 @@ pub(crate) fn draft_send(
         let email = ObjectId(public_email);
         let id = if scheduled.is_some() {
             scheduled_ref(
-                &submission,
+                named_submission(&submission, listed_submission).as_deref(),
                 Some(&email),
                 |native| mail.public_id(native),
-                AccountOperation::DraftSend,
             )
         } else {
             submitted_email_ref(Some(&implicit), OnSuccess::File, &email)
@@ -2008,36 +2140,73 @@ pub(crate) fn reschedule_send(
                 submit.email_id(email_id.clone());
                 submit.envelope(mail_from.clone(), rcpt_to.clone());
             }
-            let mut set_response = match submission_account.call(set).await {
+            // Asks for `createdIds`, as the send doors do: its `submit0`
+            // entry can name the replacement the create answer left out.
+            let mut request = submission_account.build();
+            request.created_ids = Some(std::collections::HashMap::new());
+            let call = request.call(set).map_err(replacement_error)?;
+            let mut response = request.send().await.map_err(replacement_error)?;
+            let listed = response.created_id(SUBMISSION_CREATE_ID);
+            let mut set_response = match response.get(&call) {
                 Ok(response) => response,
+                // A mismatch the map contradicts may have queued this
+                // attempt: it is never retried into a second submission.
                 Err(error)
-                    if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
+                    if attempts_left > 0
+                        && crate::sync::error::is_state_mismatch(&error)
+                        && !refusal_contradicted(&error, &listed) =>
                 {
                     continue;
                 }
+                Err(error) if refusal_contradicted(&error, &listed) => {
+                    return Err(unreplaced(
+                        crate::sync::error::submission_refusal_contradicted(
+                            AccountOperation::RescheduleSend,
+                        ),
+                        Application::Uncertain,
+                    ));
+                }
                 Err(error) => return Err(replacement_error(error)),
             };
-            break set_response
+            let created = set_response
                 .created(SUBMISSION_CREATE_ID)
-                .map_err(replacement_error)?;
-        };
-        let new_id =
-            require_created_submission_id(&new_submission, AccountOperation::RescheduleSend)
                 .map_err(|error| {
-                    let mut record =
-                        PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
-                    record.committed(
-                        StepEffect::Cancelled,
-                        submission_targets(Some(&public_submission_id)),
-                        StepReplay::Blocking,
-                    );
-                    record.committed(
-                        StepEffect::Submitted,
-                        submission_targets(None),
-                        StepReplay::Blocking,
-                    );
-                    finish_partial(error, record)
+                    if refusal_contradicted(&error, &listed) {
+                        unreplaced(
+                            crate::sync::error::submission_refusal_contradicted(
+                                AccountOperation::RescheduleSend,
+                            ),
+                            Application::Uncertain,
+                        )
+                    } else {
+                        replacement_error(error)
+                    }
                 })?;
+            break (created, listed);
+        };
+        let (new_submission, listed) = new_submission;
+        let new_id = named_submission(&new_submission, listed)
+            .ok_or_else(|| {
+                crate::sync::error::created_id_unusable(
+                    AccountOperation::RescheduleSend,
+                    "EmailSubmission/set",
+                )
+            })
+            .map_err(|error| {
+                let mut record =
+                    PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+                record.committed(
+                    StepEffect::Cancelled,
+                    submission_targets(Some(&public_submission_id)),
+                    StepReplay::Blocking,
+                );
+                record.committed(
+                    StepEffect::Submitted,
+                    submission_targets(None),
+                    StepReplay::Blocking,
+                );
+                finish_partial(error, record)
+            })?;
         Ok(bifrost_types::ScheduledSendHandle(
             submission_account.public_id(new_id.as_str()),
         ))

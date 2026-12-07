@@ -242,12 +242,6 @@ pub(crate) fn create(
             event.is_all_day(),
             AccountOperation::EventCreate,
         )?;
-        refuse_rekeyed_overrides(
-            Some(&event.start),
-            Some(&event.recurrence),
-            None,
-            AccountOperation::EventCreate,
-        )?;
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
         let mut set = CalendarEventSet::new();
         let create_id = set.create_item(jmap_create_from_event(
@@ -338,12 +332,6 @@ pub(crate) fn update(
                 AccountOperation::EventUpdate,
             )?;
         }
-        refuse_rekeyed_overrides(
-            patch.start.as_ref(),
-            patch.recurrence.as_ref(),
-            current.as_ref().map(|(raw, _)| raw),
-            operation,
-        )?;
         if patch.recurrence.is_some()
             && let Some((raw, _)) = &current
             && stored_keys_unreadable(raw)
@@ -357,6 +345,17 @@ pub(crate) fn update(
             validate_shared_attendees(attendees, AccountOperation::EventUpdate)?;
         }
         let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
+        // Judged on the encoded patch, after the read: what reaches the
+        // server, against the state the write is pinned to.
+        if let Some((raw, _)) = &current {
+            refuse_rekeyed_overrides(
+                &jmap_patch,
+                patch.start.as_ref(),
+                patch.recurrence.as_ref(),
+                raw,
+                operation,
+            )?;
+        }
         if let Some((raw, _)) = &current
             && patch_disturbs_occurrences(&jmap_patch, raw)
         {

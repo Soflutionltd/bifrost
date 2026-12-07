@@ -693,18 +693,6 @@ request under the same reset fence after an earlier discard settled it.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
 
-## BUG-689 - JMAP counts duration days differently from the shared rule
-
-**Reported by:** T-caldav implementer, lateral; narrowed by T-rdnorm, which
-moved the RDATE/EXDATE value rules and the duration split into bifrost-types
-(`calendar::recurrence_dates`), and by CALDAVZONE, which gave CalDAV one zone
-context per resource (its own VTIMEZONE read everywhere). Read from source,
-not run.
-
-bifrost-jmap adds a duration's days to the written start wall clock while the
-shared `zoned_end` counts from the resolved start, so the two differ for a
-start written inside a DST gap; JMAP could use `RfcDuration` and `zoned_end`.
-
 ## BUG-731 - A DAV MOVE answered 207 Multi-Status with an unreadable body is taken as a committed move
 
 **Reported by:** codex spar of T-caldav2, lateral; narrowed by T-calzone.

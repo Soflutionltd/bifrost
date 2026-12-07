@@ -45,8 +45,9 @@ fn created_ids_entries_are_judged_without_failing_the_envelope() {
     assert_eq!(read(r#"{"c0":"A","c0":"A"}"#), CreatedId::Named("A".into()));
     assert_eq!(read(r#"{"c0":"A","c0":"B"}"#), CreatedId::Malformed);
     assert_eq!(read(r#"{"c0":42}"#), CreatedId::Malformed);
-    assert_eq!(read("[]"), CreatedId::Malformed);
-    assert_eq!(read("\"c0\""), CreatedId::Malformed);
+    assert_eq!(read(r#"{"c0":""}"#), CreatedId::Malformed);
+    assert_eq!(read("[]"), CreatedId::Unattributable);
+    assert_eq!(read("\"c0\""), CreatedId::Unattributable);
     assert_eq!(read(r#"{"c0":"a\u001fb"}"#), CreatedId::Malformed);
     // A malformed entry beside the one read does not taint it.
     assert_eq!(read(r#"{"c0":"A","c1":42}"#), CreatedId::Named("A".into()));

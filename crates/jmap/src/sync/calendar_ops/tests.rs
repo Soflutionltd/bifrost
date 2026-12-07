@@ -1028,7 +1028,6 @@ fn supplied_recurrence_keys_are_rekeyed_onto_the_written_clock() {
         ..EventRecurrence::default()
     };
     let moved = time("2026-06-02T09:00:00+01:00");
-    refuse_rekeyed_overrides(Some(&moved), Some(&keyed), None, op).expect("rekeyed, not refused");
     let overrides = recurrence_overrides_from_shared(&keyed, Some(&moved), op).expect("rekeys");
     assert_eq!(
         Value::Object(overrides),
@@ -1078,50 +1077,75 @@ fn supplied_recurrence_keys_are_rekeyed_onto_the_written_clock() {
     );
 }
 
+/// The series-move gate as `update` runs it: on the encoded patch of a
+/// start (and optionally restated recurrence) against the stored event.
+fn rekey_gate(
+    start: &EventTime,
+    supplied: Option<&EventRecurrence>,
+    stored: &JmapCalendarEvent,
+) -> Result<CalendarEventPatch, AccountError> {
+    let op = AccountOperation::EventUpdate;
+    let patch = EventPatch {
+        start: Some(start.clone()),
+        // An empty end keeps the stored duration (the time patch rule).
+        end: Some(EventTime::from_observed(String::new(), None)),
+        recurrence: supplied.cloned(),
+        ..EventPatch::default()
+    };
+    let encoded =
+        jmap_patch_from_event_patch(&patch, &event_context_from_patch(&patch, Some(stored)), op)?;
+    refuse_rekeyed_overrides(
+        &encoded,
+        patch.start.as_ref(),
+        patch.recurrence.as_ref(),
+        stored,
+        op,
+    )?;
+    Ok(encoded)
+}
+
+fn stored_event(value: Value) -> JmapCalendarEvent {
+    serde_json::from_value(value).expect("stored event")
+}
+
 /// Keys the write leaves STORED are on the stored clock, and nothing says
-/// which clock the caller means them on once the start's written clock moves,
-/// so that write is refused; a start whose written clock matches the stored
-/// one passes.
+/// which clock the caller means them on once the written start moves, so
+/// that write is refused; a start written on the stored pair passes.
 #[test]
 fn a_moved_start_clock_over_stored_recurrence_keys_is_refused() {
-    let op = AccountOperation::EventUpdate;
     let moved = time("2026-06-02T09:00:00+01:00");
-    let stored: JmapCalendarEvent = serde_json::from_value(json!({
+    let stored = stored_event(json!({
         "id": "e1",
+        "start": "2026-06-02T09:00:00",
+        "timeZone": "Europe/Paris",
         "recurrenceOverrides": { "2026-06-03T09:00:00": { "excluded": true } }
-    }))
-    .expect("stored event");
-    let error = refuse_rekeyed_overrides(Some(&moved), None, Some(&stored), op)
-        .expect_err("stored keys would be orphaned");
+    }));
+    let error = rekey_gate(&moved, None, &stored).expect_err("stored keys would be orphaned");
     assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
-    let excluded: JmapCalendarEvent = serde_json::from_value(json!({
+    let excluded = stored_event(json!({
         "id": "e1",
         "start": "2026-06-02T09:00:00",
         "excludedDates": { "2026-06-03T09:00:00": true }
-    }))
-    .expect("stored event");
-    let error = refuse_rekeyed_overrides(Some(&moved), None, Some(&excluded), op)
-        .expect_err("stored excluded dates would be orphaned");
+    }));
+    let error =
+        rekey_gate(&moved, None, &excluded).expect_err("stored excluded dates would be orphaned");
     assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
     // Already stored on the clock the start is written on: the keys match.
-    let in_utc: JmapCalendarEvent = serde_json::from_value(json!({
+    let in_utc = stored_event(json!({
         "id": "e1",
         "start": "2026-06-02T08:00:00",
         "timeZone": "Etc/UTC",
         "excludedDates": { "2026-06-03T08:00:00": true }
-    }))
-    .expect("stored event");
-    refuse_rekeyed_overrides(Some(&moved), None, Some(&in_utc), op).expect("same stored clock");
+    }));
+    rekey_gate(&moved, None, &in_utc).expect("same stored clock");
 }
 
-/// A start that names the series zone keeps the series clock however its
-/// instant is spelled: `10:00+01:00` annotated `Etc/UTC` is the write
-/// `09:00+00:00` annotated `Etc/UTC` makes, so kept keys and a kept `until`
-/// stay on the clock they were stored on and the write passes either way.
+/// A start that names the series zone is on that zone's clock however its
+/// instant is spelled, so a write landing on the stored pair passes with its
+/// kept keys and `until`, and one that lands an hour later is a move.
 #[test]
 fn a_named_zone_start_spelled_in_another_offset_keeps_its_clock() {
-    let op = AccountOperation::EventUpdate;
-    let stored: JmapCalendarEvent = serde_json::from_value(json!({
+    let stored = stored_event(json!({
         "id": "e1",
         "start": "2026-06-01T08:00:00",
         "timeZone": "Etc/UTC",
@@ -1131,17 +1155,88 @@ fn a_named_zone_start_spelled_in_another_offset_keeps_its_clock() {
             "until": "2026-07-01T08:00:00"
         }],
         "excludedDates": { "2026-06-03T08:00:00": true }
-    }))
-    .expect("stored event");
-    for spelled in ["2026-06-01T10:00:00+01:00", "2026-06-01T09:00:00+00:00"] {
+    }));
+    for spelled in ["2026-06-01T09:00:00+01:00", "2026-06-01T08:00:00+00:00"] {
         let start = EventTime::from_observed(spelled.to_string(), Some("Etc/UTC".to_string()));
-        refuse_rekeyed_overrides(Some(&start), None, Some(&stored), op)
+        rekey_gate(&start, None, &stored)
             .unwrap_or_else(|error| panic!("{spelled} keeps the series clock: {error}"));
     }
+    let later = EventTime::from_observed(
+        "2026-06-01T10:00:00+01:00".to_string(),
+        Some("Etc/UTC".to_string()),
+    );
+    assert!(rekey_gate(&later, None, &stored).is_err(), "08:00 to 09:00");
     // The same instant with no zone is written in UTC from a +01:00 clock,
     // which leaves the caller's meaning for the kept keys unstated.
     let zoneless = time("2026-06-01T10:00:00+01:00");
-    assert!(refuse_rekeyed_overrides(Some(&zoneless), None, Some(&stored), op).is_err());
+    assert!(rekey_gate(&zoneless, None, &stored).is_err());
+}
+
+/// A series moved within its zone or into another one keeps stored keys and
+/// an `until` that no longer name its meetings, so the move is refused until
+/// the caller restates the recurrence, whose keys are then written on the new
+/// clock. A stored exclusion rule outlives the restatement and still refuses.
+#[test]
+fn a_named_zone_series_move_over_kept_keys_is_refused() {
+    let paris =
+        |wall: &str| EventTime::from_observed(wall.to_string(), Some("Europe/Paris".to_string()));
+    let stored = |extra: Value| {
+        let mut event = json!({
+            "id": "e1",
+            "start": "2026-06-01T09:00:00",
+            "timeZone": "Europe/Paris",
+            "recurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "daily" }],
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            event[key] = value.clone();
+        }
+        stored_event(event)
+    };
+    let excluded = stored(json!({ "excludedDates": { "2026-06-03T09:00:00": true } }));
+    let until = stored(json!({
+        "recurrenceRules": [{
+            "@type": "RecurrenceRule",
+            "frequency": "daily",
+            "until": "2026-06-30T09:00:00"
+        }]
+    }));
+    let added = stored(json!({ "recurrenceOverrides": { "2026-06-04T15:00:00": {} } }));
+    let new_york = EventTime::from_observed(
+        "2026-06-01T10:00:00".to_string(),
+        Some("America/New_York".to_string()),
+    );
+    for event in [&excluded, &until, &added] {
+        for moved in [
+            paris("2026-06-01T10:00:00"),
+            new_york.clone(),
+            paris("2026-06-02T09:00:00"),
+        ] {
+            let error = rekey_gate(&moved, None, event)
+                .expect_err("kept recurrence data would name other meetings");
+            assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+        }
+        // An echo of the stored start, and a series with nothing kept, pass.
+        rekey_gate(&paris("2026-06-01T09:00:00"), None, event).expect("unmoved");
+    }
+    rekey_gate(&paris("2026-06-01T10:00:00"), None, &stored(json!({}))).expect("nothing kept");
+
+    let restated = EventRecurrence {
+        rrule: Some("FREQ=DAILY".into()),
+        exdate: vec![okey("2026-06-03T10:00:00")],
+        ..EventRecurrence::default()
+    };
+    let encoded = rekey_gate(&paris("2026-06-01T10:00:00"), Some(&restated), &excluded)
+        .expect("a restated recurrence passes");
+    let written = serde_json::to_value(&encoded).expect("patch");
+    assert_eq!(
+        written["recurrenceOverrides"],
+        json!({ "2026-06-03T10:00:00": { "excluded": true } }),
+        "{written}"
+    );
+    let ruled = stored(json!({
+        "excludedRecurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "weekly" }]
+    }));
+    assert!(rekey_gate(&paris("2026-06-01T10:00:00"), Some(&restated), &ruled).is_err());
 }
 
 /// A zoneless offset start is written in `Etc/UTC`, and its rule's BY parts
@@ -1171,7 +1266,6 @@ fn a_rule_off_the_written_clock_is_refused() {
     validate_shared_recurrence(&rule("FREQ=WEEKLY;BYDAY=MO"), Some(&nine), false, op)
         .expect("keeps its date");
 
-    let op = AccountOperation::EventUpdate;
     let stored = |rule: Value| -> JmapCalendarEvent {
         serde_json::from_value(json!({
             "id": "e1",
@@ -1184,41 +1278,27 @@ fn a_rule_off_the_written_clock_is_refused() {
     let by_monday = stored(
         json!({ "@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{ "@type": "NDay", "day": "mo" }] }),
     );
-    let error = refuse_rekeyed_overrides(Some(&monday), None, Some(&by_monday), op)
-        .expect_err("kept rule would move to Monday nights");
+    let error =
+        rekey_gate(&monday, None, &by_monday).expect_err("kept rule would move to Monday nights");
     assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
-    refuse_rekeyed_overrides(
-        Some(&monday),
-        Some(&rule("FREQ=WEEKLY")),
-        Some(&by_monday),
-        op,
-    )
-    .expect("a restated rule is checked as supplied");
+    rekey_gate(&monday, Some(&rule("FREQ=WEEKLY")), &by_monday)
+        .expect("a restated rule is checked as supplied");
     let plain = stored(json!({ "@type": "RecurrenceRule", "frequency": "weekly" }));
-    refuse_rekeyed_overrides(Some(&monday), None, Some(&plain), op).expect("proven alike");
+    rekey_gate(&monday, None, &plain).expect("proven alike");
     let until = stored(
         json!({ "@type": "RecurrenceRule", "frequency": "weekly", "until": "2026-07-01T00:00:00" }),
     );
-    assert!(refuse_rekeyed_overrides(Some(&monday), None, Some(&until), op).is_err());
+    assert!(rekey_gate(&monday, None, &until).is_err());
     // An exclusion rule outlives a restated recurrence, so it is refused even
     // then.
-    let excluding: JmapCalendarEvent = serde_json::from_value(json!({
+    let excluding = stored_event(json!({
         "id": "e1",
         "start": "2026-06-01T00:30:00",
         "timeZone": "Europe/Paris",
         "recurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "daily" }],
         "excludedRecurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "weekly" }],
-    }))
-    .expect("stored event");
-    assert!(
-        refuse_rekeyed_overrides(
-            Some(&monday),
-            Some(&rule("FREQ=DAILY")),
-            Some(&excluding),
-            op
-        )
-        .is_err()
-    );
+    }));
+    assert!(rekey_gate(&monday, Some(&rule("FREQ=DAILY")), &excluding).is_err());
 }
 
 /// No unparsed text reaches the wire as a `start`: an empty or

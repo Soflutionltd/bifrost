@@ -36,11 +36,25 @@ pub(crate) enum CreatedId {
     Absent,
     /// Named once (or repeated with the same value) as a valid native id.
     Named(String),
-    /// The map is not an object, or the entry is not a string, is not a
-    /// valid native id, or is repeated with different values. JSON parsers
-    /// collapse a repeated key last-wins; for a fallback identity source that
-    /// would turn contradictory evidence into a concrete target.
+    /// The entry is not a string, is empty or not a valid native id, or is
+    /// repeated with different values. JSON parsers collapse a repeated key
+    /// last-wins; for a fallback identity source that would turn
+    /// contradictory evidence into a concrete target.
     Malformed,
+    /// The map is not an object, so it says nothing attributable to this
+    /// creation id. An identity reader treats it as contradictory evidence
+    /// like `Malformed`; a reader asking whether the server CLAIMED this
+    /// create (a refusal beside a `createdIds` entry) does not, since no
+    /// entry made the claim.
+    Unattributable,
+}
+
+impl CreatedId {
+    /// Whether the map makes a claim under this creation id: a usable or a
+    /// malformed entry. Either says the server recorded a create there.
+    pub(crate) fn claims_created(&self) -> bool {
+        matches!(self, Self::Named(_) | Self::Malformed)
+    }
 }
 
 impl CreatedIds {
@@ -77,7 +91,7 @@ impl CreatedIds {
                     }
                     let entry = match value {
                         serde_json::Value::String(id)
-                            if super::id::validate_native(&id).is_ok() =>
+                            if !id.is_empty() && super::id::validate_native(&id).is_ok() =>
                         {
                             CreatedId::Named(id)
                         }
@@ -96,7 +110,7 @@ impl CreatedIds {
         }
         let mut deserializer = serde_json::Deserializer::from_str(self.0.get());
         serde::de::DeserializeSeed::deserialize(Seek(creation_id), &mut deserializer)
-            .unwrap_or(CreatedId::Malformed)
+            .unwrap_or(CreatedId::Unattributable)
     }
 }
 
