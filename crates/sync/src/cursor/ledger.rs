@@ -991,6 +991,8 @@ pub struct DebtLedger {
     /// Kept independently of reconciliation debt because the consumer's
     /// projection outlives both the demand and the delivery gate.
     pub(crate) topology_listed: Vec<CursorScope>,
+    /// Scopes exposed to live delivery in an attachment that has not closed cleanly.
+    pub(crate) live_exposure: Vec<CursorScope>,
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -1336,6 +1338,7 @@ impl DebtLedger {
             rebaseline_repaired: Vec::new(),
             staged_rebaselines: Vec::new(),
             topology_listed: Vec::new(),
+            live_exposure: Vec::new(),
         }
     }
 
@@ -1578,6 +1581,7 @@ impl DebtLedger {
             && self.rebaseline_repaired.is_empty()
             && self.staged_rebaselines.is_empty()
             && self.topology_listed.is_empty()
+            && self.live_exposure.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {

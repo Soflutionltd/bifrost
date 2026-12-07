@@ -605,7 +605,7 @@ impl DetachingAccount {
                     target: "bifrost.sync.changes",
                     account = ?account_id,
                     "could not record the rebaseline owed for live data lost before \
-                     detaching; the next attach does not sweep those scopes for it"
+                     detaching; the next attach recovers the durable live exposure markers"
                 );
             }
         }

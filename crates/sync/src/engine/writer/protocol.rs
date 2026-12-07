@@ -227,6 +227,10 @@ pub(crate) enum WriterRequest {
     /// mark on its scope: an acknowledgement is real committed consumer
     /// progress, and a later reattach abort must not delete it.
     Ack(AckRequest),
+    ArmLiveExposure {
+        scope: CursorScope,
+        done: oneshot::Sender<Result<(), Error>>,
+    },
     /// Persist a cursor the reattach freshly created, and mark its scope
     /// provisional until the reattach commits or aborts.
     ///
@@ -698,6 +702,10 @@ impl std::fmt::Debug for WriterRequest {
                 .field("token", token)
                 .field("verdict", verdict)
                 .finish(),
+            Self::ArmLiveExposure { scope, .. } => f
+                .debug_struct("ArmLiveExposure")
+                .field("scope", scope)
+                .finish(),
             Self::GetLedger { .. } => f.debug_struct("GetLedger").finish(),
             Self::GetBackfill { scope, .. } => {
                 f.debug_struct("GetBackfill").field("scope", scope).finish()
@@ -882,6 +890,9 @@ impl WriterRequest {
             }
             WriterRequest::CrossWaivedBarriers { done, .. }
             | WriterRequest::OperatorDecision { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::ArmLiveExposure { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::ScopeBarrierBlocked { done, .. } => {

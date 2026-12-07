@@ -15,6 +15,7 @@ mod fenced;
 mod handle;
 mod ledger_ops;
 mod lineage;
+mod live_exposure;
 mod protocol;
 mod provisional;
 pub(crate) mod rebaseline;
@@ -87,10 +88,23 @@ pub(crate) fn ack_writer(
     coverage: Arc<PendingCoverage>,
     inbox: impl Into<WriterInbox>,
 ) -> impl Future<Output = ()> {
+    let mut inbox = inbox.into();
+    let owns_live_exposure = inbox
+        .exposure_writer
+        .take()
+        .is_some_and(|writer| control.bind_exposure_writer(writer));
     // Arm before polling, so even dropping an unstarted writer seals
     // ingress attempts started through the already-bound control.
     let seal = SealAttempts(control.clone());
-    run_ack_writer(account_id, store, control, coverage, inbox, seal)
+    run_ack_writer(
+        account_id,
+        store,
+        control,
+        coverage,
+        inbox,
+        seal,
+        owns_live_exposure,
+    )
 }
 
 async fn run_ack_writer(
@@ -98,14 +112,16 @@ async fn run_ack_writer(
     store: impl Into<WriterStore>,
     control: SyncControl,
     coverage: Arc<PendingCoverage>,
-    inbox: impl Into<WriterInbox>,
+    inbox: WriterInbox,
     _seal_attempts: SealAttempts,
+    owns_live_exposure: bool,
 ) {
     let WriterInbox {
         mut rx,
         verdicts,
         registry,
-    } = inbox.into();
+        exposure_writer: _,
+    } = inbox;
     // Claimed before the first request is served, so nothing this writer does
     // runs without the fence. A store that refuses the claim leaves the writer
     // with no authority; dropping the inbox answers every caller
@@ -140,6 +156,8 @@ async fn run_ack_writer(
         provisional: ProvisionalRows::default(),
         repairs: RepairPairing::default(),
         ledger: None,
+        owns_live_exposure,
+        exposure_restored: false,
         pending_debt: Vec::new(),
         completed_backfills: HashMap::new(),
         acknowledged_rank: 0,
@@ -216,6 +234,10 @@ async fn run_ack_writer(
         return;
     }
     writer.flush_owed_purges().await;
+    if let Err(error) = writer.close_live_exposure().await {
+        tracing::warn!(target: "bifrost.sync.changes", account = ?writer.account_id,
+            error = %error, "detach: could not close the live exposure epoch");
+    }
 }
 
 /// The timed retry of registered lane retirements a drain could not resolve.
@@ -496,6 +518,8 @@ struct Writer {
     provisional: ProvisionalRows,
     repairs: RepairPairing,
     ledger: Option<crate::cursor::DebtLedger>,
+    owns_live_exposure: bool,
+    exposure_restored: bool,
     // Positive evidence for the generation that earned it. A resume read
     // can detect broken ordering without another store read.
     completed_backfills: HashMap<CursorScope, crate::LaneGeneration>,
@@ -750,11 +774,18 @@ impl Writer {
             return;
         }
         self.merge_deferred_ledger_intent();
+        if let Err(error) = self.restore_live_exposure().await {
+            self.refuse_without_ledger(request, error).await;
+            return;
+        }
         self.coverage.retain_rebaseline_cutovers(
             self.ledger.as_ref().expect("ledger loaded before dispatch"),
         );
         match request {
             WriterRequest::Ack(req) => self.ack(req).await,
+            WriterRequest::ArmLiveExposure { scope, done } => {
+                let _ = done.send(self.arm_live_exposure(scope).await);
+            }
             WriterRequest::ReattachInsert {
                 generation,
                 attempt,

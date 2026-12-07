@@ -157,7 +157,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // ScheduledSendsList operation tag (83). No layout change. The tag was already
 // writable from version 23 and decodes from there.
 // Version 29 adds the namespace-bound topology listing history.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 29;
+// Version 30 adds a counted table of scopes armed for live exposure.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 30;
+const LIVE_EXPOSURE_VERSION: u32 = 30;
 const TOPOLOGY_LISTED_VERSION: u32 = 29;
 /// First ledger version whose rebaseline demands may carry reason tag 6.
 const DELIVERY_GAP_REASON_VERSION: u32 = 27;
@@ -353,6 +355,10 @@ fn encode_ledger_layout(
     if !single_domain {
         write_count(&mut out, ledger.topology_listed.len(), "topology listings");
         for scope in &ledger.topology_listed {
+            write_bytes(&mut out, &encode_scope(scope));
+        }
+        write_count(&mut out, ledger.live_exposure.len(), "live exposure");
+        for scope in &ledger.live_exposure {
             write_bytes(&mut out, &encode_scope(scope));
         }
     }
@@ -735,6 +741,19 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
+    let mut live_exposure = Vec::new();
+    if version >= LIVE_EXPOSURE_VERSION {
+        let count = reader.u32()?;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..count {
+            let scope = decode_scope(&reader.bytes()?)?;
+            if !seen.insert(scope.clone()) {
+                return Err(duplicate("live exposure scope"));
+            }
+            live_exposure.push(scope);
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -819,6 +838,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
     ledger.restore_rebaseline_repaired(repaired);
     ledger.staged_rebaselines = staged;
     ledger.topology_listed = topology_listed;
+    ledger.live_exposure = live_exposure;
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1392,14 +1412,31 @@ mod tests {
     }
 
     #[test]
+    fn live_exposure_round_trips_and_v29_starts_unarmed() {
+        let mut ledger = DebtLedger::new();
+        let mut v29 = encode_ledger(&ledger);
+        v29[4..8].copy_from_slice(&29u32.to_le_bytes());
+        v29.truncate(v29.len() - 4);
+        assert!(decode_ledger(&v29).unwrap().live_exposure.is_empty());
+
+        ledger.live_exposure.push(CursorScope::Account);
+        assert!(!ledger.is_empty());
+        let restored = decode_ledger(&encode_ledger(&ledger)).unwrap();
+        assert_eq!(restored.live_exposure, ledger.live_exposure);
+
+        ledger.live_exposure.push(CursorScope::Account);
+        assert!(decode_ledger(&encode_ledger(&ledger)).is_err());
+    }
+
+    #[test]
     fn rebaseline_demands_round_trip_and_old_ledgers_owe_none() {
         use super::{RebaselineDemand, RebaselineReason, RebaselineTarget};
 
         let mut ledger = DebtLedger::new();
         let mut v24 = encode_ledger(&ledger);
         v24[4..8].copy_from_slice(&24u32.to_le_bytes());
-        // The demand, repaired-children, staged undo and listing counts.
-        v24.truncate(v24.len() - 16);
+        // The demand, repaired-children, staged undo, listing and exposure counts.
+        v24.truncate(v24.len() - 20);
         assert!(decode_ledger(&v24).unwrap().rebaseline_demands().is_empty());
 
         ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);

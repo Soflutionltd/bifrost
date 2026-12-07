@@ -283,6 +283,7 @@ pub(crate) async fn drive_changes_stream_admitted(
     // drive offers the page again.
     let mut unseen_changes = false;
     let mut delivery_gap = false;
+    let mut exposure_armed = false;
     let mut stream = account.changes_stream(cursor);
     loop {
         if let Some(admission) = &mut admission {
@@ -544,6 +545,22 @@ pub(crate) async fn drive_changes_stream_admitted(
                 return Ok(outcome);
             }
             continue;
+        }
+        // Arm before registration and delivery. Once confirmed, the marker
+        // covers this scope for the rest of the attachment.
+        if carries_changes && !exposure_armed {
+            let armed = tokio::select! {
+                biased;
+                () = coverage.fence_moved(&scope, fence) => return Ok(ChangesEvent::Done),
+                error = boundary.publication_interrupted() => Err(error),
+                armed = control.arm_live_exposure(&scope) => armed,
+            };
+            match armed {
+                Ok(()) => exposure_armed = true,
+                Err(Error::Paused) => return Ok(ChangesEvent::Paused),
+                Err(Error::ShuttingDown) => return Ok(ChangesEvent::Stopped),
+                Err(error) => return Err(error),
+            }
         }
         let reservation = match delivery
             .reserve_until(

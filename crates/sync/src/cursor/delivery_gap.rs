@@ -96,6 +96,7 @@ struct Gap {
 #[derive(Debug, Default)]
 pub(super) struct DeliveryGaps {
     exposure: HashMap<CursorScope, VecDeque<Exposure>>,
+    pub(super) armed: std::collections::HashSet<CursorScope>,
     gaps: HashMap<CursorScope, Gap>,
     next_revision: u64,
     /// The sequence the next live data send takes. An absence stamp reads it
@@ -243,6 +244,10 @@ impl DeliveryGaps {
             .collect();
         gaps.sort_by_key(|(_, revision)| *revision);
         gaps
+    }
+
+    pub(super) fn unresolved(&self, scope: &CursorScope) -> bool {
+        self.exposure.contains_key(scope) || self.gaps.contains_key(scope)
     }
 
     pub(super) fn pending_for(&self, scope: &CursorScope) -> Option<u64> {

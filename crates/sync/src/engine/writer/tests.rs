@@ -3708,6 +3708,66 @@ async fn account_clear_keeps_each_invalidated_reports_generation() {
     task.await.expect("writer drained");
 }
 
+#[tokio::test]
+async fn live_exposure_arms_once_and_clean_close_keeps_only_unresolved_scopes() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let (writer, task) =
+        WriterHandle::spawn(account.clone(), Arc::clone(&store) as _, control.clone(), 4);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+    let coverage = control.publication_ledger();
+    let _reader = delivery.subscribe(control.clone());
+    let clean = CursorScope::Account;
+    let dirty = email_scope();
+
+    store.fail_writes.store(true, SeqCst);
+    assert!(control.arm_live_exposure(&clean).await.is_err());
+    assert!(!coverage.live_exposure_armed(&clean));
+    store.fail_writes.store(false, SeqCst);
+    control
+        .arm_live_exposure(&clean)
+        .await
+        .expect("arm clean scope");
+    control
+        .arm_live_exposure(&dirty)
+        .await
+        .expect("arm dirty scope");
+    coverage.record_live_send(
+        &dirty,
+        crate::delivery::ReceiverSequence::for_test(1),
+        None,
+        true,
+        true,
+    );
+    store.fail_writes.store(true, SeqCst);
+    control
+        .arm_live_exposure(&dirty)
+        .await
+        .expect("reuse epoch without writing");
+    assert!(
+        control
+            .arm_live_exposure(&CursorScope::Folder(bifrost_types::FolderId(
+                "untouched".into()
+            )))
+            .await
+            .is_err()
+    );
+    store.fail_writes.store(false, SeqCst);
+
+    delivery.begin_teardown(&coverage);
+    delivery.close();
+    drop(writer);
+    task.await.expect("writer drained");
+    let ledger = store.get_ledger(&account).await.expect("read closed epoch");
+    assert_eq!(ledger.live_exposure, [dirty]);
+}
+
 /// A change row past a live delivery gap carries the gap's repair demand in
 /// the same store operation; while a staged replacement owns the scope's
 /// demand, the row is withheld instead.

@@ -2701,6 +2701,18 @@ impl PendingCoverage {
         }
     }
 
+    pub(crate) fn live_exposure_armed(&self, scope: &CursorScope) -> bool {
+        self.guard().delivery_gaps.armed.contains(scope)
+    }
+
+    pub(crate) fn mark_live_exposure_armed(&self, scope: CursorScope) {
+        self.guard().delivery_gaps.armed.insert(scope);
+    }
+
+    pub(crate) fn live_exposure_unresolved(&self, scope: &CursorScope) -> bool {
+        self.guard().delivery_gaps.unresolved(scope)
+    }
+
     /// Live delivery gaps not yet made durable, `(scope, revision)`, oldest
     /// first.
     pub(crate) fn delivery_gaps(&self) -> Vec<(CursorScope, u64)> {

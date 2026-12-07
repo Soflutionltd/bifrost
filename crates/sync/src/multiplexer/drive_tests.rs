@@ -346,6 +346,74 @@ async fn a_published_change_checkpoint_always_carries_its_publication_id() {
     );
 }
 
+#[tokio::test]
+async fn live_exposure_survives_writer_abort_before_any_gap_is_raised() {
+    use crate::cursor::{CheckpointStore, InMemoryCheckpointStore};
+    use crate::engine::writer::WriterHandle;
+    use bifrost_types::{AccountId, Change, ObjectChange, ObjectChangeKind, ObjectId};
+
+    let scope = CursorScope::Account;
+    let mut account = StubAccount::new(vec![scope.clone()]);
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![SyncEvent::Batch(Batch {
+            items: vec![Change::ObjectChange(ObjectChange {
+                id: ObjectId("deleted".into()),
+                kind: ObjectChangeKind::Destroyed,
+            })],
+            page_boundary: PageBoundary::Page,
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        })]
+    }));
+    let h = Harness::new(account);
+    let id = AccountId("drive".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let (writer, task) =
+        WriterHandle::spawn(id.clone(), Arc::clone(&store) as _, h.control.clone(), 4);
+    let mut receiver = h.delivery.subscribe(h.control.clone());
+    let mut drive = std::pin::pin!(h.drive());
+    assert!(futures::poll!(&mut drive).is_pending());
+    assert!(
+        receiver.try_recv().is_err(),
+        "must wait for the marker write"
+    );
+    drive.await.expect("live drive");
+    assert!(matches!(
+        receiver.try_recv().expect("live deletion").event.as_ref(),
+        SyncEvent::Batch(_)
+    ));
+    assert!(!h.control.publication_ledger().has_delivery_gaps());
+    let ledger = store.get_ledger(&id).await.expect("persisted ledger");
+    assert_eq!(
+        ledger.live_exposure.as_slice(),
+        std::slice::from_ref(&scope)
+    );
+    assert!(ledger.rebaseline_demands().is_empty());
+
+    // Lose the writer and all its in-memory exposure before receiver departure
+    // can turn the exposure into a gap. The new control has no access to it.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(writer);
+    let restart = Harness::new(StubAccount::new(vec![scope.clone()]));
+    let (writer, task) =
+        WriterHandle::spawn(id.clone(), Arc::clone(&store) as _, restart.control, 4);
+    writer
+        .get_ledger()
+        .await
+        .expect("recover before serving reads");
+    let ledger = store.get_ledger(&id).await.expect("durably recovered");
+    assert!(ledger.live_exposure.is_empty());
+    assert!(matches!(
+        ledger.rebaseline_demands(),
+        [demand] if demand.target == crate::RebaselineTarget::Scope(scope)
+            && demand.reason == crate::RebaselineReason::DeliveryGap
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
 /// A provider `Terminated` on a drive whose status event reaches no receiver
 /// still owns recovery: the drive answers `Terminated` with the error, never a
 /// quiet `Done` that hides it. (The removed control-less door answered `Done`

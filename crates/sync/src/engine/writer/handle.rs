@@ -118,6 +118,7 @@ impl Verdicts {
 /// can post to.
 pub(crate) struct WriterInbox {
     pub(super) rx: mpsc::Receiver<WriterRequest>,
+    pub(super) exposure_writer: Option<mpsc::WeakSender<WriterRequest>>,
     pub(super) verdicts: Arc<Verdicts>,
     pub(super) registry: Option<Arc<crate::cursor::CursorRegistry>>,
 }
@@ -126,6 +127,7 @@ impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
     fn from(rx: mpsc::Receiver<WriterRequest>) -> Self {
         Self {
             rx,
+            exposure_writer: None,
             verdicts: Arc::default(),
             registry: None,
         }
@@ -441,6 +443,7 @@ impl WriterHandle {
     pub(crate) fn inbox(&self, rx: mpsc::Receiver<WriterRequest>) -> WriterInbox {
         WriterInbox {
             rx,
+            exposure_writer: Some(self.tx.downgrade()),
             verdicts: Arc::clone(&self.verdicts),
             registry: self.registry.clone(),
         }
