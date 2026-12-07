@@ -80,7 +80,7 @@ pub(crate) fn subrequest_replayable(item: &BatchRequestItem) -> bool {
 }
 
 /// The answer to one single-mailbox partition of a submitted chunk.
-pub(crate) struct Partition {
+pub(crate) struct Partition<R = Result<Vec<BatchResponseItem>, GraphError>> {
     /// The legs this partition carried, as positions in the submitted
     /// request list (which every caller numbers `0..n`, so a position is
     /// also the leg's request id).
@@ -92,15 +92,19 @@ pub(crate) struct Partition {
     /// the first answer per leg kept, or the envelope's failure. A failure
     /// covers every leg in `legs` and nothing else; such a leg is never
     /// "unanswered".
-    pub(crate) result: Result<Vec<BatchResponseItem>, GraphError>,
+    pub(crate) result: R,
 }
 
-impl Partition {
+impl<R> Partition<R> {
     /// The partition's budget for each of its legs.
     pub(crate) fn budgets(&self) -> impl Iterator<Item = (usize, bifrost_types::ThrottleBudget)> {
         self.legs.iter().map(|leg| (*leg, self.budget.clone()))
     }
 }
+
+/// A stopped partition has no provider answer because its envelope was
+/// withdrawn before the first dispatch.
+type BulkPartition = Partition<Option<Result<Vec<BatchResponseItem>, GraphError>>>;
 
 /// Submit a chunk's legs, one `$batch` envelope per owning mailbox.
 ///
@@ -130,7 +134,8 @@ pub(crate) fn submit<'a>(
     client: &'a GraphClient,
     owners: &[GraphClient],
     request: &'a BatchRequest,
-) -> impl futures::Stream<Item = Partition> + 'a {
+    fence: Option<&'a super::bulk_fence::BulkFence<'a>>,
+) -> impl futures::Stream<Item = BulkPartition> + 'a {
     use futures::StreamExt;
     debug_assert_eq!(owners.len(), request.requests.len(), "one owner per leg");
     debug_assert!(
@@ -162,7 +167,7 @@ pub(crate) fn submit<'a>(
     }
     groups
         .into_iter()
-        .map(|(owner, legs)| submit_partition(client, owner, legs, request))
+        .map(|(owner, legs)| submit_partition(client, owner, legs, request, fence))
         .collect::<futures::stream::FuturesUnordered<_>>()
         .boxed()
 }
@@ -172,7 +177,8 @@ async fn submit_partition(
     owner: crate::client::BatchOwner,
     legs: Vec<usize>,
     request: &BatchRequest,
-) -> Partition {
+    fence: Option<&super::bulk_fence::BulkFence<'_>>,
+) -> BulkPartition {
     let envelope = BatchRequest {
         requests: legs
             .iter()
@@ -189,10 +195,13 @@ async fn submit_partition(
         owner,
         legs: legs.len(),
     };
-    let result = client
-        .post_batch(resource, &envelope, replay)
-        .await
-        .map(|response| {
+    let request = client.post_batch(resource, &envelope, replay);
+    let result = match fence {
+        Some(fence) => fence.write(request).await,
+        None => Some(request.await),
+    };
+    let result = result.map(|response| {
+        response.map(|response| {
             // An answer naming another partition's leg, or a repeat, has no
             // effect anywhere: not on that leg, not on its hold.
             let answers: Vec<BatchResponseItem> =
@@ -202,7 +211,8 @@ async fn submit_partition(
                     .collect();
             publish_item_holds(client, &budget, &answers);
             answers
-        });
+        })
+    });
     Partition {
         legs,
         budget,
@@ -218,7 +228,14 @@ pub(crate) async fn submit_all(
     request: &BatchRequest,
 ) -> Vec<Partition> {
     use futures::StreamExt;
-    let mut partitions: Vec<Partition> = submit(client, owners, request).collect().await;
+    let mut partitions: Vec<Partition> = submit(client, owners, request, None)
+        .map(|partition| Partition {
+            legs: partition.legs,
+            budget: partition.budget,
+            result: partition.result.expect("unfenced partition always answers"),
+        })
+        .collect()
+        .await;
     // Completion order is the network's; a stable order keeps per-leg
     // outcomes and the choice of a terminal error reproducible.
     partitions.sort_by_key(|partition| partition.legs.first().copied());

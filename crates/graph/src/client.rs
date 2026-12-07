@@ -1516,7 +1516,10 @@ impl GraphClient {
 
         builder = builder.replay(replay);
         let counter = bifrost_net::RequestByteCounter::new();
-        let sent = builder.count_bytes_into(counter.clone()).send().await;
+        let sent = crate::account::bulk_fence::guard(builder)
+            .count_bytes_into(counter.clone())
+            .send()
+            .await;
         self.record_bytes(&counter);
         let response = sent.map_err(|error| {
             self.with_mailbox_context(&resource, gate.as_ref(), GraphError::Net(error))

@@ -2,6 +2,7 @@ pub(crate) mod autodiscover;
 pub(crate) mod batch;
 mod batch_routing;
 mod blob;
+pub(crate) mod bulk_fence;
 mod calendar;
 mod capabilities;
 #[cfg(test)]
@@ -129,6 +130,7 @@ pub(crate) struct GraphAccount {
     pub(crate) cursor_index: Arc<RwLock<CursorIndex>>,
     pub(crate) folder_tree: Arc<RwLock<FolderTree>>,
     pub(crate) shutdown: CancellationToken,
+    bulk_admission: Arc<bifrost_types::BulkAdmissionGate>,
     pub(crate) etag_index: Arc<EtagLock>,
     pub(crate) public_folders: public_folders::PublicFolders,
     /// The account's primary SMTP, captured at open from the Graph
@@ -256,6 +258,7 @@ impl GraphAccount {
             cursor_index: Arc::default(),
             folder_tree: Arc::default(),
             shutdown: CancellationToken::new(),
+            bulk_admission: Arc::default(),
             etag_index: Arc::default(),
             public_folders: public_folders::PublicFolders::new(public_folders),
             user_email,
@@ -972,51 +975,63 @@ impl Account for GraphAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_set_flags_stream(
-            self.clone(),
-            targets,
-            op,
-        ))
+        mutate::bulk_set_flags_stoppable(self.clone(), targets, stop, op)
     }
 
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_set_flags_if_version_stream(
-            self.as_ref().clone(),
-            targets,
-            op,
-        ))
+        mutate::bulk_set_flags_if_version_stoppable(self.as_ref().clone(), targets, stop, op)
     }
 
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_move_stream(
-            self.clone(),
-            targets,
-            destination,
-        ))
+        mutate::bulk_move_stoppable(self.clone(), targets, stop, destination)
     }
 
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_destroy_stream(
-            self.clone(),
-            targets,
-        ))
+        mutate::bulk_destroy_stoppable(self.clone(), targets, stop)
+    }
+
+    fn bulk_move_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+        destination: MembershipScope,
+    ) -> bifrost_types::BulkMutationStream {
+        mutate::bulk_move_if_version_stoppable(self.as_ref().clone(), targets, stop, destination)
+    }
+
+    fn bulk_move_from_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+        destination: MembershipScope,
+        _source: Option<MembershipScope>,
+    ) -> bifrost_types::BulkMutationStream {
+        self.bulk_move_if_version(targets, stop, destination)
+    }
+
+    fn bulk_destroy_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        mutate::bulk_destroy_if_version_stoppable(self.as_ref().clone(), targets, stop)
     }
 
     fn add_to_container(
@@ -1574,6 +1589,7 @@ impl Account for GraphAccount {
     }
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
+        self.bulk_admission.close();
         let account = self.clone();
         // Server-side state first: both webhook subscriptions and EWS
         // streaming subscriptions outlive this process if nobody asks the

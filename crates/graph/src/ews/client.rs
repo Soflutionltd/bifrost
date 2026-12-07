@@ -189,7 +189,7 @@ impl EwsClient {
         // still emitting a batch - so a success-path-only tally write
         // would report that batch's total as zero despite real traffic.
         let counter = bifrost_net::RequestByteCounter::new();
-        let sent = req
+        let sent = crate::account::bulk_fence::guard(req)
             .body(bytes::Bytes::from(envelope))
             .count_bytes_into(counter.clone())
             .send()

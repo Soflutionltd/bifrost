@@ -171,3 +171,22 @@ held batch delivered; Graph and JMAP stub transport: no request after stop).
   provider's dispatch and close fences and publish stopped outcomes and
   decided verdicts at the boundaries specified above. No open design decision
   was handed back by link 1.
+
+### Link 4 implementation
+
+- Graph registers every active bulk submission with its own close gate.
+  Its REST and EWS funnels use net's shared wire dispatch guard after
+  transport admission. Independent REST partitions and individual EWS item
+  writes retain their admitted replies, and a stop wakes requests waiting
+  for their first dispatch. Buffered targets receive stopped outcomes,
+  including partial versioned chunks released by `ready_chunks`. Versioned
+  move and destroy retain a target taken by the outer adapter even if stop
+  lands before that target's inner stream is polled.
+- Destination proof, Exchange ID translation, ETag refresh and move source
+  probes use the same fence. Translation failures are published per mailbox
+  before another mailbox is queried. When stop prevents a move 404 probe,
+  Graph publishes the original refusal without inferring source absence.
+- Hermetic Graph transcripts cover partial versioned input, close between
+  EWS item writes, a healthy partition alongside a held sibling, and verdict
+  preservation when stop prevents a source-absence probe. The Graph
+  reference records the contract. No open design decision was handed back.

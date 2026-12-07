@@ -232,6 +232,27 @@ pub(super) async fn translate_sources(
     ids: &[ObjectId],
     operation: AccountOperation,
 ) -> std::collections::HashMap<ObjectId, Result<String, AccountError>> {
+    use futures::StreamExt;
+    let groups = translate_source_groups(account, ids, operation, None);
+    futures::pin_mut!(groups);
+    let mut out = std::collections::HashMap::new();
+    while let Some((_, answers)) = groups.next().await {
+        out.extend(answers.expect("unfenced translations always answer"));
+    }
+    out
+}
+
+type SourceAnswers = std::collections::HashMap<ObjectId, Result<String, AccountError>>;
+
+/// A bulk chunk fits in one translateExchangeIds request per owner. Release
+/// the failed targets of each group before requesting another owner's ids.
+pub(super) fn translate_source_groups<'a>(
+    account: &'a GraphAccount,
+    ids: &'a [ObjectId],
+    operation: AccountOperation,
+    fence: Option<&'a super::bulk_fence::BulkFence<'a>>,
+) -> impl futures::Stream<Item = (Vec<ObjectId>, Option<SourceAnswers>)> + Send + 'a {
+    async_stream::stream! {
     let mut owners: Vec<(Option<String>, Vec<ObjectId>)> = Vec::new();
     for id in ids {
         let owner = super::foreign::parse_message_id(id)
@@ -245,7 +266,6 @@ pub(super) async fn translate_sources(
             None => owners.push((owner, vec![id.clone()])),
         }
     }
-    let mut out = std::collections::HashMap::new();
     for (owner, group) in owners {
         let natives: Vec<String> = group
             .iter()
@@ -256,7 +276,7 @@ pub(super) async fn translate_sources(
             .map(String::as_str)
             .zip(group.iter())
             .collect();
-        let mut answers = translate_ids(
+        let translate = translate_ids(
             account,
             owner.as_deref(),
             natives.clone(),
@@ -268,8 +288,16 @@ pub(super) async fn translate_sources(
                     .get(native)
                     .map_or_else(|| ObjectId(native.to_owned()), |id| (*id).clone()),
             },
-        )
-        .await;
+        );
+        let answers = match fence {
+            Some(fence) => fence.preflight(translate).await,
+            None => Some(translate.await),
+        };
+        let Some(answers) = answers else {
+            yield (group, None);
+            continue;
+        };
+        let mut out = std::collections::HashMap::new();
         for (native, id) in natives.iter().zip(group.iter()) {
             // Two ids of one mailbox can share a native spelling only when
             // the caller repeated a target; both get the one verdict.
@@ -279,9 +307,9 @@ pub(super) async fn translate_sources(
                 .expect("translate_ids answers every input");
             out.insert(id.clone(), answer);
         }
-        answers.clear();
+        yield (group, Some(out));
     }
-    out
+    }
 }
 
 pub(super) async fn submit_move(
@@ -1301,12 +1329,12 @@ mod tests {
     }
 
     /// Each EWS write's verdict is released before the next write starts, so
-    /// a consumer that stops after the first acknowledgment keeps it: the
-    /// stream it drops holds no decided outcome.
+    /// a close after the first acknowledgment keeps it and stops the sibling.
     #[tokio::test]
-    async fn a_dropped_bulk_stream_keeps_every_acknowledged_ews_verdict() {
+    async fn bulk_close_preserves_the_first_ews_verdict_and_stops_the_next_item() {
         use crate::account::{GraphClient, PushMode};
         use crate::account::{cursor::PublicFolderRouting, foreign::encode_public_item_id, mutate};
+        use bifrost_types::{Account, BulkMutationOutcome, BulkStop};
         use reqwest::{StatusCode, header::HeaderMap};
 
         let script = ScriptedDispatch::new(
@@ -1338,18 +1366,19 @@ mod tests {
             )
             .await;
         let first = encode_public_item_id(&folder, "one");
-        let mut stream = mutate::bulk_destroy_stream(
-            account,
-            Box::pin(futures::stream::iter([
-                first.clone(),
-                encode_public_item_id(&folder, "two"),
-            ])),
+        let second = encode_public_item_id(&folder, "two");
+        let mut stream = mutate::bulk_destroy_stoppable(
+            account.clone(),
+            Box::pin(futures::stream::iter([first.clone(), second.clone()])),
+            BulkStop::default(),
         );
         let Some(SyncEvent::Batch(batch)) = stream.next().await else {
             panic!("the first event is the first write's verdict");
         };
-        drop(stream);
-        let [ItemOutcome::Succeeded(success)] = batch.items.as_slice() else {
+        let close = account.close();
+        let [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))] =
+            batch.items.as_slice()
+        else {
             panic!("{:?}", batch.items);
         };
         assert_eq!(success.item, first);
@@ -1358,6 +1387,13 @@ mod tests {
             batch.bytes_in > 0,
             "the write's bytes travel with its verdict"
         );
+        let Some(SyncEvent::Batch(stopped)) = stream.next().await else {
+            panic!("expected the stopped sibling");
+        };
+        assert!(matches!(stopped.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id == &second));
+        assert!(matches!(stream.next().await, Some(SyncEvent::Done(None))));
+        drop(close);
         assert_eq!(
             script.requests().len(),
             1,
@@ -1869,7 +1905,7 @@ mod tests {
             )
             .await,
         );
-        let [first, second, refused] = outcomes.as_slice() else {
+        let [refused, first, second] = outcomes.as_slice() else {
             panic!("{outcomes:?}");
         };
         assert_eq!(
@@ -1920,7 +1956,7 @@ mod tests {
             )
             .await,
         );
-        let [first, repeat, twice, both] = outcomes.as_slice() else {
+        let [twice, both, first, repeat] = outcomes.as_slice() else {
             panic!("{outcomes:?}");
         };
         assert_eq!(moved(first), None);

@@ -1,11 +1,11 @@
 use bifrost_types::FlagSet;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use bifrost_types::{
-    AccountOperation, AccountStream, Batch, BatchFailure, BatchUncertain, Checkpoint, ErrorScope,
-    FlagOp, ItemOutcome, MembershipScope, MutationSuccess, ObjectId, PageBoundary,
-    ProtocolErrorKind, SyncEvent,
+    AccountOperation, AccountStream, Batch, BatchFailure, BatchUncertain, BulkMutationOutcome,
+    BulkMutationStream, BulkStop, Checkpoint, ErrorScope, FlagOp, ItemOutcome, MembershipScope,
+    MutationSuccess, ObjectId, PageBoundary, ProtocolErrorKind, SyncEvent,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use crate::etag::GraphETag;
 use crate::types::{BatchRequest, BatchRequestItem};
 
 use super::GraphAccount;
+use super::bulk_fence::BulkFence;
 use super::get::folder_destination;
 use super::graph_error::{
     GraphErrorContext, into_account_error, mutation_item_outcome, protocol_violation,
@@ -28,46 +29,115 @@ enum MutationKind {
     Destroy,
 }
 
-pub(crate) fn bulk_set_flags_stream(
+pub(crate) fn bulk_set_flags_stoppable(
     account: GraphAccount,
     targets: AccountStream<ObjectId>,
+    stop: BulkStop,
     op: FlagOp,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
     if let Err(error) = op.validate_for_account(bifrost_types::Protocol::Graph) {
         return Box::pin(futures::stream::once(async move {
             SyncEvent::Terminated(error)
         }));
     }
-    bulk_mutation_stream(account, targets, MutationKind::SetFlags(op))
+    bulk_mutation_stream(account, targets, stop, MutationKind::SetFlags(op))
 }
 
-pub(crate) fn bulk_move_stream(
+pub(crate) fn bulk_move_stoppable(
     account: GraphAccount,
     targets: AccountStream<ObjectId>,
+    stop: BulkStop,
     destination: MembershipScope,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bulk_mutation_stream(account, targets, MutationKind::Move(destination))
+) -> BulkMutationStream {
+    bulk_mutation_stream(account, targets, stop, MutationKind::Move(destination))
 }
 
-pub(crate) fn bulk_destroy_stream(
+pub(crate) fn bulk_destroy_stoppable(
     account: GraphAccount,
     targets: AccountStream<ObjectId>,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bulk_mutation_stream(account, targets, MutationKind::Destroy)
+    stop: BulkStop,
+) -> BulkMutationStream {
+    bulk_mutation_stream(account, targets, stop, MutationKind::Destroy)
 }
 
-pub(crate) fn bulk_set_flags_if_version_stream(
+pub(super) fn bulk_move_if_version_stoppable(
     account: GraphAccount,
     targets: AccountStream<bifrost_types::MailMutationTarget>,
+    stop: BulkStop,
+    destination: MembershipScope,
+) -> BulkMutationStream {
+    individually_versioned(account, targets, stop, MutationKind::Move(destination))
+}
+
+pub(super) fn bulk_destroy_if_version_stoppable(
+    account: GraphAccount,
+    targets: AccountStream<bifrost_types::MailMutationTarget>,
+    stop: BulkStop,
+) -> BulkMutationStream {
+    individually_versioned(account, targets, stop, MutationKind::Destroy)
+}
+
+fn individually_versioned(
+    account: GraphAccount,
+    targets: AccountStream<bifrost_types::MailMutationTarget>,
+    stop: BulkStop,
+    kind: MutationKind,
+) -> BulkMutationStream {
+    account.bulk_admission.register(&stop);
+    let kind = std::sync::Arc::new(kind);
+    bifrost_types::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
+        let account = account.clone();
+        let kind = std::sync::Arc::clone(&kind);
+        Box::pin(async_stream::stream! {
+            // The outer adapter already took this target. Keep it in this
+            // active stream so stop between the two polls has a verdict.
+            let operation = operation_for_kind(&kind);
+            if stop.is_stopped() {
+                yield stopped_batch([target.id], 0);
+            } else if target.expected_version.is_some() {
+                let mut events = bifrost_types::mutation::refused_mail_target(
+                    target.id,
+                    bifrost_types::AccountError::unsupported(operation, bifrost_types::Protocol::Graph),
+                );
+                while let Some(event) = events.next().await {
+                    yield event;
+                }
+            } else {
+                let fence = BulkFence { gate: &account.bulk_admission, stop: &stop };
+                let ids = [target.id];
+                let events = chunk_events(&account, &ids, &kind, None, &fence);
+                futures::pin_mut!(events);
+                while let Some(event) = events.next().await {
+                    yield event;
+                }
+            }
+        })
+    })
+}
+
+pub(crate) fn bulk_set_flags_if_version_stoppable(
+    account: GraphAccount,
+    targets: AccountStream<bifrost_types::MailMutationTarget>,
+    stop: BulkStop,
     op: FlagOp,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
+    account.bulk_admission.register(&stop);
     Box::pin(async_stream::stream! {
         // Graph JSON batching carries headers on each subrequest, so one
         // envelope can preserve distinct caller ETags. This is not an atomic
         // transaction: a stale target's 412 does not reject its siblings.
         // https://learn.microsoft.com/en-us/graph/json-batching
-        let mut chunks = targets.ready_chunks(super::batch::width(account.capabilities.batching_policy.max_items));
+        let fence = BulkFence { gate: &account.bulk_admission, stop: &stop };
+        let chunks = targets
+            .take_until(stop.stopped())
+            .ready_chunks(super::batch::width(account.capabilities.batching_policy.max_items));
+        futures::pin_mut!(chunks);
         while let Some(chunk) = chunks.next().await {
+            // ready_chunks can emit a partial chunk when input stops.
+            if stop.is_stopped() {
+                yield stopped_batch(chunk.into_iter().map(|target| target.id), 0);
+                break;
+            }
             let mut groups: Vec<(Vec<ObjectId>, HashMap<String, GraphETag>)> =
                 vec![(Vec::new(), HashMap::new())];
             let mut rejected = Vec::new();
@@ -104,8 +174,8 @@ pub(crate) fn bulk_set_flags_if_version_stream(
                         }
                         ids.push(target.id);
                     }
-                    Err(error) => rejected.push(ItemOutcome::Failed(BatchFailure::new(
-                        target.id, error,
+                    Err(error) => rejected.push(BulkMutationOutcome::Outcome(ItemOutcome::Failed(
+                        BatchFailure::new(target.id, error),
                     ))),
                 }
             }
@@ -120,7 +190,7 @@ pub(crate) fn bulk_set_flags_if_version_stream(
             }
             let kind = MutationKind::SetFlags(op.clone());
             for (ids, expected) in groups {
-                let events = chunk_events(&account, &ids, &kind, Some(&expected));
+                let events = chunk_events(&account, &ids, &kind, Some(&expected), &fence);
                 futures::pin_mut!(events);
                 while let Some(event) = events.next().await {
                     yield event;
@@ -129,6 +199,60 @@ pub(crate) fn bulk_set_flags_if_version_stream(
         }
         yield SyncEvent::Done(None);
     })
+}
+
+#[cfg(test)]
+pub(crate) fn bulk_set_flags_stream(
+    account: GraphAccount,
+    targets: AccountStream<ObjectId>,
+    op: FlagOp,
+) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    Box::pin(test_item_stream(bulk_set_flags_stoppable(
+        account,
+        targets,
+        BulkStop::default(),
+        op,
+    )))
+}
+
+#[cfg(test)]
+pub(crate) fn bulk_move_stream(
+    account: GraphAccount,
+    targets: AccountStream<ObjectId>,
+    destination: MembershipScope,
+) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    Box::pin(test_item_stream(bulk_move_stoppable(
+        account,
+        targets,
+        BulkStop::default(),
+        destination,
+    )))
+}
+
+#[cfg(test)]
+pub(crate) fn bulk_destroy_stream(
+    account: GraphAccount,
+    targets: AccountStream<ObjectId>,
+) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    Box::pin(test_item_stream(bulk_destroy_stoppable(
+        account,
+        targets,
+        BulkStop::default(),
+    )))
+}
+
+#[cfg(test)]
+pub(crate) fn bulk_set_flags_if_version_stream(
+    account: GraphAccount,
+    targets: AccountStream<bifrost_types::MailMutationTarget>,
+    op: FlagOp,
+) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    Box::pin(test_item_stream(bulk_set_flags_if_version_stoppable(
+        account,
+        targets,
+        BulkStop::default(),
+        op,
+    )))
 }
 
 /// Chunk the target stream and submit one `$batch` per chunk.
@@ -154,20 +278,27 @@ pub(crate) fn bulk_set_flags_if_version_stream(
 fn bulk_mutation_stream(
     account: GraphAccount,
     mut targets: AccountStream<ObjectId>,
+    stop: BulkStop,
     kind: MutationKind,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> BulkMutationStream {
+    account.bulk_admission.register(&stop);
     Box::pin(async_stream::stream! {
+        let fence = BulkFence { gate: &account.bulk_admission, stop: &stop };
         let max_items = super::batch::width(account.capabilities.batching_policy.max_items);
         let mut chunk = Vec::with_capacity(max_items);
         loop {
-            let next = targets.next().await;
+            let next = tokio::select! {
+                biased;
+                () = stop.stopped() => None,
+                next = targets.next() => next,
+            };
             let last = next.is_none();
             if let Some(id) = next {
                 chunk.push(id);
             }
             if chunk.len() >= max_items || (last && !chunk.is_empty()) {
                 let ids = std::mem::replace(&mut chunk, Vec::with_capacity(max_items));
-                let events = chunk_events(&account, &ids, &kind, None);
+                let events = chunk_events(&account, &ids, &kind, None, &fence);
                 futures::pin_mut!(events);
                 while let Some(event) = events.next().await {
                     yield event;
@@ -198,7 +329,42 @@ async fn submit_batch(
     ids: &[ObjectId],
     kind: &MutationKind,
 ) -> Result<Vec<SyncEvent<ItemOutcome<MutationSuccess>>>, crate::error::GraphError> {
-    Ok(chunk_events(account, ids, kind, None).collect().await)
+    let stop = BulkStop::default();
+    let fence = BulkFence {
+        gate: &account.bulk_admission,
+        stop: &stop,
+    };
+    Ok(
+        test_item_stream(chunk_events(account, ids, kind, None, &fence))
+            .collect()
+            .await,
+    )
+}
+
+#[cfg(test)]
+fn test_item_stream(
+    stream: impl futures::Stream<Item = SyncEvent<BulkMutationOutcome>>,
+) -> impl futures::Stream<Item = SyncEvent<ItemOutcome<MutationSuccess>>> {
+    stream.map(|event| match event {
+        SyncEvent::Batch(batch) => SyncEvent::Batch(Batch {
+            items: batch
+                .items
+                .into_iter()
+                .map(|item| match item {
+                    BulkMutationOutcome::Outcome(outcome) => outcome,
+                    _ => panic!("unexpected stopped outcome"),
+                })
+                .collect(),
+            page_boundary: batch.page_boundary,
+            server_latency: batch.server_latency,
+            bytes_in: batch.bytes_in,
+            checkpoint: batch.checkpoint,
+        }),
+        SyncEvent::Warning(warning) => SyncEvent::Warning(warning),
+        SyncEvent::Terminated(error) => SyncEvent::Terminated(error),
+        SyncEvent::Done(checkpoint) => SyncEvent::Done(checkpoint),
+        _ => panic!("unexpected bulk event"),
+    })
 }
 
 /// Adjacent `Batch` events folded into one, bytes summed. Test support for
@@ -227,7 +393,7 @@ fn release(
     pending: &mut Vec<ItemOutcome<MutationSuccess>>,
     tally: &crate::client::ByteTally,
     unsupported: &[String],
-) -> Option<SyncEvent<ItemOutcome<MutationSuccess>>> {
+) -> Option<SyncEvent<BulkMutationOutcome>> {
     if pending.is_empty() {
         return None;
     }
@@ -253,12 +419,31 @@ fn release(
         }
     }
     Some(SyncEvent::Batch(Batch {
-        items,
+        items: items
+            .into_iter()
+            .map(BulkMutationOutcome::Outcome)
+            .collect(),
         page_boundary: PageBoundary::Page,
         server_latency: Duration::default(),
         bytes_in: tally.take(),
         checkpoint: None::<Checkpoint>,
     }))
+}
+
+fn stopped_batch(
+    ids: impl IntoIterator<Item = ObjectId>,
+    bytes_in: u64,
+) -> SyncEvent<BulkMutationOutcome> {
+    SyncEvent::Batch(Batch {
+        items: ids
+            .into_iter()
+            .map(BulkMutationOutcome::StoppedBeforeDispatch)
+            .collect(),
+        page_boundary: PageBoundary::Page,
+        server_latency: Duration::ZERO,
+        bytes_in,
+        checkpoint: None,
+    })
 }
 
 /// Submit one chunk, releasing each outcome as soon as it is decided.
@@ -288,9 +473,15 @@ fn chunk_events<'a>(
     ids: &'a [ObjectId],
     kind: &'a MutationKind,
     expected: Option<&'a HashMap<String, GraphETag>>,
-) -> impl futures::Stream<Item = SyncEvent<ItemOutcome<MutationSuccess>>> + Send + 'a {
+    fence: &'a BulkFence<'_>,
+) -> impl futures::Stream<Item = SyncEvent<BulkMutationOutcome>> + Send + 'a {
     async_stream::stream! {
     if ids.is_empty() {
+        return;
+    }
+
+    if fence.stop.is_stopped() {
+        yield stopped_batch(ids.iter().cloned(), 0);
         return;
     }
 
@@ -312,7 +503,9 @@ fn chunk_events<'a>(
         yield SyncEvent::Batch(Batch {
             items: ids
                 .iter()
-                .map(|id| ItemOutcome::Failed(BatchFailure::new(id.clone(), error.clone())))
+                .map(|id| BulkMutationOutcome::Outcome(ItemOutcome::Failed(
+                    BatchFailure::new(id.clone(), error.clone()),
+                )))
                 .collect(),
             page_boundary: PageBoundary::Page,
             server_latency: Duration::default(),
@@ -369,7 +562,14 @@ fn chunk_events<'a>(
                 }
             }
             Some(folder) => {
-                match admit_move_destination(account, &folder, operation_for_kind(kind)).await {
+                let Some(destination) = fence
+                    .preflight(admit_move_destination(account, &folder, operation_for_kind(kind)))
+                    .await
+                else {
+                    yield stopped_batch(ids.iter().cloned(), tally.take());
+                    return;
+                };
+                match destination {
                     Ok(concrete) => {
                         // Only an unversioned chunk with a public source pays
                         // for the destination's EWS id.
@@ -380,13 +580,15 @@ fn chunk_events<'a>(
                                     .is_some()
                             })
                         {
-                            match super::public_write::admit_mailbox_landing(
-                                account,
-                                &concrete,
-                                operation_for_kind(kind),
-                            )
-                            .await
-                            {
+                            let Some(landing) = fence.preflight(
+                                super::public_write::admit_mailbox_landing(
+                                    account, &concrete, operation_for_kind(kind),
+                                )
+                            ).await else {
+                                yield stopped_batch(ids.iter().cloned(), tally.take());
+                                return;
+                            };
+                            match landing {
                                 Ok(write) => public_move = Some(write),
                                 Err(error) => landing_error = Some(error),
                             }
@@ -437,26 +639,42 @@ fn chunk_events<'a>(
     };
     // Mailbox sources moving into a public folder need EWS ids, converted
     // per owning mailbox before the first MoveItem of the chunk.
-    let translated_sources = match public_write
-        .as_ref()
-        .and_then(super::public_write::Write::public_landing)
+    let mut translated_sources = HashMap::new();
+    let mut settled_sources = HashSet::new();
+    if destination_error.is_none()
+        && public_write.as_ref().and_then(super::public_write::Write::public_landing).is_some()
     {
-        Some(_) if destination_error.is_none() => {
-            let mailbox: Vec<ObjectId> = refused
-                .iter()
-                .filter(|id| {
-                    super::foreign::parse_message_id(id)
-                        .public_folder()
-                        .is_none()
-                })
-                .cloned()
-                .collect();
-            super::public_write::translate_sources(account, &mailbox, operation_for_kind(kind))
-                .await
+        let mailbox: Vec<ObjectId> = refused
+            .iter()
+            .filter(|id| super::foreign::parse_message_id(id).public_folder().is_none())
+            .cloned()
+            .collect();
+        let groups = super::public_write::translate_source_groups(
+            account, &mailbox, operation_for_kind(kind), Some(fence),
+        );
+        futures::pin_mut!(groups);
+        while let Some((group, answers)) = groups.next().await {
+            if let Some(answers) = answers {
+                for id in group {
+                    if let Some(Err(error)) = answers.get(&id) {
+                        settled_sources.insert(id.clone());
+                        pending.push(ItemOutcome::Failed(BatchFailure::new(id, error.clone())));
+                    }
+                }
+                translated_sources.extend(answers);
+                if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                    yield event;
+                }
+            } else {
+                settled_sources.extend(group.iter().cloned());
+                yield stopped_batch(group, tally.take());
+            }
         }
-        _ => HashMap::new(),
-    };
+    }
     for id in refused {
+        if settled_sources.contains(&id) {
+            continue;
+        }
         let parsed = super::foreign::parse_message_id(&id);
         let landing = public_write
             .as_ref()
@@ -465,10 +683,7 @@ fn chunk_events<'a>(
             && matches!(kind, MutationKind::Move(_))
             && (parsed.public_folder().is_some() || landing.is_some())
         {
-            if let Some(event) = release(&mut pending, &tally, &unsupported) {
-                yield event;
-            }
-            pending.push(
+            let outcome = fence.write(
                 super::public_write::submit_move(
                     account,
                     &id,
@@ -476,16 +691,14 @@ fn chunk_events<'a>(
                     &translated_sources,
                     operation_for_kind(kind),
                 )
-                .await,
-            );
-            if let Some(event) = release(&mut pending, &tally, &unsupported) {
-                yield event;
+            ).await;
+            if let Some(outcome) = outcome {
+                pending.push(outcome);
+            } else {
+                yield stopped_batch([id], tally.take());
             }
         } else if let (Some(write), Some(folder)) = (&public_write, parsed.public_folder()) {
-            if let Some(event) = release(&mut pending, &tally, &unsupported) {
-                yield event;
-            }
-            pending.push(
+            let outcome = fence.write(
                 super::public_write::submit(
                     account,
                     &id,
@@ -494,10 +707,11 @@ fn chunk_events<'a>(
                     write,
                     operation_for_kind(kind),
                 )
-                .await,
-            );
-            if let Some(event) = release(&mut pending, &tally, &unsupported) {
-                yield event;
+            ).await;
+            if let Some(outcome) = outcome {
+                pending.push(outcome);
+            } else {
+                yield stopped_batch([id], tally.take());
             }
         } else if let (Some(error), Some(_)) = (&landing_error, parsed.public_folder()) {
             pending.push(ItemOutcome::Failed(BatchFailure::new(
@@ -520,30 +734,38 @@ fn chunk_events<'a>(
                 }),
             )));
         }
+        if let Some(event) = release(&mut pending, &tally, &unsupported) {
+            yield event;
+        }
     }
-    // One GET per id whose validator is not cached. Each refresh's failure or
-    // proven absence is released before the next request.
-    if requires_etag(kind) {
-        let missing: Vec<&ObjectId> = ids.iter().filter(|id| !etags.contains_key(&id.0)).collect();
-        for id in missing {
+    // Keep preflight eligibility per occurrence. A repeated id can reuse a
+    // successful observation, but an earlier failure cannot re-enter the
+    // batch just because a later occurrence acquired that id's validator.
+    let mut eligible = Vec::with_capacity(ids.len());
+    for id in ids {
+        if requires_etag(kind) && !etags.contains_key(&id.0) {
             if let Some(event) = release(&mut pending, &tally, &unsupported) {
                 yield event;
             }
-            match refresh_etag(account, id, kind).await {
-                Ok(etag) => {
+            match fence.preflight(refresh_etag(account, id, kind)).await {
+                Some(Ok(etag)) => {
                     etags.insert(id.0.clone(), etag);
                 }
-                Err(outcome) => pending.push(outcome),
+                Some(Err(outcome)) => {
+                    pending.push(outcome);
+                    continue;
+                }
+                None => {
+                    yield stopped_batch([id.clone()], tally.take());
+                    continue;
+                }
             }
         }
+        eligible.push(id);
     }
     let mut requests = Vec::new();
     let mut request_ids = Vec::new();
-    for id in ids {
-        if requires_etag(kind) && !etags.contains_key(&id.0) {
-            // Etag fetch failed; its outcome is already in `pending`.
-            continue;
-        }
+    for id in eligible {
         let built = match request_for_mutation(account, id, kind, &etags) {
             Ok(built) => built,
             Err(error) => {
@@ -618,12 +840,31 @@ fn chunk_events<'a>(
                 // partition's verdicts are released before the next wait, so
                 // a dropped stream cannot lose them.
                 let mut partitions =
-                    super::batch::submit(account.mailboxes.primary(), &owners, &request);
-                let mut probes = Vec::new();
-                while let Some(partition) = partitions.next().await {
+                    super::batch::submit(account.mailboxes.primary(), &owners, &request, Some(fence));
+                let mut probes = VecDeque::<MoveProbe>::new();
+                loop {
+                    let partition = tokio::select! {
+                        biased;
+                        () = fence.stop.stopped(), if !probes.is_empty() => {
+                            pending.extend(probes.drain(..).map(|probe| {
+                                probe.outcome(&request_ids, kind, false)
+                            }));
+                            if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                                yield event;
+                            }
+                            continue;
+                        }
+                        partition = partitions.next() => partition,
+                    };
+                    let Some(partition) = partition else { break };
+
                     let budget = partition.budget.clone();
                     let legs = partition.legs.clone();
-                    let answers = match partition.result {
+                    let Some(result) = partition.result else {
+                        yield stopped_batch(legs.iter().map(|leg| request_ids[*leg].clone()), tally.take());
+                        continue;
+                    };
+                    let answers = match result {
                         Ok(answers) => answers,
                         Err(error) => {
                             let ids: Vec<ObjectId> =
@@ -649,8 +890,8 @@ fn chunk_events<'a>(
                     let answered: HashSet<usize> =
                         resolved.iter().map(|(index, _)| *index).collect();
                     for (index, item) in resolved {
-                        if probes_move_source(operation, &item) {
-                            probes.push((index, item, budget.clone()));
+                        if !fence.stop.is_stopped() && probes_move_source(operation, &item) {
+                            probes.push_back(MoveProbe { index, item, budget: budget.clone() });
                         } else {
                             pending.push(response_outcome(
                                 &request_ids[index], item, kind, &budget_for, false,
@@ -668,14 +909,33 @@ fn chunk_events<'a>(
                 }
                 // Every final answer and every omitted leg went out above,
                 // before the first source-absence probe.
-                for (index, item, budget) in probes {
+                while let Some(probe) = probes.pop_front() {
+                    // A stopped probe leaves the original move refusal
+                    // intact. Publish other unprobed refusals while a read
+                    // that already crossed the fence is still settling.
+                    let absent = {
+                        let read = fence.preflight(confirm_move_source_absence(
+                            account, &request_ids[probe.index], operation, &probe.item,
+                        ));
+                        futures::pin_mut!(read);
+                        tokio::select! {
+                            biased;
+                            () = fence.stop.stopped(), if !probes.is_empty() => {
+                                pending.extend(probes.drain(..).map(|probe| {
+                                    probe.outcome(&request_ids, kind, false)
+                                }));
+                                if let Some(event) = release(&mut pending, &tally, &unsupported) {
+                                    yield event;
+                                }
+                                read.await
+                            }
+                            result = &mut read => result,
+                        }.unwrap_or(false)
+                    };
+                    pending.push(probe.outcome(&request_ids, kind, absent));
                     if let Some(event) = release(&mut pending, &tally, &unsupported) {
                         yield event;
                     }
-                    let id = &request_ids[index];
-                    let budget_for = |_: &ObjectId| Some(budget.clone());
-                    let absent = confirm_move_source_absence(account, id, operation, &item).await;
-                    pending.push(response_outcome(id, item, kind, &budget_for, absent));
                 }
             }
             Err(error) => append_batch_failure(&request_ids, kind, error, &mut pending),
@@ -685,6 +945,29 @@ fn chunk_events<'a>(
     if let Some(event) = release(&mut pending, &tally, &unsupported) {
         yield event;
     }
+    }
+}
+
+struct MoveProbe {
+    index: usize,
+    item: crate::types::BatchResponseItem,
+    budget: bifrost_types::ThrottleBudget,
+}
+
+impl MoveProbe {
+    fn outcome(
+        self,
+        request_ids: &[ObjectId],
+        kind: &MutationKind,
+        absent: bool,
+    ) -> ItemOutcome<MutationSuccess> {
+        response_outcome(
+            &request_ids[self.index],
+            self.item,
+            kind,
+            &|_| Some(self.budget.clone()),
+            absent,
+        )
     }
 }
 
@@ -3437,7 +3720,7 @@ mod tests {
     /// ambiguous move `404` starts. A consumer that stops there keeps the
     /// acknowledged move.
     #[tokio::test]
-    async fn a_dropped_bulk_move_keeps_the_envelope_answers_released_before_the_probe() {
+    async fn bulk_stop_keeps_envelope_verdicts_and_prevents_the_move_source_probe() {
         let account = shared_account();
         let ids = ["m0", "m1", "m2"].map(|id| ObjectId(id.to_string()));
         for id in &ids {
@@ -3458,25 +3741,34 @@ mod tests {
                     {"id": "2", "status": 404, "body": {"error": {"code": "ErrorItemNotFound"}}},
                 ]}),
             ),
+            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "m2"})),
         ]);
-        let mut stream = bulk_move_stream(
+        let stop = BulkStop::default();
+        let mut stream = bulk_move_stoppable(
             account.clone(),
             Box::pin(futures::stream::iter(ids.clone())),
+            stop.clone(),
             MembershipScope::Folder(FolderId("archive".to_string())),
         );
         let Some(SyncEvent::Batch(batch)) = stream.next().await else {
             panic!("the first event is the envelope's answers");
         };
-        drop(stream);
+        stop.stop();
         let [
-            ItemOutcome::Succeeded(moved),
-            ItemOutcome::Uncertain(omitted),
+            BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(moved)),
+            BulkMutationOutcome::Outcome(ItemOutcome::Uncertain(omitted)),
         ] = batch.items.as_slice()
         else {
             panic!("{:?}", batch.items);
         };
         assert_eq!(moved.item, ids[0]);
         assert_eq!(omitted.item, ids[1]);
+        let Some(SyncEvent::Batch(refusals)) = stream.next().await else {
+            panic!("expected the unprobed refusal");
+        };
+        assert!(matches!(refusals.items.as_slice(),
+            [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))] if failure.item == ids[2]));
+        assert!(matches!(stream.next().await, Some(SyncEvent::Done(None))));
         assert_eq!(
             account.mailboxes.primary().take_rest_requests().len(),
             2,
@@ -3541,5 +3833,134 @@ mod tests {
         let mut stream = bulk_destroy_stream(account, targets);
         assert!(matches!(stream.next().await, Some(SyncEvent::Done(None))));
         assert!(stream.next().await.is_none());
+    }
+    #[tokio::test]
+    async fn bulk_stop_during_partial_versioned_chunk_prevents_dispatch() {
+        let account = shared_account();
+        let id = ObjectId("pulled".into());
+        account
+            .etag_index
+            .lock()
+            .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
+        account
+            .mailboxes
+            .primary()
+            .script_rest([crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"responses": [{"id": "0", "status": 204}]}),
+            )]);
+        let stop = BulkStop::default();
+        let input_stop = stop.clone();
+        let input_id = id.clone();
+        let targets = async_stream::stream! {
+            yield bifrost_types::MailMutationTarget { id: input_id, expected_version: None };
+            input_stop.stop();
+            std::future::pending::<()>().await;
+        };
+        let mut events = bulk_set_flags_if_version_stoppable(
+            account.clone(),
+            Box::pin(targets),
+            stop,
+            FlagOp::Add(flag_set(&["\\Seen"])),
+        );
+        let Some(SyncEvent::Batch(batch)) = events.next().await else {
+            panic!("expected the pulled target's verdict");
+        };
+        assert!(matches!(batch.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == &id));
+        assert!(matches!(events.next().await, Some(SyncEvent::Done(None))));
+        assert!(account.mailboxes.primary().rest_requests().is_empty());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn bulk_stop_releases_the_healthy_partition_and_wakes_the_held_partition() {
+        let account = shared_account();
+        let client = account.mailboxes.primary();
+        let shared = account
+            .mailboxes
+            .client_for_owner(Some("shared@contoso.com"))
+            .unwrap();
+        let now = tokio::time::Instant::now();
+        client.script_rest([
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"responses": [{"id": "0", "status": 204}]}),
+            ),
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"responses": [{"id": "1", "status": 204}]}),
+            ),
+        ]);
+        // Scripting attaches the client used by the request path. Publish
+        // the hold to that attached transport.
+        client
+            .mailbox_hold(&shared.mailbox_budget())
+            .unwrap()
+            .record(
+                bifrost_net::HoldDeadline::from_instant(
+                    now + Duration::from_secs(1),
+                    std::time::SystemTime::now(),
+                    now,
+                ),
+                bifrost_net::HoldKind::RateLimited,
+            );
+        let local = ObjectId("local".into());
+        let foreign = foreign_message_id("shared@contoso.com", "f", "held");
+        let stop = BulkStop::default();
+        let mut events = bulk_destroy_stoppable(
+            account.clone(),
+            Box::pin(futures::stream::iter([local.clone(), foreign.clone()])),
+            stop.clone(),
+        );
+        let Some(SyncEvent::Batch(batch)) = events.next().await else {
+            panic!("expected the healthy partition's verdict");
+        };
+        assert!(matches!(batch.items.as_slice(),
+            [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))] if success.item == local));
+        let next = events.next();
+        futures::pin_mut!(next);
+        assert!(
+            futures::poll!(&mut next).is_pending(),
+            "sibling is waiting at its hold"
+        );
+        stop.stop();
+        let Some(SyncEvent::Batch(batch)) = next.await else {
+            panic!("expected the held partition's stopped verdict");
+        };
+        assert!(matches!(batch.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id == &foreign));
+        assert_eq!(client.wire_attempts(), 1);
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
+    #[tokio::test]
+    async fn bulk_stop_after_versioned_handoff_reports_the_taken_target() {
+        use bifrost_types::Account;
+        let account = std::sync::Arc::new(shared_account());
+        account.mailboxes.primary().script_rest([]);
+        for moving in [false, true] {
+            let stop = BulkStop::default();
+            let input_stop = stop.clone();
+            let id = ObjectId("taken".into());
+            let target = bifrost_types::MailMutationTarget::from(id.clone());
+            let targets = Box::pin(futures::stream::once(async move {
+                input_stop.stop();
+                target
+            }));
+            let mut events = if moving {
+                std::sync::Arc::clone(&account).bulk_move_from_if_version(
+                    targets,
+                    stop,
+                    MembershipScope::Folder(FolderId("archive".into())),
+                    None,
+                )
+            } else {
+                std::sync::Arc::clone(&account).bulk_destroy_if_version(targets, stop)
+            };
+            let Some(SyncEvent::Batch(batch)) = events.next().await else {
+                panic!("expected a verdict for the target the adapter took");
+            };
+            assert!(matches!(batch.items.as_slice(),
+                [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == &id));
+            assert!(matches!(events.next().await, Some(SyncEvent::Done(None))));
+        }
     }
 }

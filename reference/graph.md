@@ -3606,6 +3606,8 @@ taking a batch - never takes a decided verdict with it. An enterprise user whose
 mid-chunk expects the changes the server already committed to be reported
 committed, not unconfirmed. Concretely:
 
+- failures from mailbox-to-EWS id translation are released per owning
+  mailbox before another mailbox's translation starts;
 - each EWS write (public flags, destroy, every public-side move) is released
   alone right after its acknowledgment, and local refusals ahead of it go out
   before it starts;
@@ -3627,15 +3629,24 @@ The `StrategyDowngraded` warning of a partially expressible flag op opens the
 chunk, before any request, and its text claims nothing landed; the
 `FlagsPartiallyApplied` rewrite is applied to each released batch. Each
 release takes the chunk's byte tally, so the batches sum to the chunk's
-traffic. Pinned by `a_dropped_bulk_stream_keeps_every_acknowledged_ews_verdict`
-and `a_dropped_bulk_move_keeps_the_envelope_answers_released_before_the_probe`.
+traffic.
 
-One loss remains: a request still in flight has no decoded verdict, and its
-target is honestly unconfirmed. An EWS move landing in a Graph mailbox keeps
-both its acknowledgment and its destination correlation, because the returned
-EWS id is converted to the REST id locally (see the move paragraph above), so
-no request sits between the acknowledgment and the release. An Outlook user
-expects a confirmed move reported as moved, and the correlation is kept.
+Closing Graph stops its registered bulk submissions synchronously. Each
+submission stops pulling input when its handle trips. A partial chunk
+released by `ready_chunks` on stop reports each pulled target as
+`StoppedBeforeDispatch`. The REST and EWS dispatch guards check admission
+after transport capacity, credentials and holds are ready, including on
+retries. Destination reads, ID translation, ETag preflights, individual EWS
+writes, each REST partition and move source-absence probes all use this
+fence. A request still waiting for its first admission wakes on stop. Each
+in-flight write retains its verdict or transmission evidence. If an ambiguous
+move 404 cannot be probed after stop, Graph reports the original refusal.
+An Outlook user removing an account expects queued changes to remain unsent
+and already acknowledged changes to retain their outcomes.
+
+An EWS move landing in a Graph mailbox keeps its acknowledgment and
+destination correlation together. Graph converts the returned EWS id to the
+REST id locally before publishing the verdict.
 
 ## PIM primitives
 
