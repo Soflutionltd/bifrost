@@ -332,7 +332,7 @@ pub fn shared_sink() -> Arc<InvalidationSinkInner> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cancel::Boundary;
+    use crate::{cancel::Boundary, delivery::ChangesReceiver};
     use bifrost_types::{AccountError, AccountErrorBuilder, CursorScope, PrimaryCause, StateCause};
     fn setup() -> (
         InvalidationSinkInner,
@@ -340,7 +340,7 @@ mod tests {
         SinkTarget,
         Boundary,
         mpsc::Receiver<ReopenRequest>,
-        tokio::sync::broadcast::Receiver<MultiplexerEvent>,
+        ChangesReceiver,
     ) {
         let (sink, account, target, boundary, reopen_rx, rx, _, _) = setup_attributed();
         (sink, account, target, boundary, reopen_rx, rx)
@@ -354,7 +354,7 @@ mod tests {
         SinkTarget,
         Boundary,
         mpsc::Receiver<ReopenRequest>,
-        tokio::sync::broadcast::Receiver<MultiplexerEvent>,
+        ChangesReceiver,
         SinkIdentity,
         crate::TopologyRevision,
     ) {
@@ -362,10 +362,11 @@ mod tests {
         let account = AccountId("sink".into());
         let (boundary, view) = Boundary::new();
         let (reopen_tx, reopen_rx) = mpsc::channel(1);
-        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let rx = delivery.observe();
         let target = SinkTarget {
             ingress: sink.new_ingress(1),
-            delivery: Arc::new(ChangeDelivery::new(tx)),
+            delivery,
             reopen_tx: reopen_tx.into(),
             throttles: Arc::new(ThrottleBucket::new()),
             boundary: view,

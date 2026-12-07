@@ -1008,25 +1008,8 @@ impl ChangeDelivery {
     #[must_use]
     pub fn with_capacities(ring: usize, numbered: usize) -> Self {
         let (tx, _) = broadcast::channel(ring);
-        Self::over_sender(tx, numbered)
-    }
-
-    /// Test-only raw door kept for the push unit tests not yet migrated to
-    /// [`Self::with_ring_capacity`]: a caller-held clone of `tx` bypasses
-    /// every send guard, which is why no production or external caller can
-    /// reach it. Delete it once those tests read through [`Self::observe`].
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn new(tx: broadcast::Sender<MultiplexerEvent>) -> Self {
-        Self::over_sender(tx, crate::MultiplexerConfig::default().changes_capacity)
-    }
-
-    /// A gate over `tx` with a lossless numbered queue of exactly `capacity`
-    /// publication units. An announcement and the terminal event it precedes
-    /// share one unit. Private: only a gate-built sender reaches it.
-    fn over_sender(tx: broadcast::Sender<MultiplexerEvent>, capacity: usize) -> Self {
         Self {
-            queues: NumberedQueues::new(capacity),
+            queues: NumberedQueues::new(numbered),
             state: StdMutex::new(SubscriberState {
                 tx: Some(tx),
                 ..SubscriberState::default()
@@ -1625,10 +1608,54 @@ impl ChangeDelivery {
         }
         coverage.void_open_rebaseline_terminals();
         let stamp = coverage.absence_stamp();
-        let proofs: Vec<_> = absent.iter().map(|scope| (scope.clone(), stamp)).collect();
+        let proofs: Vec<_> = absent
+            .iter()
+            .map(|scope| (scope.clone(), Some(stamp)))
+            .collect();
         let marker = state.topology.cut(evidence, &proofs);
         state.send_marker(&self.queues, &marker, None);
         Some(absent)
+    }
+
+    /// A reattach cutover's install: [`Self::cut_topology`] for a swap that
+    /// has already happened and so cannot be refused. The caller holds the
+    /// registry write lock (registry, then delivery) inside
+    /// `CursorRegistry::replace_topology_committing`.
+    ///
+    /// Every scope an earlier discovery bound that `evidence` makes
+    /// authoritatively absent is handed to `retire` first, under this lock;
+    /// it revokes the scope's work (epoch, fence) unconditionally and
+    /// answers whether its both-lane retirement was registered. Then every
+    /// open non-completing rebaseline terminal is voided (the consumer
+    /// discards every staged attempt at a new discovery, so neither End of
+    /// those attempts goes out after the marker), each absent scope is
+    /// barred - stamped only when its retirement was registered, so a
+    /// marker never carries an exposure proof whose purge nobody owns - and
+    /// the marker goes out. Answers the absent set and whether it was
+    /// retired. A closed gate installs nothing; an unbound ledger installs
+    /// with no absences, as before any cut existed.
+    pub(crate) fn cutover_topology(
+        &self,
+        evidence: bifrost_types::TopologyEvidence,
+        retire: impl FnOnce(&[CursorScope]) -> bool,
+    ) -> (Vec<CursorScope>, bool) {
+        let mut state = self.guard();
+        if state.tx.is_none() {
+            return (Vec::new(), false);
+        }
+        let Some(coverage) = state.coverage.clone() else {
+            let marker = state.topology.install(evidence);
+            state.send_marker(&self.queues, &marker, None);
+            return (Vec::new(), false);
+        };
+        let absent = state.topology.absent_under(&evidence);
+        let retired = !absent.is_empty() && retire(&absent);
+        coverage.void_open_rebaseline_terminals();
+        let stamp = retired.then(|| coverage.absence_stamp());
+        let proofs: Vec<_> = absent.iter().map(|scope| (scope.clone(), stamp)).collect();
+        let marker = state.topology.cut(evidence, &proofs);
+        state.send_marker(&self.queues, &marker, None);
+        (absent, retired)
     }
 
     /// Every scope an installed discovery bound that `evidence` would make

@@ -622,7 +622,6 @@ mod tests {
             let (bandwidth, _) = tokio::sync::watch::channel(None);
             let control =
                 SyncControl::new(account_id.clone(), boundary.clone(), priority, bandwidth);
-            let (tx, _) = tokio::sync::broadcast::channel(8);
             let (reopen_tx, _) = tokio::sync::mpsc::channel::<ReopenRequest>(8);
             let gate =
                 crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
@@ -646,7 +645,7 @@ mod tests {
                     crate::types::Incarnation::initial_generation(),
                 ))),
                 cursors,
-                delivery: Arc::new(ChangeDelivery::new(tx)),
+                delivery: Arc::new(ChangeDelivery::with_ring_capacity(8)),
                 boundary: view,
                 shutdown: shutdown.clone(),
                 control,

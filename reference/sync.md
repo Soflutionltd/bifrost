@@ -1525,7 +1525,9 @@ having been created while detached. Pinned by
 `a_capacity_declined_restart_retires_the_row_before_it_parks`.
 
 `reset_scope_for_disable` also cleans up scopes that vanished from a
-reattach's discovery. A surviving row is valid to resume, so disable owes no
+reattach's discovery without being proven absent (an `Unknown` omission); a
+scope the cutover proves absent has both lanes retired instead (see
+"Topology markers"). A surviving row is valid to resume, so disable owes no
 change-lane mark. Like restart, it carries a recorded backfill loss as a
 backfill purge mark when its scope fence makes the discard request stale.
 Pinned by
@@ -3024,10 +3026,8 @@ requests while delivery is full.
 multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
 and `with_capacities` build the channel inside the gate, so no raw sender
 exists outside it; a caller that needs the ring kept open holds an `observe`
-receiver. They are the only public constructors (a raw-sender `new` survives
-as a crate-private, test-only door for the push unit tests not yet migrated),
-and attach passes `changes_capacity` to both capacities and keeps its sentinel
-from `observe`. A numbered receiver comes from `subscribe(control)`, which takes
+receiver. Attach passes `changes_capacity` to both capacities and keeps its
+sentinel from `observe`. A numbered receiver comes from `subscribe(control)`, which takes
 its coverage ledger from the control's own publication ledger, so a departure
 always wakes the control whose ledger it sweeps; there is no control-less
 numbered subscription, whose departure could leave a `pause` or
@@ -6882,7 +6882,19 @@ bootstrap marker never goes to the ring. Pinned by
   bumped generation and publishes after it. Old data for a scope the new
   discovery still lists may follow the marker: a scope key is server identity
   and the binding is per scope, so the observation is true of the scope under
-  its new binding.
+  its new binding. The install is `ChangeDelivery::cutover_topology`, the
+  cut below minus its refusals (the swap has happened): every once-bound
+  scope the new evidence makes `Absent` has its lifecycle epoch bumped and
+  fence raised (cursorless ones too, revoking deferred work), its both-lane
+  retirement registered, and is barred and stamped like a cut's; open
+  rebaseline attempts are voided, so an attempt's late incomplete End never
+  follows the marker. This holds with or without an account demand: a later
+  demand reissues this same discovery's marker destructively. If retirement
+  admission is sealed (the writer is exiting and accepts no new topology
+  acknowledgement) the scope is barred unstamped and keeps the disable
+  reset. A barred scope the discovery sees only unclassified is neither
+  established nor admitted at the swap. Pinned by the tests in
+  `engine/reattach/cutover_bar_tests.rs`.
 - **Cut** (`ChangeDelivery::cut_topology`). A provider deletion is not by
   itself proof the consumer dropped the deleted scope: a lifecycle `Deleted`
   retires cursors and purges lanes but delivers no removal, so only a
@@ -6899,7 +6911,9 @@ bootstrap marker never goes to the ring. Pinned by
   Each absent scope is then BARRED: nothing may establish it
   (`AccountSlot::establishment_blocked`) until a later install lists it, since
   a consumer ignores every edge into a scope a marker made absent. A creation
-  of a barred scope owes a return, and a listing install lifts the bar. The
+  of a barred scope owes a return, and a listing install lifts the bar. A
+  return whose read does not list the scope in a namespace (`Unknown`, or
+  only unclassified) stays owed and is read again on the capacity recheck. The
   verdict landing on a marker stamping an absence PROVES it
   (`Issuance::absences`): see "Live delivery gaps". A rebaseline page is
   refused once its attempt's terminal is no longer open

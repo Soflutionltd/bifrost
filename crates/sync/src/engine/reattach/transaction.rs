@@ -369,6 +369,9 @@ pub(in crate::engine) async fn reattach_phased(
         let mut carried_with_owner = HashSet::new();
         let mut established_at: HashMap<CursorScope, crate::cursor::LifecycleEpoch> =
             HashMap::new();
+        let barred_unlisted = |scope: &CursorScope| {
+            evidence.binding(scope).is_none() && ctx.delivery.publication_barred(scope)
+        };
 
         for scope in &discovered {
             if !visited.insert(scope.clone()) {
@@ -377,6 +380,16 @@ pub(in crate::engine) async fn reattach_phased(
             if let Some(existing) = ctx.cursors.snapshot_registered(scope) {
                 staged.put_registered(existing);
                 carried.insert(scope.clone());
+                continue;
+            }
+            // A scope a cut or an earlier cutover proved absent stays barred
+            // until a discovery lists it in a namespace; only such a listing
+            // (this install's, if it lists it) lifts the bar. An unclassified
+            // sighting lists nothing, so the consumer still ignores the
+            // scope's edges after this marker: establish nothing for it. Bars
+            // move only under the reopen lock this attempt holds, so the
+            // check is exact; final admission repeats it.
+            if barred_unlisted(scope) {
                 continue;
             }
             let epoch = ctx.cursors.lifecycle_epoch(scope);
@@ -1299,6 +1312,10 @@ pub(in crate::engine) async fn reattach_phased(
             });
         }
         let mut watched = None;
+        // The scopes the cutover proved absent with their both-lane
+        // retirement owned, and whether that purge falls to the tail.
+        let mut cutover_absent: Vec<CursorScope> = Vec::new();
+        let mut cutover_purge_in_tail = false;
         // Take the final old-handle snapshot immediately before cutover.
         // replace_from advances the registry generation atomically with the
         // topology swap, so an old stream that finishes later cannot write a
@@ -1342,6 +1359,7 @@ pub(in crate::engine) async fn reattach_phased(
                 // nothing for) is deleted there.
                 let admitted = std::cell::RefCell::new(HashSet::new());
                 let mut previous = None;
+                let mut cutover_retirement = None;
                 // The account swap, the drive-generation bump, the fence
                 // raise of every omitted or retargeted scope and the Topology
                 // marker form one critical section under the registry write lock (registry
@@ -1355,7 +1373,7 @@ pub(in crate::engine) async fn reattach_phased(
                 let refused = ctx.cursors.replace_topology_committing(
                     &staged,
                     |scope, live_has_cursor| {
-                        if selection_resets.contains_key(scope) {
+                        if selection_resets.contains_key(scope) || barred_unlisted(scope) {
                             false
                         } else if carried.contains(scope) {
                             live_has_cursor
@@ -1413,9 +1431,57 @@ pub(in crate::engine) async fn reattach_phased(
                                     .fence_staged_rebaseline_cutover(attempt, scope, false);
                             }
                         }
-                        ctx.delivery.install_topology(evidence.clone());
+                        // Every scope an earlier discovery bound that this
+                        // one makes authoritatively absent is gone exactly as
+                        // a targeted cut makes it gone: epoch (revoking an
+                        // establishment or deferred work in flight, cursorless
+                        // ones included) and fence first, unconditionally;
+                        // then its both-lane purge registered in the same
+                        // critical section, and the scope barred. A
+                        // `reset_scope_for_disable` would keep its backfill
+                        // and completion marker, so a creation after the
+                        // marker could resume a walk the consumer's projection
+                        // no longer holds. The registry swap above already
+                        // dropped any cursor: an absent scope is not staged.
+                        let (absent, retired) =
+                            ctx.delivery
+                                .cutover_topology(evidence.clone(), |absent| {
+                                    for scope in absent {
+                                        ctx.cursors.bump_lifecycle_epoch(scope);
+                                        ctx.control.raise_scope_fence(scope);
+                                    }
+                                    // Refused only once the writer sealed
+                                    // retirement admission on its way out;
+                                    // a sealed writer accepts no new
+                                    // topology acknowledgement, so the bar
+                                    // goes unstamped and no verdict on this
+                                    // marker can record the removal.
+                                    match ctx.control.retire_in_cut(absent, || true) {
+                                        Ok(op) => {
+                                            cutover_retirement = op;
+                                            true
+                                        }
+                                        Err(()) => false,
+                                    }
+                                });
+                        if retired {
+                            cutover_absent = absent;
+                        }
                     },
                 );
+                // Before the first await after the swap, as the cut starts its
+                // own. A standalone control registers nothing (`Ok(None)`):
+                // the tail then purges both lanes through the writer.
+                match cutover_retirement.take() {
+                    Some(op) => {
+                        ctx.control
+                            .start_retirement(op, &cutover_absent, &crate::PurgeLane::ALL);
+                    }
+                    None => cutover_purge_in_tail = !cutover_absent.is_empty(),
+                }
+                for scope in &cutover_absent {
+                    crate::multiplexer::cancel_scope_token(&ctx.scope_tokens, scope);
+                }
                 let previous = previous.expect("the commit hook runs once");
                 // No await between the swap and this: from here a drop must close the
                 // OLD account (the replacement is live) and promote the provisional
@@ -1766,7 +1832,25 @@ pub(in crate::engine) async fn reattach_phased(
         // current when it lands, and nothing fences it to the retired one. A
         // stalled store therefore delays the old account's push drain and
         // close below; see `reference/sync.md` on writer waits under the lock.
-        for scope in &vanished {
+        //
+        // A scope the cutover proved absent is not one of these: its both
+        // lanes are retired by the registration made in the cut, and a
+        // disable here could race that purge. Only a standalone control,
+        // which registers nothing, purges them here, as a deletion would.
+        if cutover_purge_in_tail {
+            for scope in &cutover_absent {
+                if let Err(error) = ctx.writer.reset_scope_for_deletion(scope.clone()).await {
+                    tracing::warn!(
+                        target: "bifrost.sync.reopen",
+                        account = ?&ctx.account_id,
+                        scope = ?scope,
+                        error = %error,
+                        "failed to purge an absent scope after reopen cutover"
+                    );
+                }
+            }
+        }
+        for scope in vanished.iter().filter(|scope| !cutover_absent.contains(scope)) {
             if let Err(error) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
                 tracing::warn!(
                     target: "bifrost.sync.reopen",

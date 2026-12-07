@@ -131,8 +131,9 @@ pub(super) struct Issuance {
     /// omission that leaves the scope `Unknown`, so a later complete
     /// discovery can still prove it absent.
     bindings: HashMap<CursorScope, NamespaceId>,
-    /// Scopes a targeted topology cut made absent (`ChangeDelivery::
-    /// cut_topology`). A consumer ignores every edge into such a scope until
+    /// Scopes a targeted topology cut or a cutover made absent
+    /// (`ChangeDelivery::cut_topology`, `ChangeDelivery::cutover_topology`).
+    /// A consumer ignores every edge into such a scope until
     /// a later marker lists it, so while an entry stands the scope is BARRED:
     /// no establishment may publish its data. Only a discovery listing the
     /// scope in a namespace lifts it; an `Unknown` omission or an
@@ -295,20 +296,22 @@ impl Issuance {
             .collect()
     }
 
-    /// A targeted cut: install `evidence` and bar every scope in `proofs`
-    /// under its stamp (proven again only by an acknowledgement of this
-    /// discovery).
+    /// A cut or a cutover: install `evidence` and bar every scope in
+    /// `proofs` under its stamp (proven again only by an acknowledgement of
+    /// this discovery). An unstamped entry is barred with no proof: a
+    /// cutover whose both-lane retirement was refused carries no exposure
+    /// proof for it, so no acknowledgement retires anything on its strength.
     pub(super) fn cut(
         &mut self,
         evidence: TopologyEvidence,
-        proofs: &[(CursorScope, u64)],
+        proofs: &[(CursorScope, Option<u64>)],
     ) -> Marker {
         let marker = self.install(evidence);
         for (scope, stamp) in proofs {
             self.absences.insert(
                 scope.clone(),
                 Absence {
-                    stamp: Some(*stamp),
+                    stamp: *stamp,
                     proven: false,
                 },
             );

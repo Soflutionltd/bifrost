@@ -791,7 +791,13 @@ async fn revalidate_discovery(
         // A retry whose scope was retired since its failed read with no
         // deletion raised: a quarantine owns the lifecycle now.
         if owed.epoch.is_some_and(|before| before != epoch) {
-            continue;
+            // Except a creation of a barred scope: a retirement (a cutover
+            // proving it absent, say) moves the epoch without answering
+            // whether the folder came back. The return stays owed.
+            if !(owed.returning && delivery.publication_barred(&owed.scope)) {
+                continue;
+            }
+            owed.epoch = None;
         }
         // A plain revalidation of a registered scope has nothing to do.
         if !owed.cut && !owed.returning && reopen_ctx.cursors.snapshot(&owed.scope).is_some() {
@@ -893,6 +899,21 @@ async fn revalidate_discovery(
             // acknowledgement, which the next recheck reads.
             owed.generation = None;
             owed.returning = false;
+            deletions.defer(owed, recheck_at);
+            wake_at(reopen_ctx, recheck_at);
+            continue;
+        }
+        // A creation of a scope still barred that this read does not list in
+        // a namespace (an `Unknown` omission, or an unclassified sighting the
+        // bar declines to establish): the consumer ignores the folder's
+        // edges until a marker lists it, and the read did not answer whether
+        // it came back. An Outlook user who recreated a folder expects it to
+        // fill in once the provider can say where it lives, so the return
+        // stays owed and is asked again on the capacity recheck; a listing
+        // install lifts the bar and ends it. A provider that never binds the
+        // folder keeps it unavailable, as the bar's listing rule requires.
+        if owed.returning && !listed(&owed.scope) && delivery.publication_barred(&owed.scope) {
+            owed.generation = None;
             deletions.defer(owed, recheck_at);
             wake_at(reopen_ctx, recheck_at);
             continue;

@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::supervisor::{ReopenRequest, Stamp, SupervisorRequest};
 use crate::{
     cancel::{Boundary, BoundaryRequest},
-    delivery::ChangeDelivery,
+    delivery::{ChangeDelivery, ChangesReceiver},
     test_common::{SessionStep as S, StubAccount},
     throttle::ThrottleBucket,
 };
@@ -28,7 +28,7 @@ struct Fixture {
     boundary: Boundary,
     health: watch::Receiver<health::PushHealth>,
     recovery: mpsc::Receiver<SupervisorRequest>,
-    events: tokio::sync::broadcast::Receiver<crate::delivery::MultiplexerEvent>,
+    events: ChangesReceiver,
     throttles: Arc<ThrottleBucket>,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -93,8 +93,8 @@ impl Fixture {
                 .unwrap();
         }
         let ingress = Arc::new(PushIngress::new(4));
-        let (sender, events) = tokio::sync::broadcast::channel(16);
-        let delivery = Arc::new(ChangeDelivery::new(sender));
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(16));
+        let events = delivery.observe();
         let (health_tx, health) = watch::channel(health::PushHealth {
             generation: generation_value,
             lanes: Vec::new(),
@@ -835,8 +835,20 @@ async fn the_disconnect_warning_fires_once_across_lanes() {
         2,
     )
     .await;
-    let events: Vec<_> = std::iter::from_fn(|| f.events.try_recv().ok()).collect();
-    assert_eq!(events.len(), 1);
+    let event = f.events.try_recv().expect("disconnect warning");
+    // Observer overflow also arrives as an Ok warning.
+    assert!(matches!(
+        event.event.as_ref(),
+        SyncEvent::Warning(warning)
+            if matches!(
+                warning.kind,
+                WarningKind::Engine(bifrost_types::EngineNotice::PushDisconnected { .. })
+            )
+    ));
+    assert!(matches!(
+        f.events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     assert!(
         f.health
             .borrow()

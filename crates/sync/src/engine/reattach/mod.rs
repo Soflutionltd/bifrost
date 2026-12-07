@@ -13,6 +13,8 @@ mod readmit;
 mod transaction;
 
 #[cfg(test)]
+mod cutover_bar_tests;
+#[cfg(test)]
 mod deletion_tests;
 
 #[cfg(test)]
