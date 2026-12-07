@@ -423,6 +423,7 @@ async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
     use reqwest::StatusCode;
     let primary = GraphClient::new("token");
     primary.set_primary_address(Some("Me@Contoso.com".into()));
+    primary.set_primary_object_id(Some("ME-OID".into()));
     let shared = primary.for_shared_mailbox("Shared@Contoso.com");
     let throttle =
         || {
@@ -456,12 +457,7 @@ async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
         }
         other => panic!("a shared-mailbox 429 carries its budget: {:?}", other.err()),
     }
-    assert!(
-        primary
-            .mailbox_budget()
-            .as_str()
-            .ends_with("mailbox:me@contoso.com")
-    );
+    assert!(primary.mailbox_budget().as_str().ends_with("object:me-oid"));
 
     // Another spelling of the same origin names the same budget, and
     // still attributes its own requests.
@@ -655,6 +651,7 @@ async fn opening_a_derived_factory_preserves_primary_identity() {
     use bifrost_types::AccountFactory;
     let primary = GraphClient::new("token");
     primary.set_primary_address(Some("a@contoso.com".into()));
+    primary.set_primary_object_id(Some("a-id".into()));
     primary.script_rest([
         ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
@@ -689,6 +686,47 @@ async fn opening_a_derived_factory_preserves_primary_identity() {
     assert_eq!(primary.mailbox_budget(), budget);
     assert_eq!(alias.concurrency_key(&net), primary.concurrency_key(&net));
     assert_ne!(shared.concurrency_key(&net), primary.concurrency_key(&net));
+}
+
+/// The primary's throttle budget is its owner's object id, so a reopen that
+/// reads a renamed address keeps the hold recorded before the rename; and a
+/// route spelling the primary address keeps its routing-key budget whatever
+/// the profile address says, so it never moves under a hold it published.
+#[tokio::test]
+async fn a_primary_rename_keeps_every_route_on_its_budget() {
+    use bifrost_types::AccountFactory;
+    let profile = |mail: &str| {
+        ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"id": "Owner-OID", "mail": mail}),
+        )
+    };
+    // Open's capability probe after the profile read.
+    let empty_page =
+        || ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []}));
+    let primary = GraphClient::new("token");
+    let route = primary.for_shared_mailbox("old@contoso.com");
+    let factory = crate::account::GraphAccountFactory::new(primary.clone());
+    primary.script_rest([profile("old@contoso.com"), empty_page()]);
+    let _first = factory
+        .open(AccountId("primary".into()))
+        .await
+        .expect("first open");
+    let budget = primary.mailbox_budget();
+    let route_budget = route.mailbox_budget();
+    assert!(budget.as_str().ends_with("object:owner-oid"), "{budget:?}");
+    assert!(
+        route_budget.as_str().ends_with("mailbox:old@contoso.com"),
+        "{route_budget:?}"
+    );
+
+    primary.script_rest([profile("new@contoso.com"), empty_page()]);
+    let _second = factory
+        .open(AccountId("primary".into()))
+        .await
+        .expect("reopen after rename");
+    assert_eq!(primary.mailbox_budget(), budget);
+    assert_eq!(route.mailbox_budget(), route_budget);
 }
 
 #[tokio::test]
@@ -804,7 +842,7 @@ async fn shared_mailbox_hydration_uses_its_limit_while_pending() {
 }
 
 #[tokio::test]
-async fn batches_claim_capped_weights_after_merging_mailbox_aliases() {
+async fn batches_claim_capped_weights_per_mailbox_budget() {
     let primary = GraphClient::new("token");
     primary.script_aux_pending(4);
     primary.set_primary_address(Some("me@contoso.com".into()));
@@ -841,7 +879,10 @@ async fn batches_claim_capped_weights_after_merging_mailbox_aliases() {
                 alias.clone(),
                 alias,
             ],
-            (4, 0),
+            // A route spelling the primary address is its own budget, so
+            // its legs form a second envelope; it still claims the primary's
+            // concurrency limit, so it waits behind the first envelope's 3.
+            (3, 0),
             vec![
                 "/me/messages",
                 "/me/messages",

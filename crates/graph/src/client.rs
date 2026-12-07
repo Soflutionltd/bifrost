@@ -114,7 +114,7 @@ pub(crate) enum Resource {
 /// One mailbox's identity, frozen once for a `$batch` partition so the
 /// grouping, the concurrency claim, the hold gate, per-item hold publication
 /// and per-item throttle attribution all name the same mailbox even if the
-/// primary address is learned while the envelope is in flight.
+/// primary's identity is learned while the envelope is in flight.
 #[derive(Clone)]
 pub(crate) struct BatchOwner {
     pub(crate) budget: bifrost_types::ThrottleBudget,
@@ -150,9 +150,15 @@ struct ClientInner {
     outlook_source: Option<bifrost_net::CoordinatedTokenSource>,
     mailbox_id: Option<String>,
     /// The primary mailbox's address (profile `mail`, else UPN), learned at
-    /// `open`. Shared clients read the same slot to resolve primary aliases;
-    /// the primary also uses it for its throttle budget. Refreshed on every open.
+    /// `open`. Shared clients read the same slot to resolve a primary alias
+    /// to the primary's concurrency limit. Refreshed on every open. It names
+    /// no throttle budget: an address can change or be reassigned.
     primary_address: Arc<RwLock<Option<String>>>,
+    /// The primary mailbox owner's directory object id (profile `id`),
+    /// learned at `open`: the primary's throttle budget. It survives an
+    /// address change, and a token source serves one principal for its
+    /// lifetime, so every reopen writes the same value.
+    primary_object_id: Arc<RwLock<Option<String>>>,
     primary_account: Arc<RwLock<Option<String>>>,
     /// Shared with every client derived from this one
     /// (`for_shared_mailbox`, `with_outlook_base`), like `AccountNet`. These derivatives
@@ -346,6 +352,7 @@ impl GraphClient {
                 outlook_source: None,
                 mailbox_id: None,
                 primary_address: Arc::new(RwLock::new(None)),
+                primary_object_id: Arc::new(RwLock::new(None)),
                 primary_account: Arc::new(RwLock::new(None)),
                 #[cfg(test)]
                 scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
@@ -380,6 +387,7 @@ impl GraphClient {
                 outlook_source: None,
                 mailbox_id: None,
                 primary_address: Arc::new(RwLock::new(None)),
+                primary_object_id: Arc::new(RwLock::new(None)),
                 primary_account: Arc::new(RwLock::new(Some(net.account().0.clone()))),
                 #[cfg(test)]
                 scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
@@ -592,6 +600,7 @@ impl GraphClient {
                 outlook_source: self.inner.outlook_source.clone(),
                 mailbox_id: self.inner.mailbox_id.clone(),
                 primary_address: Arc::clone(&self.inner.primary_address),
+                primary_object_id: Arc::clone(&self.inner.primary_object_id),
                 primary_account: Arc::clone(&self.inner.primary_account),
                 #[cfg(test)]
                 scripted: Arc::clone(&self.inner.scripted),
@@ -631,8 +640,8 @@ impl GraphClient {
     }
 
     /// Record the primary mailbox's address, learned from the profile at
-    /// `open`, so the primary client's throttle budget names that mailbox.
-    /// Derived mailbox clients may read this slot but cannot overwrite it.
+    /// `open`, so a shared route naming it claims the primary's concurrency
+    /// limit. Derived mailbox clients may read this slot but cannot overwrite it.
     pub(crate) fn set_primary_address(&self, address: Option<String>) {
         if self.inner.mailbox_id.is_some() {
             return;
@@ -642,25 +651,48 @@ impl GraphClient {
         }
     }
 
+    /// Record the primary mailbox owner's object id (profile `id`), learned
+    /// at `open`, so the primary client's throttle budget names that mailbox.
+    /// Derived mailbox clients cannot overwrite it.
+    pub(crate) fn set_primary_object_id(&self, object_id: Option<String>) {
+        if self.inner.mailbox_id.is_some() {
+            return;
+        }
+        if let Ok(mut slot) = self.inner.primary_object_id.write() {
+            *slot = object_id;
+        }
+    }
+
     /// The provider rate budget every Outlook request this client issues is
     /// charged to: Microsoft meters Outlook mail, calendar and contacts per
     /// app per MAILBOX, and one mailbox's throttle does not affect another.
     ///
-    /// The id is the API origin plus the mailbox the client routes to: the
-    /// `/users/{key}` routing key for a shared-mailbox client, the profile
-    /// address for the primary (whose requests go to `/me`). Both are
-    /// lowercased, since Exchange addresses are case-insensitive. With no
-    /// profile address the primary falls back to the engine account id,
-    /// which is unique per account and so never shares.
+    /// The id is the API origin plus the mailbox the client routes to. The
+    /// primary (whose requests go to `/me`) is named by its owner's directory
+    /// object id, `object:{id}`, so a hold survives a rename of the primary
+    /// address and a reassigned address never holds it: a user whose address
+    /// changes expects their own mailbox's throttle to keep pacing them.
+    /// Before `open` has read the profile it falls back to the engine
+    /// account id, which is unique per account and so never shares.
     ///
-    /// It is an approximation of the provider's identity, stated rather than
-    /// hidden. A mailbox reached through two address forms gets two budgets
-    /// (missed sharing); an address reassigned to another mailbox while a
-    /// deadline is pending, or a stale profile address, can hold the wrong
-    /// mailbox (false sharing). The app id that also keys Microsoft's budget
-    /// is behind an opaque `TokenSource`, so accounts on different apps share
-    /// too widely. Each deadline is in memory and expires on its own; the
-    /// cost is pacing, never a misrouted request.
+    /// A shared-mailbox client is named by its lowercased `/users/{key}`
+    /// routing key, `mailbox:{key}`, and nothing else - not the primary's
+    /// identity even when the key spells the primary address, since the
+    /// profile address can change on a reopen while the route is fixed, and
+    /// a route's budget must not move under a hold it published. Resolving
+    /// each route's object id was declined (a round trip per mailbox per
+    /// open). So a routing key is an approximation: one mailbox reached by
+    /// `/me` and by a route, or by two address forms, gets two budgets
+    /// (missed sharing), and a key reassigned to another mailbox while a
+    /// deadline is pending can hold the wrong one.
+    ///
+    /// The app id that also keys Microsoft's budget is left out: it is
+    /// behind an opaque `TokenSource`, Microsoft's access tokens are to be
+    /// treated as opaque, and one process serves one consuming app. Two app
+    /// registrations reaching one mailbox from one process would share a
+    /// hold too widely. Each deadline is in memory and expires on its own;
+    /// the cost of every approximation here is pacing, never a misrouted
+    /// request.
     pub(crate) fn mailbox_budget(&self) -> bifrost_types::ThrottleBudget {
         self.mailbox_identity().budget
     }
@@ -695,10 +727,19 @@ impl GraphClient {
             .primary_address()
             .map(|address| address.to_ascii_lowercase());
         let owner = self.inner.mailbox_id.as_ref();
-        let budget_owner = owner.or(address.as_ref()).map_or_else(
-            || format!("account:{primary}"),
-            |id| format!("mailbox:{id}"),
-        );
+        let budget_owner = match owner {
+            Some(id) => format!("mailbox:{id}"),
+            None => self
+                .inner
+                .primary_object_id
+                .read()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .map_or_else(
+                    || format!("account:{primary}"),
+                    |id| format!("object:{}", id.to_ascii_lowercase()),
+                ),
+        };
         let concurrency_owner = match owner {
             Some(id) if Some(id) != address.as_ref() => format!("mailbox:{id}"),
             _ => format!("primary|{primary}"),
@@ -790,7 +831,7 @@ impl GraphClient {
     ///
     /// `gate` is the budget the request was gated on, snapshotted before
     /// dispatch, so the stamp names the hold that was enforced even if the
-    /// primary address was learned meanwhile.
+    /// primary's identity was learned meanwhile.
     fn with_mailbox_context(
         &self,
         resource: &Resource,
@@ -834,6 +875,7 @@ impl GraphClient {
                 outlook_source: self.inner.outlook_source.clone(),
                 mailbox_id: Some(mailbox_id.into().to_ascii_lowercase()),
                 primary_address: Arc::clone(&self.inner.primary_address),
+                primary_object_id: Arc::clone(&self.inner.primary_object_id),
                 primary_account: Arc::clone(&self.inner.primary_account),
                 #[cfg(test)]
                 scripted: Arc::clone(&self.inner.scripted),

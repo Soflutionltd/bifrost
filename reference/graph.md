@@ -4028,17 +4028,29 @@ and an attributable throttle also stamps the mailbox's `ThrottleBudget`, which
 the engine then records ALONE.
 
 - **Identity.** `GraphClient::mailbox_budget` is the API origin plus the mailbox
-  the client routes to: the `/users/{key}` routing key for a shared-mailbox
-  client, the profile address (`mail`, else UPN, set by
-  `set_primary_address` on every primary/default-mailbox `open`) for the primary.
-  Opening a derived mailbox client cannot overwrite this shared slot; derived
-  clients only read it for primary-address alias resolution. Both lowercased;
-  with no profile address the primary uses the engine account id, which never
-  shares. It is an approximation, stated at the method: a mailbox reached
-  through two address forms gets two budgets, an address reassigned while a
-  deadline is pending (or a stale profile address) can hold the wrong mailbox,
-  and the app id is hidden behind the `TokenSource`. Each deadline is in memory
-  and expires on its own; the cost is pacing, never a misrouted request.
+  the client routes to. The primary (`/me`) is `object:{id}`, its owner's
+  directory object id from the profile (set by `set_primary_object_id` on every
+  primary/default-mailbox `open`), so a hold survives a rename of the primary
+  address and a reassigned address never holds it: a user whose address changes
+  expects their own mailbox's throttle to keep pacing them. A token source
+  serves one principal for its lifetime, so every reopen writes the same id.
+  Before the profile is read the primary uses the engine account id, which
+  never shares. A shared-mailbox client is `mailbox:{key}`, its lowercased
+  `/users/{key}` routing key, and never the primary's identity, even when the
+  key spells the primary address: the profile address can change on a reopen
+  while the route is fixed, and a route's budget must not move under a hold it
+  published. So `/me` and a route spelling the primary address are two budgets
+  (and two `$batch` envelopes), although they claim one concurrency limit.
+  Opening a derived mailbox client cannot overwrite either primary slot. The
+  routing key is an approximation, stated at the method: a mailbox reached
+  through two address forms gets two budgets, and a key reassigned while a
+  deadline is pending can hold the wrong mailbox; resolving each route's object
+  id was declined as a round trip per mailbox per open. The app id is left out:
+  it is behind the opaque `TokenSource`, Microsoft's access tokens are opaque
+  by contract, and one process serves one consuming app, so two registrations
+  reaching one mailbox from one process share a hold too widely. Each deadline
+  is in memory and expires on its own; the cost is pacing, never a misrouted
+  request.
 - **Stamp, REST funnel.** Call sites pass `Resource::Outlook`, `Batch` or
   `Unmetered` through every wrapper. Ownership is independent of URL spelling:
   continuation walks keep their starting mailbox even when Graph returns a
@@ -4077,7 +4089,7 @@ the engine then records ALONE.
   ORIGIN excludes the API path,
   so v1.0 and beta share a budget. These concurrency keys are separate from
   throttle budget strings. One `MailboxIdentity` derives both views from the
-  canonical owner, primary address and fixed account. Both use the first attached account identity for
+  canonical owner, primary object id, primary address and fixed account. Both use the first attached account identity for
   the primary fallback, including injected `AccountNet` clients after retagging;
   retagging changes transport accounting without splitting mailbox identity.
 - **Batch admission.** Each subrequest carries its owning client, resolved
