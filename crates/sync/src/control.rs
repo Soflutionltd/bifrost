@@ -113,7 +113,9 @@ struct SyncControlInner {
     /// unacked batch can never wedge boundary waiters indefinitely.
     publications: Arc<crate::cursor::PendingCoverage>,
     retirements: Arc<crate::cursor::retirements::LaneRetirements>,
-    // A retained control must not keep the attachment's store alive.
+    // Retained controls must not keep the writer or its store alive.
+    exposure_writer:
+        std::sync::OnceLock<tokio::sync::mpsc::WeakSender<crate::engine::writer::WriterRequest>>,
     retirement_store: std::sync::OnceLock<std::sync::Weak<crate::engine::writer::FencedStore>>,
     priority: watch::Sender<Priority>,
     bandwidth_cap: watch::Sender<Option<bifrost_types::BandwidthCap>>,
@@ -142,6 +144,36 @@ impl SyncControl {
         &self.inner.retirements
     }
 
+    pub(crate) fn bind_exposure_writer(
+        &self,
+        writer: tokio::sync::mpsc::WeakSender<crate::engine::writer::WriterRequest>,
+    ) -> bool {
+        // A standalone backfill helper can reuse an attachment's control.
+        // Its writer never takes over the live drive's exposure epoch.
+        self.inner.exposure_writer.set(writer).is_ok()
+    }
+
+    pub(crate) async fn arm_live_exposure(&self, scope: &CursorScope) -> Result<(), crate::Error> {
+        if self.inner.publications.live_exposure_armed(scope) {
+            return Ok(());
+        }
+        let Some(writer) = self.inner.exposure_writer.get() else {
+            // Standalone controls have no checkpoint store or restart contract.
+            return Ok(());
+        };
+        let writer = writer.upgrade().ok_or(crate::Error::ShuttingDown)?;
+        let (done, reply) = tokio::sync::oneshot::channel();
+        writer
+            .send(crate::engine::writer::WriterRequest::ArmLiveExposure {
+                scope: scope.clone(),
+                done,
+            })
+            .await
+            .map_err(|_| crate::Error::ShuttingDown)?;
+        drop(writer);
+        reply.await.map_err(|_| crate::Error::ShuttingDown)?
+    }
+
     pub(crate) fn bind_retirement_store(&self, store: &Arc<crate::engine::writer::FencedStore>) {
         assert!(
             self.inner
@@ -151,6 +183,18 @@ impl SyncControl {
         );
     }
 
+    /// Retire `scopes` at ingress. A process exit before the retirement is
+    /// durable leaves the old row, an accepted limit of the lifecycle feed
+    /// (`reference/sync.md`). The engine adds no scope-identity check on
+    /// resume, because the cursor already carries the only identity a
+    /// provider exposes: IMAP keys every cursor by UIDVALIDITY, which a
+    /// mailbox recreated under the same name changes, so its resume is
+    /// rejected and restarted; JMAP, Graph and Gmail never reuse a folder id,
+    /// so a recreated folder never meets the orphaned row; a DAV collection
+    /// has no identity beyond its URL and sync token, and RFC 6578 has the
+    /// server reject a token it did not issue for the collection. A lost
+    /// classified restart is decided again by the provider's rejection of
+    /// the same row; a row the provider accepts is valid by its judgment.
     pub(crate) async fn retire_at_ingress(
         &self,
         scopes: &[bifrost_types::CursorScope],
@@ -299,6 +343,7 @@ impl SyncControl {
                 active: AtomicU64::new(0),
                 publications,
                 retirements: Default::default(),
+                exposure_writer: Default::default(),
                 retirement_store: Default::default(),
                 priority,
                 bandwidth_cap,

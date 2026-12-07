@@ -401,6 +401,28 @@ fn exclude(
     current
 }
 
+/// Whether a refusal `exclude` accepted under `stamp` still describes the
+/// folder when it is about to be reported. A NOTIFY refusal naming several
+/// folders is validated once and yielded one at a time, and the engine may act
+/// on one before pulling the next: a quarantine and re-establishment landing in
+/// between restored the folder (clearing its exclusion), and a withdrawal
+/// already quarantined it. Either way the refusal is not reported, so it can
+/// neither quarantine the fresh cursor nor quarantine the scope twice; a
+/// revocation that still holds is reported by the folder's own next poll.
+fn still_excluded(
+    account: &ImapAccount,
+    folder: &crate::types::MailboxName,
+    stamp: AssignmentStamp,
+) -> bool {
+    let scopes = account
+        .push
+        .scopes
+        .lock()
+        .expect("push scopes lock poisoned");
+    let id = folder.account_id();
+    scopes.exclusions.get(&id) == Some(&stamp.version) && !scopes.withdrawn.contains(&id)
+}
+
 /// See [`bifrost_types::Account::push_withdraw_scope`]. Only folder scopes
 /// are ever admitted, so any other scope has nothing to withdraw.
 pub(crate) fn push_withdraw_scope(account: &ImapAccount, scope: &CursorScope) {
@@ -606,7 +628,7 @@ pub(crate) fn push_stream(
                                 {
                                     reconfigure = true;
                                     if exclude(&account, target, notify_stamp) {
-                                        excluded.push(error);
+                                        excluded.push((target.clone(), error));
                                     }
                                 } else if error.recovery().is_retryable() || error.recovery().requires_reconciliation() {
                                     yield E::UnitFailed(error);
@@ -620,7 +642,12 @@ pub(crate) fn push_stream(
                             }
                             if reconfigure {
                                 drop(conn);
-                                for error in excluded { yield E::UnitFailed(error); }
+                                // Rechecked per yield: the engine may act on one
+                                // refusal before the next is pulled, so a
+                                // quarantine and restore can land between two.
+                                for (target, error) in excluded {
+                                    if still_excluded(&account, &target, notify_stamp) { yield E::UnitFailed(error); }
+                                }
                                 yield E::Ended(End::Reconfigure);
                                 return;
                             }
@@ -1484,6 +1511,21 @@ mod assignment_tests {
         account.push_withdraw_scope(&scope);
         account.push_restore_scope(&scope);
         assert!(choose_assignment(&account, 0).is_some());
+    }
+    /// A batched NOTIFY refusal is reported only while its exclusion still
+    /// stands: a quarantine (withdraw) or a quarantine and restore landing
+    /// after the batch was validated drops its later refusals.
+    #[tokio::test]
+    async fn a_batched_refusal_is_not_reported_once_its_folder_was_withdrawn_or_restored() {
+        let (account, _peer) = account().await;
+        let (folder, stamp) = choose_assignment(&account, 0).unwrap();
+        let scope = folder_scope(&folder);
+        assert!(exclude(&account, &folder, stamp));
+        assert!(still_excluded(&account, &folder, stamp));
+        account.push_withdraw_scope(&scope);
+        assert!(!still_excluded(&account, &folder, stamp), "withdrawn");
+        account.push_restore_scope(&scope);
+        assert!(!still_excluded(&account, &folder, stamp), "restored");
     }
     #[tokio::test]
     async fn a_subscribe_that_accepts_nothing_leaves_the_generation_alone() {

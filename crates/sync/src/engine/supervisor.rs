@@ -96,11 +96,16 @@ pub enum Stamp {
     /// the drive's sample but whose registry delete had not landed when the
     /// directive dispatched pairs the new epoch with the retiring cursor and
     /// passes.
+    ///
+    /// A push lane and a bulk campaign stamp this too, sampled when the
+    /// verdict reaches the engine ([`Self::at_receipt`]) with no `drive`:
+    /// they never drove the cursor, so the sample bounds only the window
+    /// from receipt to dispatch, not the provider's own.
     Scope {
         generation: crate::types::AccountGeneration,
         incarnation: crate::cursor::ScopeIncarnation,
         epoch: crate::cursor::LifecycleEpoch,
-        drive: crate::cursor::DriveGeneration,
+        drive: Option<crate::cursor::DriveGeneration>,
     },
     /// Names no incarnation; acts on whichever is current when the listener
     /// reaches it. The engine leaves only a consumer-injected
@@ -137,8 +142,47 @@ impl Stamp {
                 generation,
                 incarnation: identity.1,
                 epoch: identity.0,
-                drive,
+                drive: Some(drive),
             },
+            _ => Self::Incarnation(generation),
+        }
+    }
+
+    /// The stamp for a verdict on account `generation` that reaches the
+    /// engine from an operation that did not drive the scope it names (a push
+    /// lane's unit refusal, a bulk campaign's classified outcome): request
+    /// `scope` and the directive's target agree and the scope has a
+    /// registered cursor, [`Self::Scope`] sampled now, else
+    /// [`Self::Incarnation`].
+    ///
+    /// An enterprise Outlook user whose shared folder came back expects it
+    /// to keep syncing: a `DisableScope` queued before a re-establishment
+    /// must not quarantine the fresh cursor. Declining a stale verdict is
+    /// safe, because the restored cursor's own poll reports a revocation
+    /// that still holds, stamped with its own drive. What the sample cannot
+    /// fence is a replacement between the provider's observation and
+    /// receipt; the IMAP push lane fences that side itself (its transition
+    /// stamp, rechecked per yielded refusal).
+    pub(crate) fn at_receipt(
+        generation: crate::types::AccountGeneration,
+        cursors: &crate::cursor::CursorRegistry,
+        scope: Option<&CursorScope>,
+        error: &bifrost_types::AccountError,
+    ) -> Self {
+        let target = match error.recovery() {
+            bifrost_types::RecoveryClass::Engine(directive) => directive.target_scope(),
+            _ => None,
+        };
+        match (scope, target) {
+            (Some(scope), Some(target)) if *scope == target => scope_identity(cursors, scope)
+                .map_or(Self::Incarnation(generation), |(epoch, incarnation)| {
+                    Self::Scope {
+                        generation,
+                        incarnation,
+                        epoch,
+                        drive: None,
+                    }
+                }),
             _ => Self::Incarnation(generation),
         }
     }
@@ -192,8 +236,8 @@ pub(crate) enum SupervisorRequest {
     },
     /// Establish `scope` unless it is already registered or a provider
     /// deletion moved its lifecycle epoch past `epoch` since the obligation
-    /// was recorded. Raised by parked scope repairs and by the deferred
-    /// inventory worker for a walk a reset or deletion superseded. Unlike a
+    /// was recorded. Raised by the deferred inventory worker when its row
+    /// must be handed to the listener for classification or repair. Unlike a
     /// provider `ScopeCreated`, which reads the epoch at dispatch, this keeps
     /// the epoch it was recorded at, so a deletion dispatched in between
     /// cancels it.
@@ -202,6 +246,8 @@ pub(crate) enum SupervisorRequest {
         epoch: crate::cursor::LifecycleEpoch,
         generation: Option<crate::types::AccountGeneration>,
         repair: super::recovery::ScopeRepair,
+        /// A clear that committed after this observation served its reset.
+        observed_reset: ResetCount,
     },
     /// Wake for a parked scope repair: claim `revision` from
     /// [`super::DeferredScopeRepairs`] and, if it still owns the scope, act on
@@ -483,7 +529,7 @@ async fn recover(
     ) = (stamp, scope.as_ref())
     {
         recovery.attributed = Some((scope.clone(), epoch));
-        recovery.failed_drive = Some(drive);
+        recovery.failed_drive = drive;
         recovery.scope_presence = Some(crate::engine::recovery::ScopePresence::Registered(
             incarnation,
         ));
@@ -507,7 +553,10 @@ async fn establish_obligation(
         return;
     }
     let writer = reopen_ctx.writer();
-    let recovery = reopen_ctx.recovery(&writer);
+    let mut recovery = reopen_ctx.recovery(&writer);
+    if generation.is_none() {
+        recovery.unbound_establishment = Some(scope.clone());
+    }
     let followup = match repair {
         super::recovery::ScopeRepair::Restart => {
             super::recovery::establish_if_absent(&recovery, scope, epoch).await
@@ -516,9 +565,9 @@ async fn establish_obligation(
     };
     match followup {
         // `ParkScope` is a pause or shutdown decline (capacity misses park
-        // themselves), so the retry waits for the account to run, bound to the
-        // incarnation the obligation was recorded under.
-        RecoveryFollowUp::ParkScope { scope, epoch } if let Some(generation) = generation => {
+        // themselves), so the retry waits for the account to run and keeps
+        // its original binding.
+        RecoveryFollowUp::ParkScope { scope, epoch } => {
             reopen_ctx
                 .deferred_repairs
                 .park_until_run(scope, epoch, generation, repair, reopen_ctx);
@@ -547,8 +596,23 @@ pub(super) async fn dispatch(
             epoch,
             generation,
             repair,
+            observed_reset,
         } => {
             let _guard = reopen_ctx.reopen_lock.lock().await;
+            let repair = if reopen_ctx.deferred_schema_reset.completed() > observed_reset {
+                // The clear paid the old reset. Let its parked retry finish
+                // the folder if it has one, keeping any pages already shown.
+                if reopen_ctx.deferred_repairs.owns(
+                    &scope,
+                    epoch,
+                    reopen_ctx.current.load().generation(),
+                ) {
+                    return;
+                }
+                super::recovery::ScopeRepair::AfterSchemaReset
+            } else {
+                repair
+            };
             establish_obligation(reopen_ctx, scope, epoch, generation, repair).await;
         }
         SupervisorRequest::ParkedRepair { scope, revision } => {
@@ -596,8 +660,6 @@ pub(super) async fn dispatch(
         // whose pending mark `establish_if_absent` declines on, so the
         // deleted folder is not established in the meantime.
         SupervisorRequest::Worker(ReopenRequest::ScopeCreated { scope }) => {
-            let writer = reopen_ctx.writer();
-            let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
             // A folder a topology cut proved absent: its consumer ignores the
             // folder's edges until a marker lists it again, so the return is
@@ -607,8 +669,14 @@ pub(super) async fn dispatch(
                 return;
             }
             let epoch = reopen_ctx.cursors.lifecycle_epoch(&scope);
-            let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
-            reopen_ctx.park_followup(followup);
+            establish_obligation(
+                reopen_ctx,
+                scope,
+                epoch,
+                None,
+                super::recovery::ScopeRepair::Restart,
+            )
+            .await;
         }
         SupervisorRequest::SchemaReset => {
             let writer = reopen_ctx.writer();
@@ -876,8 +944,6 @@ async fn revalidate_discovery(
             return;
         }
     }
-    let writer = reopen_ctx.writer();
-    let recovery = reopen_ctx.recovery(&writer);
     // Scopes the committed cut newly lists with no cursor get retryable
     // establishment after its marker, through the same checks as any
     // creation (a pending deletion, a moved epoch, a bar declines it).
@@ -889,8 +955,14 @@ async fn revalidate_discovery(
                 continue;
             }
             let epoch = epochs_before.get(&scope).copied().unwrap_or_default();
-            let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
-            reopen_ctx.park_followup(followup);
+            establish_obligation(
+                reopen_ctx,
+                scope,
+                epoch,
+                None,
+                super::recovery::ScopeRepair::Restart,
+            )
+            .await;
         }
     }
     for (mut owed, epoch) in live {
@@ -941,9 +1013,14 @@ async fn revalidate_discovery(
         // Listed: a folder recreated since its deletion (or a stale listing,
         // which the provider deletion stream will retire again). An Outlook
         // user who recreated a folder expects it to fill in.
-        let followup =
-            super::recovery::establish_if_absent(&recovery, owed.scope.clone(), epoch).await;
-        reopen_ctx.park_followup(followup);
+        establish_obligation(
+            reopen_ctx,
+            owed.scope.clone(),
+            epoch,
+            None,
+            super::recovery::ScopeRepair::Restart,
+        )
+        .await;
         // A deletion raised during the establishment declined it, or will
         // retire what it installed: look again once that one clears.
         if deletions.revision(&owed.scope) != owed.revision {

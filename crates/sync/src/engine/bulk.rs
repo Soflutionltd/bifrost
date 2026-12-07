@@ -363,15 +363,18 @@ impl SyncEngine {
             // it ran against, so one queued past a reattach is declined rather
             // than restarting, resetting or disabling the replacement.
             //
-            // The account generation only, never a scope identity: an action
-            // runs on object ids, and the scope a directive names comes from
+            // A scope identity is sampled only when the directive is forwarded
+            // (`Stamp::at_receipt`), never at admission: an action runs on
+            // object ids, and the scope a directive names comes from
             // classifying the outcome afterwards, so the campaign never drove
             // that scope's cursor. A registry snapshot taken at admission
             // would manufacture the link: a quarantine restored after
             // admission but before the provider reached the folder would be
             // stamped with the old cursor, and a revocation the provider
-            // observed against the restored one would be declined.
-            let incarnation = Stamp::Incarnation(account.generation());
+            // observed against the restored one would be declined. The
+            // forward-time sample fences only a restore after the forward; one
+            // between the provider's verdict and the forward still takes it.
+            let incarnation = account.generation();
             if !campaign.declaration_matches(
                 index,
                 &remaining,
@@ -580,12 +583,13 @@ impl DirectiveForwarder {
         &mut self,
         slot: &AccountSlot,
         directives: Vec<(Option<CursorScope>, AccountError)>,
-        stamp: Stamp,
+        generation: crate::types::AccountGeneration,
     ) -> bool {
         if slot.shutdown.is_cancelled() {
             return false;
         }
         for (scope, error) in directives {
+            let stamp = Stamp::at_receipt(generation, &slot.cursors, scope.as_ref(), &error);
             let request: SupervisorRequest = ReopenRequest::Recovery {
                 scope,
                 error,
@@ -764,11 +768,7 @@ mod tests {
         assert!(saturated, "the channel never filled");
 
         let mut forwarder = DirectiveForwarder::default();
-        assert!(forwarder.forward(
-            &slot,
-            vec![(None, restart_error())],
-            Stamp::Incarnation(attached.successor()),
-        ));
+        assert!(forwarder.forward(&slot, vec![(None, restart_error())], attached.successor(),));
         assert!(forwarder.spilled.is_some(), "a full channel spills");
         assert_eq!(first.closed.load(std::sync::atomic::Ordering::SeqCst), 0);
 

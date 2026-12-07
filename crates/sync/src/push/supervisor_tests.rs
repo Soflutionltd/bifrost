@@ -104,6 +104,7 @@ impl Fixture {
         let supervisor = PushSupervisor {
             account_id: bifrost_types::AccountId("lanes".into()),
             current,
+            cursors: Arc::new(crate::cursor::CursorRegistry::new()),
             generation: gen_rx,
             topology: topo_rx,
             ingress: Arc::clone(&ingress),

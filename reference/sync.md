@@ -34,6 +34,13 @@ capability changes, pause reasons, and resume signals to the consumer.
 `PauseReason::TenantThrottle` is reserved and has no producer. The engine
 honors tenant throttles through throttle holds.
 
+A webhook receiver can call the sink inside its local tracing span. The
+coalesced reconcile runs under the attachment's worker span and records
+`follows_from` links to up to eight distinct contributing spans. The cap
+applies even when hints widen to a full sweep or wait across merges. The
+reconciler spends the links on the first dispatch attempt. Links use the local
+tracing subscriber and do not depend on W3C propagation or affect delivery.
+
 ## Architecture
 
 ```
@@ -318,9 +325,12 @@ slot's shutdown token (they only read the replacement, which the abort closes,
 and the membership read links only into the staged registry, so a partial
 index is never installed), and a shutdown check follows the read, so such a
 reattach asks the replacement for no push and deletes none of the old
-subscriptions. `factory.open` still takes no cancellation arm: abandoning it
-would let the open run outside the lock that orders it against
-`remove_account`'s `forget_account`. What the lock still orders is push
+subscriptions. `factory.open` ends on the shutdown token too: its future is
+dropped while the reopen guard is still held, so whatever it recorded before
+the drop is ordered ahead of `remove_account`'s `forget_account` exactly as a
+failed open's is, and `AccountFactory::open`'s contract forbids work outliving
+the drop from publishing or removing factory state for the id. A detach
+therefore never waits on a factory that does not answer. What the lock still orders is push
 teardown, which a timed-out wait skips and reports unconfirmed; and an aborted
 reattach's provisional-row rollback is a writer request, so once detach has
 stopped the writer it is lost. Losing it costs nothing durable: every
@@ -748,10 +758,28 @@ The registry has no per-scope incarnation accessor, so the lookup scans
 `all_scope_incarnations` once per failed drive or stamped dispatch. Limit: a
 provider deletion whose epoch bump precedes the drive's sample, but whose
 registry delete has not landed when the directive dispatches, pairs the new
-epoch with the retiring cursor and passes. Push lanes, the deferred inventory
-worker, campaigns and direct-call advice still stamp the account generation
-only. Pinned by `a_queued_quarantine_spares_a_cursor_restored_since_its_drive`
-and `a_drive_stamps_scope_identity_only_for_the_scope_it_drove`.
+epoch with the retiring cursor and passes. Pinned by
+`a_queued_quarantine_spares_a_cursor_restored_since_its_drive` and
+`a_drive_stamps_scope_identity_only_for_the_scope_it_drove`.
+
+A push lane's unit refusal and a bulk campaign's classified directive did not
+drive the cursor they name, so they stamp `Stamp::Scope` with no drive,
+sampled when the verdict reaches the engine (`Stamp::at_receipt`: the push
+supervisor on receipt, a campaign when it forwards an action's directives),
+and only when the request scope is the directive's target and has a
+registered cursor; otherwise the account generation. That fences a restore
+between receipt and dispatch: an enterprise Outlook user whose shared folder
+came back expects it to keep syncing, and declining is safe because the
+restored cursor's own poll re-raises a revocation that still holds. It cannot
+fence a restore between the provider's observation and receipt: a campaign's
+window runs to the end of its action, and IMAP's push lane closes its own side
+by rechecking each batched NOTIFY refusal's exclusion before yielding it (see
+`reference/imap.md`, push lifecycle). The deferred inventory worker carries
+scope and epoch only, and direct-call advice and the consumer's
+`push_attributed` stamp the account generation, so a stale `DisableScope` from
+a deferred walk can still quarantine a cursor installed since at the same
+epoch. Pinned by `a_queued_receipt_stamped_quarantine_spares_a_cursor_restored_since`
+and `a_receipt_stamp_names_only_a_registered_target`.
 
 Cursor and membership topology live under one registry state lock, so
 reattach replaces both atomically. The same replacement increments a
@@ -994,12 +1022,31 @@ its durable sync whatever the lock does. Detach does not depend on these waits:
 its worker phase aborts the reopen listener at its deadline, its writer phase
 requests the writer's abort at its own budget (a pending writer call observes
 channel loss once the writer future is dropped), and its reopen-lock wait has a
-fresh budget of its own. What a stalled inline wait does hold up, and what a
-redesign of settlement would have to free, is: the push controls, which take
-the reopen lock but need no writer; writer-free lifecycle work queued behind
-the listener's current dispatch (a registered retirement's local
-`handle_deletion` work); and, past a cutover, the old account's push drain and
-close, which run after the topology and vanished-scope writer requests.
+fresh budget of its own. The push controls do not depend on them either: their
+wait for the reopen lock is bounded by `EngineConfig::reopen_step_timeout` and
+answers `Error::AccountBusy`, with nothing read or taken, when it runs out. Past
+a cutover the old account's retirement (refused-install unwind, push drain,
+close) runs right after the bounded commit handoff, ahead of activation and the
+vanished-scope requests, so a stalled store does not keep the old connection
+alive. What a stalled inline wait still holds up, and what a redesign of
+settlement would have to free, is the reattach or repair itself (a pre-cutover
+request such as `prepare_topology` parks the whole attempt under the lock), and
+writer-free lifecycle work queued behind the listener's current dispatch (a
+registered retirement's local `handle_deletion` work).
+
+The provider steps a reopen waits on under the lock are bounded, each by its own
+`reopen_step_timeout` (default two minutes): the replacement's
+`factory.open`, its topology discovery, its membership read, and the provider
+decision inside `run_establish` (`establish_initial_cursor`, for every caller).
+Per step, so a slow step never zeroes the next. An overrun fails the attempt
+with a retryable `Transport(Timeout)` error: a public `reattach` returns it, and
+`restart_account` spends an attempt and retries with backoff, pausing as
+operator attention once its budget is spent. A membership-read failure takes
+the explicit bounded rollback the shutdown branch takes, since it fails after
+durable staging. An enterprise user whose server hangs mid-reconnect expects a
+retry and then an error, not an account that stays frozen; the budget is how
+long one step may block the account's other reopen work, not how long a healthy
+step takes.
 
 Provisional state is attempt-scoped. Each guard mints a random UUID that
 can identify the attempt in the durable ledger. Every reattach writer request (`ReattachInsert`,
@@ -1299,7 +1346,13 @@ That is an accepted limit of the current lifecycle feed, which delivers a
 deletion with no replay position to withhold: a restart is decided again
 only if the provider rejects the old row again, and a deleted scope's rows
 stay orphaned until a scope of the same id is discovered and resumes from
-them (see `SyncControl::retire_at_ingress`). A plain deletion request from a consumer-built reader still depends on
+them (see `SyncControl::retire_at_ingress`). No engine-side identity check is
+added on resume: the cursor carries the only identity a provider exposes
+(IMAP's UIDVALIDITY changes for a recreated mailbox, JMAP, Graph and Gmail
+never reuse a folder id, and a DAV server rejects a sync token it did not
+issue for the collection), so a recreated scope's resume from the orphaned
+row is rejected and restarted, and a lost restart is decided again the same
+way. A plain deletion request from a consumer-built reader still depends on
 delivery to the supervisor. The establishment rejects a stale caller epoch
 even when the retirement has yet to raise the fence and took no pending mark.
 It also declines fresh live persistence while a deletion is pending, so a
@@ -1880,8 +1933,8 @@ wider scope is evidence and nothing more. For a folder scope:
   stamp, page checkpoint or terminal cursor names another generation is an
   `AccountContract` failure. A backfill partition whose completion is stamped
   with a generation other than the lineage's fails with no progress, so an
-  empty partition (which publishes no page to be checked) cannot conclude the
-  walk for the wrong generation.
+  partition cannot conclude the walk for the wrong generation, even when
+  it emitted no data.
 - A reattach whose own establishment of a scope was superseded stages the
   live cursor another establishment installed meanwhile. A reattach holds the
   establishment owner of every scope it established until the attempt ends,
@@ -4491,12 +4544,24 @@ request's incarnation for a recorded obligation, none for `ScopeCreated` and
 revalidation). The clear's own post-commit establishment never meets the
 check, since the commit has already ended the pending clear. A superseded
 walk's handoff still joins the clear's owed map through `adopt` before it
-reaches these bodies. Guarantee limits: a yielded obligation that the clear
-takes and then re-parks on a deferral is bound to the current incarnation, as
-any cursorless establishment's first deferral is; and an `EstablishIfAbsent`
-`Restart` queued before a clear and dispatched after its commit still resets
-(it carries no clear era). Pinned by
-`one_shot_establishments_yield_to_a_pending_schema_clear`.
+reaches these bodies. Creation and lifecycle return obligations keep their
+lifecycle binding through capacity, reader, hold and store retry deferrals,
+including when a clear takes the obligation and re-establishment defers again.
+A folder the provider reported should still fill in if reconnect discovery
+omits it without proving it gone. Coalescing same-epoch parks preserves this
+binding independently of the wait and any unserved restart. Work attributed
+only to a replaced connection still yields to the replacement's discovery.
+
+A schema replay yields to an eligible park at the same lifecycle epoch, so
+the park keeps its wait and any progress already made. Deferred inventory
+captures the completed-clear count before the read or walk that produced
+`EstablishIfAbsent`. If a clear commits while the request is queued, the
+listener yields to a current same-epoch park or offers establishment against
+the cleared state. A new condemnation still requires its purge. Users keep
+pages rebuilt after the clear, and cursorless scopes the clear did not know
+about can still fill in. Pinned by
+`one_shot_establishments_yield_to_a_pending_schema_clear` and the
+cursorless recovery tests.
 
 Two entry points sit one layer apart and their names read as near
 anagrams of each other, so it is worth naming the difference:
@@ -6375,10 +6440,19 @@ prove, and that is settled once, in the engine, rather than per producer:
   and publishes the last data page with the completion's report
   (`PageClaim::Terminal`), so the proof reaches only a receiver that also got
   the walk's last data page; a separate proof-only publication after it would
-  let a receiver that never saw that page acknowledge the proof. A partition
-  with no data page proves nothing. A completion holding a barrier flushes the
-  held page debt-only before it is judged, because the barrier records the last
-  accepted checkpoint as its resume point.
+  let a receiver that never saw that page acknowledge the proof. A clean empty
+  partition sends an acknowledgement-bearing empty batch with the verified
+  extent. A folder that emptied can then discharge its released barrier
+  before the completion sentinel makes the walk durable. A completion holding
+  a barrier flushes the held page debt-only before it is judged, because the
+  barrier records the last accepted checkpoint as its resume point.
+- **Incomparable barrier regions get a fresh whole-scope retry.** A positional
+  or provider-defined region, or a UID range from a retired UIDVALIDITY,
+  cannot be proved by overlapping successor coordinates. Once the barrier is
+  eligible for retry, request full inventory from the beginning. An
+  acknowledged complete full-scope report can supersede the old region at the
+  normal proof generation. This lets a recreated folder finish syncing
+  without asking the operator to accept loss.
 - **A partition's completion proves only the partition it walked.** The
   runner holds the completion's domain to `CoverageDomain::for_partition` of
   the request (`backfill::extent::terminal_extent`; page bounds compared
@@ -6521,20 +6595,19 @@ its proof staged on the candidate the foreign withhold drops.
 
 The proof-retention sweep that ends every `record_proof` indexes the
 open targets by scope once per sweep rather than scanning every target per
-proof: `Full`, `TimeRange` and `UidRange` proofs reduce to "the oldest joinable
-target in this scope is old enough", and `PageRange` / `ProviderRegion` proofs
-scan only their own scope's targets. Pinned against the original scan by
-`indexed_proof_retention_matches_the_scan_on_a_mixed_workload`.
+proof. Each scope stores the oldest target overall and by time, UIDVALIDITY,
+stable page snapshot, or exact provider region. Unstable page snapshots
+cannot join. The mixed-workload retention test compares against the scan.
 
-The discharge pass above that sweep is indexed the same way, over proofs
-rather than targets (`ProofIndex`, built once per `record_proof`): per scope,
-the newest `Full` proof plus one bucket per coordinate kind (`UidRange` per
-UIDVALIDITY), interval buckets pre-sorted for the union frontier scan. A target
-reads only its own scope's newest `Full` and its own bucket, which is exact
-because `covers` implies `domains_may_join` and neither relates scopes or mixed
-kinds other than through a `Full` proof. What remains is at most a scan of
-that bucket per target. Pinned against the original scan by
-`indexed_discharge_matches_the_scan_on_a_mixed_workload`.
+The discharge pass builds one `ProofIndex` per `record_proof`. Per scope, a
+full proof and exact provider-region proofs need only their newest generation.
+Time, UID and stable page intervals use a balanced index ordered by interval
+start, with UIDVALIDITY and snapshot identity selecting their buckets. The
+index skips subtrees outside the coverage frontier or generation cut and
+takes an entirely eligible subtree's furthest endpoint in one step. This
+keeps acknowledged inventory moving without relaxing the requirement that
+every part of a discharged target have sufficiently recent evidence. The
+mixed-workload discharge test compares against the original union scan.
 
 ## Cursor envelope
 
@@ -6685,6 +6758,28 @@ condition is unreachable, and aborting on a value a third-party `Account` impl
 authored would trade a recoverable resync for an outage. `encode_envelope` does
 panic on an unsupported outer version, consistent with the rest of that codec,
 which refuses to write any row its own decoder would reject.
+
+### Persistence by a direct Account consumer
+
+Use `bifrost_types::wire::cursor::encode_envelope` with
+`Checkpoint::Change(cursor)` and store the complete byte envelope under the
+owning account and cursor scope. Persist the new cursor atomically with the
+changes it acknowledges so a restart cannot skip changes the application did
+not apply. On resume, call `decode_envelope`, check that it returned
+`Checkpoint::Change` for the expected scope, and pass the cursor to
+`Account::changes_stream` on the same account.
+
+Decode migrates supported historical outer layouts to the current
+`TraitEnvelopeVersion`. Re-encode that decoded cursor on the next durable
+write. The account still owns the opaque protocol payload version and
+validates it when opening the cursor. If the envelope is malformed or
+schema-incompatible, or the account rejects the saved state as unusable,
+re-establish that scope and rebuild its baseline before saving a replacement.
+Use `establish_initial_cursor` and, when it returns
+`EstablishViaInventory`, take the cursor from the terminal inventory
+checkpoint. Restoring a saved cursor should either resume the applied
+baseline or recover it explicitly, so a user never loses updates after a
+restart or an upgrade.
 
 ## Ledger envelope
 
@@ -6863,12 +6958,16 @@ rather than from 28: a stricter floor would read such a row as corrupt, and
 attach clears a corrupt ledger with every checkpoint of the account.
 Version 29 adds a counted table of previously listed topology scope keys
 before the optional reasons. Older rows start with an empty listing history.
+Version 30 adds the counted live exposure scope table after the topology
+listings and before the optional reasons. Versions through 29 start with no
+armed scopes. Duplicate exposure scopes are rejected.
 The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
 attached to non-Unsupported kinds are rejected. Live telemetry and every support
 export tier also carry the optional structured reason.
+Version 31 adds the inventory sighting reason to scope rebaseline demands.
 
 `DebtLedger::from_parts` and the demand-table insertion used by the codec
 are crate-private. A consumer restores ledger state by decoding the bytes
@@ -7059,6 +7158,18 @@ before that poll forever: the old baseline never held it, so the old
 continuation never reports it (IMAP and DAV snapshot diffs, CalDAV tombstone
 suppression, JMAP's created-and-destroyed omission).
 
+Ordinary backfill on a scope with authoritative repair persists a scope
+demand before exposing inventory entries. An item created after the live
+baseline and deleted before the first live observation can be absent from
+both ends of a live diff. The sweep removes that sighting if it has vanished,
+as an Outlook user expects. If a sweep begins before the inventory is sent,
+the observation fence refuses the page. An already-issued End cannot settle
+the demand for a later sighting. The repair lets an active backfill continue
+while it makes progress, and runs after it finishes, parks, or stalls.
+Continuity losses and live delivery gaps still get their own repair without
+that delay. Graph calendar backfill enumerates the installed calendar window
+so the same repair covers all its sightings.
+
 A provider can use a stable scope key for a slot whose native selection
 can change. Reattach asks the replacement's local
 `Account::cursor_selection_changed` classifier before retaining such a
@@ -7166,7 +7277,8 @@ replacement, including when the old primary is now a share.
   the entry through a cutover's overlay of the live cursor, a rechain and
   every whole-entry check. A drive install of a lost entry drops the scope's
   certificates in the same registry cut, and `record_validation` refuses on
-  a lost entry whatever the provider claimed. A rebaseline attempt whose
+  a lost entry whatever the provider claimed. Later live advances retain
+  the loss until a fresh baseline replaces it. A rebaseline attempt whose
   rebased cursor its account classifies lost is not complete (an incomplete
   End, the demand kept), so a splice only installs an entry without the
   loss.
@@ -7241,8 +7353,9 @@ replacement, including when the old primary is now a share.
   through their own frontiers. A loss a drive installs while the write is in
   flight lands after the clear, exactly as one installed just after the
   write would.
-  Once the account demand is cleared, a later loss re-raises nothing (pinned
-  by `a_loss_after_the_parent_cleared_leaves_it_settled`).
+  Once the account demand clears, a later loss starts its own scope repair.
+  An Outlook user expects deleted mail to disappear even if the account
+  sweep has already finished.
 
 Consumer contract. Between a Begin and its End nothing else publishes data
 into the domain (the lease and the gate exclude it). The attempt's tagged
@@ -7315,10 +7428,20 @@ the enumeration lacks).
   Pinned by `an_absence_proof_retires_only_what_preceded_its_stamp` and
   `an_empty_discovery_does_not_settle_over_an_unrecorded_gap`.
 
-Not guaranteed: a gap is lost if the process ends before the writer records
-it, even with no later acknowledgement and no row advance (a durable pre-send
-marker would cost an awaited store write per live batch). A demand for a scope
-with no installed cursor waits until the scope returns or a topology absence
+- **Attachment epoch.** Before a poll or push drive sends its first batch
+  carrying live changes for a scope, the writer persists that scope's exposure
+  marker. Later batches and drives reuse it for the attachment, including
+  across cursor resets and reattach cutovers. A refused write holds back the
+  batch and its cursor advance. On clean detach the writer drops markers for
+  scopes with neither uncertified live data nor an unrecorded gap after
+  delivery closes and queued acknowledgements drain. The next attachment
+  atomically replaces remaining markers with fresh `DeliveryGap` demands
+  before resuming scopes or processing saved acknowledgements. A crash can
+  trigger an extra scope sweep even if consumers committed all its batches.
+  This favors replay over leaving an externally deleted message visible
+  because a snapshot-diff provider has no deletion left to report.
+
+A demand for a scope with no installed cursor waits until the scope returns or a topology absence
 proof retires it, which needs an account demand to supply the destructive
 marker; a standalone gap for a deleted scope, or a quarantined folder's gap,
 keeps waiting.

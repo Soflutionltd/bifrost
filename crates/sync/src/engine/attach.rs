@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::engine::writer::ChangeRead;
+use tracing::instrument::WithSubscriber as _;
 
 /// What attach's establishment of one discovered scope came to.
 enum Established {
@@ -970,7 +971,8 @@ impl SyncEngine {
         let scope_tokens: crate::multiplexer::ScopeTokens =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
 
-        // Spawn push reconciler.
+        // Keep the attachment's local subscriber across the task boundary
+        // so reconcile spans can link to webhook intake on that subscriber.
         let reconciler = crate::push::Reconciler {
             account_id: account_id.clone(),
             account: Arc::clone(&current),
@@ -988,11 +990,14 @@ impl SyncEngine {
         };
         spawn(
             crate::engine::context::WorkerRole::PushReconciler,
-            tokio::spawn(crate::telemetry::worker(
-                &account_span,
-                crate::engine::context::WorkerRole::PushReconciler,
-                reconciler.run(Arc::clone(&ingress)),
-            )),
+            tokio::spawn(
+                crate::telemetry::worker(
+                    &account_span,
+                    crate::engine::context::WorkerRole::PushReconciler,
+                    reconciler.run(Arc::clone(&ingress)),
+                )
+                .with_current_subscriber(),
+            ),
         );
 
         let (push_health_tx, _) = watch::channel(crate::push::health::PushHealth {
@@ -1012,6 +1017,7 @@ impl SyncEngine {
         let push_supervisor = crate::push::supervisor::PushSupervisor {
             account_id: account_id.clone(),
             current: Arc::clone(&current),
+            cursors: Arc::clone(&cursors),
             generation: account_generation_rx.clone(),
             topology: push_topology_rx,
             ingress: Arc::clone(&ingress),
@@ -1125,6 +1131,7 @@ impl SyncEngine {
             push_topology_tx: push_topology_tx.clone(),
             push_drain_wait: self.config.detach_timeout,
             close_wait: self.config.detach_timeout,
+            reopen_step_wait: self.config.reopen_step_timeout,
             reopen_lock: Arc::clone(&reopen_lock),
             open_skips: Arc::clone(&open_skips),
             shutdown: shutdown.clone(),
@@ -1166,7 +1173,12 @@ impl SyncEngine {
         // exists, so nothing it dispatches can see the scope unowned.
         for (scope, (epoch, op)) in blocked {
             ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
-            ctx.deferred_repairs.owe_purge(scope, epoch, &ctx);
+            ctx.deferred_repairs.owe_purge(
+                scope,
+                epoch,
+                Some(ctx.current.load().generation()),
+                &ctx,
+            );
         }
         // A backfill-deferred scope's retry owner: a `Resume` on the capacity
         // recheck, which records no condemnation. Its wake re-reads the row
@@ -1175,7 +1187,7 @@ impl SyncEngine {
             ctx.deferred_repairs.park_capacity(
                 scope,
                 epoch,
-                ctx.current.load().generation(),
+                Some(ctx.current.load().generation()),
                 super::recovery::ScopeRepair::Resume,
                 &ctx,
             );
@@ -1964,6 +1976,7 @@ async fn walk_deferred_item(
             // A retry after a transient failure starts from the scope's
             // durable row as it stands now, read under the owner.
             if reread {
+                let observed_reset = ctx.deferred_schema_reset.completed();
                 let current = account.load_full();
                 match reread_deferred(current.as_ref().as_ref(), &ctx, &scope, inventory.fence)
                     .await
@@ -1979,6 +1992,7 @@ async fn walk_deferred_item(
                             scope,
                             epoch: inventory.epoch,
                             generation: Some(provenance),
+                            observed_reset,
                             repair: if matches!(found, Reread::Listener | Reread::Unreadable) {
                                 super::recovery::ScopeRepair::Resume
                             } else {
@@ -2279,6 +2293,7 @@ async fn walk_deferred_item(
                         scope,
                         epoch: inventory.epoch,
                         generation: Some(provenance),
+                        observed_reset,
                         repair: super::recovery::ScopeRepair::Restart,
                     }
                 };

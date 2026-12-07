@@ -141,8 +141,82 @@ fn a_drive_stamps_scope_identity_only_for_the_scope_it_drove() {
             generation,
             incarnation: identity.1,
             epoch: identity.0,
-            drive,
+            drive: Some(drive),
         }
+    );
+}
+
+/// A push refusal or campaign revocation sampled when it reached the engine,
+/// queued while its scope was restored at the same lifecycle epoch, spares the
+/// restored cursor; one sampled after the restore still quarantines it.
+///
+/// Ablation: stamping `Stamp::Incarnation` in `Stamp::at_receipt` (the stamp
+/// push lanes and campaigns carried before) quarantines the restored cursor.
+#[tokio::test(start_paused = true)]
+async fn a_queued_receipt_stamped_quarantine_spares_a_cursor_restored_since() {
+    let scope = folder("restored");
+    let account = Arc::new(common::StubAccount::new(vec![scope.clone()]));
+    let (engine, slot, id) = attach(
+        "stale-receipt-quarantine",
+        Arc::new(common::StubFactory::queue(vec![account])),
+    )
+    .await;
+    let generation = slot.current.load().generation();
+    let request = || ReopenRequest::Recovery {
+        scope: Some(scope.clone()),
+        error: revoked(&scope),
+        stamp: Stamp::at_receipt(generation, &slot.cursors, Some(&scope), &revoked(&scope)),
+    };
+    let received = request();
+
+    let cursor = slot.cursors.snapshot(&scope).expect("cursor");
+    slot.cursors.delete(&scope);
+    slot.cursors.put(cursor);
+
+    crate::engine::supervisor::dispatch(
+        &slot,
+        received.into(),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(
+        slot.cursors.snapshot(&scope).is_some(),
+        "a refusal received before the restore disabled the restored cursor"
+    );
+
+    crate::engine::supervisor::dispatch(
+        &slot,
+        request().into(),
+        slot.deferred_schema_reset.completed(),
+    )
+    .await;
+    assert!(slot.cursors.snapshot(&scope).is_none());
+    engine.detach(&id).await.expect("detach");
+}
+
+/// A receipt stamp names a scope only when the request scope is the
+/// directive's target and has a registered cursor.
+#[test]
+fn a_receipt_stamp_names_only_a_registered_target() {
+    let generation = crate::types::AccountGeneration::for_test(3);
+    let cursors = crate::cursor::CursorRegistry::new();
+    let scope = folder("unregistered");
+    assert_eq!(
+        Stamp::at_receipt(generation, &cursors, Some(&scope), &revoked(&scope)),
+        Stamp::Incarnation(generation)
+    );
+    assert_eq!(
+        Stamp::at_receipt(
+            generation,
+            &cursors,
+            Some(&folder("other")),
+            &revoked(&scope)
+        ),
+        Stamp::Incarnation(generation)
+    );
+    assert_eq!(
+        Stamp::at_receipt(generation, &cursors, None, &revoked(&scope)),
+        Stamp::Incarnation(generation)
     );
 }
 

@@ -1749,8 +1749,13 @@ once per attempt; the existing limitation applies to every reassertion.
 
 The SEARCH check is not atomic with the following `EXPUNGE`. Another client
 can mark a message `\Deleted` in that interval, and IMAP has no command to
-restrict plain EXPUNGE to the checked UID set. Without UIDPLUS, the remaining
-race cannot be closed by this client.
+restrict plain EXPUNGE to the checked UID set. Keep best-effort permanent
+delete on servers without UIDPLUS because an Outlook user who permanently
+deletes a message expects it gone. A message another client marks during
+the interval can be removed by that expunge. Every acknowledged plain
+EXPUNGE wakes folder sync to pick up any such removal. A follow-up UID SEARCH
+reports surviving targets as concurrency conflicts and leaves the outcome
+uncertain if verification fails.
 - Keywords: `set_keyword` via UID STORE; convenience keywords `$flagged`/`$answered`/`$seen` map to `\Flagged`/`\Answered`/`\Seen`. `$forwarded` and `$MDNSent` stay IMAP keywords; `mdn_sent_keyword` is `Some("$MDNSent")`, so `mark_mdn_sent` flips `$MDNSent`.
 - Read state: `set_is_read` via `\Seen`.
 - Importance: `set_importance` maps onto the `$important` keyword (no native IMAP field). Two-valued/exclusive: `High` sets it, `Normal`/`Low` clear it (one STORE); the read side maps `$important` presence to `Message.importance`.
@@ -2588,7 +2593,11 @@ separate from the subscription version: a SELECT or NOTIFY refusal whose
 attempt read the assignment before a transition neither excludes nor reports
 `UnitFailed` (which would re-quarantine a freshly restored cursor), and only
 re-chooses; sibling exclusions survive. Each NOTIFY round is stamped when its
-list is built. A same-connection round whose list shrank to the selected
+list is built. A refusal naming several folders is validated once and yielded
+one at a time, and the engine may act on one before pulling the next, so each
+is rechecked before its yield (`still_excluded`): a folder withdrawn or
+restored since is not reported, and its own next poll reports a revocation
+that still holds. A same-connection round whose list shrank to the selected
 mailbox (the last other folder withdrawn or unsubscribed) sends `NOTIFY NONE`
 before the next IDLE, so the server stops pushing for the dropped folder. Account-wide directives and repairable scope failures end
 `Failed` without excluding. BYE and IDLE errors never exclude. Lanes take

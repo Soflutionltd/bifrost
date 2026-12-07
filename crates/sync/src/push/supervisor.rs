@@ -28,6 +28,9 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PushSupervisor {
     pub account_id: AccountId,
     pub current: Arc<ArcSwap<crate::types::Incarnation>>,
+    /// Read only to stamp a scoped directive with the cursor it found
+    /// registered on receipt ([`Stamp::at_receipt`]).
+    pub cursors: Arc<crate::cursor::CursorRegistry>,
     pub generation: watch::Receiver<crate::types::AccountGeneration>,
     pub topology: watch::Receiver<crate::engine::PushTopologyGeneration>,
     pub ingress: Arc<PushIngress>,
@@ -201,10 +204,14 @@ impl PushSupervisor {
             },
             RecoveryPlan::Engine(d) => {
                 let restart = matches!(d, EngineDirective::RestartAccount);
+                let scope = d.target_scope();
+                // Sampled on receipt: a refusal queued behind a re-establishment
+                // of its folder must not quarantine or reset the fresh cursor.
+                let stamp = Stamp::at_receipt(generation, &self.cursors, scope.as_ref(), &error);
                 pending.push_back(ReopenRequest::Recovery {
-                    scope: d.target_scope(),
+                    scope,
                     error,
-                    stamp: Stamp::Incarnation(generation),
+                    stamp,
                 });
                 LaneDisposition {
                     delay: Duration::ZERO,
