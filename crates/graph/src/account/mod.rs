@@ -548,14 +548,30 @@ impl AccountFactory for GraphAccountFactory {
                 )
             })?;
             // The object id names the primary mailbox in its throttle budget,
-            // so a hold survives a rename of the address; the address only
-            // resolves a shared route that spells it to the primary's
-            // concurrency limit. Both are set before the account (and its
+            // so a hold survives a rename of the address; the id, `mail` and
+            // UPN join the primary's alias set, which resolves a shared route
+            // spelling any of them to the primary's concurrency limit and
+            // never forgets a spelling. Observed before the account (and its
             // shared clients) is built, on every primary open; a derived
-            // mailbox client cannot write either shared slot.
-            client.set_primary_object_id(Some(profile.id.clone()));
+            // mailbox client's observation is ignored, and a different owner
+            // than an earlier open saw refuses the open.
+            client
+                .observe_primary(
+                    &profile.id,
+                    &[
+                        profile.mail.as_deref(),
+                        profile.user_principal_name.as_deref(),
+                    ],
+                )
+                .map_err(|e| {
+                    super::account::graph_error::into_account_error(
+                        e,
+                        super::account::graph_error::GraphErrorContext::graph(
+                            bifrost_types::AccountOperation::Discover,
+                        ),
+                    )
+                })?;
             let user_email = profile.mail.or(profile.user_principal_name);
-            client.set_primary_address(user_email.clone());
             let mut account = GraphAccount::new(
                 client.clone(),
                 push_config,

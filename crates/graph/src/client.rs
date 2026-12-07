@@ -115,7 +115,7 @@ pub(crate) enum Resource {
 /// grouping, the concurrency claim, the hold gate, per-item hold publication
 /// and per-item throttle attribution all name the same mailbox even if the
 /// primary's identity is learned while the envelope is in flight.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BatchOwner {
     pub(crate) budget: bifrost_types::ThrottleBudget,
     concurrency_key: bifrost_net::LimitKey,
@@ -134,6 +134,36 @@ pub struct GraphClient {
     tally: Option<ByteTally>,
 }
 
+/// The primary mailbox owner, learned from the profile on every unrouted
+/// `open` and shared by the whole client family.
+///
+/// `object_id` (profile `id`) names the primary's throttle budget: it
+/// survives an address change. `aliases` holds every `/users/{key}` spelling
+/// ever observed for that owner (its object id, `mail` and UPN, lowercased),
+/// and a shared route whose key is one of them claims the primary's
+/// concurrency limit rather than one of its own.
+///
+/// The alias set only grows. A token source serves one principal for its
+/// lifetime, so every identifier it was ever observed under names the same
+/// mailbox; a reopen that reads a renamed `mail` adds the new spelling and
+/// keeps the old one. Replacing the address instead (as this once did) moved
+/// a route spelling the old address off the primary semaphore while permits
+/// were held on it, so one mailbox could see more than its four concurrent
+/// requests. A route key can therefore move only once, from its own limit to
+/// the primary's, the first time an open observes it as a primary spelling.
+///
+/// Accepted residue, the cost of not resolving each route to an object id (a
+/// round trip per mailbox per open): an address later reassigned to another
+/// mailbox still claims this owner's limit, so that mailbox and a route to it
+/// by another spelling are paced on two semaphores; and the first-learn move
+/// can briefly overlap work already admitted on the route's own limit. Both
+/// cost pacing only: the URL alone decides where a request goes.
+#[derive(Clone, Default)]
+struct PrimaryIdentity {
+    object_id: Option<String>,
+    aliases: std::collections::BTreeSet<String>,
+}
+
 /// Both admission and throttle attribution are views of this same mailbox.
 struct MailboxIdentity {
     budget: bifrost_types::ThrottleBudget,
@@ -149,16 +179,9 @@ struct ClientInner {
     token_source: Arc<dyn TokenSource>,
     outlook_source: Option<bifrost_net::CoordinatedTokenSource>,
     mailbox_id: Option<String>,
-    /// The primary mailbox's address (profile `mail`, else UPN), learned at
-    /// `open`. Shared clients read the same slot to resolve a primary alias
-    /// to the primary's concurrency limit. Refreshed on every open. It names
-    /// no throttle budget: an address can change or be reassigned.
-    primary_address: Arc<RwLock<Option<String>>>,
-    /// The primary mailbox owner's directory object id (profile `id`),
-    /// learned at `open`: the primary's throttle budget. It survives an
-    /// address change, and a token source serves one principal for its
-    /// lifetime, so every reopen writes the same value.
-    primary_object_id: Arc<RwLock<Option<String>>>,
+    /// The primary mailbox owner as learned at `open`, shared with every
+    /// derived client. See `PrimaryIdentity`.
+    primary: Arc<RwLock<PrimaryIdentity>>,
     primary_account: Arc<RwLock<Option<String>>>,
     /// Shared with every client derived from this one
     /// (`for_shared_mailbox`, `with_outlook_base`), like `AccountNet`. These derivatives
@@ -351,8 +374,7 @@ impl GraphClient {
                 token_source: source,
                 outlook_source: None,
                 mailbox_id: None,
-                primary_address: Arc::new(RwLock::new(None)),
-                primary_object_id: Arc::new(RwLock::new(None)),
+                primary: Arc::new(RwLock::new(PrimaryIdentity::default())),
                 primary_account: Arc::new(RwLock::new(None)),
                 #[cfg(test)]
                 scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
@@ -386,8 +408,7 @@ impl GraphClient {
                 token_source,
                 outlook_source: None,
                 mailbox_id: None,
-                primary_address: Arc::new(RwLock::new(None)),
-                primary_object_id: Arc::new(RwLock::new(None)),
+                primary: Arc::new(RwLock::new(PrimaryIdentity::default())),
                 primary_account: Arc::new(RwLock::new(Some(net.account().0.clone()))),
                 #[cfg(test)]
                 scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
@@ -599,8 +620,7 @@ impl GraphClient {
                 token_source: Arc::clone(&self.inner.token_source),
                 outlook_source: self.inner.outlook_source.clone(),
                 mailbox_id: self.inner.mailbox_id.clone(),
-                primary_address: Arc::clone(&self.inner.primary_address),
-                primary_object_id: Arc::clone(&self.inner.primary_object_id),
+                primary: Arc::clone(&self.inner.primary),
                 primary_account: Arc::clone(&self.inner.primary_account),
                 #[cfg(test)]
                 scripted: Arc::clone(&self.inner.scripted),
@@ -631,35 +651,90 @@ impl GraphClient {
         }
     }
 
-    fn primary_address(&self) -> Option<String> {
+    fn primary_snapshot(&self) -> PrimaryIdentity {
         self.inner
-            .primary_address
+            .primary
             .read()
-            .ok()
-            .and_then(|slot| slot.clone())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    /// Record the primary mailbox's address, learned from the profile at
-    /// `open`, so a shared route naming it claims the primary's concurrency
-    /// limit. Derived mailbox clients may read this slot but cannot overwrite it.
+    /// Record the primary mailbox owner observed by an unrouted `open`: its
+    /// object id (profile `id`) and the addresses it answers to (`mail`,
+    /// UPN). A derived mailbox client's profile names another mailbox, so
+    /// its observation is ignored.
+    ///
+    /// A later open that reads a different object id is refused with a
+    /// configuration error before anything is published: the token source
+    /// changed principal under a client family whose open handles were
+    /// prepared for the old one, which the `TokenSource` contract excludes.
+    /// A user who signs in as someone else gets a new account built on a
+    /// source bound to them, not this one silently repointed.
+    pub(crate) fn observe_primary(
+        &self,
+        object_id: &str,
+        addresses: &[Option<&str>],
+    ) -> Result<(), GraphError> {
+        if self.inner.mailbox_id.is_some() {
+            return Ok(());
+        }
+        let object_id = object_id.to_ascii_lowercase();
+        let mut primary = self
+            .inner
+            .primary
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(known) = primary.object_id.as_deref()
+            && known != object_id
+        {
+            return Err(GraphError::Configuration {
+                message: "the token source now signs in a different mailbox owner than the \
+                          one this account was opened for"
+                    .to_owned(),
+            });
+        }
+        primary.aliases.insert(object_id.clone());
+        for address in addresses.iter().flatten() {
+            primary.aliases.insert(address.to_ascii_lowercase());
+        }
+        primary.object_id = Some(object_id);
+        Ok(())
+    }
+
+    /// Refuse a bearer subject other than the owner an earlier unrouted open
+    /// recorded; records nothing. Used by routed opens, whose profile read
+    /// names the shared mailbox rather than who authenticates.
+    pub(crate) fn confirm_primary_owner(&self, object_id: &str) -> Result<(), GraphError> {
+        let primary = self
+            .inner
+            .primary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match primary.object_id.as_deref() {
+            Some(known) if known != object_id.to_ascii_lowercase() => {
+                Err(GraphError::Configuration {
+                    message: "the token source now signs in a different mailbox owner than \
+                              the one this account was opened for"
+                        .to_owned(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Test seam: add one primary spelling without a profile observation.
+    #[cfg(test)]
     pub(crate) fn set_primary_address(&self, address: Option<String>) {
         if self.inner.mailbox_id.is_some() {
             return;
         }
-        if let Ok(mut slot) = self.inner.primary_address.write() {
-            *slot = address;
-        }
-    }
-
-    /// Record the primary mailbox owner's object id (profile `id`), learned
-    /// at `open`, so the primary client's throttle budget names that mailbox.
-    /// Derived mailbox clients cannot overwrite it.
-    pub(crate) fn set_primary_object_id(&self, object_id: Option<String>) {
-        if self.inner.mailbox_id.is_some() {
-            return;
-        }
-        if let Ok(mut slot) = self.inner.primary_object_id.write() {
-            *slot = object_id;
+        let mut primary = self
+            .inner
+            .primary
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(address) = address {
+            primary.aliases.insert(address.to_ascii_lowercase());
         }
     }
 
@@ -710,6 +785,12 @@ impl GraphClient {
     // which mints only here. Keep this ownership with the registry identity:
     // an Outlook user expects a shared mailbox refusal to hold that mailbox.
     fn mailbox_identity(&self) -> MailboxIdentity {
+        self.mailbox_identity_in(&self.primary_snapshot())
+    }
+
+    /// The identity against one snapshot of the primary, so callers that
+    /// derive several identities (a `$batch` partition) see one primary.
+    fn mailbox_identity_in(&self, primary_identity: &PrimaryIdentity) -> MailboxIdentity {
         // Retagging changes transport accounting, not mailbox identity. Both
         // admission and throttle fallback retain the first attached account.
         let primary = self
@@ -723,25 +804,18 @@ impl GraphClient {
             // unaddressed client on this origin would share.
             .or_else(|| self.account_net().map(|net| net.account().0.clone()))
             .unwrap_or_default();
-        let address = self
-            .primary_address()
-            .map(|address| address.to_ascii_lowercase());
         let owner = self.inner.mailbox_id.as_ref();
         let budget_owner = match owner {
             Some(id) => format!("mailbox:{id}"),
-            None => self
-                .inner
-                .primary_object_id
-                .read()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .map_or_else(
-                    || format!("account:{primary}"),
-                    |id| format!("object:{}", id.to_ascii_lowercase()),
-                ),
+            None => primary_identity
+                .object_id
+                .as_ref()
+                .map_or_else(|| format!("account:{primary}"), |id| format!("object:{id}")),
         };
+        // Shared ids are lowercased at `for_shared_mailbox`, aliases at
+        // `observe_primary`.
         let concurrency_owner = match owner {
-            Some(id) if Some(id) != address.as_ref() => format!("mailbox:{id}"),
+            Some(id) if !primary_identity.aliases.contains(id) => format!("mailbox:{id}"),
             _ => format!("primary|{primary}"),
         };
         // Origin only: v1.0 and beta share one provider mailbox budget.
@@ -792,11 +866,33 @@ impl GraphClient {
     }
 
     /// Freeze this client's mailbox identity for a `$batch` partition.
-    pub(crate) fn batch_owner(&self) -> BatchOwner {
+    fn batch_owner(&self) -> BatchOwner {
+        self.batch_owner_in(&self.primary_snapshot())
+    }
+
+    /// Freeze the `$batch` owners of a whole chunk against one snapshot of
+    /// the primary, so an `open` landing while the chunk is partitioned
+    /// cannot give two legs of one route different concurrency keys. A leg
+    /// from another client family (none today) reads its own primary.
+    pub(crate) fn batch_owners(&self, owners: &[GraphClient]) -> Vec<BatchOwner> {
+        let snapshot = self.primary_snapshot();
+        owners
+            .iter()
+            .map(|owner| {
+                if Arc::ptr_eq(&owner.inner.primary, &self.inner.primary) {
+                    owner.batch_owner_in(&snapshot)
+                } else {
+                    owner.batch_owner()
+                }
+            })
+            .collect()
+    }
+
+    fn batch_owner_in(&self, primary_identity: &PrimaryIdentity) -> BatchOwner {
         if let Ok(net) = self.attached_net() {
             self.fix_primary_account(&net.account().0);
         }
-        let identity = self.mailbox_identity();
+        let identity = self.mailbox_identity_in(primary_identity);
         BatchOwner {
             budget: identity.budget,
             concurrency_key: identity.concurrency_key,
@@ -874,8 +970,7 @@ impl GraphClient {
                 token_source: Arc::clone(&self.inner.token_source),
                 outlook_source: self.inner.outlook_source.clone(),
                 mailbox_id: Some(mailbox_id.into().to_ascii_lowercase()),
-                primary_address: Arc::clone(&self.inner.primary_address),
-                primary_object_id: Arc::clone(&self.inner.primary_object_id),
+                primary: Arc::clone(&self.inner.primary),
                 primary_account: Arc::clone(&self.inner.primary_account),
                 #[cfg(test)]
                 scripted: Arc::clone(&self.inner.scripted),

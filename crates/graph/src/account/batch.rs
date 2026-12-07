@@ -142,12 +142,12 @@ pub(crate) fn submit<'a>(
         "batch leg ids are their positions",
     );
     let mut groups: Vec<(crate::client::BatchOwner, Vec<usize>)> = Vec::new();
-    for (index, owner) in owners.iter().enumerate() {
-        let owner = owner.batch_owner();
-        match groups
-            .iter_mut()
-            .find(|(existing, _)| existing.budget == owner.budget)
-        {
+    // Grouped by the whole frozen owner, budget and concurrency key alike:
+    // grouping by budget alone kept the first leg's key for every leg, so a
+    // leg whose key differed claimed a limit that was not its own. Two
+    // partitions with one budget still gate on and publish to one hold.
+    for (index, owner) in client.batch_owners(owners).into_iter().enumerate() {
+        match groups.iter_mut().find(|(existing, _)| *existing == owner) {
             Some((_, legs)) => legs.push(index),
             None => groups.push((owner, vec![index])),
         }

@@ -4029,11 +4029,18 @@ the engine then records ALONE.
 
 - **Identity.** `GraphClient::mailbox_budget` is the API origin plus the mailbox
   the client routes to. The primary (`/me`) is `object:{id}`, its owner's
-  directory object id from the profile (set by `set_primary_object_id` on every
+  directory object id from the profile (recorded by `observe_primary` on every
   primary/default-mailbox `open`), so a hold survives a rename of the primary
   address and a reassigned address never holds it: a user whose address changes
   expects their own mailbox's throttle to keep pacing them. A token source
-  serves one principal for its lifetime, so every reopen writes the same id.
+  serves one principal for its lifetime, so every reopen reads the same id.
+  Once an unrouted open has recorded the id, a reopen that reads a different
+  one (the unrouted profile, or a routed open's
+  `/me` bearer read in `page_owner`) is refused with a configuration error
+  before the primary identity changes, since the family's open handles were
+  prepared for the old owner. The transport attachment `open` installs before
+  its profile read stays replaced, as after any open that fails there. A user who signs in as someone else gets a new account
+  on a source bound to them.
   Before the profile is read the primary uses the engine account id, which
   never shares. A shared-mailbox client is `mailbox:{key}`, its lowercased
   `/users/{key}` routing key, and never the primary's identity, even when the
@@ -4041,7 +4048,7 @@ the engine then records ALONE.
   while the route is fixed, and a route's budget must not move under a hold it
   published. So `/me` and a route spelling the primary address are two budgets
   (and two `$batch` envelopes), although they claim one concurrency limit.
-  Opening a derived mailbox client cannot overwrite either primary slot. The
+  Opening a derived mailbox client records nothing about the primary. The
   routing key is an approximation, stated at the method: a mailbox reached
   through two address forms gets two budgets, and a key reassigned while a
   deadline is pending can hold the wrong mailbox; resolving each route's object
@@ -4082,28 +4089,41 @@ the engine then records ALONE.
   an injected account or first attachment:
   `LimitKey::namespaced("graph.outlook", &[ORIGIN, "primary|ACCOUNT_ID"])`.
   Component lengths are encoded, so delimiter characters in an account id
-  cannot change the key boundaries. Learning the primary address
-  never changes it. Shared clients read the primary's shared address slot:
-  a case-insensitive match resolves to the primary key, otherwise the key is
+  cannot change the key boundaries. Learning the primary's identity
+  never changes it. Shared clients read the primary's alias set, every
+  spelling an open has observed for the owner (object id, `mail` and UPN,
+  lowercased): a route key in the set resolves to the primary key, otherwise
+  the key is
   `LimitKey::namespaced("graph.outlook", &[ORIGIN, "mailbox:LOWERCASED_ID"])`.
-  ORIGIN excludes the API path,
+  The set only grows, so a reopen that reads a renamed `mail` keeps the old
+  spelling on the primary limit: replacing it would move a route off the
+  primary semaphore while permits were held there, letting one mailbox see
+  more than four requests. A route key moves at most once, from its own limit
+  to the primary's, when an open first observes it as a primary spelling;
+  work already admitted on its own limit can overlap that move. An address
+  later reassigned to another mailbox still claims the primary's limit, so
+  that mailbox can be paced on two semaphores. Both residues cost pacing, not
+  routing, and closing them needs each route resolved to an object id, which
+  was declined. ORIGIN excludes the API path,
   so v1.0 and beta share a budget. These concurrency keys are separate from
   throttle budget strings. One `MailboxIdentity` derives both views from the
-  canonical owner, primary object id, primary address and fixed account. Both use the first attached account identity for
+  canonical owner, primary object id, primary alias set and fixed account. Both use the first attached account identity for
   the primary fallback, including injected `AccountNet` clients after retagging;
   retagging changes transport accounting without splitting mailbox identity.
 - **Batch admission.** Each subrequest carries its owning client, resolved
   from the same object routing as its URL (`MailboxRouter::batch_owners`).
-  `batch::submit` freezes each owner's identity once (`batch_owner`: throttle
-  budget and concurrency key) and partitions the chunk by budget, so every
+  `batch::submit` freezes every owner's identity once against one snapshot of
+  the primary (`GraphClient::batch_owners`: throttle budget and concurrency
+  key) and partitions the chunk by that whole owner, so every
   `$batch` envelope addresses one mailbox (`Resource::Batch { owner, legs }`;
   a mixed envelope is unrepresentable). Legs keep their submitted numeric ids,
   so correlation is unchanged; each partition's answers are filtered to its
   own legs (first answer wins) before they are merged or publish a hold.
   Each envelope claims `min(legs, MAILBOX_CONCURRENCY)` (4) on its mailbox.
   Three primary plus two shared subrequests go out as two envelopes claiming
-  3 and 2; six for one mailbox claim 4. Aliases of one mailbox share a budget
-  and so one envelope. Partitions run concurrently and are yielded as each
+  3 and 2; six for one mailbox claim 4. Legs routed by one key share an
+  envelope; `/me` and a route spelling a primary alias are two budgets and so
+  two envelopes, both claiming on the primary's limit. Partitions run concurrently and are yielded as each
   completes, never short-circuited (`submit`); the mutation stream releases
   each partition's verdicts before awaiting the next, the other front ends
   collect them (`submit_all`). Legs carry no `dependsOn`, so the split
@@ -4173,10 +4193,11 @@ the engine then records ALONE.
   EWS and Autodiscover are ungated. EWS throttling is per calling user under
   its own policy, and streaming notifications have a separate subscription
   budget; the REST per-mailbox 4 does not apply.
-- **Concurrency residuals.** SMTP address and directory object id spellings
-  of one mailbox give two keys. A shared client created before the primary
-  address is known keeps its mailbox key for requests already admitted;
-  later requests can resolve to the primary key. The app id is behind an
+- **Concurrency residuals.** For a mailbox other than the primary, SMTP
+  address and directory object id spellings give two keys; the primary's
+  observed spellings all resolve to its one key. A route created before its
+  key is known as a primary alias keeps its mailbox key for requests already
+  admitted; later requests resolve to the primary key. The app id is behind an
   opaque `TokenSource`, so primary identity is per Net and engine account,
   not per app. No attempt is made to infer these identities from the token.
 - **Stamp, `$batch` items.** `mutation_item_outcome`,

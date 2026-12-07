@@ -34,6 +34,10 @@ impl GraphClient {
         }
         let subject = if self.is_shared_mailbox() {
             let me: Me = self.get_json(Resource::Unmetered, "/me?$select=id").await?;
+            // The routed profile names the shared mailbox, so this is the
+            // one read of who the bearer is: a different owner than the
+            // family's earlier open refuses here as it would unrouted.
+            self.confirm_primary_owner(&me.id)?;
             me.id
         } else {
             route_object_id.to_string()

@@ -405,9 +405,11 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
         AccountOperation::DraftSend,
         account.draft_send(DraftHandle("d1".to_string()), None, None, None)
     );
-    // `scheduled_send` gates two primitives outright (it also gates
-    // `SendRequest::scheduled`, which is a request-field rejection this file
-    // does not model).
+    // `scheduled_send` gates only `SendRequest::scheduled`, a request-field
+    // rejection this file does not model. Cancel and reschedule map to no
+    // flag; Graph implements both against its deferred Outbox message and
+    // reports `scheduled_send` true, so these two rows assert nothing here
+    // and keep the mirror's shape in step with the other providers.
     refuses!(
         caps,
         scheduled_send,

@@ -422,8 +422,9 @@ fn routed_error_context_leaves_throttle_decisions_to_classification() {
 async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
     use reqwest::StatusCode;
     let primary = GraphClient::new("token");
-    primary.set_primary_address(Some("Me@Contoso.com".into()));
-    primary.set_primary_object_id(Some("ME-OID".into()));
+    primary
+        .observe_primary("ME-OID", &[Some("Me@Contoso.com")])
+        .expect("first observation");
     let shared = primary.for_shared_mailbox("Shared@Contoso.com");
     let throttle =
         || {
@@ -650,8 +651,9 @@ async fn directory_queries_bypass_a_saturated_mailbox_without_throttle_tags() {
 async fn opening_a_derived_factory_preserves_primary_identity() {
     use bifrost_types::AccountFactory;
     let primary = GraphClient::new("token");
-    primary.set_primary_address(Some("a@contoso.com".into()));
-    primary.set_primary_object_id(Some("a-id".into()));
+    primary
+        .observe_primary("a-id", &[Some("a@contoso.com")])
+        .expect("first observation");
     primary.script_rest([
         ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
@@ -720,6 +722,10 @@ async fn a_primary_rename_keeps_every_route_on_its_budget() {
         "{route_budget:?}"
     );
 
+    let net = primary.attached_net().expect("net");
+    let primary_key = primary.concurrency_key(&net);
+    assert_eq!(route.concurrency_key(&net), primary_key);
+
     primary.script_rest([profile("new@contoso.com"), empty_page()]);
     let _second = factory
         .open(AccountId("primary".into()))
@@ -727,6 +733,67 @@ async fn a_primary_rename_keeps_every_route_on_its_budget() {
         .expect("reopen after rename");
     assert_eq!(primary.mailbox_budget(), budget);
     assert_eq!(route.mailbox_budget(), route_budget);
+    // The old spelling stays a primary alias, so a route naming it keeps
+    // claiming the primary's four permits; the new spelling joins it.
+    assert_eq!(route.concurrency_key(&net), primary_key);
+    let renamed = primary.for_shared_mailbox("NEW@contoso.com");
+    assert_eq!(renamed.concurrency_key(&net), primary_key);
+    let by_id = primary.for_shared_mailbox("owner-oid");
+    assert_eq!(by_id.concurrency_key(&net), primary_key);
+}
+
+/// A token source serves one principal for its lifetime. An open that reads
+/// another owner refuses before publishing anything, so the family keeps
+/// the identity its open handles were prepared for.
+#[tokio::test]
+async fn a_reopen_that_reads_another_owner_is_refused() {
+    use bifrost_types::AccountFactory;
+    let primary = GraphClient::new("token");
+    let factory = crate::account::GraphAccountFactory::new(primary.clone());
+    primary.script_rest([
+        ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"id": "alice-oid", "mail": "alice@contoso.com"}),
+        ),
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []})),
+    ]);
+    let _first = factory
+        .open(AccountId("primary".into()))
+        .await
+        .expect("first open");
+    let budget = primary.mailbox_budget();
+    primary.script_rest([ScriptedRestResponse::json(
+        reqwest::StatusCode::OK,
+        serde_json::json!({"id": "bob-oid", "mail": "bob@contoso.com"}),
+    )]);
+    assert!(
+        factory.open(AccountId("primary".into())).await.is_err(),
+        "a different owner must refuse the open"
+    );
+    assert_eq!(primary.mailbox_budget(), budget);
+    let net = primary.attached_net().expect("net");
+    let bob = primary.for_shared_mailbox("bob@contoso.com");
+    assert_ne!(bob.concurrency_key(&net), primary.concurrency_key(&net));
+
+    // A routed open reads the bearer from `/me`, and refuses the same way.
+    let shared = primary.for_shared_mailbox("team@contoso.com");
+    primary.script_rest([
+        ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"id": "team-oid", "mail": "team@contoso.com"}),
+        ),
+        ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"id": "bob-oid"}),
+        ),
+    ]);
+    assert!(
+        crate::account::GraphAccountFactory::new(shared)
+            .open(AccountId("primary".into()))
+            .await
+            .is_err(),
+        "a routed open whose bearer is another owner must refuse"
+    );
 }
 
 #[tokio::test]
