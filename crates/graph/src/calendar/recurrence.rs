@@ -27,7 +27,7 @@ pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
         "absoluteMonthly" => {
             parts.push("FREQ=MONTHLY".to_string());
             if let Some(day) = pattern.day_of_month {
-                parts.push(format!("BYMONTHDAY={day}"));
+                push_absolute_day(day, 28, &mut parts);
             }
         }
         "relativeMonthly" => {
@@ -40,7 +40,12 @@ pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
                 parts.push(format!("BYMONTH={month}"));
             }
             if let Some(day) = pattern.day_of_month {
-                parts.push(format!("BYMONTHDAY={day}"));
+                // BYSETPOS picks from the whole year's set, so the clamp form
+                // is exact only with the one month Graph always names.
+                match pattern.month.and_then(shortest_month) {
+                    Some(shortest) => push_absolute_day(day, shortest, &mut parts),
+                    None => parts.push(format!("BYMONTHDAY={day}")),
+                }
             }
         }
         "relativeYearly" => {
@@ -79,6 +84,36 @@ pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
         }
     }
     Some(parts.join(";"))
+}
+
+/// The fewest days `month` (1 to 12) has in any year.
+fn shortest_month(month: u32) -> Option<u32> {
+    match month {
+        2 => Some(28),
+        4 | 6 | 9 | 11 => Some(30),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        _ => None,
+    }
+}
+
+/// The RFC 5545 spelling of Graph's absolute `dayOfMonth`.
+///
+/// Exchange places an absolute day a month lacks on that month's last day
+/// (the 31st every month falls on February 28th or 29th), where RFC 5545
+/// skips a date the month does not have. A day some month in the series may
+/// lack is therefore written `BYMONTHDAY=28,..,day;BYSETPOS=-1`, the latest of
+/// those dates the month has, which is `min(day, last day)` in every month:
+/// Exchange's placement exactly, so an exception in a short month has the
+/// slot it replaces. `graph_recurrence_rule` reads the same shape back as the
+/// plain day. A day every month has stays a plain `BYMONTHDAY`.
+fn push_absolute_day(day: u32, shortest: u32, parts: &mut Vec<String>) {
+    if day > shortest && (29..=31).contains(&day) {
+        let days = (28..=day).map(|d| d.to_string()).collect::<Vec<_>>();
+        parts.push(format!("BYMONTHDAY={}", days.join(",")));
+        parts.push("BYSETPOS=-1".to_string());
+    } else {
+        parts.push(format!("BYMONTHDAY={day}"));
+    }
 }
 
 pub(crate) fn push_relative_rule_parts(pattern: &GraphRecurrencePattern, parts: &mut Vec<String>) {
@@ -170,6 +205,10 @@ pub(crate) struct GraphRecurrenceRule {
     pub(crate) first_day_of_week: &'static str,
     pub(crate) count: Option<u32>,
     pub(crate) until: Option<RRuleUntil>,
+    /// The absolute day came in the month-end clamp form
+    /// (`BYMONTHDAY=28,..,N;BYSETPOS=-1`), which means Graph's placement on a
+    /// short month's last day, so `check_absolute_series` does not apply.
+    pub(crate) month_end: bool,
 }
 
 /// What a rule is anchored on: the series' local start date, the zone a UTC
@@ -411,8 +450,20 @@ pub(crate) fn rrule_echoes(requested: &str, stored: &GraphRecurrence) -> bool {
                     days.dedup();
                     days.join(",")
                 }
+                // Numeric lists as sets of values: the month-end clamp form
+                // `BYMONTHDAY=28,29,30;BYSETPOS=-1` echoes in any order.
                 "INTERVAL" | "COUNT" | "BYMONTH" | "BYMONTHDAY" | "BYSETPOS" => {
-                    value.parse::<i64>().ok()?.to_string()
+                    let mut numbers = value
+                        .split(',')
+                        .map(|n| n.trim().parse::<i64>().ok())
+                        .collect::<Option<Vec<_>>>()?;
+                    numbers.sort_unstable();
+                    numbers.dedup();
+                    numbers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
                 }
                 _ => value,
             };
@@ -842,7 +893,7 @@ impl GraphRecurrenceRule {
                 )));
             }
         }
-        if let Some((first_month, step, day)) = absolute {
+        if let Some((first_month, step, day)) = absolute.filter(|_| !self.month_end) {
             check_absolute_series(start, first_month, step, day, self.count, until)?;
         }
         let range_kind = if self.count.is_some() {
@@ -928,13 +979,21 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
     let count = parsed.count();
     let until = parsed.until().map(project_until).transpose()?;
     let month = rrule_single_number(&parsed, "BYMONTH")?;
-    let day_of_month = rrule_single_number(&parsed, "BYMONTHDAY")?;
+    let month_end = month_end_day(&parsed);
+    let day_of_month = match month_end {
+        Some(day) => Some(day),
+        None => rrule_single_number(&parsed, "BYMONTHDAY")?,
+    };
     if day_of_month.is_some_and(|day| day < 0) {
         return Err(unexpressible(
             "Graph recurrence cannot count BYMONTHDAY from the end of the month",
         ));
     }
-    let set_pos = rrule_single_number(&parsed, "BYSETPOS")?;
+    // The clamp form's BYSETPOS is part of the absolute day, not an index.
+    let set_pos = match month_end {
+        Some(_) => None,
+        None => rrule_single_number(&parsed, "BYSETPOS")?,
+    };
     let index = set_pos
         .map(|position| {
             rrule_setpos_to_graph(position).ok_or_else(|| {
@@ -1085,6 +1144,7 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
         first_day_of_week,
         count,
         until,
+        month_end: month_end.is_some(),
     })
 }
 
@@ -1131,6 +1191,25 @@ pub(crate) fn relative_days(
              with BYSETPOS",
         )),
     }
+}
+
+/// The absolute day N of the month-end clamp form `rrule_from_graph` writes,
+/// `BYMONTHDAY=28,..,N;BYSETPOS=-1` with N from 29 to 31 and no BYDAY: the
+/// latest of those dates each month has, which is Graph's absolute day N.
+/// Any other list stays refused by `rrule_single_number`.
+fn month_end_day(parsed: &bifrost_types::calendar::RecurrenceRule) -> Option<i32> {
+    if parsed.value("BYDAY").is_some() || parsed.value("BYSETPOS")?.trim() != "-1" {
+        return None;
+    }
+    let mut days = parsed
+        .value("BYMONTHDAY")?
+        .split(',')
+        .map(|day| day.trim().parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    days.sort_unstable();
+    days.dedup();
+    let last = *days.last()?;
+    ((29..=31).contains(&last) && days.iter().copied().eq(28..=last)).then_some(last)
 }
 
 /// These numeric lists were validated by the shared grammar. Graph can
@@ -1258,6 +1337,104 @@ mod tests {
 
     fn utc(value: &str) -> RRuleUntil {
         RRuleUntil::Utc(value.parse().expect("test datetime"))
+    }
+
+    fn absolute(kind: &str, month: Option<u32>, day: u32) -> GraphRecurrence {
+        let mut pattern = pattern(kind);
+        pattern.month = month;
+        pattern.day_of_month = Some(day);
+        GraphRecurrence {
+            pattern: Some(pattern),
+            range: None,
+        }
+    }
+
+    /// Exchange puts an absolute day a month lacks on its last day; the read
+    /// rule says so, rather than skipping the short month as RFC 5545 would
+    /// with a plain BYMONTHDAY.
+    #[test]
+    fn absolute_day_a_month_lacks_reads_as_the_month_end_clamp() {
+        for (recurrence, rule) in [
+            (
+                absolute("absoluteMonthly", None, 28),
+                "FREQ=MONTHLY;BYMONTHDAY=28",
+            ),
+            (
+                absolute("absoluteMonthly", None, 29),
+                "FREQ=MONTHLY;BYMONTHDAY=28,29;BYSETPOS=-1",
+            ),
+            (
+                absolute("absoluteMonthly", None, 31),
+                "FREQ=MONTHLY;BYMONTHDAY=28,29,30,31;BYSETPOS=-1",
+            ),
+            (
+                absolute("absoluteYearly", Some(2), 29),
+                "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28,29;BYSETPOS=-1",
+            ),
+            (
+                absolute("absoluteYearly", Some(4), 31),
+                "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=28,29,30,31;BYSETPOS=-1",
+            ),
+            (
+                absolute("absoluteYearly", Some(1), 31),
+                "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=31",
+            ),
+            (
+                absolute("absoluteYearly", Some(4), 30),
+                "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=30",
+            ),
+        ] {
+            assert_eq!(rrule_from_graph(&recurrence).as_deref(), Some(rule));
+        }
+    }
+
+    /// The clamp form reads back as Graph's plain day with no short-month
+    /// refusal, echoes in any order, and is never an echo of the plain day,
+    /// which RFC 5545 reads as a different series.
+    #[test]
+    fn month_end_clamp_round_trips_and_echoes() {
+        let written = graph_recurrence_from_rrule(
+            "FREQ=MONTHLY;BYMONTHDAY=28,29,30,31;BYSETPOS=-1",
+            "2026-01-31",
+        )
+        .expect("clamp form is Graph's day 31");
+        let pattern = written.pattern.as_ref().expect("pattern");
+        assert_eq!(pattern.kind.as_deref(), Some("absoluteMonthly"));
+        assert_eq!(pattern.day_of_month, Some(31));
+        assert_eq!(pattern.index, None);
+        let yearly = graph_recurrence_from_rrule(
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29,28;BYSETPOS=-1",
+            "2028-02-29",
+        )
+        .expect("clamp form is Graph's February 29th");
+        let pattern = yearly.pattern.as_ref().expect("pattern");
+        assert_eq!((pattern.month, pattern.day_of_month), (Some(2), Some(29)));
+        // The plain day still visits February and is still refused.
+        assert!(matches!(
+            graph_recurrence_from_rrule("FREQ=MONTHLY;BYMONTHDAY=31", "2026-01-31"),
+            Err(RecurrenceRefusal::Unsupported(_))
+        ));
+        // Not the clamp shape: still one value too many for Graph.
+        for rule in [
+            "FREQ=MONTHLY;BYMONTHDAY=29,30,31;BYSETPOS=-1",
+            "FREQ=MONTHLY;BYMONTHDAY=28,29,30,31;BYSETPOS=1",
+            "FREQ=MONTHLY;BYMONTHDAY=28,29,30,31",
+            "FREQ=YEARLY;BYMONTHDAY=28,29;BYSETPOS=-1",
+        ] {
+            assert!(
+                matches!(
+                    graph_recurrence_from_rrule(rule, "2026-01-31"),
+                    Err(RecurrenceRefusal::Unsupported(_))
+                ),
+                "{rule}"
+            );
+        }
+        let stored = absolute("absoluteMonthly", None, 31);
+        assert!(rrule_echoes(
+            "FREQ=MONTHLY;BYMONTHDAY=31,30,29,28;BYSETPOS=-1",
+            &stored
+        ));
+        assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=31", &stored));
     }
 
     /// A caller's start the pattern cannot select would be written with that

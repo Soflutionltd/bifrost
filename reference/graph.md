@@ -967,8 +967,17 @@ date-times with a resolvable IANA or Windows zone are accepted through the
 same `resolve_time_zone` helper used by the all-day projection. A still-capped indivisible
 window fails as `Internal(LimitExceeded)`. The same classification bounds the
 whole continuation to 10,000 FindItem requests and 100,000 seen instance ids.
-Those are explicit client limits, never a successful truncated result. Like
-other provider pages, this is a live view, not a snapshot across mutations.
+Those are explicit client limits, never a successful truncated result. The
+FindItem count bounds a runaway walk, not its cost: hydration GetItems are
+not counted, because they are linear in what is walked (each seen id is
+hydrated once, with at most one master lookup), and counting them would end a
+healthy small-page walk of a large calendar part way. Like other provider
+pages, this is a live view, not a snapshot across mutations; in particular an
+instance and its master are two reads, so a series edited between them can
+key one returned instance on a clock the series no longer has. That is
+accepted: the next read derives the key again, and the only detection on
+offer (an occurrence's `ChangeKey` matching its master's, documented by
+Microsoft for plain occurrences but not exceptions) is unverified live.
 
 `ews/calendar.rs` requests calendar properties valid for CalendarItem; no
 message-specific fields are sent. GetItem verifies the native identity,
@@ -1001,8 +1010,11 @@ leaves a saved cursor replayable, so a transient refusal never costs an
 instance its key. A master gone or denied, or one naming no resolvable zone or
 no readable all-day mode, delivers the instance keyless with
 `recurrence.incomplete` set: an Outlook user expects the meeting on the
-calendar even when its series link is lost, and nothing is guessed. A missing
-original start refuses parsing rather than inventing a different identity.
+calendar even when its series link is lost, and nothing is guessed. An
+instance whose `OriginalStart` is missing or unreadable is delivered the same
+way, keyless and `incomplete`, and its master is not read. Nor is the master
+of a row whose identity or kind check fails: that row fails on its own, and a
+lookup it cannot use never fails the read.
 Expanded instances do not carry a master RRULE. All-day UTC boundaries are
 converted into the supplied item zone before taking their dates; an unresolved
 all-day zone is refused rather than shifted silently.
@@ -1050,9 +1062,21 @@ Search hydrates through the same batched per-item funnel, applies the existing
 local text matcher to complete bodies and honors `include_cancelled`.
 Only matched, admitted events count toward the result limit. The opaque
 cursor binds folder, exact query and cancellation policy, and retains pending
-ids, next indexed offset and a cumulative 10,000-request budget. It consumes
+ids, next indexed offset and a cumulative 10,000-FindItem budget. It consumes
 failed and filtered rows while progressing to a strictly advancing server
-offset. A missing/stalled offset is `Protocol(ContractViolation)`, never
+offset. Search reads no recurring master (indexed FindItem lists singles and
+masters; an instance row that appears anyway is delivered keyless and
+`incomplete`), so each hydration chunk is one GetItem. Candidates are hydrated
+in whole 20-id chunks sized to the result slots still open, so a small limit
+does not cost one GetItem per candidate; matches past the limit go back to
+the front of the cursor's pending ids, in order, and are read again by the
+next call. One call issues at most 16 logical EWS requests (FindItem pages and
+GetItems, transport retries aside); once spent it returns what it has with a
+continuation, possibly an empty non-final page, and a fresh call always
+consumes at least one page or pending id. Masters' absolute day 29 to 31 is
+read through the shared Graph mapping as `BYMONTHDAY=28,..,N;BYSETPOS=-1`
+where a month may lack it, since Exchange moves such an occurrence to the
+month's last day; outbound accepts that form back as day N. A missing/stalled offset is `Protocol(ContractViolation)`, never
 exhaustion. REST and unscoped search behavior is unchanged.
 
 ### Public contact books (EWS)

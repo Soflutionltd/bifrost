@@ -13,8 +13,21 @@ const HYDRATE_CHUNK: usize = 20;
 const HYDRATE_CONCURRENCY: usize = 4;
 
 const CAP: u32 = 250;
-const MAX_REQUESTS: u32 = 10_000;
+/// Cumulative FindItem requests one range or search continuation may issue.
+/// It bounds a runaway walk (a split storm, an offset that keeps moving), not
+/// the walk's total cost: hydration is linear in what is walked, since a
+/// range hydrates each seen id once (at most `MAX_IDS`, two GetItems each)
+/// and a search hydrates each FindItem row once, in whole chunks under
+/// `SEARCH_CALL_REQUESTS`. Counting GetItems here would end a healthy
+/// small-page walk of a large calendar part way.
+const MAX_FIND_REQUESTS: u32 = 10_000;
 const MAX_IDS: usize = 100_000;
+/// Logical EWS requests (FindItem pages and hydration GetItems; transport
+/// retries not counted) one search call may issue before it returns what it
+/// has, possibly an empty non-final page, with a continuation. Without it a
+/// search whose candidates the local matcher rejects would walk the whole
+/// folder inside one call.
+const SEARCH_CALL_REQUESTS: usize = 16;
 
 pub(super) async fn calendars(account: &GraphAccount) -> Vec<Calendar> {
     let discovery = account.public_folders.snapshot().await;
@@ -212,7 +225,7 @@ pub(super) async fn range(
         let Some((a, b)) = pos.windows.pop() else {
             break;
         };
-        if pos.requests >= MAX_REQUESTS || pos.seen.len() > MAX_IDS {
+        if pos.requests >= MAX_FIND_REQUESTS || pos.seen.len() > MAX_IDS {
             return Err(limit(folder));
         }
         pos.requests += 1;
@@ -275,7 +288,7 @@ pub(super) async fn range(
         .ready
         .drain(..page_limit.min(pos.ready.len()))
         .collect::<Vec<_>>();
-    let (items, failed_ids) = hydrate(account, folder, &ready, op).await?;
+    let (items, failed_ids) = hydrate(account, folder, &ready, op, MasterLookup::Instances).await?;
     let next_cursor = if pos.windows.is_empty() && pos.ready.is_empty() {
         None
     } else {
@@ -324,7 +337,8 @@ pub(super) async fn get(
     if nodes.len() != 1 {
         return Err(map(malformed("GetItem must return exactly one item")));
     }
-    let basis = if is_instance(&nodes[0]) {
+    // Same race as `hydrate`: the master is a second read, not a snapshot.
+    let basis = if keyable_instance(&nodes[0], item) {
         let legs = client
             .get_recurring_masters(&[item.to_string()], &headers)
             .await
@@ -417,8 +431,7 @@ fn is_instance(node: &Node) -> bool {
 /// `original` (an instant) as the occurrence key on the series clock: the
 /// date there for an all-day series, the wall clock otherwise (`None` on the
 /// second pass of a fall-back hour, which has no key of its own).
-fn instance_key(original: &str, basis: &SeriesBasis) -> Option<OccurrenceKey> {
-    let at = original.parse::<jiff::Timestamp>().ok()?;
+fn instance_key(at: jiff::Timestamp, basis: &SeriesBasis) -> Option<OccurrenceKey> {
     if basis.all_day {
         Some(OccurrenceKey::Date(basis.zone.to_datetime(at).date()))
     } else {
@@ -454,13 +467,53 @@ fn materialize(
     })
 }
 
+/// Whether hydration reads the recurring master of each instance row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MasterLookup {
+    /// The range door: CalendarView expands occurrences and exceptions, and
+    /// each is keyed on its master's clock.
+    Instances,
+    /// The search door: indexed FindItem lists stored singles and recurring
+    /// masters only, so no master is read. An instance row that turns up
+    /// anyway is delivered keyless and `incomplete`, and every chunk costs
+    /// exactly one GetItem, which the per-call search allowance relies on.
+    Never,
+}
+
+/// A row whose master is worth reading: the requested calendar item, an
+/// occurrence or exception, with an `OriginalStart` instant to key. Anything
+/// else is decided by its own row (an identity or kind failure is that row's
+/// failure, a missing or unreadable original start is a keyless instance), so
+/// a throttled lookup the row cannot use never fails the read.
+fn keyable_instance(node: &Node, id: &str) -> bool {
+    node.child("ItemId").and_then(|n| n.id.as_deref()) == Some(id)
+        && is_calendar(node)
+        && is_instance(node)
+        && original_start(node).is_some()
+}
+
+/// The instance's `OriginalStart` instant, when present and readable.
+fn original_start(node: &Node) -> Option<jiff::Timestamp> {
+    node.value("OriginalStart")?.parse().ok()
+}
+
 /// Request failures leave the caller's saved cursor replayable. A response
 /// message belongs to one id, so its failure is consumed along with that id.
+///
+/// The master is read with a second GetItem after the instance, and EWS has
+/// no snapshot across two items: a series edited between the two reads can
+/// key one returned instance on a clock the series no longer has (or no
+/// longer had). This is accepted. The view is live and stateless, so the
+/// next read derives the key again, and the only detection on offer (an
+/// occurrence's `ChangeKey` matching its master's, which Microsoft documents
+/// for plain occurrences but not exceptions) is unverified against a live
+/// server; a retry built on it would, if wrong, cost every instance its key.
 async fn hydrate(
     account: &GraphAccount,
     folder: &str,
     ids: &[String],
     op: AccountOperation,
+    lookup: MasterLookup,
 ) -> Result<(Vec<CalendarEvent>, Vec<String>), AccountError> {
     let headers = routing(account, folder, op).await?;
     let client = super::super::public_folder::ews_client(account)
@@ -481,7 +534,10 @@ async fn hydrate(
                 let instances = chunk
                     .iter()
                     .zip(&rows)
-                    .filter(|(_, row)| row.as_ref().is_ok_and(is_instance))
+                    .filter(|(id, row)| {
+                        lookup == MasterLookup::Instances
+                            && row.as_ref().is_ok_and(|node| keyable_instance(node, id))
+                    })
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 let mut bases = std::collections::HashMap::new();
@@ -589,12 +645,17 @@ pub(super) async fn search(
     let needle = request.query.to_ascii_lowercase();
     let mut items = Vec::new();
     let mut failed_ids = Vec::new();
-    loop {
+    // Checked before an offset is taken or a ready id drained, so yielding
+    // never drops work the cursor still owes; a fresh call always has budget
+    // for one request, so every non-final call consumes a FindItem page or at
+    // least one ready row.
+    let mut spent = 0usize;
+    while items.len() < limit && spent < SEARCH_CALL_REQUESTS {
         if pos.ready.is_empty() {
             let Some(offset) = pos.next_offset.take() else {
                 break;
             };
-            if pos.requests >= MAX_REQUESTS {
+            if pos.requests >= MAX_FIND_REQUESTS {
                 return Err(graph_error::into_account_error(
                     crate::error::GraphError::LimitExceeded {
                         message: "public event search page budget exceeded".into(),
@@ -603,6 +664,7 @@ pub(super) async fn search(
                 ));
             }
             pos.requests += 1;
+            spent += 1;
             pos.offset = offset;
             let xml = client
                 .execute(
@@ -633,18 +695,39 @@ pub(super) async fn search(
                     .ok_or_else(|| map(malformed("search item has no id")))?;
                 pos.ready.push(id);
             }
+            // The allowance is checked again before hydrating.
+            continue;
         }
-        let count = (limit - items.len()).min(pos.ready.len());
+        // Whole chunks sized to the slots still open: a small limit still
+        // reads twenty candidates per GetItem when matches are sparse, and a
+        // dense search re-reads at most one chunk's overflow.
+        let chunks = (limit - items.len())
+            .div_ceil(HYDRATE_CHUNK)
+            .min(HYDRATE_CONCURRENCY)
+            .min(SEARCH_CALL_REQUESTS - spent);
+        let count = (chunks * HYDRATE_CHUNK).min(pos.ready.len());
         let ids = pos.ready.drain(..count).collect::<Vec<_>>();
-        let (hydrated, failures) = hydrate(account, folder, &ids, op).await?;
+        spent += count.div_ceil(HYDRATE_CHUNK);
+        let (hydrated, failures) = hydrate(account, folder, &ids, op, MasterLookup::Never).await?;
         failed_ids.extend(failures);
-        items.extend(hydrated.into_iter().filter(|event| {
-            (request.include_cancelled || event.status != EventStatus::Cancelled)
-                && event_matches(event, &needle)
-        }));
-        if items.len() >= limit {
-            break;
+        // Matches past the limit go back to the front of the ready list in
+        // their order, to be read again next call: never lost, never doubled.
+        // Hydration keeps successful rows in request order and verifies each
+        // one's id, so the overflow is exactly those ids.
+        let mut overflow = Vec::new();
+        for event in hydrated {
+            if !((request.include_cancelled || event.status != EventStatus::Cancelled)
+                && event_matches(&event, &needle))
+            {
+                continue;
+            }
+            if items.len() < limit {
+                items.push(event);
+            } else {
+                overflow.push(event.native_id);
+            }
         }
+        pos.ready.splice(0..0, overflow);
     }
     let next_cursor = if pos.ready.is_empty() && pos.next_offset.is_none() {
         None
@@ -849,15 +932,18 @@ fn project(
     // `OriginalStart` is an instant; the shared key is on the series clock
     // (`SeriesBasis`), never the row's own `StartTimeZone`, which an exception
     // moved to another zone carries instead of the series'.
+    // An instance with no readable `OriginalStart` is still delivered, keyless
+    // and `incomplete`, like one whose master is gone: an Outlook user expects
+    // the meeting on the calendar even when its series link is lost, and no
+    // key is invented for it.
     let recurrence_id = if is_instance(node) {
-        let original = node
-            .value("OriginalStart")
-            .ok_or_else(|| malformed("occurrence missing OriginalStart"))?;
-        let key = basis.and_then(|basis| instance_key(&original, basis));
+        let key = original_start(node)
+            .zip(basis)
+            .and_then(|(at, basis)| instance_key(at, basis));
         if key.is_none() {
             tracing::warn!(
-                original_start = original,
-                "EWS OriginalStart cannot be put on the series clock; recurrence_id left absent"
+                original_start = ?node.value("OriginalStart"),
+                "EWS OriginalStart absent or not on the series clock; recurrence_id left absent"
             );
         }
         key
@@ -1788,10 +1874,13 @@ mod tests {
             "IncludesLastItemInRange=\"false\"",
             "IncludesLastItemInRange=\"false\" IndexedPagingOffset=\"17\"",
         );
+        // A limit of one still hydrates the candidates in one chunk: `b`
+        // fails on its own, and `c`, matched past the limit, goes back to the
+        // front of the ready list and is read again by the next call.
         let (script, account) = account(vec![
             first_page,
-            get_soap(&a),
-            batch_soap(&[item_error("ErrorItemNotFound"), get_soap(&c)]),
+            batch_soap(&[get_soap(&a), item_error("ErrorItemNotFound"), get_soap(&c)]),
+            get_soap(&c),
             soap(&d, true),
             get_soap(&d),
         ]);
@@ -1801,10 +1890,20 @@ mod tests {
             limit: Some(1),
             ..EventSearchRequest::new("")
         };
-        request.page_cursor = super::super::search(account.clone(), request.clone())
+        let first = super::super::search(account.clone(), request.clone())
             .await
-            .unwrap()
-            .next_cursor;
+            .unwrap();
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|e| e.native_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(first.failed_ids, ["b"]);
+        assert_eq!(bodies(&script)[1].matches("<t:ItemId ").count(), 3);
+        request.page_cursor = first.next_cursor;
         let cursor = request.page_cursor.clone();
         for change in 0..3 {
             let mut other = request.clone();
@@ -1828,7 +1927,7 @@ mod tests {
         let second = super::super::search(account.clone(), request.clone())
             .await
             .unwrap();
-        assert_eq!(second.failed_ids, ["b"]);
+        assert!(second.failed_ids.is_empty());
         assert_eq!(
             second
                 .items
@@ -1839,6 +1938,7 @@ mod tests {
         );
         assert!(second.next_cursor.is_none());
         assert_ne!(cursor, second.next_cursor);
+        assert!(bodies(&script)[2].contains("<t:ItemId Id=\"c\""));
         assert!(bodies(&script)[3].contains("Offset=\"17\""));
         assert!(!bodies(&script)[0].contains("<m:Restriction>"));
     }
@@ -1859,5 +1959,79 @@ mod tests {
             AccountErrorKind::Protocol(_)
         ));
         assert!(bodies(&script)[0].contains("A&lt;&amp;&quot;&apos;"));
+    }
+
+    /// An instance with no readable `OriginalStart` is delivered keyless and
+    /// incomplete, and its master is not read: there is nothing to key.
+    #[tokio::test]
+    async fn instance_without_original_start_is_delivered_keyless_without_a_master_read() {
+        for replacement in ["", "<t:OriginalStart>not a time</t:OriginalStart>"] {
+            let x = item("x", "Exception").replace(
+                "<t:OriginalStart>2026-10-20T09:00:00Z</t:OriginalStart>",
+                replacement,
+            );
+            let (script, a) = account(vec![get_soap(&x)]);
+            seed(&a, "cal", "IPF.Appointment", true).await;
+            let event = super::super::get(a, foreign::public_event("cal", "x"))
+                .await
+                .unwrap();
+            assert_eq!(event.recurrence.recurrence_id, None);
+            assert!(event.recurrence.incomplete);
+            assert_eq!(script.requests().len(), 1);
+        }
+        // On the range door too: the page is one FindItem and one GetItem.
+        let y = item("y", "Occurrence").replace(
+            "<t:OriginalStart>2026-10-20T09:00:00Z</t:OriginalStart>",
+            "",
+        );
+        let (script, a) = account(vec![soap(&y, true), get_soap(&y)]);
+        seed(&a, "cal", "IPF.Appointment", true).await;
+        let page = super::super::events_in_range(a, query()).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.failed_ids.is_empty());
+        assert!(page.items[0].recurrence.incomplete);
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A search whose candidates the matcher rejects stops after its per-call
+    /// allowance with an empty non-final page, and the next call carries on
+    /// from the offset the cursor saved.
+    #[tokio::test]
+    async fn search_call_spends_a_bounded_allowance_and_resumes() {
+        let mut answers = Vec::new();
+        for n in 0..=SEARCH_CALL_REQUESTS / 2 {
+            let row = item(&format!("miss-{n}"), "Single");
+            let last = n == SEARCH_CALL_REQUESTS / 2;
+            answers.push(soap(&row, last).replace(
+                "IncludesLastItemInRange=\"false\"",
+                &format!(
+                    "IncludesLastItemInRange=\"false\" IndexedPagingOffset=\"{}\"",
+                    n + 1
+                ),
+            ));
+            answers.push(get_soap(&row));
+        }
+        let (script, account) = account(answers);
+        seed(&account, "cal", "IPF.Appointment", true).await;
+        let mut request = EventSearchRequest {
+            calendar_id: Some(foreign::public_calendar("cal")),
+            limit: Some(1),
+            ..EventSearchRequest::new("needle")
+        };
+        let first = super::super::search(account.clone(), request.clone())
+            .await
+            .unwrap();
+        assert!(first.items.is_empty());
+        assert!(first.next_cursor.is_some());
+        assert_eq!(script.requests().len(), SEARCH_CALL_REQUESTS);
+        request.page_cursor = first.next_cursor;
+        // The next call resumes at the offset the eighth page named and
+        // finishes the walk on the ninth, the last.
+        let second = super::super::search(account, request).await.unwrap();
+        assert!(second.items.is_empty());
+        assert!(second.next_cursor.is_none());
+        assert_eq!(script.requests().len(), SEARCH_CALL_REQUESTS + 2);
+        let offset = format!("Offset=\"{}\"", SEARCH_CALL_REQUESTS / 2);
+        assert!(bodies(&script)[SEARCH_CALL_REQUESTS].contains(&offset));
     }
 }

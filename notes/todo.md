@@ -113,6 +113,13 @@ Nothing hermetic can settle these.
     `/users/{key}/translateExchangeIds`?
   - Concurrent category-edit conflict behaviour under `NeverOverwrite`.
 
+- **EWS: does an occurrence's `ChangeKey` equal its recurring master's?**
+  Microsoft's `RecurringMasterItemId` page says a master and a single
+  occurrence share the change key. If a live server confirms it (and says
+  what exceptions do, and whether a series-zone edit changes it), public
+  calendar hydration (`crates/graph/src/account/calendar_public.rs`
+  `hydrate` and `get`) could detect an instance and master read across a
+  series edit and retry once; today that race is an accepted limit.
 - **Google `events_in_range` combines `orderBy=startTime` with
   `showDeleted=true`.** `crates/google/src/account/calendar.rs`. Google's docs
   bless `showDeleted=true` with `singleEvents=true`, and `orderBy=startTime`
@@ -214,25 +221,20 @@ by the yardstick, then build.
   offsets have no IANA zone and JSCalendarbis drops custom `timeZones`). It
   reverses the "written in UTC" choice the keys and `UNTIL` conversion rely
   on, so it is a design change, not a fix.
-- **EWS month-end monthly series project an RRULE that skips short months.**
-  An EWS `AbsoluteMonthlyRecurrence` on day 31 has a February occurrence on
-  the last day of February (MS-OXCICAL month-end rule), but
-  `graph/src/calendar/recurrence.rs` emits `BYMONTHDAY=31`, which RFC 5545
-  expansion skips in February, so the instance key has no generated slot to
-  replace. Likely the same on the Graph REST master path. Fix candidate:
-  `BYMONTHDAY=-1` or a `BYSETPOS` form for day 29 to 31. Found by the
-  EWSEXZONE spar.
-- **EWS public search can pair a master and instance from different
-  revisions.** A live walk reads an instance, then its master; a series edited
-  between the two reads keys the instance on a zone the series no longer has.
-  No version relationship between the two GetItem answers is checked.
-- **EWS instance with no `OriginalStart` fails the whole row.**
-  `calendar_public.rs` `project` refuses parsing when an Occurrence or
-  Exception lacks `OriginalStart`; it could instead deliver the event keyless
-  with `incomplete`, as an unreadable master now does.
-- **`MAX_REQUESTS` in `calendar_public.rs` counts FindItem only.** Hydration
-  and master-lookup GetItems are not counted, so a page size of 1 over 100,000
-  instance ids costs 200,000 GetItems on top. Rename or extend the bound.
+- **Graph outbound could accept `BYMONTHDAY=-1` as absolute day 31.**
+  `graph_recurrence_rule` (`crates/graph/src/calendar/recurrence.rs`) refuses
+  a BYMONTHDAY counted from the month end. `FREQ=MONTHLY;BYMONTHDAY=-1`, and
+  yearly with one explicit BYMONTH, are exactly Graph's day 31 (Exchange
+  clamps to the last day), and a consumer's "last day of the month" UI is
+  likely to write `-1`. Inbound now writes the `28,..,N;BYSETPOS=-1` clamp
+  form, which outbound accepts; `-1` is a new outbound spelling, not a defect.
+- **`reference/graph.md`'s general recurrence paragraph does not state the
+  month-end clamp form.** The inbound mapping ("daily/weekly/monthly/yearly
+  patterns map to an RRULE") and the outbound refusal list should say that an
+  absolute day 29 to 31 a month may lack reads as
+  `BYMONTHDAY=28,..,N;BYSETPOS=-1` and is accepted back as day N. It is
+  stated only in the public-calendar search paragraph, because the change
+  that landed it was fenced to that section.
 
 ### Error model and published surface
 
