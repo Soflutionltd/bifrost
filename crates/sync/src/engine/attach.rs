@@ -61,9 +61,11 @@ struct AttachingWriter {
     close_timeout: Duration,
     runtime: tokio::runtime::Handle,
     bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
+    attachment: u64,
     /// The attachment's `bifrost.sync.account` span, carried into the
     /// cleanup owner, which can outlive the attach call.
     span: tracing::Span,
+    trace: Option<bifrost_types::TraceContext>,
 }
 
 impl AttachingWriter {
@@ -91,8 +93,9 @@ impl AttachingWriter {
         let bandwidth_budget = self.bandwidth_budget.take();
         let (bounded_done, bounded_done_rx) = tokio::sync::oneshot::channel();
         let span = self.span.clone();
+        let trace = self.trace.take();
         self.runtime.spawn(tracing::Instrument::instrument(
-            async move {
+            bifrost_types::TraceContext::scope_optional(trace, async move {
                 // Workers or consumer-owned checkpoint handles can retain senders
                 // after setup fails. As on detach, bound the drain so a retained
                 // handle cannot reserve this account forever. A timed-out writer
@@ -173,7 +176,7 @@ impl AttachingWriter {
                     }
                     let _ = bounded_done.send(());
                 }
-            },
+            }),
             span,
         ));
         bounded_done_rx
@@ -265,7 +268,7 @@ impl SyncEngine {
         }
         // The attachment's root span: opening, establishment, every worker
         // and the teardown run under it (see `crate::telemetry`).
-        let span = crate::telemetry::account_span(&account_id);
+        let (attachment, span) = crate::telemetry::account_span(&account_id);
         let mut cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&self.lifecycle_inflight), account_id.clone())),
             account: None,
@@ -274,7 +277,9 @@ impl SyncEngine {
             close_timeout: self.config.detach_timeout,
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            attachment,
             span: span.clone(),
+            trace: bifrost_types::TraceContext::current(),
         };
         let result = tracing::Instrument::instrument(
             self.attach_inner(account_id, factory, saved, &mut cleanup),
@@ -1159,6 +1164,7 @@ impl SyncEngine {
             },
             _sentinel_rx: sentinel_rx,
             _account_control_sentinel: account_control_sentinel,
+            attachment: cleanup.attachment,
             span: account_span.clone(),
             workers: std::sync::Mutex::new(Vec::new()),
             registrations: std::sync::Mutex::new(Some(context::SlotRegistrations {
@@ -2531,7 +2537,9 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            attachment: 0,
             span: tracing::Span::none(),
+            trace: None,
         };
         let bounded = cleanup.launch_cleanup();
         tokio::time::timeout(Duration::from_secs(2), bounded)
@@ -2641,7 +2649,9 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            attachment: 0,
             span: tracing::Span::none(),
+            trace: None,
         };
         let _ = cleanup.launch_cleanup().await;
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -2684,7 +2694,9 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            attachment: 0,
             span: tracing::Span::none(),
+            trace: None,
         };
         let _ = cleanup.launch_cleanup().await;
         for _ in 0..16 {
@@ -2718,7 +2730,9 @@ mod tests {
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
             bandwidth_budget: None,
+            attachment: 0,
             span: tracing::Span::none(),
+            trace: None,
         };
         std::thread::spawn(move || drop(cleanup))
             .join()

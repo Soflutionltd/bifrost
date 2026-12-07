@@ -13,7 +13,9 @@ use bifrost_types::{AccountId, Priority};
 use super::priority::{BoundedLane, OverflowPolicy, PushOutcome};
 
 /// Work item submitted to the scheduler. Kept deliberately small;
-/// the actual work lives behind the boxed thunk.
+/// the actual work lives behind the boxed thunk. Submit and pull carry no
+/// ambient trace context: the consumer owns the thunk and scopes any future
+/// it starts.
 pub struct WorkItem {
     pub account: AccountId,
     pub priority: Priority,

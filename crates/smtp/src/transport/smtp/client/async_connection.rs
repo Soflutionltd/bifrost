@@ -140,6 +140,8 @@ pub(crate) struct AsyncSmtpConnection {
     /// Set once an LMTP final-status drain has run: the connection must not
     /// go back into the pool because stream cleanliness cannot be proven.
     retire: bool,
+    #[cfg(feature = "tracing")]
+    pub(in crate::transport::smtp) telemetry: Option<super::super::telemetry::ConnectionTrace>,
 }
 
 impl AsyncSmtpConnection {
@@ -300,6 +302,8 @@ impl AsyncSmtpConnection {
             timeout,
             command_buffer: Zeroizing::new(String::new()),
             retire: false,
+            #[cfg(feature = "tracing")]
+            telemetry: None,
         };
         let mut machine = Session::greeting(protocol, hello_name);
         let (info, _) = conn
@@ -307,9 +311,6 @@ impl AsyncSmtpConnection {
             .await?;
         conn.server_info = info;
 
-        // Print server information
-        #[cfg(feature = "tracing")]
-        tracing::debug!("server {}", conn.server_info);
         Ok(conn)
     }
 
@@ -399,6 +400,8 @@ impl AsyncSmtpConnection {
             timeout,
             command_buffer: Zeroizing::new(String::new()),
             retire: false,
+            #[cfg(feature = "tracing")]
+            telemetry: None,
         }
     }
 

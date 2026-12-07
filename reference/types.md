@@ -128,10 +128,14 @@ printable ASCII bytes; all-zero ids refused). It is ambient the same way as
 `WorkClass`: `TraceContext::scope` / `scope_stream` install it per poll,
 `enter` for a synchronous call, and it does not cross a spawn. A consumer
 installs its own tracer's current context around a call into an account;
-`bifrost-net` then forwards it intact on that call's wire exchanges (see
-`reference/net.md`, Trace context), which is the consumer's authorization to
-disclose it there. Engine-driven work runs on engine tasks and never carries a
-consumer's context. Its `Debug` hides the `tracestate` value.
+`bifrost-net` uses it on eligible exchanges according to the trace policy
+in `reference/net.md`. Installing the context authorizes that propagation.
+`TraceContext::capture` snapshots the current context
+synchronously and restores it on each poll of the delegated future.
+`scope_optional` restores saved provenance, including the absence of context.
+The engine uses these helpers for one-to-one provider handoffs described in
+`reference/sync.md`. A tracing span alone does not install a wire context.
+`TraceContext`'s `Debug` hides the `tracestate` value.
 
 ## Closed-account stream policy
 
@@ -1320,8 +1324,12 @@ fractional offset.
 Recurrence keys follow the selected start clock. CalDAV converts a supplied
 local DATE-TIME `UNTIL` for a timed fixed-zone start to UTC using that zone.
 JMAP renders a supplied UTC cutoff as a local time on the selected clock.
-Read-back carries the generated zone, and an offset echo of the same wall
-time and instant keeps a stored fixed zone. The provider references describe
+Read-back carries a generated `Etc/GMT` zone by name. CalDAV reads a start or
+end under a zone the tz database does not know, which the resource defines
+with one constant offset (its own `Bifrost-Fixed-N`, or another client's
+custom fixed zone), back as the zoneless offset time it means, so a copy built
+from the read-back fields keeps its times and weekdays. An offset echo of the
+same wall time and instant keeps a stored fixed zone. The provider references describe
 the rules for moving a start while retaining stored recurrence.
 
 `recurrence_id` is read-side identity: no create writes it (a

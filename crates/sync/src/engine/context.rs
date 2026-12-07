@@ -96,6 +96,8 @@ pub(crate) struct AccountSlot {
     /// Sender ownership lives only in the closable SyncControl handle.
     #[allow(dead_code)]
     pub _account_control_sentinel: broadcast::Receiver<AccountControl>,
+    /// Process-local attachment number, stable across in-place reopen.
+    pub attachment: u64,
     /// The attachment's `bifrost.sync.account` span. Work the slot starts
     /// after attach (teardown, reopen retirement, parked retries) runs under
     /// it, cloned from here, never looked up by account id: a successor

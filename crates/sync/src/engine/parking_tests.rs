@@ -141,6 +141,7 @@ impl Harness {
         });
         let ctx = Arc::new_cyclic(|self_ref| crate::engine::context::AccountSlot {
             self_ref: std::sync::Weak::clone(self_ref),
+            attachment: 0,
             viewed_scopes: Default::default(),
             cutover_sealed: Default::default(),
             deferred_schema_reset: Arc::new(crate::engine::DeferredSchemaReset::default()),

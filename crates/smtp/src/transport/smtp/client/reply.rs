@@ -43,12 +43,15 @@ impl ReplyAssembler {
         }
         let line = std::str::from_utf8(&self.line)
             .map_err(|_| error::parse("SMTP response is not valid UTF-8"))?;
-        #[cfg(feature = "tracing")]
-        tracing::debug!("<< {}", super::escape_crlf(line));
         self.response.push_str(line);
         self.line.clear();
         match parse_response(&self.response) {
-            Ok((_, response)) => Ok((count, Some(response))),
+            Ok((_, response)) => {
+                // A server can echo an address or authentication data in reply text.
+                #[cfg(feature = "tracing")]
+                tracing::debug!(status = u16::from(response.code()), "SMTP reply");
+                Ok((count, Some(response)))
+            }
             Err(nom::Err::Incomplete(_)) => Ok((count, None)),
             Err(nom::Err::Failure(error) | nom::Err::Error(error)) => {
                 Err(error::parse(error.to_string()))

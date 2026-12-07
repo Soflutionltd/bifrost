@@ -22,7 +22,23 @@ impl SmtpClient {
     /// Creates a new connection directly usable to send emails
     ///
     /// Handles encryption and authentication
-    pub(super) fn connection(&self) -> Result<SmtpConnection, Error> {
+    pub(super) fn connection(
+        &self,
+        #[cfg(feature = "tracing")] pool_span: &tracing::Span,
+    ) -> Result<SmtpConnection, Error> {
+        #[cfg(feature = "tracing")]
+        {
+            let mut telemetry = super::telemetry::ConnectionTrace::new(pool_span);
+            let mut conn = telemetry.span.in_scope(|| self.establish())?;
+            telemetry.established();
+            conn.telemetry = Some(telemetry);
+            Ok(conn)
+        }
+        #[cfg(not(feature = "tracing"))]
+        self.establish()
+    }
+
+    fn establish(&self) -> Result<SmtpConnection, Error> {
         let plan = super::DialPlan::new(&self.info.tls, self.info.unix_socket.as_deref())?;
         #[cfg(feature = "test-support")]
         if let Some(connector) = &self.info.connector {
@@ -600,7 +616,10 @@ mod tests {
                     .unwrap(),
             );
             let error = SmtpClient { info }
-                .connection()
+                .connection(
+                    #[cfg(feature = "tracing")]
+                    &tracing::Span::none(),
+                )
                 .err()
                 .expect("TLS over a Unix socket is refused");
             assert!(

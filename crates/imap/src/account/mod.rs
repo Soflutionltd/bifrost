@@ -1904,14 +1904,21 @@ impl From<(Error, error::ImapErrorContext)> for TerminatedCause {
 /// into the task: the class is ambient per poll and does not cross a spawn
 /// on its own, and a worker polled with none would read as Interactive and
 /// take a returned session ahead of a user's open (`pool.rs`
-/// `acquire_member`). Call it synchronously inside the operation, where the
-/// class is installed.
+/// `acquire_member`). Capture the operation's span at the same handoff so
+/// the worker's provider work remains attributable to the issuing call.
+/// Call synchronously inside the operation, where both are installed.
 pub(crate) fn spawn_classed<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(bifrost_types::WorkClass::current().scope(future))
+    use tracing::Instrument as _;
+
+    tokio::spawn(
+        bifrost_types::WorkClass::current()
+            .scope(future)
+            .in_current_span(),
+    )
 }
 
 /// Wrap output from a detached producer. State-changing work keeps its

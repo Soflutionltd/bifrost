@@ -809,7 +809,7 @@ impl ImapConnection {
         deadline: Option<tokio::time::Instant>,
         command: impl FnOnce(super::reply::Reply<P, Result<T, Error>>) -> driver::DriverCommand,
     ) -> Result<T, Error> {
-        use super::reply::{Expired, may_send, on_expiry, reply_channel};
+        use super::reply::{CommandTrace, Expired, may_send, on_expiry, traced_reply_channel};
         let reserved = match deadline {
             Some(deadline) => {
                 match tokio::time::timeout_at(deadline, self.cmd_tx.reserve()).await {
@@ -825,7 +825,11 @@ impl ImapConnection {
         if !may_send(deadline, tokio::time::Instant::now(), false) {
             return Err(Error::timeout().with_attempt(TransmissionState::Unsent));
         }
-        let (reply, mut pending) = reply_channel(payload, &self.abandoned);
+        let (reply, mut pending) = traced_reply_channel(
+            payload,
+            &self.abandoned,
+            Some(CommandTrace::enqueued(self.connection_id, "wire")),
+        );
         permit.send(command(reply));
         let received = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, pending.recv()).await {

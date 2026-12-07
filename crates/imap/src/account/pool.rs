@@ -5,6 +5,7 @@ use bifrost_net_core::precedence::{self, Precedence};
 use bifrost_types::WorkClass;
 use futures::FutureExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::Instrument;
 
 use crate::connection::evidence::EvidenceSink;
 use crate::connection::{DriverTask, ImapConnection};
@@ -1194,38 +1195,43 @@ impl PoolInner {
         if !self.register(&conn) {
             return Err(Error::closed());
         }
-        if let Some(keepalive) = self.config.imap.keepalive {
-            conn.set_keepalive(keepalive, self.config.imap.command_timeout)
-                .await?;
-        }
-        conn.authenticate_best(
-            &self.config.credentials,
-            &self.config.auth_policy,
-            self.config.imap.command_timeout,
-        )
-        .await?;
-        if self.utf8_view.accept {
-            enable_utf8_accept(&conn, self.config.imap.command_timeout).await?;
-        }
-        let qresync_enabled = self
-            .qresync
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            == super::QresyncNegotiation::Enabled;
-        if qresync_enabled {
-            enable_qresync(&conn, self.config.imap.command_timeout).await?;
-        }
-        let view = Utf8View::of(&conn.server_profile());
-        if view != self.utf8_view {
-            return Err(Error::Provider(crate::error::ProviderFailure::Protocol(
-                format!(
-                    "a new session negotiated {view:?}, but the account was opened on \
+        async {
+            if let Some(keepalive) = self.config.imap.keepalive {
+                conn.set_keepalive(keepalive, self.config.imap.command_timeout)
+                    .await?;
+            }
+            conn.authenticate_best(
+                &self.config.credentials,
+                &self.config.auth_policy,
+                self.config.imap.command_timeout,
+            )
+            .await?;
+            if self.utf8_view.accept {
+                enable_utf8_accept(&conn, self.config.imap.command_timeout).await?;
+            }
+            let qresync_enabled = self
+                .qresync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+                == super::QresyncNegotiation::Enabled;
+            if qresync_enabled {
+                enable_qresync(&conn, self.config.imap.command_timeout).await?;
+            }
+            let view = Utf8View::of(&conn.server_profile());
+            if view != self.utf8_view {
+                return Err(Error::Provider(crate::error::ProviderFailure::Protocol(
+                    format!(
+                        "a new session negotiated {view:?}, but the account was opened on \
                      {:?}; a member with a different view is never handed out",
-                    self.utf8_view
-                ),
-            )));
+                        self.utf8_view
+                    ),
+                )));
+            }
+            Ok(())
         }
+        .instrument(conn.connection_span.clone())
+        .await?;
         Ok(conn)
     }
 

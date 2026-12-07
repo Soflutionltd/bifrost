@@ -163,6 +163,7 @@ pub struct ScriptedDispatch {
     peak_in_flight: Arc<AtomicUsize>,
     yield_before_answering: bool,
     dials: Arc<Mutex<Vec<(String, u16)>>>,
+    upgrade_streams: Mutex<VecDeque<tokio::io::DuplexStream>>,
 }
 
 /// The future a [`ScriptedDispatch::responding`] callback returns.
@@ -182,6 +183,7 @@ impl ScriptedDispatch {
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: false,
             dials: Arc::new(Mutex::new(Vec::new())),
+            upgrade_streams: Mutex::default(),
         })
     }
 
@@ -214,6 +216,7 @@ impl ScriptedDispatch {
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: false,
             dials: Arc::new(Mutex::new(Vec::new())),
+            upgrade_streams: Mutex::default(),
         })
     }
 
@@ -235,6 +238,7 @@ impl ScriptedDispatch {
             peak_in_flight: Arc::new(AtomicUsize::new(0)),
             yield_before_answering: true,
             dials: Arc::new(Mutex::new(Vec::new())),
+            upgrade_streams: Mutex::default(),
         })
     }
 
@@ -246,6 +250,14 @@ impl ScriptedDispatch {
     #[must_use]
     pub fn peak_in_flight(&self) -> usize {
         self.peak_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Stage the client end of an in-memory upgrade connection for the next dial.
+    pub fn push_upgrade_stream(&self, stream: tokio::io::DuplexStream) {
+        self.upgrade_streams
+            .lock()
+            .expect("scripted upgrade lock poisoned")
+            .push_back(stream);
     }
 
     /// Append further outcomes to the end of the script.
@@ -280,11 +292,9 @@ impl ScriptedDispatch {
     }
 
     /// Every raw upgrade dial (`AccountNet::connect_tunnel`) the dispatcher
-    /// refused, as the `(host, port)` the tunnel asked for, in order.
+    /// received, as the `(host, port)` the tunnel asked for, in order.
     ///
-    /// A scripted `Net` never opens a socket: each dial is recorded and
-    /// answered `ConnectionRefused`, so a WebSocket connect driven through it
-    /// fails at the dial boundary instead of reaching DNS or a real server.
+    /// Each dial consumes the next staged stream or returns `ConnectionRefused`.
     #[must_use]
     pub fn dials(&self) -> Vec<(String, u16)> {
         self.dials
@@ -328,10 +338,18 @@ impl Dispatch for ScriptedDispatch {
             .lock()
             .expect("scripted dial lock poisoned")
             .push((host, port));
+        if let Some(stream) = self
+            .upgrade_streams
+            .lock()
+            .expect("scripted upgrade lock poisoned")
+            .pop_front()
+        {
+            return Box::pin(async { Ok(Box::pin(stream) as crate::proxy::TunnelStream) });
+        }
         Box::pin(async {
             Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
-                "scripted net refuses every upgrade dial",
+                "scripted net has no staged upgrade stream",
             ))
         })
     }

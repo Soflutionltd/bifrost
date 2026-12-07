@@ -22,10 +22,11 @@
 //!
 //! Like [`crate::WorkClass`], the context is installed per poll: it reaches
 //! every request a provider makes inline in the future or stream it returned,
-//! across awaits and thread migration, and it does NOT cross a `tokio::spawn`.
+//! across awaits and thread migration. It crosses a `tokio::spawn` only when
+//! the operation owner captures it.
 //! Work the sync engine runs on its own tasks (live polling, backfill, queued
-//! mutations, push reconciliation) is therefore never under a consumer's
-//! context; only work polled under the consumer's scope is.
+//! mutations, push reconciliation) runs independently of the consumer's
+//! context. One-to-one provider handoffs can carry the initiating context.
 //!
 //! Only version `00` is understood. A value of any other version is refused by
 //! [`TraceContext::parse`], so bifrost never claims to forward fields it cannot
@@ -173,23 +174,38 @@ impl TraceContext {
     /// one. For a synchronous call only: never hold the guard across an await.
     #[must_use = "the context is uninstalled when the guard drops"]
     pub fn enter(self) -> TraceGuard {
+        Self::enter_optional(Some(self))
+    }
+
+    fn enter_optional(context: Option<Self>) -> TraceGuard {
         TraceGuard {
-            previous: CURRENT.with(|current| current.replace(Some(self))),
+            previous: CURRENT.with(|current| current.replace(context)),
+        }
+    }
+
+    /// Capture the current context now and reinstall it on each poll.
+    /// Call this at the handoff, before spawning the future.
+    pub fn capture<F: Future>(future: F) -> TraceScoped<F> {
+        Self::scope_optional(Self::current(), future)
+    }
+
+    /// Run a delegated future with its saved context, including a saved absence.
+    pub fn scope_optional<F: Future>(context: Option<Self>, future: F) -> TraceScoped<F> {
+        TraceScoped {
+            context,
+            inner: Box::pin(future),
         }
     }
 
     /// Run `future` under this context: every poll of it installs it.
     pub fn scope<F: Future>(self, future: F) -> TraceScoped<F> {
-        TraceScoped {
-            context: self,
-            inner: Box::pin(future),
-        }
+        Self::scope_optional(Some(self), future)
     }
 
     /// Run `stream` under this context: every poll of it installs it.
     pub fn scope_stream<S: Stream>(self, stream: S) -> TraceScoped<S> {
         TraceScoped {
-            context: self,
+            context: Some(self),
             inner: Box::pin(stream),
         }
     }
@@ -262,7 +278,7 @@ impl Drop for TraceGuard {
 /// A future or stream that installs its trace context for every poll.
 #[derive(Debug)]
 pub struct TraceScoped<T: ?Sized> {
-    context: TraceContext,
+    context: Option<TraceContext>,
     inner: Pin<Box<T>>,
 }
 
@@ -270,7 +286,7 @@ impl<F: Future + ?Sized> Future for TraceScoped<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let _guard = self.context.clone().enter();
+        let _guard = TraceContext::enter_optional(self.context.clone());
         self.inner.as_mut().poll(cx)
     }
 }
@@ -279,7 +295,7 @@ impl<S: Stream + ?Sized> Stream for TraceScoped<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let _guard = self.context.clone().enter();
+        let _guard = TraceContext::enter_optional(self.context.clone());
         self.inner.as_mut().poll_next(cx)
     }
 

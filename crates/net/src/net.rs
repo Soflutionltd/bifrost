@@ -1025,6 +1025,23 @@ impl AccountNet {
             .map(CoordinatedTokenSource::as_source)
     }
 
+    /// Begin tracing for an exchange using this account's Net. Protocol
+    /// upgrades that supply their own wire dispatch share this lifecycle.
+    #[must_use]
+    pub fn begin_trace(
+        &self,
+        url: &reqwest::Url,
+        method: &reqwest::Method,
+        headers: &mut reqwest::header::HeaderMap,
+    ) -> crate::trace::TraceExchange {
+        crate::trace::TraceExchange::begin(
+            url,
+            headers,
+            method,
+            self.inner.net.inner.config.trace_recorder.as_deref(),
+        )
+    }
+
     /// Underlying shared `Net` handle. Crate-internal: used by the
     /// request pipeline to reach the governor and the reqwest client.
     pub(crate) fn net(&self) -> &Net {

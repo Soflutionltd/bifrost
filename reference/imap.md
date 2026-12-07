@@ -24,6 +24,23 @@ Current architecture of the IMAP client crate. Daaki-derived. Tokio + native-tls
 
 The public consumer surface is intentionally small after S1-W3: `ImapAccountFactory`, `ImapAccountConfig`, `ImapConfig`, `ManageSieveConfig`, `Credentials`, `AuthPolicy`. Consumers construct the factory and use it through `Arc<dyn bifrost_types::AccountFactory>`; raw IMAP, ManageSieve, parser, command, protocol-error, and sync-helper surfaces are crate-internal. CardDAV/CalDAV composition (`with_carddav`/`with_caldav`) is under "Account layer".
 
+## Connection telemetry
+
+Each dial allocates a process-local `connection_id` before opening the socket.
+The `bifrost.imap.connection` span is under the account's
+`bifrost.imap.pool` span when available and otherwise starts at the root.
+The driver holds the connection lifetime through greeting, pooled use, IDLE
+and teardown. A support engineer can correlate a retired session with every
+operation that used it, even when many callers shared the session.
+
+Command-channel trace events carry that ID and the issuer span. `enqueued`
+records admission to the channel and `claimed` records transfer to the
+driver. `wire_dispatch` is emitted at the first-write gate after live-state
+checks and bandwidth admission. It records the commitment to dispatch, before
+the socket reports transmission. Locally refused commands and non-wire
+requests can have a claim without dispatch. A pipeline records one dispatch
+for its first write. These events carry no command arguments.
+
 ## Driver-owned I/O
 
 One tokio task owns the socket, parser state, and a watch channel exposing connection state. `DriverTask` keeps its join handle for close and an exit slot for retained session leases. `DriverScope` destroys the driver future and transport before publishing exit or releasing those leases, including abort before first poll, panic and runtime teardown. `ImapConnection` is a cheap internal handle around the driver. Connection methods take `&self` and talk to the driver over channels.
@@ -3032,8 +3049,11 @@ nothing else to rank against):
   overlapping-open reclamation rank `Live`.
 - Provider workers (inventory, hydration, raw open, changes, containers,
   mutations, scope lifecycle) are spawned through `spawn_classed`, which carries
-  the operation's class into the task; the class does not cross a spawn on its
-  own, and an unscoped worker would read as Interactive.
+  the operation's class and current tracing span into the task. The class
+  does not cross a spawn on its own, and an unscoped worker would read as
+  Interactive. Capturing the span at handoff attributes producer work to its
+  issuing call. Connection drivers and long-lived workers retain independent
+  lifetimes. This leaves W3C `TraceContext` propagation explicit.
 - An ordinary inventory walk hands its session to a queued Interactive checkout
   before each FETCH (a band is fetched in commands of
   `INVENTORY_UIDS_PER_FETCH` UIDs; `inventory.rs` `WalkSession`), and gives it

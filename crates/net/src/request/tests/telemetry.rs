@@ -422,3 +422,232 @@ async fn request_telemetry_keeps_one_trace_across_auth_retry_and_redirect() {
         "{log}"
     );
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecorderEvent {
+    Exchange(&'static str, Option<[u8; 8]>),
+    Attempt(&'static str, u16),
+    AttemptEnd(TraceOutcome),
+    ExchangeEnd(TraceOutcome),
+}
+
+#[derive(Clone, Default)]
+struct RecordingLog {
+    events: Arc<std::sync::Mutex<Vec<RecorderEvent>>>,
+    decline: bool,
+}
+
+impl RecordingLog {
+    fn record(&self, event: RecorderEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl crate::trace::TraceRecorder for RecordingLog {
+    fn start_exchange(
+        &self,
+        method: &'static str,
+        parent: Option<crate::trace::TraceParent>,
+    ) -> Option<(
+        bifrost_types::TraceContext,
+        Box<dyn crate::trace::ExchangeRecording>,
+    )> {
+        self.record(RecorderEvent::Exchange(
+            method,
+            parent.map(|parent| parent.span_id),
+        ));
+        (!self.decline).then(|| {
+            let context = bifrost_types::TraceContext::new([1; 16], [1; 8], 1, None).unwrap();
+            let exchange: Box<dyn crate::trace::ExchangeRecording> = Box::new((self.clone(), 1u8));
+            (context, exchange)
+        })
+    }
+}
+
+impl crate::trace::ExchangeRecording for (RecordingLog, u8) {
+    fn start_attempt(
+        &mut self,
+        method: &'static str,
+        hop: u16,
+    ) -> (
+        bifrost_types::TraceContext,
+        Box<dyn crate::trace::AttemptRecording>,
+    ) {
+        self.0.record(RecorderEvent::Attempt(method, hop));
+        self.1 += 1;
+        let trace_id = if self.1 == 4 { [9; 16] } else { [1; 16] };
+        let context =
+            bifrost_types::TraceContext::new(trace_id, [self.1; 8], 1, Some("rec=1".to_owned()))
+                .unwrap();
+        (context, Box::new(self.0.clone()))
+    }
+
+    fn finish(self: Box<Self>, outcome: TraceOutcome) {
+        self.0.record(RecorderEvent::ExchangeEnd(outcome));
+    }
+}
+
+impl crate::trace::AttemptRecording for RecordingLog {
+    fn finish(self: Box<Self>, outcome: TraceOutcome) {
+        self.record(RecorderEvent::AttemptEnd(outcome));
+    }
+}
+
+#[tokio::test]
+async fn trace_recorder_observes_redirect_hops_without_leaking_context() {
+    use RecorderEvent::{Attempt, AttemptEnd, Exchange, ExchangeEnd};
+    use TraceOutcome::Response;
+
+    let redirect = |target| {
+        let mut headers = HeaderMap::new();
+        headers.insert(LOCATION, hv(target));
+        canned_with_headers(StatusCode::TEMPORARY_REDIRECT, headers, b"")
+    };
+    let script = ScriptedDispatch::new([
+        redirect("https://other.test/"),
+        redirect("https://origin.test/back"),
+        redirect("/final"),
+        canned(StatusCode::OK, b"body"),
+    ]);
+    let log = RecordingLog::default();
+    let config = NetConfig {
+        trace_recorder: Some(Arc::new(log.clone())),
+        ..NetConfig::default()
+    };
+    let net = crate::test_support::scripted_net(&script, config);
+    let account = net.attach_account(
+        crate::AccountId("recorded".to_owned()),
+        crate::AccountSpec::new(None),
+    );
+    let parent = bifrost_types::TraceContext::new([8; 16], [8; 8], 0, None).unwrap();
+    let response = parent
+        .scope(
+            account
+                .get("https://origin.test/")
+                .without_bearer_auth()
+                .send_streaming(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        *log.events.lock().unwrap(),
+        [
+            Exchange("GET", Some([8; 8])),
+            Attempt("GET", 0),
+            AttemptEnd(Response(StatusCode::TEMPORARY_REDIRECT)),
+            Attempt("GET", 1),
+            AttemptEnd(Response(StatusCode::TEMPORARY_REDIRECT)),
+            Attempt("GET", 2),
+            AttemptEnd(Response(StatusCode::TEMPORARY_REDIRECT)),
+            Attempt("GET", 3),
+            AttemptEnd(Response(StatusCode::OK)),
+            ExchangeEnd(Response(StatusCode::OK)),
+        ],
+    );
+    let requests = script.requests();
+    for index in [1, 2] {
+        assert_eq!(sent_traceparent(&requests[index]), None);
+        assert!(
+            !requests[index]
+                .headers
+                .contains_key(crate::trace::TRACESTATE)
+        );
+    }
+    for (index, span) in [(0, 2), (3, 5)] {
+        let parent = sent_traceparent(&requests[index]).unwrap();
+        let context = bifrost_types::TraceContext::parse(&parent, None).unwrap();
+        assert_eq!(context.trace_id(), [1; 16]);
+        assert_eq!(context.parent_id(), [span; 8]);
+        assert_eq!(context.flags(), 1);
+        assert_eq!(requests[index].headers[crate::trace::TRACESTATE], "rec=1");
+    }
+}
+
+#[tokio::test]
+async fn trace_recorder_finishes_the_in_flight_attempt_before_cancelled_exchange() {
+    use futures::FutureExt as _;
+
+    let script = ScriptedDispatch::responding(|_| Box::pin(std::future::pending()));
+    let log = RecordingLog::default();
+    let config = NetConfig {
+        trace_recorder: Some(Arc::new(log.clone())),
+        ..NetConfig::default()
+    };
+    let net = crate::test_support::scripted_net(&script, config);
+    let account = net.attach_account(
+        crate::AccountId("cancelled".to_owned()),
+        crate::AccountSpec::new(None),
+    );
+    assert!(
+        account
+            .get("https://origin.test/")
+            .without_bearer_auth()
+            .send()
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(
+        *log.events.lock().unwrap(),
+        [
+            RecorderEvent::Exchange("GET", None),
+            RecorderEvent::Attempt("GET", 0),
+            RecorderEvent::AttemptEnd(TraceOutcome::Cancelled),
+            RecorderEvent::ExchangeEnd(TraceOutcome::Cancelled),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn trace_recorder_decline_keeps_fallback_and_explicit_headers_bypass_it() {
+    let script = ScriptedDispatch::new([
+        canned(StatusCode::OK, b""),
+        canned(StatusCode::OK, b""),
+        canned(StatusCode::OK, b""),
+    ]);
+    let log = RecordingLog {
+        decline: true,
+        ..RecordingLog::default()
+    };
+    let config = NetConfig {
+        trace_recorder: Some(Arc::new(log.clone())),
+        ..NetConfig::default()
+    };
+    let net = crate::test_support::scripted_net(&script, config);
+    let account = net.attach_account(
+        crate::AccountId("fallback".to_owned()),
+        crate::AccountSpec::new(None),
+    );
+    let parent = bifrost_types::TraceContext::new([8; 16], [8; 8], 1, None).unwrap();
+    let explicit = bifrost_types::TraceContext::new([9; 16], [9; 8], 0, None)
+        .unwrap()
+        .traceparent();
+    let inherited = parent.traceparent();
+    parent
+        .scope(async {
+            account
+                .get("https://origin.test/")
+                .without_bearer_auth()
+                .send()
+                .await
+                .unwrap();
+            for traceparent in [explicit.as_str(), "invalid"] {
+                account
+                    .get("https://origin.test/")
+                    .without_bearer_auth()
+                    .header("traceparent", traceparent)
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+    let requests = script.requests();
+    assert_eq!(sent_traceparent(&requests[0]), Some(inherited));
+    assert_eq!(sent_traceparent(&requests[1]), Some(explicit));
+    assert_eq!(sent_traceparent(&requests[2]), None);
+    assert_eq!(
+        *log.events.lock().unwrap(),
+        [RecorderEvent::Exchange("GET", Some([8; 8]))]
+    );
+}

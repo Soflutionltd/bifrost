@@ -2,6 +2,16 @@
 
 use super::*;
 
+use crate::telemetry::{backfill_pages_acknowledged, checkpoint_decision};
+
+pub(super) fn record_ack_error(error: &Error) {
+    checkpoint_decision(if matches!(error, Error::AckRejected(_)) {
+        "rejected"
+    } else {
+        "store_failure"
+    });
+}
+
 impl Writer {
     /// A change receipt another attachment minted (a consumer's saved token
     /// handed to attach, or one replayed across a detach). Such a receipt
@@ -59,6 +69,10 @@ impl Writer {
                     .map_err(|error| Error::AckStore(Box::new(error)))
             }
         };
+        match &answer {
+            Ok(_) => record_withheld(CompletionRefusal::Unvouchable),
+            Err(error) => record_ack_error(error),
+        }
         // Retired as the ordinary path retires a withheld or failed one; a
         // rejection retires nothing.
         if !matches!(answer, Err(Error::AckRejected(_))) {
@@ -79,6 +93,7 @@ impl Writer {
         // request the ledger would refuse. Such a request is rejected and
         // retires nothing.
         if let Err(error) = validate_ack_request(&self.coverage, &req) {
+            record_ack_error(&error);
             tracing::warn!(
                 target: "bifrost.sync.changes",
                 account = ?self.account_id,
@@ -105,6 +120,7 @@ impl Writer {
                 return;
             }
             Err(error) => {
+                checkpoint_decision("store_failure");
                 self.control.retire_publication(req.publication);
                 if let Some(done) = req.complete {
                     let _ = done.send(Err(Error::AckStore(Box::new(error))));
@@ -129,6 +145,7 @@ impl Writer {
                 self.ack_foreign_debt(req).await;
                 return;
             }
+            checkpoint_decision("store_failure");
             self.control.retire_publication(req.publication);
             if let Some(done) = req.complete {
                 let _ = done.send(Err(Error::AckStore(Box::new(error))));
@@ -155,6 +172,7 @@ impl Writer {
             None => None,
         };
         if let Some(error) = refusal {
+            record_ack_error(&error);
             tracing::warn!(
                 target: "bifrost.sync.changes",
                 account = ?self.account_id,
@@ -182,6 +200,15 @@ impl Writer {
             Checkpoint::Change(_) => self.gap_stage(&req.scope),
             _ => super::rebaseline::GapStage::Clear,
         };
+        // The acknowledged-page delta is frozen here, before the write: the
+        // writer is serial, so nothing else moves the frontier in between,
+        // and it is finalized only if this write commits fresh, whether or
+        // not ingress retired the lane before the reply. A rank at or below
+        // the frontier was vouched for by an earlier commit and adds nothing.
+        let page_delta = self
+            .coverage
+            .page_rank(&req.publication)
+            .map(|rank| (rank, rank.saturating_sub(self.acknowledged_rank)));
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
@@ -208,6 +235,19 @@ impl Writer {
             &gap,
         )
         .await;
+        match &result {
+            Ok(AckPersistOutcome::Committed(_)) => {
+                checkpoint_decision("committed");
+                if let Some((rank, delta)) = page_delta {
+                    self.acknowledged_rank = self.acknowledged_rank.max(rank);
+                    backfill_pages_acknowledged(delta);
+                }
+            }
+            Ok(AckPersistOutcome::AlreadyPersisted) => checkpoint_decision("already_persisted"),
+            Ok(AckPersistOutcome::Withheld(reason)) => record_withheld(*reason),
+            Err(AckFailure::Store(_)) => checkpoint_decision("store_failure"),
+            Err(AckFailure::Rejected(_)) => checkpoint_decision("rejected"),
+        }
         match (&gap, &result) {
             (super::rebaseline::GapStage::Covered(revision), _)
             | (
@@ -557,6 +597,15 @@ fn walk_whole(coverage: &PendingCoverage, req: &AckRequest) -> bool {
     coverage
         .walk_watermark(&req.publication)
         .is_none_or(|at_start| at_start == coverage.undelivered_watermark(&checkpoint.scope))
+}
+
+fn record_withheld(reason: CompletionRefusal) {
+    checkpoint_decision(match reason {
+        CompletionRefusal::OpenDebt => "withheld_open_debt",
+        CompletionRefusal::WalkNotWhole => "withheld_walk_not_whole",
+        CompletionRefusal::Unvouchable => "withheld_unvouchable",
+        CompletionRefusal::DeliveryGapPending => "withheld_delivery_gap_pending",
+    });
 }
 
 /// Three reasons, kept apart because they call for different repairs.

@@ -268,6 +268,8 @@ mod hermetic_transport_tests;
 // pub: users build typed ESMTP send options and parameters.
 pub mod extension;
 mod pool;
+#[cfg(feature = "tracing")]
+mod telemetry;
 // pub: transport results and errors expose typed SMTP replies.
 pub mod response;
 #[cfg(any(test, feature = "test-support"))]

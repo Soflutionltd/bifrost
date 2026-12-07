@@ -25,18 +25,47 @@ use bifrost_types::AccountId;
 
 static ATTACHMENTS: AtomicU64 = AtomicU64::new(0);
 
-/// The root span of one attachment of `account_id`.
-pub(crate) fn account_span(account_id: &AccountId) -> tracing::Span {
+/// Allocate an attachment number together with its root span.
+pub(crate) fn account_span(account_id: &AccountId) -> (u64, tracing::Span) {
     let attachment = ATTACHMENTS
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
-    tracing::info_span!(
+    let span = tracing::info_span!(
         target: "bifrost.sync.account",
         parent: None,
         "bifrost.sync.account",
         account_id = %account_id.0,
         attachment,
-    )
+    );
+    (attachment, span)
+}
+
+/// A push provider leg can outlive the consumer wait.
+pub(crate) fn push_operation_span(
+    account: &tracing::Span,
+    cause: &tracing::Span,
+    operation: &'static str,
+) -> tracing::Span {
+    let make_span = || {
+        tracing::info_span!(
+            target: "bifrost.sync.push",
+            parent: account,
+            "bifrost.sync.push.operation",
+            operation,
+            outcome = tracing::field::Empty,
+        )
+    };
+    // An answer can be dropped outside the subscriber that observed the ask.
+    let span = cause
+        .with_subscriber(|(_, dispatch)| tracing::dispatcher::with_default(dispatch, make_span))
+        .or_else(|| {
+            account.with_subscriber(|(_, dispatch)| {
+                tracing::dispatcher::with_default(dispatch, make_span)
+            })
+        })
+        .unwrap_or_else(make_span);
+    span.follows_from(cause);
+    span
 }
 
 /// The span of one long-lived worker of an attachment. `role` is the
@@ -99,6 +128,39 @@ pub(crate) fn stream_failure(recovery: &'static str) {
 pub(crate) fn mutation_outcome(outcome: &'static str) {
     #[cfg(feature = "metrics")]
     metrics::counter!("bifrost_sync_mutation_outcomes_total", "outcome" => outcome).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = outcome;
+}
+
+/// One logical publication reached at least one numbered receiver.
+pub(crate) fn publication(kind: &'static str, token: bool) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(
+        "bifrost_sync_publications_total",
+        "kind" => kind,
+        "token" => if token { "present" } else { "absent" },
+    )
+    .increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = (kind, token);
+}
+
+/// A fresh backfill commit vouched for `pages` more backfill data pages of
+/// the numbered stream than any earlier commit of this attachment. A zero
+/// delta records nothing.
+pub(crate) fn backfill_pages_acknowledged(pages: u64) {
+    #[cfg(feature = "metrics")]
+    if pages > 0 {
+        metrics::counter!("bifrost_sync_backfill_pages_acknowledged_total").increment(pages);
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = pages;
+}
+
+/// The writer decided whether a consumer acknowledgement advanced a checkpoint.
+pub(crate) fn checkpoint_decision(outcome: &'static str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!("bifrost_sync_checkpoint_decisions_total", "outcome" => outcome).increment(1);
     #[cfg(not(feature = "metrics"))]
     let _ = outcome;
 }

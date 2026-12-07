@@ -377,6 +377,14 @@ impl ImapAccountFactory {
         let meter = meter_handle(&cfg, account_id.clone());
         let sessions = registry.session_budget(account_id.clone(), cfg.session_cap());
         let incarnation = registry.session_state::<PoolIncarnations>(account_id.clone(), &sessions);
+        // A session is shared by discovery, pooled commands and background IDLE.
+        // Give it a lifetime independent of the caller who opens the account.
+        let mut cfg = cfg;
+        Arc::make_mut(&mut cfg).imap.connection_parent = Some(tracing::debug_span!(
+            parent: None,
+            "bifrost.imap.pool",
+            account_id = %account_id.0,
+        ));
         let cfg_for_connect = Arc::clone(&cfg);
         let meter_for_connect = meter.clone();
         let budget_for_connect = bandwidth_budget.clone();

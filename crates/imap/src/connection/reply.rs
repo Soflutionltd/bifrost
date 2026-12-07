@@ -50,6 +50,7 @@ const WITHDRAWN: u8 = 3;
 /// naming the payload type.
 pub(in crate::connection) struct CommitGate {
     state: AtomicU8,
+    trace: Option<CommandTrace>,
     /// Woken by a withdrawal from CLAIMED, so a driver parked on its first
     /// bandwidth grant for a command nobody wants returns at once.
     wake: Notify,
@@ -61,6 +62,7 @@ impl CommitGate {
     pub(in crate::connection) fn committed() -> Self {
         Self {
             state: AtomicU8::new(COMMITTED),
+            trace: None,
             wake: Notify::new(),
         }
     }
@@ -78,6 +80,12 @@ impl CommitGate {
         }
     }
 
+    pub(super) fn wire_dispatch(&self) {
+        if let Some(trace) = &self.trace {
+            trace.event("wire_dispatch");
+        }
+    }
+
     /// Resolves once the caller has withdrawn. A notification is only a
     /// wake-up; the state word is the verdict, re-read after every wake.
     pub(in crate::connection) async fn withdrawn(&self) {
@@ -86,6 +94,47 @@ impl CommitGate {
                 return;
             }
             self.wake.notified().await;
+        }
+    }
+}
+
+pub(super) struct CommandTrace {
+    issuer: tracing::Span,
+    connection_id: u64,
+    kind: &'static str,
+}
+
+impl CommandTrace {
+    // The caller already owns channel capacity when it records this edge.
+    pub(super) fn enqueued(connection_id: u64, kind: &'static str) -> Self {
+        let trace = Self {
+            issuer: tracing::Span::current(),
+            connection_id,
+            kind,
+        };
+        trace.event("enqueued");
+        trace
+    }
+
+    pub(super) fn event(&self, phase: &'static str) {
+        let emit = || {
+            tracing::trace!(
+                parent: &self.issuer,
+                connection_id = self.connection_id,
+                kind = self.kind,
+                phase,
+                "IMAP driver command"
+            );
+        };
+        // Driver work may be polled on a thread with a different dispatcher.
+        if self
+            .issuer
+            .with_subscriber(|(_, dispatch)| {
+                tracing::dispatcher::with_default(dispatch, emit);
+            })
+            .is_none()
+        {
+            emit();
         }
     }
 }
@@ -154,12 +203,22 @@ impl Unanswered {
 /// One admission cell holding `payload`, split into its driver and caller
 /// halves. `abandoned` is the connection's flag, set by `Pending::drop` when
 /// the caller leaves a committed exchange unanswered.
+#[cfg(test)]
 pub(super) fn reply_channel<P, T>(
     payload: P,
     abandoned: &AtomicBool,
 ) -> (Reply<P, T>, Pending<'_, P, T>) {
+    traced_reply_channel(payload, abandoned, None)
+}
+
+pub(super) fn traced_reply_channel<P, T>(
+    payload: P,
+    abandoned: &AtomicBool,
+    trace: Option<CommandTrace>,
+) -> (Reply<P, T>, Pending<'_, P, T>) {
     let gate = Arc::new(CommitGate {
         state: AtomicU8::new(QUEUED),
+        trace,
         wake: Notify::new(),
     });
     let payload = Arc::new(Mutex::new(Some(payload)));
@@ -198,6 +257,9 @@ impl<P, T> Reply<P, T> {
             .state
             .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        if let Some(trace) = &self.gate.trace {
+            trace.event("claimed");
+        }
         let payload = self
             .payload
             .lock()
@@ -294,6 +356,9 @@ impl<P, T> Pending<'_, P, T> {
                 Ordering::Acquire,
             ) {
                 Ok(QUEUED) => {
+                    if let Some(trace) = &self.gate.trace {
+                        trace.event("claimed");
+                    }
                     let payload = self
                         .payload
                         .lock()

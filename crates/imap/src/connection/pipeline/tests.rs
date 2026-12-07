@@ -147,6 +147,8 @@ impl DetachedPipeline {
             tokio::sync::watch::channel(super::super::driver::ConnectionStateSnapshot::default());
         let (_events_tx, events_rx) = tokio::sync::mpsc::channel(1);
         let conn = super::super::ImapConnection {
+            connection_id: 0,
+            connection_span: tracing::Span::none(),
             cmd_tx,
             state_rx,
             events_rx: tokio::sync::Mutex::new(events_rx),

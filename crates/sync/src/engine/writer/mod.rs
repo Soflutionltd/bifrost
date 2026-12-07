@@ -142,6 +142,7 @@ async fn run_ack_writer(
         ledger: None,
         pending_debt: Vec::new(),
         completed_backfills: HashMap::new(),
+        acknowledged_rank: 0,
         backfill_permits: BackfillPermits::default(),
         latched_purges: HashSet::new(),
         latched_restarts: HashSet::new(),
@@ -493,6 +494,11 @@ struct Writer {
     // Positive evidence for the generation that earned it. A resume read
     // can detect broken ordering without another store read.
     completed_backfills: HashMap<CursorScope, crate::LaneGeneration>,
+    /// The highest backfill delivery rank a fresh commit has vouched for
+    /// (`PendingCoverage::rank_numbered_send`): the acknowledged-page count's
+    /// frontier. One value for the attachment, raised only by the serial ack
+    /// path, so it is bounded and needs no reset or discard handling.
+    acknowledged_rank: u64,
     backfill_permits: BackfillPermits,
     /// Purges dequeued while the ledger is unavailable, owed into it after
     /// load or reconciliation, one entry per lane still owed. See
@@ -593,6 +599,7 @@ impl Writer {
                     Error::AckStore(Box::new(error))
                 }
             };
+            acknowledge::record_ack_error(&answer);
             if let Some(done) = req.complete {
                 let _ = done.send(Err(answer));
             }

@@ -75,6 +75,8 @@ pub(crate) struct SmtpConnection {
     /// the stream spends per syscall, re-arming the socket after admission.
     /// The configured value is kept here to restore it after each reply.
     read_timeout: Option<Duration>,
+    #[cfg(feature = "tracing")]
+    pub(in crate::transport::smtp) telemetry: Option<super::super::telemetry::ConnectionTrace>,
 }
 
 impl SmtpConnection {
@@ -143,6 +145,8 @@ impl SmtpConnection {
             protocol,
             command_buffer: Zeroizing::new(String::new()),
             retire: false,
+            #[cfg(feature = "tracing")]
+            telemetry: None,
             read_timeout: None,
         };
         conn.set_timeout(timeout).map_err(error::connection_io)?;
@@ -171,14 +175,13 @@ impl SmtpConnection {
             protocol,
             command_buffer: Zeroizing::new(String::new()),
             retire: false,
+            #[cfg(feature = "tracing")]
+            telemetry: None,
             read_timeout: None,
         };
         conn.set_timeout(timeout).map_err(error::network)?;
         conn.initialize(hello_name)?;
 
-        // Print server information
-        #[cfg(feature = "tracing")]
-        tracing::debug!("server {}", conn.server_info);
         Ok(conn)
     }
 
@@ -200,13 +203,13 @@ impl SmtpConnection {
             protocol,
             command_buffer: Zeroizing::new(String::new()),
             retire: false,
+            #[cfg(feature = "tracing")]
+            telemetry: None,
             read_timeout: None,
         };
         conn.set_timeout(timeout).map_err(error::network)?;
         conn.initialize(hello_name)?;
 
-        #[cfg(feature = "tracing")]
-        tracing::debug!("server {}", conn.server_info);
         Ok(conn)
     }
 

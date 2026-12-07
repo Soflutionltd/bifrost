@@ -1,4 +1,6 @@
 #![allow(clippy::wildcard_imports)]
+use tracing::Instrument;
+
 use super::lifecycle::build_default_tls_connector;
 use super::*;
 
@@ -20,6 +22,7 @@ pub struct ImapConfig {
     pub(crate) keepalive: Option<TcpKeepalive>,
     /// Optional custom native-tls connector.
     pub(crate) tls_connector: Option<native_tls::TlsConnector>,
+    pub(crate) connection_parent: Option<tracing::Span>,
 }
 
 impl ImapConfig {
@@ -36,6 +39,7 @@ impl ImapConfig {
                 Duration::from_secs(60),
             )),
             tls_connector: None,
+            connection_parent: None,
         }
     }
 
@@ -100,6 +104,7 @@ impl ImapConfig {
                 .await?;
         let outcome = conn
             .authenticate_best(credentials, policy, self.command_timeout)
+            .instrument(conn.connection_span.clone())
             .await?;
         Ok((conn, outcome))
     }
@@ -139,6 +144,7 @@ impl ImapConnection {
                 meter_sink,
                 bandwidth_budget,
                 leases,
+                config.connection_parent.as_ref(),
             )
             .await?
         } else {
@@ -151,6 +157,7 @@ impl ImapConnection {
                 meter_sink,
                 bandwidth_budget,
                 leases,
+                config.connection_parent.as_ref(),
             )
             .await?
         };
@@ -158,7 +165,8 @@ impl ImapConnection {
         if let Some(keepalive) = config.keepalive {
             setup_keepalive_cancel_safe(
                 &conn,
-                conn.set_keepalive(keepalive, config.command_timeout),
+                conn.set_keepalive(keepalive, config.command_timeout)
+                    .instrument(conn.connection_span.clone()),
             )
             .await?;
         }

@@ -341,6 +341,25 @@ impl<R: Runtime> Transport<Lmtp, R> {
     }
 }
 
+macro_rules! submission {
+    ([], $span:ident, $body:block) => {{
+        #[cfg(feature = "tracing")]
+        let $span = tracing::debug_span!("bifrost.smtp.submission", connection_id = tracing::field::Empty);
+        #[cfg(feature = "tracing")]
+        let _entered = $span.enter();
+        $body
+    }};
+    ([async], $span:ident, $body:block) => {{
+        #[cfg(feature = "tracing")]
+        {
+            let $span = tracing::debug_span!("bifrost.smtp.submission", connection_id = tracing::field::Empty);
+            tracing::Instrument::instrument(async $body, $span.clone()).await
+        }
+        #[cfg(not(feature = "tracing"))]
+        $body
+    }};
+}
+
 // Runtime substitution is syntactic because a blocking result and a future
 // have different calling conventions. Keep checkout, validation and resolution
 // in this one body; the pools and connections own runtime-specific I/O.
@@ -389,11 +408,19 @@ macro_rules! transport_methods {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<$output, Error> {
-        let mut conn = self.inner.connection() $($wait)* ?;
+        submission!([$($async)*], span, {
+            let mut conn = self.inner.connection() $($wait)* ?;
+            #[cfg(feature = "tracing")]
+            if let Some(telemetry) = &conn.telemetry {
+                telemetry.record_submission(&span);
+            }
 
-        let result = conn.$send(envelope, email, options) $($wait)* ?;
+            let result = conn.$send(envelope, email, options) $($wait)* ?;
 
-        Ok(result)
+            #[cfg(feature = "tracing")]
+            super::telemetry::SubmissionResult::record_recipients(&result);
+            Ok(result)
+        })
     }
 
     /// Sends an email with `BDAT ... LAST`.
@@ -411,11 +438,19 @@ macro_rules! transport_methods {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<$output, Error> {
-        let mut conn = self.inner.connection() $($wait)* ?;
+        submission!([$($async)*], span, {
+            let mut conn = self.inner.connection() $($wait)* ?;
+            #[cfg(feature = "tracing")]
+            if let Some(telemetry) = &conn.telemetry {
+                telemetry.record_submission(&span);
+            }
 
-        let result = conn.$bdat(envelope, email, options) $($wait)* ?;
+            let result = conn.$bdat(envelope, email, options) $($wait)* ?;
 
-        Ok(result)
+            #[cfg(feature = "tracing")]
+            super::telemetry::SubmissionResult::record_recipients(&result);
+            Ok(result)
+        })
     }
 
     /// Send recipients while returning the caller's payload in every outcome lane.
@@ -469,36 +504,58 @@ macro_rules! transport_methods {
         email: &[u8],
         options: &SendOptions,
     ) -> Result<BatchOutcome<()>, AccountError> {
-        let ctx = SmtpErrorContext::send($dialect);
+        submission!([$($async)*], span, {
+            let ctx = SmtpErrorContext::send($dialect);
 
-        bifrost_types::error::validate_batch_input(
-            &recipients,
-            $dialect.into(),
-            bifrost_types::error::AccountOperation::Send,
-        )?;
+            bifrost_types::error::validate_batch_input(
+                &recipients,
+                $dialect.into(),
+                bifrost_types::error::AccountOperation::Send,
+            )?;
 
-        let batch_recipients: Vec<SmtpBatchRecipient> = recipients
-            .into_iter()
-            .map(SmtpBatchRecipient::from)
-            .collect();
+            let batch_recipients: Vec<SmtpBatchRecipient> = recipients
+                .into_iter()
+                .map(SmtpBatchRecipient::from)
+                .collect();
 
-        let mut conn = self
-            .inner
-            .connection() $($wait)*
-            .map_err(|e| batch_level_error(e, ctx.clone()))?;
+            let mut conn = self
+                .inner
+                .connection() $($wait)*
+                .map_err(|e| batch_level_error(e, ctx.clone()))?;
+            #[cfg(feature = "tracing")]
+            if let Some(telemetry) = &conn.telemetry {
+                telemetry.record_submission(&span);
+            }
 
-        match conn.$batch(from, batch_recipients, email, options) $($wait)* {
-            Ok(progress) => Ok(progress.resolve()),
-            Err((e, _progress)) => Err(batch_level_error(e, ctx)),
-        }
+            match conn.$batch(from, batch_recipients, email, options) $($wait)* {
+                Ok(progress) => {
+                    let outcome = progress.resolve();
+                    #[cfg(feature = "tracing")]
+                    super::telemetry::record_recipients(
+                        outcome.succeeded().len(), outcome.failed().len(), outcome.uncertain().len(),
+                    );
+                    Ok(outcome)
+                }
+                Err((e, _progress)) => Err(batch_level_error(e, ctx)),
+            }
+        })
     }
         }
         impl $trait for Transport<$d, $r> {
             type Ok = $output;
             type Error = Error;
             $($async)* fn send_raw(&self, envelope: &Envelope, email: &[u8]) -> Result<Self::Ok, Error> {
-                let mut conn = self.inner.connection() $($wait)* ?;
-                conn.$direct(envelope, email) $($wait)*
+                submission!([$($async)*], span, {
+                    let mut conn = self.inner.connection() $($wait)* ?;
+                    #[cfg(feature = "tracing")]
+                    if let Some(telemetry) = &conn.telemetry {
+                        telemetry.record_submission(&span);
+                    }
+                    let result = conn.$direct(envelope, email) $($wait)* ?;
+                    #[cfg(feature = "tracing")]
+                    super::telemetry::SubmissionResult::record_recipients(&result);
+                    Ok(result)
+                })
             }
             $($async)* fn shutdown(&self) {
                 self.inner.shutdown() $($wait)*;

@@ -5522,3 +5522,89 @@ async fn ckpt_resolution_refuses_a_watermarked_replay_after_store_retirement() {
     drop(writer);
     task.await.unwrap();
 }
+
+/// The acknowledged-pages counter follows the writer's rank frontier: a fresh
+/// commit of rank `n` adds the ranks above the frontier, a late older receipt
+/// adds nothing, and a write the store refuses counts nothing and leaves the
+/// frontier where it was, so the next commit still adds the whole gap.
+///
+/// Bites: counting from the receipt's rank alone (no frontier) makes the late
+/// older receipt add its rank; counting before the store write makes the
+/// refused write add its rank and the later commit come up short.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn backfill_pages_acknowledged_follows_the_frontier_and_the_commit() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use std::sync::atomic::Ordering;
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    // Each snapshot reports only what was recorded since the last one, so the
+    // running total is kept here.
+    let total = std::cell::Cell::new(0_u64);
+    let acknowledged = || -> u64 {
+        let recent: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| {
+                key.key().name() == "bifrost_sync_backfill_pages_acknowledged_total"
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => count,
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .sum();
+        total.set(total.get() + recent);
+        total.get()
+    };
+
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    let lane = writer
+        .read_backfill_lane(scope.clone())
+        .await
+        .expect("lane read");
+    let mint = |partition: &[u8]| {
+        let mut token = coverage.register(
+            Checkpoint::Backfill(backfill_row(&scope, partition, 1)),
+            crate::cursor::CoverageClaim {
+                lane_generation: Some(lane.generation),
+                reports: Vec::new(),
+                generation: coverage.next_generation(),
+            },
+        );
+        coverage.rank_numbered_send(&mut token);
+        coverage.numbered_send_reached(&token);
+        token
+    };
+    let first = mint(b"p1");
+    let second = mint(b"p2");
+    let third = mint(b"p3");
+    let fourth = mint(b"p4");
+    let fifth = mint(b"p5");
+
+    // Rank 3 commits first and vouches for the whole prefix.
+    assert!(writer.ack(third).await.is_ok());
+    assert_eq!(acknowledged(), 3);
+    // A late older receipt commits its row and adds nothing.
+    assert!(writer.ack(first).await.is_ok());
+    assert_eq!(acknowledged(), 3, "a late older receipt must add nothing");
+    assert!(writer.ack(second).await.is_ok());
+    assert_eq!(acknowledged(), 3);
+
+    // A refused store write counts nothing and leaves the frontier alone.
+    store.fail_transitions.store(true, Ordering::SeqCst);
+    assert!(matches!(writer.ack(fourth).await, Err(Error::AckStore(_))));
+    store.fail_transitions.store(false, Ordering::SeqCst);
+    assert_eq!(acknowledged(), 3, "an uncommitted write must count nothing");
+    // The next commit adds the whole gap above the unmoved frontier.
+    assert!(writer.ack(fifth).await.is_ok());
+    assert_eq!(acknowledged(), 5);
+    drop(writer);
+    task.await.unwrap();
+}

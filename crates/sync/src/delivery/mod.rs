@@ -78,6 +78,31 @@ impl MultiplexerEvent {
     }
 }
 
+/// Classify the principal event of one numbered publication. Completion is
+/// encoded as a batch on the backfill lane, but contributes no data page.
+#[cfg(feature = "metrics")]
+fn record_publication(event: &MultiplexerEvent) {
+    let kind = match event.event.as_ref() {
+        SyncEvent::Batch(_)
+            if matches!(
+                &event.checkpoint,
+                Some(Checkpoint::Backfill(row))
+                    if crate::backfill::marker::BackfillKey::decode(&row.partition).is_completion()
+            ) =>
+        {
+            "backfill_complete"
+        }
+        SyncEvent::Batch(_) => "batch",
+        SyncEvent::Progress(_) => "progress",
+        SyncEvent::Warning(_) => "warning",
+        SyncEvent::Terminated(_) => "terminated",
+        SyncEvent::Done(_) => "done",
+        SyncEvent::CaughtUp { .. } => "caught_up",
+        _ => "other",
+    };
+    crate::telemetry::publication(kind, event.publication.is_some());
+}
+
 /// A numbered change receiver or a best-effort observer.
 ///
 /// Numbered subscriptions receive data through bounded queues and participate
@@ -568,7 +593,7 @@ impl PagePublisher {
         }
         reservation
             .admit(|admission| {
-                let Ok(id) = self.control.publish_walk_marker_if_fence(
+                let Ok(mut id) = self.control.publish_walk_marker_if_fence(
                     checkpoint,
                     watermark,
                     fence,
@@ -576,6 +601,7 @@ impl PagePublisher {
                 ) else {
                     return false;
                 };
+                admission.rank(&self.coverage, &mut id);
                 event.publication = Some(id.clone());
                 let reached = matches!(
                     admission.publish_inventory_if_fence(
@@ -724,7 +750,7 @@ impl PagePublisher {
         reservation
             .admit(|admission| {
                 let claim = claim.take().expect("admit runs once");
-                let id = match self.control.publish_checkpoint_if_fence_at(
+                let mut id = match self.control.publish_checkpoint_if_fence_at(
                     checkpoint,
                     claim,
                     fence,
@@ -736,6 +762,7 @@ impl PagePublisher {
                     Ok(id) => id,
                     Err(claim) => return PagePublish::Refused(claim),
                 };
+                admission.rank(&self.coverage, &mut id);
                 event.publication = Some(id.clone());
                 let sent = admission.publish_inventory_if_fence(
                     event,
@@ -857,6 +884,9 @@ impl SubscriberState {
         {
             let _ = tx.send(marker.event.clone());
         }
+        if !reached.is_empty() {
+            crate::telemetry::publication("topology", marker.destructive);
+        }
         if marker.destructive {
             self.topology.held_by(reached);
         }
@@ -889,6 +919,14 @@ impl SubscriberState {
                 ))
                 .expect("numbered receiver drops under the delivery lock");
         }
+        // Before telemetry and the observer broadcast, still under the
+        // delivery lock: the rank a numbered receiver now holds is never
+        // handed to a later mint (`PendingCoverage::rank_numbered_send`).
+        if let (Some(coverage), Some(id)) = (&self.coverage, &event.publication) {
+            coverage.numbered_send_reached(id);
+        }
+        #[cfg(feature = "metrics")]
+        record_publication(event);
     }
 
     fn min_live(&self) -> Option<ReceiverSequence> {
@@ -1608,7 +1646,17 @@ impl ChangeDelivery {
         };
         coverage
             .with_rebaseline_unit(scope, fence, unit, send)
-            .map(|reached| (event, reached))
+            .map(|reached| {
+                if !reached.is_empty() {
+                    use crate::cursor::coverage::RebaselineUnit;
+                    let kind = match unit {
+                        RebaselineUnit::Begin(_) => "rebaseline_begin",
+                        RebaselineUnit::End { .. } => "rebaseline_end",
+                    };
+                    crate::telemetry::publication(kind, event.publication.is_some());
+                }
+                (event, reached)
+            })
     }
 
     /// `PendingCoverage::release_rebaseline_attempt` under this delivery
@@ -1649,7 +1697,7 @@ impl ChangeDelivery {
                 }
                 let permit = Arc::new(admission.permit.take().expect("one send per admission"));
                 let state = &admission.state;
-                coverage
+                let result = coverage
                     .with_scope_fence(
                         scope,
                         fence,
@@ -1672,7 +1720,11 @@ impl ChangeDelivery {
                             FencedSend::Sent(reached)
                         },
                     )
-                    .unwrap_or(FencedSend::Refused)
+                    .unwrap_or(FencedSend::Refused);
+                if result == FencedSend::Sent(true) {
+                    crate::telemetry::publication("rebaseline_page", event.publication.is_some());
+                }
+                result
             })
             .unwrap_or(FencedSend::Closed)
     }
@@ -1751,6 +1803,20 @@ pub struct DeliveryAdmission<'a> {
 }
 
 impl DeliveryAdmission<'_> {
+    /// Give a backfill publication minted under this admission its delivery
+    /// rank when the send will reach a numbered receiver: the same test the
+    /// enqueue makes, and membership cannot change while the admission is
+    /// held.
+    pub(crate) fn rank(
+        &self,
+        coverage: &crate::cursor::PendingCoverage,
+        id: &mut crate::cursor::AckToken,
+    ) {
+        if !self.state.numbered.is_empty() {
+            coverage.rank_numbered_send(id);
+        }
+    }
+
     fn send(&mut self, lead: Option<MultiplexerEvent>, event: MultiplexerEvent) {
         let permit = self.permit.take().expect("one send per admission");
         self.state.enqueue(permit, lead.as_ref(), &event);
@@ -1762,6 +1828,13 @@ impl DeliveryAdmission<'_> {
         }
     }
 
+    /// Sends an already minted publication as it is. Its delivery rank
+    /// (`PublicationReceipt::page_rank`) is whatever its mint gave it: a
+    /// ranked token resent repeats its rank, and a token minted while no
+    /// numbered receiver was live stays unranked, so a fresh commit of it
+    /// adds nothing to the acknowledged-page count. That undercount is
+    /// accepted for a caller forwarding an observer's copy here; giving it a
+    /// rank now could duplicate a rank a numbered receiver already holds.
     pub fn publish_backfill(
         mut self,
         event: MultiplexerEvent,

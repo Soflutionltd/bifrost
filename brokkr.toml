@@ -24,6 +24,8 @@ description = "Every sweep, tests concurrent within each binary"
 sweeps = [
     "workspace",
     "smtp-dkim",
+    "smtp-tracing",
+    "smtp-tracing-raw",
     "metrics",
     "jmap-calendars-off",
     "jmap-contacts-off",
@@ -44,8 +46,8 @@ test_threads = 0
 # selection donates the non-default features that in-workspace consumers ask
 # for - bifrost-sync pulls `bifrost-jmap/sync`, bifrost-imap pulls
 # `bifrost-smtp/tokio`, and dav-core's dev-dependency pulls
-# `bifrost-net/test-support`. The one all-features flag nothing donates is
-# smtp's `dkim`, which the next entry covers.
+# `bifrost-net/test-support`. The following sweeps cover SMTP's optional
+# DKIM and tracing features and the workspace's optional metrics.
 [[check]]
 name = "workspace"
 
@@ -55,6 +57,20 @@ name = "workspace"
 name = "smtp-dkim"
 packages = ["bifrost-smtp"]
 features = ["dkim"]
+
+# Exercise tracing on both runtimes, with and without the account API.
+[[check]]
+name = "smtp-tracing"
+packages = ["bifrost-smtp"]
+features = ["tokio", "tracing"]
+feature_unification = "package"
+
+[[check]]
+name = "smtp-tracing-raw"
+packages = ["bifrost-smtp"]
+no_default_features = true
+features = ["tokio", "tracing", "test-support"]
+feature_unification = "package"
 
 # The `metrics` features of net-core, net and sync: optional, enabled by no
 # workspace member, so invisible to every other sweep. Each crate's own

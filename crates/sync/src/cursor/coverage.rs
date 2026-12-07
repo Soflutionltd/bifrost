@@ -109,6 +109,18 @@ pub struct PublicationReceipt {
     /// `None` for every other publication, and for a token decoded from a
     /// codec version older than 8.
     pub(crate) settlement: Option<EndSettlement>,
+    /// For a backfill publication that went to a numbered receiver: its place
+    /// in this ledger's account-wide sequence of backfill DATA pages that
+    /// reached numbered fan-out (a completion marker carries the count at its
+    /// send and adds none). The ack writer counts durably acknowledged pages
+    /// from it: an acknowledgement certifies every data publication before it
+    /// in numbered-stream order, so a fresh commit of rank `n` vouches for
+    /// every ranked page through `n` (see [`PendingCoverage::rank_numbered_send`]).
+    /// `None` for every other publication, for one minted while no numbered
+    /// receiver was live (an observer-only send must not carry a position in
+    /// the numbered stream), and for a token decoded from a codec version
+    /// older than 9. Meaningful only to the ledger that minted it.
+    pub(crate) page_rank: Option<u64>,
 }
 
 /// What a complete rebaseline End's acknowledgement names: the demand and the
@@ -1149,6 +1161,13 @@ pub struct PendingCoverage {
     /// [`PublicationReceipt::issuer`].
     issuer: u128,
     next_generation: AtomicU64,
+    /// How many backfill data pages of this ledger reached numbered fan-out,
+    /// account-wide. One counter, never reset: see
+    /// [`PendingCoverage::rank_numbered_send`]. Atomic rather than under the
+    /// ledger guard because the enqueue that advances it runs inside a fenced
+    /// send that already holds that guard; every read and write happens under
+    /// the delivery lock, which is what orders them.
+    backfill_rank: AtomicU64,
     loss: LossLedger,
     /// Pulsed whenever backfill capacity is freed, so a producer parked on the
     /// bound wakes without polling. Every path that removes or lightens a
@@ -1300,6 +1319,7 @@ impl Default for PendingCoverage {
             // Standalone registries start at zero. The account writer restores
             // durable proof order before installing any producers.
             next_generation: AtomicU64::new(0),
+            backfill_rank: AtomicU64::new(0),
             loss: LossLedger::default(),
             capacity: tokio::sync::Notify::new(),
             owners: Mutex::new(HashMap::new()),
@@ -1502,6 +1522,7 @@ impl PendingCoverage {
             issuer: Some(self.issuer),
             chain: None,
             settlement,
+            page_rank: None,
         };
         let mut ledger = self.guard();
         let id = self.mint(&mut ledger, receipt);
@@ -1678,6 +1699,7 @@ impl PendingCoverage {
             issuer: Some(self.issuer),
             chain: chain.filter(|_| matches!(stream, PublicationStream::Change(_))),
             settlement: settlement.filter(|_| matches!(stream, PublicationStream::Change(_))),
+            page_rank: None,
         };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
@@ -3298,6 +3320,69 @@ impl PendingCoverage {
             gate.epoch += 1;
         }
         true
+    }
+
+    /// Rank a freshly minted backfill publication for a send that WILL reach
+    /// a numbered receiver. The caller holds the delivery lock under which it
+    /// minted `id` and will send it, and calls this only when a numbered
+    /// receiver is live under that lock, before the token is visible to
+    /// anyone.
+    ///
+    /// The durably acknowledged backfill page count rests on this order, and
+    /// the shape was settled against two alternatives that each need state the
+    /// ledger cannot bound. A per-walk ordinal with a per-walk acknowledged
+    /// watermark loses its basis when a saved receipt of an older walk commits
+    /// after its live claim is gone, and keeping every walk's watermark grows
+    /// without bound. Inferring missing pages from the loss ledger fails
+    /// because that ledger counts disturbances (markers, unstamped folds,
+    /// evictions), not pages. The rank instead reads the acknowledgement
+    /// contract directly: an acknowledgement certifies every data publication
+    /// before it in numbered-stream order, so a fresh commit of rank `n`
+    /// vouches for every ranked page through `n`, whichever walk, scope or
+    /// partition published it, and an older rank committing later vouches
+    /// for nothing new. Support reading the counter sees what consumers have
+    /// certified, which is what an Outlook-style deployment asks of it.
+    ///
+    /// A data page takes the next rank; a completion marker takes the current
+    /// count and adds none. The counter advances only once the numbered
+    /// enqueue happened ([`Self::numbered_send_reached`]), so a ranked mint
+    /// whose fenced send is refused (nothing sent to anyone) leaves its rank
+    /// to the next page. An observer-only send is minted unranked: it holds no
+    /// place in the numbered stream.
+    pub(crate) fn rank_numbered_send(&self, id: &mut AckToken) {
+        if !self.minted_here(id) {
+            return;
+        }
+        let Some(Checkpoint::Backfill(checkpoint)) = id.1.checkpoint.as_ref() else {
+            return;
+        };
+        let completion =
+            crate::backfill::marker::BackfillKey::decode(&checkpoint.partition).is_completion();
+        let current = self.backfill_rank.load(Ordering::Relaxed);
+        let rank = if completion { current } else { current + 1 };
+        std::sync::Arc::make_mut(&mut id.1).page_rank = Some(rank);
+    }
+
+    /// A ranked backfill data page was enqueued to the numbered receivers:
+    /// the count of pages in the numbered stream now includes it. Called
+    /// under the same delivery lock, immediately after the enqueue and before
+    /// any observer or telemetry sees the event, so no later mint can reuse a
+    /// rank a receiver holds. A resend of an already ranked publication
+    /// repeats its rank and moves nothing.
+    pub(crate) fn numbered_send_reached(&self, id: &AckToken) {
+        let Some(rank) = id.1.page_rank.filter(|_| self.minted_here(id)) else {
+            return;
+        };
+        self.backfill_rank.fetch_max(rank, Ordering::Relaxed);
+    }
+
+    /// The delivery rank a backfill acknowledgement vouches through, for a
+    /// receipt this ledger minted.
+    pub(crate) fn page_rank(&self, id: &AckToken) -> Option<u64> {
+        if !self.minted_here(id) || !matches!(id.1.checkpoint, Some(Checkpoint::Backfill(_))) {
+            return None;
+        }
+        id.1.page_rank
     }
 
     /// Snapshot of one scope's undelivered counter. A walk compares two

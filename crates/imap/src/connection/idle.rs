@@ -94,7 +94,9 @@ impl ImapConnection {
         // (`InvalidState`); the driver re-checks at the head of its queue.
         let admitted = self.admit_command(&crate::types::Command::Idle)?;
 
-        use super::reply::{Expired, Withdrawal, may_send, on_expiry, reply_channel};
+        use super::reply::{
+            CommandTrace, Expired, Withdrawal, may_send, on_expiry, traced_reply_channel,
+        };
         // Strict admission: the event deadline exists before anything is
         // submitted, and channel capacity is raced against cancellation and
         // that deadline, so a full channel cannot hold `idle()` past either.
@@ -117,7 +119,11 @@ impl ImapConnection {
             });
         }
         let (done_tx, done_rx) = oneshot::channel();
-        let (reply, mut pending) = reply_channel(done_rx, &self.abandoned);
+        let (reply, mut pending) = traced_reply_channel(
+            done_rx,
+            &self.abandoned,
+            Some(CommandTrace::enqueued(self.connection_id, "idle")),
+        );
         permit.send(DriverCommand::Idle {
             reply,
             _admitted: admitted,

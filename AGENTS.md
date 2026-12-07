@@ -85,6 +85,9 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
   bifrost-imap, `bifrost-net/test-support` via dav-core's dev-dependency).
 - `smtp-dkim` - `bifrost-smtp` with `dkim`, an optional feature no member
   enables.
+- `smtp-tracing` and `smtp-tracing-raw` - `bifrost-smtp` with `tracing`
+  and `tokio`, with and without the default `account-error` feature. The
+  raw sweep also enables `test-support` for socket-free tracing transcripts.
 - `metrics` - `bifrost-net-core`, `bifrost-net` and `bifrost-sync` with their
   `metrics` features, which no member enables either.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus

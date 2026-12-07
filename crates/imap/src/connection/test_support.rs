@@ -133,6 +133,8 @@ pub(crate) fn detached(
     drop(events_tx);
 
     ImapConnection {
+        connection_id: 0,
+        connection_span: tracing::Span::none(),
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),
@@ -209,20 +211,32 @@ async fn driver_pair_with_capacity_and_budget(
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
     let (state_tx, state_rx) = tokio::sync::watch::channel(proto_state.snapshot());
     let inbound_bytes = wire_reader.metering().inbound_counter();
+    let telemetry = super::lifecycle::ConnectionTrace::new(None);
+    let connection_id = telemetry.id;
+    let connection_span = telemetry.span.clone();
     let driver_task = super::DriverTask::spawn(
-        driver::driver_task(
-            wire_reader,
-            proto_state,
-            tag_gen,
-            cmd_rx,
-            state_tx,
-            event_sink,
+        tracing::Instrument::instrument(
+            async move {
+                let _telemetry = telemetry;
+                driver::driver_task(
+                    wire_reader,
+                    proto_state,
+                    tag_gen,
+                    cmd_rx,
+                    state_tx,
+                    event_sink,
+                )
+                .await;
+            },
+            connection_span.clone(),
         ),
         inbound_bytes,
         leases.take(),
     );
 
     let conn = ImapConnection {
+        connection_id,
+        connection_span,
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),

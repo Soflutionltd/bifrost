@@ -4501,7 +4501,18 @@ async fn a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown(
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late() {
     let gate = Arc::new(tokio::sync::Notify::new());
-    let initial = Arc::new(push_capable("old"));
+    let trace = bifrost_types::TraceContext::new([7; 16], [5; 8], 1, Some("vendor=ask".into()))
+        .expect("valid trace context");
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let mut initial = push_capable("old");
+    initial.unsubscribe_error_hook = Some(Arc::new({
+        let seen = Arc::clone(&seen);
+        move |_| {
+            *seen.lock().expect("trace lock") = bifrost_types::TraceContext::current();
+            None
+        }
+    }));
+    let initial = Arc::new(initial);
     *initial.push_subscribe_park.lock().expect("park lock") = Some((0, Arc::clone(&gate)));
     let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![Arc::<
         common::StubAccount,
@@ -4511,7 +4522,10 @@ async fn an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late() {
     .await;
 
     let started = tokio::time::Instant::now();
-    let first = fixture.engine.subscribe_push(&fixture.id, &[SCOPE]).await;
+    let first = trace
+        .clone()
+        .scope(fixture.engine.subscribe_push(&fixture.id, &[SCOPE]))
+        .await;
     assert!(
         matches!(
             first,
@@ -4551,6 +4565,7 @@ async fn an_unanswered_subscribe_is_bounded_never_recorded_and_deleted_late() {
     settle(|| unsubscribed(&initial) == ["old"]).await;
     settle(|| fixture.slot.subscriptions.debt() == crate::push::subscription::PushDebt::default())
         .await;
+    assert_eq!(*seen.lock().expect("trace lock"), Some(trace));
     assert!(
         fixture.slot.subscriptions.is_empty(),
         "a late answer is never registered"

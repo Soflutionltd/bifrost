@@ -53,6 +53,25 @@ and direct SMTP and LMTP abort with a parse error carrying in-flight evidence.
 LMTP batches preserve earlier definitive statuses and mark unresolved recipients
 uncertain before aborting on an intermediate final status.
 
+## Connection and submission telemetry
+
+With `tracing` enabled, blocking and Tokio SMTP/LMTP pools allocate a
+process-local `connection_id` at dial. The `bifrost.smtp.connection` span
+belongs to its `bifrost.smtp.pool` span independently of the submitting
+caller. Lifecycle events use the same ID through setup, establishment,
+checkout reuse and retirement. A retirement with `established=false`
+identifies an attempt that ended during setup. These events let support
+correlate intermittent send failures across pool checkouts and distinguish
+a failed dial from disposal of an established session.
+
+The caller's `bifrost.smtp.submission` span records the ID after checkout.
+Direct LMTP and account batch sends emit bounded recipient counts and an
+outcome, including `partial` when some recipients accepted delivery and
+others failed or remain uncertain. An enterprise send queue needs to
+distinguish that outcome from a fully accepted send. Reply diagnostics
+record numeric SMTP status codes. Lifecycle and submission fields carry no
+server reply text, addresses, credentials or message content.
+
 ## Feature boundaries
 
 The default `account-error` feature enables shared account-error translation,

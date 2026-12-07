@@ -179,13 +179,6 @@ enum CodecStatus {
     StartOfNewLine,
 }
 
-/// Returns the string replacing all the CRLF with "\<CRLF\>"
-/// Used for debug displays
-#[cfg(feature = "tracing")]
-pub(super) fn escape_crlf(string: &str) -> String {
-    string.replace("\r\n", "<CRLF>")
-}
-
 /// Grouped reads leave stream-state restoration and surplus checks to the drain.
 #[derive(Clone, Copy)]
 pub(super) enum ReplyMode {
@@ -310,16 +303,5 @@ mod test {
         // reader will buffer.
         assert_eq!(MAX_RESPONSE_LINE_BYTES, 1000);
         assert_eq!(MAX_RESPONSE_BYTES, 100_000);
-    }
-
-    #[test]
-    #[cfg(feature = "tracing")]
-    fn test_escape_crlf() {
-        assert_eq!(escape_crlf("\r\n"), "<CRLF>");
-        assert_eq!(escape_crlf("EHLO my_name\r\n"), "EHLO my_name<CRLF>");
-        assert_eq!(
-            escape_crlf("EHLO my_name\r\nSIZE 42\r\n"),
-            "EHLO my_name<CRLF>SIZE 42<CRLF>"
-        );
     }
 }

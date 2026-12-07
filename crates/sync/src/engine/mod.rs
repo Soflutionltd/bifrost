@@ -1029,14 +1029,14 @@ fn spawn_push_deletes(
     account: Arc<crate::types::Incarnation>,
     records: Vec<RegisteredSubscription>,
     deadline: tokio::time::Instant,
+    span: tracing::Span,
 ) -> tokio::task::JoinHandle<PushDeletes> {
     let subscriptions = Arc::clone(&slot.subscriptions);
     let throttles = Arc::clone(&slot.throttles);
     let account_id = slot.account_id.clone();
     let topology = slot.push_topology_tx.clone();
-    let span = slot.span.clone();
     tokio::spawn(tracing::Instrument::instrument(
-        async move {
+        bifrost_types::TraceContext::capture(async move {
             let _reopen_guard = reopen_guard;
             let teardown = subscriptions.teardown(&account_id, &throttles);
             let mut settled = PushDeletes::default();
@@ -1073,10 +1073,32 @@ fn spawn_push_deletes(
                     }
                 }
             }
+            tracing::Span::current().record(
+                "outcome",
+                if settled.first_refusal.is_some() || settled.unconfirmed != 0 {
+                    "unconfirmed"
+                } else {
+                    "deleted"
+                },
+            );
             settled
-        },
+        }),
         span,
     ))
+}
+
+fn call_span(slot: &AccountSlot, operation: &'static str) -> tracing::Span {
+    let span = tracing::info_span!(
+        target: "bifrost.sync.call",
+        "bifrost.sync.call",
+        account_id = %slot.account_id.0,
+        attachment = slot.attachment,
+        operation,
+        wait_outcome = tracing::field::Empty,
+    );
+    // Support can correlate the user call with background work on the serving slot.
+    span.follows_from(&slot.span);
+    span
 }
 
 impl SyncEngine {
@@ -1706,7 +1728,7 @@ impl SyncEngine {
         // The task owns only the factory and the reopen lock past `run`, so a
         // deferred forget does not pin the retired slot.
         tokio::spawn(tracing::Instrument::instrument(
-            async move {
+            bifrost_types::TraceContext::capture(async move {
                 // `run` executes on its own task so that a panic in it ends that
                 // task rather than this one: this owner then still releases the
                 // reservation. Provider calls inside `run` are already contained
@@ -1714,31 +1736,32 @@ impl SyncEngine {
                 // user who can never re-add the account until the app restarts is
                 // the worse outcome than the residue salvage cannot reach.
                 let run_account_id = account_id.clone();
-                let departed =
-                    match tokio::spawn(tracing::Instrument::in_current_span(async move {
+                let departed = match tokio::spawn(tracing::Instrument::in_current_span(
+                    bifrost_types::TraceContext::capture(async move {
                         teardown.run(&run_account_id).await
-                    }))
-                    .await
-                    {
-                        Ok(departed) => {
-                            drop(salvage_slot);
-                            departed
+                    }),
+                ))
+                .await
+                {
+                    Ok(departed) => {
+                        drop(salvage_slot);
+                        departed
+                    }
+                    Err(join) => {
+                        tracing::error!(
+                            target: "bifrost.sync.changes",
+                            account = ?account_id,
+                            error = %join,
+                            "detach teardown panicked; salvaging the slot and releasing the id"
+                        );
+                        salvage_after_panic(&salvage_slot);
+                        drop(salvage_slot);
+                        Departed {
+                            reopen_guard: None,
+                            push: Err(Error::TeardownPanicked(account_id.clone())),
                         }
-                        Err(join) => {
-                            tracing::error!(
-                                target: "bifrost.sync.changes",
-                                account = ?account_id,
-                                error = %join,
-                                "detach teardown panicked; salvaging the slot and releasing the id"
-                            );
-                            salvage_after_panic(&salvage_slot);
-                            drop(salvage_slot);
-                            Departed {
-                                reopen_guard: None,
-                                push: Err(Error::TeardownPanicked(account_id.clone())),
-                            }
-                        }
-                    };
+                    }
+                };
                 let Departed {
                     reopen_guard: guard,
                     push,
@@ -1813,7 +1836,7 @@ impl SyncEngine {
                 }
                 drop(guard);
                 answer_and_release(reply, push, writer_pending, &lifecycle, &account_id).await;
-            },
+            }),
             span,
         ));
         answer
@@ -2117,9 +2140,16 @@ impl SyncEngine {
         }
         let deadline = tokio::time::Instant::now() + slot.close_wait;
         let account = slot.current.load_full();
-        let settled = spawn_push_deletes(&slot, reopen_guard, account, records, deadline)
-            .await
-            .map_err(|join| Error::Other(format!("push unsubscribe task failed: {join}")))?;
+        let settled = spawn_push_deletes(
+            &slot,
+            reopen_guard,
+            account,
+            records,
+            deadline,
+            slot.span.clone(),
+        )
+        .await
+        .map_err(|join| Error::Other(format!("push unsubscribe task failed: {join}")))?;
         // A provider refusal takes precedence over an unsettled earlier ask,
         // as it does over an unanswered delete: it is the more specific news.
         match settled {
@@ -2151,6 +2181,15 @@ impl SyncEngine {
             .get(account_id)
             .map(|r| Arc::clone(r.value()))
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
+        let span = call_span(&slot, "subscribe_push");
+        tracing::Instrument::instrument(Self::subscribe_push_on_slot(&slot, scopes), span).await
+    }
+
+    async fn subscribe_push_on_slot(
+        slot: &AccountSlot,
+        scopes: &[CursorScope],
+    ) -> Result<bifrost_types::PushSubscription, Error> {
+        let account_id = &slot.account_id;
         // Serialize against a concurrent reopen. Reattach replaces the
         // registry rows wholesale from a snapshot; a registration landing
         // between that snapshot and the swap would be silently erased while
@@ -2195,7 +2234,7 @@ impl SyncEngine {
         // the account declares for this registration, so a budget a sibling
         // account (or this account's polling) exhausted refuses the ask only
         // when the registration itself would spend it.
-        let ask_ctx = reattach::ask::AskContext::of_slot(&slot);
+        let ask_ctx = reattach::ask::AskContext::of_slot(slot);
         let declared = crate::throttle::declared_keys(
             account.account().as_ref(),
             account_id,
@@ -2225,22 +2264,29 @@ impl SyncEngine {
         // budget, so an ask that answers in time still meets the registry's
         // seal below and its handle is registered or torn down here, with the
         // consumer told which.
+        let call_span = tracing::Span::current();
         let answer = match ask.wait(slot.close_wait, &CancellationToken::new()).await {
-            reattach::ask::Waited::Answered(answer) => answer,
+            reattach::ask::Waited::Answered(answer) => {
+                call_span.record("wait_outcome", "answered");
+                answer
+            }
             // The account began detaching while the ask was unanswered: the
             // answer the caller needs is that the account is gone. The late
             // subscription is deleted all the same, and a teardown departure
             // counts it while it is unsettled.
             reattach::ask::Waited::Unanswered if slot.shutdown.is_cancelled() => {
+                call_span.record("wait_outcome", "detached");
                 return Err(Error::AccountNotAttached(account_id.clone()));
             }
             reattach::ask::Waited::Unanswered => {
+                call_span.record("wait_outcome", "timed_out");
                 return Err(Error::PushSubscribeStalled {
                     account: account_id.clone(),
                     stall: crate::PushAskStall::TimedOut,
                 });
             }
             reattach::ask::Waited::Lost => {
+                call_span.record("wait_outcome", "lost");
                 return Err(Error::PushSubscribeStalled {
                     account: account_id.clone(),
                     stall: crate::PushAskStall::Panicked,
@@ -2306,9 +2352,15 @@ impl SyncEngine {
                 state: crate::push::subscription::SubscriptionState::Orphan,
             };
             let deadline = tokio::time::Instant::now() + slot.close_wait;
-            let settled = spawn_push_deletes(&slot, reopen_guard, account, vec![record], deadline)
-                .await
-                .ok();
+            let span = crate::telemetry::push_operation_span(
+                &slot.span,
+                &tracing::Span::current(),
+                "retire_unadopted",
+            );
+            let settled =
+                spawn_push_deletes(slot, reopen_guard, account, vec![record], deadline, span)
+                    .await
+                    .ok();
             return match settled {
                 Some(PushDeletes {
                     first_refusal: None,

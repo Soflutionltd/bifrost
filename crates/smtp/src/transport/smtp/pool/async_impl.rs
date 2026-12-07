@@ -16,6 +16,8 @@ use crate::transport::smtp::{async_transport::AsyncSmtpClient, error};
 use crate::{Executor, TokioExecutor, executor::SpawnHandle};
 
 pub(crate) struct Pool {
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
     config: PoolConfig,
     // Checkout rejects poison; worker and teardown recover ownership so an
     // unwinding caller cannot cause a second panic while releasing resources.
@@ -44,6 +46,8 @@ impl Pool {
     pub(crate) fn new(config: PoolConfig, client: AsyncSmtpClient) -> Arc<Self> {
         let max_size = config.max_size;
         let pool = Arc::new(Self {
+            #[cfg(feature = "tracing")]
+            span: tracing::debug_span!(parent: None, "bifrost.smtp.pool"),
             config,
             connections: Mutex::new(Some(Vec::new())),
             admission: Arc::new(Semaphore::new(max_size as usize)),
@@ -113,16 +117,17 @@ impl Pool {
                                 else {
                                     break;
                                 };
-                                let conn = match pool.client.connection().await {
-                                    Ok(conn) => conn,
-                                    Err(err) => {
+                                let Ok(conn) = pool
+                                    .client
+                                    .connection(
                                         #[cfg(feature = "tracing")]
-                                        tracing::warn!("couldn't create idle connection {}", err);
-                                        #[cfg(not(feature = "tracing"))]
-                                        let _ = err;
-
-                                        break;
-                                    }
+                                        &pool.span,
+                                    )
+                                    .await
+                                else {
+                                    #[cfg(feature = "tracing")]
+                                    tracing::warn!("could not establish idle SMTP connection");
+                                    break;
                                 };
 
                                 let mut connections = pool
@@ -280,7 +285,9 @@ impl Pool {
                     }
 
                     #[cfg(feature = "tracing")]
-                    tracing::debug!("reusing a pooled connection");
+                    if let Some(telemetry) = &conn.telemetry {
+                        telemetry.reused();
+                    }
 
                     return Ok(PooledConnection::wrap(
                         conn,
@@ -321,7 +328,7 @@ impl Pool {
                             #[cfg(feature = "tracing")]
                             tracing::debug!("creating a new connection");
 
-                            let conn = self.client.connection().await?;
+                            let conn = self.client.connection(#[cfg(feature = "tracing")] &self.span).await?;
                             return Ok(PooledConnection::wrap(conn, Arc::clone(self), permit));
                         }
                         () = notified => continue,

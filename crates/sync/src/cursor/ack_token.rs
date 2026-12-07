@@ -30,6 +30,10 @@ use crate::{AckTokenFault, Error};
 // decode with none and are never adopted that way.
 // Version 8 appends the settlement a complete rebaseline End's receipt names
 // (demand and attempt). Earlier versions decode with none.
+// Version 9 appends a backfill publication's delivery rank
+// (`PublicationReceipt::page_rank`), so a saved same-attachment token keeps
+// its place in the acknowledged-page count. Earlier versions decode with none;
+// they were minted by an earlier process and are withheld as foreign anyway.
 const PREFIX: &[u8] = b"bifrost-ack";
 const V2: u8 = 2;
 const V3: u8 = 3;
@@ -38,6 +42,7 @@ const V5: u8 = 5;
 const V6: u8 = 6;
 const V7: u8 = 7;
 const V8: u8 = 8;
+const V9: u8 = 9;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -131,7 +136,7 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V8);
+    out.push(V9);
     out.push(key.id);
     encode_body(&mut out, token);
     match token.1.lineage {
@@ -178,6 +183,13 @@ pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
             out.push(1);
             out.extend_from_slice(&settlement.demand);
             out.extend_from_slice(&settlement.attempt);
+        }
+    }
+    match token.1.page_rank {
+        None => out.push(0),
+        Some(rank) => {
+            out.push(1);
+            out.extend_from_slice(&rank.to_le_bytes());
         }
     }
     let tag = authenticate(&key.secret, &out);
@@ -259,7 +271,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     }
     let version = reader.byte()?;
     match version {
-        V3 | V4 | V5 | V6 | V7 | V8 => {
+        V3 | V4 | V5 | V6 | V7 | V8 | V9 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -392,6 +404,15 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
     } else {
         None
     };
+    let page_rank = if version >= V9 {
+        match reader.byte()? {
+            0 => None,
+            1 => Some(reader.u64()?),
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return Err(invalid());
     }
@@ -411,6 +432,7 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
             issuer,
             chain,
             settlement,
+            page_rank,
         }),
     ))
 }
@@ -793,6 +815,23 @@ mod tests {
         let restored = decode_ack_token(&encode_ack_token(&token, &KEY), &KEY).expect("restore");
         assert_eq!(restored.1.settlement, Some(settlement));
         assert_eq!(restored, token);
+    }
+
+    #[test]
+    fn a_page_rank_survives_encoding() {
+        let issuing = PendingCoverage::new();
+        let token = issuing.publish_without_report(issuing.next_generation());
+        let ranked = AckToken(
+            token.0,
+            std::sync::Arc::new(PublicationReceipt {
+                page_rank: Some(7),
+                ..(*token.1).clone()
+            }),
+        );
+        let restored = decode_ack_token(&encode_ack_token(&ranked, &KEY), &KEY).expect("restore");
+        assert_eq!(restored.1.page_rank, Some(7));
+        let restored = decode_ack_token(&encode_ack_token(&token, &KEY), &KEY).expect("restore");
+        assert_eq!(restored.1.page_rank, None);
     }
 
     #[test]

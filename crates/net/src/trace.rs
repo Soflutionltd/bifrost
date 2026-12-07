@@ -9,6 +9,8 @@
 //!   `tracestate` beside it if there is exactly one. A malformed, duplicated or
 //!   non-`00` explicit value declines propagation for the exchange rather than
 //!   being repaired or replaced.
+//! - **Recorded.** A per-Net recorder accepted the exchange and supplies its
+//!   trace and attempt contexts. The recorder may use the ambient parent.
 //! - **Inherited.** The consumer installed a [`bifrost_types::TraceContext`]
 //!   around the call. Forwarded intact on every attempt: bifrost creates no
 //!   exported span, so it is a non-recording intermediary and the server's
@@ -25,15 +27,221 @@
 //! hop to any other origin carries neither header, and a later hop back to the
 //! first origin carries them again.
 
+use std::collections::HashSet;
+
 use bifrost_types::TraceContext;
 use bifrost_types::trace_context::{encode_hex, format_traceparent};
 use reqwest::header::{HeaderMap, HeaderName};
+use reqwest::{Method, StatusCode};
 use uuid::Uuid;
 
 /// The `traceparent` header name.
 pub const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// The `tracestate` header name.
 pub const TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
+
+/// The ambient parent identity supplied to a recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TraceParent {
+    /// Trace id of the consumer's operation.
+    pub trace_id: [u8; 16],
+    /// Span id of the consumer's operation.
+    pub span_id: [u8; 8],
+    /// W3C trace flags of the consumer's operation.
+    pub flags: u8,
+}
+
+/// An optional exporter adapter, configured on one [`crate::NetConfig`].
+/// Callbacks are synchronous and may run on a task being dropped. They should
+/// return promptly and must not panic. The ambient parent is absent for a root.
+pub trait TraceRecorder: Send + Sync + 'static {
+    /// Return the exchange's context and recording handle, or decline recording.
+    fn start_exchange(
+        &self,
+        method: &'static str,
+        parent: Option<TraceParent>,
+    ) -> Option<(TraceContext, Box<dyn ExchangeRecording>)>;
+}
+
+/// One accepted recording. Net owns the trace lifecycle and finishes this
+/// handle once, after finishing any pending attempt.
+pub trait ExchangeRecording: Send + 'static {
+    /// Start an attempt on the zero-based redirect hop. Retries share a hop.
+    /// Return its context, with a fresh span id in the exchange's trace and
+    /// the same sampling decision. This also runs for off-origin hops.
+    fn start_attempt(
+        &mut self,
+        method: &'static str,
+        hop: u16,
+    ) -> (TraceContext, Box<dyn AttemptRecording>);
+
+    /// Report the logical exchange's terminal outcome.
+    fn finish(self: Box<Self>, outcome: TraceOutcome);
+}
+
+/// One recorded transport attempt, ending at headers or dispatch failure.
+pub trait AttemptRecording: Send + 'static {
+    /// Report the attempt's terminal outcome.
+    fn finish(self: Box<Self>, outcome: TraceOutcome);
+}
+
+/// Terminal outcome delivered to a recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TraceOutcome {
+    /// HTTP response headers were received.
+    Response(StatusCode),
+    /// A WebSocket upgrade established the requested protocol.
+    Established,
+    /// A bounded error kind, including `timeout`.
+    Failed(&'static str),
+    /// The owning future was dropped before completion.
+    Cancelled,
+}
+
+struct Recording {
+    exchange: Box<dyn ExchangeRecording>,
+    pending: Option<Box<dyn AttemptRecording>>,
+    spans: HashSet<[u8; 8]>,
+}
+
+/// Trace propagation and recording for a transport exchange. Keeps the
+/// pending attempt outside any timed future so its owner can report timeout.
+pub struct TraceExchange {
+    trace: ExchangeTrace,
+    recording: Option<Recording>,
+}
+
+impl TraceExchange {
+    pub(crate) fn begin(
+        url: &reqwest::Url,
+        headers: &mut HeaderMap,
+        method: &Method,
+        recorder: Option<&dyn TraceRecorder>,
+    ) -> Self {
+        if !headers.contains_key(TRACEPARENT)
+            && let Some(recorder) = recorder
+            && let Some((context, exchange)) = recorder.start_exchange(
+                crate::telemetry::method_label(method),
+                TraceContext::current().map(|context| TraceParent {
+                    trace_id: context.trace_id(),
+                    span_id: context.parent_id(),
+                    flags: context.flags(),
+                }),
+            )
+        {
+            headers.remove(TRACESTATE);
+            return Self {
+                trace: ExchangeTrace {
+                    mode: TraceMode::Recorded,
+                    context: Context::Recorded(context),
+                    origin: Origin::of(url),
+                },
+                recording: Some(Recording {
+                    exchange,
+                    pending: None,
+                    spans: HashSet::new(),
+                }),
+            };
+        }
+        Self {
+            trace: ExchangeTrace::begin(url, headers),
+            recording: None,
+        }
+    }
+
+    pub(crate) fn mode(&self) -> TraceMode {
+        self.trace.mode()
+    }
+
+    pub(crate) fn trace_id(&self) -> Option<String> {
+        self.trace.trace_id()
+    }
+
+    /// Begin a dispatch after local admission. Finish it before starting the next.
+    ///
+    /// # Panics
+    /// Panics if a previous recorded attempt is still pending.
+    pub fn start_attempt(
+        &mut self,
+        url: &reqwest::Url,
+        method: &Method,
+        hop: u16,
+    ) -> Option<AttemptTrace> {
+        let (Context::Recorded(exchange), Some(recording)) =
+            (&self.trace.context, &mut self.recording)
+        else {
+            return self.trace.attempt(url);
+        };
+        assert!(
+            recording.pending.is_none(),
+            "previous attempt is still pending"
+        );
+        let method = crate::telemetry::method_label(method);
+        let (context, attempt) = recording.exchange.start_attempt(method, hop);
+        recording.pending = Some(attempt);
+        let span_id = context.parent_id();
+        let fresh = recording.spans.insert(span_id);
+        let valid = context.trace_id() == exchange.trace_id()
+            && span_id != exchange.parent_id()
+            && fresh
+            && context.flags() & 1 == exchange.flags() & 1;
+        let eligible = valid && self.trace.admits(url);
+        if !valid {
+            tracing::debug!(
+                target: "bifrost.net.trace",
+                method,
+                hop,
+                "recorder returned an invalid attempt context"
+            );
+        }
+        let recorded_span_id = encode_hex(&span_id);
+        tracing::debug!(
+            target: "bifrost.net.trace",
+            method,
+            hop,
+            recorded_trace_id = %context.trace_id_hex(),
+            recorded_span_id,
+            wire_context = eligible,
+            "recorded attempt started"
+        );
+        eligible.then(|| AttemptTrace {
+            traceparent: context.traceparent(),
+            tracestate: context.tracestate().map(str::to_owned),
+            span_id: Some(recorded_span_id),
+        })
+    }
+
+    /// Finish the pending attempt, if any.
+    pub fn finish_attempt(&mut self, outcome: TraceOutcome) {
+        if let Some(attempt) = self
+            .recording
+            .as_mut()
+            .and_then(|recording| recording.pending.take())
+        {
+            attempt.finish(outcome);
+        }
+    }
+
+    /// Finish the exchange. A pending attempt ends first with the same outcome.
+    pub fn finish(mut self, outcome: TraceOutcome) {
+        self.end(outcome);
+    }
+
+    fn end(&mut self, outcome: TraceOutcome) {
+        self.finish_attempt(outcome);
+        if let Some(recording) = self.recording.take() {
+            recording.exchange.finish(outcome);
+        }
+    }
+}
+
+impl Drop for TraceExchange {
+    fn drop(&mut self) {
+        self.end(TraceOutcome::Cancelled);
+    }
+}
 
 /// How an exchange propagates trace context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +253,8 @@ pub enum TraceMode {
     Inherited,
     /// bifrost is the trace root.
     Generated,
+    /// A recorder supplied the exchange and attempt contexts.
+    Recorded,
     /// An explicit value was unusable; nothing is sent.
     Declined,
 }
@@ -57,6 +267,7 @@ impl TraceMode {
             Self::Explicit => "explicit",
             Self::Inherited => "inherited",
             Self::Generated => "generated",
+            Self::Recorded => "recorded",
             Self::Declined => "declined",
         }
     }
@@ -66,6 +277,7 @@ impl TraceMode {
 enum Context {
     Forwarded(TraceContext),
     Generated([u8; 16]),
+    Recorded(TraceContext),
     Declined,
 }
 
@@ -82,9 +294,9 @@ pub struct ExchangeTrace {
 pub struct AttemptTrace {
     /// The `traceparent` value.
     pub traceparent: String,
-    /// The `tracestate` value, forwarded only with a forwarded context.
+    /// The optional `tracestate` value paired with this traceparent.
     pub tracestate: Option<String>,
-    /// The span id bifrost minted for this attempt (generated mode only).
+    /// The generated or recorded span id carried by this attempt.
     pub span_id: Option<String>,
 }
 
@@ -162,11 +374,13 @@ impl ExchangeTrace {
         self.mode
     }
 
-    /// The trace id sent on this exchange's attempts, as 32 lowercase hex.
+    /// The exchange trace id, as 32 lowercase hex.
     #[must_use]
     pub fn trace_id(&self) -> Option<String> {
         match &self.context {
-            Context::Forwarded(context) => Some(context.trace_id_hex()),
+            Context::Forwarded(context) | Context::Recorded(context) => {
+                Some(context.trace_id_hex())
+            }
             Context::Generated(trace_id) => Some(encode_hex(trace_id)),
             Context::Declined => None,
         }
@@ -176,7 +390,7 @@ impl ExchangeTrace {
     /// be sent there (declined, or a hop off the first-hop origin).
     #[must_use]
     pub fn attempt(&self, url: &reqwest::Url) -> Option<AttemptTrace> {
-        if self.origin.is_none() || Origin::of(url) != self.origin {
+        if !self.admits(url) {
             return None;
         }
         match &self.context {
@@ -193,8 +407,12 @@ impl ExchangeTrace {
                     span_id: Some(encode_hex(&span_id)),
                 })
             }
-            Context::Declined => None,
+            Context::Declined | Context::Recorded(_) => None,
         }
+    }
+
+    fn admits(&self, url: &reqwest::Url) -> bool {
+        self.origin.is_some() && Origin::of(url) == self.origin
     }
 }
 

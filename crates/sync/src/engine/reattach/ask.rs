@@ -54,9 +54,10 @@
 use super::*;
 use std::panic::AssertUnwindSafe;
 
-use bifrost_types::PushSubscription;
+use bifrost_types::{PushSubscription, TraceContext};
 use futures::FutureExt as _;
 use tokio::sync::oneshot;
+use tracing::Instrument as _;
 
 /// Everything an ask's late cleanup needs, independent of its caller.
 #[derive(Clone)]
@@ -66,6 +67,7 @@ pub(in crate::engine) struct AskContext {
     pub(in crate::engine) throttles: Arc<crate::throttle::ThrottleBucket>,
     pub(in crate::engine) reopen_lock: Arc<AsyncMutex<()>>,
     pub(in crate::engine) topology: watch::Sender<crate::engine::PushTopologyGeneration>,
+    attachment_span: tracing::Span,
     /// Bound on a late handle's delete.
     pub(in crate::engine) delete_wait: Duration,
 }
@@ -78,6 +80,7 @@ impl AskContext {
             throttles: Arc::clone(&ctx.throttles),
             reopen_lock: Arc::clone(&ctx.reopen_lock),
             topology: ctx.push_topology_tx.clone(),
+            attachment_span: ctx.slot.span.clone(),
             delete_wait: ctx.close_wait,
         }
     }
@@ -89,6 +92,7 @@ impl AskContext {
             throttles: Arc::clone(&slot.throttles),
             reopen_lock: Arc::clone(&slot.reopen_lock),
             topology: slot.push_topology_tx.clone(),
+            attachment_span: slot.span.clone(),
             delete_wait: slot.close_wait,
         }
     }
@@ -202,61 +206,84 @@ impl PushAsk {
         let (tx, rx) = oneshot::channel();
         let ctx = ctx.clone();
         let runtime = tokio::runtime::Handle::current();
-        tokio::spawn(tracing::Instrument::in_current_span(async move {
-            // Relinquished before the provider was entered: nothing was sent
-            // anywhere, so nothing is owed. Releases the unit and the slot.
-            if tx.is_closed() {
-                return;
-            }
-            reservation.entered = true;
-            let caught = AssertUnwindSafe(async {
-                let _topology = crate::engine::TopologyBump(&ctx.topology);
-                issuer.push_subscribe(&scopes).await
+        let trace = TraceContext::current();
+        let answer_trace = trace.clone();
+        let span = crate::telemetry::push_operation_span(
+            &ctx.attachment_span,
+            &tracing::Span::current(),
+            "subscribe",
+        );
+        let ask_span = span.clone();
+        tokio::spawn(
+            TraceContext::scope_optional(trace, async move {
+                // Relinquished before the provider was entered: nothing was sent
+                // anywhere, so nothing is owed. Releases the unit and the slot.
+                if tx.is_closed() {
+                    ask_span.record("outcome", "withdrawn");
+                    return;
+                }
+                reservation.entered = true;
+                let caught = AssertUnwindSafe(async {
+                    let _topology = crate::engine::TopologyBump(&ctx.topology);
+                    issuer.push_subscribe(&scopes).await
+                })
+                .catch_unwind()
+                .await;
+                let Ok(result) = caught else {
+                    ask_span.record("outcome", "panicked");
+                    tracing::error!(
+                        target: "bifrost.sync.push",
+                        account = ?ctx.account_id,
+                        "push subscribe panicked; whatever it created is unknown"
+                    );
+                    return;
+                };
+                // A refusal's throttle evidence is recorded here, whoever is (or
+                // is no longer) waiting, so a late refusal still holds off the
+                // next ask. A caller that took the answer in time records it
+                // again; a recorded hold keeps the later deadline, so a relative
+                // hint is at most extended by the hand-off delay, which is
+                // accepted.
+                let hold = result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| ctx.throttles.observe(&ctx.account_id, error));
+                // Its account-wide hold also goes on the account id's admission,
+                // before the slot can be released, so the next consumer ask is
+                // held off by it even when this attachment retired (the bucket
+                // write above is fenced for account keys after retirement; its
+                // budget keys are not, and are read back through declarations).
+                // See `PushAskAdmission` for what is left out.
+                if let Some(until) = result.as_ref().err().and_then(admission_hold) {
+                    ctx.registry.admission().note_refusal(until);
+                }
+                let handle = result.as_ref().ok().and_then(|ok| ok.handle()).is_some();
+                let outcome = if result.is_err() {
+                    "refused"
+                } else if handle {
+                    "handle_returned"
+                } else {
+                    "no_handle"
+                };
+                ask_span.record("outcome", outcome);
+                reservation.settle(handle);
+                let answer = Answer {
+                    result: Some(result),
+                    handle,
+                    hold,
+                    permit: Some(permit),
+                    issuer,
+                    ctx,
+                    runtime,
+                    trace: answer_trace,
+                    ask_span,
+                };
+                // A refused send hands the answer back; dropping it retires any
+                // handle it holds.
+                drop(tx.send(answer));
             })
-            .catch_unwind()
-            .await;
-            let Ok(result) = caught else {
-                tracing::error!(
-                    target: "bifrost.sync.push",
-                    account = ?ctx.account_id,
-                    "push subscribe panicked; whatever it created is unknown"
-                );
-                return;
-            };
-            // A refusal's throttle evidence is recorded here, whoever is (or
-            // is no longer) waiting, so a late refusal still holds off the
-            // next ask. A caller that took the answer in time records it
-            // again; a recorded hold keeps the later deadline, so a relative
-            // hint is at most extended by the hand-off delay, which is
-            // accepted.
-            let hold = result
-                .as_ref()
-                .err()
-                .and_then(|error| ctx.throttles.observe(&ctx.account_id, error));
-            // Its account-wide hold also goes on the account id's admission,
-            // before the slot can be released, so the next consumer ask is
-            // held off by it even when this attachment retired (the bucket
-            // write above is fenced for account keys after retirement; its
-            // budget keys are not, and are read back through declarations).
-            // See `PushAskAdmission` for what is left out.
-            if let Some(until) = result.as_ref().err().and_then(admission_hold) {
-                ctx.registry.admission().note_refusal(until);
-            }
-            let handle = result.as_ref().ok().and_then(|ok| ok.handle()).is_some();
-            reservation.settle(handle);
-            let answer = Answer {
-                result: Some(result),
-                handle,
-                hold,
-                permit: Some(permit),
-                issuer,
-                ctx,
-                runtime,
-            };
-            // A refused send hands the answer back; dropping it retires any
-            // handle it holds.
-            drop(tx.send(answer));
-        }));
+            .instrument(span),
+        );
         Self { rx: Some(rx) }
     }
 
@@ -321,6 +348,9 @@ pub(in crate::engine) struct Answer {
     issuer: Arc<dyn Account>,
     ctx: AskContext,
     runtime: tokio::runtime::Handle,
+    // The initiating ask owns the compensating delete, whichever side drops the answer.
+    trace: Option<TraceContext>,
+    ask_span: tracing::Span,
 }
 
 impl Answer {
@@ -376,14 +406,24 @@ impl Drop for Answer {
         // The unit is owned by the task's future from here: a runtime that
         // drops it unpolled strands the unit rather than leaving it pending.
         let debt = DebtUnits::new(Arc::clone(&self.ctx.registry), 1);
-        self.runtime
-            .spawn(tracing::Instrument::in_current_span(retire_late(
-                record,
-                debt,
-                Arc::clone(&self.issuer),
-                self.ctx.clone(),
-                self.permit.take(),
-            )));
+        let span = crate::telemetry::push_operation_span(
+            &self.ctx.attachment_span,
+            &self.ask_span,
+            "retire_unadopted",
+        );
+        self.runtime.spawn(
+            TraceContext::scope_optional(
+                self.trace.take(),
+                retire_late(
+                    record,
+                    debt,
+                    Arc::clone(&self.issuer),
+                    self.ctx.clone(),
+                    self.permit.take(),
+                ),
+            )
+            .instrument(span),
+        );
     }
 }
 
@@ -441,6 +481,7 @@ async fn retire_late(
         .await
     };
     if matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
+        tracing::Span::current().record("outcome", "deleted");
         ctx.registry.settle(debt.hand_over(1));
     } else {
         tracing::warn!(
@@ -450,6 +491,7 @@ async fn retire_late(
              could not be deleted; retaining it as an orphan"
         );
         retain_ordered(&ctx, vec![record], &mut debt).await;
+        tracing::Span::current().record("outcome", "retained");
     }
     drop(permit);
 }
@@ -525,7 +567,7 @@ pub(in crate::engine) async fn settle_abandoned(
 /// caller does: the timeout runs on the clock whether or not the future is
 /// polled, so a caller must not interleave other awaits with it.
 pub(in crate::engine) async fn take_late(
-    answer: Answer,
+    mut answer: Answer,
     issuer: &dyn Account,
     ctx: &AskContext,
     debt: &mut DebtUnits,
@@ -533,18 +575,32 @@ pub(in crate::engine) async fn take_late(
 ) -> bool {
     // A refused ask's hold paces the caller's own retries on the issuer.
     into.hold = into.hold.max(answer.hold);
+    let trace = answer.trace.take();
+    let ask_span = answer.ask_span.clone();
     let (record, permit) = answer.take_record();
     into.permits.extend(permit);
     let Some(record) = record else {
         return false;
     };
     debt.add(1);
+    let span =
+        crate::telemetry::push_operation_span(&ctx.attachment_span, &ask_span, "retire_unadopted");
     let teardown = ctx.registry.teardown(&ctx.account_id, &ctx.throttles);
-    let deleted = {
+    let deleted = TraceContext::scope_optional(trace, async {
         let _topology = crate::engine::TopologyBump(&ctx.topology);
         crate::engine::within_caught(ctx.delete_wait, || teardown.delete(issuer, &record.handle))
             .await
-    };
+    })
+    .instrument(span.clone())
+    .await;
+    span.record(
+        "outcome",
+        if matches!(deleted, crate::engine::Caught::Answered(Ok(()))) {
+            "deleted"
+        } else {
+            "unconfirmed"
+        },
+    );
     match deleted {
         crate::engine::Caught::Answered(Ok(())) => {
             ctx.registry.settle(debt.hand_over(1));

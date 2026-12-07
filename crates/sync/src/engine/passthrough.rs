@@ -2,6 +2,7 @@
 
 use super::*;
 use bifrost_types::AccountConveniences;
+use tracing::Instrument as _;
 
 /// Construct a passthrough operation as Interactive work. The engine's
 /// account handle runs everything else as live work; a consumer calling
@@ -17,15 +18,20 @@ fn interactive<R>(construct: impl FnOnce() -> R) -> R {
 /// under the generation that ran the call.
 async fn call_on_slot<T>(
     slot: &AccountSlot,
+    operation: &'static str,
     call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountFuture<Result<T, AccountError>>,
 ) -> Result<T, Error> {
     let incarnation = slot.current.load_full();
     let generation = incarnation.generation();
-    let result = interactive(|| call(incarnation)).await;
-    if let Some(error) = result.as_ref().err().cloned() {
-        dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
+    async {
+        let result = interactive(|| call(incarnation)).await;
+        if let Some(error) = result.as_ref().err().cloned() {
+            dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, &error);
+        }
+        result.map_err(Error::Account)
     }
-    result.map_err(Error::Account)
+    .instrument(call_span(slot, operation))
+    .await
 }
 
 impl SyncEngine {
@@ -69,10 +75,11 @@ impl SyncEngine {
     async fn direct_call<T>(
         &self,
         account_id: &AccountId,
+        operation_name: &'static str,
         call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountFuture<Result<T, AccountError>>,
     ) -> Result<T, Error> {
         let slot = self.slot(account_id)?;
-        call_on_slot(&slot, call).await
+        call_on_slot(&slot, operation_name, call).await
     }
 
     /// A forwarded call that answers with a [`bifrost_types::Page`]: run it
@@ -99,7 +106,7 @@ impl SyncEngine {
         ) -> AccountFuture<Result<bifrost_types::Page<T>, AccountError>>,
     ) -> Result<bifrost_types::Page<T>, Error> {
         let slot = self.slot(account_id)?;
-        let page = call_on_slot(&slot, call).await?;
+        let page = call_on_slot(&slot, method, call).await?;
         Self::announce_page_loss(&slot.delivery, method, &page);
         Ok(page)
     }
@@ -107,10 +114,11 @@ impl SyncEngine {
     async fn direct_hydration<T: Send + 'static>(
         &self,
         account_id: &AccountId,
+        operation_name: &'static str,
         operation: bifrost_types::AccountOperation,
         call: impl FnOnce(&dyn Account) -> AccountFuture<Result<T, AccountError>>,
     ) -> Result<T, Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, operation_name, |account| {
             let fence = account.hydration_fence();
             let protocol = account.protocol();
             let result = call(account.as_ref().as_ref());
@@ -128,6 +136,7 @@ impl SyncEngine {
     fn direct_stream<T: Send + 'static>(
         &self,
         account_id: &AccountId,
+        operation_name: &'static str,
         call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountStream<SyncEvent<T>>,
         item_error: fn(&T) -> Option<&AccountError>,
     ) -> Result<AccountStream<SyncEvent<T>>, Error> {
@@ -138,11 +147,12 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         let incarnation = slot.current.load_full();
         let generation = incarnation.generation();
-        let stream = interactive(|| call(incarnation));
+        let span = call_span(&slot, operation_name);
+        let stream = span.in_scope(|| interactive(|| call(incarnation)));
         // A retained consumer stream must not retain attachment resources after
         // detach. Upgrade only while dispatching synchronous best-effort advice.
         let slot = Arc::downgrade(&slot);
-        Ok(Box::pin(stream.map(move |event| {
+        let mut stream = stream.map(move |event| {
             if let Some(slot) = slot.upgrade() {
                 match &event {
                     SyncEvent::Terminated(error) => {
@@ -162,6 +172,10 @@ impl SyncEngine {
                 }
             }
             event
+        });
+        Ok(Box::pin(futures::stream::poll_fn(move |cx| {
+            let _entered = span.enter();
+            stream.poll_next_unpin(cx)
         })))
     }
 
@@ -291,6 +305,7 @@ impl SyncEngine {
     ) -> Result<AccountStream<SyncEvent<ItemOutcome<bifrost_types::HydratedObject>>>, Error> {
         self.direct_stream(
             account_id,
+            "get_stream",
             |account| {
                 let fence = account.hydration_fence();
                 let protocol = account.protocol();
@@ -334,6 +349,7 @@ impl SyncEngine {
     ) -> Result<bifrost_types::Message, Error> {
         self.direct_hydration(
             account_id,
+            "message_hydrate",
             bifrost_types::AccountOperation::HydrateMessage,
             |account| account.message_hydrate(message, projection),
         )
@@ -352,6 +368,7 @@ impl SyncEngine {
     ) -> Result<bifrost_types::ThreadHydration, Error> {
         self.direct_hydration(
             account_id,
+            "thread_hydrate",
             bifrost_types::AccountOperation::HydrateThread,
             |account| account.thread_hydrate(thread),
         )
@@ -371,6 +388,7 @@ impl SyncEngine {
     ) -> Result<AccountStream<SyncEvent<bytes::Bytes>>, Error> {
         self.direct_stream(
             account_id,
+            "open_raw_rfc822",
             |account| account.open_raw_rfc822(message),
             |_| None,
         )
@@ -385,7 +403,12 @@ impl SyncEngine {
         account_id: &AccountId,
         handle: bifrost_types::BlobHandle,
     ) -> Result<AccountStream<SyncEvent<bytes::Bytes>>, Error> {
-        self.direct_stream(account_id, |account| account.open_blob(handle), |_| None)
+        self.direct_stream(
+            account_id,
+            "open_blob",
+            |account| account.open_blob(handle),
+            |_| None,
+        )
     }
 
     /// Open a byte range of a blob for streaming download.
@@ -401,6 +424,7 @@ impl SyncEngine {
     ) -> Result<AccountStream<SyncEvent<bytes::Bytes>>, Error> {
         self.direct_stream(
             account_id,
+            "open_blob_range",
             |account| account.open_blob_range(handle, range),
             |_| None,
         )
@@ -428,17 +452,21 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         let incarnation = slot.current.load_full();
         let generation = incarnation.generation();
-        let future = interactive(|| incarnation.host_attachment(bytes, meta));
+        let span = call_span(&slot, "host_attachment");
+        let future = span.in_scope(|| interactive(|| incarnation.host_attachment(bytes, meta)));
         // A retained consumer future must not retain attachment resources
         // after detach, exactly as `direct_stream` does not.
         let slot = Arc::downgrade(&slot);
-        Ok(Box::pin(async move {
-            let result = future.await;
-            if let (Some(error), Some(slot)) = (result.as_ref().err(), slot.upgrade()) {
-                dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, error);
+        Ok(Box::pin(
+            async move {
+                let result = future.await;
+                if let (Some(error), Some(slot)) = (result.as_ref().err(), slot.upgrade()) {
+                    dispatch_direct_error(&slot.reopen_tx, &slot.shutdown, generation, error);
+                }
+                result
             }
-            result
-        }))
+            .instrument(span),
+        ))
     }
 
     // ---------- mutation passthrough (direct) ----------
@@ -476,8 +504,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         starred: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.set_starred(target, starred))
-            .await
+        self.direct_call(account_id, "set_starred", |account| {
+            account.set_starred(target, starred)
+        })
+        .await
     }
 
     /// Set or clear `target`'s read state. Forwards to
@@ -488,8 +518,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         is_read: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.set_read(target, is_read))
-            .await
+        self.direct_call(account_id, "set_read", |account| {
+            account.set_read(target, is_read)
+        })
+        .await
     }
 
     /// Apply `label` to `target`. Forwards to [`AccountConveniences::apply_label`],
@@ -500,8 +532,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         label: bifrost_types::Label,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.apply_label(target, label))
-            .await
+        self.direct_call(account_id, "apply_label", |account| {
+            account.apply_label(target, label)
+        })
+        .await
     }
 
     /// Remove `label` from `target`. Forwards to
@@ -512,8 +546,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         label: bifrost_types::Label,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.remove_label(target, label))
-            .await
+        self.direct_call(account_id, "remove_label", |account| {
+            account.remove_label(target, label)
+        })
+        .await
     }
 
     /// Mark `message` as replied. Forwards to [`AccountConveniences::mark_replied`].
@@ -522,8 +558,10 @@ impl SyncEngine {
         account_id: &AccountId,
         message: bifrost_types::ObjectId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.mark_replied(message))
-            .await
+        self.direct_call(account_id, "mark_replied", |account| {
+            account.mark_replied(message)
+        })
+        .await
     }
 
     /// Mark `message` as forwarded. Forwards to
@@ -533,8 +571,10 @@ impl SyncEngine {
         account_id: &AccountId,
         message: bifrost_types::ObjectId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.mark_forwarded(message))
-            .await
+        self.direct_call(account_id, "mark_forwarded", |account| {
+            account.mark_forwarded(message)
+        })
+        .await
     }
 
     /// Persist that an MDN (read receipt) was dispatched for `message`.
@@ -544,8 +584,10 @@ impl SyncEngine {
         account_id: &AccountId,
         message: bifrost_types::ObjectId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.mark_mdn_sent(message))
-            .await
+        self.direct_call(account_id, "mark_mdn_sent", |account| {
+            account.mark_mdn_sent(message)
+        })
+        .await
     }
 
     /// Move a thread between containers. Forwards to
@@ -558,7 +600,7 @@ impl SyncEngine {
         target: bifrost_types::ContainerId,
         source: Option<bifrost_types::ContainerId>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "move_thread", |account| {
             account.move_thread(thread, target, source)
         })
         .await
@@ -572,8 +614,10 @@ impl SyncEngine {
         thread: bifrost_types::ThreadId,
         current: Option<bifrost_types::ContainerId>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.delete_thread(thread, current))
-            .await
+        self.direct_call(account_id, "delete_thread", |account| {
+            account.delete_thread(thread, current)
+        })
+        .await
     }
 
     /// Add `target` to `container`. Forwards to
@@ -584,7 +628,7 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         container: bifrost_types::ContainerId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "add_to_container", |account| {
             account.add_to_container(target, container)
         })
         .await
@@ -599,7 +643,7 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         container: bifrost_types::ContainerId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "remove_from_container", |account| {
             account.remove_from_container(target, container)
         })
         .await
@@ -613,8 +657,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         is_read: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.set_is_read(target, is_read))
-            .await
+        self.direct_call(account_id, "set_is_read", |account| {
+            account.set_is_read(target, is_read)
+        })
+        .await
     }
 
     /// Set or clear a single IMAP / JMAP keyword on `target`. Forwards to
@@ -626,7 +672,7 @@ impl SyncEngine {
         keyword: bifrost_types::Flag,
         value: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "set_keyword", |account| {
             account.set_keyword(target, keyword, value)
         })
         .await
@@ -641,7 +687,7 @@ impl SyncEngine {
         label: bifrost_types::ContainerId,
         value: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "set_label_membership", |account| {
             account.set_label_membership(target, label, value)
         })
         .await
@@ -656,7 +702,7 @@ impl SyncEngine {
         category: String,
         value: bool,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "set_category", |account| {
             account.set_category(target, category, value)
         })
         .await
@@ -670,8 +716,10 @@ impl SyncEngine {
         target: bifrost_types::MutationTarget,
         level: bifrost_types::Importance,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.set_importance(target, level))
-            .await
+        self.direct_call(account_id, "set_importance", |account| {
+            account.set_importance(target, level)
+        })
+        .await
     }
 
     /// Enumerate an account's containers (folders, labels, mailboxes).
@@ -687,8 +735,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<bifrost_types::ContainerList, Error> {
-        self.direct_call(account_id, |account| account.containers_list())
-            .await
+        self.direct_call(account_id, "containers_list", |account| {
+            account.containers_list()
+        })
+        .await
     }
 
     /// Forwards to the account's provider category-definition surface.
@@ -696,8 +746,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Vec<bifrost_types::CategoryDefinition>, Error> {
-        self.direct_call(account_id, |account| account.category_definitions_list())
-            .await
+        self.direct_call(account_id, "category_definitions_list", |account| {
+            account.category_definitions_list()
+        })
+        .await
     }
 
     /// Forwards to the account's provider reaction-read surface.
@@ -709,8 +761,10 @@ impl SyncEngine {
         bifrost_types::BatchOutcome<bifrost_types::MessageReactionState, bifrost_types::ObjectId>,
         Error,
     > {
-        self.direct_call(account_id, |account| account.message_reactions(ids))
-            .await
+        self.direct_call(account_id, "message_reactions", |account| {
+            account.message_reactions(ids)
+        })
+        .await
     }
 
     /// Create a new container of `kind` named `name` under `parent`.
@@ -725,7 +779,7 @@ impl SyncEngine {
         parent: Option<bifrost_types::ContainerId>,
         style: Option<bifrost_types::ContainerStyle>,
     ) -> Result<bifrost_types::Created<bifrost_types::ContainerId>, Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "container_create", |account| {
             account.container_create(kind, name, parent, style)
         })
         .await
@@ -741,7 +795,7 @@ impl SyncEngine {
         name: String,
         style: Option<bifrost_types::ContainerStyle>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "container_rename", |account| {
             account.container_rename(container, name, style)
         })
         .await
@@ -755,7 +809,7 @@ impl SyncEngine {
         container: bifrost_types::ContainerId,
         new_parent: Option<bifrost_types::ContainerId>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "container_move", |account| {
             account.container_move(container, new_parent)
         })
         .await
@@ -767,8 +821,10 @@ impl SyncEngine {
         account_id: &AccountId,
         container: bifrost_types::ContainerId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.container_delete(container))
-            .await
+        self.direct_call(account_id, "container_delete", |account| {
+            account.container_delete(container)
+        })
+        .await
     }
 
     // ---------- compose passthrough (direct) ----------
@@ -793,8 +849,10 @@ impl SyncEngine {
         account_id: &AccountId,
         request: bifrost_types::SendRequest,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, |account| account.send_message(request))
-            .await
+        self.direct_call(account_id, "send_message", |account| {
+            account.send_message(request)
+        })
+        .await
     }
 
     /// Send pre-assembled RFC 5322 / RFC 8098 octets verbatim. Forwards to
@@ -805,7 +863,7 @@ impl SyncEngine {
         raw: bytes::Bytes,
         save_to_sent: Option<bool>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "send_raw_message", |account| {
             account.send_raw_message(raw, save_to_sent)
         })
         .await
@@ -817,8 +875,10 @@ impl SyncEngine {
         account_id: &AccountId,
         patch: bifrost_types::DraftPatch,
     ) -> Result<bifrost_types::Created<bifrost_types::DraftHandle>, Error> {
-        self.direct_call(account_id, |account| account.draft_create(patch))
-            .await
+        self.direct_call(account_id, "draft_create", |account| {
+            account.draft_create(patch)
+        })
+        .await
     }
 
     /// Update an existing draft. Forwards to [`Account::draft_update`]; the
@@ -829,8 +889,10 @@ impl SyncEngine {
         draft: bifrost_types::DraftHandle,
         patch: bifrost_types::DraftPatch,
     ) -> Result<bifrost_types::DraftUpdated, Error> {
-        self.direct_call(account_id, |account| account.draft_update(draft, patch))
-            .await
+        self.direct_call(account_id, "draft_update", |account| {
+            account.draft_update(draft, patch)
+        })
+        .await
     }
 
     /// Discard (delete) a draft without sending. Forwards to
@@ -840,8 +902,10 @@ impl SyncEngine {
         account_id: &AccountId,
         draft: bifrost_types::DraftHandle,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.draft_discard(draft))
-            .await
+        self.direct_call(account_id, "draft_discard", |account| {
+            account.draft_discard(draft)
+        })
+        .await
     }
 
     /// Convert a draft into a sent message. Forwards to
@@ -854,7 +918,7 @@ impl SyncEngine {
         scheduled: Option<std::time::SystemTime>,
         origination_date: Option<std::time::SystemTime>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "draft_send", |account| {
             account.draft_send(draft, save_to_sent, scheduled, origination_date)
         })
         .await
@@ -868,8 +932,10 @@ impl SyncEngine {
         account_id: &AccountId,
         handle: bifrost_types::ScheduledSendHandle,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.cancel_scheduled_send(handle))
-            .await
+        self.direct_call(account_id, "cancel_scheduled_send", |account| {
+            account.cancel_scheduled_send(handle)
+        })
+        .await
     }
 
     /// Reschedule a previously scheduled send to a new instant. Forwards
@@ -881,7 +947,7 @@ impl SyncEngine {
         handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
     ) -> Result<bifrost_types::ScheduledSendHandle, Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "reschedule_send", |account| {
             account.reschedule_send(handle, scheduled)
         })
         .await
@@ -934,8 +1000,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Vec<bifrost_types::AddressBook>, Error> {
-        self.direct_call(account_id, |account| account.address_books_list())
-            .await
+        self.direct_call(account_id, "address_books_list", |account| {
+            account.address_books_list()
+        })
+        .await
     }
 
     /// List contacts, optionally scoped to one address book, resuming from
@@ -959,8 +1027,10 @@ impl SyncEngine {
         account_id: &AccountId,
         contact: bifrost_types::ContactId,
     ) -> Result<bifrost_types::ContactCard, Error> {
-        self.direct_call(account_id, |account| account.contact_get(contact))
-            .await
+        self.direct_call(account_id, "contact_get", |account| {
+            account.contact_get(contact)
+        })
+        .await
     }
 
     /// Create one contact card. Forwards to [`Account::contact_create`].
@@ -969,8 +1039,10 @@ impl SyncEngine {
         account_id: &AccountId,
         contact: bifrost_types::ContactCreate,
     ) -> Result<bifrost_types::Created<bifrost_types::ContactId>, Error> {
-        self.direct_call(account_id, |account| account.contact_create(contact))
-            .await
+        self.direct_call(account_id, "contact_create", |account| {
+            account.contact_create(contact)
+        })
+        .await
     }
 
     /// Partially update one contact card. Forwards to
@@ -981,8 +1053,10 @@ impl SyncEngine {
         contact: bifrost_types::ContactId,
         patch: bifrost_types::ContactPatch,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.contact_update(contact, patch))
-            .await
+        self.direct_call(account_id, "contact_update", |account| {
+            account.contact_update(contact, patch)
+        })
+        .await
     }
 
     /// Delete one contact card. Forwards to [`Account::contact_delete`].
@@ -991,8 +1065,10 @@ impl SyncEngine {
         account_id: &AccountId,
         contact: bifrost_types::ContactId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.contact_delete(contact))
-            .await
+        self.direct_call(account_id, "contact_delete", |account| {
+            account.contact_delete(contact)
+        })
+        .await
     }
 
     /// Delete with the caller's optional version, forwarded unchanged.
@@ -1002,7 +1078,7 @@ impl SyncEngine {
         contact: bifrost_types::ContactId,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "contact_delete_if_version", |account| {
             account.contact_delete_if_version(contact, expected_version)
         })
         .await
@@ -1014,8 +1090,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Vec<bifrost_types::Calendar>, Error> {
-        self.direct_call(account_id, |account| account.calendars_list())
-            .await
+        self.direct_call(account_id, "calendars_list", |account| {
+            account.calendars_list()
+        })
+        .await
     }
 
     /// List events in a provider-side time range. Forwards to
@@ -1038,7 +1116,7 @@ impl SyncEngine {
         account_id: &AccountId,
         event: bifrost_types::EventId,
     ) -> Result<bifrost_types::CalendarEvent, Error> {
-        self.direct_call(account_id, |account| account.event_get(event))
+        self.direct_call(account_id, "event_get", |account| account.event_get(event))
             .await
     }
 
@@ -1048,8 +1126,10 @@ impl SyncEngine {
         account_id: &AccountId,
         event: bifrost_types::EventCreate,
     ) -> Result<bifrost_types::Created<bifrost_types::EventId>, Error> {
-        self.direct_call(account_id, |account| account.event_create(event))
-            .await
+        self.direct_call(account_id, "event_create", |account| {
+            account.event_create(event)
+        })
+        .await
     }
 
     /// Partially update one event. Forwards to [`Account::event_update`].
@@ -1059,8 +1139,10 @@ impl SyncEngine {
         event: bifrost_types::EventId,
         patch: bifrost_types::EventPatch,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.event_update(event, patch))
-            .await
+        self.direct_call(account_id, "event_update", |account| {
+            account.event_update(event, patch)
+        })
+        .await
     }
 
     /// Respond to an invitation. Forwards to [`Account::event_rsvp`].
@@ -1070,8 +1152,10 @@ impl SyncEngine {
         event: bifrost_types::EventId,
         status: bifrost_types::RsvpStatus,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.event_rsvp(event, status))
-            .await
+        self.direct_call(account_id, "event_rsvp", |account| {
+            account.event_rsvp(event, status)
+        })
+        .await
     }
 
     /// Respond with the caller's optional version, forwarded unchanged.
@@ -1082,7 +1166,7 @@ impl SyncEngine {
         status: bifrost_types::RsvpStatus,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "event_rsvp_if_version", |account| {
             account.event_rsvp_if_version(event, status, expected_version)
         })
         .await
@@ -1106,8 +1190,10 @@ impl SyncEngine {
         account_id: &AccountId,
         event: bifrost_types::EventId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.event_delete(event))
-            .await
+        self.direct_call(account_id, "event_delete", |account| {
+            account.event_delete(event)
+        })
+        .await
     }
 
     /// Delete with the caller's optional version, forwarded unchanged.
@@ -1117,7 +1203,7 @@ impl SyncEngine {
         event: bifrost_types::EventId,
         expected_version: Option<bifrost_types::ServerVersion>,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "event_delete_if_version", |account| {
             account.event_delete_if_version(event, expected_version)
         })
         .await
@@ -1181,7 +1267,7 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Vec<bifrost_types::ServerFilter>, Error> {
-        self.direct_call(account_id, |account| account.filters_list())
+        self.direct_call(account_id, "filters_list", |account| account.filters_list())
             .await
     }
 
@@ -1192,8 +1278,10 @@ impl SyncEngine {
         account_id: &AccountId,
         filter: bifrost_types::ServerFilterCreate,
     ) -> Result<bifrost_types::Created<bifrost_types::ServerFilterId>, Error> {
-        self.direct_call(account_id, |account| account.filter_create(filter))
-            .await
+        self.direct_call(account_id, "filter_create", |account| {
+            account.filter_create(filter)
+        })
+        .await
     }
 
     /// Partially update one server-side filter rule or script. Forwards
@@ -1204,8 +1292,10 @@ impl SyncEngine {
         filter: bifrost_types::ServerFilterId,
         patch: bifrost_types::ServerFilterPatch,
     ) -> Result<bifrost_types::Updated, Error> {
-        self.direct_call(account_id, |account| account.filter_update(filter, patch))
-            .await
+        self.direct_call(account_id, "filter_update", |account| {
+            account.filter_update(filter, patch)
+        })
+        .await
     }
 
     /// Delete one server-side filter rule or script. Forwards to
@@ -1215,8 +1305,10 @@ impl SyncEngine {
         account_id: &AccountId,
         filter: bifrost_types::ServerFilterId,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.filter_delete(filter))
-            .await
+        self.direct_call(account_id, "filter_delete", |account| {
+            account.filter_delete(filter)
+        })
+        .await
     }
 
     /// Validate a server-side filter payload without storing it. Forwards
@@ -1226,8 +1318,10 @@ impl SyncEngine {
         account_id: &AccountId,
         filter: bifrost_types::ServerFilterCreate,
     ) -> Result<bifrost_types::FilterValidation, Error> {
-        self.direct_call(account_id, |account| account.filter_validate(filter))
-            .await
+        self.direct_call(account_id, "filter_validate", |account| {
+            account.filter_validate(filter)
+        })
+        .await
     }
 
     /// List the account's sending identities. Forwards 1:1 to
@@ -1237,8 +1331,10 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Vec<bifrost_types::Identity>, Error> {
-        self.direct_call(account_id, |account| account.identities_list())
-            .await
+        self.direct_call(account_id, "identities_list", |account| {
+            account.identities_list()
+        })
+        .await
     }
 
     /// Partially update one sending identity. Forwards to
@@ -1249,7 +1345,7 @@ impl SyncEngine {
         identity: bifrost_types::IdentityId,
         patch: bifrost_types::IdentityPatch,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| {
+        self.direct_call(account_id, "identity_update", |account| {
             account.identity_update(identity, patch)
         })
         .await
@@ -1261,7 +1357,7 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Option<bifrost_types::VacationConfig>, Error> {
-        self.direct_call(account_id, |account| account.vacation_get())
+        self.direct_call(account_id, "vacation_get", |account| account.vacation_get())
             .await
     }
 
@@ -1272,8 +1368,10 @@ impl SyncEngine {
         account_id: &AccountId,
         config: bifrost_types::VacationConfig,
     ) -> Result<(), Error> {
-        self.direct_call(account_id, |account| account.vacation_set(config))
-            .await
+        self.direct_call(account_id, "vacation_set", |account| {
+            account.vacation_set(config)
+        })
+        .await
     }
 
     /// Read the storage quota readout, when supported. Forwards to
@@ -1282,7 +1380,7 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
     ) -> Result<Option<bifrost_types::QuotaInfo>, Error> {
-        self.direct_call(account_id, |account| account.quota_get())
+        self.direct_call(account_id, "quota_get", |account| account.quota_get())
             .await
     }
 }
@@ -1369,7 +1467,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_direct_stream_does_not_keep_detached_slot_alive() {
+    async fn retained_direct_stream_keeps_call_span_and_releases_detached_slot() {
+        // With only one registered dispatcher, tracing registers new callsites
+        // against the calling thread's default. Keep a second dispatcher alive
+        // so parallel tests without a subscriber cannot cache a disabled span.
+        let _other_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
         let account = Arc::new(crate::test_common::StubAccount::new(Vec::new()));
         let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
             .build()
@@ -1384,13 +1487,29 @@ mod tests {
             let slot = engine.accounts.get(&account_id).expect("attached slot");
             Arc::downgrade(slot.value())
         };
-        let stream = engine
-            .direct_stream::<u8>(
-                &account_id,
-                |_| Box::pin(futures::stream::pending()),
-                |_| None,
-            )
-            .expect("direct stream");
+        let consumer = tracing::info_span!("consumer");
+        let mut stream = consumer.in_scope(|| {
+            engine
+                .direct_stream::<u8>(
+                    &account_id,
+                    "get_stream",
+                    |_| {
+                        let call = tracing::Span::current();
+                        assert_eq!(
+                            call.metadata().expect("provider construction span").name(),
+                            "bifrost.sync.call"
+                        );
+                        Box::pin(futures::stream::poll_fn(move |_| {
+                            assert_eq!(tracing::Span::current().id(), call.id());
+                            std::task::Poll::Pending
+                        }))
+                    },
+                    |_| None,
+                )
+                .expect("direct stream")
+        });
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert!(tracing::Span::current().id().is_none());
         engine.detach(&account_id).await.expect("detach");
         assert!(
             weak.upgrade().is_none(),

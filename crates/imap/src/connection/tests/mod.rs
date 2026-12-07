@@ -77,6 +77,8 @@ async fn make_driver_test_pair() -> (ImapConnection, tokio::io::DuplexStream) {
     );
 
     let conn = ImapConnection {
+        connection_id: 0,
+        connection_span: tracing::Span::none(),
         cmd_tx,
         state_rx,
         events_rx: tokio::sync::Mutex::new(events_rx),

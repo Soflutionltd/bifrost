@@ -26,7 +26,24 @@ impl AsyncSmtpClient {
     /// Creates a new connection directly usable to send emails
     ///
     /// Handles encryption and authentication
-    pub(super) async fn connection(&self) -> Result<AsyncSmtpConnection, Error> {
+    pub(super) async fn connection(
+        &self,
+        #[cfg(feature = "tracing")] pool_span: &tracing::Span,
+    ) -> Result<AsyncSmtpConnection, Error> {
+        #[cfg(feature = "tracing")]
+        {
+            use tracing::Instrument;
+            let mut telemetry = super::telemetry::ConnectionTrace::new(pool_span);
+            let mut conn = self.establish().instrument(telemetry.span.clone()).await?;
+            telemetry.established();
+            conn.telemetry = Some(telemetry);
+            Ok(conn)
+        }
+        #[cfg(not(feature = "tracing"))]
+        self.establish().await
+    }
+
+    async fn establish(&self) -> Result<AsyncSmtpConnection, Error> {
         let mut conn = super::dial::connect_async(&self.info).await?;
 
         self.authenticate_if_configured(&mut conn).await?;
@@ -455,7 +472,10 @@ mod tests {
             );
             let client = AsyncSmtpClient { info };
             let error = client
-                .connection()
+                .connection(
+                    #[cfg(feature = "tracing")]
+                    &tracing::Span::none(),
+                )
                 .await
                 .err()
                 .expect("TLS over a Unix socket is refused");

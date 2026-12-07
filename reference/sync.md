@@ -4291,6 +4291,19 @@ the take. A taken reader wait is walked once after the clear and parks for a
 reader again if it still reaches nobody. Pinned by
 `a_schema_clear_absorbs_a_parked_restart`.
 
+A parked scope wake that reaches the listener while a clear is still pending
+for the installed incarnation (its `SchemaReset` wake not yet dispatched, as
+after a pause both waited out) yields to it: the `ParkedRepair` arm does not
+claim the entry but re-arms it behind a fresh `Run` wake, which queues behind
+the reset's, and the clear then takes it as above. Establishing first would
+show the old row until the clear re-walked the folder. The entry is not joined
+to the clear's owed map (`DeferredSchemaReset::adopt`), because that map is an
+observation of one incarnation and a reattach discards it; left in the scope
+table, the obligation keeps its own incarnation binding. A wake of a replaced
+incarnation is not yielded; its claim declines it. Pinned by
+`a_parked_scope_wake_yields_to_a_pending_schema_clear`. The one-shot
+`EstablishIfAbsent` and `ScopeCreated` arms do not yield.
+
 Two entry points sit one layer apart and their names read as near
 anagrams of each other, so it is worth naming the difference:
 `Account::push_unsubscribe(handle)` is the protocol-crate trait method
@@ -7785,7 +7798,16 @@ Hold waits do not consume attempts, but share a cumulative
 `REPAIR_WAIT_BUDGET` allowance per scope repair or account restart; expiry
 never authorizes a provider call and ends recovery with the distinct warning
 `recovery wait budget exhausted`. The promise is bounded additional throttle
-delay, not bounded transaction occupancy. Restart retries keep the failed
+delay, not bounded transaction occupancy. A scope establishment that runs out
+its allowance leaves a cursorless scope nothing polls, so it parks the repair
+its continuation would re-offer (`DeferredScopeRepairs::park_hold`) until the
+observed hold for the pinned account and scope ends, and at least the capacity
+recheck: an enterprise user whose server throttled the client expects the
+folder to fill in once the throttle lifts, not to stay empty until the next
+restart. An unserved `Restart` already parked at that epoch is kept, with its
+wake moved behind the hold, since a restart purges before it paces. Pinned by
+`a_wait_allowance_spent_on_a_hold_parks_the_scope_until_it_ends` and
+`a_hold_park_moves_a_pending_restart_behind_the_hold`. Restart retries keep the failed
 scope's declared keys and local deadline and wait before opening another
 replacement; replacement establishment asks the replacement account for its
 declarations. Recovery repairs resolve an absolute hint once
@@ -8020,6 +8042,36 @@ which is how a `bifrost.net.request` event names its account. No provider
 generation is recorded on any span: a late result of an old handle cannot be
 attributed to the wrong incarnation.
 
+Direct passthrough provider work runs in an info span named
+`bifrost.sync.call` (target the same), with `account_id`, the serving slot's
+numeric `attachment`, and the public method name as `operation`. The
+consumer's current span is its parent. A `follows_from` link points to the
+serving attachment's account span, so support can correlate user calls with
+background work on the same attachment. The engine enters the span when
+constructing the provider future or stream and on every poll. Returned streams
+and hosted-attachment futures hold only a weak slot reference for recovery.
+For `subscribe_push`, the same call span covers the consumer's wait and
+reports the wait outcome. The provider ask runs in its own
+`bifrost.sync.push.operation` span under the attachment, linked to the call.
+A compensating delete of an unadopted handle has its own operation span under
+the attachment, linked to the ask for a late answer or to the call for a
+handle returned while the registry was sealing. This lets support see a
+consumer timeout, the later provider result, and the engine's delete separately.
+
+Tracing spans carry local attribution. W3C header propagation comes from an
+explicit `TraceContext` scope. The engine captures the initiating context
+for unsubscribe deletes, both detach tasks, failed-attach close, consumer
+reattach retirements and push registration. Provider legs still owned by the
+operation, including a deferred factory forget on removal, keep that context.
+An unadopted late answer carries the ask's saved context into its compensating
+delete, whichever side relinquishes the answer. Worker joins do not transfer
+context into the workers. Coalesced push reconciliation stays under the
+attachment without consumer header propagation. Bulk campaign provider work
+is polled inline at the engine boundary.
+
+Public Scheduler `WorkItem` submit and pull carry no ambient trace context.
+The consumer owns the thunk and decides how to scope any future it starts.
+
 The fields are local diagnostics. Span ancestry carries `account_id` and
 `scope` onto every descendant event, net's included; an exporter that must
 honour the diagnostics consent tiers (`reference/error-model.md`) redacts them
@@ -8037,6 +8089,46 @@ use the `metrics` facade with bounded labels that carry no account IDs:
 | `bifrost_sync_stream_failures_total` | recovery (the error's recovery class) | once per failed stream, at `dispatch_stream_failure` |
 | `bifrost_sync_reopens_total` | outcome (installed, not_installed) | per account restart request run |
 | `bifrost_sync_mutation_outcomes_total` | outcome (one per `TargetOutcome`) | per target, when a campaign finalizes |
+| `bifrost_sync_publications_total` | kind, token (present, absent) | once per logical send reaching at least one numbered receiver |
+| `bifrost_sync_checkpoint_decisions_total` | outcome | once per checkpoint acknowledgement decided by the writer |
+| `bifrost_sync_backfill_pages_acknowledged_total` | - | backfill data pages newly vouched for by a fresh backfill commit |
+
+Publication kinds are `batch`, `progress`, `warning`, `terminated`, `done`,
+`caught_up`, `backfill_complete`, `rebaseline_begin`, `rebaseline_end`,
+`rebaseline_page`, `topology`, and `other` for future event variants. A
+synthetic lead shares the principal event's count. A backfill completion
+marker counts as a publication in its own kind. A topology snapshot sent at
+subscribe is its own send, and a destructive topology marker carries a token.
+
+Checkpoint decisions are `committed`, `already_persisted`, `rejected`,
+`store_failure`, and `withheld_open_debt`, `withheld_walk_not_whole`,
+`withheld_unvouchable` or `withheld_delivery_gap_pending`. These count
+checkpoint positions. Repair acknowledgements, topology verdicts and rebaseline
+settlement after the checkpoint decision are separate writer operations.
+
+Acknowledged backfill pages are counted from a delivery rank, ruled
+2026-12-07. A backfill publication minted while a numbered receiver is live
+carries `PublicationReceipt::page_rank`: the attachment-wide count of backfill
+data pages that reached numbered fan-out, through this one (a completion marker
+carries the count and adds none). The counter advances in the numbered enqueue,
+under the delivery lock, before observers or telemetry see the event, so two
+data pages a receiver can hold never share a rank; a page minted for an
+observer-only send is unranked. The writer freezes `rank - frontier` before the
+store write and adds it, raising the frontier, only on a fresh `committed`
+decision, even if the lane was retired before the reply. Because an
+acknowledgement certifies every data publication before it in numbered-stream
+order, that commit vouches for every ranked page through its rank, whatever
+walk, scope or partition published it, and an older saved receipt committing
+later adds nothing. The state is one counter and one frontier per attachment,
+with no reset or discard handling: a fence limits which rows may be written,
+not what a certificate covered. Rejected alternatives: a per-walk ordinal with
+a per-walk watermark (a late older-walk commit needs its walk's basis, and
+keeping every walk is unbounded), persisting the basis in checkpoint metadata
+(a store contract for a metric), per-partition counting (misses the
+cross-partition prefix and the completion marker), and subtracting the loss
+ledger (it counts disturbances, not pages). The rank rides the ack token codec
+(version 9). A rankless token forwarded through `ChangeDelivery::publish_backfill`
+adds nothing when committed.
 
 ## File map
 

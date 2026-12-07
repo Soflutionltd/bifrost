@@ -104,6 +104,8 @@ mod tests;
 /// requires the Selected state and will fail if called before
 /// [`select()`](Self::select).
 pub(crate) struct ImapConnection {
+    connection_id: u64,
+    pub(crate) connection_span: tracing::Span,
     /// Channel for submitting commands to the driver task.
     cmd_tx: tokio::sync::mpsc::Sender<driver::DriverCommand>,
     /// Watch receiver for observing connection state snapshots.

@@ -1,9 +1,7 @@
-use crate::core::id::{PushState, SessionState as SessionStateToken};
-
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::PushStateChange as WebSocketStateChange;
+use bifrost_net::trace::{TraceExchange, TraceOutcome};
 use bytes::Bytes;
 use futures::{SinkExt, Stream, StreamExt, stream::SplitSink};
 use http::{HeaderValue, Uri, header};
@@ -12,10 +10,11 @@ use std::collections::HashMap;
 use tokio_websockets::{ClientBuilder, Connector, MaybeTlsStream, Message, WebSocketStream};
 
 use crate::{
-    DataType, PushObject,
+    DataType, PushObject, PushStateChange as WebSocketStateChange,
     client::Client,
     core::{
         error::{ProblemDetails, ProblemType},
+        id::{PushState, SessionState as SessionStateToken},
         request::Request,
         response::Response,
     },
@@ -407,16 +406,24 @@ impl Drop for PendingResponse {
     }
 }
 
+const WEBSOCKET_URL_PROPERTY: &str = "urn:ietf:params:jmap:websocket url";
+
 impl Client {
     pub(crate) async fn connect_ws(
         &self,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
-        // One trace context for the upgrade, its 401 retry included: the same
-        // exchange rule as an HTTP request (see `bifrost_net::trace`). Begun
-        // by the first handshake that reaches the URL; redirects are refused,
-        // so that first hop is the only destination.
-        let mut trace = None;
-        tokio::time::timeout(self.timeout, async {
+        let (url, uri) = self.websocket_target()?;
+        let parsed =
+            reqwest::Url::parse(&url).map_err(|error| crate::Error::MalformedSessionUrl {
+                property: WEBSOCKET_URL_PROPERTY,
+                detail: format!("{error}: {url}"),
+            })?;
+        let mut trace = self.transport().websocket_net().begin_trace(
+            &parsed,
+            &http::Method::GET,
+            &mut http::HeaderMap::new(),
+        );
+        let outcome = tokio::time::timeout(self.timeout, async {
             let mut retried = false;
             loop {
                 let (authorization, used) = match self.transport().ws_authorization() {
@@ -430,7 +437,12 @@ impl Client {
                     }
                     crate::client::Authorization::Basic(_) => (self.authorization().await?, None),
                 };
-                let result = self.connect_ws_inner(&authorization, &mut trace).await;
+                let result = self
+                    .connect_ws_inner(&authorization, &url, &uri, &parsed, &mut trace)
+                    .await;
+                if let Err(error) = &result {
+                    trace.finish_attempt(upgrade_attempt_failure(error));
+                }
                 if !retried
                     && matches!(
                         &result,
@@ -452,21 +464,29 @@ impl Client {
                 return result;
             }
         })
-        .await
-        .map_err(|_| {
-            crate::Error::from(crate::core::transport::TransportError::from_net(
-                bifrost_net::Error::Timeout {
-                    transmission_state: bifrost_net::TransmissionState::Unsent,
-                },
-            ))
-        })?
+        .await;
+        match outcome {
+            Ok(result) => {
+                trace.finish(match &result {
+                    Ok(_) => TraceOutcome::Established,
+                    Err(error) => TraceOutcome::Failed(upgrade_error_kind(error)),
+                });
+                result
+            }
+            Err(_) => {
+                // The timeout dropped just the upgrade future. The exchange
+                // still owns its pending attempt and can finish it as timed out.
+                trace.finish(TraceOutcome::Failed("timeout"));
+                Err(crate::Error::from(
+                    crate::core::transport::TransportError::from_net(bifrost_net::Error::Timeout {
+                        transmission_state: bifrost_net::TransmissionState::Unsent,
+                    }),
+                ))
+            }
+        }
     }
 
-    async fn connect_ws_inner(
-        &self,
-        authorization: &str,
-        trace: &mut Option<bifrost_net::trace::ExchangeTrace>,
-    ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
+    fn websocket_target(&self) -> crate::Result<(String, Uri)> {
         let session = self.session();
         // Absent and malformed part company here. No websocket block is
         // "this server does not do websockets" - `WebSocketNotConnected`,
@@ -488,44 +508,49 @@ impl Client {
 
         // The URL is the server's, from its own capability object, so an
         // unusable one is the provider's malformed session, not the caller's.
-        const URL_PROPERTY: &str = "urn:ietf:params:jmap:websocket url";
         let url = capabilities.url().to_string();
         let uri: Uri =
             url.parse().map_err(
                 |e: http::uri::InvalidUri| crate::Error::MalformedSessionUrl {
-                    property: URL_PROPERTY,
+                    property: WEBSOCKET_URL_PROPERTY,
                     detail: format!("{e}: {url}"),
                 },
             )?;
 
+        if !uri.scheme_str().is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+        }) {
+            return Err(crate::Error::MalformedSessionUrl {
+                property: WEBSOCKET_URL_PROPERTY,
+                detail: format!("non-websocket scheme: {url}"),
+            });
+        }
+        Ok((url, uri))
+    }
+
+    async fn connect_ws_inner(
+        &self,
+        authorization: &str,
+        url: &str,
+        uri: &Uri,
+        parsed: &reqwest::Url,
+        trace: &mut TraceExchange,
+    ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
         let auth_value =
             HeaderValue::from_str(authorization).map_err(crate::Error::from_invalid_header)?;
 
-        // Match the parsed scheme, not a string prefix: `WSS://` must still
-        // get TLS, and a non-websocket scheme in the capability object is a
-        // malformed session, not something to hand the connector.
-        let scheme = uri.scheme_str().map(str::to_ascii_lowercase);
-        let connector = match scheme.as_deref() {
-            Some("wss") => Some(Connector::NativeTls(tokio_native_tls::TlsConnector::from(
+        let connector = if uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss"))
+        {
+            Connector::NativeTls(tokio_native_tls::TlsConnector::from(
                 self.transport()
                     .websocket_net()
                     .upgrade_tls_connector()
                     .map_err(crate::Error::from_tls)?,
-            ))),
-            Some("ws") => None,
-            _ => {
-                return Err(crate::Error::MalformedSessionUrl {
-                    property: URL_PROPERTY,
-                    detail: format!("non-websocket scheme: {url}"),
-                });
-            }
-        };
-
-        let attempt_trace = match reqwest::Url::parse(&url) {
-            Ok(parsed) => trace
-                .get_or_insert_with(|| bifrost_net::trace::ExchangeTrace::begin_for(&parsed))
-                .attempt(&parsed),
-            Err(_) => None,
+            ))
+        } else {
+            Connector::Plain
         };
 
         // Redirects are refused; routing and TLS trust belong to the HTTP Net.
@@ -534,7 +559,46 @@ impl Client {
                 header::USER_AGENT,
                 HeaderValue::from_static(concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION"))),
             )
+            .map_err(crate::Error::WebSocketHandshake)?
+            .add_header(header::AUTHORIZATION, auth_value)
+            .map_err(crate::Error::WebSocketHandshake)?
+            .add_header(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("jmap"),
+            )
             .map_err(crate::Error::WebSocketHandshake)?;
+        let host = uri
+            .host()
+            .ok_or_else(|| crate::Error::MalformedSessionUrl {
+                property: WEBSOCKET_URL_PROPERTY,
+                detail: format!("missing host: {url}"),
+            })?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        // This dial bypasses net's request pipeline, so no account origin set
+        // could see it. The credential's admission here is provenance: `url`
+        // is the session capability's own WebSocket URL (see the transport
+        // constructor and reference/jmap.md "Which URLs may carry the
+        // credential").
+        let tcp = self
+            .transport()
+            .websocket_net()
+            .connect_tunnel(url)
+            .await
+            .map_err(|error| {
+                // Keep the io::Error in tokio-websockets' source chain so
+                // the account boundary can inspect a typed proxy TunnelError.
+                crate::Error::WebSocketHandshake(tokio_websockets::Error::Io(error))
+            })?;
+        let stream = connector
+            .wrap(host, tcp)
+            .await
+            .map_err(crate::Error::WebSocketHandshake)?;
+        // Admission covers plaintext upgrade bytes and frame headers as well
+        // as message payloads, before the framing library buffers them.
+        let stream = bifrost_net::MeteredStream::new(stream, self.transport().bandwidth_budget())
+            .with_meter_sink(Some(self.transport().websocket_meter()));
+        let attempt_trace = trace.start_attempt(parsed, &http::Method::GET, 0);
         if let Some(attempt_trace) = attempt_trace {
             builder = builder
                 .add_header(
@@ -552,50 +616,11 @@ impl Client {
                     .map_err(crate::Error::WebSocketHandshake)?;
             }
         }
-        let builder = builder
-            .add_header(header::AUTHORIZATION, auth_value)
-            .map_err(crate::Error::WebSocketHandshake)?
-            .add_header(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static("jmap"),
-            )
-            .map_err(crate::Error::WebSocketHandshake)?;
-        let host = uri
-            .host()
-            .ok_or_else(|| crate::Error::MalformedSessionUrl {
-                property: URL_PROPERTY,
-                detail: format!("missing host: {url}"),
-            })?
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        // This dial bypasses net's request pipeline, so no account origin set
-        // could see it. The credential's admission here is provenance: `url`
-        // is the session capability's own WebSocket URL (see the transport
-        // constructor and reference/jmap.md "Which URLs may carry the
-        // credential").
-        let tcp = self
-            .transport()
-            .websocket_net()
-            .connect_tunnel(&url)
-            .await
-            .map_err(|error| {
-                // Keep the io::Error in tokio-websockets' source chain so
-                // the account boundary can inspect a typed proxy TunnelError.
-                crate::Error::WebSocketHandshake(tokio_websockets::Error::Io(error))
-            })?;
-        let stream = connector
-            .unwrap_or(Connector::Plain)
-            .wrap(host, tcp)
-            .await
-            .map_err(crate::Error::WebSocketHandshake)?;
-        // Admission covers plaintext upgrade bytes and frame headers as well
-        // as message payloads, before the framing library buffers them.
-        let stream = bifrost_net::MeteredStream::new(stream, self.transport().bandwidth_budget())
-            .with_meter_sink(Some(self.transport().websocket_meter()));
         let (stream, response) = builder
             .connect_on(stream)
             .await
             .map_err(crate::Error::WebSocketHandshake)?;
+        trace.finish_attempt(TraceOutcome::Response(response.status()));
         validate_ws_subprotocol(&response)?;
         let (tx, rx) = stream.split();
 
@@ -941,6 +966,34 @@ where
         if saw_close || invalid_data {
             yield Err(crate::Error::WebSocketClosed);
         }
+    }
+}
+
+fn upgrade_attempt_failure(error: &crate::Error) -> TraceOutcome {
+    if let crate::Error::WebSocketHandshake(tokio_websockets::Error::Upgrade(
+        tokio_websockets::upgrade::Error::DidNotSwitchProtocols(status),
+    )) = error
+        && let Ok(status) = http::StatusCode::from_u16(*status)
+    {
+        return TraceOutcome::Response(status);
+    }
+    TraceOutcome::Failed(upgrade_error_kind(error))
+}
+
+fn upgrade_error_kind(error: &crate::Error) -> &'static str {
+    match error {
+        crate::Error::Transport(error) => error
+            .net()
+            .map_or("transport", bifrost_net::Error::kind_name),
+        crate::Error::WebSocketSetup(crate::WebSocketSetupError::Subprotocol(_)) => {
+            "websocket_subprotocol"
+        }
+        crate::Error::WebSocketSetup(crate::WebSocketSetupError::InvalidHeader(_)) => {
+            "invalid_header"
+        }
+        crate::Error::WebSocketSetup(crate::WebSocketSetupError::Tls(_)) => "tls",
+        crate::Error::WebSocketHandshake(_) => "websocket_handshake",
+        _ => "websocket_upgrade",
     }
 }
 
@@ -1833,7 +1886,11 @@ mod tests {
     /// A client whose session advertises the WebSocket capability at `url`.
     /// Built on the real reqwest transport, which opens no connection until
     /// asked to.
-    fn client_with_websocket_url(url: &str) -> Client {
+    fn client_with_websocket_url(
+        url: &str,
+        authorization: crate::client::Authorization,
+        net: Option<bifrost_net::Net>,
+    ) -> Client {
         let session: crate::core::session::Session = serde_json::from_value(serde_json::json!({
             "capabilities": {
                 "urn:ietf:params:jmap:websocket": {"url": url, "supportsPush": true}
@@ -1848,13 +1905,14 @@ mod tests {
             "state": "session-1"
         }))
         .expect("session fixture parses");
-        let transport = crate::transport_reqwest::ReqwestTransport::new(
+        let transport = crate::transport_reqwest::ReqwestTransport::new_with_net(
             reqwest::header::HeaderMap::new(),
-            crate::client::Authorization::Basic(Default::default()),
+            authorization,
             bifrost_net::AccountId("jmap-ws-url".to_string()),
             std::time::Duration::from_secs(5),
             false,
             Arc::new(std::collections::HashSet::new()),
+            net,
         )
         .expect("transport builds");
         Client::with_transport(transport, session, "https://jmap.invalid/session")
@@ -1875,17 +1933,150 @@ mod tests {
             ("wss://bad host/ws", "unparseable URI"),
             ("wss:/push", "scheme with no host"),
         ] {
-            let error = client_with_websocket_url(url)
-                .connect_ws()
-                .await
-                .err()
-                .expect("the URL is refused before any connection");
+            let error = client_with_websocket_url(
+                url,
+                crate::client::Authorization::Basic(Default::default()),
+                None,
+            )
+            .connect_ws()
+            .await
+            .err()
+            .expect("the URL is refused before any connection");
             let crate::Error::MalformedSessionUrl { property, detail } = error else {
                 panic!("{shape}: expected MalformedSessionUrl, got {error:?}");
             };
             assert!(property.contains("websocket"), "{shape}: {property}");
             assert!(detail.contains(url), "{shape}: {detail}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trace_recorder_observes_ws_401_before_retry_timeout() {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+        use bifrost_net::trace::{AttemptRecording, ExchangeRecording, TraceParent, TraceRecorder};
+        use bifrost_net::{
+            AccessToken, AccountFuture, Error, NetConfig, TokenSource, TraceContext,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        #[derive(Default)]
+        struct Source(std::sync::atomic::AtomicBool);
+        impl TokenSource for Source {
+            fn current(&self) -> AccountFuture<Result<AccessToken, Error>> {
+                Box::pin(async { Ok(AccessToken::new("old", None)) })
+            }
+            fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
+                let refreshed = self.0.swap(true, std::sync::atomic::Ordering::Relaxed);
+                let token = if refreshed { "new" } else { "old" };
+                Box::pin(async move { Ok(AccessToken::new(token, None)) })
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<(&'static str, TraceOutcome)>>>);
+
+        struct UpgradeRecording {
+            log: Log,
+            span: u8,
+        }
+
+        impl TraceRecorder for Log {
+            fn start_exchange(
+                &self,
+                method: &'static str,
+                _parent: Option<TraceParent>,
+            ) -> Option<(TraceContext, Box<dyn ExchangeRecording>)> {
+                assert_eq!(method, "GET");
+                Some((
+                    TraceContext::new([1; 16], [1; 8], 1, None).unwrap(),
+                    Box::new(UpgradeRecording {
+                        log: self.clone(),
+                        span: 1,
+                    }),
+                ))
+            }
+        }
+
+        impl ExchangeRecording for UpgradeRecording {
+            fn start_attempt(
+                &mut self,
+                method: &'static str,
+                hop: u16,
+            ) -> (TraceContext, Box<dyn AttemptRecording>) {
+                assert_eq!((method, hop), ("GET", 0));
+                self.span += 1;
+                (
+                    TraceContext::new([1; 16], [self.span; 8], 1, None).unwrap(),
+                    Box::new(self.log.clone()),
+                )
+            }
+            fn finish(self: Box<Self>, outcome: TraceOutcome) {
+                self.log.0.lock().unwrap().push(("exchange", outcome));
+            }
+        }
+
+        impl AttemptRecording for Log {
+            fn finish(self: Box<Self>, outcome: TraceOutcome) {
+                self.0.lock().unwrap().push(("attempt", outcome));
+            }
+        }
+
+        async fn read_headers(peer: &mut tokio::io::DuplexStream) -> String {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(peer.read_u8().await.unwrap());
+            }
+            String::from_utf8(request).unwrap().to_ascii_lowercase()
+        }
+
+        let script = ScriptedDispatch::new([]);
+        let (first, mut first_peer) = duplex(2048);
+        let (second, mut second_peer) = duplex(2048);
+        script.push_upgrade_stream(first);
+        script.push_upgrade_stream(second);
+        let log = Log::default();
+        let mut config = NetConfig::default();
+        config.proxy = Some(bifrost_net::proxy::ProxyConfig::default());
+        config.trace_recorder = Some(Arc::new(log.clone()));
+        let net = scripted_net(&script, config);
+        let auth = crate::client::Authorization::from_credentials_for_test(
+            crate::client::Credentials::Bearer(Arc::new(Source::default())),
+        );
+        let client = client_with_websocket_url("ws://jmap.invalid/ws", auth, Some(net));
+        let serve = async {
+            let first = read_headers(&mut first_peer).await;
+            assert!(first.contains("authorization: bearer old\r\n"));
+            assert!(first.contains(
+                "traceparent: 00-01010101010101010101010101010101-0202020202020202-01\r\n"
+            ));
+            first_peer
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+
+            let second = read_headers(&mut second_peer).await;
+            assert!(second.contains("authorization: bearer new\r\n"));
+            assert!(second.contains(
+                "traceparent: 00-01010101010101010101010101010101-0303030303030303-01\r\n"
+            ));
+        };
+        // The second peer remains open, so the upgrade waits for the outer deadline.
+        let (result, ()) = tokio::join!(client.connect_ws(), serve);
+        assert_eq!(
+            upgrade_error_kind(&result.err().expect("upgrade timed out")),
+            "timeout"
+        );
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [
+                (
+                    "attempt",
+                    TraceOutcome::Response(http::StatusCode::UNAUTHORIZED)
+                ),
+                ("attempt", TraceOutcome::Failed("timeout")),
+                ("exchange", TraceOutcome::Failed("timeout")),
+            ]
+        );
     }
 
     #[cfg(feature = "calendars")]

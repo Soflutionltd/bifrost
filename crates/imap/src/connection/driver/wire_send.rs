@@ -79,7 +79,13 @@ pub(super) async fn commit_before_first_write<'w>(
         .map(bytes::Bytes::len)
         .find(|&len| len > 0);
     match first {
-        Some(len) => wire_reader.admit_first_write(len, gate).await,
+        Some(len) => {
+            let admitted = wire_reader.admit_first_write(len, gate).await;
+            if admitted {
+                gate.wire_dispatch();
+            }
+            admitted
+        }
         None => gate.commit(),
     }
 }

@@ -55,8 +55,9 @@ let account = net.attach_account(account_id, spec);     // per-account
   explicitly.
 
 `NetConfig` contains only client-instance settings: pool sizing, keepalive,
-connection setup timeout, proxy routing, and TLS trust. `AccountSpec` contains request behavior:
-response-header and body timeouts, optional total timeout, User-Agent,
+connection setup timeout, proxy routing, TLS trust, and the optional trace
+recorder. `AccountSpec` contains request behavior: response-header and body
+timeouts, optional total timeout, User-Agent,
 buffered-body ceiling, redirect policy, token max-age, retry policy, token source,
 and rate declarations.
 The caller-authored configuration records `NetConfig`, `AccountSpec`,
@@ -505,9 +506,9 @@ The same seam owns the raw TCP dial beneath `AccountNet::connect_tunnel`
 is selected; proxy selection, proxy TLS, CONNECT and the setup timeout stay in
 `connect_tunnel`). It is a required method rather than a real-TCP default, so a
 double that replaces `send` cannot inherit a path to a socket.
-`ScriptedDispatch` records every dial (`dials()`) and refuses it with
-`ConnectionRefused`, so a WebSocket connect driven through a scripted `Net`
-fails at the dial boundary instead of reaching DNS or a real server.
+`ScriptedDispatch` records each dial (`dials()`) and consumes the next
+in-memory stream staged with `push_upgrade_stream`. A dial with an empty
+stream queue returns `ConnectionRefused` at the dispatch boundary.
 
 ### The `test-support` feature
 
@@ -1719,9 +1720,16 @@ exchange starts:
   intact. A malformed, duplicated or non-`00` explicit value declines
   propagation for the exchange (a `bifrost.net.trace` debug event), never
   repaired or replaced.
+- **Recorded.** Set `NetConfig::trace_recorder` to share a
+  `trace::TraceRecorder` across accounts on that Net. Without an explicit
+  parent header, the recorder receives the bounded method and the optional
+  ambient parent's ids and flags. An accepting recorder owns the exchange
+  trace id and sampling decision and supplies each attempt span id. A recorder
+  that declines leaves the inherited or generated mode in effect.
 - **Inherited.** The consumer installed a `bifrost_types::TraceContext` with
-  `TraceContext::scope` (ambient per poll, like `WorkClass`; it does not cross
-  `tokio::spawn`, so engine-driven work never carries it). Forwarded intact,
+  `TraceContext::scope` (ambient per poll, like `WorkClass`). A task handoff
+  carries it only if the operation owner captures and reinstalls it. See
+  `reference/sync.md`, Spans and metrics, for the engine's handoffs. Forwarded intact,
   `tracestate` included: bifrost exports no span, so it is a non-recording
   intermediary and the server's parent is the consumer's own span.
 - **Generated.** Neither: bifrost is the root. One fresh trace id per exchange,
@@ -1736,13 +1744,34 @@ effective port), checked per attempt against the URL actually sent: a redirect
 hop to another origin carries neither header, a hop back carries them again.
 An orphan `tracestate` is dropped. Only version `00` is understood. The OAuth
 issuer traffic of a consumer `TokenSource` is outside this guarantee; the
-guarantee covers bifrost-owned wire paths. JMAP's WebSocket upgrade begins one
-exchange for its handshake and 401 retry (`ExchangeTrace::begin_for`).
+guarantee covers bifrost-owned wire paths.
 
-The trace id sent is recorded on the request span (`trace_id`, `trace_mode`)
-and each generated attempt's span id on its attempt event, so support can give
-a provider the id its logs carry. It is distinct from the trace id an error's
-diagnostics read off a provider RESPONSE (`trace_id_from_headers`).
+The request span records the exchange trace id and mode. The HTTP attempt event
+carries `attempt_span_id` when the wire context has a generated or recorded span
+id. The `bifrost.net.trace` event for a recorded attempt carries
+`recorded_trace_id`, `recorded_span_id` and `wire_context`, so support can tell
+which attempt contexts were eligible for injection. The error diagnostic field
+`trace_id_from_headers` comes from a provider response.
+
+An accepted exchange and each of its attempts receive one terminal recorder
+callback. An attempt starts after local admission and ends at response headers
+or a dispatch failure. Redirects off the first origin still produce attempt
+recordings. A context with a different trace id or sampling decision, or a span
+id matching the exchange or an earlier attempt, emits a bounded debug event and
+suppresses both headers for that attempt. The request proceeds with the
+recorder's lifecycle intact. Attempts carry the bounded method and zero-based
+redirect hop, with retries sharing a hop. Outcomes carry an HTTP status or a
+bounded error kind. Dropping an exchange ends any pending attempt before
+ending the exchange, both as cancelled. Body transfer after header handoff
+uses its own telemetry below.
+
+JMAP's WebSocket upgrade uses the same Net recorder. The exchange starts
+with the validated session destination, spans credential lookup and any 401
+retry, and ends when the connection is installed or the upgrade fails. Each
+HTTP upgrade attempt starts after tunnel and TLS setup. A 401 is an answered
+attempt. A 101 with the wrong subprotocol is an answered attempt followed by a
+failed exchange. The outer deadline ends any pending attempt and the exchange
+as `timeout`.
 
 ## Request telemetry
 

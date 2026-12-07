@@ -99,11 +99,13 @@ pub(super) enum DriverCommand {
     SetKeepalive {
         /// Keepalive configuration to apply.
         keepalive: super::TcpKeepalive,
+        trace: super::reply::CommandTrace,
         /// Channel for the result.
         result_tx: oneshot::Sender<Result<(), Error>>,
     },
     /// Read the peer certificate DER from the owned stream (no wire I/O).
     PeerCertificate {
+        trace: Option<super::reply::CommandTrace>,
         result_tx: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// IDLE session  -  the driver enters IDLE mode on the wire, reads
@@ -588,13 +590,17 @@ pub(super) async fn driver_task(
                             result,
                         );
                     }
-                    DriverCommand::SetKeepalive { keepalive, result_tx } => {
+                    DriverCommand::SetKeepalive { keepalive, result_tx, trace } => {
+                        trace.event("claimed");
                         let result = wire_reader.set_keepalive(&keepalive);
                         let _ = result_tx.send(result);
                         // No protocol state changed  -  skip snapshot publish.
                         continue;
                     }
-                    DriverCommand::PeerCertificate { result_tx } => {
+                    DriverCommand::PeerCertificate { result_tx, trace } => {
+                        if let Some(trace) = trace {
+                            trace.event("claimed");
+                        }
                         let _ = result_tx.send(wire_reader.peer_certificate_der());
                         // No protocol state changed  -  skip snapshot publish.
                         continue;

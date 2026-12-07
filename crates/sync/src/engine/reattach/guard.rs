@@ -168,6 +168,8 @@ pub(in crate::engine) struct ReattachGuard {
     /// The account's writer queue, for the synchronous compensation on drop.
     writer: WriterHandle,
     runtime: tokio::runtime::Handle,
+    trace: Option<bifrost_types::TraceContext>,
+    span: tracing::Span,
     /// This attempt's unique id. It rides every provisional insert and the
     /// abort or commit that settles them, so the writer touches only rows this
     /// attempt owns, even when a delayed send from a dropped attempt arrives
@@ -227,6 +229,8 @@ impl ReattachGuard {
             reopen_lock: Arc::clone(&ctx.reopen_lock),
             writer: ctx.writer.clone(),
             runtime: tokio::runtime::Handle::current(),
+            trace: bifrost_types::TraceContext::current(),
+            span: tracing::Span::current(),
             live: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
@@ -266,10 +270,8 @@ impl ReattachGuard {
         let issuer = Arc::clone(&self.account);
         let ctx = self.ask_ctx.clone();
         let mut debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), 0);
-        // Detached work of the attachment: it keeps the account span the
-        // reattach runs under (see `crate::telemetry`).
-        self.runtime
-            .spawn(tracing::Instrument::in_current_span(async move {
+        self.runtime.spawn(tracing::Instrument::instrument(
+            bifrost_types::TraceContext::scope_optional(self.trace.clone(), async move {
                 // The installed account is current: a refusal is retained as an
                 // orphan, whose timer retries it there and honours any hold.
                 let abandoned =
@@ -278,7 +280,9 @@ impl ReattachGuard {
                     super::ask::retain_ordered(&ctx, abandoned.refused, &mut debt).await;
                 }
                 drop(abandoned.permits);
-            }));
+            }),
+            self.span.clone(),
+        ));
     }
 
     /// The commit exit, called only AFTER the registry has accepted clones of
@@ -377,26 +381,28 @@ fn spawn_owed_close(
     // unwind into the caller, which may still hold records it has yet to
     // retain; it is contained and logged like a panic inside the future.
     let closing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| account.close()));
-    tokio::spawn(tracing::Instrument::in_current_span(async move {
-        let _account = account;
-        let Ok(closing) = closing else {
-            tracing::error!(
+    tokio::spawn(tracing::Instrument::in_current_span(
+        bifrost_types::TraceContext::capture(async move {
+            let _account = account;
+            let Ok(closing) = closing else {
+                tracing::error!(
+                    target: "bifrost.sync.reopen",
+                    account = ?account_id,
+                    "account close panicked; {failure}"
+                );
+                return None;
+            };
+            let error = closing.await.err()?;
+            let deadline = crate::throttle::record_repair_throttle(&throttles, &account_id, &error);
+            tracing::warn!(
                 target: "bifrost.sync.reopen",
                 account = ?account_id,
-                "account close panicked; {failure}"
+                error = %error,
+                "{failure}"
             );
-            return None;
-        };
-        let error = closing.await.err()?;
-        let deadline = crate::throttle::record_repair_throttle(&throttles, &account_id, &error);
-        tracing::warn!(
-            target: "bifrost.sync.reopen",
-            account = ?account_id,
-            error = %error,
-            "{failure}"
-        );
-        deadline
-    }))
+            deadline
+        }),
+    ))
 }
 
 impl Drop for ReattachGuard {
@@ -434,9 +440,11 @@ impl ReattachGuard {
             return;
         }
         let debt = super::ask::DebtUnits::new(Arc::clone(&self.subscriptions), live.len());
-        self.runtime
-            .spawn(tracing::Instrument::in_current_span(retire_stranded(
-                Stranded {
+        // Drop can run outside the initiating operation's poll or runtime.
+        self.runtime.spawn(tracing::Instrument::instrument(
+            bifrost_types::TraceContext::scope_optional(
+                self.trace.clone(),
+                retire_stranded(Stranded {
                     account: Arc::clone(&self.account),
                     subscriptions: Arc::clone(&self.subscriptions),
                     account_id: self.account_id.clone(),
@@ -452,8 +460,10 @@ impl ReattachGuard {
                     close_after_asks: !self.commit_owed,
                     ask_ctx: self.ask_ctx.clone(),
                     hold,
-                },
-            )));
+                }),
+            ),
+            self.span.clone(),
+        ));
     }
 }
 

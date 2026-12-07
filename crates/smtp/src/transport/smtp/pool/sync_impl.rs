@@ -17,6 +17,8 @@ use super::{
 use crate::transport::smtp::{error, transport::SmtpClient};
 
 pub(crate) struct Pool {
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
     config: PoolConfig,
     // Checkout rejects poison. Cleanup recovers ownership to release resources,
     // including during unwinding, without a second panic.
@@ -82,6 +84,8 @@ impl Pool {
         };
 
         let pool = Arc::new(Self {
+            #[cfg(feature = "tracing")]
+            span: tracing::debug_span!(parent: None, "bifrost.smtp.pool"),
             config,
             connections: Mutex::new(Some(Vec::new())),
             available: Condvar::new(),
@@ -134,14 +138,17 @@ impl Pool {
                     #[cfg(feature = "tracing")]
                     let mut created = 0;
                     for _ in count..(min_idle as usize) {
-                        match pool.replenish(|| pool.client.connection()) {
+                        match pool.replenish(|| {
+                            pool.client.connection(
+                                #[cfg(feature = "tracing")]
+                                &pool.span,
+                            )
+                        }) {
                             Ok(true) => {}
                             Ok(false) => break,
-                            Err(err) => {
+                            Err(_) => {
                                 #[cfg(feature = "tracing")]
-                                tracing::warn!("couldn't create idle connection {}", err);
-                                #[cfg(not(feature = "tracing"))]
-                                let _ = err;
+                                tracing::warn!("could not establish idle SMTP connection");
 
                                 break;
                             }
@@ -336,7 +343,9 @@ impl Pool {
                     }
 
                     #[cfg(feature = "tracing")]
-                    tracing::debug!("reusing a pooled connection");
+                    if let Some(telemetry) = &conn.telemetry {
+                        telemetry.reused();
+                    }
 
                     return Ok(PooledConnection::wrap(conn, Arc::clone(self)));
                 }
@@ -349,7 +358,10 @@ impl Pool {
                         pool: self,
                         transferred: false,
                     };
-                    let conn = self.client.connection()?;
+                    let conn = self.client.connection(
+                        #[cfg(feature = "tracing")]
+                        &self.span,
+                    )?;
                     let conn = PooledConnection::wrap(conn, Arc::clone(self));
                     reservation.transfer();
                     return Ok(conn);

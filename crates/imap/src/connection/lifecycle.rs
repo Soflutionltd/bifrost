@@ -1,5 +1,6 @@
 #![allow(clippy::wildcard_imports)]
 use tokio::net::TcpStream;
+use tracing::{Instrument, instrument::WithSubscriber};
 
 use bifrost_types::TransmissionState;
 
@@ -20,31 +21,21 @@ impl ImapConnection {
         meter_sink: Option<bifrost_net_core::MeterSinkHandle>,
         bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
+        parent: Option<&tracing::Span>,
     ) -> Result<Self, Error> {
-        debug!(host, port, ?tls_mode, "connecting to IMAP server");
+        let telemetry = ConnectionTrace::new(parent);
+        let span = telemetry.span.clone();
+        let dispatch = tracing::Span::with_subscriber(&span, |(_, dispatch)| dispatch.clone())
+            .unwrap_or_else(|| tracing::dispatcher::get_default(Clone::clone));
+        async move {
+            debug!(
+                connection_id = telemetry.id,
+                ?tls_mode,
+                "dialing IMAP connection"
+            );
 
-        let unsent = TransmissionState::Unsent;
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| Error::Transport {
-                kind: crate::error::TransportFailure::Timeout,
-                attempt: Some(unsent),
-            })?
-            .map_err(|e| Error::Transport {
-                kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                    std::sync::Arc::new(e),
-                )),
-                attempt: Some(unsent),
-            })?;
-        // Wrapped before anything is layered on it, so every octet the socket
-        // accepts - TLS handshake included - is counted for transmission
-        // evidence (`stream::Tracked`).
-        let tcp = stream::Tracked::new(tcp);
-
-        let stream = if tls_mode.uses_implicit_tls() {
-            validate_tls_server_name(host)?;
-            let connector = tokio_native_tls::TlsConnector::from(tls_connector.clone());
-            let tls_stream = tokio::time::timeout(timeout, connector.connect(host, tcp))
+            let unsent = TransmissionState::Unsent;
+            let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
                 .await
                 .map_err(|_| Error::Transport {
                     kind: crate::error::TransportFailure::Timeout,
@@ -52,28 +43,54 @@ impl ImapConnection {
                 })?
                 .map_err(|e| Error::Transport {
                     kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                        std::sync::Arc::new(std::io::Error::other(e)),
+                        std::sync::Arc::new(e),
                     )),
                     attempt: Some(unsent),
                 })?;
-            ImapStream::Tls(tls_stream)
-        } else {
-            ImapStream::Plain(tcp)
-        };
+            // Wrapped before anything is layered on it, so every octet the socket
+            // accepts - TLS handshake included - is counted for transmission
+            // evidence (`stream::Tracked`).
+            let tcp = stream::Tracked::new(tcp);
 
-        Self::from_wire_reader(
-            wire::WireReader::new_metered(stream, meter_sink, bandwidth_budget),
-            host,
-            tls_mode,
-            tls_connector,
-            timeout,
-            leases,
-        )
+            let stream = if tls_mode.uses_implicit_tls() {
+                validate_tls_server_name(host)?;
+                let connector = tokio_native_tls::TlsConnector::from(tls_connector.clone());
+                let tls_stream = tokio::time::timeout(timeout, connector.connect(host, tcp))
+                    .await
+                    .map_err(|_| Error::Transport {
+                        kind: crate::error::TransportFailure::Timeout,
+                        attempt: Some(unsent),
+                    })?
+                    .map_err(|e| Error::Transport {
+                        kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
+                            std::sync::Arc::new(std::io::Error::other(e)),
+                        )),
+                        attempt: Some(unsent),
+                    })?;
+                ImapStream::Tls(tls_stream)
+            } else {
+                ImapStream::Plain(tcp)
+            };
+
+            Self::start_driver(
+                wire::WireReader::new_metered(stream, meter_sink, bandwidth_budget),
+                host,
+                tls_mode,
+                tls_connector,
+                timeout,
+                leases,
+                telemetry,
+            )
+            .await
+        }
+        .instrument(span)
+        .with_subscriber(dispatch)
         .await
     }
 
     /// Start ownership before reading any IMAP bytes. Cancellation while waiting
     /// for readiness aborts setup, including before the driver's first poll.
+    #[cfg(test)]
     pub(super) async fn from_wire_reader(
         wire_reader: wire::WireReader,
         host: &str,
@@ -82,6 +99,29 @@ impl ImapConnection {
         timeout: Duration,
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
+        Self::start_driver(
+            wire_reader,
+            host,
+            tls_mode,
+            tls_connector,
+            timeout,
+            leases,
+            ConnectionTrace::new(None),
+        )
+        .await
+    }
+
+    async fn start_driver(
+        wire_reader: wire::WireReader,
+        host: &str,
+        tls_mode: TlsMode,
+        tls_connector: native_tls::TlsConnector,
+        timeout: Duration,
+        leases: &super::LeaseHandoff,
+        telemetry: ConnectionTrace,
+    ) -> Result<Self, Error> {
+        let connection_id = telemetry.id;
+        let span = telemetry.span.clone();
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
         let event_sink = driver::event_sink::DriverEventSink::new(events_tx, None);
         let evidence = event_sink.evidence_slot();
@@ -92,26 +132,36 @@ impl ImapConnection {
         let tls_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
             tls_mode.uses_implicit_tls(),
         ));
+        let setup_tls_active = std::sync::Arc::clone(&tls_active);
+        let setup_host = host.to_owned();
         let driver_task = std::sync::Arc::new(super::DriverTask::spawn(
-            driver::setup::setup_then_drive(
-                wire_reader,
-                driver::setup::Setup {
-                    host: host.to_owned(),
-                    tls_mode,
-                    tls_connector,
-                    timeout,
-                    tls_active: std::sync::Arc::clone(&tls_active),
-                },
-                cmd_rx,
-                state_tx,
-                event_sink,
-                ready_tx,
-            ),
+            async move {
+                let _telemetry = telemetry;
+                driver::setup::setup_then_drive(
+                    wire_reader,
+                    driver::setup::Setup {
+                        host: setup_host,
+                        tls_mode,
+                        tls_connector,
+                        timeout,
+                        tls_active: setup_tls_active,
+                    },
+                    cmd_rx,
+                    state_tx,
+                    event_sink,
+                    ready_tx,
+                )
+                .await;
+            }
+            .instrument(span.clone())
+            .with_current_subscriber(),
             inbound_bytes,
             leases.take(),
         ));
         let mut setup_guard = SetupGuard(Some(std::sync::Arc::clone(&driver_task)));
         let conn = Self {
+            connection_id,
+            connection_span: span,
             cmd_tx,
             state_rx,
             events_rx: tokio::sync::Mutex::new(events_rx),
@@ -124,6 +174,7 @@ impl ImapConnection {
         };
         match ready_rx.await {
             Ok(Ok(())) => {
+                tracing::debug!(connection_id, "IMAP driver ready");
                 setup_guard.0.take();
                 Ok(conn)
             }
@@ -158,17 +209,18 @@ impl ImapConnection {
     ) -> Result<(), Error> {
         let deadline = tokio::time::Instant::now() + timeout;
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let dcmd = super::driver::DriverCommand::SetKeepalive {
-            keepalive,
-            result_tx,
-        };
         // An enterprise user expects stalled account setup to return for retry.
         // One caller budget covers both queue admission and the reply. No IMAP
         // bytes are sent, even if this idempotent option is applied later.
         tokio::time::timeout_at(deadline, async {
-            if self.cmd_tx.send(dcmd).await.is_err() {
+            let Ok(permit) = self.cmd_tx.reserve().await else {
                 return Err(self.observe_driver_panic(TransmissionState::Unsent).await);
-            }
+            };
+            permit.send(driver::DriverCommand::SetKeepalive {
+                keepalive,
+                result_tx,
+                trace: reply::CommandTrace::enqueued(self.connection_id, "set_keepalive"),
+            });
             match result_rx.await {
                 Ok(result) => result,
                 Err(_) => Err(self.observe_driver_panic(TransmissionState::Unsent).await),
@@ -187,10 +239,14 @@ impl ImapConnection {
     ) -> Result<Option<Vec<u8>>, Error> {
         tokio::time::timeout_at(deadline, async {
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            let dcmd = super::driver::DriverCommand::PeerCertificate { result_tx };
-            if self.cmd_tx.send(dcmd).await.is_err() {
-                return None;
-            }
+            let permit = self.cmd_tx.reserve().await.ok()?;
+            permit.send(driver::DriverCommand::PeerCertificate {
+                result_tx,
+                trace: Some(reply::CommandTrace::enqueued(
+                    self.connection_id,
+                    "peer_certificate",
+                )),
+            });
             result_rx.await.unwrap_or(None)
         })
         .await
@@ -282,6 +338,52 @@ impl ImapConnection {
         )
         .await?;
         Ok(())
+    }
+}
+
+pub(super) struct ConnectionTrace {
+    pub(super) id: u64,
+    pub(super) span: tracing::Span,
+}
+
+impl ConnectionTrace {
+    pub(super) fn new(parent: Option<&tracing::Span>) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let connection_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let connection_span = || {
+            tracing::debug_span!(
+                parent: parent.and_then(tracing::Span::id),
+                "bifrost.imap.connection",
+                connection_id,
+            )
+        };
+        let span = parent
+            .and_then(|pool| {
+                tracing::Span::with_subscriber(pool, |(_, dispatch)| {
+                    tracing::dispatcher::with_default(dispatch, connection_span)
+                })
+            })
+            .unwrap_or_else(connection_span);
+        Self {
+            id: connection_id,
+            span,
+        }
+    }
+}
+
+impl Drop for ConnectionTrace {
+    fn drop(&mut self) {
+        let emit = || {
+            tracing::debug!(parent: &self.span, connection_id = self.id, "IMAP connection retired");
+        };
+        if tracing::Span::with_subscriber(&self.span, |(_, dispatch)| {
+            tracing::dispatcher::with_default(dispatch, emit);
+        })
+        .is_none()
+        {
+            emit();
+        }
     }
 }
 

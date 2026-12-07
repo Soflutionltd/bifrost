@@ -33,6 +33,7 @@ use crate::redirect::{
     FollowRedirects, RedirectAction, RedirectPolicy, classify_redirect, classify_redirect_with_mode,
 };
 use crate::retry::RetryPolicy;
+use crate::trace::{TraceExchange, TraceOutcome};
 
 /// Whether the transport may send a request again after bytes of an earlier
 /// attempt may have reached the server.
@@ -1173,7 +1174,7 @@ pub(crate) struct InternalStreaming {
     /// The exchange's `bifrost.net.request` span, for events about the body
     /// after the walker returned.
     pub(crate) span: tracing::Span,
-    /// The trace id this exchange sent (`None` when declined), carried onto
+    /// The exchange trace id (`None` when declined), carried onto
     /// the streamed body's own span so the two correlate.
     pub(crate) trace_id: Option<String>,
 }
@@ -1333,9 +1334,16 @@ pub(crate) async fn send_streaming_inner(
         method,
         ended: false,
     };
-    let result = exchange(builder, buffered, span.clone())
+    let mut trace = None;
+    let result = exchange(builder, buffered, span.clone(), &mut trace)
         .instrument(span)
         .await;
+    if let Some(trace) = trace {
+        trace.finish(match &result {
+            Ok(internal) => TraceOutcome::Response(internal.status),
+            Err(error) => TraceOutcome::Failed(error.kind_name()),
+        });
+    }
     match &result {
         Ok(internal) => guard.end(&crate::telemetry::ExchangeEnd::Response(internal.status)),
         Err(error) => guard.end(&crate::telemetry::ExchangeEnd::Failed(error)),
@@ -1349,6 +1357,7 @@ async fn exchange(
     builder: RequestBuilder,
     buffered: bool,
     span: tracing::Span,
+    trace: &mut Option<TraceExchange>,
 ) -> Result<InternalStreaming, Error> {
     use crate::telemetry::{RetryReason, WaitSource};
     let RequestBuilderInner {
@@ -1393,7 +1402,7 @@ async fn exchange(
     // One trace context for the whole exchange, chosen before any hop and
     // taking a caller's explicit traceparent/tracestate out of the ordinary
     // header copy (see `trace`).
-    let trace = crate::trace::ExchangeTrace::begin(&url, &mut headers);
+    let trace = trace.insert(account.begin_trace(&url, &method, &mut headers));
     span.record("trace_mode", trace.mode().as_str());
     if let Some(trace_id) = trace.trace_id() {
         span.record("trace_id", trace_id.as_str());
@@ -1870,7 +1879,8 @@ async fn exchange(
             let header_clock = crate::upload::HeaderClock::new();
             // Decided per attempt against the hop actually sent: a redirect
             // off the first-hop origin carries no trace context.
-            let attempt_trace = trace.attempt(&hop.url);
+            let remaining = deadline.remaining()?;
+            let attempt_trace = trace.start_attempt(&hop.url, &hop.method, redirects.used);
             let attempt_span_id = attempt_trace
                 .as_ref()
                 .and_then(|attempt| attempt.span_id.clone());
@@ -1881,7 +1891,7 @@ async fn exchange(
                 &hop.headers,
                 &hop.body,
                 token.as_ref(),
-                deadline.remaining()?,
+                remaining,
                 &account,
                 &header_clock,
                 attempt_trace.as_ref(),
@@ -1905,6 +1915,7 @@ async fn exchange(
             let received = tokio::time::Instant::now();
             let response = match dispatched {
                 Ok(r) => {
+                    trace.finish_attempt(TraceOutcome::Response(r.status()));
                     crate::telemetry::attempt_answered(
                         &hop.method,
                         attempt,
@@ -1928,6 +1939,7 @@ async fn exchange(
                     r
                 }
                 Err(e) => {
+                    trace.finish_attempt(TraceOutcome::Failed(e.kind_name()));
                     crate::telemetry::attempt_failed(
                         &hop.method,
                         attempt,

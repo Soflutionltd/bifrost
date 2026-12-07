@@ -10,6 +10,38 @@ use super::*;
 /// the refusal says the state moved rather than blaming the caller.
 #[tokio::test(start_paused = true)]
 async fn a_queued_command_is_refused_when_the_session_left_its_legal_states() {
+    use tracing::Instrument;
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut output = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("test log poisoned"))?;
+            std::io::Write::write(&mut *output, bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    // Keep two dispatchers registered so a parallel test with no thread
+    // subscriber cannot cache its own interest for this callsite globally.
+    let _other_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _default = tracing::subscriber::set_default(subscriber);
+
     let (conn, mut server) = crate::connection::test_support::driver_pair(&preauth_greeting(
         "IMAP4rev1 UNAUTHENTICATE NAMESPACE",
     ))
@@ -52,11 +84,13 @@ async fn a_queued_command_is_refused_when_the_session_left_its_legal_states() {
     let first = tokio::spawn({
         let conn = std::sync::Arc::clone(&conn);
         async move { conn.unauthenticate(Duration::from_secs(5)).await }
+            .instrument(tracing::info_span!("unauth_issuer"))
     });
     unauth_seen_rx.await.expect("server saw UNAUTHENTICATE");
     let namespace = tokio::spawn({
         let conn = std::sync::Arc::clone(&conn);
         async move { conn.namespace(Duration::from_secs(5)).await }
+            .instrument(tracing::info_span!("namespace_issuer"))
     });
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -81,8 +115,39 @@ async fn a_queued_command_is_refused_when_the_session_left_its_legal_states() {
         err.attempt(),
         Some(bifrost_types::TransmissionState::Unsent)
     );
+    let connection_id = conn.connection_id;
     drop(conn);
     script.await.expect("transcript");
+    let bytes = log.0.lock().unwrap();
+    let output = std::str::from_utf8(&bytes).unwrap();
+    for (issuer, expected) in [
+        (
+            "unauth_issuer",
+            &["enqueued", "claimed", "wire_dispatch"][..],
+        ),
+        ("namespace_issuer", &["enqueued", "claimed"][..]),
+    ] {
+        let phases: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains(issuer) && line.contains("IMAP driver command"))
+            .map(|line| {
+                assert!(
+                    line.contains(&format!("connection_id={connection_id}")),
+                    "{line}"
+                );
+                line.split("phase=\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            phases, expected,
+            "{issuer} captured {phases:?} in {output:?}"
+        );
+    }
 }
 
 /// The driver refuses a batch holding a command that may not be pipelined,
@@ -186,7 +251,10 @@ async fn local_driver_queries_bound_admission_and_reply() {
             if full_queue {
                 assert!(
                     conn.cmd_tx
-                        .try_send(driver::DriverCommand::PeerCertificate { result_tx })
+                        .try_send(driver::DriverCommand::PeerCertificate {
+                            result_tx,
+                            trace: None
+                        })
                         .is_ok()
                 );
             }

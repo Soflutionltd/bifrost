@@ -14,6 +14,8 @@ pub const DEFAULT_MAX_BUFFERED_RESPONSE: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct NetConfig {
+    /// Optional recorder shared by exchanges on the Net built from this config.
+    pub trace_recorder: Option<std::sync::Arc<dyn crate::trace::TraceRecorder>>,
     /// Proxy overrides. None snapshots system/environment routing at construction.
     /// Some with empty fields disables proxies.
     pub proxy: Option<crate::proxy::ProxyConfig>,
@@ -44,6 +46,7 @@ pub struct NetConfig {
 impl Default for NetConfig {
     fn default() -> Self {
         Self {
+            trace_recorder: None,
             proxy: None,
             connect_timeout: Some(Duration::from_secs(10)),
             pool_idle_timeout: Duration::from_secs(60),

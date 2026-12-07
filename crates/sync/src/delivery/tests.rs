@@ -218,6 +218,68 @@ fn an_unreachable_page_is_retired_and_records_the_walk_loss() {
     );
 }
 
+/// The delivery rank the acknowledged-page count rests on: only a page minted
+/// for a numbered receiver is ranked, ranks follow the numbered stream with no
+/// gap for an observer-only send, and a completion marker carries the count
+/// without adding to it.
+///
+/// Ablation: dropping the advance in `SubscriberState::enqueue` gives the
+/// second numbered page the first one's rank; ranking regardless of numbered
+/// membership gives the observer-only page a rank the next page reuses.
+#[test]
+fn backfill_pages_are_ranked_in_numbered_delivery_order() {
+    let h = delivery_harness(8);
+    let mut observer = h.delivery.observe();
+    let (writer_tx, _writer_rx) = mpsc::channel(4);
+    let publisher = PagePublisher::new(
+        Arc::clone(&h.delivery),
+        h.control.clone(),
+        writer_tx,
+        CancellationToken::new(),
+    );
+    let publish = |partition: &str| {
+        let checkpoint = Delivery::backfill_page(partition);
+        let event = MultiplexerEvent {
+            scope: EventScope::Cursor(CursorScope::Account),
+            event: Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                items: Vec::new(),
+                page_boundary: bifrost_types::PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: Some(checkpoint.clone()),
+            })),
+            checkpoint: Some(checkpoint),
+            publication: None,
+        };
+        publisher
+            .publish_page(
+                &CursorScope::Account,
+                event,
+                crate::cursor::CoverageClaim::new(
+                    bifrost_types::InventoryCoverageReport::complete(
+                        bifrost_types::CoverageDomain::full(CursorScope::Account),
+                    ),
+                    h.coverage.next_generation(),
+                ),
+                h.coverage.scope_fence(&CursorScope::Account),
+            )
+            .expect("current fence")
+    };
+    let rank = |event: MultiplexerEvent| event.publication.expect("token-bearing page").1.page_rank;
+
+    assert!(!publish("page:0:10"), "no numbered receiver yet");
+    assert_eq!(rank(observer.try_recv().expect("observer copy")), None);
+
+    let mut receiver = h.subscribe();
+    assert!(publish("page:10:20"));
+    assert!(publish("page:20:30"));
+    assert!(publish("complete:v2"));
+    let ranks: Vec<_> = (0..3)
+        .map(|_| rank(receiver.try_recv().expect("numbered delivery")))
+        .collect();
+    assert_eq!(ranks, [Some(1), Some(2), Some(2)]);
+}
+
 /// An already reserved marker and a new page must both refuse a closed gate
 /// before registering or recording loss for an event that never existed.
 #[test]
@@ -835,6 +897,47 @@ impl Delivery {
     fn subscribe(&self) -> ChangesReceiver {
         self.delivery
             .subscribe(Some(self.control.clone()), Arc::clone(&self.coverage))
+    }
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn publication_metrics_count_logical_units_that_reach_numbered_receivers() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let h = delivery_harness(8);
+    let _observer = h.delivery.observe();
+    let _receivers = metrics::with_local_recorder(&recorder, || {
+        assert!(!h.publish_reaching("observer-only").1);
+        let first = h.subscribe();
+        let second = h.subscribe();
+        assert!(h.publish_reaching("page:0:10").1);
+        assert!(h.publish_reaching("complete:v2").1);
+        let _ = h.delivery.publish_unacked(warning_event("numbered"));
+        (first, second)
+    });
+
+    let snapshot = recorder.snapshotter().snapshot().into_vec();
+    assert_eq!(snapshot.len(), 3);
+    for (kind, token) in [
+        ("batch", "present"),
+        ("backfill_complete", "present"),
+        ("warning", "absent"),
+    ] {
+        let expected = metrics::Key::from_parts(
+            "bifrost_sync_publications_total",
+            vec![
+                metrics::Label::new("kind", kind),
+                metrics::Label::new("token", token),
+            ],
+        );
+        assert!(
+            snapshot.iter().any(|(key, _, _, value)| {
+                key.key() == &expected && *value == DebugValue::Counter(1)
+            }),
+            "expected {expected:?} in {snapshot:?}"
+        );
     }
 }
 
