@@ -453,6 +453,56 @@ async fn a_stalled_store_bounds_a_reattach_insert_and_its_rollback() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// A public reconnect queued behind a reopen-lock holder that does not let go
+/// (a repair parked on a stalled checkpoint store holds it without bound)
+/// answers `AccountBusy` at the reopen step budget, having opened nothing; once
+/// the holder yields, the next call reconnects with the replacement the busy
+/// call never consumed.
+///
+/// Ablation: with the lock wait unbounded, the reattach never returns.
+#[tokio::test(start_paused = true)]
+async fn a_reattach_behind_a_held_reopen_lock_answers_busy_and_opens_nothing() {
+    let fresh = folder("fresh");
+    let engine = SyncEngine::builder(Arc::new(crate::cursor::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("engine");
+    let id = AccountId("busy-reopen".into());
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![
+                Arc::new(common::StubAccount::new(vec![])),
+                Arc::new(common::StubAccount::new(vec![fresh.clone()])),
+            ])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let installed = slot.current.load().generation();
+    let held = Arc::clone(&slot.reopen_lock).lock_owned().await;
+
+    let outcome = tokio::time::timeout(slot.reopen_step_wait * 3, engine.reattach(&id))
+        .await
+        .expect("a held reopen lock must not freeze the reattach");
+    assert!(
+        matches!(outcome, Err(Error::AccountBusy { .. })),
+        "the lock wait answers busy: {outcome:?}"
+    );
+    assert_eq!(slot.current.load().generation(), installed);
+
+    drop(held);
+    engine
+        .reattach(&id)
+        .await
+        .expect("the reattach proceeds once the holder yields");
+    assert_ne!(slot.current.load().generation(), installed);
+    assert!(
+        slot.cursors.snapshot(&fresh).is_some(),
+        "the replacement the busy call left unopened is the one installed"
+    );
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A checkpoint store whose ledger writes stop answering before a reattach's
 /// cutover does not freeze the account: the bounded pre-cutover exchange gives
 /// up at the reopen step budget, the reattach fails with a store error, the

@@ -14,6 +14,10 @@ pub(in crate::engine) enum ReplacementOpen {
     /// replacement itself and reports this rather than swapping it into an
     /// orphaned slot, where nothing would ever close it.
     Detached,
+    /// The wait for the reopen lock ran past `reopen_step_wait`: another
+    /// holder (a reconnect, a repair, or either of them parked on a stalled
+    /// checkpoint store) owns the account. Nothing was admitted or opened.
+    Busy,
     Failed(AccountError),
 }
 
@@ -52,11 +56,26 @@ pub(in crate::engine) async fn open_replacement(
         if boundary.peek() != BoundaryRequest::Run {
             return Err(ReplacementOpen::Paused);
         }
+        // The lock wait alone is bounded, by `reopen_step_wait`, before any
+        // admission, open or writer request. A holder may legitimately hold
+        // the lock without bound (a repair's fence-moving writer wait under a
+        // stalled checkpoint store never times out), so a reconnect queued
+        // behind it answers `Busy` rather than hanging: an enterprise user who
+        // clicks reconnect on a stuck account expects an answer, not a spinner.
+        // Each uninterrupted wait gets a fresh budget; a pause or a provider
+        // hold that releases the lock starts the next wait anew. Shutdown and
+        // the boundary stay ahead of the deadline, so their outcomes win a tie.
         let reopen_guard = tokio::select! {
             biased;
             () = ctx.shutdown.cancelled() => return Err(ReplacementOpen::Detached),
             _ = boundary.changed() => return Err(ReplacementOpen::Paused),
-            guard = Arc::clone(&ctx.reopen_lock).lock_owned() => guard,
+            guard = tokio::time::timeout(
+                ctx.reopen_step_wait,
+                Arc::clone(&ctx.reopen_lock).lock_owned(),
+            ) => match guard {
+                Ok(guard) => guard,
+                Err(_) => return Err(ReplacementOpen::Busy),
+            },
         };
         // Lock before budget, matching scope recovery. A factory open has no
         // scope declaration yet; establishment asks the replacement itself.
@@ -2359,6 +2378,11 @@ async fn restart_account_attempts(
             // The slot is being torn down. Nothing to restart, and the
             // replacement (if one was opened at all) has already been closed.
             Err(ReplacementOpen::Detached) => return None,
+            // Only `open_replacement`'s own lock wait answers `Busy`; the
+            // restart took the lock above and opens through the admitted path.
+            Err(ReplacementOpen::Busy) => {
+                unreachable!("an admitted open holds the reopen lock already")
+            }
             Ok((_reopen_guard, activity, next)) => {
                 // The last budgeted attempt does not let a push fault on
                 // the recreate ask pause the account; see `RecreateFault`.

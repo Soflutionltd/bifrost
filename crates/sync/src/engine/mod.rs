@@ -1943,6 +1943,13 @@ impl SyncEngine {
     /// `resume_account` (or `Control::resume`) before opening a replacement.
     /// Shutdown while waiting returns `Error::ShuttingDown`.
     ///
+    /// The wait for the account's reopen lock is bounded by
+    /// `EngineConfig::reopen_step_timeout`, per uninterrupted wait (a pause
+    /// or a provider hold that releases the lock starts a fresh one): past
+    /// it the call returns `Error::AccountBusy` with nothing opened, since a
+    /// repair holding the lock across a stalled checkpoint store may hold it
+    /// indefinitely.
+    ///
     /// This is also the entry a consumer drives to pick up shares granted
     /// after the last open, paired with
     /// `capabilities().discovers_foreign_namespaces_on_rediscovery`. The CADENCE is
@@ -1988,6 +1995,11 @@ impl SyncEngine {
                 // rather than looping into another open.
                 Err(ReplacementOpen::Detached) => {
                     return Err(Error::AccountNotAttached(account_id.clone()));
+                }
+                Err(ReplacementOpen::Busy) => {
+                    return Err(Error::AccountBusy {
+                        account: account_id.clone(),
+                    });
                 }
                 // `reattach` is the post-attach swap path. Per the engine error
                 // policy, failures in this path use `Account` (not

@@ -27,8 +27,9 @@ pub struct EngineConfig {
     /// account's reopen lock: the replacement's `AccountFactory::open`, its
     /// topology discovery, its membership read, and each provider
     /// establishment decision (`Account::establish_initial_cursor`). The
-    /// same budget bounds `subscribe_push` / `unsubscribe_push`'s wait for
-    /// that lock, which answer `Error::AccountBusy` when it runs out.
+    /// same budget bounds the wait for that lock by `subscribe_push`,
+    /// `unsubscribe_push` and `reattach`, which answer `Error::AccountBusy`
+    /// when it runs out.
     ///
     /// Per step, not end to end, so a slow step cannot zero the next one. A
     /// step that overruns fails its attempt with a retryable transport
