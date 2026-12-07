@@ -1123,6 +1123,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             is_all_day,
         )
     });
+    let projection = event.recurrence.as_ref().and_then(project_graph_rule);
     CalendarEvent {
         id: EventId(native.clone()),
         calendar_id: CalendarId(calendar_id.clone()),
@@ -1176,7 +1177,9 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         // them.
         reminders: Vec::new(),
         recurrence: EventRecurrence {
-            rrule: event.recurrence.as_ref().and_then(rrule_from_graph),
+            rrule: projection
+                .as_ref()
+                .map(|projection| projection.rule.clone()),
             // The shared model documents `recurrence_id` as identifying
             // an OVERRIDDEN OCCURRENCE (iCalendar RECURRENCE-ID
             // semantics). Graph's `originalStart` is that identity;
@@ -1184,7 +1187,10 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
             // series and misled consumers following the docstring.
             // An occurrence whose original slot has no key lost its link to
             // the series; say so rather than look like a standalone event.
-            incomplete: event.original_start.is_some() && recurrence_id.is_none(),
+            // A rule that could not name the stored series exactly is
+            // partial recurrence data too.
+            incomplete: (event.original_start.is_some() && recurrence_id.is_none())
+                || projection.is_some_and(|projection| !projection.exact),
             recurrence_id,
             ..EventRecurrence::default()
         },
@@ -3466,17 +3472,19 @@ mod tests {
         let value = serde_json::to_value(&echo).expect("patch json");
         assert!(value.get("recurrence").is_none());
 
-        // Graph defaults an omitted relative index to "first"; the projected
-        // rule reads as every Monday of November, which this writer refuses
-        // to produce, yet sent back it is still an echo, before and after
-        // the fetch.
+        // An index the projection cannot read leaves the rule as every
+        // Monday of November, which this writer refuses to produce; sent
+        // back unchanged it is still an echo, before and after the fetch, so
+        // the stored series is kept rather than replaced by the lossy rule.
         let mut november = existing_series("2026-11-02");
         if let Some(pattern) = november.pattern.as_mut() {
             pattern.kind = Some("relativeYearly".to_string());
             pattern.month = Some(11);
             pattern.days_of_week = Some(vec!["monday".to_string()]);
+            pattern.index = Some("fifth".to_string());
         }
         let read_back = rrule_from_graph(&november).expect("stored rule projects");
+        assert_eq!(read_back, "FREQ=YEARLY;BYMONTH=11;BYDAY=MO");
         let echo_patch = recurrence_patch(&read_back, None);
         assert!(
             prevalidate_patch_recurrence(echo_patch.recurrence.as_ref().expect("recurrence"))

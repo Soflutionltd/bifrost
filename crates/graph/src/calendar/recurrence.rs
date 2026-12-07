@@ -7,83 +7,205 @@ use jiff::civil;
 use jiff::tz::Offset;
 use jiff::tz::TimeZone;
 
+/// The RRULE a consumer reads for a Graph `patternedRecurrence`, and whether
+/// it names exactly the series Graph holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuleProjection {
+    pub(crate) rule: String,
+    /// `false` when a stored field that decides which dates occur could not
+    /// be read (an unrecognised weekday, index or week start, a missing or
+    /// out-of-range day or month, a missing or out-of-range interval or
+    /// count, a missing range or an unusable range end) and
+    /// was left out. The rule is then Graph's series as near as it can be
+    /// said, always a valid RRULE, but not the stored series.
+    pub(crate) exact: bool,
+}
+
 pub(crate) fn rrule_from_graph(recurrence: &GraphRecurrence) -> Option<String> {
+    project_graph_rule(recurrence).map(|projection| projection.rule)
+}
+
+/// Graph's pattern as an RRULE. Every field is read through the same readers
+/// `pattern_may_admit` uses: names case-insensitively (Graph's own examples
+/// capitalise weekdays), an absent relative `index` as Graph's documented
+/// default `first`, an absent `firstDayOfWeek` as its default Sunday. A
+/// field that
+/// still cannot be read is left out, so the rule falls back to what RFC 5545
+/// takes from DTSTART, and the projection is marked inexact; the caller flags
+/// the event's recurrence `incomplete`. An Outlook user expects a recurring
+/// meeting Graph returned oddly to still show as recurring, so an unreadable
+/// field never turns the series into a one-off. `None` only for an absent or
+/// unrecognised pattern kind.
+pub(crate) fn project_graph_rule(recurrence: &GraphRecurrence) -> Option<RuleProjection> {
     let pattern = recurrence.pattern.as_ref()?;
     let mut parts = Vec::new();
+    let mut exact = true;
+    let (days, days_known) = read_weekdays(pattern);
+    let index = read_index(pattern);
+    let day = read_day(pattern);
+    let month = read_month(pattern);
+    // BYSETPOS counts within the BYDAY set, so it is written only with one;
+    // a relative pattern missing either reads as its other parts (RFC 5545
+    // forbids a lone BYSETPOS).
+    let relative = |parts: &mut Vec<String>, exact: &mut bool| {
+        *exact &= days_known && index.is_some();
+        if !days.is_empty() {
+            parts.push(format!("BYDAY={}", days.join(",")));
+            if let Some(index) = index {
+                parts.push(format!("BYSETPOS={index}"));
+            }
+        }
+    };
     match pattern.kind.as_deref()? {
         "daily" => parts.push("FREQ=DAILY".to_string()),
         "weekly" => {
             parts.push("FREQ=WEEKLY".to_string());
-            if let Some(days) = pattern.days_of_week.as_ref() {
-                let byday = days
-                    .iter()
-                    .filter_map(|day| graph_day_to_rrule(day))
-                    .collect::<Vec<_>>();
-                if !byday.is_empty() {
-                    parts.push(format!("BYDAY={}", byday.join(",")));
-                }
+            exact &= days_known;
+            if !days.is_empty() {
+                parts.push(format!("BYDAY={}", days.join(",")));
             }
         }
         "absoluteMonthly" => {
             parts.push("FREQ=MONTHLY".to_string());
-            if let Some(day) = pattern.day_of_month {
-                push_absolute_day(day, 28, &mut parts);
+            match day {
+                Some(day) => push_absolute_day(day, 28, &mut parts),
+                None => exact = false,
             }
         }
         "relativeMonthly" => {
             parts.push("FREQ=MONTHLY".to_string());
-            push_relative_rule_parts(pattern, &mut parts);
+            relative(&mut parts, &mut exact);
         }
         "absoluteYearly" => {
             parts.push("FREQ=YEARLY".to_string());
-            if let Some(month) = pattern.month {
+            // A day without its month would be that day of every month, so
+            // it is written only beside the month; either missing reads from
+            // DTSTART.
+            exact &= day.is_some() && month.is_some();
+            if let Some(month) = month {
                 parts.push(format!("BYMONTH={month}"));
-            }
-            if let Some(day) = pattern.day_of_month {
-                // BYSETPOS picks from the whole year's set, so the clamp form
-                // is exact only with the one month Graph always names.
-                match pattern.month.and_then(shortest_month) {
-                    Some(shortest) => push_absolute_day(day, shortest, &mut parts),
-                    None => parts.push(format!("BYMONTHDAY={day}")),
+                if let (Some(day), Some(shortest)) = (day, shortest_month(month)) {
+                    // BYSETPOS picks from the whole year's set, so the clamp
+                    // form is exact only with the one month Graph names.
+                    push_absolute_day(day, shortest, &mut parts);
                 }
             }
         }
         "relativeYearly" => {
             parts.push("FREQ=YEARLY".to_string());
-            if let Some(month) = pattern.month {
-                parts.push(format!("BYMONTH={month}"));
+            // Without its month a BYSETPOS would count across the whole
+            // year, so the relative parts go only beside the month.
+            match month {
+                Some(month) => {
+                    parts.push(format!("BYMONTH={month}"));
+                    relative(&mut parts, &mut exact);
+                }
+                None => exact = false,
             }
-            push_relative_rule_parts(pattern, &mut parts);
         }
         _ => return None,
     }
-    if let Some(interval) = pattern.interval.filter(|interval| *interval > 1) {
-        parts.push(format!("INTERVAL={interval}"));
-        // The week start changes a weekly series only when it skips weeks.
-        // RFC 5545 assumes Monday; Graph's documented default is Sunday.
-        if pattern.kind.as_deref() == Some("weekly") {
-            let week_start = pattern.first_day_of_week.as_deref().unwrap_or("sunday");
-            if let Some(day) = graph_day_to_rrule(week_start).filter(|day| *day != "MO") {
-                parts.push(format!("WKST={day}"));
+    // Graph requires the interval; the EWS adapter supplies one for yearly
+    // patterns, which EWS spells without it. The shared grammar caps it at
+    // i32::MAX.
+    match pattern
+        .interval
+        .filter(|interval| (1..=I32_MAX).contains(interval))
+    {
+        None => exact = false,
+        Some(interval) if interval > 1 => {
+            parts.push(format!("INTERVAL={interval}"));
+            // The week start changes a weekly series only when it skips
+            // weeks. RFC 5545 assumes Monday; Graph's default is Sunday.
+            if pattern.kind.as_deref() == Some("weekly") {
+                match read_week_start(pattern) {
+                    Some("MO") => {}
+                    Some(day) => parts.push(format!("WKST={day}")),
+                    None => exact = false,
+                }
             }
         }
+        _ => {}
     }
-    if let Some(range) = recurrence.range.as_ref() {
+    // A missing range is no evidence the series runs forever.
+    let Some(range) = recurrence.range.as_ref() else {
+        return Some(RuleProjection {
+            rule: parts.join(";"),
+            exact: false,
+        });
+    };
+    {
         match range.kind.as_deref() {
-            Some("numbered") => {
-                if let Some(count) = range.number_of_occurrences {
-                    parts.push(format!("COUNT={count}"));
-                }
-            }
-            Some("endDate") => {
-                if let Some(end) = range.end_date.as_deref() {
-                    parts.push(format!("UNTIL={}", end.replace('-', "")));
-                }
-            }
-            _ => {}
+            Some("numbered") => match range
+                .number_of_occurrences
+                .filter(|count| (1..=I32_MAX).contains(count))
+            {
+                Some(count) => parts.push(format!("COUNT={count}")),
+                None => exact = false,
+            },
+            Some("endDate") => match range.end_date.as_deref().and_then(range_end_date) {
+                Some(end) => parts.push(format!("UNTIL={}", end.strftime("%Y%m%d"))),
+                None => exact = false,
+            },
+            Some("noEnd") => {}
+            _ => exact = false,
         }
     }
-    Some(parts.join(";"))
+    Some(RuleProjection {
+        rule: parts.join(";"),
+        exact,
+    })
+}
+
+/// The largest COUNT or INTERVAL the shared rule grammar accepts.
+const I32_MAX: u32 = i32::MAX.unsigned_abs();
+
+/// A range `endDate` as a date. EWS spells an `xs:date`, which may carry a
+/// zone suffix (`2026-04-29Z`, `2026-04-29-07:00`); the date is its leading
+/// `YYYY-MM-DD` either way. Any other suffix is not a date.
+fn range_end_date(value: &str) -> Option<civil::Date> {
+    let (date, zone) = (value.get(..10)?, value.get(10..)?);
+    let zone_ok = match zone.as_bytes() {
+        [] | [b'Z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            [h1, h2, m1, m2].iter().all(|digit| digit.is_ascii_digit())
+        }
+        _ => false,
+    };
+    zone_ok.then(|| date.parse().ok()).flatten()
+}
+
+/// The pattern's weekdays as RRULE codes, in Graph's order, with whether
+/// every name was recognised and there was at least one.
+fn read_weekdays(pattern: &GraphRecurrencePattern) -> (Vec<&'static str>, bool) {
+    let Some(names) = pattern.days_of_week.as_ref() else {
+        return (Vec::new(), false);
+    };
+    let days = names
+        .iter()
+        .filter_map(|day| graph_day_to_rrule(day))
+        .collect::<Vec<_>>();
+    let known = !days.is_empty() && days.len() == names.len();
+    (days, known)
+}
+
+/// The relative pattern's `index` as a BYSETPOS, absent read as Graph's
+/// default `first`. `None` for a name not recognised.
+fn read_index(pattern: &GraphRecurrencePattern) -> Option<i32> {
+    graph_index_to_setpos(pattern.index.as_deref().unwrap_or("first"))
+}
+
+fn read_day(pattern: &GraphRecurrencePattern) -> Option<u32> {
+    pattern.day_of_month.filter(|day| (1..=31).contains(day))
+}
+
+fn read_month(pattern: &GraphRecurrencePattern) -> Option<u32> {
+    pattern.month.filter(|month| (1..=12).contains(month))
+}
+
+/// `firstDayOfWeek` as an RRULE code, absent read as Graph's default Sunday.
+fn read_week_start(pattern: &GraphRecurrencePattern) -> Option<&'static str> {
+    graph_day_to_rrule(pattern.first_day_of_week.as_deref().unwrap_or("sunday"))
 }
 
 /// The fewest days `month` (1 to 12) has in any year.
@@ -123,21 +245,6 @@ fn push_absolute_day(day: u32, shortest: u32, parts: &mut Vec<String>) {
         parts.push("BYSETPOS=-1".to_string());
     } else {
         parts.push(format!("BYMONTHDAY={day}"));
-    }
-}
-
-pub(crate) fn push_relative_rule_parts(pattern: &GraphRecurrencePattern, parts: &mut Vec<String>) {
-    if let Some(days) = pattern.days_of_week.as_ref() {
-        let byday = days
-            .iter()
-            .filter_map(|day| graph_day_to_rrule(day))
-            .collect::<Vec<_>>();
-        if !byday.is_empty() {
-            parts.push(format!("BYDAY={}", byday.join(",")));
-        }
-    }
-    if let Some(index) = pattern.index.as_deref().and_then(graph_index_to_setpos) {
-        parts.push(format!("BYSETPOS={index}"));
     }
 }
 
@@ -453,7 +560,7 @@ impl RecurrenceAnchor {
 /// an anchor, or where the cutoff is undeterminable, the timed form is no
 /// echo and the rule is compiled as a replacement. It is also no echo where
 /// the read projection dropped a stored field that decides which dates
-/// occur (see `projection_is_faithful`), since the cutoff would then be
+/// occur (an inexact `project_graph_rule`), since the cutoff would then be
 /// judged against a different series than the one the request names.
 pub(crate) fn rrule_echoes(
     requested: &str,
@@ -547,10 +654,14 @@ fn timed_until_echoes(
     else {
         return false;
     };
-    if range.kind.as_deref() != Some("endDate") || !projection_is_faithful(pattern) {
+    // A cutoff judged on a stored pattern the projection could not read
+    // exactly says nothing about the rule the consumer sent.
+    if range.kind.as_deref() != Some("endDate")
+        || !project_graph_rule(stored).is_some_and(|projection| projection.exact)
+    {
         return false;
     }
-    let Some(stored_end) = range.end_date.as_deref().and_then(parse_start_date) else {
+    let Some(stored_end) = range.end_date.as_deref().and_then(range_end_date) else {
         return false;
     };
     let Ok(until) = until.parse::<bifrost_types::calendar::RecurrenceUntil>() else {
@@ -559,53 +670,6 @@ fn timed_until_echoes(
     project_until(until)
         .and_then(|until| timed_until_end(until, anchor, pattern))
         .is_ok_and(|end| end == stored_end)
-}
-
-/// Whether `rrule_from_graph` kept every field of `pattern` that decides
-/// which dates occur. A field it drops (a weekday or index it does not
-/// recognise, an absent relative index Graph reads as `first`, a missing day
-/// or month, a zero interval, an unrecognised week start on a multi-week
-/// series) makes the projected rule name a different series than Graph
-/// holds, so a cutoff judged on the stored pattern says nothing about the
-/// rule the consumer sent.
-fn projection_is_faithful(pattern: &GraphRecurrencePattern) -> bool {
-    let days_ok = || {
-        pattern.days_of_week.as_ref().is_some_and(|days| {
-            !days.is_empty() && days.iter().all(|day| graph_day_to_rrule(day).is_some())
-        })
-    };
-    let index_ok = || {
-        pattern
-            .index
-            .as_deref()
-            .and_then(graph_index_to_setpos)
-            .is_some()
-    };
-    let day_ok = || {
-        pattern
-            .day_of_month
-            .is_some_and(|day| (1..=31).contains(&day))
-    };
-    let month_ok = || pattern.month.is_some_and(|month| (1..=12).contains(&month));
-    if pattern.interval == Some(0) {
-        return false;
-    }
-    match pattern.kind.as_deref() {
-        Some("daily") => true,
-        Some("weekly") => {
-            let week_start_ok = pattern.interval.is_none_or(|interval| interval <= 1)
-                || pattern
-                    .first_day_of_week
-                    .as_deref()
-                    .is_none_or(|day| graph_day_to_rrule(day).is_some());
-            days_ok() && week_start_ok
-        }
-        Some("absoluteMonthly") => day_ok(),
-        Some("absoluteYearly") => day_ok() && month_ok(),
-        Some("relativeMonthly") => days_ok() && index_ok(),
-        Some("relativeYearly") => days_ok() && index_ok() && month_ok(),
-        _ => false,
-    }
 }
 
 /// Whether Graph's stored absolute pattern falls on the last day of every
@@ -639,57 +703,44 @@ pub(crate) fn pattern_may_admit(
     pattern: &GraphRecurrencePattern,
     date: civil::Date,
 ) -> Option<bool> {
-    let month_ok = |month: Option<u32>| -> Option<bool> {
-        let month = month.filter(|month| (1..=12).contains(month))?;
-        Some(month == u32::from(date.month().unsigned_abs()))
-    };
+    let month_ok =
+        || -> Option<bool> { Some(read_month(pattern)? == u32::from(date.month().unsigned_abs())) };
     let absolute_day = || -> Option<bool> {
-        let day = pattern.day_of_month.filter(|day| (1..=31).contains(day))?;
+        let day = read_day(pattern)?;
         let last = u32::from(date.days_in_month().unsigned_abs());
         Some(day.min(last) == u32::from(date.day().unsigned_abs()))
     };
     let weekdays = || -> Option<Vec<&'static str>> {
-        let days = pattern.days_of_week.as_ref()?;
-        if days.is_empty() {
-            return None;
-        }
-        days.iter()
-            .map(|day| {
-                GRAPH_WEEKDAYS
-                    .iter()
-                    .copied()
-                    .find(|known| known.eq_ignore_ascii_case(day))
-            })
-            .collect()
+        let (days, known) = read_weekdays(pattern);
+        known.then_some(days)
     };
+    let date_day =
+        RRULE_WEEKDAYS[usize::from(date.weekday().to_sunday_zero_offset().unsigned_abs())];
     let relative = || -> Option<bool> {
         let days = weekdays()?;
-        let index = pattern.index.as_deref().unwrap_or("first");
-        let nth = match index.to_ascii_lowercase().as_str() {
-            "first" => Some(0),
-            "second" => Some(1),
-            "third" => Some(2),
-            "fourth" => Some(3),
-            "last" => None,
-            _ => return None,
-        };
+        let index = read_index(pattern)?;
         let first = date.first_of_month();
         let mut matches = (0..i64::from(date.days_in_month()))
             .filter_map(|offset| first.checked_add(jiff::Span::new().days(offset)).ok())
-            .filter(|day| days.contains(&graph_weekday(*day)));
-        let hit = match nth {
-            Some(nth) => matches.nth(nth),
-            None => matches.next_back(),
+            .filter(|day| {
+                days.contains(
+                    &RRULE_WEEKDAYS
+                        [usize::from(day.weekday().to_sunday_zero_offset().unsigned_abs())],
+                )
+            });
+        let hit = match index {
+            -1 => matches.next_back(),
+            nth => matches.nth(usize::try_from(nth - 1).ok()?),
         };
         Some(hit == Some(date))
     };
     match pattern.kind.as_deref()? {
         "daily" => Some(true),
-        "weekly" => Some(weekdays()?.contains(&graph_weekday(date))),
+        "weekly" => Some(weekdays()?.contains(&date_day)),
         "absoluteMonthly" => absolute_day(),
-        "absoluteYearly" => Some(month_ok(pattern.month)? && absolute_day()?),
+        "absoluteYearly" => Some(month_ok()? && absolute_day()?),
         "relativeMonthly" => relative(),
-        "relativeYearly" => Some(month_ok(pattern.month)? && relative()?),
+        "relativeYearly" => Some(month_ok()? && relative()?),
         _ => None,
     }
 }
@@ -1407,7 +1458,7 @@ const RRULE_WEEKDAYS: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 pub(crate) fn graph_day_to_rrule(day: &str) -> Option<&'static str> {
     GRAPH_WEEKDAYS
         .iter()
-        .position(|name| *name == day)
+        .position(|name| name.eq_ignore_ascii_case(day))
         .map(|index| RRULE_WEEKDAYS[index])
 }
 
@@ -1419,7 +1470,7 @@ pub(crate) fn rrule_day_to_graph(day: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn graph_index_to_setpos(index: &str) -> Option<i32> {
-    match index {
+    match index.to_ascii_lowercase().as_str() {
         "first" => Some(1),
         "second" => Some(2),
         "third" => Some(3),
@@ -1752,26 +1803,315 @@ mod tests {
             &stored,
             None
         ));
-        // A relative pattern with no index is Graph's first Monday, which the
-        // projection reads as every Monday: no timed echo. The cutoff, on
-        // Wednesday the 29th, is on no date either pattern selects, so the
-        // cutoff rule alone would land on the stored end.
+        // A relative pattern with no index is Graph's first Monday, read
+        // exactly as the explicit `first`; every Monday is a different
+        // series. An unrecognised index leaves the projection inexact: no
+        // timed echo. The cutoff, on Wednesday the 29th, is on no date any of
+        // these patterns selects, so the cutoff rule alone would land on the
+        // stored end.
         let mut relative = pattern("relativeMonthly");
-        relative.days_of_week = Some(vec!["monday".to_string()]);
-        relative.index = None;
-        stored.pattern = Some(relative.clone());
+        relative.days_of_week = Some(vec!["Monday".to_string()]);
+        for index in [None, Some("first"), Some("First")] {
+            relative.index = index.map(str::to_string);
+            stored.pattern = Some(relative.clone());
+            assert!(
+                rrule_echoes(
+                    "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;UNTIL=20260429T080000Z",
+                    &stored,
+                    Some(&anchor)
+                ),
+                "{index:?}"
+            );
+            assert!(!rrule_echoes(
+                "FREQ=MONTHLY;BYDAY=MO;UNTIL=20260429T080000Z",
+                &stored,
+                Some(&anchor)
+            ));
+        }
+        relative.index = Some("fifth".to_string());
+        stored.pattern = Some(relative);
         assert!(!rrule_echoes(
             "FREQ=MONTHLY;BYDAY=MO;UNTIL=20260429T080000Z",
             &stored,
             Some(&anchor)
         ));
-        relative.index = Some("first".to_string());
-        stored.pattern = Some(relative);
-        assert!(rrule_echoes(
-            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;UNTIL=20260429T080000Z",
-            &stored,
-            Some(&anchor)
-        ));
+    }
+
+    /// Every date-deciding field is read the way Graph holds it: names in
+    /// any case, an absent index as `first`, an absent week start as Sunday.
+    /// A field that cannot be read is left out, the rule stays a valid RRULE
+    /// (no lone BYSETPOS, no out-of-range number, no BYMONTHDAY without its
+    /// yearly month), and the projection is inexact.
+    #[test]
+    fn read_projection_keeps_or_flags_every_date_deciding_field() {
+        let project = |pattern: GraphRecurrencePattern, range: Option<GraphRecurrenceRange>| {
+            let projection = project_graph_rule(&GraphRecurrence {
+                pattern: Some(pattern),
+                range,
+            })
+            .expect("known kind");
+            (projection.rule, projection.exact)
+        };
+        let with = |kind: &str,
+                    days: Option<&[&str]>,
+                    index: Option<&str>,
+                    month: Option<u32>,
+                    day: Option<u32>,
+                    interval: Option<u32>,
+                    week_start: Option<&str>| {
+            let mut pattern = pattern(kind);
+            pattern.days_of_week =
+                days.map(|days| days.iter().map(|day| (*day).to_string()).collect());
+            pattern.index = index.map(str::to_string);
+            pattern.month = month;
+            pattern.day_of_month = day;
+            pattern.interval = interval;
+            pattern.first_day_of_week = week_start.map(str::to_string);
+            pattern
+        };
+        let no_end = || {
+            Some(GraphRecurrenceRange {
+                kind: Some("noEnd".to_string()),
+                start_date: Some("2026-04-01".to_string()),
+                end_date: None,
+                recurrence_time_zone: None,
+                number_of_occurrences: None,
+            })
+        };
+        let mo = Some(&["Monday"][..]);
+        for (pattern, rule, exact) in [
+            (
+                with("relativeMonthly", mo, None, None, None, Some(1), None),
+                "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1",
+                true,
+            ),
+            (
+                with(
+                    "relativeYearly",
+                    mo,
+                    Some("Last"),
+                    Some(5),
+                    None,
+                    Some(1),
+                    None,
+                ),
+                "FREQ=YEARLY;BYMONTH=5;BYDAY=MO;BYSETPOS=-1",
+                true,
+            ),
+            (
+                with(
+                    "weekly",
+                    Some(&["MONDAY", "friday"]),
+                    None,
+                    None,
+                    None,
+                    Some(2),
+                    Some("Monday"),
+                ),
+                "FREQ=WEEKLY;BYDAY=MO,FR;INTERVAL=2",
+                true,
+            ),
+            (
+                with("weekly", mo, None, None, None, Some(2), None),
+                "FREQ=WEEKLY;BYDAY=MO;INTERVAL=2;WKST=SU",
+                true,
+            ),
+            (
+                with(
+                    "absoluteYearly",
+                    None,
+                    None,
+                    Some(4),
+                    Some(30),
+                    Some(1),
+                    None,
+                ),
+                "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=30",
+                true,
+            ),
+            // Graph requires the interval; the shared grammar caps it.
+            (
+                with("daily", None, None, None, None, None, None),
+                "FREQ=DAILY",
+                false,
+            ),
+            (
+                with("daily", None, None, None, None, Some(1 << 31), None),
+                "FREQ=DAILY",
+                false,
+            ),
+            (
+                with(
+                    "weekly",
+                    Some(&["monday", "funday"]),
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                ),
+                "FREQ=WEEKLY;BYDAY=MO",
+                false,
+            ),
+            (
+                with("weekly", mo, None, None, None, Some(2), Some("someday")),
+                "FREQ=WEEKLY;BYDAY=MO;INTERVAL=2",
+                false,
+            ),
+            (
+                with(
+                    "relativeMonthly",
+                    Some(&["funday"]),
+                    Some("second"),
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                ),
+                "FREQ=MONTHLY",
+                false,
+            ),
+            (
+                with(
+                    "relativeMonthly",
+                    mo,
+                    Some("fifth"),
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                ),
+                "FREQ=MONTHLY;BYDAY=MO",
+                false,
+            ),
+            (
+                with(
+                    "relativeYearly",
+                    mo,
+                    Some("second"),
+                    None,
+                    None,
+                    Some(1),
+                    None,
+                ),
+                "FREQ=YEARLY",
+                false,
+            ),
+            (
+                with("absoluteMonthly", None, None, None, Some(0), Some(1), None),
+                "FREQ=MONTHLY",
+                false,
+            ),
+            (
+                with("absoluteMonthly", None, None, None, None, Some(1), None),
+                "FREQ=MONTHLY",
+                false,
+            ),
+            (
+                with(
+                    "absoluteYearly",
+                    None,
+                    None,
+                    Some(13),
+                    Some(5),
+                    Some(1),
+                    None,
+                ),
+                "FREQ=YEARLY",
+                false,
+            ),
+            (
+                with("absoluteYearly", None, None, None, Some(5), Some(1), None),
+                "FREQ=YEARLY",
+                false,
+            ),
+            (
+                with("absoluteYearly", None, None, Some(5), None, Some(1), None),
+                "FREQ=YEARLY;BYMONTH=5",
+                false,
+            ),
+            (
+                with("daily", None, None, None, None, Some(0), None),
+                "FREQ=DAILY",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                project(pattern, no_end()),
+                (rule.to_string(), exact),
+                "{rule}"
+            );
+        }
+        // A missing range is no evidence the series runs forever.
+        assert_eq!(
+            project(pattern("daily"), None),
+            ("FREQ=DAILY".to_string(), false)
+        );
+        let range = |kind: &str, end: Option<&str>, count: Option<u32>| {
+            Some(GraphRecurrenceRange {
+                kind: Some(kind.to_string()),
+                start_date: Some("2026-04-01".to_string()),
+                end_date: end.map(str::to_string),
+                recurrence_time_zone: None,
+                number_of_occurrences: count,
+            })
+        };
+        for (range, rule, exact) in [
+            (
+                range("endDate", Some("2026-04-29"), None),
+                "FREQ=DAILY;UNTIL=20260429",
+                true,
+            ),
+            // An EWS xs:date with a zone suffix.
+            (
+                range("endDate", Some("2026-04-29-07:00"), None),
+                "FREQ=DAILY;UNTIL=20260429",
+                true,
+            ),
+            (range("numbered", None, Some(3)), "FREQ=DAILY;COUNT=3", true),
+            (range("noEnd", None, None), "FREQ=DAILY", true),
+            (
+                range("endDate", Some("2026-02-30"), None),
+                "FREQ=DAILY",
+                false,
+            ),
+            (range("endDate", None, None), "FREQ=DAILY", false),
+            (
+                range("endDate", Some("2026-04-29Z"), None),
+                "FREQ=DAILY;UNTIL=20260429",
+                true,
+            ),
+            (
+                range("endDate", Some("2026-04-29garbage"), None),
+                "FREQ=DAILY",
+                false,
+            ),
+            (range("numbered", None, Some(1 << 31)), "FREQ=DAILY", false),
+            (range("numbered", None, Some(0)), "FREQ=DAILY", false),
+            (range("someday", None, None), "FREQ=DAILY", false),
+        ] {
+            assert_eq!(
+                project(pattern("daily"), range),
+                (rule.to_string(), exact),
+                "{rule}"
+            );
+        }
+    }
+
+    /// The admission check reads the same fields the projection does.
+    #[test]
+    fn admission_reads_names_in_any_case() {
+        let mut relative = pattern("relativeMonthly");
+        relative.days_of_week = Some(vec!["MONDAY".to_string()]);
+        relative.index = Some("Second".to_string());
+        // 2026-06-08 is June's second Monday, 2026-06-01 its first.
+        assert_eq!(pattern_may_admit(&relative, date("2026-06-08")), Some(true));
+        assert_eq!(
+            pattern_may_admit(&relative, date("2026-06-01")),
+            Some(false)
+        );
+        relative.index = None;
+        assert_eq!(pattern_may_admit(&relative, date("2026-06-01")), Some(true));
     }
 
     /// A caller's start the pattern cannot select would be written with that

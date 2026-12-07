@@ -772,7 +772,7 @@ fn mailbox(node: &Node) -> Option<(String, Option<String>)> {
     }
     Some((m.value("EmailAddress")?, m.value("Name")))
 }
-fn recurrence_rule(node: &Node) -> Result<Option<String>, ews::EwsError> {
+fn recurrence_rule(node: &Node) -> Result<Option<RuleProjection>, ews::EwsError> {
     let Some(rule) = node.child("Recurrence") else {
         if node.value("CalendarItemType").as_deref() == Some("RecurringMaster") {
             return Err(malformed("recurring master omitted Recurrence"));
@@ -841,14 +841,21 @@ fn recurrence_rule(node: &Node) -> Result<Option<String>, ews::EwsError> {
         _ => return Err(malformed("unknown recurrence range")),
     };
     let number = |node: &Node, field: &str| node.value(field).and_then(|n| n.parse::<u32>().ok());
+    // EWS yearly patterns have no Interval element: they recur every year.
+    // Elsewhere a missing or unreadable interval stays absent, and the
+    // projection marks the rule incomplete.
+    let interval = match kind {
+        "absoluteYearly" | "relativeYearly" => Some(1),
+        _ => number(pattern, "Interval"),
+    };
     let wire: GraphRecurrence = serde_json::from_value(json!({
-        "pattern": { "type": kind, "interval": number(pattern,"Interval"), "month": month,
+        "pattern": { "type": kind, "interval": interval, "month": month,
             "dayOfMonth": number(pattern,"DayOfMonth"), "daysOfWeek": days,
             "firstDayOfWeek": pattern.value("FirstDayOfWeek").map(|d|d.to_ascii_lowercase()),
             "index": pattern.value("DayOfWeekIndex").map(|d|d.to_ascii_lowercase()) },
         "range": { "type": range_kind, "startDate": range.value("StartDate"), "endDate": range.value("EndDate"), "numberOfOccurrences": number(range,"NumberOfOccurrences") }
     })).map_err(|_|malformed("invalid calendar recurrence"))?;
-    rrule_from_graph(&wire)
+    project_graph_rule(&wire)
         .map(Some)
         .ok_or_else(|| malformed("unrepresentable calendar recurrence"))
 }
@@ -950,6 +957,7 @@ fn project(
     } else {
         None
     };
+    let projection = recurrence_rule(node)?;
     Ok(CalendarEvent {
         id: foreign::public_event(folder, &native),
         calendar_id: foreign::public_calendar(folder),
@@ -1001,10 +1009,14 @@ fn project(
         attendees,
         reminders: Vec::new(),
         recurrence: EventRecurrence {
-            rrule: recurrence_rule(node)?,
+            rrule: projection
+                .as_ref()
+                .map(|projection| projection.rule.clone()),
             // An occurrence whose original slot has no key lost its link to
-            // the series.
-            incomplete: is_instance(node) && recurrence_id.is_none(),
+            // the series; a rule that could not name the stored series
+            // exactly is partial too.
+            incomplete: (is_instance(node) && recurrence_id.is_none())
+                || projection.is_some_and(|projection| !projection.exact),
             recurrence_id,
             ..Default::default()
         },
