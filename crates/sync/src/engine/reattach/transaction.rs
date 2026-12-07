@@ -211,17 +211,36 @@ pub(in crate::engine) struct Replacement {
 /// the open and the swap inside one uninterrupted non-quiescent window.
 pub(in crate::engine) async fn reattach_account(
     ctx: &RecoveryContext<'_>,
+    lock: OwnedMutexGuard<()>,
     activity: SyncActivityGuard,
     replacement: Replacement,
-) -> Result<(), Error> {
-    reattach_account_paced(
+) -> Result<CommittedReattach, Error> {
+    reattach_phased(
         ctx,
+        &mut Some(lock),
         activity,
         replacement,
         &mut RepairPacing::default(),
         RecreateFault::Abort,
+        None,
     )
     .await
+    .map_err(|failure| failure.error)
+}
+
+pub(in crate::engine) struct CommittedReattach {
+    installed: Restarted,
+    ready: tokio::sync::oneshot::Receiver<RepairPacing>,
+    tail: tokio::task::JoinHandle<()>,
+}
+
+impl CommittedReattach {
+    pub(in crate::engine) async fn answer(self) -> Result<(), Error> {
+        self.ready
+            .await
+            .map(|_| ())
+            .map_err(|_| Error::ShuttingDown)
+    }
 }
 
 /// How a reopen answers a failed recreate ask (the ask for the push coverage
@@ -241,16 +260,26 @@ pub(in crate::engine) enum RecreateFault {
     Degrade,
 }
 
+#[cfg(test)]
 pub(in crate::engine) async fn reattach_account_paced(
     ctx: &RecoveryContext<'_>,
+    lock: OwnedMutexGuard<()>,
     activity: SyncActivityGuard,
     replacement: Replacement,
     pacing: &mut RepairPacing,
     on_recreate_fault: RecreateFault,
 ) -> Result<(), Error> {
-    reattach_watching(ctx, activity, replacement, pacing, on_recreate_fault, None)
-        .await
-        .map(|_| ())
+    reattach_watching(
+        ctx,
+        lock,
+        activity,
+        replacement,
+        pacing,
+        on_recreate_fault,
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// [`reattach_account_paced`], reporting what the cutover did with `watch`:
@@ -270,17 +299,30 @@ pub(in crate::engine) async fn reattach_account_paced(
 /// caller attributed to the epoch it sampled. The value is therefore safe
 /// evidence for such a fenced caller, not an exact record of the registry at
 /// the swap.
+#[cfg(test)]
 pub(in crate::engine) async fn reattach_watching(
     ctx: &RecoveryContext<'_>,
+    lock: OwnedMutexGuard<()>,
     activity: SyncActivityGuard,
     replacement: Replacement,
     pacing: &mut RepairPacing,
     on_recreate_fault: RecreateFault,
     watch: Option<&CursorScope>,
 ) -> Result<Option<crate::cursor::ScopeIncarnation>, Error> {
-    reattach_phased(ctx, activity, replacement, pacing, on_recreate_fault, watch)
-        .await
-        .map_err(|failure| failure.error)
+    let committed = reattach_phased(
+        ctx,
+        &mut Some(lock),
+        activity,
+        replacement,
+        pacing,
+        on_recreate_fault,
+        watch,
+    )
+    .await
+    .map_err(|failure| failure.error)?;
+    *pacing = committed.ready.await.map_err(|_| Error::ShuttingDown)?;
+    committed.tail.await.expect("committed reconnect tail");
+    Ok(committed.installed.watched)
 }
 
 /// The step of a reattach whose failure `restart_account` reports on its own
@@ -324,23 +366,23 @@ pub(in crate::engine) async fn acquire_owner_bounded(
     }
 }
 
-/// [`reattach_watching`], returning the failed step with the error so a
-/// restart latches both from the same abort.
-pub(in crate::engine) async fn reattach_phased(
+/// Stage and commit a replacement, returning the failed step on abort so
+/// restart can classify exhaustion.
+async fn reattach_phased(
     ctx: &RecoveryContext<'_>,
+    lock: &mut Option<OwnedMutexGuard<()>>,
     activity: SyncActivityGuard,
     replacement: Replacement,
     pacing: &mut RepairPacing,
     on_recreate_fault: RecreateFault,
     watch: Option<&CursorScope>,
-) -> Result<Option<crate::cursor::ScopeIncarnation>, ReattachFailure> {
+) -> Result<CommittedReattach, ReattachFailure> {
     let mut abort_phase: Option<AbortPhase> = None;
     let phase = &mut abort_phase;
     pacing.local_deadline = None;
     pacing.failed_keys.clear();
     pacing.observed = false;
     let admitted = ctx.control.admitted_by(&activity);
-    let _activity = activity;
     let Replacement {
         mut guard,
         skipped_scopes: next_skips,
@@ -866,7 +908,7 @@ pub(in crate::engine) async fn reattach_phased(
             // scopes stay intent and the next reopen asks again.
             if !recreate.is_empty() {
                 if ctx.shutdown.is_cancelled() {
-                    unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+                    unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
                     return Err(Error::ShuttingDown);
                 }
                 asked.clone_from(&recreate);
@@ -940,13 +982,13 @@ pub(in crate::engine) async fn reattach_phased(
                         // elapsed push wait to the repair allowance afresh.
                         pacing.observed = true;
                         pacing.local_deadline = pacing.local_deadline.max(hold);
-                        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
+                        unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::Account(error));
                     }
                     AskOutcome::Stalled(_) if ctx.shutdown.is_cancelled() => {
                         // The wait ended on detach; the guard owns any ask.
-                        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
+                        unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::ShuttingDown);
                     }
@@ -1007,7 +1049,7 @@ pub(in crate::engine) async fn reattach_phased(
                     }
                     AskOutcome::Stalled(stall) => {
                         *phase = Some(AbortPhase::PushRecreate);
-                        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
+                        unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::PushSubscribeStalled {
                             account: ctx.account_id.clone(),
@@ -1043,14 +1085,14 @@ pub(in crate::engine) async fn reattach_phased(
             }
             if !retry.is_empty() && !degraded {
                 if ctx.shutdown.is_cancelled() {
-                    unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+                    unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
                     return Err(Error::ShuttingDown);
                 }
                 match ask_replacement(ctx, &mut guard, &next, &retry).await {
                     AskOutcome::Stalled(_) if ctx.shutdown.is_cancelled() => {
                         // The wait ended on detach: stop before any durable
                         // write. The guard owns the ask.
-                        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
+                        unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::ShuttingDown);
                     }
@@ -1189,7 +1231,7 @@ pub(in crate::engine) async fn reattach_phased(
             // Subscriptions first, as on every other abort: an abandoned ask
             // hands the replacement to its retirement here, which a stalled
             // writer rollback must not hold up.
-            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(error);
         }
@@ -1390,7 +1432,7 @@ pub(in crate::engine) async fn reattach_phased(
         // deleted by this unwind. The accepted inconsistency recorded there
         // covers it, for the same reason.
         if detached {
-            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::ShuttingDown);
         }
@@ -1401,7 +1443,7 @@ pub(in crate::engine) async fn reattach_phased(
             // succeed stays in the registry - on whichever side it was
             // created - and is retried later.
             *phase = Some(AbortPhase::OldPushTeardown);
-            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::Account(error));
         }
@@ -1410,7 +1452,7 @@ pub(in crate::engine) async fn reattach_phased(
             // No provider answer explains this abort: the bound above ran out
             // on a live row. The old account stays installed and syncing, the
             // rows keep their desire, and the retry carries them.
-            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::PushTeardownUnconfirmed {
                 account: ctx.account_id.clone(),
@@ -1642,7 +1684,7 @@ pub(in crate::engine) async fn reattach_phased(
         // replacement. The rollback of its provisional rows is a writer
         // request, so it is best-effort once detach has stopped the writer.
         let Some((installed_generation, previous, revision)) = cutover else {
-            unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
+            unwind_replacement_subscriptions(ctx.slot, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::ShuttingDown);
         };
@@ -1886,173 +1928,205 @@ pub(in crate::engine) async fn reattach_phased(
                 })
                 .collect();
             guard.deferred_start = Some(Box::new(move || {
-                crate::engine::attach::spawn_deferred_walks(&slot, fallback, installed_generation);
+                spawn_committed_walks(&slot, fallback, installed_generation);
             }));
         }
-        commit_reattach_inserts(ctx, &mut guard).await;
-
-        // Retire the old account before the unbounded writer tail below
-        // (activation, the vanished-scope resets): it needs no writer, so a
-        // stalled checkpoint store must not keep the previous connection and
-        // its push lanes alive behind those requests. After the commit
-        // handoff, whose wait is bounded, so the deferred walks still start
-        // behind the commit verdict; nothing here depends on activation or
-        // the resets, and the generation publication that tells the old push
-        // lanes to drain has already happened. Still under the reopen lock.
-        //
-        // A refused install (detach won the race for the registry) left the
-        // replacement's handles in the guard. Tear them down now that nothing
-        // publishing the cutover is left to delay. The reattach still reports
-        // success: the swap committed and the replacement is the live account;
-        // it is the registration that was refused, and a failure here would send
-        // the caller's retry budget after a swap that cannot be undone.
-        if !guard.live.is_empty() || refused_install > 0 {
-            tracing::warn!(
-                target: "bifrost.sync.reopen",
-                account = ?&ctx.account_id,
-                handles = guard.live.len(),
-                carried_orphans = refused_install,
-                "slot detached during reattach; tearing down the replacement's push \
-                 subscriptions, which no registry entry can hold"
-            );
-        }
-        unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
-
-        // Through the guard, which owes this close until it returns: a drop
-        // parked here (or before it) closes the old connection instead of
-        // leaking it.
-        let mut retired = ctx.push_retired_tx.subscribe();
-        let drained = async {
-            loop {
-                if *retired.borrow_and_update() > retiring_generation {
-                    break;
-                }
-                if retired.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-        if tokio::time::timeout(ctx.push_drain_wait, drained)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                target: "bifrost.sync.recovery",
-                account = ?&ctx.account_id,
-                retiring_generation = ?retiring_generation,
-                "push lanes did not drain within the bound; closing the old account anyway"
-            );
-        }
-        let deadline = guard
-            .close_owed(ctx.close_wait, "old account close failed during reopen")
-            .await;
-        pacing.local_deadline = pacing.local_deadline.max(deadline);
-
-        // The committed discovery's children, durable. Best effort: a
-        // topology acknowledgement activates the same evidence first in its
-        // own write, so a lost activation delays nothing it settles.
-        if let Err(error) = ctx.writer.activate_topology().await {
-            tracing::warn!(
-                target: "bifrost.sync.reopen",
-                account = ?&ctx.account_id,
-                error = %error,
-                "could not record the replacement discovery's rebaseline children"
-            );
-        }
-
-        // The walks deferred behind the marker, now that the commit has
-        // ordered every provisional verdict this attempt owed: each item
-        // rereads its lane under its owner before walking. A scope retired
-        // since its staging, or installed by another path, is skipped.
-        guard.deferred_start = None;
-        let walks: Vec<_> = deferred_walks
-            .into_iter()
-            .filter(|(scope, epoch, _)| {
-                ctx.cursors.lifecycle_epoch(scope) == *epoch
-                    && ctx.cursors.snapshot(scope).is_none()
-            })
-            .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
-                lane_generations: crate::ScopeGenerations::default(),
-                kind: crate::engine::DeferredKind::Start(scope),
-                fence,
-                epoch,
-            })
-            .collect();
-        if !walks.is_empty()
-            && let Some(slot) = ctx.slot.self_ref.upgrade()
-        {
-            crate::engine::attach::spawn_deferred_walks(&slot, walks, installed_generation);
-        }
-
-        // Delete vanished-scope rows only now that the cutover is committed.
-        // Nothing after this point can abort the swap, so no compensation is
-        // needed; a failed (or raced) delete merely leaks a stale row for a
-        // scope no longer in the topology, and a later rediscovery of that
-        // scope resumes from it, which is valid. A retired stream's late ack
-        // can likewise re-persist such a row after this delete - the same
-        // benign leak, never data loss.
-        //
-        // Awaited with no bound, under the reopen lock: a `Disable` abandoned
-        // on a timeout would still run in the writer, forgetting lanes and
-        // invalidating publication for whatever incarnation of the scope is
-        // current when it lands, and nothing fences it to the retired one. The
-        // old account was already retired above, so a stalled store holds only
-        // the reopen lock here; see `reference/sync.md` on writer waits under
-        // the lock.
-        //
-        // A scope the cutover proved absent is not one of these: its both
-        // lanes are retired by the registration made in the cut, and a
-        // disable here could race that purge. Only a standalone control,
-        // which registers nothing, purges them here, as a deletion would.
-        if cutover_purge_in_tail {
-            for scope in &cutover_absent {
-                if let Err(error) = ctx.writer.reset_scope_for_deletion(scope.clone()).await {
-                    tracing::warn!(
-                        target: "bifrost.sync.reopen",
-                        account = ?&ctx.account_id,
-                        scope = ?scope,
-                        error = %error,
-                        "failed to purge an absent scope after reopen cutover"
-                    );
-                }
-            }
-        }
-        for scope in vanished.iter().filter(|scope| !cutover_absent.contains(scope)) {
-            if let Err(error) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
-                tracing::warn!(
-                    target: "bifrost.sync.reopen",
-                    account = ?&ctx.account_id,
-                    scope = ?scope,
-                    error = %error,
-                    "failed to delete vanished-scope cursor after reopen cutover"
-                );
-            }
-        }
-        Ok(watched)
+        Ok((Restarted { generation: installed_generation, watched },
+            retiring_generation, refused_install, deferred_walks, cutover_absent,
+            cutover_purge_in_tail, vanished, held_owners))
     }
     .await;
 
-    if let Err(Error::Account(error) | Error::EstablishCursorTerminated(error)) = &result {
-        // Establishment may have captured its deadline before rollback.
-        // Old-side DELETEs have already recorded their shared holds and
-        // leave their retry timing on the handle.
-        if !pacing.observed && abort_phase != Some(AbortPhase::OldPushTeardown) {
-            pacing.observe(ctx, error);
+    let error = match result {
+        Ok((
+            installed,
+            retiring_generation,
+            refused_install,
+            deferred_walks,
+            cutover_absent,
+            cutover_purge_in_tail,
+            vanished,
+            held_owners,
+        )) => {
+            // The swap and this handoff run in the same poll. Once users see
+            // the replacement, dropping reconnect must leave its retirement
+            // and fence-moving resets owned by the engine.
+            let slot = ctx.slot.self_ref.upgrade().expect("live account slot");
+            let writer = ctx.writer.clone();
+            let lock = lock.take().expect("reattach owns reopen lock");
+            let mut pacing = std::mem::take(pacing);
+            let (answer, ready) = tokio::sync::oneshot::channel();
+            let installed_generation = installed.generation;
+            let tail = tokio::spawn(tracing::Instrument::in_current_span(
+                bifrost_types::TraceContext::capture(async move {
+                    let _lock = lock;
+                    let _activity = activity;
+                    let _held_owners = held_owners;
+                    let weak = writer.weak_for_cutover();
+                    commit_reattach_inserts(&slot.recovery(&writer), &mut guard).await;
+                    guard.release_writer();
+                    drop(writer);
+                    retire_previous_account(
+                        &slot,
+                        next.as_ref(),
+                        &mut guard,
+                        &mut pacing,
+                        retiring_generation,
+                        refused_install,
+                    )
+                    .await;
+
+                    // A late activation reconciles the evidence installed when
+                    // the writer runs it, just like a topology acknowledgement.
+                    if let Err(error) = weak.activate_after_cutover(&slot).await
+                        && !matches!(error, Error::ShuttingDown)
+                    {
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?slot.account_id,
+                            error = %error,
+                            "could not record the replacement discovery's rebaseline children"
+                        );
+                    }
+
+                    // The walks deferred behind the marker, now that the commit has
+                    // ordered every provisional verdict this attempt owed: each item
+                    // rereads its lane under its owner before walking. A scope retired
+                    // since its staging, or installed by another path, is skipped.
+                    guard.deferred_start = None;
+                    let walks: Vec<_> = deferred_walks
+                        .into_iter()
+                        .filter(|(scope, epoch, _)| {
+                            slot.cursors.lifecycle_epoch(scope) == *epoch
+                                && slot.cursors.snapshot(scope).is_none()
+                        })
+                        .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
+                            lane_generations: crate::ScopeGenerations::default(),
+                            kind: crate::engine::DeferredKind::Start(scope),
+                            fence,
+                            epoch,
+                        })
+                        .collect();
+                    spawn_committed_walks(&slot, walks, installed_generation);
+
+                    drop(guard);
+                    let _ = answer.send(pacing);
+
+                    // Only standalone controls purge proven absences here. The
+                    // normal cutover registered their two-lane purge at the swap.
+                    use crate::engine::writer::ScopeReset;
+                    let disabled = vanished
+                        .into_iter()
+                        .filter(|scope| !cutover_absent.contains(scope))
+                        .map(|scope| (scope, ScopeReset::Disable));
+                    let deleted = cutover_absent
+                        .iter()
+                        .filter(|_| cutover_purge_in_tail)
+                        .cloned()
+                        .map(|scope| (scope, ScopeReset::Deletion));
+                    for (scope, kind) in deleted.chain(disabled) {
+                        match weak.reset_after_cutover(&slot, scope.clone(), kind).await {
+                            Ok(Ok(())) => {}
+                            Err(_) => break,
+                            Ok(Err(error)) => tracing::warn!(
+                                target: "bifrost.sync.reopen",
+                                account = ?slot.account_id,
+                                scope = ?scope,
+                                error = %error,
+                                "failed to reset a vanished scope after reconnect"
+                            ),
+                        }
+                    }
+                }),
+            ));
+            return Ok(CommittedReattach {
+                installed,
+                ready,
+                tail,
+            });
         }
+        Err(error) => error,
+    };
+
+    if let Error::Account(account_error) | Error::EstablishCursorTerminated(account_error) = &error
+        && !pacing.observed
+        && abort_phase != Some(AbortPhase::OldPushTeardown)
+    {
+        pacing.observe(ctx, account_error);
     }
-    if result.is_err() {
-        let deadline = guard
-            .close_owed(
-                ctx.close_wait,
-                "replacement account close failed while unwinding reopen",
-            )
-            .await;
-        pacing.local_deadline = pacing.local_deadline.max(deadline);
-    }
-    result.map_err(|error| ReattachFailure {
+    let deadline = guard
+        .close_owed(
+            ctx.close_wait,
+            "replacement account close failed while unwinding reopen",
+        )
+        .await;
+    pacing.local_deadline = pacing.local_deadline.max(deadline);
+    Err(ReattachFailure {
         error,
         phase: abort_phase,
     })
+}
+
+// Retirement needs no writer. Close the previous connection before
+// activation and resets, even when the checkpoint store has stalled.
+async fn retire_previous_account(
+    slot: &AccountSlot,
+    next: &dyn Account,
+    guard: &mut ReattachGuard,
+    pacing: &mut RepairPacing,
+    retiring_generation: crate::types::AccountGeneration,
+    refused_install: usize,
+) {
+    // A refused registry install leaves the replacement handles in the
+    // guard. Tear them down after publishing the committed replacement.
+    if !guard.live.is_empty() || refused_install > 0 {
+        tracing::warn!(
+            target: "bifrost.sync.reopen",
+            account = ?slot.account_id,
+            handles = guard.live.len(),
+            carried_orphans = refused_install,
+            "slot detached during reattach; tearing down the replacement's push subscriptions"
+        );
+    }
+    unwind_replacement_subscriptions(slot, next, guard, pacing).await;
+
+    let mut retired = slot.push_retired_tx.subscribe();
+    let drained = async {
+        while *retired.borrow_and_update() <= retiring_generation {
+            if retired.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    if tokio::time::timeout(slot.push_drain_wait, drained)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            target: "bifrost.sync.recovery",
+            account = ?slot.account_id,
+            retiring_generation = ?retiring_generation,
+            "push lanes did not drain within the bound; closing the old account anyway"
+        );
+    }
+    let deadline = guard
+        .close_owed(slot.close_wait, "old account close failed during reopen")
+        .await;
+    pacing.local_deadline = pacing.local_deadline.max(deadline);
+}
+
+fn spawn_committed_walks(
+    slot: &Arc<AccountSlot>,
+    walks: Vec<crate::engine::DeferredInventory>,
+    generation: crate::types::AccountGeneration,
+) {
+    let sealed = slot
+        .cutover_sealed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*sealed && !walks.is_empty() {
+        crate::engine::attach::spawn_deferred_walks(slot, walks, generation);
+    }
 }
 
 pub(in crate::engine) fn accepted_push_scopes(
@@ -2222,7 +2296,7 @@ pub(in crate::engine) async fn restart_account(
 pub(in crate::engine) struct Restarted {
     /// The generation the restart installed, read under its cutover's guard.
     pub(in crate::engine) generation: crate::types::AccountGeneration,
-    /// What the cutover did with the watched scope; see [`reattach_watching`].
+    /// Incarnation of the watched scope carried or established by this cutover.
     pub(in crate::engine) watched: Option<crate::cursor::ScopeIncarnation>,
 }
 
@@ -2383,7 +2457,8 @@ async fn restart_account_attempts(
             Err(ReplacementOpen::Busy) => {
                 unreachable!("an admitted open holds the reopen lock already")
             }
-            Ok((_reopen_guard, activity, next)) => {
+            Ok((reopen_guard, activity, next)) => {
+                let mut reopen_guard = Some(reopen_guard);
                 // The last budgeted attempt does not let a push fault on
                 // the recreate ask pause the account; see `RecreateFault`.
                 let on_recreate_fault = if attempt.saturating_add(1) >= REOPEN_RETRY_BUDGET.0 {
@@ -2391,16 +2466,28 @@ async fn restart_account_attempts(
                 } else {
                     RecreateFault::Abort
                 };
-                match reattach_phased(ctx, activity, next, &mut pacing, on_recreate_fault, watch)
-                    .await
+                match reattach_phased(
+                    ctx,
+                    &mut reopen_guard,
+                    activity,
+                    next,
+                    &mut pacing,
+                    on_recreate_fault,
+                    watch,
+                )
+                .await
                 {
-                    // Read while the cutover's reopen guard is still held, so
-                    // no later replacement can have been installed yet.
-                    Ok(watched) => {
-                        return Some(Restarted {
-                            generation: ctx.current.load().generation(),
-                            watched,
-                        });
+                    Ok(committed) => {
+                        tokio::select! {
+                            biased;
+                            () = ctx.shutdown.cancelled() => return None,
+                            outcome = committed.tail => {
+                                if let Err(error) = outcome {
+                                    tracing::error!(account = ?ctx.account_id, %error, "committed reconnect tail failed");
+                                }
+                            }
+                        }
+                        return Some(committed.installed);
                     }
                     // Keep any pacing hold and report exhaustion against the
                     // step that blocked the swap. An enterprise operator needs

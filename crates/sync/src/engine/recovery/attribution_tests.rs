@@ -362,9 +362,11 @@ impl bifrost_types::AccountFactory for ReattachDuringRestart {
                 let ctx = slot.recovery(&writer);
                 if let Ok((guard, activity, next)) =
                     crate::engine::reattach::open_replacement(&ctx).await
+                    && let Ok(committed) =
+                        crate::engine::reattach::reattach_account(&ctx, guard, activity, next).await
                 {
-                    let _ = crate::engine::reattach::reattach_account(&ctx, activity, next).await;
-                    drop(guard);
+                    drop(writer);
+                    let _ = committed.answer().await;
                 }
             });
         }

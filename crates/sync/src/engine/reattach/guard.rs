@@ -37,7 +37,7 @@ use super::*;
 /// a later reattach's snapshot. Only an answered refusal carries a local hold
 /// into `pacing`; an unanswered delete supplies none.
 pub(super) async fn unwind_replacement_subscriptions(
-    ctx: &RecoveryContext<'_>,
+    ctx: &AccountSlot,
     next: &dyn Account,
     replacements: &mut ReattachGuard,
     pacing: &mut RepairPacing,
@@ -303,6 +303,11 @@ impl ReattachGuard {
         self.close_owed = Some(previous);
         self.rollback_owed = false;
         self.commit_owed = true;
+    }
+
+    pub(super) fn release_writer(&mut self) {
+        debug_assert!(!self.commit_owed && !self.rollback_owed);
+        self.writer = WriterHandle::closed();
     }
 
     /// Close whatever account is owed without letting a wedged provider close
@@ -853,27 +858,29 @@ pub(super) async fn rollback_reattach_inserts(
 /// verdict confirmed.
 pub(super) async fn commit_reattach_inserts(ctx: &RecoveryContext<'_>, guard: &mut ReattachGuard) {
     let admitted = guard.admitted.clone();
-    match tokio::time::timeout(
-        ctx.close_wait,
-        ctx.writer.reattach_commit(guard.attempt, admitted),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
+    let handoff = tokio::select! {
+        biased;
+        () = ctx.shutdown.cancelled() => None,
+        result = tokio::time::timeout(ctx.close_wait, ctx.writer.reattach_commit(guard.attempt, admitted)) => result.ok(),
+    };
+    match handoff {
+        Some(Ok(())) => {}
+        Some(Err(_)) => {
             tracing::error!(
                 target: "bifrost.sync.reopen",
                 account = ?&ctx.account_id,
                 "writer channel closed before the reattach could be committed"
             );
         }
-        Err(_) => {
-            tracing::warn!(
-                target: "bifrost.sync.reopen",
-                account = ?&ctx.account_id,
-                timeout = ?ctx.close_wait,
-                "the account writer had no room for a reopen's commit in time; posting it"
-            );
+        None => {
+            if !ctx.shutdown.is_cancelled() {
+                tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?&ctx.account_id,
+                    timeout = ?ctx.close_wait,
+                    "the account writer had no room for a reopen's commit in time; posting it"
+                );
+            }
             guard.writer.commit_reattach_on_drop(
                 guard.attempt,
                 guard.admitted.clone(),
@@ -1039,7 +1046,8 @@ mod tests {
         }
         let started = tokio::time::Instant::now();
         let mut pacing = RepairPacing::default();
-        unwind_replacement_subscriptions(&ctx, replacement.as_ref(), &mut guard, &mut pacing).await;
+        unwind_replacement_subscriptions(ctx.slot, replacement.as_ref(), &mut guard, &mut pacing)
+            .await;
         assert_eq!(started.elapsed(), ctx.close_wait);
         assert!(guard.live.is_empty());
         assert_eq!(replacement.push_log.unsubscribed().len(), 1);

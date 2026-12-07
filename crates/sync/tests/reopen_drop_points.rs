@@ -274,6 +274,7 @@ async fn a_dropped_reattach_rolls_back_the_cursor_rows_it_inserted() {
 /// The gate parks the close. The close runs in a task the guard spawned when it
 /// handed the obligation over, so dropping the reattach does not cancel it and
 /// owes no second close: the one parked close completes once released.
+/// The same cutover owner still removes the vanished inbox row after the drop.
 /// `notify_one` rather than `notify_waiters`: the spawned close counts on entry
 /// but may not have registered as a waiter yet, and a stored permit reaches it
 /// either way.
@@ -289,7 +290,7 @@ async fn a_reattach_dropped_while_closing_the_old_account_still_closes_it() {
         close_gate: Some(Arc::clone(&gate)),
         ..StubAccount::new(vec![inbox()])
     });
-    let replacement = Arc::new(StubAccount::new(vec![inbox(), archive()]));
+    let replacement = Arc::new(StubAccount::new(vec![archive()]));
     let store = Arc::new(InMemoryCheckpointStore::default());
     let engine = engine_over(&store).await;
     let factory: Arc<dyn AccountFactory> = Arc::new(StubFactory::queue(vec![
@@ -320,6 +321,7 @@ async fn a_reattach_dropped_while_closing_the_old_account_still_closes_it() {
         "the replacement is the live account and stays open"
     );
 
+    row_disappears(&store, &id, &inbox()).await;
     engine.detach(&id).await.expect("detach");
 }
 

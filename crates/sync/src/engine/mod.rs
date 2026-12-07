@@ -651,12 +651,10 @@ impl DetachingAccount {
             await_ack_writer_until(writer_deadline, writer, account_id).await;
         }
 
-        // Serialize against a consumer-driven `reattach`. It is not a worker,
-        // and the shutdown cancel above only stops it at its next check. The
-        // writer phase already waited for it incidentally - an in-flight
-        // reattach holds a clone of the writer's sender, so the writer cannot
-        // drain until it returns or the writer phase times out - but only for
-        // that one budget; a reattach outlasting it raced the close below.
+        // Serialize against a consumer-driven `reattach` and any committed
+        // tail. The cutover seal already stopped further reset admission.
+        // The writer drain above gave admitted resets its full budget, and
+        // the task drops its sender before waiting for each reset reply.
         // Reattach holds this lock from its
         // open through the swap and the close of the account it replaced, so
         // taken here, around the load and the close, the two orderings are
@@ -1937,7 +1935,9 @@ impl SyncEngine {
     /// Reopen and fully reattach an account slot. Scope and membership
     /// discovery, cursor topology, push subscriptions, capabilities,
     /// and the live protocol handle all refresh before the old handle
-    /// is closed.
+    /// is closed. After the swap, the engine owns retirement and the
+    /// remaining vanished-scope resets, even if this future is dropped.
+    /// Success waits for the bounded retirement and deferred-walk handoffs.
     ///
     /// A paused account is quiescent by contract, so this call waits for
     /// `resume_account` (or `Control::resume`) before opening a replacement.
@@ -1983,9 +1983,9 @@ impl SyncEngine {
             }
             match open_replacement(&ctx).await {
                 Ok((reopen_guard, activity, next)) => {
-                    let result = reattach_account(&ctx, activity, next).await;
-                    drop(reopen_guard);
-                    return result;
+                    let committed = reattach_account(&ctx, reopen_guard, activity, next).await?;
+                    drop(writer);
+                    return committed.answer().await;
                 }
                 // A pause won the race between the wait above and the activity
                 // registration, and nothing was opened. Keep this public

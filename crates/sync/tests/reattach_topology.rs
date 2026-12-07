@@ -66,6 +66,18 @@ async fn reattach_refreshes_topology_subscriptions_and_lifecycle_handle() {
         PushCapability::InProcess,
         "capability snapshot must come from the replacement handle"
     );
+    // Public reattach answers before the vanished-scope reset finishes.
+    for _ in 0..1000 {
+        if store
+            .get_change_cursor(&account_id, &old_scope)
+            .await
+            .expect("old cursor lookup")
+            .is_none()
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     assert!(
         store
             .get_change_cursor(&account_id, &old_scope)

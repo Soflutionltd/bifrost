@@ -191,7 +191,7 @@ async fn one_rediscovery_establishes_only_listed_folders_of_the_installed_incarn
 /// loop reached `late`: `marked_before` holds the mark from before the reopen,
 /// otherwise the mark is taken and dropped after the listing. By the time the
 /// loop reaches `late` no mark is pending, so it is established; the test
-/// then retires it synchronously as the reattach returns, standing in for a
+/// then retires it after the swap while the old close is gated, standing in for a
 /// scope that ends the attempt cursorless, so the revalidation has to ask the
 /// provider. Returns how many times the replacement was asked to list.
 async fn second_look_after_a_dropped_deletion(marked_before: bool) -> usize {
@@ -216,19 +216,31 @@ async fn second_look_after_a_dropped_deletion(marked_before: bool) -> usize {
         })
     });
     let next = Arc::new(next);
-    let (engine, id, slot) = attached(vec![
-        Arc::new(common::StubAccount::new(vec![])),
-        Arc::clone(&next),
-    ])
-    .await;
+    let close_gate = Arc::new(tokio::sync::Notify::new());
+    let mut initial = common::StubAccount::new(vec![]);
+    initial.close_gate = Some(Arc::clone(&close_gate));
+    let (engine, id, slot) = attached(vec![Arc::new(initial), Arc::clone(&next)]).await;
     let _ = slot_cell.set(Arc::clone(&slot));
     if marked_before {
         *held.lock().expect("held") = Some(slot.pending_deletions.mark(late.clone()));
     }
 
-    engine.reattach(&id).await.expect("cutover");
-    // Before the listener can run: it needs a turn and the reopen lock.
-    crate::multiplexer::retire_deleted_scope(&slot.cursors, &slot.control, &late);
+    let mut controls = engine.account_control_stream(&id).expect("controls");
+    let (reconnected, ()) = tokio::join!(engine.reattach(&id), async {
+        loop {
+            if matches!(
+                controls.recv().await.expect("control event"),
+                AccountControl::Replaced(_)
+            ) {
+                break;
+            }
+        }
+        // Reconnect completion can race the listener. Retire while the
+        // committed tail still holds the reopen lock for the old close.
+        crate::multiplexer::retire_deleted_scope(&slot.cursors, &slot.control, &late);
+        close_gate.notify_one();
+    });
+    reconnected.expect("cutover");
     for _ in 0..20 {
         if next.discover_calls.load(Ordering::SeqCst) > 1 {
             break;
@@ -320,6 +332,7 @@ struct StallingStore {
     inner: Arc<crate::cursor::InMemoryCheckpointStore>,
     stall: Arc<AtomicBool>,
     stall_ledger: Arc<AtomicBool>,
+    ledger_entered: Option<Arc<tokio::sync::Notify>>,
     release: Arc<tokio::sync::Notify>,
 }
 
@@ -375,6 +388,9 @@ impl crate::cursor::CheckpointStore for StallingStore {
     ) -> StoreFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if self.stall_ledger.load(Ordering::SeqCst) {
+                if let Some(entered) = &self.ledger_entered {
+                    entered.notify_one();
+                }
                 self.release.notified().await;
             }
             self.inner.put_ledger(account, fence, ledger).await
@@ -415,6 +431,7 @@ async fn a_stalled_store_bounds_a_reattach_insert_and_its_rollback() {
         inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
         stall: Arc::clone(&stall),
         stall_ledger: Arc::new(AtomicBool::new(false)),
+        ledger_entered: None,
         release: Arc::clone(&release),
     }))
     .build()
@@ -519,6 +536,7 @@ async fn a_stalled_store_before_staging_fails_the_reattach_instead_of_freezing_i
         inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
         stall: Arc::new(AtomicBool::new(false)),
         stall_ledger: Arc::clone(&stall_ledger),
+        ledger_entered: None,
         release: Arc::clone(&release),
     }))
     .build()
@@ -555,4 +573,84 @@ async fn a_stalled_store_before_staging_fails_the_reattach_instead_of_freezing_i
     stall_ledger.store(false, Ordering::SeqCst);
     release.notify_waiters();
     engine.detach(&id).await.expect("detach");
+}
+
+/// A public reconnect answers while its first vanished-scope reset is
+/// parked. Detach drains that admitted reset and seals out the second one.
+#[tokio::test(start_paused = true)]
+async fn committed_reconnect_answers_before_resets_and_detach_seals_the_tail() {
+    use crate::CheckpointStore as _;
+
+    let old_scopes = [folder("first-vanished"), folder("second-vanished")];
+    let store = Arc::new(crate::InMemoryCheckpointStore::new());
+    let stall = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let engine = Arc::new(
+        SyncEngine::builder(Arc::new(StallingStore {
+            inner: Arc::clone(&store),
+            stall: Arc::new(AtomicBool::new(false)),
+            stall_ledger: Arc::clone(&stall),
+            ledger_entered: Some(Arc::clone(&entered)),
+            release: Arc::clone(&release),
+        }))
+        .build()
+        .expect("engine"),
+    );
+    let id = AccountId("committed-reconnect-tail".into());
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![
+                Arc::new(common::StubAccount::new(old_scopes.to_vec())),
+                Arc::new(common::StubAccount::new(vec![])),
+            ])),
+        )
+        .await
+        .expect("attach");
+    let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+    let installed = slot.current.load().generation();
+    stall.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(30), engine.reattach(&id))
+        .await
+        .expect("committed reconnect must answer despite the stalled store")
+        .expect("reconnect");
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("the tail started a reset");
+    assert_eq!(slot.current.load().generation(), installed.successor());
+    assert!(
+        slot.reopen_lock.try_lock().is_err(),
+        "the reset owns the reopen lock"
+    );
+
+    let detach = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let id = id.clone();
+        async move { engine.detach(&id).await }
+    });
+    slot.shutdown.cancelled().await;
+    stall.store(false, Ordering::SeqCst);
+    release.notify_one();
+    detach.await.expect("detach task").expect("detach");
+
+    let mut remaining = 0;
+    for scope in &old_scopes {
+        remaining += usize::from(
+            store
+                .get_change_cursor(&id, scope)
+                .await
+                .expect("read cursor")
+                .is_some(),
+        );
+    }
+    assert_eq!(
+        remaining, 1,
+        "only the reset admitted before detach may land"
+    );
+    assert!(
+        slot.reopen_lock.try_lock().is_ok(),
+        "channel loss or sealing ends the tail"
+    );
 }

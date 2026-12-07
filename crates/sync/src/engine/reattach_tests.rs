@@ -1092,12 +1092,19 @@ async fn round1_teardown_records_every_refusal_before_next_call() {
         .expect("install subscriptions");
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (_lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(
         matches!(result, Err(Error::Account(ref error)) if error.kind() == common::push_teardown_refused().kind()),
         "the first refusal must remain the returned error"
@@ -1125,14 +1132,21 @@ async fn round1_teardown_records_unconfirmed_refusal_even_when_swap_succeeds() {
         .expect("subscriptions");
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (_lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     assert!(
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort)
-            .await
-            .is_ok()
+        reattach_account_paced(
+            &ctx,
+            reopen,
+            activity,
+            next,
+            &mut pacing,
+            RecreateFault::Abort
+        )
+        .await
+        .is_ok()
     );
     assert_eq!(
         crate::throttle::throttle_wait(
@@ -1236,12 +1250,13 @@ async fn round2_unwind_records_every_refusal_and_preserves_original_error() {
     );
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (_lock, activity, replacement) = open_replacement(&ctx)
+    let (reopen, activity, replacement) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     let result = reattach_account_paced(
         &ctx,
+        reopen,
         activity,
         replacement,
         &mut pacing,
@@ -1280,12 +1295,13 @@ async fn round2_aborted_replacement_close_records_hold_without_replacing_error()
     .await;
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (_lock, activity, replacement) = open_replacement(&ctx)
+    let (reopen, activity, replacement) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     let result = reattach_account_paced(
         &ctx,
+        reopen,
         activity,
         replacement,
         &mut pacing,
@@ -1317,13 +1333,14 @@ async fn round2_old_account_close_records_hold_without_failing_committed_swap() 
     .await;
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (_lock, activity, replacement) = open_replacement(&ctx)
+    let (reopen, activity, replacement) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
     assert!(
         reattach_account_paced(
             &ctx,
+            reopen,
             activity,
             replacement,
             &mut pacing,
@@ -4197,14 +4214,20 @@ async fn a_stalled_old_handle_delete_bounds_the_pass_and_keeps_desire() {
             .map(|record| record.state)
     };
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let started = tokio::time::Instant::now();
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(
         matches!(result, Err(Error::PushTeardownUnconfirmed { known: 2, .. })),
         "{result:?}"
@@ -4225,11 +4248,18 @@ async fn a_stalled_old_handle_delete_bounds_the_pass_and_keeps_desire() {
             .all(RegisteredSubscription::desired)
     );
 
-    let (_lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(result.is_ok(), "{result:?}");
     let order: Vec<String> = initial
         .push_log
@@ -4268,11 +4298,12 @@ async fn the_cutover_reports_only_a_cursor_it_established_or_carried() {
     assert!(incarnation(&fresh).is_none());
 
     for (watch, expected) in [(&fresh, None), (&kept, Some(before)), (&ghost, None)] {
-        let (_lock, activity, next) = open_replacement(&ctx)
+        let (reopen, activity, next) = open_replacement(&ctx)
             .await
             .unwrap_or_else(|_| panic!("open"));
         let reported = reattach_watching(
             &ctx,
+            reopen,
             activity,
             next,
             &mut RepairPacing::default(),
@@ -4351,14 +4382,20 @@ async fn an_unanswered_recreate_ask_bounds_the_reopen_and_is_settled_before_the_
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let started = tokio::time::Instant::now();
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(
         matches!(
             result,
@@ -4711,11 +4748,12 @@ async fn late_reopen_hold(previously_covered: bool) {
     assert!(fixture.slot.subscriptions.record(&[SCOPE], handle, covered));
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     reattach_account_paced(
         &ctx,
+        reopen,
         activity,
         next,
         &mut RepairPacing::default(),
@@ -4723,7 +4761,6 @@ async fn late_reopen_hold(previously_covered: bool) {
     )
     .await
     .expect("cutover with the unanswered ask");
-    drop(lock);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     gate.notify_one();
@@ -5009,13 +5046,19 @@ async fn a_refused_known_handle_is_retried_while_an_abandoned_ask_is_unanswered(
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(
         matches!(result, Err(Error::Account(_))),
         "the old handle's refusal aborts: {result:?}"
@@ -5112,13 +5155,19 @@ async fn a_late_delete_in_flight_is_not_starved_by_the_paced_retry() {
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
     // The retirement's first delete of the known handle was refused at once,
     // starting the pacing. Half a budget later the ask answers, so its late
@@ -5236,13 +5285,19 @@ async fn the_issuer_retry_waits_out_the_accounts_hold() {
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
     assert!(crate::throttle::account_throttle_wait(&ctx.throttles, &ctx.account_id).is_some());
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -5353,13 +5408,19 @@ async fn the_issuer_retry_waits_out_a_refusals_hold() {
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
     let refused_at = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -5421,13 +5482,19 @@ async fn the_close_waits_for_the_held_retry_when_the_ask_answers_first() {
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
 
-    let (lock, activity, next) = open_replacement(&ctx)
+    let (reopen, activity, next) = open_replacement(&ctx)
         .await
         .unwrap_or_else(|_| panic!("open"));
     let mut pacing = RepairPacing::default();
-    let result =
-        reattach_account_paced(&ctx, activity, next, &mut pacing, RecreateFault::Abort).await;
-    drop(lock);
+    let result = reattach_account_paced(
+        &ctx,
+        reopen,
+        activity,
+        next,
+        &mut pacing,
+        RecreateFault::Abort,
+    )
+    .await;
     assert!(matches!(result, Err(Error::Account(_))), "{result:?}");
     tokio::time::sleep(Duration::from_secs(10)).await;
     retry_ask.notify_one();

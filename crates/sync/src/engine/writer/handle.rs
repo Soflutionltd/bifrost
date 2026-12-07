@@ -878,6 +878,13 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
+    pub(in crate::engine) fn weak_for_cutover(&self) -> WeakWriter {
+        WeakWriter {
+            tx: self.tx.downgrade(),
+            cutoff: None,
+        }
+    }
+
     /// A dropped reattach's abort. See [`Self::settle_on_drop`].
     pub(crate) fn abort_reattach_on_drop(
         &self,
@@ -1074,6 +1081,57 @@ pub(crate) struct WeakWriter {
 }
 
 impl WeakWriter {
+    pub(in crate::engine) async fn activate_after_cutover(
+        &self,
+        slot: &crate::engine::AccountSlot,
+    ) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            () = slot.shutdown.cancelled() => Err(Error::ShuttingDown),
+            result = tokio::time::timeout(
+                slot.reopen_step_wait,
+                self.cutover_request(slot, |done| WriterRequest::ActivateTopology { done }),
+            ) => result.map_err(|_| writer_stall_error())??,
+        }
+    }
+
+    pub(in crate::engine) async fn reset_after_cutover(
+        &self,
+        slot: &crate::engine::AccountSlot,
+        scope: CursorScope,
+        kind: ScopeReset,
+    ) -> Result<Result<(), Error>, Error> {
+        self.cutover_request(slot, |done| WriterRequest::ResetScope { scope, kind, done })
+            .await
+    }
+
+    async fn cutover_request(
+        &self,
+        slot: &crate::engine::AccountSlot,
+        make: impl FnOnce(oneshot::Sender<Result<(), Error>>) -> WriterRequest,
+    ) -> Result<Result<(), Error>, Error> {
+        let (done, recv) = oneshot::channel();
+        {
+            let tx = self.tx.upgrade().ok_or(Error::ShuttingDown)?;
+            let permit = tokio::select! {
+                biased;
+                () = slot.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                permit = tx.reserve() => permit.map_err(|_| Error::ShuttingDown)?,
+            };
+            // Detach seals under this same lock. Only requests already sent
+            // at the seal join the drain, and none holds a sender for its reply.
+            let sealed = slot
+                .cutover_sealed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *sealed {
+                return Err(Error::ShuttingDown);
+            }
+            permit.send(make(done));
+        }
+        recv.await.map_err(|_| Error::ShuttingDown)
+    }
+
     pub(crate) async fn persist_backfill(
         &self,
         permit: super::BackfillPermit,
