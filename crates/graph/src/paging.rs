@@ -32,10 +32,11 @@ use crate::origin::AdmittedUrl;
 
 use bifrost_types::{AccountOperation, PageCursor};
 
-/// One versioned, surface-tagged boundary for every caller-owned Graph walk.
-/// A saved cursor from another surface must reload that walk, never fetch an
-/// unrelated collection with the account bearer. Inner positions remain owned
-/// by their walkers (including public-folder and Search API positions).
+/// One versioned, surface-tagged, owner-bound boundary for every caller-owned
+/// Graph walk. A saved cursor from another surface must reload that walk,
+/// never fetch an unrelated collection with the account bearer. Inner
+/// positions remain owned by their walkers (including public-folder and
+/// Search API positions).
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "surface", content = "position", rename_all = "snake_case")]
 enum GraphPageCursor {
@@ -54,8 +55,17 @@ enum GraphPageCursor {
 #[serde(deny_unknown_fields)]
 struct CursorEnvelope {
     version: u8,
+    /// The account the walk ran as (`GraphAccount::page_owner`, or its
+    /// per-handle public-folder variant). A `/me` link continued under another
+    /// account's bearer walks that account's mailbox, and a position inside
+    /// one user's result set skips rows in another's, so a cursor carried to
+    /// another account restarts paging. Version 2 added it.
+    owner: String,
     cursor: GraphPageCursor,
 }
+
+/// The envelope version this crate mints and accepts.
+const CURSOR_VERSION: u8 = 2;
 
 impl GraphPageCursor {
     fn operation(&self) -> AccountOperation {
@@ -87,7 +97,11 @@ impl GraphPageCursor {
     }
 }
 
-pub(crate) fn encode_cursor<T: Serialize>(operation: AccountOperation, position: &T) -> PageCursor {
+pub(crate) fn encode_cursor<T: Serialize>(
+    owner: &str,
+    operation: AccountOperation,
+    position: &T,
+) -> PageCursor {
     let position = serde_json::to_value(position).expect("Graph page position is serializable");
     let cursor = match operation {
         AccountOperation::ContactsList => GraphPageCursor::ContactsList(position),
@@ -101,19 +115,27 @@ pub(crate) fn encode_cursor<T: Serialize>(operation: AccountOperation, position:
         AccountOperation::SearchMessages => GraphPageCursor::SearchMessages(position),
         _ => unreachable!("only page operations encode Graph page cursors"),
     };
-    serde_json::to_vec(&CursorEnvelope { version: 1, cursor })
-        .expect("Graph page cursor is serializable")
-        .into()
+    serde_json::to_vec(&CursorEnvelope {
+        version: CURSOR_VERSION,
+        owner: owner.to_string(),
+        cursor,
+    })
+    .expect("Graph page cursor is serializable")
+    .into()
 }
 
 pub(crate) fn decode_cursor<T: serde::de::DeserializeOwned>(
     cursor: &[u8],
+    owner: &str,
     operation: AccountOperation,
 ) -> Result<T, String> {
     let envelope: CursorEnvelope = serde_json::from_slice(cursor)
         .map_err(|_| "malformed or retired Graph page cursor".to_string())?;
-    if envelope.version != 1 || envelope.cursor.operation() != operation {
+    if envelope.version != CURSOR_VERSION || envelope.cursor.operation() != operation {
         return Err("Graph page cursor version or surface mismatch".to_string());
+    }
+    if envelope.owner != owner {
+        return Err("Graph page cursor was minted by another account".to_string());
     }
     serde_json::from_value(envelope.cursor.into_position())
         .map_err(|_| "malformed Graph page position".to_string())
@@ -201,12 +223,13 @@ fn admit_cursor_url(client: &GraphClient, url: &str) -> Result<AdmittedUrl, Stri
 
 pub(crate) fn decode_paged_cursor(
     client: &GraphClient,
+    owner: &str,
     cursor: Option<PageCursor>,
     operation: AccountOperation,
 ) -> Result<Option<(AdmittedUrl, usize)>, String> {
     cursor
         .map(|cursor| {
-            let PagedCursor { url, skip } = decode_cursor(&cursor, operation)?;
+            let PagedCursor { url, skip } = decode_cursor(&cursor, owner, operation)?;
             Ok((admit_cursor_url(client, &url)?, skip))
         })
         .transpose()
@@ -214,23 +237,26 @@ pub(crate) fn decode_paged_cursor(
 
 pub(crate) fn decode_directory_cursor(
     client: &GraphClient,
+    owner: &str,
     cursor: Option<PageCursor>,
 ) -> Result<Option<(AdmittedUrl, usize, crate::account::DirectoryMode)>, String> {
     cursor
         .map(|cursor| {
             let DirectoryCursor { url, skip, mode } =
-                decode_cursor(&cursor, AccountOperation::DirectorySearch)?;
+                decode_cursor(&cursor, owner, AccountOperation::DirectorySearch)?;
             Ok((admit_cursor_url(client, &url)?, skip, mode))
         })
         .transpose()
 }
 
 pub(crate) fn encode_directory_cursor(
+    owner: &str,
     url: &AdmittedUrl,
     skip: usize,
     mode: crate::account::DirectoryMode,
 ) -> PageCursor {
     encode_cursor(
+        owner,
         AccountOperation::DirectorySearch,
         &DirectoryCursor {
             url: url.as_str().to_string(),
@@ -242,12 +268,13 @@ pub(crate) fn encode_directory_cursor(
 
 pub(crate) fn decode_link_cursor(
     client: &GraphClient,
+    owner: &str,
     cursor: Option<PageCursor>,
     operation: AccountOperation,
 ) -> Result<Option<AdmittedUrl>, String> {
     cursor
         .map(|cursor| {
-            let text: String = decode_cursor(&cursor, operation)?;
+            let text: String = decode_cursor(&cursor, owner, operation)?;
             if reqwest::Url::parse(&text).is_err() {
                 return Err("page cursor is not an absolute URL".to_string());
             }
@@ -269,11 +296,13 @@ struct BoundLinkCursor<B> {
 }
 
 pub(crate) fn encode_bound_link_cursor<B: Serialize>(
+    owner: &str,
     operation: AccountOperation,
     url: &AdmittedUrl,
     walk: &B,
 ) -> PageCursor {
     encode_cursor(
+        owner,
         operation,
         &BoundLinkCursor {
             url: url.as_str().to_string(),
@@ -287,6 +316,7 @@ pub(crate) fn encode_bound_link_cursor<B: Serialize>(
 /// bearer is used, as every link cursor is.
 pub(crate) fn decode_bound_link_cursor<B: serde::de::DeserializeOwned + PartialEq>(
     client: &GraphClient,
+    owner: &str,
     cursor: Option<PageCursor>,
     operation: AccountOperation,
     walk: &B,
@@ -294,7 +324,7 @@ pub(crate) fn decode_bound_link_cursor<B: serde::de::DeserializeOwned + PartialE
     cursor
         .map(|cursor| {
             let BoundLinkCursor { url, walk: minted }: BoundLinkCursor<B> =
-                decode_cursor(&cursor, operation)?;
+                decode_cursor(&cursor, owner, operation)?;
             if &minted != walk {
                 return Err("page cursor was minted by a walk with other criteria".to_string());
             }
@@ -307,11 +337,13 @@ pub(crate) fn decode_bound_link_cursor<B: serde::de::DeserializeOwned + PartialE
 }
 
 pub(crate) fn encode_paged_cursor(
+    owner: &str,
     url: &AdmittedUrl,
     skip: usize,
     operation: AccountOperation,
 ) -> PageCursor {
     encode_cursor(
+        owner,
         operation,
         &PagedCursor {
             url: url.as_str().to_string(),
@@ -331,6 +363,9 @@ mod tests {
     use crate::origin::{AdmittedUrl, Base};
     use bifrost_types::AccountOperation;
 
+    /// The owner every codec test mints and reads under.
+    const O: &str = "owner-a";
+
     fn url(link: &str) -> AdmittedUrl {
         Base::parse("https://graph.test")
             .admit(link)
@@ -343,9 +378,9 @@ mod tests {
         let link = client
             .admit_target("https://graph.microsoft.com/v1.0/users?page=4")
             .expect("same origin");
-        let encoded = encode_paged_cursor(&link, 17, AccountOperation::ContactSearch);
+        let encoded = encode_paged_cursor(O, &link, 17, AccountOperation::ContactSearch);
         let (url, skip) =
-            decode_paged_cursor(&client, Some(encoded), AccountOperation::ContactSearch)
+            decode_paged_cursor(&client, O, Some(encoded), AccountOperation::ContactSearch)
                 .expect("valid cursor")
                 .expect("present cursor");
         assert_eq!(url, link);
@@ -357,15 +392,17 @@ mod tests {
     fn a_path_paged_cursor_resumes_on_the_api_base() {
         let client = GraphClient::new("token");
         let cursor = encode_cursor(
+            O,
             AccountOperation::EventSearch,
             &PagedCursor {
                 url: "/me/events?$top=5".into(),
                 skip: 2,
             },
         );
-        let (url, skip) = decode_paged_cursor(&client, Some(cursor), AccountOperation::EventSearch)
-            .expect("valid cursor")
-            .expect("present cursor");
+        let (url, skip) =
+            decode_paged_cursor(&client, O, Some(cursor), AccountOperation::EventSearch)
+                .expect("valid cursor")
+                .expect("present cursor");
         assert_eq!(
             url.as_str(),
             "https://graph.microsoft.com/v1.0/me/events?$top=5"
@@ -390,26 +427,32 @@ mod tests {
                 url: text.into_owned(),
                 skip: 0,
             });
-            let link = encode_cursor(AccountOperation::ContactsList, &position.url);
+            let link = encode_cursor(O, AccountOperation::ContactsList, &position.url);
             assert!(
-                decode_link_cursor(&client, Some(link), AccountOperation::ContactsList).is_err()
+                decode_link_cursor(&client, O, Some(link), AccountOperation::ContactsList).is_err()
             );
-            let encoded = encode_cursor(AccountOperation::ContactSearch, &position);
+            let encoded = encode_cursor(O, AccountOperation::ContactSearch, &position);
             assert!(
-                decode_paged_cursor(&client, Some(encoded), AccountOperation::ContactSearch)
+                decode_paged_cursor(&client, O, Some(encoded), AccountOperation::ContactSearch)
                     .is_err()
             );
             assert!(
                 decode_paged_cursor(
                     &client,
+                    O,
                     Some(cursor.clone().into()),
                     AccountOperation::ContactSearch
                 )
                 .is_err()
             );
             assert!(
-                decode_link_cursor(&client, Some(cursor.into()), AccountOperation::ContactsList)
-                    .is_err()
+                decode_link_cursor(
+                    &client,
+                    O,
+                    Some(cursor.into()),
+                    AccountOperation::ContactsList
+                )
+                .is_err()
             );
         }
     }
@@ -428,14 +471,20 @@ mod tests {
             assert!(
                 decode_paged_cursor(
                     &client,
+                    O,
                     Some(cursor.clone().into()),
                     AccountOperation::ContactSearch
                 )
                 .is_err()
             );
             assert!(
-                decode_link_cursor(&client, Some(cursor.into()), AccountOperation::ContactsList)
-                    .is_err()
+                decode_link_cursor(
+                    &client,
+                    O,
+                    Some(cursor.into()),
+                    AccountOperation::ContactsList
+                )
+                .is_err()
             );
         }
     }
@@ -454,20 +503,25 @@ mod tests {
             AccountOperation::SearchMessages,
         ];
         for minted in operations {
-            let cursor = encode_cursor(minted, &"opaque");
-            assert_eq!(decode_cursor::<String>(&cursor, minted).unwrap(), "opaque");
+            let cursor = encode_cursor(O, minted, &"opaque");
+            assert_eq!(
+                decode_cursor::<String>(&cursor, O, minted).unwrap(),
+                "opaque"
+            );
             for used in operations.into_iter().filter(|used| *used != minted) {
                 assert!(
-                    decode_cursor::<String>(&cursor, used).is_err(),
+                    decode_cursor::<String>(&cursor, O, used).is_err(),
                     "{minted:?} used on {used:?}"
                 );
             }
             let mut value: serde_json::Value = serde_json::from_slice(&cursor).unwrap();
-            value["version"] = 2.into();
-            assert!(decode_cursor::<String>(&serde_json::to_vec(&value).unwrap(), minted).is_err());
+            value["version"] = 3.into();
+            assert!(
+                decode_cursor::<String>(&serde_json::to_vec(&value).unwrap(), O, minted).is_err()
+            );
         }
         let legacy = br#"{"url":"https://graph.microsoft.com/v1.0/users","skip":0}"#;
-        assert!(decode_cursor::<PagedCursor>(legacy, AccountOperation::ContactSearch).is_err());
+        assert!(decode_cursor::<PagedCursor>(legacy, O, AccountOperation::ContactSearch).is_err());
     }
 
     /// A bound link continues only the walk it was minted for; another walk,
@@ -479,10 +533,12 @@ mod tests {
             .admit_target("https://graph.microsoft.com/v1.0/me/calendarView?$skip=10")
             .expect("same origin");
         let walk = ("cal".to_string(), "2026-01-01T00:00:00Z".to_string());
-        let cursor = super::encode_bound_link_cursor(AccountOperation::EventsInRange, &link, &walk);
+        let cursor =
+            super::encode_bound_link_cursor(O, AccountOperation::EventsInRange, &link, &walk);
         assert_eq!(
             super::decode_bound_link_cursor(
                 &client,
+                O,
                 Some(cursor.clone()),
                 AccountOperation::EventsInRange,
                 &walk
@@ -494,6 +550,7 @@ mod tests {
         assert!(
             super::decode_bound_link_cursor(
                 &client,
+                O,
                 Some(cursor),
                 AccountOperation::EventsInRange,
                 &other
@@ -501,12 +558,14 @@ mod tests {
             .is_err()
         );
         let unbound = encode_cursor(
+            O,
             AccountOperation::EventsInRange,
             &"https://graph.microsoft.com/v1.0/me/calendarView",
         );
         assert!(
             super::decode_bound_link_cursor(
                 &client,
+                O,
                 Some(unbound),
                 AccountOperation::EventsInRange,
                 &walk
@@ -514,15 +573,83 @@ mod tests {
             .is_err()
         );
         let foreign = encode_cursor(
+            O,
             AccountOperation::EventsInRange,
             &serde_json::json!({"url": "https://elsewhere.example/x", "walk": walk}),
         );
         assert!(
             super::decode_bound_link_cursor(
                 &client,
+                O,
                 Some(foreign),
                 AccountOperation::EventsInRange,
                 &walk
+            )
+            .is_err()
+        );
+    }
+
+    /// A cursor names the account it was minted under: the same bytes read
+    /// by another owner are refused on every codec before any URL is
+    /// admitted, so a `/me` link never runs under another account's bearer.
+    /// A version-1 cursor, which carried no owner, is retired.
+    #[test]
+    fn a_cursor_minted_by_another_account_is_refused() {
+        let client = GraphClient::new("token");
+        let link = client
+            .admit_target("https://graph.microsoft.com/v1.0/me/contacts?$skip=10")
+            .expect("same origin");
+        let linked = encode_cursor(O, AccountOperation::ContactsList, &link.as_str());
+        assert!(
+            decode_link_cursor(
+                &client,
+                O,
+                Some(linked.clone()),
+                AccountOperation::ContactsList
+            )
+            .is_ok()
+        );
+        let error = decode_link_cursor(
+            &client,
+            "owner-b",
+            Some(linked),
+            AccountOperation::ContactsList,
+        )
+        .expect_err("another account");
+        assert!(error.contains("another account"), "{error}");
+        let paged = encode_paged_cursor(O, &link, 3, AccountOperation::ContactSearch);
+        assert!(
+            decode_paged_cursor(
+                &client,
+                "owner-b",
+                Some(paged),
+                AccountOperation::ContactSearch
+            )
+            .is_err()
+        );
+        let walk = ("cal".to_string(), "2026-01-01T00:00:00Z".to_string());
+        let bound =
+            super::encode_bound_link_cursor(O, AccountOperation::EventsInRange, &link, &walk);
+        assert!(
+            super::decode_bound_link_cursor(
+                &client,
+                "owner-b",
+                Some(bound),
+                AccountOperation::EventsInRange,
+                &walk
+            )
+            .is_err()
+        );
+        let mut retired: serde_json::Value =
+            serde_json::from_slice(&encode_cursor(O, AccountOperation::ContactsList, &"x"))
+                .unwrap();
+        retired["version"] = 1.into();
+        retired.as_object_mut().unwrap().remove("owner");
+        assert!(
+            decode_cursor::<String>(
+                &serde_json::to_vec(&retired).unwrap(),
+                O,
+                AccountOperation::ContactsList
             )
             .is_err()
         );

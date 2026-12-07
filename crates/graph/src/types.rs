@@ -26,6 +26,9 @@ pub(crate) struct GraphMailFolder {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GraphProfile {
+    /// The directory object id of the user the profile path names: the
+    /// bearer's user for `/me`, the mailbox owner for `/users/{id}`.
+    pub(crate) id: String,
     pub(crate) display_name: Option<String>,
     pub(crate) mail: Option<String>,
     pub(crate) user_principal_name: Option<String>,

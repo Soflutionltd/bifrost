@@ -383,7 +383,13 @@ Supported contact primitives:
   sent), so a cursor from another book, another query or the other operation
   is refused with `AccountError::invalid_page_cursor`, the restart-paging
   signal, instead of continuing a different walk from a foreign href. The lane
-  and page size are not bound, so a mid-walk degrade keeps the cursor. The page is re-sorted by `native_id` after hydration,
+  and page size are not bound, so a mid-walk degrade keeps the cursor. Every
+  digest also binds the owning account, the absolute `current-user-principal`
+  URL discovery resolved at open (`CardDavAccount::page_owner`; codec tag
+  `dav-page-2:`), on the same reasoning and assumption as CalDAV's: two
+  principals can share a book URL and see different members, and the user
+  expects a cursor from another login to reload the list, not skip contacts.
+  The page is re-sorted by `native_id` after hydration,
   since a multiget answers in whatever order it likes. Multiget REPORTs enumerate
   hrefs in the body and use `Depth: 0`; `addressbook-query` uses `Depth: 1`.
   A hydrated vCard that

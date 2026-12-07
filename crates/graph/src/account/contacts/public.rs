@@ -122,10 +122,14 @@ async fn page(
     operation: AccountOperation,
 ) -> Result<Page<ContactCard>, AccountError> {
     let (offset, skip) = if let Some(cursor) = cursor {
-        let position: Position =
-            crate::paging::decode_cursor(&cursor, operation).map_err(|error| {
-                AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, error)
-            })?;
+        let position: Position = crate::paging::decode_cursor(
+            &cursor,
+            &account.public_page_owner,
+            operation,
+        )
+        .map_err(|error| {
+            AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, error)
+        })?;
         if position.public_contacts_v1 != folder || position.query.as_deref() != query {
             return Err(AccountError::invalid_page_cursor(
                 operation,
@@ -204,6 +208,7 @@ async fn page(
     }
     let next_cursor = resume.map(|(offset, skip)| {
         crate::paging::encode_cursor(
+            &account.public_page_owner,
             operation,
             &Position {
                 public_contacts_v1: folder.to_string(),

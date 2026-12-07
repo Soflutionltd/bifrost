@@ -55,6 +55,10 @@ const SYNC_TRUNCATION_ROUNDS: usize = 16;
 /// published method returns.
 const EVENT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
+/// The principal every test-built account runs as.
+#[cfg(test)]
+pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/test/";
+
 #[derive(Debug)]
 pub(crate) struct CalDavAccount {
     lifecycle: IdleLifecycle,
@@ -62,6 +66,10 @@ pub(crate) struct CalDavAccount {
     client: Arc<CalDavClient>,
     capabilities: AccountCapabilities,
     calendar_home: String,
+    /// The account every caller page cursor is bound to: the absolute
+    /// `current-user-principal` URL discovery resolved at open (see
+    /// `bifrost_dav_core::walk_criteria`).
+    pub(crate) page_owner: String,
     /// The collection a call that names no calendar routes to, and `None` when
     /// the home enumerated no collections.
     ///
@@ -96,6 +104,7 @@ impl CalDavAccount {
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
             calendar_home: home.to_string(),
+            page_owner: TEST_PAGE_OWNER.to_string(),
             default_calendar_url: None,
             calendar_urls: Vec::new(),
             rsvp_email: None,
@@ -115,6 +124,7 @@ impl CalDavAccount {
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
             calendar_home: default_calendar_url.to_string(),
+            page_owner: TEST_PAGE_OWNER.to_string(),
             default_calendar_url: Some(default_calendar_url.to_string()),
             calendar_urls: std::iter::once(default_calendar_url.to_string())
                 .chain(additional_calendar_urls.iter().cloned())
@@ -158,6 +168,7 @@ impl CalDavAccount {
         let event_rsvp =
             scheduling_available(rsvp_email.as_deref(), schedule_outbox_url.as_deref());
         let calendar_home = discovery.calendar_home;
+        let page_owner = discovery.principal;
         let additional_homes = discovery.additional_homes;
         let discovery = client
             .discover_calendars(&calendar_home, AccountOperation::DiscoverCursorScopes)
@@ -175,6 +186,7 @@ impl CalDavAccount {
             client: Arc::new(client),
             capabilities: caldav_capabilities(event_rsvp),
             calendar_home,
+            page_owner,
             default_calendar_url,
             calendar_urls,
             rsvp_email,
@@ -584,6 +596,7 @@ impl Account for CalDavAccount {
         range: EventRange,
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
         let client = Arc::clone(&self.client);
+        let page_owner = self.page_owner.clone();
         Box::pin(async move {
             let operation = AccountOperation::EventsInRange;
             let calendar_url = client.resolve_url(&range.calendar_id.0);
@@ -593,7 +606,7 @@ impl Account for CalDavAccount {
             range.start = crate::ical::resolve_bound(range.start);
             range.end = crate::ical::resolve_bound(range.end);
             let window = range_window(&range)?;
-            let (plan, criteria) = range_walk(&calendar_url, &window);
+            let (plan, criteria) = range_walk(&page_owner, &calendar_url, &window);
             let watermark =
                 Kernel::decode_page_cursor(range.page_cursor.clone(), &criteria, operation)?;
             // An omitted `limit` means `EVENT_PAGE_SIZE`; an explicit one is
@@ -951,6 +964,7 @@ impl Account for CalDavAccount {
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
+        let page_owner = self.page_owner.clone();
         Box::pin(async move {
             let calendar_url = Self::calendar_url(
                 &client,
@@ -958,8 +972,12 @@ impl Account for CalDavAccount {
                 request.calendar_id,
                 AccountOperation::EventSearch,
             )?;
-            let criteria =
-                search_criteria(&calendar_url, &request.query, request.include_cancelled);
+            let criteria = search_criteria(
+                &page_owner,
+                &calendar_url,
+                &request.query,
+                request.include_cancelled,
+            );
             let watermark = Kernel::decode_page_cursor(
                 request.page_cursor.clone(),
                 &criteria,
@@ -1632,8 +1650,9 @@ fn caldav_query_range(window: &bifrost_types::calendar::RangeWindow) -> Option<(
 /// than skipping the events that sort before its href in the new walk, which
 /// is what an Outlook user flipping weeks expects. The lane is not bound (a
 /// refused REPORT degrades to the listing under the same cursor), nor is the
-/// page size.
+/// page size. `owner` binds it to the principal the account runs as.
 fn range_walk(
+    owner: &str,
     calendar_url: &str,
     window: &bifrost_types::calendar::RangeWindow,
 ) -> (Option<(String, String, String)>, String) {
@@ -1647,6 +1666,7 @@ fn range_walk(
     });
     let (first_date, last_date) = window.dates();
     let criteria = bifrost_dav_core::walk_criteria(
+        owner,
         AccountOperation::EventsInRange,
         &[
             calendar_url,
@@ -1665,8 +1685,15 @@ fn range_walk(
 /// The digest an `event_search` page cursor is bound to: the calendar, the
 /// query as sent to the server's text-match, and the cancelled filter. Another
 /// of any of them restarts paging instead of continuing from a foreign href.
-fn search_criteria(calendar_url: &str, query: &str, include_cancelled: bool) -> String {
+/// `owner` binds it to the principal the account runs as.
+fn search_criteria(
+    owner: &str,
+    calendar_url: &str,
+    query: &str,
+    include_cancelled: bool,
+) -> String {
     bifrost_dav_core::walk_criteria(
+        owner,
         AccountOperation::EventSearch,
         &[
             calendar_url,
@@ -2266,7 +2293,10 @@ mod tests {
         range.start = crate::ical::resolve_bound(range.start);
         range.end = crate::ical::resolve_bound(range.end);
         let window = range_window(&range).expect("valid range");
-        encode_watermark_cursor(&range_walk(&range.calendar_id.0, &window).1, href)
+        encode_watermark_cursor(
+            &range_walk(TEST_PAGE_OWNER, &range.calendar_id.0, &window).1,
+            href,
+        )
     }
 
     /// The cursor `event_search` on the test calendar mints after `href`.
@@ -2276,7 +2306,12 @@ mod tests {
         href: &str,
     ) -> bifrost_types::PageCursor {
         encode_watermark_cursor(
-            &search_criteria("https://dav.example.test/cal/", query, include_cancelled),
+            &search_criteria(
+                TEST_PAGE_OWNER,
+                "https://dav.example.test/cal/",
+                query,
+                include_cancelled,
+            ),
             href,
         )
     }
@@ -2511,6 +2546,40 @@ mod tests {
             range_cursor(&large_range(Some(7), None), href),
             minted,
             "the page size is not part of the walk"
+        );
+    }
+
+    /// A cursor is a position inside the walk of the principal that minted
+    /// it: the same plan continued by an account running as another principal
+    /// restarts paging, refused before any request, since two principals can
+    /// share a collection URL and be shown different members.
+    #[tokio::test]
+    async fn a_range_cursor_from_another_principal_restarts_paging() {
+        let href = "https://dav.example.test/cal/e100.ics";
+        let minted = range_cursor(&large_range(None, None), href);
+        let script = dav_script(Vec::<DavResponse>::new());
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let mut account =
+            CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account.page_owner = "https://dav.example.test/principals/other/".to_string();
+        let error = account
+            .events_in_range(large_range(None, Some(minted)))
+            .await
+            .expect_err("a cursor from another principal restarts paging");
+        assert!(
+            error.chain().iter().any(|cause| matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )),
+            "{error:?}"
+        );
+        assert!(
+            transcripts(&script).is_empty(),
+            "refused before any request"
         );
     }
 
@@ -3739,7 +3808,7 @@ mod tests {
     #[test]
     fn the_event_page_cursor_round_trips_as_the_last_id_served() {
         let slice = href_page(&["a", "b", "c"], None, 2);
-        let criteria = search_criteria("https://dav.example.test/cal/", "", false);
+        let criteria = search_criteria(TEST_PAGE_OWNER, "https://dav.example.test/cal/", "", false);
         let cursor = encode_watermark_cursor(
             &criteria,
             &slice.next_watermark.expect("page one truncates"),

@@ -134,7 +134,7 @@ async fn contact_page(
     };
     let page: ODataCollection<GraphContact> =
         get_page(&account, Resource::Outlook, &url, operation).await?;
-    let next_cursor = link_cursor(admit_next(&account, &page, operation)?, operation);
+    let next_cursor = link_cursor(&account, admit_next(&account, &page, operation)?, operation);
     Ok(Page {
         truncated: false,
         items: page.value.into_iter().map(contact_from_graph).collect(),
@@ -1083,12 +1083,20 @@ pub(crate) async fn search(
                     let consumed = index + 1;
                     next_cursor = if consumed < page_len {
                         Some(crate::paging::encode_paged_cursor(
-                            &url, consumed, operation,
+                            &account.page_owner,
+                            &url,
+                            consumed,
+                            operation,
                         ))
                     } else {
-                        next_link
-                            .as_ref()
-                            .map(|next| crate::paging::encode_paged_cursor(next, 0, operation))
+                        next_link.as_ref().map(|next| {
+                            crate::paging::encode_paged_cursor(
+                                &account.page_owner,
+                                next,
+                                0,
+                                operation,
+                            )
+                        })
                     };
                     return Ok(Page {
                         truncated: false,
@@ -1142,26 +1150,29 @@ pub(crate) async fn directory_search(
     let operation = AccountOperation::DirectorySearch;
     let resumed = page_cursor.is_some();
     let top = top_for_limit(limit, 999);
-    let (mut url, mut skip, mut mode) =
-        match crate::paging::decode_directory_cursor(account.mailboxes.primary(), page_cursor)
-            .map_err(|detail| {
-                AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
-            })? {
-            Some(position) => position,
-            None => {
-                let mode = if query.trim().is_empty() {
-                    DirectoryMode::Filter
-                } else {
-                    DirectoryMode::Search
-                };
-                let first = account
-                    .mailboxes
-                    .primary()
-                    .api_url(&directory_search_path(&query, top, mode))
-                    .map_err(|error| into_error(error, operation))?;
-                (first, 0, mode)
-            }
-        };
+    let (mut url, mut skip, mut mode) = match crate::paging::decode_directory_cursor(
+        account.mailboxes.primary(),
+        &account.page_owner,
+        page_cursor,
+    )
+    .map_err(|detail| {
+        AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
+    })? {
+        Some(position) => position,
+        None => {
+            let mode = if query.trim().is_empty() {
+                DirectoryMode::Filter
+            } else {
+                DirectoryMode::Search
+            };
+            let first = account
+                .mailboxes
+                .primary()
+                .api_url(&directory_search_path(&query, top, mode))
+                .map_err(|error| into_error(error, operation))?;
+            (first, 0, mode)
+        }
+    };
     let mut initial = !resumed;
     let mut items = Vec::new();
     let mut walk = crate::paging::PageWalk::new("directory search");
@@ -1213,11 +1224,21 @@ pub(crate) async fn directory_search(
                 if items.len() == limit_cap {
                     let consumed = index + 1;
                     next_cursor = if consumed < page_len {
-                        Some(crate::paging::encode_directory_cursor(&url, consumed, mode))
+                        Some(crate::paging::encode_directory_cursor(
+                            &account.page_owner,
+                            &url,
+                            consumed,
+                            mode,
+                        ))
                     } else {
-                        next_link
-                            .as_ref()
-                            .map(|next| crate::paging::encode_directory_cursor(next, 0, mode))
+                        next_link.as_ref().map(|next| {
+                            crate::paging::encode_directory_cursor(
+                                &account.page_owner,
+                                next,
+                                0,
+                                mode,
+                            )
+                        })
                     };
                     return Ok(Page {
                         truncated: false,
@@ -1540,10 +1561,11 @@ pub(crate) fn admit_next<T>(
 
 /// A list surface's `next_cursor`: its tagged, admitted link.
 pub(crate) fn link_cursor(
+    account: &GraphAccount,
     next: Option<AdmittedUrl>,
     operation: AccountOperation,
 ) -> Option<bifrost_types::PageCursor> {
-    next.map(|next| crate::paging::encode_cursor(operation, &next.as_str()))
+    next.map(|next| crate::paging::encode_cursor(&account.page_owner, operation, &next.as_str()))
 }
 
 /// Decode a caller's tagged link cursor; a refusal is the caller's malformed
@@ -1553,11 +1575,15 @@ pub(crate) fn decode_link_cursor(
     page_cursor: Option<bifrost_types::PageCursor>,
     operation: AccountOperation,
 ) -> Result<Option<AdmittedUrl>, AccountError> {
-    crate::paging::decode_link_cursor(account.mailboxes.primary(), page_cursor, operation).map_err(
-        |detail| {
-            AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
-        },
+    crate::paging::decode_link_cursor(
+        account.mailboxes.primary(),
+        &account.page_owner,
+        page_cursor,
+        operation,
     )
+    .map_err(|detail| {
+        AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
+    })
 }
 
 fn decode_paged_cursor(
@@ -1565,11 +1591,15 @@ fn decode_paged_cursor(
     page_cursor: Option<bifrost_types::PageCursor>,
     operation: AccountOperation,
 ) -> Result<Option<(AdmittedUrl, usize)>, AccountError> {
-    crate::paging::decode_paged_cursor(account.mailboxes.primary(), page_cursor, operation).map_err(
-        |detail| {
-            AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
-        },
+    crate::paging::decode_paged_cursor(
+        account.mailboxes.primary(),
+        &account.page_owner,
+        page_cursor,
+        operation,
     )
+    .map_err(|detail| {
+        AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
+    })
 }
 
 fn contacts_url(account: &GraphAccount, address_book: Option<&AddressBookId>, top: u32) -> String {
@@ -3834,6 +3864,68 @@ mod tests {
             )
             .await
             .expect_err("events in range"),
+        ];
+        for error in errors {
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::Request(
+                        bifrost_types::RequestErrorKind::Malformed
+                    )
+                ),
+                "{:?}",
+                error.kind()
+            );
+        }
+        assert_eq!(client.wire_attempts(), 0, "nothing may be sent");
+    }
+
+    /// A well-formed same-origin `/me` cursor minted by another account is
+    /// refused before any request on every surface: continued as is, it
+    /// would walk this account's mailbox from the other account's position.
+    #[tokio::test]
+    async fn a_page_cursor_minted_by_another_account_is_refused_before_any_request() {
+        let (client, mut account) = test_account();
+        client.script_rest([]);
+        let other = "another-account";
+        let link = client
+            .admit_target("https://graph.microsoft.com/v1.0/me/contacts?$skiptoken=x")
+            .expect("same origin");
+        let listed =
+            crate::paging::encode_cursor(other, AccountOperation::ContactsList, &link.as_str());
+        let paged =
+            crate::paging::encode_paged_cursor(other, &link, 1, AccountOperation::ContactSearch);
+        let directory = crate::paging::encode_directory_cursor(
+            other,
+            &link,
+            1,
+            crate::account::DirectoryMode::Search,
+        );
+        let groups = crate::paging::encode_cursor(
+            other,
+            AccountOperation::DirectoryGroupsList,
+            &link.as_str(),
+        );
+        account.page_owner = "this-account".to_string();
+        let errors = [
+            list(account.clone(), None, Some(listed))
+                .await
+                .expect_err("contacts list"),
+            search(
+                account.clone(),
+                ContactSearchRequest {
+                    page_cursor: Some(paged),
+                    ..ContactSearchRequest::new("ada")
+                },
+            )
+            .await
+            .expect_err("contact search"),
+            directory_search(account.clone(), "ada".to_string(), None, Some(directory))
+                .await
+                .expect_err("directory search"),
+            super::super::groups::directory_groups_list(account, Some(groups))
+                .await
+                .expect_err("groups list"),
         ];
         for error in errors {
             assert!(

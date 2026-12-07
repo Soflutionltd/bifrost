@@ -658,8 +658,11 @@ async fn opening_a_derived_factory_preserves_primary_identity() {
     primary.script_rest([
         ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
-            serde_json::json!({"mail": "b@contoso.com"}),
+            serde_json::json!({"id": "b-id", "mail": "b@contoso.com"}),
         ),
+        // The bearer subject page cursors bind: the profile above names the
+        // shared mailbox, not who authenticates.
+        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"id": "a-id"})),
         ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []})),
     ]);
     let shared = primary
@@ -671,6 +674,17 @@ async fn opening_a_derived_factory_preserves_primary_identity() {
         .open(AccountId("primary".into()))
         .await
         .expect("open shared factory");
+    let requests = primary.take_rest_requests();
+    assert!(
+        requests[0].url.contains("/users/") && requests[0].url.contains("?$select=id,"),
+        "{}",
+        requests[0].url
+    );
+    assert!(
+        requests[1].url.ends_with("/me?$select=id"),
+        "{}",
+        requests[1].url
+    );
     let net = primary.attached_net().expect("net");
     assert_eq!(primary.mailbox_budget(), budget);
     assert_eq!(alias.concurrency_key(&net), primary.concurrency_key(&net));
@@ -1056,7 +1070,7 @@ async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response(
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
         reqwest::StatusCode::OK,
-        serde_json::json!({"displayName":"Ada"}),
+        serde_json::json!({"id":"ada-id","displayName":"Ada"}),
     )]);
 
     let profile = client.get_profile().await.expect("scripted profile");
@@ -1067,7 +1081,7 @@ async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response(
     assert!(
         requests[0]
             .url
-            .ends_with("/me?$select=displayName,mail,userPrincipalName")
+            .ends_with("/me?$select=id,displayName,mail,userPrincipalName")
     );
     assert_eq!(requests[0].if_match, None);
     assert_eq!(requests[0].prefer, None);

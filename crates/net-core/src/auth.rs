@@ -112,6 +112,13 @@ impl TokenSnapshot {
 /// HTTP-specific request model - which changes a published consumer-implemented
 /// contract. `reference/net.md` states the exclusion; do not re-file it as
 /// missing coverage.
+///
+/// A source serves ONE principal for its lifetime: a refresh or a `set` may
+/// replace the token, never the user it authenticates. Switching user is a
+/// new source and a reopen of the account. Account crates read the
+/// authenticated identity once at open and bind caller page cursors to it,
+/// so a source that changed principal under an open handle would let one
+/// user's saved position be continued as another's.
 pub trait TokenSource: Send + Sync + 'static {
     /// Whether this source owns its token-cache semantics and must be kept as
     /// the shared source of truth. Attachments preserve coordinating sources;

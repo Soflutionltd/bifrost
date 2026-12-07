@@ -502,14 +502,16 @@ fn read_u32(input: &mut &[u8], label: &str) -> Result<usize, SnapshotDecodeError
     Ok(value as usize)
 }
 
-/// The version tag every DAV page cursor starts with.
-const WATERMARK_CURSOR_V1: &str = "dav-page-1:";
+/// The version tag every DAV page cursor starts with. Version 2 added the
+/// owning principal to the walk digest; a version-1 cursor is refused as
+/// retired.
+const WATERMARK_CURSOR_V2: &str = "dav-page-2:";
 
 /// Hex length of the SHA-256 walk digest inside a page cursor.
 const CRITERIA_HEX_LEN: usize = 64;
 
-/// The digest a page cursor is bound to: SHA-256, hex, over the operation and
-/// every input that selects the walk (the collection, the window and viewer
+/// The digest a page cursor is bound to: SHA-256, hex, over the owning
+/// principal, the operation and every input that selects the walk (the collection, the window and viewer
 /// zone a range is planned on, the query a search sends), each length-prefixed
 /// so two part lists can never spell the same bytes.
 ///
@@ -522,12 +524,26 @@ const CRITERIA_HEX_LEN: usize = 64;
 /// the lane (server REPORT or listing degrade) are deliberately NOT part of
 /// it: both lanes order the same hrefs, so one cursor stays valid across a
 /// mid-walk degrade. Hashing keeps raw search text out of caller-held bytes.
+///
+/// `owner` is the account the walk runs as: the absolute
+/// `current-user-principal` URL discovery resolved at open. Two principals
+/// can share an absolute collection URL and be shown different members, so a
+/// cursor carried to another account would continue a walk over a candidate
+/// set it was never a position in and skip hrefs. A user whose saved page
+/// belongs to another login expects the list to reload, not to lose rows.
+/// The principal, not the engine `AccountId`, is the identity: what a
+/// position means is decided by who the server authenticates, so a label
+/// reused for a different login must refuse and two labels on one login may
+/// share. A principal that changes across reopen restarts paging.
 #[must_use]
-pub fn walk_criteria(operation: AccountOperation, parts: &[&str]) -> String {
+pub fn walk_criteria(owner: &str, operation: AccountOperation, parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     let operation = format!("{operation:?}");
-    for part in std::iter::once(operation.as_str()).chain(parts.iter().copied()) {
+    for part in [owner, operation.as_str()]
+        .into_iter()
+        .chain(parts.iter().copied())
+    {
         hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
         hasher.update(part.as_bytes());
     }
@@ -574,7 +590,7 @@ pub fn decode_watermark_cursor(
     };
     let value = String::from_utf8(cursor.into_bytes()).map_err(|_| refuse("is not UTF-8"))?;
     let body = value
-        .strip_prefix(WATERMARK_CURSOR_V1)
+        .strip_prefix(WATERMARK_CURSOR_V2)
         .ok_or_else(|| refuse("is malformed or retired"))?;
     let (digest, watermark) = body
         .split_at_checked(CRITERIA_HEX_LEN)
@@ -592,7 +608,7 @@ pub fn decode_watermark_cursor(
 /// Mint the cursor bytes for a watermark, bound to the walk `criteria`.
 #[must_use]
 pub fn encode_watermark_cursor(criteria: &str, watermark: &str) -> bifrost_types::PageCursor {
-    format!("{WATERMARK_CURSOR_V1}{criteria}:{watermark}")
+    format!("{WATERMARK_CURSOR_V2}{criteria}:{watermark}")
         .into_bytes()
         .into()
 }
@@ -859,9 +875,12 @@ mod tests {
         names.iter().map(|name| (*name).to_string()).collect()
     }
 
+    /// The owning principal every codec test mints under.
+    const P: &str = "https://dav.test/principals/alice/";
+
     #[test]
     fn a_watermark_cursor_round_trips_through_its_codec() {
-        let criteria = walk_criteria(AccountOperation::EventsInRange, &["/c/"]);
+        let criteria = walk_criteria(P, AccountOperation::EventsInRange, &["/c/"]);
         let bytes = encode_watermark_cursor(&criteria, "/c/two.ics");
         assert_eq!(
             decode_watermark_cursor(
@@ -915,18 +934,24 @@ mod tests {
         })
     }
 
-    /// A cursor is a position inside one walk: another collection, another
-    /// query, the same parts under another operation, or the same parts split
-    /// differently are all other walks and get the restart-paging signal.
+    /// A cursor is a position inside one walk: another principal, another
+    /// collection, another query, the same parts under another operation, or
+    /// the same parts split differently are all other walks and get the
+    /// restart-paging signal.
     #[test]
     fn a_watermark_cursor_minted_under_other_criteria_is_refused() {
-        let minted = walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-01"]);
+        let minted = walk_criteria(P, AccountOperation::EventsInRange, &["/c/", "2026-01-01"]);
         let cursor = encode_watermark_cursor(&minted, "/c/two.ics");
         for other in [
-            walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-02"]),
-            walk_criteria(AccountOperation::EventsInRange, &["/d/", "2026-01-01"]),
-            walk_criteria(AccountOperation::EventSearch, &["/c/", "2026-01-01"]),
-            walk_criteria(AccountOperation::EventsInRange, &["/c/2026-01-01"]),
+            walk_criteria(
+                "https://dav.test/principals/bob/",
+                AccountOperation::EventsInRange,
+                &["/c/", "2026-01-01"],
+            ),
+            walk_criteria(P, AccountOperation::EventsInRange, &["/c/", "2026-01-02"]),
+            walk_criteria(P, AccountOperation::EventsInRange, &["/d/", "2026-01-01"]),
+            walk_criteria(P, AccountOperation::EventSearch, &["/c/", "2026-01-01"]),
+            walk_criteria(P, AccountOperation::EventsInRange, &["/c/2026-01-01"]),
         ] {
             assert_ne!(other, minted);
             let error = decode_watermark_cursor(
@@ -939,7 +964,7 @@ mod tests {
             assert!(is_page_cursor_refusal(&error), "{error:?}");
         }
         assert_eq!(
-            walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-01"]),
+            walk_criteria(P, AccountOperation::EventsInRange, &["/c/", "2026-01-01"]),
             minted,
             "the digest is deterministic"
         );

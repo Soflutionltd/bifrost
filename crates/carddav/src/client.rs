@@ -25,6 +25,8 @@ use crate::parse::{
 
 #[derive(Debug)]
 pub(crate) struct AddressBookDiscovery {
+    /// The absolute `current-user-principal` URL the account runs as.
+    pub(crate) principal: String,
     pub(crate) home: String,
     pub(crate) additional_homes: Vec<String>,
     pub(crate) gateways: Vec<String>,
@@ -260,6 +262,7 @@ impl CardDavClient {
         .collect::<Vec<_>>();
         dedup_directory_urls(&mut gateways);
         Ok(AddressBookDiscovery {
+            principal: self.resolve_url(&principal),
             home,
             additional_homes,
             gateways,
@@ -1828,6 +1831,10 @@ mod tests {
         assert!(
             account.addressbook_urls.is_empty(),
             "an empty addressbook home advertises no collections"
+        );
+        assert_eq!(
+            account.page_owner, "https://dav.example.test/principals/ada/",
+            "page cursors bind the resolved discovered principal"
         );
     }
 

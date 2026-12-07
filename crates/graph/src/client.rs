@@ -468,11 +468,6 @@ impl GraphClient {
             .clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn api_base(&self) -> &str {
-        self.inner.cloud.graph.as_str()
-    }
-
     /// Origin for the Autodiscover + EWS surfaces.
     #[cfg(test)]
     pub(crate) fn outlook_base(&self) -> &str {
@@ -613,6 +608,11 @@ impl GraphClient {
             .expect("static token source is infallible")
             .as_str()
             .to_string()
+    }
+
+    /// The configured Graph API base, as admitted.
+    pub(crate) fn api_base(&self) -> &str {
+        self.inner.cloud.graph.as_str()
     }
 
     pub(crate) fn api_path_prefix(&self) -> String {
@@ -841,7 +841,6 @@ impl GraphClient {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_shared_mailbox(&self) -> bool {
         self.inner.mailbox_id.is_some()
     }
@@ -850,7 +849,6 @@ impl GraphClient {
         self.inner.mailbox_id.is_none()
     }
 
-    #[cfg(test)]
     pub(crate) fn mailbox_id(&self) -> Option<&str> {
         self.inner.mailbox_id.as_deref()
     }

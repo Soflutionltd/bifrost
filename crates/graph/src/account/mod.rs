@@ -113,6 +113,10 @@ impl PushConfig {
     }
 }
 
+/// The page owner every test-built account runs as.
+#[cfg(test)]
+pub(crate) const TEST_PAGE_OWNER: &str = "test-owner";
+
 #[derive(Clone)]
 pub(crate) struct GraphAccount {
     pub(crate) mailboxes: mailbox_router::MailboxRouter,
@@ -130,6 +134,21 @@ pub(crate) struct GraphAccount {
     /// The account's primary SMTP, captured at open from the Graph
     /// profile. Seeds the `GetUserSettings` Autodiscover lookups.
     pub(crate) user_email: Option<String>,
+    /// The account every caller page cursor is bound to (see
+    /// `crate::paging`): the Graph API base, the bearer's user object id, the
+    /// factory client's mailbox route and the object id that route resolved
+    /// to, all read at open. Not the engine `AccountId`: what a position means
+    /// is decided by who the server authenticates and whose mailbox the walk
+    /// reads, so a label reused for another login refuses while two labels
+    /// on one login share. A user whose saved page came from another account
+    /// expects the list to reload, never another mailbox's rows.
+    pub(crate) page_owner: String,
+    /// `page_owner` plus a random per-handle nonce, for Exchange public-folder
+    /// positions. EWS may authenticate with an independent Outlook token
+    /// source and a separately configured endpoint, neither of which has an
+    /// identity readable here, so those positions are valid only on the
+    /// handle that minted them and restart paging after a reopen.
+    pub(crate) public_page_owner: String,
     pub(crate) shared_namespace_authoritative: bool,
     /// The primary mailbox's recursive folder listing as it was read at
     /// `open`, handed to the first cursor-scope discovery instead of
@@ -205,7 +224,25 @@ impl GraphAccount {
         shared_mailboxes: &[String],
         public_folders: Option<PublicFolderScope>,
         user_email: Option<String>,
+        page_owner: String,
     ) -> Self {
+        static HANDLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut nonce = [0u8; 16];
+        // Without entropy an empty nonce would let public-folder positions
+        // cross handles, so it falls back to process id, clock and a
+        // process-wide handle counter, which no two handles share.
+        let nonce = match getrandom::fill(&mut nonce) {
+            Ok(()) => nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
+            Err(_) => format!(
+                "{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos()),
+                HANDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        };
+        let public_page_owner = format!("{page_owner}#{nonce}");
         let mailboxes = mailbox_router::MailboxRouter::new(client, shared_mailboxes);
         let has_shared_mailboxes = !mailboxes.shared().is_empty();
         Self {
@@ -222,6 +259,8 @@ impl GraphAccount {
             etag_index: Arc::default(),
             public_folders: public_folders::PublicFolders::new(public_folders),
             user_email,
+            page_owner,
+            public_page_owner,
             open_folder_seed: Arc::default(),
             shared_namespace_authoritative: true,
         }
@@ -241,7 +280,14 @@ impl GraphAccount {
 
     #[cfg(test)]
     pub(crate) fn new_for_tests(client: GraphClient, push_mode: PushMode) -> Self {
-        Self::new(client, test_push_config(push_mode), &[], None, None)
+        Self::new(
+            client,
+            test_push_config(push_mode),
+            &[],
+            None,
+            None,
+            TEST_PAGE_OWNER.into(),
+        )
     }
 
     #[cfg(test)]
@@ -256,6 +302,7 @@ impl GraphAccount {
             shared_mailboxes,
             None,
             None,
+            TEST_PAGE_OWNER.into(),
         )
     }
 
@@ -279,7 +326,14 @@ impl GraphAccount {
         push_mode: PushMode,
         shared_clients: HashMap<String, GraphClient>,
     ) -> Self {
-        let mut account = Self::new(client, test_push_config(push_mode), &[], None, None);
+        let mut account = Self::new(
+            client,
+            test_push_config(push_mode),
+            &[],
+            None,
+            None,
+            TEST_PAGE_OWNER.into(),
+        );
         account.mailboxes.set_shared_clients(shared_clients);
         account.refresh_shared_mailbox_capabilities();
         account
@@ -485,6 +539,14 @@ impl AccountFactory for GraphAccountFactory {
                     ),
                 )
             })?;
+            let page_owner = client.page_owner(&profile.id).await.map_err(|e| {
+                super::account::graph_error::into_account_error(
+                    e,
+                    super::account::graph_error::GraphErrorContext::graph(
+                        bifrost_types::AccountOperation::Discover,
+                    ),
+                )
+            })?;
             let user_email = profile.mail.or(profile.user_principal_name);
             // Names the primary mailbox in its throttle budget. Set before
             // the account (and its shared clients) is built, and on every
@@ -497,6 +559,7 @@ impl AccountFactory for GraphAccountFactory {
                 &shared_mailboxes,
                 public_folders,
                 user_email.clone(),
+                page_owner,
             );
             account.webhooks = push::WebhookRegistry::attached(webhook_store);
 
@@ -1565,7 +1628,14 @@ mod tests {
     #[test]
     fn default_factory_has_no_push_capability_or_lane() {
         let factory = GraphAccountFactory::new(GraphClient::new("token"));
-        let account = GraphAccount::new(factory.client, factory.push_config, &[], None, None);
+        let account = GraphAccount::new(
+            factory.client,
+            factory.push_config,
+            &[],
+            None,
+            None,
+            TEST_PAGE_OWNER.into(),
+        );
         assert_eq!(
             account.capabilities.push,
             bifrost_types::PushCapability::None

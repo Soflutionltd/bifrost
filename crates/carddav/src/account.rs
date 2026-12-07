@@ -63,6 +63,10 @@ use crate::vcard::{
 /// only as the default.
 const CONTACT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
+/// The principal every test-built account runs as.
+#[cfg(test)]
+pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/test/";
+
 #[derive(Debug)]
 pub(crate) struct CardDavAccount {
     lifecycle: IdleLifecycle,
@@ -70,6 +74,10 @@ pub(crate) struct CardDavAccount {
     client: Arc<CardDavClient>,
     capabilities: AccountCapabilities,
     addressbook_home: String,
+    /// The account every caller page cursor is bound to: the absolute
+    /// `current-user-principal` URL discovery resolved at open (see
+    /// `bifrost_dav_core::walk_criteria`).
+    pub(crate) page_owner: String,
     directory_gateways: Vec<String>,
     /// The collection a call that names no address book routes to, and `None`
     /// when the home enumerated no collections.
@@ -108,6 +116,7 @@ impl CardDavAccount {
             capabilities: carddav_capabilities(),
             directory_gateways: Vec::new(),
             addressbook_home: default_addressbook_url.to_string(),
+            page_owner: TEST_PAGE_OWNER.to_string(),
             default_addressbook_url: Some(default_addressbook_url.to_string()),
             addressbook_urls: std::iter::once(default_addressbook_url.to_string())
                 .chain(additional_addressbook_urls.iter().cloned())
@@ -128,6 +137,7 @@ impl CardDavAccount {
             capabilities: carddav_capabilities(),
             directory_gateways: Vec::new(),
             addressbook_home: home.to_string(),
+            page_owner: TEST_PAGE_OWNER.to_string(),
             default_addressbook_url: None,
             addressbook_urls: Vec::new(),
         }
@@ -151,6 +161,7 @@ impl CardDavAccount {
     pub(crate) async fn open_with_client(mut client: CardDavClient) -> Result<Self, AccountError> {
         let discovery = client.discover_addressbook_home().await?;
         let addressbook_home = discovery.home;
+        let page_owner = discovery.principal;
         // Principal-advertised directories are known before the home listing,
         // not only after the account is published.
         client.observe_directories(discovery.gateways.iter().cloned());
@@ -208,6 +219,7 @@ impl CardDavAccount {
             client: Arc::new(client),
             capabilities,
             addressbook_home,
+            page_owner,
             default_addressbook_url,
             addressbook_urls,
             directory_gateways: gateways,
@@ -633,6 +645,7 @@ impl Account for CardDavAccount {
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
         let client = Arc::clone(&self.client);
         let default_addressbook_url = self.default_addressbook_url.clone();
+        let page_owner = self.page_owner.clone();
         Box::pin(async move {
             let operation = AccountOperation::ContactsList;
             let addressbook = Self::addressbook_url(
@@ -642,7 +655,7 @@ impl Account for CardDavAccount {
                 operation,
             )?;
             client.refuse_directory_access(&addressbook, operation)?;
-            let criteria = contacts_list_criteria(&addressbook);
+            let criteria = contacts_list_criteria(&page_owner, &addressbook);
             let watermark = Kernel::decode_page_cursor(page_cursor, &criteria, operation)?;
             let candidates = Self::listing_candidates(&client, &addressbook, operation).await?;
             // No request limit: the trait's `contacts_list` takes an address
@@ -899,6 +912,7 @@ impl Account for CardDavAccount {
     ) -> AccountFuture<Result<Page<ContactCard>, AccountError>> {
         let client = Arc::clone(&self.client);
         let default_addressbook_url = self.default_addressbook_url.clone();
+        let page_owner = self.page_owner.clone();
         Box::pin(async move {
             let operation = AccountOperation::ContactSearch;
             let addressbook = Self::addressbook_url(
@@ -908,7 +922,7 @@ impl Account for CardDavAccount {
                 operation,
             )?;
             client.refuse_directory_access(&addressbook, operation)?;
-            let criteria = contact_search_criteria(&addressbook, &request.query);
+            let criteria = contact_search_criteria(&page_owner, &addressbook, &request.query);
             let watermark =
                 Kernel::decode_page_cursor(request.page_cursor.clone(), &criteria, operation)?;
             let needle = request.query.to_lowercase();
@@ -1368,16 +1382,22 @@ fn partition_hydrated_vcards(
 
 /// The digest a `contacts_list` page cursor is bound to: the address book. A
 /// cursor from another book restarts paging rather than continuing from a
-/// foreign href and skipping whatever sorts before it there.
-fn contacts_list_criteria(addressbook: &str) -> String {
-    bifrost_dav_core::walk_criteria(AccountOperation::ContactsList, &[addressbook])
+/// foreign href and skipping whatever sorts before it there. `owner` binds it
+/// to the principal the account runs as.
+fn contacts_list_criteria(owner: &str, addressbook: &str) -> String {
+    bifrost_dav_core::walk_criteria(owner, AccountOperation::ContactsList, &[addressbook])
 }
 
 /// The digest a `contact_search` page cursor is bound to: the address book and
 /// the query as sent to the server's text-match. An Outlook user who edits the
 /// search text expects the results to reload, so another query restarts paging.
-fn contact_search_criteria(addressbook: &str, query: &str) -> String {
-    bifrost_dav_core::walk_criteria(AccountOperation::ContactSearch, &[addressbook, query])
+/// `owner` binds it to the principal the account runs as.
+fn contact_search_criteria(owner: &str, addressbook: &str, query: &str) -> String {
+    bifrost_dav_core::walk_criteria(
+        owner,
+        AccountOperation::ContactSearch,
+        &[addressbook, query],
+    )
 }
 
 fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
@@ -2227,7 +2247,7 @@ mod tests {
     /// The cursor `contact_search` on the test address book mints after `href`.
     fn search_cursor(query: &str, href: &str) -> bifrost_types::PageCursor {
         bifrost_dav_core::encode_watermark_cursor(
-            &contact_search_criteria("https://dav.example.test/books/", query),
+            &contact_search_criteria(TEST_PAGE_OWNER, "https://dav.example.test/books/", query),
             href,
         )
     }
@@ -2269,6 +2289,43 @@ mod tests {
             .await
             .expect_err("another operation");
         assert!(refused(listed));
+        assert!(
+            transcripts(&script).is_empty(),
+            "refused before any request"
+        );
+    }
+
+    /// The same search continued by an account running as another principal
+    /// restarts paging before any request: two principals can share a book
+    /// URL and be shown different members.
+    #[tokio::test]
+    async fn a_contact_cursor_from_another_principal_restarts_paging() {
+        let minted = search_cursor("plan", "https://dav.example.test/books/b.vcf");
+        let script = dav_script(Vec::<DavResponse>::new());
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let mut account =
+            CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
+        account.page_owner = "https://dav.example.test/principals/other/".to_string();
+        let error = account
+            .contact_search(ContactSearchRequest {
+                query: "plan".into(),
+                address_book_id: None,
+                limit: Some(2),
+                page_cursor: Some(minted),
+            })
+            .await
+            .expect_err("another principal");
+        assert!(
+            error.chain().iter().any(|cause| matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )),
+            "{error:?}"
+        );
         assert!(
             transcripts(&script).is_empty(),
             "refused before any request"
@@ -2414,7 +2471,7 @@ mod tests {
             .contacts_list(
                 None,
                 Some(bifrost_dav_core::encode_watermark_cursor(
-                    &contacts_list_criteria("https://dav.example.test/books/"),
+                    &contacts_list_criteria(TEST_PAGE_OWNER, "https://dav.example.test/books/"),
                     "https://dav.example.test/books/z.vcf",
                 )),
             )
@@ -2699,7 +2756,7 @@ mod tests {
 
     #[test]
     fn the_contact_page_cursor_carries_the_last_href_served() {
-        let criteria = contacts_list_criteria("/book/");
+        let criteria = contacts_list_criteria(TEST_PAGE_OWNER, "/book/");
         assert_eq!(
             Kernel::decode_page_cursor(
                 Some(bifrost_dav_core::encode_watermark_cursor(

@@ -557,8 +557,8 @@ pub(super) fn decode_search_cursor(
     let Some(cursor) = cursor else {
         return Ok(None);
     };
-    let cursor: SearchCursor =
-        crate::paging::decode_cursor(cursor, operation).map_err(|detail| {
+    let cursor: SearchCursor = crate::paging::decode_cursor(cursor, &account.page_owner, operation)
+        .map_err(|detail| {
             AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
         })?;
     if cursor.mailboxes != search_mailboxes(account) {
@@ -606,7 +606,7 @@ pub(super) fn encode_search_cursor(
         query: position.query,
         returned: position.returned,
     };
-    crate::paging::encode_cursor(operation, &cursor)
+    crate::paging::encode_cursor(&account.page_owner, operation, &cursor)
 }
 
 /// The shared mailboxes the search walk visits after the primary, in the

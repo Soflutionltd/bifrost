@@ -164,13 +164,14 @@ pub(super) async fn range(
         ));
     }
     let mut pos = if let Some(bytes) = &query.page_cursor {
-        let p: Position = crate::paging::decode_cursor(bytes, op).map_err(|_| {
-            AccountError::invalid_page_cursor(
-                op,
-                bifrost_types::Protocol::Graph,
-                "invalid public CalendarView cursor",
-            )
-        })?;
+        let p: Position = crate::paging::decode_cursor(bytes, &account.public_page_owner, op)
+            .map_err(|_| {
+                AccountError::invalid_page_cursor(
+                    op,
+                    bifrost_types::Protocol::Graph,
+                    "invalid public CalendarView cursor",
+                )
+            })?;
         if p.public_calendar_v1 != folder
             || p.start != query.start.value()
             || p.end != query.end.value()
@@ -278,7 +279,11 @@ pub(super) async fn range(
     let next_cursor = if pos.windows.is_empty() && pos.ready.is_empty() {
         None
     } else {
-        Some(crate::paging::encode_cursor(op, &pos))
+        Some(crate::paging::encode_cursor(
+            &account.public_page_owner,
+            op,
+            &pos,
+        ))
     };
     Ok(Page {
         truncated: false,
@@ -424,13 +429,14 @@ pub(super) async fn search(
     let op = AccountOperation::EventSearch;
     let map = |e| graph_error::ews_error_to_account_error(e, context(op, folder));
     let mut pos = if let Some(bytes) = &request.page_cursor {
-        let pos: SearchPosition = crate::paging::decode_cursor(bytes, op).map_err(|_| {
-            AccountError::invalid_page_cursor(
-                op,
-                bifrost_types::Protocol::Graph,
-                "invalid public event search cursor",
-            )
-        })?;
+        let pos: SearchPosition =
+            crate::paging::decode_cursor(bytes, &account.public_page_owner, op).map_err(|_| {
+                AccountError::invalid_page_cursor(
+                    op,
+                    bifrost_types::Protocol::Graph,
+                    "invalid public event search cursor",
+                )
+            })?;
         if pos.public_event_search_v1 != folder
             || pos.query != request.query
             || pos.include_cancelled != request.include_cancelled
@@ -519,7 +525,11 @@ pub(super) async fn search(
     let next_cursor = if pos.ready.is_empty() && pos.next_offset.is_none() {
         None
     } else {
-        Some(crate::paging::encode_cursor(op, &pos))
+        Some(crate::paging::encode_cursor(
+            &account.public_page_owner,
+            op,
+            &pos,
+        ))
     };
     Ok(Page {
         truncated: false,

@@ -892,7 +892,21 @@ Supported calendar primitives:
   different walk from a foreign href and skipped whatever sorted before it; an
   Outlook user flipping weeks expects the view to reload, never to miss
   events. A tzdb or renderer change between pages also restarts paging, which
-  is the accepted cost. A
+  is the accepted cost.
+
+  Every digest also binds the OWNING ACCOUNT: the absolute
+  `current-user-principal` URL discovery resolved at open
+  (`CalDavAccount::page_owner`, hashed as the first part; the codec tag is
+  `dav-page-2:`, and a `dav-page-1:` cursor is refused as retired). Two
+  principals can share an absolute collection URL and be shown different
+  members, so a cursor carried to another account would skip hrefs; a user
+  whose saved page belongs to another login expects the list to reload. The
+  principal, not the engine `AccountId`, is the identity: a label reused for
+  another login refuses, two labels on one login share, and a principal that
+  changes across reopen restarts paging. This assumes the discovery principal
+  is the identity the collections are served to, which holds because one
+  `DavDispatch` and one credential serve both, and a credential serves one
+  principal for its lifetime (the `TokenSource` contract). A
   `limit` of zero is an exhausted page - no items and no continuation -
   rather than an empty page that names its own watermark again and loops a
   cursor-following consumer forever.

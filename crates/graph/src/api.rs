@@ -8,9 +8,43 @@ impl GraphClient {
         let prefix = self.api_path_prefix();
         self.get_json(
             Resource::Unmetered,
-            &format!("{prefix}?$select=displayName,mail,userPrincipalName"),
+            &format!("{prefix}?$select=id,displayName,mail,userPrincipalName"),
         )
         .await
+    }
+
+    /// The identity caller page cursors are bound to, given the id
+    /// `get_profile` read for this client's route.
+    ///
+    /// The route's object id is not the bearer's when this client was derived
+    /// for a shared mailbox (its profile path is `/users/{mailbox}`): Alice
+    /// and Bob opening the same shared mailbox read the same id there while
+    /// their bearers see different directory and search results. So the
+    /// bearer subject is read through an explicit `/me` in that case, and the
+    /// owner names the API base (a national cloud is another directory), the
+    /// bearer subject, the route key and the object the route resolved to.
+    ///
+    /// The open-time read is sound because a token source serves one
+    /// principal for its lifetime (the `TokenSource` contract): switching user
+    /// is a new source and a reopen, which re-reads it.
+    pub(crate) async fn page_owner(&self, route_object_id: &str) -> Result<String, GraphError> {
+        #[derive(serde::Deserialize)]
+        struct Me {
+            id: String,
+        }
+        let subject = if self.is_shared_mailbox() {
+            let me: Me = self.get_json(Resource::Unmetered, "/me?$select=id").await?;
+            me.id
+        } else {
+            route_object_id.to_string()
+        };
+        Ok(serde_json::json!([
+            self.api_base(),
+            subject,
+            self.mailbox_id().unwrap_or("me"),
+            route_object_id,
+        ])
+        .to_string())
     }
 
     pub(crate) async fn list_mail_folders(&self) -> Result<Vec<GraphMailFolder>, GraphError> {

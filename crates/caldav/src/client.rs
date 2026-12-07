@@ -44,6 +44,8 @@ pub(crate) struct CalDavClient {
 
 #[derive(Debug)]
 pub(crate) struct CalDavDiscovery {
+    /// The absolute `current-user-principal` URL the account runs as.
+    pub(crate) principal: String,
     pub(crate) calendar_home: String,
     pub(crate) additional_homes: Vec<String>,
     pub(crate) calendar_user_email: Option<String>,
@@ -175,6 +177,7 @@ impl CalDavClient {
                 .map_err(|error| parse_error(AccountOperation::Discover, error))
                 .map(|href| href.map(|href| resolve_href(&base, &href)))?;
         Ok(CalDavDiscovery {
+            principal: self.resolve_url(principal),
             calendar_home,
             additional_homes,
             calendar_user_email,
@@ -1950,6 +1953,10 @@ mod tests {
         assert!(
             account.calendar_urls.is_empty(),
             "an empty calendar home advertises no collections"
+        );
+        assert_eq!(
+            account.page_owner, "https://dav.example.test/principals/ada/",
+            "page cursors bind the resolved discovered principal"
         );
     }
 

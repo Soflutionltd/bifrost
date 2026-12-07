@@ -136,6 +136,7 @@ pub(crate) async fn events_in_range(
     };
     let cursor = crate::paging::decode_bound_link_cursor(
         account.mailboxes.primary(),
+        &account.page_owner,
         range.page_cursor,
         operation,
         &walk,
@@ -165,7 +166,9 @@ pub(crate) async fn events_in_range(
         .primary()
         .admit_next(page.next_link.as_ref())
         .map_err(|error| into_error(error, operation))?
-        .map(|next| crate::paging::encode_bound_link_cursor(operation, &next, &walk));
+        .map(|next| {
+            crate::paging::encode_bound_link_cursor(&account.page_owner, operation, &next, &walk)
+        });
     Ok(Page {
         truncated: false,
         items: page
@@ -688,7 +691,9 @@ pub(crate) async fn search(
     }
     // A Search-API cursor must resume through the Search API: a local
     // nextLink walk cannot consume a `from`-offset cursor.
-    if let Some(from) = search_api_cursor_offset(request.page_cursor.as_deref()) {
+    if let Some(from) =
+        search_api_cursor_offset(&account.page_owner, request.page_cursor.as_deref())
+    {
         return search_with_graph_api(account, request, from).await;
     }
     if graph_search_api_supported(&account, &request) {
@@ -698,15 +703,21 @@ pub(crate) async fn search(
 }
 
 /// Decode a Search-API `page_cursor` into its `from` offset, or `None` if
-/// the cursor is absent or is a local nextLink cursor.
-fn search_api_cursor_offset(cursor: Option<&[u8]>) -> Option<u32> {
+/// the cursor is absent or is a local nextLink cursor. A cursor from another
+/// account is `None` here too, and the local walk's decode then refuses it
+/// with the restart-paging signal.
+fn search_api_cursor_offset(owner: &str, cursor: Option<&[u8]>) -> Option<u32> {
     let position: SearchApiPosition =
-        crate::paging::decode_cursor(cursor?, AccountOperation::EventSearch).ok()?;
+        crate::paging::decode_cursor(cursor?, owner, AccountOperation::EventSearch).ok()?;
     Some(position.from)
 }
 
-fn search_api_cursor(from: u32) -> bifrost_types::PageCursor {
-    crate::paging::encode_cursor(AccountOperation::EventSearch, &SearchApiPosition { from })
+fn search_api_cursor(owner: &str, from: u32) -> bifrost_types::PageCursor {
+    crate::paging::encode_cursor(
+        owner,
+        AccountOperation::EventSearch,
+        &SearchApiPosition { from },
+    )
 }
 
 async fn search_locally(
@@ -720,6 +731,7 @@ async fn search_locally(
     let operation = AccountOperation::EventSearch;
     let cursor = crate::paging::decode_paged_cursor(
         account.mailboxes.primary(),
+        &account.page_owner,
         request.page_cursor,
         operation,
     )
@@ -782,12 +794,20 @@ async fn search_locally(
                     let consumed = index + 1;
                     next_cursor = if consumed < page_len {
                         Some(crate::paging::encode_paged_cursor(
-                            &url, consumed, operation,
+                            &account.page_owner,
+                            &url,
+                            consumed,
+                            operation,
                         ))
                     } else {
-                        next_link
-                            .as_ref()
-                            .map(|next| crate::paging::encode_paged_cursor(next, 0, operation))
+                        next_link.as_ref().map(|next| {
+                            crate::paging::encode_paged_cursor(
+                                &account.page_owner,
+                                next,
+                                0,
+                                operation,
+                            )
+                        })
                     };
                     return Ok(Page {
                         truncated: false,
@@ -875,8 +895,12 @@ async fn search_with_graph_api(
             .filter(|event| event.status != EventStatus::Cancelled)
             .collect()
     };
-    let next_cursor = (more_results && raw_len > 0)
-        .then(|| search_api_cursor(from + u32::try_from(raw_len).unwrap_or(size)));
+    let next_cursor = (more_results && raw_len > 0).then(|| {
+        search_api_cursor(
+            &account.page_owner,
+            from + u32::try_from(raw_len).unwrap_or(size),
+        )
+    });
     Ok(Page {
         truncated: false,
         items,
@@ -2953,15 +2977,19 @@ mod tests {
 
     #[test]
     fn search_api_cursor_round_trips_offset() {
-        let cursor = search_api_cursor(50);
-        assert_eq!(search_api_cursor_offset(Some(&cursor)), Some(50));
+        let owner = super::super::TEST_PAGE_OWNER;
+        let cursor = search_api_cursor(owner, 50);
+        assert_eq!(search_api_cursor_offset(owner, Some(&cursor)), Some(50));
+        // Another account's Search-API cursor is not resumed through the
+        // Search API.
+        assert_eq!(search_api_cursor_offset("other", Some(&cursor)), None);
         // A local nextLink cursor (an https URL) is not a Search-API
         // cursor.
         assert_eq!(
-            search_api_cursor_offset(Some(b"https://graph.microsoft.com/next")),
+            search_api_cursor_offset(owner, Some(b"https://graph.microsoft.com/next")),
             None
         );
-        assert_eq!(search_api_cursor_offset(None), None);
+        assert_eq!(search_api_cursor_offset(owner, None), None);
     }
 
     #[test]
@@ -4777,7 +4805,10 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].status, EventStatus::Confirmed);
         assert_eq!(page.estimated_total, None);
-        assert_eq!(page.next_cursor, Some(search_api_cursor(2)));
+        assert_eq!(
+            page.next_cursor,
+            Some(search_api_cursor(super::super::TEST_PAGE_OWNER, 2))
+        );
     }
 
     #[tokio::test]

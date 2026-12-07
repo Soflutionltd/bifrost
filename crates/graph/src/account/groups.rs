@@ -43,7 +43,7 @@ pub(crate) async fn directory_groups_list(
     };
     let page: ODataCollection<GraphDirectoryGroup> =
         get_page(&account, Resource::Unmetered, &url, operation).await?;
-    let next_cursor = link_cursor(admit_next(&account, &page, operation)?, operation);
+    let next_cursor = link_cursor(&account, admit_next(&account, &page, operation)?, operation);
     Ok(Page {
         truncated: false,
         items: page.value.into_iter().filter_map(classify_group).collect(),
@@ -66,7 +66,7 @@ pub(crate) async fn directory_group_expand(
     };
     let page: ODataCollection<GraphGroupMember> =
         get_page(&account, Resource::Unmetered, &url, operation).await?;
-    let next_cursor = link_cursor(admit_next(&account, &page, operation)?, operation);
+    let next_cursor = link_cursor(&account, admit_next(&account, &page, operation)?, operation);
     Ok(Page {
         truncated: false,
         items: page.value.into_iter().filter_map(member_to_row).collect(),
