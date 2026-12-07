@@ -1263,6 +1263,25 @@ pub(crate) fn stale_local_state_error(
         .expect("valid account error classification")
 }
 
+/// The resource changed between two reads a write was being prepared from,
+/// found before the write was sent: `ConcurrencyConflict` with `Unsent`
+/// evidence, as the `412` the write's own `If-Match` would have drawn.
+#[must_use]
+pub(crate) fn concurrent_change_error(
+    operation: AccountOperation,
+    detail: impl Into<String>,
+) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::State(StateCause::ConcurrencyConflict))
+        .push_cause(Cause::Attempt(bifrost_types::AttemptCause::new(
+            bifrost_types::TransmissionState::Unsent,
+        )))
+        .operation(operation)
+        .context(GraphErrorContext::graph(operation).identity())
+        .text(DiagnosticText::support_only(detail.into()))
+        .try_build()
+        .expect("valid account error classification")
+}
+
 /// A public resource whose folder a COMPLETE discovery pass did not find.
 ///
 /// Ruling (wave 2): before discovery has completed, a missing route is local

@@ -359,6 +359,23 @@ fn reject_unusable_write_times(
             })?;
         }
     }
+    // An update orders its pair after the fetch (see `reject_inverted_pair`
+    // in `update`), once it knows which bounds go on the wire and as which
+    // dates: a copied all-day bound is written as the civil date Graph holds,
+    // which can make valid a pair that the UTC-projected copy made empty.
+    if operation == AccountOperation::EventCreate {
+        reject_inverted_pair(operation, start, end)?;
+    }
+    Ok(())
+}
+
+/// A pair whose end does not follow its start, compared by instant (or by
+/// date for all-day), refused as the caller's malformed input.
+fn reject_inverted_pair(
+    operation: AccountOperation,
+    start: Option<&EventTime>,
+    end: Option<&EventTime>,
+) -> Result<(), AccountError> {
     if let (Some(start), Some(end)) = (start, end.filter(|end| !end.is_unspecified())) {
         resolve_bound(start)
             .validate_end(&resolve_bound(end))
@@ -632,13 +649,19 @@ pub(crate) async fn update(
             .map(|time| shown_bound(time, stored_all_day, series_zone.as_ref()))
     };
     let shown_start = shown(&current.start);
-    if snapshot_written {
+    let echoes = if snapshot_written {
         drop_unwritable_echoes(
             &mut patch,
             shown_start.as_ref(),
             shown(&current.end).as_ref(),
             stored_all_day,
-        );
+        )
+    } else {
+        Echoes::default()
+    };
+    // A mixed all-day pair is ordered on the dates it is written as, below.
+    if echoes.mixed_all_day.is_none() {
+        reject_inverted_pair(operation, patch.start.as_ref(), patch.end.as_ref())?;
     }
     reject_lost_pass(
         operation,
@@ -657,8 +680,22 @@ pub(crate) async fn update(
             end: current.end.as_ref(),
         }),
         row_type: current.row_type.as_deref(),
+        unsent_copy: echoes.unsent_start.as_ref(),
     };
-    let body = graph_event_from_patch(&patch, series)?;
+    let mut body = graph_event_from_patch(&patch, series)?;
+    if let Some(copied) = echoes.mixed_all_day {
+        let (start, end) = civil_all_day_bounds(
+            &account,
+            &event_calendar_id,
+            &native_event_id,
+            &current,
+            &patch,
+            copied,
+        )
+        .await?;
+        body.start = Some(start);
+        body.end = Some(end);
+    }
     // Nothing left to send (every field a copy the snapshot already holds,
     // or a restated rule matching the stored one) under a version that names
     // that snapshot: the event already is what was asked, so no PATCH goes
@@ -695,11 +732,15 @@ pub(crate) async fn update(
     result.map_err(|error| into_error(error, operation))
 }
 
-/// A change key this crate can send back as `W/"<key>"`: an empty one, or one
-/// holding a quote or a control character, would not make a valid entity tag,
-/// and is treated as no change key.
+/// A change key this crate can send back as `W/"<key>"`: only the bytes an
+/// HTTP entity tag admits (the set `EntityTag::valid_http` checks a caller
+/// tag against), so an empty key, or one holding a quote, a space or a
+/// control character, does not count as one.
 fn usable_change_key(key: &str) -> bool {
-    !key.is_empty() && !key.chars().any(|c| c == '"' || c.is_control())
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
 }
 
 fn graph_patch_is_empty(body: &GraphEventPatch) -> bool {
@@ -709,17 +750,42 @@ fn graph_patch_is_empty(body: &GraphEventPatch) -> bool {
         .unwrap_or(false)
 }
 
-/// Leaves off the wire a copied bound Graph already holds but this crate
-/// cannot write back faithfully. Runs only under an `If-Match` naming the
-/// snapshot the bounds were compared with, so "already holds" stays true up
-/// to the write. A bound is copied when it equals the read projection's
-/// value for it (`shown_bound`: value, zone and attached instant) in the
-/// stored mode.
+/// What `drop_unwritable_echoes` found among the patch's bounds.
+#[derive(Debug, Default)]
+struct Echoes {
+    /// A copied timed start taken off the wire. It is still evidence for the
+    /// recurrence planner (see `CurrentSeries::unsent_copy`): an echoed rule
+    /// is told apart from a replacement by it, and a replacement with no
+    /// other anchor is dated from it.
+    unsent_start: Option<EventTime>,
+    /// An all-day pair (stored all-day, both bounds supplied) in which exactly
+    /// this bound is a copy and the other an edit.
+    mixed_all_day: Option<CopiedBound>,
+}
+
+/// Which bound of a mixed all-day pair copies the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedBound {
+    Start,
+    End,
+}
+
+/// Leaves off the wire a copied bound Graph already holds. Runs only under
+/// an `If-Match` naming the snapshot the bounds were compared with, so
+/// "already holds" stays true up to the write. A bound is copied when it
+/// equals the read projection's value for it (`shown_bound`: value, zone
+/// and attached instant) in the stored mode.
 ///
-/// - Timed: a copied bound in the second pass of a fall-back hour carries an
-///   instant a Graph `dateTime` cannot name (see `wall_clock_loses_instant`).
-///   Refusing it failed a title edit made from a full read copy; leaving it
-///   off keeps it exactly. An edited bound there is still refused.
+/// - Timed: every copied bound stays off. A one-off is shown on the UTC
+///   clock the read's `Prefer` spells it in, so writing a full read copy
+///   back sent `timeZone: UTC` beside the same instants and rewrote the zone
+///   the event is kept in; an Outlook user changing a meeting's title
+///   expects its time zone untouched. A copy in the second pass of a
+///   fall-back hour could not be written faithfully at all (see
+///   `wall_clock_loses_instant`). An edited bound beside a copy goes alone
+///   and is ordered against the stored other bound
+///   (`reject_inverted_one_bound`). The dropped start is returned as
+///   evidence for the recurrence planner, never written.
 /// - All-day: the read is projected on the UTC clock, so a shown date need
 ///   not be the civil date Graph holds, and writing it back could move the
 ///   event a day. When every bound the patch carries is a copy they all stay
@@ -727,22 +793,22 @@ fn graph_patch_is_empty(body: &GraphEventPatch) -> bool {
 ///   the one-bound all-day rule otherwise refuses) rewrites no dates. Only
 ///   without a recurrence write: a series rule replaced alongside would then
 ///   anchor on the stored start, the same UTC-projected date, by a path
-///   this change does not open. A patch mixing a copied all-day bound with an
-///   edited one keeps both (the two-bound rule needs them).
-///
-/// A dropped bound is gone from the patch, so it neither anchors a rule nor
-/// restarts a series.
+///   this change does not open. A pair mixing a copied all-day bound with an
+///   edited one keeps both (the two-bound rule needs them) and is reported
+///   in `mixed_all_day`: `update` then writes the copy as the civil date
+///   Graph holds (`civil_all_day_bounds`).
 fn drop_unwritable_echoes(
     patch: &mut EventPatch,
     shown_start: Option<&EventTime>,
     shown_end: Option<&EventTime>,
     stored_all_day: bool,
-) {
+) -> Echoes {
+    let mut echoes = Echoes::default();
     if patch
         .is_all_day
         .is_some_and(|all_day| all_day != stored_all_day)
     {
-        return;
+        return echoes;
     }
     let copied = |time: &Option<EventTime>, shown: Option<&EventTime>| {
         time.as_ref().is_some_and(|time| Some(time) == shown)
@@ -758,15 +824,193 @@ fn drop_unwritable_echoes(
             if end_supplied {
                 patch.end = None;
             }
+        } else if patch.start.is_some() && end_supplied && start_copied != end_copied {
+            echoes.mixed_all_day = Some(if start_copied {
+                CopiedBound::Start
+            } else {
+                CopiedBound::End
+            });
         }
-        return;
+        return echoes;
     }
-    if start_copied && patch.start.as_ref().is_some_and(wall_clock_loses_instant) {
-        patch.start = None;
+    if start_copied {
+        echoes.unsent_start = patch.start.take();
     }
-    if end_copied && patch.end.as_ref().is_some_and(wall_clock_loses_instant) {
+    if end_copied {
         patch.end = None;
     }
+    echoes
+}
+
+/// What an all-day event's own clock says its bounds are: the event read
+/// again under `Prefer: outlook.timezone` naming the zone it was created
+/// in. Whatever Graph does to an all-day bound under the UTC `Prefer`, under
+/// the event's own zone it returns the stored midnights, so their dates are
+/// the civil dates Graph holds.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllDayClockRead {
+    id: Option<String>,
+    change_key: Option<String>,
+    is_all_day: Option<bool>,
+    start: Option<GraphDateTime>,
+    end: Option<GraphDateTime>,
+    original_start_time_zone: Option<String>,
+    original_end_time_zone: Option<String>,
+}
+
+/// The bounds a mixed all-day pair is written as: the copied bound as the
+/// civil date Graph holds, the edited one as the date the caller named,
+/// both at midnight in the zone the event keeps (Graph wants an all-day
+/// event's bounds at midnight in one zone). The date a copy shows is the
+/// UTC projection's, which need not be the civil one (a calendar in UTC+14
+/// shows a June 2 event as June 1), so writing it back moved the event a
+/// day under a valid `If-Match`. An Outlook user extending an all-day event
+/// expects its first day kept.
+///
+/// The zone is `originalStartTimeZone`, the zone the event was created in:
+/// it is the only clock Graph names for an all-day event's midnights, and
+/// the assumption is that Exchange keeps the dates on it. Everything that
+/// would make the recovered date a guess is refused, `Unsupported` unless
+/// named otherwise: a recurrence change in the same patch (its anchor would
+/// come from the projected copy while the wire carries the civil date), no
+/// zone, a start zone the end zone contradicts, a zone that does not go back
+/// on the wire under its own name, and a second read that is not this event,
+/// all-day, on that zone at midnight. A second read under another usable
+/// change key is a `ConcurrencyConflict` (the event changed between reads),
+/// and one with none is `Protocol(MissingField)`; neither sends a PATCH.
+async fn civil_all_day_bounds(
+    account: &GraphAccount,
+    calendar_id: &str,
+    event_id: &str,
+    current: &GraphEvent,
+    patch: &EventPatch,
+    copied: CopiedBound,
+) -> Result<(GraphDateTime, GraphDateTime), AccountError> {
+    let operation = AccountOperation::EventUpdate;
+    let refuse = |why: &str| {
+        unsupported_error(
+            operation,
+            format!(
+                "Graph all-day update mixing a copied bound with an edited one cannot establish \
+                 the civil date Graph holds: {why}; send both bounds as edits"
+            ),
+        )
+    };
+    if patch.changes_recurrence() {
+        return Err(refuse("the patch also changes the recurrence"));
+    }
+    let zone = current
+        .original_start_time_zone
+        .as_deref()
+        .filter(|zone| !zone.is_empty() && zone.bytes().all(|byte| (0x20..0x7f).contains(&byte)))
+        .filter(|zone| !zone.contains('"'))
+        .ok_or_else(|| refuse("the event reports no usable time zone"))?;
+    if graph_time_zone_name(Some(zone)) != Some(zone) {
+        return Err(refuse(
+            "the event's time zone cannot be written back under its own name",
+        ));
+    }
+    let path = event_url(account, calendar_id, event_id);
+    let read = account
+        .mailboxes
+        .primary()
+        .get_json_prefer::<AllDayClockRead>(
+            Resource::Outlook,
+            &path,
+            &format!("outlook.timezone=\"{zone}\""),
+        )
+        .await
+        .map_err(|error| into_error(error, operation))?;
+    let fetched_key = current.change_key.as_deref();
+    match read
+        .change_key
+        .as_deref()
+        .filter(|key| usable_change_key(key))
+    {
+        None => {
+            return Err(graph_error::protocol_violation(
+                bifrost_types::ProtocolErrorKind::MissingField,
+                operation,
+                None,
+                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                "Graph event read on its own clock carried no usable changeKey",
+            ));
+        }
+        Some(key) if Some(key) != fetched_key => {
+            return Err(graph_error::concurrent_change_error(
+                operation,
+                "Graph event changed between the reads an all-day update compares",
+            ));
+        }
+        Some(_) => {}
+    }
+    if read.id.as_deref() != Some(current.id.as_str()) || read.is_all_day != Some(true) {
+        return Err(refuse(
+            "the read on the event's own clock is not this all-day event",
+        ));
+    }
+    if read
+        .original_start_time_zone
+        .as_deref()
+        .is_some_and(|reported| reported != zone)
+        || read
+            .original_end_time_zone
+            .as_deref()
+            .is_some_and(|reported| reported != zone)
+    {
+        return Err(refuse("the event's start and end time zones disagree"));
+    }
+    let civil = |time: Option<&GraphDateTime>| {
+        let time = time?;
+        if time.time_zone.as_deref() != Some(zone) {
+            return None;
+        }
+        let local = time
+            .date_time
+            .as_deref()?
+            .parse::<jiff::civil::DateTime>()
+            .ok()?;
+        (local.time() == jiff::civil::Time::midnight()).then_some(local.date())
+    };
+    let stored = match copied {
+        CopiedBound::Start => civil(read.start.as_ref()),
+        CopiedBound::End => civil(read.end.as_ref()),
+    }
+    .ok_or_else(|| refuse("the read on the event's own clock is not at midnight there"))?;
+    let edited = match copied {
+        CopiedBound::Start => patch.end.as_ref(),
+        CopiedBound::End => patch.start.as_ref(),
+    }
+    .and_then(|time| {
+        time.converted(true)
+            .value()
+            .parse::<jiff::civil::Date>()
+            .ok()
+    })
+    .ok_or_else(|| {
+        graph_error::invalid_argument_account_error(
+            operation,
+            "end",
+            "Graph all-day event bound is not a date",
+        )
+    })?;
+    let (start, end) = match copied {
+        CopiedBound::Start => (stored, edited),
+        CopiedBound::End => (edited, stored),
+    };
+    if end <= start {
+        return Err(graph_error::invalid_argument_account_error(
+            operation,
+            "end",
+            "Graph event end must follow start in the same time domain",
+        ));
+    }
+    let midnight = |date: jiff::civil::Date| GraphDateTime {
+        date_time: Some(format!("{date}T00:00:00.0000000")),
+        time_zone: Some(zone.to_string()),
+    };
+    Ok((midnight(start), midnight(end)))
 }
 
 /// Graph has no move for events: PATCHing an event under another calendar's
@@ -812,10 +1056,39 @@ pub(crate) async fn delete_if_version(
                 .to_string(),
         )
     } else {
-        get(account.clone(), event.clone())
-            .await?
-            .version
-            .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
+        let (calendar_id, event_id) = split_event_id(&event.0, AccountOperation::EventDelete)?;
+        let current = fetch_graph_event(
+            &account,
+            &calendar_id,
+            &event_id,
+            AccountOperation::EventDelete,
+        )
+        .await?;
+        // The versionless door deletes this event by identity; the read only
+        // lends it a guard against a change made since. A change key Graph
+        // omitted leaves the delete unguarded rather than refused: an Outlook
+        // user deleting a meeting expects it gone, and refusing over a
+        // validator the server never sent (absent or empty) would leave them
+        // no way to delete it at all. A change key that came back but cannot be sent as an
+        // entity tag is a broken answer, not an absent one, and is refused
+        // before the DELETE rather than read as permission to skip the guard.
+        match current.change_key.as_deref() {
+            None | Some("") => None,
+            Some(key) if usable_change_key(key) => Some(
+                super::inventory::graph_change_key_etag(key)
+                    .as_str()
+                    .to_owned(),
+            ),
+            Some(_) => {
+                return Err(graph_error::protocol_violation(
+                    bifrost_types::ProtocolErrorKind::MissingField,
+                    AccountOperation::EventDelete,
+                    None,
+                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                    "Graph event read carried a changeKey that is not a usable entity tag",
+                ));
+            }
+        }
     };
     let (calendar_id, event_id) = split_event_id(&event.0, AccountOperation::EventDelete)?;
     let path = event_url(&account, &calendar_id, &event_id);
@@ -1501,6 +1774,13 @@ struct CurrentSeries<'a> {
     /// patch start equal to it, in the stored mode, is a copied read, not a
     /// move.
     shown_start: Option<&'a EventTime>,
+    /// A copied timed start `update` left off the wire (see
+    /// `drop_unwritable_echoes`). It decides as a copied start does: an echoed
+    /// rule stays an echo, and a replacement with no stored anchor dates from
+    /// it. On an event that does not recur yet it is dated in the event's own
+    /// zone, which the range then carries, never on the UTC clock the read
+    /// spelled it in.
+    unsent_copy: Option<&'a EventTime>,
 }
 
 /// The fetched event's bounds, as Graph projected them in UTC.
@@ -1655,9 +1935,12 @@ fn patch_recurrence(
     let operation = AccountOperation::EventUpdate;
     let refuse = |refusal: RecurrenceRefusal| refusal.into_account_error(operation);
     // A copied start on an event that is not a series master has no series
-    // to keep: it anchors a new rule as the restated start it is.
+    // to keep: it anchors a new rule as the restated start it is. One left off
+    // the wire anchors below, on the event's own clock.
     let (start, echoed) = if series.is_master() {
         (start, echoed)
+    } else if start.is_none() && series.unsent_copy.is_some() {
+        (None, None)
     } else {
         (start.or(echoed), None)
     };
@@ -1763,13 +2046,31 @@ fn patch_recurrence(
                 ));
             }
         },
+        // A one-off gaining a rule from a full read copy: its start, spelled
+        // on the UTC clock, stays off the wire, and the rule is dated in the
+        // zone the event keeps, which the range names. An Outlook user making
+        // a 09:00 New York meeting weekly expects 09:00 New York after the
+        // clocks change, not a series on the UTC clock. A zone this crate
+        // cannot resolve and send back leaves no clock to date it on.
         (None, false) => {
-            return Err(unsupported_error(
-                operation,
-                "Graph recurrence on an event that does not recur yet needs start in the same \
-                 patch: the range start is the event's local start date"
-                    .to_string(),
-            ));
+            let Some(copy) = series.unsent_copy else {
+                return Err(unsupported_error(
+                    operation,
+                    "Graph recurrence on an event that does not recur yet needs start in the same \
+                     patch: the range start is the event's local start date"
+                        .to_string(),
+                ));
+            };
+            let zone = series.zone();
+            if zone.zone.is_none() || zone.name.is_none() {
+                return Err(unsupported_error(
+                    operation,
+                    "Graph recurrence on an event that does not recur yet needs the event's own \
+                     time zone, which could not be resolved: restate the start in that zone"
+                        .to_string(),
+                ));
+            }
+            RecurrenceAnchor::in_series_zone(copy, &zone).map_err(refuse)?
         }
     };
     Ok(Some(Some(rule.anchored(&anchor).map_err(refuse)?)))
@@ -2001,6 +2302,8 @@ fn graph_event_from_patch(
         && patch.start.as_ref() == series.shown_start;
     let (moved_start, echoed_start) = if start_echoed {
         (None, emitted_start.as_ref())
+    } else if patch.start.is_none() {
+        (None, series.unsent_copy)
     } else {
         (emitted_start.as_ref(), None)
     };
@@ -3232,13 +3535,13 @@ mod tests {
         ));
         let offset = EventTime::from_observed("2026-06-02T10:00:00Z", Some("Europe/Oslo".into()));
         let end = EventTime::from_observed("2026-06-02T13:00:00", Some("Europe/Oslo".into()));
-        assert!(reject_unusable_write_times(op, Some(&offset), Some(&end)).is_ok());
+        assert!(reject_inverted_pair(op, Some(&offset), Some(&end)).is_ok());
         let early = EventTime::from_observed("2026-06-02T11:30:00", Some("Europe/Oslo".into()));
-        assert!(reject_unusable_write_times(op, Some(&offset), Some(&early)).is_err());
+        assert!(reject_inverted_pair(op, Some(&offset), Some(&early)).is_err());
         // A floating end goes out in UTC, so 12:00 is before 15:00 Oslo (13:00Z).
         let afternoon = EventTime::from_observed("2026-06-02T15:00:00", Some("Europe/Oslo".into()));
         let floating = EventTime::from_observed("2026-06-02T12:00:00", None);
-        assert!(reject_unusable_write_times(op, Some(&afternoon), Some(&floating)).is_err());
+        assert!(reject_inverted_pair(op, Some(&afternoon), Some(&floating)).is_err());
     }
 
     #[test]
@@ -4021,6 +4324,7 @@ mod tests {
             stored_bounds: None,
             row_type: None,
             shown_start: None,
+            unsent_copy: None,
         };
 
         let anchored = graph_event_from_patch(&patch, series).expect("series start anchors");
@@ -4126,6 +4430,7 @@ mod tests {
             stored_bounds: None,
             row_type: None,
             shown_start: None,
+            unsent_copy: None,
         };
         for (rule, end) in [
             ("FREQ=WEEKLY;UNTIL=20260615", "2026-06-15"),
@@ -4244,6 +4549,7 @@ mod tests {
             stored_bounds: None,
             row_type: None,
             shown_start: None,
+            unsent_copy: None,
         };
         let sent = |rule: &str, series: CurrentSeries<'_>| {
             let patch =
@@ -4720,6 +5026,7 @@ mod tests {
             stored_bounds: None,
             row_type: None,
             shown_start: None,
+            unsent_copy: None,
         };
         let end = |rrule: &str, series| {
             let patch = graph_event_from_patch(&restated(rrule), series).expect("patch payload");
@@ -5557,7 +5864,12 @@ mod tests {
             .expect("nothing to change");
         assert_eq!(script.requests().len(), 1, "no PATCH");
 
-        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        let mut on_own_clock = current.clone();
+        on_own_clock["originalStartTimeZone"] = json!("UTC");
+        let mut current = current;
+        current["originalStartTimeZone"] = json!("UTC");
+        let (account, script) =
+            scripted_search_account_pages(vec![current, on_own_clock, json!({})]);
         let patch = EventPatch {
             start: Some(read.start.clone()),
             end: Some(EventTime::from_observed("2026-06-05", None)),
@@ -5568,11 +5880,236 @@ mod tests {
             .expect("an edited end");
         let requests = script.requests();
         let body: Value =
-            serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
-        assert!(
-            body.get("start").is_some() && body.get("end").is_some(),
-            "{body}"
+            serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+        assert_eq!(body["start"]["dateTime"], "2026-06-02T00:00:00.0000000");
+        assert_eq!(body["end"]["dateTime"], "2026-06-05T00:00:00.0000000");
+    }
+
+    /// An all-day event kept on the Line Islands clock (UTC+14) whose UTC
+    /// read shows it a day early. A copied start beside an extended end is
+    /// written as the civil date Graph holds, read again on the event's own
+    /// clock, both bounds at midnight in its zone; a pair empty in the
+    /// projection but valid on the civil dates goes through. A key changed
+    /// between the reads is a conflict, a recurrence change beside the pair
+    /// is refused, and neither sends a PATCH.
+    #[tokio::test]
+    async fn a_mixed_all_day_pair_writes_the_copied_bound_as_its_civil_date() {
+        const ZONE: &str = "Line Islands Standard Time";
+        let projected = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-01T10:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-03T10:00:00.0000000", "timeZone": "UTC"},
+        });
+        let own_clock = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "originalEndTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": ZONE},
+            "end": {"dateTime": "2026-06-04T00:00:00.0000000", "timeZone": ZONE},
+        });
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(projected.clone()).expect("graph event"),
         );
+        assert_eq!(read.start.value(), "2026-06-01");
+
+        let extended = EventPatch {
+            start: Some(read.start.clone()),
+            end: Some(EventTime::from_observed("2026-06-06", None)),
+            ..EventPatch::default()
+        };
+        let (account, script) =
+            scripted_search_account_pages(vec![projected.clone(), own_clock.clone(), json!({})]);
+        update(
+            account,
+            EventId("calendar::e1".to_string()),
+            extended.clone(),
+        )
+        .await
+        .expect("an extended end");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1]
+                .headers
+                .get("prefer")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("outlook.timezone=\"{ZONE}\"").as_str())
+        );
+        let body: Value =
+            serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+        assert_eq!(
+            body["start"],
+            json!({"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": ZONE})
+        );
+        assert_eq!(
+            body["end"],
+            json!({"dateTime": "2026-06-06T00:00:00.0000000", "timeZone": ZONE})
+        );
+        assert_eq!(body["isAllDay"], true);
+
+        // The end copied, the start moved onto the shown end's date: empty
+        // as projected (June 3 to June 3), June 3 to June 4 as Graph holds it.
+        let (account, script) =
+            scripted_search_account_pages(vec![projected.clone(), own_clock.clone(), json!({})]);
+        let patch = EventPatch {
+            start: Some(EventTime::from_observed("2026-06-03", None)),
+            end: read.end.clone(),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("valid on the civil dates");
+        let body: Value = serde_json::from_slice(script.requests()[2].body.as_ref().expect("body"))
+            .expect("json");
+        assert_eq!(body["start"]["dateTime"], "2026-06-03T00:00:00.0000000");
+        assert_eq!(body["end"]["dateTime"], "2026-06-04T00:00:00.0000000");
+
+        let mut changed = own_clock.clone();
+        changed["changeKey"] = json!("ck2");
+        let (account, script) = scripted_search_account_pages(vec![projected.clone(), changed]);
+        let error = update(
+            account,
+            EventId("calendar::e1".to_string()),
+            extended.clone(),
+        )
+        .await
+        .expect_err("changed between reads");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert_eq!(script.requests().len(), 2);
+
+        let (account, script) = scripted_search_account_pages(vec![projected]);
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Rule("FREQ=DAILY".parse().expect("rule"))),
+            ..extended
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("recurrence beside a mixed pair");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(_)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// A timed one-off read on the UTC clock and written back whole with a
+    /// new title rewrites no time field (sending `timeZone: UTC` would rezone
+    /// the event). An edited end beside the copied start goes alone. A copy
+    /// gaining a weekly rule leaves the start off and dates the range on the
+    /// event's own zone.
+    #[tokio::test]
+    async fn a_timed_copy_restates_no_zone() {
+        let current = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "type": "singleInstance",
+            "isAllDay": false,
+            "originalStartTimeZone": "Eastern Standard Time",
+            "start": {"dateTime": "2026-06-02T03:30:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-02T04:30:00.0000000", "timeZone": "UTC"},
+        });
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(current.clone()).expect("graph event"),
+        );
+        let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+        let patch = EventPatch {
+            title: Some(Some("Renamed".to_string())),
+            start: Some(read.start.clone()),
+            end: read.end.clone(),
+            is_all_day: Some(false),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("a title edit");
+        let body: Value = serde_json::from_slice(script.requests()[1].body.as_ref().expect("body"))
+            .expect("json");
+        assert_eq!(body, json!({"subject": "Renamed"}));
+
+        let (account, script) = scripted_search_account_pages(vec![current.clone(), json!({})]);
+        let patch = EventPatch {
+            start: Some(read.start.clone()),
+            end: Some(timed("2026-06-02T05:00:00")),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("an extended end");
+        let body: Value = serde_json::from_slice(script.requests()[1].body.as_ref().expect("body"))
+            .expect("json");
+        assert!(body.get("start").is_none(), "{body}");
+        assert!(body.get("isAllDay").is_none(), "{body}");
+        assert_eq!(body["end"]["dateTime"], "2026-06-02T05:00:00");
+
+        // 03:30 UTC on June 2 is 23:30 on June 1 in New York: the series
+        // starts on the event's own date, not the UTC one.
+        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        let patch = EventPatch {
+            start: Some(read.start.clone()),
+            ..recurrence_patch("FREQ=WEEKLY", None)
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("a one-off made weekly");
+        let body: Value = serde_json::from_slice(script.requests()[1].body.as_ref().expect("body"))
+            .expect("json");
+        assert!(body.get("start").is_none(), "{body}");
+        assert_eq!(body["recurrence"]["range"]["startDate"], "2026-06-01");
+        assert_eq!(
+            body["recurrence"]["range"]["recurrenceTimeZone"],
+            "Eastern Standard Time"
+        );
+        assert_eq!(
+            body["recurrence"]["pattern"]["daysOfWeek"],
+            json!(["monday"])
+        );
+    }
+
+    /// A delete whose read carried no change key goes out unguarded (the
+    /// user asked for the event gone); one whose change key cannot be sent as
+    /// an entity tag is refused before the DELETE.
+    #[tokio::test]
+    async fn a_delete_without_a_change_key_proceeds_and_a_broken_one_is_refused() {
+        for read in [json!({"id": "e1"}), json!({"id": "e1", "changeKey": ""})] {
+            let (account, script) = scripted_search_account_pages(vec![read, json!({})]);
+            delete(account, EventId("calendar::e1".to_string()))
+                .await
+                .expect("an unguarded delete");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, reqwest::Method::DELETE);
+            assert!(requests[1].headers.get("if-match").is_none());
+        }
+        for key in ["a\"b", "ck 1"] {
+            let (account, script) =
+                scripted_search_account_pages(vec![json!({"id": "e1", "changeKey": key})]);
+            let error = delete(account, EventId("calendar::e1".to_string()))
+                .await
+                .expect_err("a broken change key");
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::Protocol(
+                        bifrost_types::ProtocolErrorKind::MissingField
+                    )
+                ),
+                "{error:?}"
+            );
+            assert_eq!(script.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

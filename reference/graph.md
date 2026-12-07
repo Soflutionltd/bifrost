@@ -899,7 +899,19 @@ projection's value for it, instant included, in the stored mode) is left off
 the wire instead (`drop_unwritable_echoes`): Graph already holds it, and an
 Outlook user renaming a series that starts in that hour expects the rename to
 land, not a refusal over a time they never touched. An edited bound there is
-still refused. A range is read on the viewer's clock (`EventRange::window`,
+still refused. Under that same `If-Match`, every copied timed bound is left
+off, not only one in a fall-back hour: a one-off is shown on the UTC clock the
+read's `Prefer` spells it in, and writing a full read copy back sent
+`timeZone: UTC` beside the same instants, rezoning the event, where an Outlook
+user renaming a meeting expects its time zone kept. An edited bound beside a
+copy goes alone (ordered against the stored other bound, below). The dropped
+start still informs the recurrence write: an echoed rule stays an echo, a
+master replacement with no stored anchor dates from it, and a one-off gaining
+a rule from it is dated in the event's own zone (`originalStartTimeZone`,
+written as the range's `recurrenceTimeZone`; `Unsupported` when that zone does
+not resolve), so a 09:00 New York meeting made weekly stays at 09:00 New York
+across clock changes. Pair ordering on an update runs after the fetch, on the
+bounds as they will be written. A range is read on the viewer's clock (`EventRange::window`,
 `reference/types.md`, planned in `graph_range_window`): a floating or date
 bound is the viewer's wall clock or start of day, a zoned bound resolves in
 its zone (Windows names included), and one nothing resolves is refused
@@ -940,9 +952,20 @@ all-day bounds are the exception: when every bound an all-day update carries
 copies the read and the patch has no recurrence write, they are all left off
 the wire, so a title edit from an all-day read copy (whole, or start only)
 rewrites no dates, which matters because a UTC-projected date need not be the
-civil date Graph holds. A patch mixing a copied all-day bound with an edited
-one still sends both, the copied date included (an accepted limit: the
-projected date is not proven civil). A timed
+civil date Graph holds. A pair mixing a copied all-day bound with an edited
+one reads the event again under `Prefer: outlook.timezone` naming its
+`originalStartTimeZone` (`civil_all_day_bounds`), which returns the stored
+midnights whatever Graph does to all-day bounds under UTC, and writes the copy
+as that civil date and the edit as the date the caller named, both at
+midnight in that zone, ordered on those dates: an Outlook user extending an
+all-day event expects its first day kept, and the projected copy (June 1 for
+a June 2 event kept in UTC+14) moved it a day under a valid `If-Match`. The
+assumption is that Exchange keeps all-day dates on the creation zone. Refused
+`Unsupported` with no PATCH: a recurrence change in the same patch, no usable
+zone, a zone that does not go back on the wire under its own name, a second
+read whose start and end zones disagree or that is not this all-day event at
+midnight on that zone; a second read under another change key is
+`ConcurrencyConflict`, one with no usable key `Protocol(MissingField)`. A timed
 patch carrying one bound is ordered against the other bound as fetched, by the
 instant the sent value names on the wire (after mode conversion and Windows
 zone mapping, a Windows id read through its canonical IANA row), and an
@@ -1052,8 +1075,8 @@ falls back to the input id. Calendar update still reads series content for
 recurrence serialization, but never substitutes that read's change key for the
 caller token. Its preflight read failure is attributed to `EventUpdate`, since
 the read is part of the update operation. An absent version retains the existing
-immediate-read guard: the fetched change key, when usable (non-empty, no quote
-or control character), goes out as `W/"<changeKey>"`. It guards only the
+immediate-read guard: the fetched change key, when usable (non-empty, only
+bytes an HTTP entity tag admits: no quote, space or control character), goes out as `W/"<changeKey>"`. It guards only the
 interval between that read and the PATCH; a copy taken before a delegate's
 earlier change still overwrites it. Without a usable change key, a patch that
 touches the schedule (a start, a non-empty end or a recurrence write) is
@@ -1073,6 +1096,12 @@ and forwarded with its original spelling.
 `contact_delete_if_version` and `event_delete_if_version` accept the same optional
 caller ETag and send it without fetching a replacement. The ordinary delete
 doors and conditional doors with no version retain their immediate-read guards.
+The versionless event delete deletes by identity, the read only lending it a
+guard: a read with no change key (absent or empty) sends a plain DELETE,
+because an Outlook user deleting a meeting expects it gone and a refusal over
+a validator the server never sent would leave no way to delete it; a change
+key that came back but is not a usable entity tag is a broken answer and is
+refused `Protocol(MissingField)`, `Unsent`, before the DELETE.
 A contact delete whose subject is already gone fails as `NotFound(Contact)`
 scoped to that contact, whether the etag read or the DELETE meets the 404, so
 a contact vanishing between the legs answers like one gone before the call.
