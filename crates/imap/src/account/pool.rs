@@ -2461,6 +2461,9 @@ mod tests {
         let mut live = Box::pin(WorkClass::Live.scope(pool.checkout_any()));
         assert!(futures::poll!(&mut live).is_pending());
         assert!(futures::poll!(&mut demand).is_pending());
+        // A fresh wait reads the queue itself, so a Live waiter must not
+        // satisfy it either.
+        assert!(futures::poll!(Box::pin(pool.interactive_demand())).is_pending());
         let mut open = Box::pin(pool.checkout_any());
         assert!(futures::poll!(&mut open).is_pending());
         assert!(futures::poll!(&mut demand).is_ready());
