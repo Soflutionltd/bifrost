@@ -475,18 +475,18 @@ fn checkpoint_free_inventory_checks_the_fence_at_the_send() {
     }
 }
 
-/// A numbered receiver holds its control weak: once every other owner is
-/// gone, an idle receiver does not keep the control (and its watches) alive.
+/// An idle numbered receiver lets the control and its watches close when
+/// the last control owner goes away.
 ///
 /// Ablation: holding a strong `SyncControl` in the receiver keeps it alive.
 #[test]
 fn an_idle_numbered_receiver_does_not_keep_its_control_alive() {
     let delivery = Arc::new(ChangeDelivery::with_ring_capacity(4));
     let control = lag_test_control();
-    let weak = control.downgrade();
+    let state = control.engine_state();
     let receiver = delivery.subscribe(control);
     assert!(receiver.subscription.is_some());
-    assert!(weak.upgrade().is_none());
+    assert!(state.has_changed().is_err());
 }
 
 #[tokio::test]
@@ -1402,6 +1402,63 @@ async fn a_receiver_drop_sweep_wakes_a_boundary_waiter() {
         crate::DurableCheckpointSet::default(),
         "nothing became durable, so nothing may be reported as durable"
     );
+}
+
+#[tokio::test]
+async fn departure_regressions_wake_controls_sharing_one_ledger() {
+    use crate::Control as _;
+
+    let h = delivery_harness(8);
+    let receiver = h.subscribe();
+    assert!(h.publish_reaching("page:0:10").1);
+    let other = lag_test_control_over(Arc::clone(&h.coverage));
+    let mut pause = h.control.pause();
+    let mut checkpoint = other.checkpoint_now();
+    assert!(futures::poll!(&mut pause).is_pending());
+    assert!(futures::poll!(&mut checkpoint).is_pending());
+
+    drop(receiver);
+
+    for result in [futures::poll!(&mut pause), futures::poll!(&mut checkpoint)] {
+        let std::task::Poll::Ready(result) = result else {
+            panic!("the departure must release both boundary waiters");
+        };
+        assert_eq!(
+            result.expect("boundary"),
+            crate::DurableCheckpointSet::default()
+        );
+    }
+}
+
+#[test]
+fn departure_regressions_sweep_after_the_gate_is_dropped() {
+    let h = delivery_harness(8);
+    let mut receiver = h.subscribe();
+    assert!(h.publish_reaching("page:0:10").1);
+    let Delivery {
+        delivery,
+        coverage,
+        control: _control,
+        _sentinel,
+    } = h;
+    drop(delivery);
+
+    assert!(
+        receiver.try_recv().is_ok(),
+        "buffered data remains readable"
+    );
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(broadcast::error::TryRecvError::Closed)
+    ));
+    assert_eq!(coverage.pending_checkpoints(), 1);
+    assert!(coverage.min_live_receiver().is_some());
+
+    drop(receiver);
+
+    assert!(coverage.min_live_receiver().is_none());
+    assert_eq!(coverage.pending_checkpoints(), 0);
+    assert!(coverage.take_backfill_discard(&CursorScope::Account));
 }
 
 #[tokio::test]

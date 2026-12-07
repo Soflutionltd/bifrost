@@ -115,9 +115,6 @@ pub struct ChangesReceiver {
     /// Drop takes the active transport to unregister it under the delivery lock.
     inner: Option<broadcast::Receiver<MultiplexerEvent>>,
     numbered: Option<QueueReader>,
-    /// The subscribing control, held weak: departure wakes its boundary
-    /// waiters, but an idle receiver does not keep the control alive.
-    control: Option<crate::control::WeakSyncControl>,
     /// This receiver's number and the account's delivery gate, so its DEPARTURE
     /// is observable.
     ///
@@ -127,11 +124,8 @@ pub struct ChangesReceiver {
     /// notices: the broadcast channel reports a count, and the count is blind to
     /// an overlapping replacement.
     ///
-    /// WEAK, so a consumer holding a receiver cannot keep the account's
-    /// broadcast sender alive past `detach` and then wait for ever on a channel
-    /// only it is keeping open. A failed upgrade means the engine has already
-    /// torn the account down, which is exactly the case where there is nothing
-    /// left to sweep.
+    /// The weak gate keeps senders from surviving with the receiver. Once the
+    /// gate is gone, the receiver can still sweep through its retained ledger.
     subscription: Option<(std::sync::Weak<ChangeDelivery>, ReceiverSequence)>,
     /// The account's publication ledger, which is also its backfill capacity
     /// ledger. Used to record numbered receipts.
@@ -143,33 +137,23 @@ impl Drop for ChangesReceiver {
         let Some((delivery, seq)) = self.subscription.take() else {
             return;
         };
-        let Some(delivery) = delivery.upgrade() else {
-            // The account is already torn down. Nothing to sweep, nobody to tell.
-            return;
+        let delivery = delivery.upgrade();
+        let retired = if let Some(delivery) = &delivery {
+            delivery.depart(seq, self.numbered.take())
+        } else {
+            // No sender or new subscription can race this departure. The
+            // ledger still orders concurrent departures and honors detach's
+            // forfeiture flag, while standalone consumers keep their retry debt.
+            drop(self.numbered.take());
+            self.coverage
+                .as_ref()
+                .map_or(0, |coverage| coverage.receiver_departed(seq))
         };
-        // Destroy, unregister and sweep as one step under the delivery lock.
-        // Anything this receiver was the last possible reader of can never be
-        // acknowledged now, so retiring it here carries its debt forward
-        // and returns its capacity - a cold-start producer parked
-        // behind a consumer that walked away resumes at once instead of stalling
-        // for the life of the attachment.
-        let retired = delivery.depart(seq, self.numbered.take());
         if retired == 0 {
             return;
         }
-        // Tell whoever is still attached. A log line does not reach a consumer.
-        delivery.announce_retirement(retired);
-        // Retiring the last outstanding registration can make the account
-        // quiescent, and a `pause` or `checkpoint_now` is waiting on the
-        // checkpoint watch rather than on the ledger. Every other retirement and
-        // abandonment path republishes quiescence; this one must too, or the
-        // waiter sleeps for ever on a boundary that has actually been reached.
-        if let Some(control) = self
-            .control
-            .as_ref()
-            .and_then(crate::control::WeakSyncControl::upgrade)
-        {
-            control.publish_boundary_progress();
+        if let Some(delivery) = &delivery {
+            delivery.announce_retirement(retired);
         }
         tracing::warn!(
             target: "bifrost.sync.changes",
@@ -1397,7 +1381,6 @@ impl ChangeDelivery {
         ChangesReceiver {
             inner: Some(Self::receiver(&self.guard())),
             numbered: None,
-            control: None,
             subscription: None,
             coverage: None,
         }
@@ -1405,18 +1388,10 @@ impl ChangeDelivery {
 
     /// Hand out a numbered receiver on the account's change stream.
     ///
-    /// The receiver holds a WEAK reference back here. A strong one would keep
-    /// this type - and therefore the broadcast `Sender` it owns - alive for as
-    /// long as any consumer held a receiver, so a consumer draining the ring
-    /// after `detach` would wait in `recv()` for ever instead of seeing
-    /// `Closed`: it would be keeping the last sender alive itself. The engine
-    /// closes delivery explicitly at detach, including when a slot Arc survives.
-    ///
-    /// The receiver's coverage ledger is `control`'s publication ledger, so a
-    /// receiver's departure always wakes the control whose ledger it sweeps;
-    /// there is no control-less numbered subscription, whose departure could
-    /// leave a `pause` or `checkpoint_now` waiter asleep. The control is held
-    /// weak (see `ChangesReceiver::control`).
+    /// The receiver keeps only a weak gate handle and retains the publication
+    /// ledger, so it can drain to closure and still sweep on departure.
+    /// The ledger wakes every boundary waiter over it when the sweep retires
+    /// publications. Each control keeps its own durable checkpoint snapshot.
     ///
     /// The first subscription binds the ledger; all later ones must come from
     /// a control over the same Arc. A mismatch is refused with an immediately
@@ -1431,7 +1406,6 @@ impl ChangeDelivery {
             return ChangesReceiver {
                 inner: Some(Self::receiver(&state)),
                 numbered: None,
-                control: None,
                 subscription: None,
                 coverage: None,
             };
@@ -1461,7 +1435,6 @@ impl ChangeDelivery {
             return ChangesReceiver {
                 inner: Some(inner),
                 numbered: None,
-                control: None,
                 subscription: None,
                 coverage: None,
             };
@@ -1485,7 +1458,6 @@ impl ChangeDelivery {
         ChangesReceiver {
             inner: None,
             numbered: Some(reader),
-            control: Some(control.downgrade()),
             subscription: Some((Arc::downgrade(self), seq)),
             coverage: Some(coverage),
         }

@@ -44,21 +44,6 @@ pub struct SyncControl {
     admitted: bool,
 }
 
-/// A non-owning [`SyncControl`] handle; see [`SyncControl::downgrade`].
-#[derive(Clone)]
-pub(crate) struct WeakSyncControl(std::sync::Weak<SyncControlInner>);
-
-impl WeakSyncControl {
-    /// The control, if any owner still holds it. The handle is never an
-    /// admitted one.
-    pub(crate) fn upgrade(&self) -> Option<SyncControl> {
-        self.0.upgrade().map(|inner| SyncControl {
-            inner,
-            admitted: false,
-        })
-    }
-}
-
 /// Control-boundary observation order, independent of coverage proof order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CheckpointGeneration(u64);
@@ -281,15 +266,6 @@ impl SyncControl {
             self.lane_retirements()
                 .start_ingress(&store, &self.inner.account, op, scopes, lanes);
         }
-    }
-
-    /// A handle that does not keep this control alive. A numbered change
-    /// receiver holds one, so an idle receiver kept by a standalone caller
-    /// cannot hold the control's watches open after every real owner is gone;
-    /// a live `pause` or `checkpoint_now` waiter keeps the control alive
-    /// itself, so the departure wake still reaches it.
-    pub(crate) fn downgrade(&self) -> WeakSyncControl {
-        WeakSyncControl(Arc::downgrade(&self.inner))
     }
 
     pub(crate) fn publication_ledger(&self) -> Arc<crate::cursor::PendingCoverage> {
@@ -859,15 +835,7 @@ impl SyncControl {
         self.publish_quiescence(generation);
     }
 
-    /// Republish quiescence after something OTHER than this handle retired
-    /// outstanding registrations.
-    ///
-    /// `retire_publication` does this as part of its own work. The receiver-drop sweep retires through the ledger
-    /// directly - it is one transition under the ledger lock, which is what keeps
-    /// a concurrent scope reset from losing the debt - so it has no way to reach
-    /// `publish_quiescence` on its own. Without this the sweep can remove the
-    /// last outstanding boundary while a `pause` or `checkpoint_now` waiter sits
-    /// on the checkpoint watch, and that waiter never wakes.
+    /// Republish quiescence after an acknowledgement or writer retirement.
     pub(crate) fn publish_boundary_progress(&self) {
         let generation = CheckpointGeneration(self.inner.generation.load(Ordering::SeqCst));
         self.publish_quiescence(generation);
@@ -1030,6 +998,11 @@ impl SyncControl {
         // generation we return immediately.
         let mut rx = self.inner.checkpoint_tx.subscribe();
         let mut boundary = self.inner.boundary.subscribe();
+        // Subscribe before checking quiescence so a concurrent sweep cannot
+        // leave us parked. The wake belongs to the ledger, while each control
+        // still certifies its own generation, activity and durable snapshot.
+        let mut departure = self.inner.publications.departure_progress();
+        self.publish_quiescence(generation);
         loop {
             {
                 let snap = rx.borrow();
@@ -1055,6 +1028,7 @@ impl SyncControl {
                         ));
                     }
                 }
+                _ = departure.changed() => self.publish_boundary_progress(),
                 changed = boundary.changed() => {
                     if changed.is_none() {
                         return Err(control_wait_ended(
@@ -1095,7 +1069,6 @@ impl Control for SyncControl {
             let ((), gen_id) = self.open_boundary_generation(|| {
                 self.engine_pause(crate::PauseReason::ConsumerRequested);
             });
-            self.publish_quiescence(gen_id);
             self.wait_for_checkpoint_at_or_after(gen_id).await
         })
     }
@@ -1131,7 +1104,6 @@ impl Control for SyncControl {
             // the latch in force without its release.
             let (_latch, gen_id) =
                 self.open_boundary_generation(|| self.inner.boundary.request_checkpoint());
-            self.publish_quiescence(gen_id);
             self.wait_for_checkpoint_at_or_after(gen_id).await
         })
     }

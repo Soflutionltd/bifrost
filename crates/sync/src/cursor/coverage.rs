@@ -1174,6 +1174,8 @@ pub struct PendingCoverage {
     /// boundary entry pulses it, which is one more thing that comes for free
     /// from capacity being a property of the record.
     capacity: tokio::sync::Notify,
+    /// A wake for boundary waiters when a departure retires publications.
+    departure_progress: tokio::sync::watch::Sender<()>,
     /// One establishment owner per scope, shared by every registry that
     /// publishes through this ledger (the live one and a reattach's staged
     /// one). See [`PendingCoverage::establishment_owner`].
@@ -1322,6 +1324,7 @@ impl Default for PendingCoverage {
             backfill_rank: AtomicU64::new(0),
             loss: LossLedger::default(),
             capacity: tokio::sync::Notify::new(),
+            departure_progress: tokio::sync::watch::Sender::new(()),
             owners: Mutex::new(HashMap::new()),
             disturbances: tokio::sync::watch::Sender::new(0),
             gap_raised: tokio::sync::Notify::new(),
@@ -2590,10 +2593,10 @@ impl PendingCoverage {
     /// Departure and the sweep are ONE transition under one ledger guard, and
     /// the sweep judges reachability against this ledger's own live set rather
     /// than a caller-supplied minimum, so it cannot be run against a membership
-    /// other than the authoritative one. Called under the delivery gate's lock,
-    /// which orders it against sends and subscriptions. Membership is removed
-    /// even once teardown has begun; only the sweep goes inert. The wake fires
-    /// when the departing receiver was live OR something was retired: an older
+    /// other than the authoritative one. Called under the live delivery gate's
+    /// lock, or after the gate is gone and can no longer send or subscribe.
+    /// Membership is removed even once teardown has begun. The capacity wake
+    /// fires when the departing receiver was live or something was retired: an older
     /// receiver may keep every page charged while the departing one's removal
     /// still frees capacity.
     ///
@@ -2638,7 +2641,16 @@ impl PendingCoverage {
         if was_live || retired > 0 {
             self.wake_capacity();
         }
+        if retired > 0 {
+            self.departure_progress.send_modify(|()| {});
+        }
         retired
+    }
+
+    /// Subscribe before testing quiescence. Every control over this ledger
+    /// must recheck its own boundary when a departure retires publications.
+    pub(crate) fn departure_progress(&self) -> tokio::sync::watch::Receiver<()> {
+        self.departure_progress.subscribe()
     }
 
     /// A live drive's fenced send of `scope` went out (see

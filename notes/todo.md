@@ -780,10 +780,11 @@ Narrow edge cases, audits with no known defect, and design work.
   carry its terminal proof (`backfill/runner.rs`). Carry its exact verified
   extent through an acknowledgement even when it emitted zero items, so a
   released incident can clear before the completion gate permits a sentinel.
-  Also define when a complete walk under a successor provider identity can
-  clear a retained incident over an incomparable old domain, such as a UID
-  range from the prior UIDVALIDITY. Preserve proof ordering and require
-  evidence that the old extent was superseded.
+  A fresh full-scope proof already covers older extents in that scope.
+  Partition proofs under a successor provider identity cannot join across
+  incomparable domains, such as UID ranges across UIDVALIDITY. Define what
+  evidence lets an exhaustive partitioned walk retire the old incident
+  while preserving proof ordering.
 
 ## Coverage gaps from the October 2026 hunt
 
