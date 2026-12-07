@@ -7,7 +7,9 @@ use bifrost_dav_core::content_line::{
 };
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
-use bifrost_types::calendar::{OccurrenceKey, RecurrenceDate, SeriesClock};
+use bifrost_types::calendar::{
+    OccurrenceKey, RecurrenceDate, RecurrenceRule, RecurrenceUntil, SeriesClock,
+};
 use bifrost_types::{
     AttendeeRole, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee, EventAvailability,
     EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence, EventReminder, EventStatus,
@@ -386,7 +388,21 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     let zones = vtimezone::Zones::tzdb();
     let start = resolve_in(event.start.clone(), &zones);
     let end = resolve_in(event.end.clone(), &zones);
-    push_start(&mut vevent, &start, &zones)?;
+    let rule = parsed_write_rule(&event.recurrence)?;
+    let wire = wire_clock(&start, &zones);
+    let fixed = fallback_offset(&start, &wire, &zones)
+        .filter(|_| {
+            rule.as_ref().is_some_and(|rule| {
+                !shared_dates::rule_survives_rekey(
+                    rule,
+                    &start,
+                    &series_clock(&start, &zones),
+                    &wire,
+                )
+            })
+        })
+        .map(|offset| FixedStart::allocate(offset, "", &zones, end.timezone()));
+    push_written_start(&mut vevent, &start, &zones, fixed.as_ref())?;
     push_end_after(&mut vevent, &start, &end, &zones)?;
     vevent.push(format!("STATUS:{}", ical_event_status(event.status)));
     vevent.push(format!("TRANSP:{}", transparency(event.availability)));
@@ -396,11 +412,18 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     if let Some(organizer) = &event.organizer {
         vevent.push(organizer_to_line(organizer)?);
     }
-    push_recurrence(&mut vevent, &event.recurrence, &start)?;
+    push_recurrence_on(
+        &mut vevent,
+        &event.recurrence,
+        &start,
+        &wire,
+        &zones,
+        fixed.as_ref(),
+    )?;
     for attendee in &event.attendees {
         vevent.push(attendee_to_line(attendee)?);
     }
-    push_vtimezones(&mut lines, event)?;
+    push_vtimezones(&mut lines, event, fixed.as_ref())?;
     lines.extend(vevent);
     lines.extend(["END:VEVENT".to_string(), "END:VCALENDAR".to_string()]);
     let body = fold_ical_lines(lines);
@@ -409,11 +432,17 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     // zone, so a known-zone pair orders by instant; a bare component for an
     // unknown one, so by the wall clocks written).
     let end_written = (!end.value().is_empty()).then_some(&end);
-    check_written_bounds(&body, 0, Some(&start), end_written, (&start, &end)).map_err(|refusal| {
-        match refusal {
-            BoundsRefusal::Write(error) => error,
-            BoundsRefusal::Unreadable => UNORDERED,
-        }
+    let written_start = fixed.as_ref().map(|fixed| fixed.label(&start));
+    check_written_bounds(
+        &body,
+        0,
+        Some(written_start.as_ref().unwrap_or(&start)),
+        end_written,
+        (&start, &end),
+    )
+    .map_err(|refusal| match refusal {
+        BoundsRefusal::Write(error) => error,
+        BoundsRefusal::Unreadable => UNORDERED,
     })
 }
 
@@ -587,16 +616,57 @@ pub(crate) fn patch_to_ical(
     let mode_flip = patch
         .is_all_day
         .is_some_and(|all_day| all_day != current.start.is_all_day());
-    if (patch.start.is_some() || patch.is_all_day.is_some()) && !start_echo {
-        // A start the caller supplied and left empty is a request for an
-        // invalid `DTSTART:`, refused. An empty MERGED start with no start in
-        // the patch is the stored event's own (a body with no DTSTART, which
-        // the projection tolerates): a patch that only flips `is_all_day`
-        // leaves it alone rather than fail on a field it never touched.
-        if patch.start.is_some() || !merged.start.value().is_empty() {
-            push_start(&mut replacements, &merged.start, &zones)?;
-            replace_names.push("DTSTART");
-        }
+    // An absent start on a mode-only patch is a stored omission. An explicit
+    // empty start still goes through the writer's validation.
+    let start_written = (patch.start.is_some() || patch.is_all_day.is_some())
+        && !start_echo
+        && (patch.start.is_some() || !merged.start.value().is_empty());
+    let wire = wire_clock(&merged.start, &zones);
+    let fixed = if let Some(offset) = start_written
+        .then(|| fallback_offset(&merged.start, &wire, &zones))
+        .flatten()
+    {
+        let keys = series_clock(&merged.start, &zones);
+        let fails_utc = |rule: &RecurrenceRule| {
+            !shared_dates::rule_survives_rekey(rule, &merged.start, &keys, &wire)
+        };
+        let needs_fixed = if patch.recurrence_write().is_some() {
+            parsed_write_rule(&merged.recurrence)?
+                .as_ref()
+                .is_some_and(fails_utc)
+        } else if master_series.same_clock(&wire)
+            && current_start.instant() == merged.start.instant()
+            && current_start.is_all_day() == merged.start.is_all_day()
+        {
+            // This spelling writes the stored UTC basis at the same instant.
+            false
+        } else {
+            let mut needs_fixed = false;
+            let mut non_utc_cutoff = false;
+            for prop in master.props.iter().filter(|prop| prop.name == "RRULE") {
+                let rule = prop
+                    .value
+                    .parse::<RecurrenceRule>()
+                    .map_err(|_| PatchError::UnrepresentableRecurrence)?;
+                needs_fixed |= fails_utc(&rule);
+                non_utc_cutoff |= rule.until().is_some_and(|until| {
+                    !matches!(until, RecurrenceUntil::DateTime { utc: true, .. })
+                });
+            }
+            // A kept cutoff belongs to the old schedule. A local cutoff
+            // also cannot be carried unchanged under the new TZID.
+            if needs_fixed && non_utc_cutoff {
+                return Err(PatchError::UnrepresentableRecurrence);
+            }
+            needs_fixed
+        };
+        needs_fixed.then(|| FixedStart::allocate(offset, raw_ical, &zones, merged.end.timezone()))
+    } else {
+        None
+    };
+    if start_written {
+        push_written_start(&mut replacements, &merged.start, &zones, fixed.as_ref())?;
+        replace_names.push("DTSTART");
     }
     // An end echoed back unchanged over an unchanged start, on a body that
     // states its end as a DURATION, is left as the DURATION: rewriting it as
@@ -626,7 +696,6 @@ pub(crate) fn patch_to_ical(
             end_written = true;
         }
     }
-    let start_written = replace_names.contains(&"DTSTART");
     if let Some(status) = patch.status {
         replacements.push(format!("STATUS:{}", ical_event_status(status)));
         replace_names.push("STATUS");
@@ -651,12 +720,19 @@ pub(crate) fn patch_to_ical(
         // An echoed start keeps the stored line, so the rule is anchored on
         // the stored start too, not on the echo's spelling of it (a legacy
         // Monday 00:30+01:00 echoed as Sunday 23:30Z).
-        let (wire, anchor) = if replace_names.contains(&"DTSTART") {
-            (wire_clock(&merged.start, &zones), &merged.start)
+        let (written_clock, anchor) = if start_written {
+            (&wire, &merged.start)
         } else {
-            (master_series.clone(), &current_start)
+            (&master_series, &current_start)
         };
-        push_recurrence_on(&mut replacements, &merged.recurrence, anchor, &wire, &zones)?;
+        push_recurrence_on(
+            &mut replacements,
+            &merged.recurrence,
+            anchor,
+            written_clock,
+            &zones,
+            fixed.as_ref(),
+        )?;
         replace_names.extend(["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]);
     }
     if patch.attendees.is_some() {
@@ -678,8 +754,15 @@ pub(crate) fn patch_to_ical(
         .map(|(_, line)| *line)
         .collect::<Vec<_>>();
     let insert_at = master.span.first_nested.unwrap_or(master.span.end);
-    let body = splice_lines(raw_ical, insert_at, &removed, replacements)
+    let mut body = splice_lines(raw_ical, insert_at, &removed, replacements)
         .ok_or(PatchError::NoSpliceableVevent)?;
+    // Both the move and bounds checks must read the generated clock from
+    // the resource itself, including a local label absent from the tz database.
+    if let Some(component) = fixed.as_ref().and_then(FixedStart::component) {
+        let insert_at = calendar_child_line(&body).ok_or(PatchError::NoSpliceableVevent)?;
+        body =
+            splice_lines(&body, insert_at, &[], component).ok_or(PatchError::NoSpliceableVevent)?;
+    }
     // Overrides and RDATE / EXDATE lines are kept verbatim, but they are read
     // on the master's `DTSTART` clock and in its date-or-time mode, so an edit
     // that changes either changes what every kept value means: an exclusion
@@ -705,44 +788,11 @@ pub(crate) fn patch_to_ical(
     // moves too (a weekly series advanced by exactly a week, an RDATE that
     // still adds its own meeting): proving a kept value still does its job
     // needs an expansion this writer does not do.
-    // A kept RRULE is the same text on whatever clock the new `DTSTART` is
-    // written on. Moving the start to a zoneless offset start makes the series
-    // the caller's on that offset, written in UTC (`wire_clock`), and the rule
-    // the caller did not restate then expands on the wrong wall clock unless
-    // it is proven not to matter: refused, so the caller restates it. An
-    // all-day patch that flips the mode rewrites `DTSTART` too (see above), so
-    // it is checked the same way.
-    if start_written && patch.recurrence_write().is_none() {
-        let keys = series_clock(&merged.start, &zones);
-        let wire = wire_clock(&merged.start, &zones);
-        // A start rewritten on the stored start's own clock at the same
-        // instant (a zoned start restated as an explicit instant, say) moves
-        // nothing either. An echo of the stored line itself never gets here:
-        // `start_is_echo` keeps the line, a legacy
-        // `DTSTART:20260601T003000+0100` included.
-        let echo = series_clock(&current_start, &zones).same_clock(&wire)
-            && current_start.instant() == merged.start.instant()
-            && current_start.is_all_day() == merged.start.is_all_day();
-        let kept_off_clock = !echo
-            && !keys.same_clock(&wire)
-            && master
-                .props
-                .iter()
-                .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
-                .any(|prop| {
-                    prop.value
-                        .parse::<bifrost_types::calendar::RecurrenceRule>()
-                        .map_or(true, |rule| {
-                            !shared_dates::rule_survives_rekey(&rule, &merged.start, &keys, &wire)
-                        })
-                });
-        if kept_off_clock {
-            return Err(PatchError::UnrepresentableRecurrence);
-        }
-    }
     if start_written {
         let after = parse_vevents(&body).map_err(|_| PatchError::NoSpliceableVevent)?;
-        if !master_unmoved(&blocks, &after, &zones)
+        let written_zones = fixed.as_ref().map(|_| vtimezone::Zones::of(&body));
+        let written_zones = written_zones.as_ref().unwrap_or(&zones);
+        if !master_unmoved((&blocks, &zones), (&after, written_zones))
             && (keeps_recurrence_values(&after, patch) || keeps_rule_until(&after, patch))
         {
             return Err(PatchError::UnrepresentableRecurrence);
@@ -757,10 +807,11 @@ pub(crate) fn patch_to_ical(
     let body = if !start_written && !end_written {
         body
     } else {
+        let written_start = fixed.as_ref().map(|fixed| fixed.label(&merged.start));
         check_written_bounds(
             &body,
             target,
-            start_written.then_some(&merged.start),
+            start_written.then_some(written_start.as_ref().unwrap_or(&merged.start)),
             end_written.then_some(&merged.end),
             (&merged.start, &merged.end),
         )
@@ -1004,14 +1055,17 @@ fn calendar_child_line(body: &str) -> Option<usize> {
 /// whose wall clock cannot be read is never proven unmoved unless it reads
 /// identically, and a resource with no master in either body has no series
 /// to move.
-fn master_unmoved(before: &[VeventBlock], after: &[VeventBlock], zones: &vtimezone::Zones) -> bool {
-    let master = |blocks: &[VeventBlock]| {
+fn master_unmoved(
+    (before, old_zones): (&[VeventBlock], &vtimezone::Zones),
+    (after, new_zones): (&[VeventBlock], &vtimezone::Zones),
+) -> bool {
+    let master = |blocks: &[VeventBlock], zones: &vtimezone::Zones| {
         blocks
             .iter()
             .find(|block| !is_override_block(block))
             .map(|block| block_start(block, zones))
     };
-    match (master(before), master(after)) {
+    match (master(before, old_zones), master(after, new_zones)) {
         (None, None) => true,
         (Some(old), Some(new)) => {
             old == new
@@ -1019,7 +1073,7 @@ fn master_unmoved(before: &[VeventBlock], after: &[VeventBlock], zones: &vtimezo
                     && old.local_datetime().is_some()
                     && old.local_datetime() == new.local_datetime()
                     && old.resolved_instant() == new.resolved_instant()
-                    && series_clock(&old, zones).same_clock(&series_clock(&new, zones)))
+                    && series_clock(&old, old_zones).same_clock(&series_clock(&new, new_zones)))
         }
         _ => false,
     }
@@ -1324,6 +1378,178 @@ fn wire_clock(start: &EventTime, zones: &vtimezone::Zones) -> SeriesClock {
         Some(name) => SeriesClock::named(name, zones.zone(name)),
         None if start.instant().is_some() => SeriesClock::fixed(Offset::UTC),
         None => SeriesClock::floating(),
+    }
+}
+
+fn fallback_offset(
+    start: &EventTime,
+    wire: &SeriesClock,
+    zones: &vtimezone::Zones,
+) -> Option<Offset> {
+    if !wire.is_unnamed_utc() || start.is_all_day() {
+        return None;
+    }
+    series_clock(start, zones)
+        .zone()?
+        .to_fixed_offset()
+        .ok()
+        .filter(|offset| *offset != Offset::UTC)
+}
+
+/// The fixed clock chosen for a start that UTC cannot represent with its rule.
+struct FixedStart {
+    name: String,
+    offset: Offset,
+    defined: bool,
+}
+
+impl FixedStart {
+    fn allocate(
+        offset: Offset,
+        body: &str,
+        zones: &vtimezone::Zones,
+        end_zone: Option<&str>,
+    ) -> Self {
+        if let Some(name) = shared_dates::fixed_offset_iana_name(offset) {
+            if !zones.defines(&name) {
+                return Self {
+                    name,
+                    offset,
+                    defined: false,
+                };
+            }
+            if zones.defines_fixed(&name, offset) {
+                return Self {
+                    name,
+                    offset,
+                    defined: true,
+                };
+            }
+        }
+
+        // Reserve labels wherever they occur, including nested properties
+        // and an end the caller is writing. Adding a definition must not
+        // change how a property outside this series resolves.
+        let mut occupied = std::collections::HashSet::new();
+        occupied.extend(end_zone.map(str::to_owned));
+        for line in LineReader::from_slice(body.as_bytes()).flatten() {
+            let normalized = normalize_exchange_cn_param(line.as_str());
+            let Some(Ok(line)) = ContentLineParser::from_slice(normalized.as_bytes()).next() else {
+                continue;
+            };
+            if line.name == "TZID" {
+                occupied.insert(unescape_text(&line.value));
+            }
+            occupied.extend(line.params.get_tzid().map(unescape_param));
+        }
+        let name = (1..)
+            .map(|suffix| format!("Bifrost-Fixed-{suffix}"))
+            .find(|name| !occupied.contains(name) && !zones.defines(name))
+            .expect("a finite resource cannot occupy every name");
+        Self {
+            name,
+            offset,
+            defined: false,
+        }
+    }
+
+    fn label(&self, start: &EventTime) -> EventTime {
+        relabel(start.clone(), Some(self.name.clone()))
+    }
+
+    fn clock(&self) -> SeriesClock {
+        SeriesClock::named(&self.name, Some(TimeZone::fixed(self.offset)))
+    }
+
+    fn component(&self) -> Option<Vec<String>> {
+        let offset = format_utc_offset(self.offset);
+        (!self.defined).then(|| {
+            vec![
+                "BEGIN:VTIMEZONE".to_string(),
+                format!("TZID:{}", self.name),
+                "BEGIN:STANDARD".to_string(),
+                "DTSTART:00010101T000000".to_string(),
+                format!("TZOFFSETFROM:{offset}"),
+                format!("TZOFFSETTO:{offset}"),
+                "END:STANDARD".to_string(),
+                "END:VTIMEZONE".to_string(),
+            ]
+        })
+    }
+}
+
+fn constant_offset(zone: &TimeZone) -> Option<Offset> {
+    (zone.to_fixed_offset().is_ok() || zone.following(Timestamp::MIN).next().is_none())
+        .then(|| zone.to_offset(Timestamp::MIN))
+}
+
+fn rule_on_fixed_clock(rule: &RecurrenceRule, offset: Offset) -> Result<String, WriteError> {
+    let Some(until) = rule.until() else {
+        return Ok(rule.as_str().to_owned());
+    };
+    let RecurrenceUntil::DateTime {
+        date,
+        hour,
+        minute,
+        second,
+        utc,
+    } = until
+    else {
+        return Err(RULE_REPRESENTATION);
+    };
+    if utc {
+        return Ok(rule.as_str().to_owned());
+    }
+    if second == 60 {
+        return Err(RULE_REPRESENTATION);
+    }
+    let time = civil::Time::new(
+        hour.cast_signed(),
+        minute.cast_signed(),
+        second.cast_signed(),
+        0,
+    )
+    .map_err(|_| RULE_REPRESENTATION)?;
+    let at = offset
+        .to_timestamp(date.to_datetime(time))
+        .map_err(|_| RULE_REPRESENTATION)?;
+    let utc = Offset::UTC.to_datetime(at);
+    if !(0..=9999).contains(&utc.year()) {
+        return Err(RULE_REPRESENTATION);
+    }
+    let cutoff = utc.strftime("%Y%m%dT%H%M%SZ");
+    Ok(rule
+        .as_str()
+        .split(';')
+        .map(|part| {
+            if let Some((name, _)) = part.split_once('=')
+                && name.eq_ignore_ascii_case("UNTIL")
+            {
+                format!("{name}={cutoff}")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";"))
+}
+
+fn push_written_start(
+    lines: &mut Vec<String>,
+    start: &EventTime,
+    zones: &vtimezone::Zones,
+    fixed: Option<&FixedStart>,
+) -> Result<(), WriteError> {
+    if let Some(fixed) = fixed {
+        let wall = start.local_datetime().ok_or(RULE_REPRESENTATION)?;
+        lines.push(format!(
+            "DTSTART;TZID={}:{}",
+            fixed.name,
+            wall.strftime("%Y%m%dT%H%M%S")
+        ));
+        Ok(())
+    } else {
+        push_start(lines, start, zones)
     }
 }
 
@@ -2405,9 +2631,7 @@ fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zone
         // moved it, and rewriting it in UTC would put a kept rule on another
         // clock. A DST zone never matches, since its offset is not constant.
         (Some(from), None) => {
-            let Some(zone) = zones.zone(&from).filter(|zone| {
-                zone.to_fixed_offset().is_ok() || zone.following(Timestamp::MIN).next().is_none()
-            }) else {
+            let Some(offset) = zones.zone(&from).as_ref().and_then(constant_offset) else {
                 return false;
             };
             let (Some(at), Some(wall)) = (merged.instant(), merged.local_datetime()) else {
@@ -2417,9 +2641,7 @@ fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zone
                 .to_timestamp(wall)
                 .ok()
                 .map(|utc| utc.duration_since(at))
-                == Some(jiff::SignedDuration::from_secs(i64::from(
-                    zone.to_offset(at).seconds(),
-                )))
+                == Some(jiff::SignedDuration::from_secs(i64::from(offset.seconds())))
                 && event_naive_local(stored, zones) == Some(wall)
         }
         _ => false,
@@ -2428,7 +2650,9 @@ fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zone
 
 /// Write an event's end beside `start`: as `DTEND` (see `push_end`), or, for
 /// an end in the second pass of a fall-back hour, as the exact `DURATION`
-/// from the instant the server reads the written `DTSTART` as.
+/// from the instant the server reads the written `DTSTART` as. A generated
+/// fixed zone preserves the supplied start instant, so the same calculation
+/// applies and an explicit end still uses its own clock.
 ///
 /// A repeated wall clock under a TZID resolves to its earlier pass (RFC 5545
 /// section 3.3.5), so no `DTEND` names the later one; a `DURATION` of
@@ -2623,7 +2847,14 @@ fn push_optional(
     Ok(())
 }
 
-fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), WriteError> {
+fn push_vtimezones(
+    lines: &mut Vec<String>,
+    event: &EventCreate,
+    fixed: Option<&FixedStart>,
+) -> Result<(), WriteError> {
+    if let Some(component) = fixed.and_then(FixedStart::component) {
+        lines.extend(component);
+    }
     if event.is_all_day() {
         return Ok(());
     }
@@ -2639,7 +2870,9 @@ fn push_vtimezones(lines: &mut Vec<String>, event: &EventCreate) -> Result<(), W
         .flatten()
         .filter(|tzid| !tzid.is_empty())
     {
-        if !tzids.iter().any(|known: &String| known == tzid) {
+        if !fixed.is_some_and(|fixed| fixed.name == *tzid)
+            && !tzids.iter().any(|known: &String| known == tzid)
+        {
             tzids.push((*tzid).to_string());
         }
     }
@@ -3005,13 +3238,21 @@ fn push_time(
 
 /// The recurrence lines beside a `DTSTART` this write puts on the wire for
 /// `start` (see `push_recurrence_on`).
+#[cfg(test)]
 fn push_recurrence(
     lines: &mut Vec<String>,
     recurrence: &EventRecurrence,
     start: &EventTime,
 ) -> Result<(), WriteError> {
     let zones = vtimezone::Zones::tzdb();
-    push_recurrence_on(lines, recurrence, start, &wire_clock(start, &zones), &zones)
+    push_recurrence_on(
+        lines,
+        recurrence,
+        start,
+        &wire_clock(start, &zones),
+        &zones,
+        None,
+    )
 }
 
 /// The recurrence lines for an event whose start is `start`. The shared keys
@@ -3020,31 +3261,36 @@ fn push_recurrence(
 /// write puts there, the stored start's own clock when it is kept), with the
 /// `TZID`, `Z` or `VALUE=DATE` that clock needs. A kept zoneless offset start
 /// has no RFC 5545 spelling for its dates, so they are written as UTC
-/// instants (`spelled_clock`), which name the same occurrences. The rule text
-/// cannot be rekeyed, so a rule not proven to expand alike on `wire` is
-/// refused.
+/// instants (`spelled_clock`), which name the same occurrences. When a
+/// fixed fallback is selected it supplies the written clock. A fixed TZID
+/// needs the same UTC cutoff encoding on create and on recurrence replacement.
 fn push_recurrence_on(
     lines: &mut Vec<String>,
     recurrence: &EventRecurrence,
     start: &EventTime,
     wire: &SeriesClock,
     zones: &vtimezone::Zones,
+    fixed: Option<&FixedStart>,
 ) -> Result<(), WriteError> {
-    let keys = series_clock(start, zones);
-    if let Some(rrule) = &recurrence.rrule {
-        let parsed = recurrence.parsed_rule().map_err(|_| WriteError {
-            field: "recurrence rrule",
-            reason: "is not a valid recurrence rule",
-        })?;
-        if let Some(parsed) = parsed
-            && !shared_dates::rule_survives_rekey(&parsed, start, &keys, wire)
-        {
-            return Err(WriteError {
-                field: "recurrence rrule",
-                reason: RULE_OFF_CLOCK,
-            });
+    let fixed_clock = fixed.map(FixedStart::clock);
+    // The fallback labels the input clock without shifting any wall time.
+    // Treat both sides as that clock so nominal RDATE periods stay nominal.
+    let keys = fixed_clock
+        .clone()
+        .unwrap_or_else(|| series_clock(start, zones));
+    let wire = fixed_clock.as_ref().unwrap_or(wire);
+    if let Some(rule) = parsed_write_rule(recurrence)? {
+        if !shared_dates::rule_survives_rekey(&rule, start, &keys, wire) {
+            return Err(RULE_REPRESENTATION);
         }
-        lines.push(format!("RRULE:{}", plain_value("recurrence rrule", rrule)?));
+        // A save that keeps a fixed TZID has the same cutoff requirements
+        // as the create. Replacing a rule must preserve the intended last
+        // meeting even when the caller reuses its original local cutoff.
+        let text = match wire.name().and(wire.zone()).and_then(constant_offset) {
+            Some(offset) if !start.is_all_day() => rule_on_fixed_clock(&rule, offset)?,
+            _ => rule.as_str().to_owned(),
+        };
+        lines.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
     }
     recurrence_dates::write_lines(
         lines,
@@ -3076,10 +3322,18 @@ fn push_recurrence_on(
     Ok(())
 }
 
-/// Why a rule is refused beside a start whose `DTSTART` is written on another
-/// clock than the one the start spells (`rule_survives_rekey`): a valid rule
-/// this writer cannot carry, so `Unsupported`, not a malformed request.
-pub(crate) const RULE_OFF_CLOCK: &str = "would generate different occurrences once its zoneless offset start is written in UTC; send the start with its time zone, or the start and rule restated in UTC";
+fn parsed_write_rule(recurrence: &EventRecurrence) -> Result<Option<RecurrenceRule>, WriteError> {
+    recurrence.parsed_rule().map_err(|_| WriteError {
+        field: "recurrence rrule",
+        reason: "is not a valid recurrence rule",
+    })
+}
+
+pub(crate) const RULE_OFF_CLOCK: &str = "cannot be represented on the written start clock; supply an explicit zone and a compatible cutoff";
+const RULE_REPRESENTATION: WriteError = WriteError {
+    field: "recurrence rrule",
+    reason: RULE_OFF_CLOCK,
+};
 
 fn event_availability(value: Option<&str>) -> EventAvailability {
     match value.unwrap_or_default().to_ascii_uppercase().as_str() {
@@ -4812,22 +5066,20 @@ mod tests {
         assert!(!body.contains("RECURRENCE-ID"), "{body}");
     }
 
-    /// A zoneless offset start is written in UTC; a rule that would expand on
-    /// the wrong wall clock there is refused, on create and when a start-only
-    /// patch keeps the stored rule.
     #[test]
-    fn a_rule_off_the_written_clock_is_refused() {
+    fn a_zoneless_offset_start_write_keeps_the_rule_on_its_clock() {
         let monday = EventTime::parse("2026-06-01T00:30:00+01:00", None).unwrap();
         let rule = |rrule: &str| EventRecurrence {
             rrule: Some(rrule.to_string()),
             ..EventRecurrence::default()
         };
-        let error =
-            push_recurrence(&mut Vec::new(), &rule("FREQ=WEEKLY;BYDAY=MO"), &monday).unwrap_err();
-        assert_eq!(error.field, "recurrence rrule");
-        let mut lines = Vec::new();
-        push_recurrence(&mut lines, &rule("FREQ=WEEKLY;COUNT=3"), &monday).expect("alike");
-        assert_eq!(lines, ["RRULE:FREQ=WEEKLY;COUNT=3"]);
+        let mut event = writable_create();
+        event.start = monday.clone();
+        event.recurrence = rule("FREQ=WEEKLY;COUNT=3");
+        let body = create_to_ical(&event, "u1");
+        assert!(body.contains("DTSTART:20260531T233000Z\r\n"), "{body}");
+        assert!(body.contains("RRULE:FREQ=WEEKLY;COUNT=3\r\n"), "{body}");
+        assert!(!body.contains("VTIMEZONE"), "{body}");
         // The same date on both clocks: date parts are proven alike.
         let nine = EventTime::parse("2026-06-01T09:00:00+01:00", None).unwrap();
         push_recurrence(&mut Vec::new(), &rule("FREQ=WEEKLY;BYDAY=MO"), &nine).expect("alike");
@@ -4842,10 +5094,12 @@ mod tests {
             start: Some(start),
             ..EventPatch::default()
         };
-        assert_eq!(
-            patch_to_ical(&stored, &moved(monday.clone())),
-            Err(PatchError::UnrepresentableRecurrence)
+        let body = patch_to_ical(&stored, &moved(monday.clone())).expect("fixed clock");
+        assert!(
+            body.contains("DTSTART;TZID=Etc/GMT-1:20260601T003000\r\n"),
+            "{body}"
         );
+        assert!(body.contains("RRULE:FREQ=WEEKLY;BYDAY=MO\r\n"), "{body}");
         assert!(patch_to_ical(&stored, &moved(nine)).is_ok());
         // Restating the rule in the same patch is the way through.
         let restated = EventPatch {
@@ -4892,14 +5146,12 @@ mod tests {
         };
         let body = patch_to_ical(&legacy, &timed).expect("no mode change");
         assert!(body.contains("DTSTART:20260601T003000+0100\r\n"), "{body}");
-        // A real move off the stored clock is still refused.
-        assert_eq!(
-            patch_to_ical(
-                &legacy,
-                &moved(EventTime::parse("2026-06-01T00:15:00+01:00", None).unwrap())
-            ),
-            Err(PatchError::UnrepresentableRecurrence)
-        );
+        let moved_legacy = patch_to_ical(
+            &legacy,
+            &moved(EventTime::parse("2026-06-01T00:15:00+01:00", None).unwrap()),
+        )
+        .expect("a genuine start write selects the fixed clock");
+        assert!(moved_legacy.contains("DTSTART;TZID=Etc/GMT-1:20260601T001500\r\n"));
     }
 
     /// A start stored on a fixed-offset zone is echoed by its zoneless offset
@@ -4928,22 +5180,146 @@ mod tests {
             body.contains("DTSTART;TZID=Etc/GMT-1:20260601T003000\r\n"),
             "{body}"
         );
-        // Another offset naming the same instant is not this clock.
+        // A genuine clock change writes the new offset's zone, even at the
+        // same instant. A DST zone echoed as an offset is also a real write.
+        let body = patch_to_ical(
+            &fixed,
+            &moved(EventTime::parse("2026-06-01T01:30:00+02:00", None).unwrap()),
+        )
+        .expect("a different fixed clock");
+        assert!(body.contains("DTSTART;TZID=Etc/GMT-2:20260601T013000\r\n"));
+        let body = patch_to_ical(
+            &stored("Europe/Paris"),
+            &moved(EventTime::parse("2026-06-01T00:30:00+02:00", None).unwrap()),
+        )
+        .expect("a new clock for the DST series");
+        assert!(body.contains("DTSTART;TZID=Etc/GMT-2:20260601T003000\r\n"));
+    }
+
+    #[test]
+    fn date_cutoffs_survive_a_fixed_zone_annotation_on_an_all_day_start() {
+        let mut event = writable_create();
+        event.start = EventTime::parse("2026-06-01", Some("Etc/UTC".into())).unwrap();
+        event.end = EventTime::parse("2026-06-02", None).unwrap();
+        event.recurrence.rrule = Some("FREQ=DAILY;UNTIL=20260605".into());
+
+        let body = create_to_ical(&event, "u1");
+        assert!(body.contains("DTSTART;VALUE=DATE:20260601\r\n"), "{body}");
+        assert!(
+            body.contains("RRULE:FREQ=DAILY;UNTIL=20260605\r\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn fixed_offset_series_round_trips_and_keeps_its_clock_on_save() {
+        for (input_offset, offset, zone, cutoff) in [
+            ("+01:00", "+0100", "Etc/GMT-1", "20260628T233000Z"),
+            ("+05:30", "+0530", "Bifrost-Fixed-1", "20260628T190000Z"),
+        ] {
+            let mut event = writable_create();
+            event.start =
+                EventTime::parse(format!("2026-06-01T00:30:00{input_offset}"), None).unwrap();
+            event.end = EventTime::parse("2026-06-01T03:30:00+03:00", None).unwrap();
+            event.recurrence = EventRecurrence {
+                rrule: Some("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260629T003000".into()),
+                rdate: vec![RecurrenceDate::from(key("2026-06-02T00:30:00"))],
+                exdate: vec![key("2026-06-08T00:30:00")],
+                ..EventRecurrence::default()
+            };
+            let rule = format!("FREQ=WEEKLY;BYDAY=MO;UNTIL={cutoff}");
+            let body = create_to_ical(&event, "u1");
+            let start_line = format!("DTSTART;TZID={zone}:20260601T003000\r\n");
+            assert!(body.contains(&start_line), "{body}");
+            assert_eq!(body.matches("BEGIN:STANDARD").count(), 1);
+            assert!(body.contains(&format!("TZOFFSETFROM:{offset}\r\nTZOFFSETTO:{offset}")));
+            assert!(body.contains("DTEND:20260601T003000Z\r\n"));
+            assert!(body.contains(&format!("EXDATE;TZID={zone}:20260608T003000\r\n")));
+            let read = |body| {
+                parse_event(
+                    "/cal/one.ics".into(),
+                    CalendarId("/cal/".into()),
+                    None,
+                    body,
+                )
+            };
+            let stored = read(&body);
+            assert_eq!(stored.start.timezone(), Some(zone));
+            assert_eq!(stored.start.resolved_instant(), event.start.instant());
+            assert_eq!(
+                stored.end.as_ref().unwrap().resolved_instant(),
+                event.end.instant()
+            );
+            assert_eq!(stored.recurrence.rrule.as_deref(), Some(rule.as_str()));
+            assert_eq!(stored.recurrence.rdate, event.recurrence.rdate);
+            assert_eq!(stored.recurrence.exdate, event.recurrence.exdate);
+            assert!(!stored.recurrence.incomplete);
+
+            let echo = EventPatch {
+                start: Some(event.start.clone()),
+                ..EventPatch::default()
+            };
+            assert_eq!(patch_to_ical(&stored, &echo).expect("offset echo"), body);
+            let replace = EventPatch {
+                recurrence: Some(RecurrenceEdit::Set(event.recurrence.clone())),
+                ..echo.clone()
+            };
+            let replaced = patch_to_ical(&stored, &replace).expect("replace recurrence");
+            assert!(replaced.contains(&start_line), "{replaced}");
+            assert!(
+                replaced.contains(&format!("RRULE:{rule}\r\n")),
+                "{replaced}"
+            );
+            let clear = EventPatch {
+                recurrence: Some(RecurrenceEdit::Clear),
+                ..echo
+            };
+            let cleared = patch_to_ical(&stored, &clear).expect("clear recurrence");
+            assert!(cleared.contains(&start_line), "{cleared}");
+            let saved = read(&cleared);
+            assert_eq!(saved.start, stored.start);
+            assert_eq!(saved.recurrence, EventRecurrence::default());
+        }
+    }
+
+    #[test]
+    fn fixed_offset_series_patch_allocates_a_name_around_resource_definitions_and_references() {
+        let stored = parse_event(
+            "/cal/one.ics".into(),
+            CalendarId("/cal/".into()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Etc/GMT-1\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260531T230000Z\r\nDTEND;TZID=Etc/GMT-1:20260601T030000\r\nRRULE:FREQ=WEEKLY;BYDAY=SU;UNTIL=20260628T230000Z\r\nBEGIN:VALARM\r\nX-OTHER;TZID=Bifrost-Fixed-1:20260601T090000\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let start = EventTime::parse("2026-06-01T00:30:00+01:00", None).unwrap();
+        let patch = EventPatch {
+            start: Some(start.clone()),
+            ..EventPatch::default()
+        };
         assert_eq!(
-            patch_to_ical(
-                &fixed,
-                &moved(EventTime::parse("2026-06-01T01:30:00+02:00", None).unwrap())
-            ),
+            patch_to_ical(&stored, &patch),
             Err(PatchError::UnrepresentableRecurrence)
         );
-        // Paris is on +02:00 in June, never one constant offset.
-        assert_eq!(
-            patch_to_ical(
-                &stored("Europe/Paris"),
-                &moved(EventTime::parse("2026-06-01T00:30:00+02:00", None).unwrap())
-            ),
-            Err(PatchError::UnrepresentableRecurrence)
+        let patch = EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260629T003000".into()),
+                ..EventRecurrence::default()
+            })),
+            ..patch
+        };
+        let body = patch_to_ical(&stored, &patch).expect("a collision-free fixed zone");
+        assert!(
+            body.contains("DTSTART;TZID=Bifrost-Fixed-2:20260601T003000\r\n"),
+            "{body}"
         );
+        assert!(body.contains("RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260628T233000Z\r\n"));
+        let saved = parse_event(
+            "/cal/one.ics".into(),
+            CalendarId("/cal/".into()),
+            None,
+            &body,
+        );
+        assert_eq!(saved.start.resolved_instant(), start.instant());
+        assert_eq!(saved.end, stored.end);
     }
 
     /// A recurrence-only patch keeps a stored legacy offset `DTSTART`, so the

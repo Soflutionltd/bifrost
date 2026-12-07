@@ -317,10 +317,10 @@ impl SeriesClock {
 
 /// Whether `rule`, written beside `start` on the `wire` clock, is proven to
 /// generate the occurrences it names on `keys`, the clock the caller's start
-/// names (see [`RecurrenceRule::expands_alike_after_shift`]). The two differ
-/// only when a provider writes a zoneless explicit-offset start in UTC; the
-/// keys are rekeyed for that, and the rule text cannot be, so a writer refuses
-/// the rule this returns `false` for rather than move the meetings.
+/// names (see [`RecurrenceRule::expands_alike_after_shift`]). Writers use
+/// this before encoding a zoneless explicit-offset start in UTC. Keys can
+/// be rekeyed for UTC, while the rule needs this proof to keep the meetings
+/// at their intended instants.
 ///
 /// `false` whenever the shift cannot be shown constant: a clock without fixed
 /// offset rules, or a start with no instant.
@@ -353,6 +353,24 @@ pub fn rule_survives_rekey(
         return false;
     };
     rule.expands_alike_after_shift(spelled, written)
+}
+
+/// The IANA name for a whole-hour fixed offset, verified against the tz database.
+#[must_use]
+pub fn fixed_offset_iana_name(offset: Offset) -> Option<String> {
+    let seconds = offset.seconds();
+    let hours = seconds / 3600;
+    if seconds % 3600 != 0 || !(-12..=14).contains(&hours) {
+        return None;
+    }
+    let name = if hours == 0 {
+        "Etc/GMT".to_string()
+    } else {
+        format!("Etc/GMT{:+}", -hours)
+    };
+    let zone = TimeZone::get(&name).ok()?;
+    (zone.following(Timestamp::MIN).next().is_none() && zone.to_offset(Timestamp::MIN) == offset)
+        .then_some(name)
 }
 
 /// Whether two distinct date-time keys among `keys` name the same instant on

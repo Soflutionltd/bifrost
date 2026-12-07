@@ -1239,8 +1239,8 @@ fn patch_error(operation: AccountOperation, error: PatchError) -> AccountError {
 /// message, so a hostile string cannot reach a log through it.
 ///
 /// The exceptions are an explicit instant its zone cannot carry (the second
-/// pass of a fall-back hour) and a rule not proven to expand alike once its
-/// zoneless offset start is written in UTC, and a bound the event's own
+/// pass of a fall-back hour), a rule whose cutoff cannot be represented on
+/// its written start clock, and a bound the event's own
 /// VTIMEZONE cannot be checked against or reads as another instant: the
 /// request is valid, the representation is not, so each is a
 /// data-representation refusal rather than a client bug.

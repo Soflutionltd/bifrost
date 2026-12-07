@@ -115,6 +115,13 @@ impl Zones {
         self.defined.contains_key(tzid)
     }
 
+    /// An explicit definition that keeps this offset over the whole range.
+    pub(super) fn defines_fixed(&self, tzid: &str, offset: Offset) -> bool {
+        matches!(self.defined.get(tzid), Some(Definition::Zone(zone))
+            if zone.following(Timestamp::MIN).next().is_none()
+                && zone.to_offset(Timestamp::MIN) == offset)
+    }
+
     /// The rules `tzid` resolves by, when there are any.
     pub(super) fn zone(&self, tzid: &str) -> Option<TimeZone> {
         match self.lookup(tzid) {

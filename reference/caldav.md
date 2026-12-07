@@ -626,7 +626,7 @@ its scope and action.
   member. The writer emits one line per value on the clock `DTSTART` is written
   in (`TZID=` it, `Z` for a UTC start, bare for floating, `;VALUE=DATE:` /
   `;VALUE=PERIOD:`), rekeyed from the clock the start names when the two differ
-  (a zoneless `09:00+01:00` start is written in UTC, and so are its keys), and
+  (a zoneless offset start written in UTC also writes its keys in UTC), and
   refuses as `WriteError` a key it cannot convert and a period that does not run
   forwards. A value the reader cannot put on the series clock - one that must be
   converted through a TZID nothing resolves, a value type the property
@@ -671,12 +671,21 @@ its scope and action.
   meeting, or a bare-`Z` start restated under a named `Etc/UTC`, is refused
   too, since proving a kept value still does its job needs an expansion (or
   a zone equivalence) the writer does not do.
-  The `RRULE` text is written as given and cannot be rekeyed like the date
-  lines, so beside a zoneless offset start written in UTC a rule not proven to
-  expand alike there (`rule_survives_rekey`, `reference/types.md`) is refused
-  `Unsupported`; so is a start-only patch that moves such a start off its
-  stored clock while keeping an `RRULE` not proven alike. An echo of the stored
-  start, however spelled, is no move and keeps the stored `DTSTART` line
+  A genuinely written zoneless offset start uses UTC when its rule is absent
+  or `rule_survives_rekey` proves that the rule expands alike in UTC
+  (`reference/types.md`). Otherwise the writer keeps the caller's fixed-offset
+  clock so saving a copied series preserves its meeting times and weekdays.
+  It uses a verified `Etc/GMT` name when the resource can use it at that
+  offset. Fractional offsets and conflicting definitions use a resource-local
+  `Bifrost-Fixed-N` name allocated around existing definitions and TZID
+  references. The fixed zone has a single STANDARD observance with equal
+  offsets. Recurrence keys use that zone and read-back carries its name.
+  A supplied local DATE-TIME `UNTIL` beside a timed start with a fixed TZID
+  is converted to UTC on that clock, including when a save keeps the stored
+  start. A DATE or a local leap-second cutoff is refused for that timed start.
+  A kept cutoff still requires restating the recurrence when moving the
+  start. An explicit `DTEND` retains its own clock and instant.
+  An echo of the stored start keeps the stored `DTSTART` line
   verbatim (`start_is_echo`: a zoneless instant restated as the same instant
   without a zone, a zoned one with the same TZID, wall clock and instant, a
   start under a zone the resource resolves to one constant offset such as

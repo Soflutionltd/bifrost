@@ -236,12 +236,6 @@ pub(crate) fn create(
     event: EventCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
     Box::pin(async move {
-        validate_shared_recurrence(
-            &event.recurrence,
-            Some(&event.start),
-            event.is_all_day(),
-            AccountOperation::EventCreate,
-        )?;
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
         let mut set = CalendarEventSet::new();
         let create_id = set.create_item(jmap_create_from_event(
@@ -325,14 +319,6 @@ pub(crate) fn update(
             Some((_, read_state)) if !read_state.is_empty() => Some(read_state.clone()),
             _ => expected,
         };
-        if let Some(recurrence) = patch.recurrence_write() {
-            validate_shared_recurrence(
-                recurrence,
-                context.start.as_ref(),
-                context.is_all_day,
-                AccountOperation::EventUpdate,
-            )?;
-        }
         if patch.recurrence_write().is_some()
             && let Some((raw, _)) = &current
             && stored_keys_unreadable(raw)

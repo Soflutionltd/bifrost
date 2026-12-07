@@ -1090,7 +1090,13 @@ fn rekey_gate(
         start: Some(start.clone()),
         // An empty end keeps the stored duration (the time patch rule).
         end: Some(EventTime::from_observed(String::new(), None)),
-        recurrence: supplied.cloned().map(RecurrenceEdit::Set),
+        recurrence: supplied.map(|recurrence| {
+            if recurrence.is_schedule_empty() {
+                RecurrenceEdit::Clear
+            } else {
+                RecurrenceEdit::Set(recurrence.clone())
+            }
+        }),
         ..EventPatch::default()
     };
     let encoded =
@@ -1240,32 +1246,141 @@ fn a_named_zone_series_move_over_kept_keys_is_refused() {
     assert!(rekey_gate(&paris("2026-06-01T10:00:00"), Some(&restated), &ruled).is_err());
 }
 
-/// A zoneless offset start is written in `Etc/UTC`, and its rule's BY parts
-/// cannot be rekeyed with it: a rule that would expand on the wrong wall
-/// clock is refused, supplied or kept; one proven alike passes.
 #[test]
-fn a_rule_off_the_written_clock_is_refused() {
+fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     let monday = time("2026-06-01T00:30:00+01:00");
     let rule = |rrule: &str| EventRecurrence {
         rrule: Some(rrule.into()),
         ..EventRecurrence::default()
     };
-    for operation in [AccountOperation::EventCreate, AccountOperation::EventUpdate] {
-        let error = validate_shared_recurrence(
-            &rule("FREQ=WEEKLY;BYDAY=MO"),
-            Some(&monday),
-            false,
-            operation,
-        )
-        .expect_err("Monday becomes Sunday in UTC");
-        assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
-    }
     let op = AccountOperation::EventCreate;
-    validate_shared_recurrence(&rule("FREQ=WEEKLY;COUNT=3"), Some(&monday), false, op)
-        .expect("no part reads the date");
-    let nine = time("2026-06-01T09:00:00+01:00");
-    validate_shared_recurrence(&rule("FREQ=WEEKLY;BYDAY=MO"), Some(&nine), false, op)
-        .expect("keeps its date");
+    let mut event = EventCreate {
+        calendar_id: CalendarId("cal".into()),
+        title: None,
+        description: None,
+        location: None,
+        start: monday.clone(),
+        end: time("2026-05-31T20:30:00-04:00"),
+        status: EventStatus::Confirmed,
+        availability: EventAvailability::Busy,
+        visibility: EventVisibility::Default,
+        organizer: None,
+        attendees: Vec::new(),
+        recurrence: EventRecurrence {
+            exdate: vec![okey("2026-06-08T00:30:00")],
+            ..rule("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260628T233000Z")
+        },
+    };
+    let fixed = jmap_create_from_event(&event, op).expect("fixed-offset recurrence");
+    assert_eq!(fixed.properties["start"], "2026-06-01T00:30:00");
+    assert_eq!(fixed.properties["timeZone"], "Etc/GMT-1");
+    assert_eq!(fixed.properties["duration"], "PT3600S");
+    assert_eq!(
+        fixed.properties["recurrenceRules"][0]["until"],
+        "2026-06-29T00:30:00"
+    );
+    assert_eq!(
+        fixed.properties["recurrenceOverrides"]["2026-06-08T00:30:00"]["excluded"],
+        true
+    );
+
+    let mut raw = fixed.properties.clone();
+    raw.insert("id".into(), json!("e1"));
+    let fixed_read = stored_event(Value::Object(raw));
+    let master = series_from_jmap(fixed_read.clone(), op)
+        .expect("read back")
+        .master;
+    assert_eq!(master.start.timezone(), Some("Etc/GMT-1"));
+    assert_eq!(master.start.resolved_instant(), monday.instant());
+    assert_eq!(
+        master.end.as_ref().and_then(EventTime::resolved_instant),
+        event.end.instant()
+    );
+    assert_eq!(master.recurrence.exdate, event.recurrence.exdate);
+    let saved =
+        rekey_gate(&monday, None, &fixed_read).expect("offset echo with kept keys and cutoff");
+    assert!(!saved.properties.contains_key("start"));
+    assert!(!saved.properties.contains_key("timeZone"));
+    let clear = rekey_gate(&monday, Some(&EventRecurrence::default()), &fixed_read)
+        .expect("clear recurrence by offset echo");
+    assert_eq!(clear.properties["recurrenceRules"], Value::Null);
+    assert!(!clear.properties.contains_key("timeZone"));
+    let replaced = rekey_gate(
+        &monday,
+        Some(&rule("FREQ=DAILY;UNTIL=20260628T233000Z")),
+        &fixed_read,
+    )
+    .expect("replace recurrence by offset echo");
+    assert_eq!(
+        replaced.properties["recurrenceRules"][0]["until"],
+        "2026-06-29T00:30:00"
+    );
+    assert!(!replaced.properties.contains_key("timeZone"));
+    assert!(rekey_gate(&time("2026-06-01T00:45:00+01:00"), None, &fixed_read).is_err());
+
+    event.end = time("2026-06-01T01:30:00");
+    assert!(
+        jmap_create_from_event(&event, op).is_err(),
+        "end has no zone of its own"
+    );
+    event.end = time("2026-06-01T00:30:00Z");
+    let update = rekey_gate(
+        &monday,
+        Some(&event.recurrence),
+        &stored_event(json!({
+            "id": "e1", "start": "2026-06-01T09:00:00", "timeZone": "Etc/UTC",
+        })),
+    )
+    .expect("update switches to the fixed clock");
+    for property in [
+        "start",
+        "timeZone",
+        "recurrenceRules",
+        "recurrenceOverrides",
+    ] {
+        assert_eq!(
+            update.properties[property], fixed.properties[property],
+            "{property}"
+        );
+    }
+
+    event.start = time("2026-06-01T00:30:00+01:30");
+    let error = jmap_create_from_event(&event, op).expect_err("fractional start still refused");
+    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+
+    event.start = monday.clone();
+    event.recurrence.rrule = Some("FREQ=WEEKLY;COUNT=3".into());
+    let utc = jmap_create_from_event(&event, op).expect("equivalent UTC wire clock");
+    assert_eq!(utc.properties["start"], "2026-05-31T23:30:00");
+    assert_eq!(utc.properties["timeZone"], "Etc/UTC");
+    assert_eq!(
+        utc.properties["recurrenceOverrides"]["2026-06-07T23:30:00"]["excluded"],
+        true
+    );
+    let sunday_rule = EventRecurrence {
+        exdate: vec![okey("2026-06-07T23:30:00")],
+        ..rule("FREQ=WEEKLY;BYDAY=SU")
+    };
+    let utc_echo = rekey_gate(
+        &monday,
+        Some(&sunday_rule),
+        &stored_event(json!({
+            "id": "e1", "start": "2026-05-31T23:30:00", "timeZone": "Etc/UTC",
+            "recurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "weekly",
+                "byDay": [{ "@type": "NDay", "day": "su" }] }],
+        })),
+    )
+    .expect("UTC echo stays on Sunday when the recurrence is restated");
+    assert_eq!(utc_echo.properties["start"], "2026-05-31T23:30:00");
+    assert_eq!(utc_echo.properties["timeZone"], "Etc/UTC");
+    assert_eq!(
+        utc_echo.properties["recurrenceRules"][0]["byDay"][0]["day"],
+        "su"
+    );
+    assert_eq!(
+        utc_echo.properties["recurrenceOverrides"]["2026-06-07T23:30:00"]["excluded"],
+        true
+    );
 
     let stored = |rule: Value| -> JmapCalendarEvent {
         serde_json::from_value(json!({
@@ -1279,9 +1394,11 @@ fn a_rule_off_the_written_clock_is_refused() {
     let by_monday = stored(
         json!({ "@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{ "@type": "NDay", "day": "mo" }] }),
     );
-    let error =
-        rekey_gate(&monday, None, &by_monday).expect_err("kept rule would move to Monday nights");
-    assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    let kept = rekey_gate(&monday, None, &by_monday).expect("kept rule gets a fixed clock");
+    assert_eq!(kept.properties["timeZone"], "Etc/GMT-1");
+    let undecodable =
+        stored(json!({ "@type": "RecurrenceRule", "frequency": "weekly", "byDay": false }));
+    assert!(rekey_gate(&monday, None, &undecodable).is_err());
     rekey_gate(&monday, Some(&rule("FREQ=WEEKLY")), &by_monday)
         .expect("a restated rule is checked as supplied");
     let plain = stored(json!({ "@type": "RecurrenceRule", "frequency": "weekly" }));
@@ -2400,18 +2517,9 @@ fn recurrence_only_patch_with_until_demands_the_current_event() {
         ..EventPatch::default()
     };
     assert!(event_patch_needs_context(&recurrence_only));
-    // Without that read the conversion cannot succeed, and the guard that
-    // `update` runs first turns it into Unsupported. (The payload builder
-    // also rejects a failed conversion on its own, so this validation is
-    // an early door, not the only thing standing between a bad patch and
-    // an erased recurrence.)
-    let error = validate_shared_recurrence(
-        recurrence_only.recurrence_write().expect("recurrence"),
-        None,
-        false,
-        AccountOperation::EventUpdate,
-    )
-    .expect_err("no context, no conversion");
+    // Without that read the payload builder refuses the cutoff.
+    let error = patch_with_patch_context(&recurrence_only, AccountOperation::EventUpdate)
+        .expect_err("no context, no conversion");
     assert!(matches!(
         error.kind(),
         bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
