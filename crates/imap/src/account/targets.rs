@@ -195,6 +195,11 @@ impl TargetBatch {
         })
     }
 
+    pub(crate) fn into_ids(mut self) -> Vec<DecodedObjectId> {
+        self.settled = true;
+        std::mem::take(&mut self.targets)
+    }
+
     /// Take the target permits for streaming publication. A dropped walk may
     /// leave targets unresolved, but each permit can still answer at most once.
     pub(crate) fn settle_streaming(mut self) -> Vec<Target> {

@@ -278,13 +278,14 @@ impl WireReader {
             let mut grant = tokio::select! {
                 biased;
                 () = gate.withdrawn() => return false,
+                () = gate.stopped() => return false,
                 grant = self.metering.budget.ready(BandwidthDirection::Outbound, len) => grant,
             };
             if !grant.offer() {
                 // The policy epoch moved under the ready grant; wait again.
                 continue;
             }
-            if gate.commit() {
+            if gate.commit_wire() {
                 self.first_write = Some(grant);
                 return true;
             }

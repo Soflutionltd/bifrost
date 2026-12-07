@@ -51,6 +51,7 @@ const WITHDRAWN: u8 = 3;
 pub(in crate::connection) struct CommitGate {
     state: AtomicU8,
     trace: Option<CommandTrace>,
+    fence: Option<super::bulk::BulkCommandFence>,
     /// Woken by a withdrawal from CLAIMED, so a driver parked on its first
     /// bandwidth grant for a command nobody wants returns at once.
     wake: Notify,
@@ -63,6 +64,7 @@ impl CommitGate {
         Self {
             state: AtomicU8::new(COMMITTED),
             trace: None,
+            fence: None,
             wake: Notify::new(),
         }
     }
@@ -77,6 +79,25 @@ impl CommitGate {
         {
             Ok(_) | Err(COMMITTED) => true,
             Err(_) => false,
+        }
+    }
+
+    pub(super) fn commit_wire(&self) -> bool {
+        if let Some(fence) = &self.fence
+            && !fence.admit()
+        {
+            return false;
+        }
+        self.commit()
+    }
+
+    pub(super) async fn stopped(&self) {
+        match &self.fence {
+            Some(fence) => {
+                fence.stopped().await;
+                fence.reject();
+            }
+            None => std::future::pending().await,
         }
     }
 
@@ -208,17 +229,19 @@ pub(super) fn reply_channel<P, T>(
     payload: P,
     abandoned: &AtomicBool,
 ) -> (Reply<P, T>, Pending<'_, P, T>) {
-    traced_reply_channel(payload, abandoned, None)
+    traced_reply_channel(payload, abandoned, None, None)
 }
 
 pub(super) fn traced_reply_channel<P, T>(
     payload: P,
     abandoned: &AtomicBool,
     trace: Option<CommandTrace>,
+    fence: Option<super::bulk::BulkCommandFence>,
 ) -> (Reply<P, T>, Pending<'_, P, T>) {
     let gate = Arc::new(CommitGate {
         state: AtomicU8::new(QUEUED),
         trace,
+        fence,
         wake: Notify::new(),
     });
     let payload = Arc::new(Mutex::new(Some(payload)));

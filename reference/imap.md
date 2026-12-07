@@ -2719,7 +2719,12 @@ the complete UID baseline.
 
 ### Per-folder mutation failure contract
 
-`mutate::mutation_stream` emits no trailing global `SyncEvent::Terminated` for a recoverable folder failure: a preparation failure surfaces as one per-item outcome for every target in that folder (carrying the classified `AccountError`; `Uncertain` on `InFlight` evidence, `Failed` otherwise), and the loop continues to the next folder. Preparation-command evidence is restamped `Unsent` relative to the mutation, since the STORE / MOVE / EXPUNGE has not been sent. Shared-folder permission denials are first converted to scoped `ScopeRevoked`, so they remain per-folder failures. Stream-level `Terminated` is reserved for failures that prevent any further folder attempt (personal authorization loss, schema/capability break); `stream_terminating` is the gate. The decoded ids are moved into `run_folder_mutation`, not cloned per batch: every failure it can raise (`FolderMutationFailure`) happens in `open_folder_for_mutation`, before a single outcome is minted, so the error hands the whole id vector back and the fallback lane mints from that. Once the folder is open, the per-group paths are infallible by type - they return outcomes, not `Result` - which is what makes moving the ids in safe.
+A recoverable folder preparation failure produces one per-item outcome for
+each affected target, then the worker continues to the next folder. The
+preparation command's evidence is restamped Unsent relative to the mutation.
+Shared-folder permission denials become scoped `ScopeRevoked` failures.
+Account-wide authorization loss or a schema or capability break publishes
+the affected per-item verdicts before ending with `Terminated`.
 
 Inventory commits its in-memory cursor only after both its final batch (when
 nonempty) and terminal checkpoint have entered the output channel, matching
@@ -2727,20 +2732,28 @@ the changes path. A failed send leaves the previous cursor hint intact.
 
 ### Mutation batch shape
 
-Every per-item `mutation_stream` outcome rides a batch sized by the same
-`ImapAccountConfig::mutation_batch_size` window (at least one), on all three lanes; no lane emits one batch per
-id. A stream-level `Terminated` is the account-wide exception described
-above: it ends the stream before later groups or input windows can be answered.
-The grouped lane flushes one batch per folder group per window. The two
-lanes that never reach a folder are accumulated to the same window and flushed
-through `flush_items`: ids rejected by `validated_move_destination` (a bulk move
-whose destination is not a folder scope, refused before any source folder is
-opened), and ids `decode_object_id` refuses, which are buffered alongside the
-decodable ones and emitted just before each grouped flush. Undecodable ids count
-toward `buffered`, so an input that is entirely undecodable still flushes on the
-window rather than growing without bound behind a folder group that never fills.
-`flush_items` sends nothing when its accumulator is empty, so a flush point costs
-no send unless it has something to say.
+The bulk worker pulls a window of at most
+`ImapAccountConfig::mutation_batch_size` targets (at least one). Invalid
+destinations and undecodable IDs produce local verdicts within that window.
+Decodable IDs are grouped by folder and retained generation. Flags and
+destroy then partition by MODSEQ guard. The stream requests work as it is
+polled, and each group publishes its verdicts before the following group
+can start. When a guarded STORE settles some UIDs and leaves others needing
+a follow-up, the settled UIDs are published before the follow-up starts.
+
+Each live submission registers its stop with the IMAP close gate. Input,
+checkout, SELECT and the retained mutation turn can all be interrupted
+before the first write. The driver admits a unit's first write after its
+first bandwidth grant, ordered against stop and account close. A SELECT
+grants no permission to write. After an acknowledged COPY or an effective
+STORE, the owned worker completes that unit's applicable STORE, EXPUNGE
+or verification legs, retaining any partial-commit evidence if the
+connection closes. This lets an enterprise user detach without losing a
+known verdict or leaving a compound mutation half-applied solely because
+the consumer left. Handed-off targets whose writes stop before dispatch
+receive `StoppedBeforeDispatch`. The worker can publish an admitted unit
+and the remaining buffered window without waiting for the consumer, and
+leaves input when the consumer drops or the stop trips.
 
 Batch shape carries no meaning downstream: bifrost-sync's mutation consumer keys
 per-item outcomes by `ObjectId` and reads `BatchOutcome`'s own builder push-order
@@ -2759,7 +2772,7 @@ in-crate tests: compile-time ambiguity assertions forbid infallible String and
 str conversions into MailboxName, and the search chaining test checks the
 internal builder's example output without an inaccessible external import.
 
-Every streaming task (`inventory_stream`, `changes_stream`, `get_stream`, `open_raw_rfc822`, `mutation_stream`) treats a `tx.send` failure on a dropped output receiver as silent termination: the task returns without synthesizing any `crate::Error` or fatal `Terminated`. The error funnel is reserved for wire failures and structural invariant breaks; a consumer walking away from its stream is not an error.
+Streaming tasks treat a failed send on a dropped output receiver as silent termination: the task returns without synthesizing any `crate::Error` or fatal `Terminated`. The error funnel is reserved for wire failures and structural invariant breaks; a consumer walking away from its stream is not an error.
 
 ### Terminated-event helper
 

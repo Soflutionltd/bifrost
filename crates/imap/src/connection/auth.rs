@@ -809,15 +809,35 @@ impl ImapConnection {
         deadline: Option<tokio::time::Instant>,
         command: impl FnOnce(super::reply::Reply<P, Result<T, Error>>) -> driver::DriverCommand,
     ) -> Result<T, Error> {
-        use super::reply::{CommandTrace, Expired, may_send, on_expiry, traced_reply_channel};
-        let reserved = match deadline {
-            Some(deadline) => {
-                match tokio::time::timeout_at(deadline, self.cmd_tx.reserve()).await {
-                    Ok(result) => result,
-                    Err(_) => return Err(Error::timeout().with_attempt(TransmissionState::Unsent)),
+        use super::reply::{
+            CommandTrace, Expired, Withdrawal, may_send, on_expiry, traced_reply_channel,
+        };
+        let fence = super::bulk::BulkCommandFence::for_command();
+        let reserve = async {
+            let permit = match deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, self.cmd_tx.reserve()).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            return Err(Error::timeout().with_attempt(TransmissionState::Unsent));
+                        }
+                    }
                 }
+                None => self.cmd_tx.reserve().await,
+            };
+            Ok(permit)
+        };
+        let reserved = if let Some(fence) = &fence {
+            tokio::select! {
+                biased;
+                () = fence.stopped() => {
+                    fence.reject();
+                    return Err(Error::closed().with_attempt(TransmissionState::Unsent));
+                }
+                reserved = reserve => reserved?,
             }
-            None => self.cmd_tx.reserve().await,
+        } else {
+            reserve.await?
         };
         let Ok(permit) = reserved else {
             return Err(self.observe_driver_panic(TransmissionState::Unsent).await);
@@ -829,12 +849,29 @@ impl ImapConnection {
             payload,
             &self.abandoned,
             Some(CommandTrace::enqueued(self.connection_id, "wire")),
+            fence.clone(),
         );
         permit.send(command(reply));
-        let received = match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, pending.recv()).await {
-                Ok(result) => result,
-                Err(_) => {
+        let mut stop = fence.as_ref();
+        let received = loop {
+            let cancelled = async {
+                match stop {
+                    Some(fence) => fence.stopped().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let receive = async {
+                match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, pending.recv()).await.ok(),
+                    None => Some(pending.recv().await),
+                }
+            };
+            tokio::select! {
+                biased;
+                answer = receive => {
+                    if let Some(result) = answer {
+                        break result;
+                    }
                     return match on_expiry(&mut pending) {
                         Expired::Answer(answer) => answer,
                         Expired::Withdrawn => {
@@ -843,11 +880,24 @@ impl ImapConnection {
                         Expired::Committed => Err(Error::timeout_inflight()),
                     };
                 }
-            },
-            None => pending.recv().await,
+                () = cancelled => {
+                    if pending.withdraw() == Withdrawal::Withdrawn {
+                        if let Some(fence) = stop {
+                            fence.reject();
+                        }
+                        return Err(Error::closed().with_attempt(TransmissionState::Unsent));
+                    }
+                    // The driver already owns the exchange. Read its evidence
+                    // so a successful first leg can complete its own unit.
+                    stop = None;
+                }
+            }
         };
         match received {
             Ok(result) => result,
+            Err(_) if fence.is_some_and(|fence| fence.rejected()) => {
+                Err(Error::closed().with_attempt(TransmissionState::Unsent))
+            }
             Err(phase) => Err(self.observe_driver_panic(phase.attempt()).await),
         }
     }

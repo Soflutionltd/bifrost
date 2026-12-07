@@ -449,6 +449,7 @@ pub(crate) struct ImapAccountInner {
     /// (`wakes.rs`).
     pub(crate) wakes: Arc<wakes::ScopeWakes>,
     pub(crate) shutdown: CancellationToken,
+    bulk_admission: Arc<bifrost_types::BulkAdmissionGate>,
     pub(crate) close_completion: std::sync::OnceLock<close::Completion>,
     pub(crate) send_gate: tokio::sync::RwLock<()>,
     pub(crate) bandwidth_budget: bifrost_net_core::BandwidthBudget,
@@ -542,6 +543,7 @@ impl ImapAccount {
                 establishment_concurrency,
                 wakes,
                 shutdown: CancellationToken::new(),
+                bulk_admission: Arc::new(bifrost_types::BulkAdmissionGate::new()),
                 close_completion: std::sync::OnceLock::new(),
                 send_gate: tokio::sync::RwLock::new(()),
                 bandwidth_budget: parts.bandwidth_budget,
@@ -1238,50 +1240,75 @@ impl Account for ImapAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<bifrost_types::ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_set_flags(
-            self.clone(),
-            targets,
-            op,
-        ))
+        mutate::bulk_set_flags(self.clone(), targets, stop, op)
     }
 
     fn bulk_set_flags_if_version(
         self: std::sync::Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_set_flags_if_version(
-            self.as_ref().clone(),
-            targets,
-            op,
-        ))
+        mutate::bulk_set_flags_if_version(self.as_ref().clone(), targets, stop, op)
     }
 
     // Account: maps shared membership moves to UID MOVE; direct users call uid_move_messages().
     fn bulk_move(
         &self,
         targets: AccountStream<bifrost_types::ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_move(
-            self.clone(),
-            targets,
-            destination,
-        ))
+        mutate::bulk_move(self.clone(), targets, stop, destination)
     }
 
     // Account: maps shared destroy batches to STORE Deleted plus UID EXPUNGE.
     fn bulk_destroy(
         &self,
         targets: AccountStream<bifrost_types::ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutate::bulk_destroy(self.clone(), targets))
+        mutate::bulk_destroy(self.clone(), targets, stop)
+    }
+
+    fn bulk_move_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+        destination: MembershipScope,
+    ) -> bifrost_types::BulkMutationStream {
+        mutate::bulk_without_version_support(
+            self.as_ref().clone(),
+            targets,
+            stop,
+            mutate::MutationKind::Move(destination),
+        )
+    }
+
+    fn bulk_move_from_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+        destination: MembershipScope,
+        _source: Option<MembershipScope>,
+    ) -> bifrost_types::BulkMutationStream {
+        self.bulk_move_if_version(targets, stop, destination)
+    }
+
+    fn bulk_destroy_if_version(
+        self: Arc<Self>,
+        targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        mutate::bulk_without_version_support(
+            self.as_ref().clone(),
+            targets,
+            stop,
+            mutate::MutationKind::Destroy,
+        )
     }
 
     fn add_to_container(

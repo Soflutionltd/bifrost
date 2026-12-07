@@ -213,9 +213,10 @@ async fn destroy_refuses_an_equal_epoch_on_a_not_sticky_selection() {
     let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
     let account = scripted_account(conn, 1);
     let script = Script::start(server, not_sticky("INBOX"));
-    let output = crate::account::mutate::bulk_destroy(
+    let output = crate::account::mutate::mutation_stream(
         account,
         Box::pin(futures::stream::iter([id_in("INBOX")])),
+        crate::account::mutate::MutationKind::Destroy,
     );
     assert_eq!(failure_kinds(output).await, vec![STALE]);
     script.assert_only_the_select().await;

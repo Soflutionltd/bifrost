@@ -9,6 +9,7 @@ pub(crate) type Completion =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<(), AccountError>>>;
 
 pub(crate) fn close(account: ImapAccount) -> AccountFuture<Result<(), AccountError>> {
+    account.bulk_admission.close();
     Box::pin(async move {
         let completion = account
             .close_completion

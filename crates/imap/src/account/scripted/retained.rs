@@ -637,9 +637,10 @@ async fn a_read_only_folder_is_retained_on_its_examine() {
     assert_eq!(server.selections(), selections, "no reselection");
     // A write is refused before its first command: no STORE (or a move's
     // COPY) reaches the read-only selection.
-    let destroyed = crate::account::mutate::bulk_destroy(
+    let destroyed = crate::account::mutate::mutation_stream(
         account.clone(),
         Box::pin(futures::stream::iter([ids[0].clone()])),
+        crate::account::mutate::MutationKind::Destroy,
     )
     .collect::<Vec<_>>()
     .await;

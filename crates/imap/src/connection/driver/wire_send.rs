@@ -86,7 +86,7 @@ pub(super) async fn commit_before_first_write<'w>(
             }
             admitted
         }
-        None => gate.commit(),
+        None => gate.commit_wire(),
     }
 }
 

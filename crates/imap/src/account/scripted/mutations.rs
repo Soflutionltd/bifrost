@@ -1298,3 +1298,275 @@ async fn store_wakes(untagged: &'static str) -> bool {
         }
     }
 }
+
+#[tokio::test]
+async fn bulk_stop_drains_committed_move_and_skips_the_next_folder() {
+    bulk_stop_during_move("IMAP4rev1 MOVE", false).await;
+}
+
+#[tokio::test]
+async fn bulk_stop_allows_copy_fallback_to_finish_its_own_legs() {
+    bulk_stop_during_move("IMAP4rev1 UIDPLUS", true).await;
+}
+
+async fn bulk_stop_during_move(capabilities: &str, fallback: bool) {
+    use bifrost_types::{
+        Account, BulkMutationOutcome, BulkStop, FolderId, ItemOutcome, MembershipScope, SyncEvent,
+    };
+    use futures::{FutureExt, StreamExt};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting(capabilities)).await;
+    let account = scripted_account(conn, 1);
+    let stop = BulkStop::default();
+    let epoch = crate::types::UidValidity::new(5).unwrap();
+    let uid = crate::types::Uid::new(3).unwrap();
+    let first = crate::account::encode_object_id(&inbox(), epoch, uid);
+    let second = crate::account::encode_object_id(
+        &crate::types::MailboxName::new("Later").unwrap(),
+        epoch,
+        uid,
+    );
+    let mut output = account.bulk_move(
+        Box::pin(futures::stream::iter([second.clone(), first.clone()])),
+        stop.clone(),
+        MembershipScope::Folder(FolderId("Archive".into())),
+    );
+    let script = async {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("SELECT \"INBOX\""), "{select}");
+        respond(&mut server, &format!(
+            "* FLAGS (\\Seen \\Deleted)\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 4] ok\r\n{} OK [READ-WRITE] done\r\n",
+            tag_of(&select),
+        )).await;
+        let first_leg = read_line(&mut server).await;
+        let expected = if fallback {
+            "UID COPY 3 "
+        } else {
+            "UID MOVE 3 "
+        };
+        assert!(first_leg.contains(expected), "{first_leg}");
+        stop.stop();
+        respond(
+            &mut server,
+            &format!("{} OK [COPYUID 5 3 20] done\r\n", tag_of(&first_leg)),
+        )
+        .await;
+        if fallback {
+            let store = read_line(&mut server).await;
+            assert!(store.contains("UID STORE 3 "), "{store}");
+            respond(&mut server, &format!("{} OK done\r\n", tag_of(&store))).await;
+            let expunge = read_line(&mut server).await;
+            assert!(expunge.contains("UID EXPUNGE 3"), "{expunge}");
+            respond(
+                &mut server,
+                &format!("* 3 EXPUNGE\r\n{} OK done\r\n", tag_of(&expunge)),
+            )
+            .await;
+        }
+    };
+    let ((), events) = tokio::join!(script, async {
+        let mut events = Vec::new();
+        while let Some(event) = output.next().await {
+            events.push(event);
+        }
+        events
+    });
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(applied), SyncEvent::Batch(stopped), SyncEvent::Done(None)]
+                if matches!(applied.items.as_slice(),
+                    [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))] if success.item == first)
+                && matches!(stopped.items.as_slice(),
+                    [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id == &second)
+        ),
+        "{events:?}"
+    );
+    assert!(
+        read_line(&mut server).now_or_never().is_none(),
+        "the next folder was opened"
+    );
+}
+
+#[tokio::test]
+async fn bulk_close_stops_a_partial_window_parked_on_input() {
+    use bifrost_types::{Account, BulkMutationOutcome, BulkStop, FlagOp, FlagSet, SyncEvent};
+    use futures::StreamExt;
+
+    let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+    let id = crate::account::encode_object_id(
+        &inbox(),
+        crate::types::UidValidity::new(5).unwrap(),
+        crate::types::Uid::new(3).unwrap(),
+    );
+    let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+    let input = futures::stream::iter([id.clone()]).chain(futures::stream::once(async move {
+        let _ = pending_tx.send(());
+        std::future::pending().await
+    }));
+    let output = account.bulk_set_flags(
+        Box::pin(input),
+        BulkStop::default(),
+        FlagOp::Add(FlagSet::from(["$flagged".into()])),
+    );
+    let ((), events) = tokio::join!(
+        async {
+            pending_rx.await.unwrap();
+            // Close admission is synchronous. Leave pool teardown unpolled so
+            // only the submission stop can wake the pending target stream.
+            drop(account.close());
+        },
+        output.collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(stopped), SyncEvent::Done(None)]
+                if matches!(stopped.items.as_slice(),
+                    [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == &id)
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn bulk_stop_while_select_is_pending_refuses_the_write() {
+    use bifrost_types::{Account, BulkMutationOutcome, BulkStop, FlagOp, FlagSet, SyncEvent};
+    use futures::StreamExt;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_account(conn, 1);
+    let stop = BulkStop::default();
+    let id = crate::account::encode_object_id(
+        &inbox(),
+        crate::types::UidValidity::new(5).unwrap(),
+        crate::types::Uid::new(3).unwrap(),
+    );
+    let output = account.bulk_set_flags(
+        Box::pin(futures::stream::iter([id.clone()])),
+        stop.clone(),
+        FlagOp::Add(FlagSet::from(["$flagged".into()])),
+    );
+    let script = async {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("SELECT \"INBOX\""), "{select}");
+        stop.stop();
+    };
+    let ((), events) = tokio::join!(script, output.collect::<Vec<_>>());
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(stopped), SyncEvent::Done(None)]
+                if matches!(stopped.items.as_slice(),
+                    [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == &id)
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn bulk_versioned_move_answers_a_target_taken_as_stop_trips() {
+    use bifrost_types::{
+        Account, BulkMutationOutcome, BulkStop, FolderId, MembershipScope, SyncEvent,
+    };
+    use futures::StreamExt;
+
+    let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1 MOVE")).await;
+    let account = std::sync::Arc::new(scripted_account(conn, 1));
+    let stop = BulkStop::default();
+    let id = crate::account::encode_object_id(
+        &inbox(),
+        crate::types::UidValidity::new(5).unwrap(),
+        crate::types::Uid::new(3).unwrap(),
+    );
+    let stopped = stop.clone();
+    let handed_off = id.clone();
+    let input = futures::stream::once(async move {
+        stopped.stop();
+        handed_off.into()
+    });
+    let events = account
+        .bulk_move_if_version(
+            Box::pin(input),
+            stop,
+            MembershipScope::Folder(FolderId("Archive".into())),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(batch), SyncEvent::Done(None)]
+                if matches!(batch.items.as_slice(),
+                    [BulkMutationOutcome::StoppedBeforeDispatch(stopped)] if stopped == &id)
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn bulk_stop_publishes_store_conflict_before_expunge_verdict() {
+    use bifrost_types::{Account, BulkMutationOutcome, BulkStop, ItemOutcome, SyncEvent};
+    use futures::StreamExt;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE UIDPLUS")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let stop = BulkStop::default();
+    let epoch = crate::types::UidValidity::new(5).unwrap();
+    let entry = account.folders.get(&inbox()).unwrap();
+    for uid in [1, 2] {
+        entry
+            .record_modseq(epoch, uid, crate::types::ModSeq::new(99).unwrap())
+            .unwrap();
+    }
+    let [applied, conflict] = [1, 2].map(|uid| {
+        crate::account::encode_object_id(&inbox(), epoch, crate::types::Uid::new(uid).unwrap())
+    });
+    let mut output = account.bulk_destroy(
+        Box::pin(futures::stream::iter([applied.clone(), conflict.clone()])),
+        stop.clone(),
+    );
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let script = async {
+        let select = read_line(&mut server).await;
+        respond(&mut server, &format!(
+            "{SELECT_PREAMBLE}* 2 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n{} OK [READ-WRITE] selected\r\n",
+            tag_of(&select),
+        )).await;
+        let store = read_line(&mut server).await;
+        assert!(
+            store.contains("UID STORE 1:2 (UNCHANGEDSINCE 99)"),
+            "{store}"
+        );
+        stop.stop();
+        respond(
+            &mut server,
+            &format!("{} OK [MODIFIED 2] partial\r\n", tag_of(&store)),
+        )
+        .await;
+        let expunge = read_line(&mut server).await;
+        assert!(expunge.contains("UID EXPUNGE 1\r\n"), "{expunge}");
+        seen_rx.await.unwrap();
+        respond(
+            &mut server,
+            &format!("* 1 EXPUNGE\r\n{} OK done\r\n", tag_of(&expunge)),
+        )
+        .await;
+    };
+    let ((), events) = tokio::join!(script, async {
+        let first = output.next().await;
+        assert!(
+            matches!(first,
+                Some(SyncEvent::Batch(batch)) if matches!(batch.items.as_slice(),
+                    [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))] if failure.item == conflict)
+            ),
+            "the STORE conflict is final before EXPUNGE answers"
+        );
+        seen_tx.send(()).unwrap();
+        output.collect::<Vec<_>>().await
+    });
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(batch), SyncEvent::Done(None)] if matches!(batch.items.as_slice(),
+                [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))] if success.item == applied)
+        ),
+        "{events:?}"
+    );
+}

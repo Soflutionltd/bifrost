@@ -37,6 +37,7 @@ pub(crate) const LOGOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 mod admission;
 mod append;
 mod auth;
+pub(crate) mod bulk;
 mod config;
 pub(super) mod dispatch;
 pub(super) mod driver;

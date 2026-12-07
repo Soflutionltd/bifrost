@@ -172,6 +172,27 @@ held batch delivered; Graph and JMAP stub transport: no request after stop).
   decided verdicts at the boundaries specified above. No open design decision
   was handed back by link 1.
 
+### Link 2 implementation
+
+- IMAP bulk streams accept the stop and register it against synchronous
+  close admission. Poll-driven demand gates input, folder and generation
+  scheduling, and each MODSEQ group. Stop and receiver drop wake pending
+  input and folder preparation. Buffered targets stopped before dispatch
+  receive their own outcomes. The versioned adapter seeds the inner worker
+  with the target it already took so a stop cannot strand that handoff.
+- The driver checks the first write's fence after bandwidth admission.
+  An acknowledged COPY or effective STORE retains ownership of its own
+  continuation, including fallback, EXPUNGE and verification. The same
+  folder selection can serve a later MODSEQ group only under fresh admission.
+- Each group publishes verdicts before the next group. A STORE's already
+  decided subset publishes before the applied subset's continuation, and
+  preparation verdicts precede a stream termination. Output ownership is
+  bounded by the admitted unit and buffered window, including on shutdown.
+- Hermetic transcripts cover native MOVE, COPY fallback, verdict-first
+  destroy, stop during SELECT, close while input is pending, and a stop
+  at the versioned handoff. The IMAP reference records the contract. No
+  open design decision was handed back.
+
 ### Link 3 implementation
 
 - Gmail registers bulk submissions against account close and fences every

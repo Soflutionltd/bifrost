@@ -123,6 +123,7 @@ impl ImapConnection {
             done_rx,
             &self.abandoned,
             Some(CommandTrace::enqueued(self.connection_id, "idle")),
+            None,
         );
         permit.send(DriverCommand::Idle {
             reply,
