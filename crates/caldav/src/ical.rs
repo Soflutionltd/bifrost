@@ -2,8 +2,7 @@ pub(crate) use bifrost_dav_core::content_line::WriteError;
 #[cfg(test)]
 use bifrost_dav_core::content_line::escape_text;
 use bifrost_dav_core::content_line::{
-    escape_param, fold_lines as fold_ical_lines, param_value, text_value, unescape_param,
-    unescape_text,
+    escape_param, fold_lines as fold_ical_lines, param_value, text_value, unescape_text,
 };
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
@@ -1692,7 +1691,7 @@ impl FixedStart {
             if line.name == "TZID" {
                 occupied.insert(unescape_text(&line.value));
             }
-            occupied.extend(line.params.get_tzid().map(unescape_param));
+            occupied.extend(line.params.get_tzid().map(str::to_owned));
         }
         let name = (1..)
             .map(|suffix| format!("Bifrost-Fixed-{suffix}"))
@@ -1952,8 +1951,8 @@ struct BlockSpan {
 /// RFC 5545 sec 3.1, not the whole leading run the old hand-rolled
 /// unfolder ate) and splits quoted parameter values that legally contain
 /// `:`/`;`/`,` - both classes of bug the previous `split_once(':')` path
-/// had. Values are stored raw (caldata never unescapes); text fields are
-/// unescaped at the point we read them into the model.
+/// had. caldata decodes RFC 6868 parameter escapes and leaves property
+/// values raw. TEXT values are unescaped when we read them into the model.
 ///
 /// Every VEVENT is returned in document order (master first, then each
 /// recurrence override / cancellation), and each block's nested VALARMs
@@ -2307,13 +2306,11 @@ impl Prop {
         })
     }
 
-    /// A parameter carrying free text (CN, TZID) rather than a grammar
-    /// token. caldata hands back the raw parameter, so the RFC 6868 caret
-    /// decoding that undoes [`escape_param`] happens here; without it a
-    /// display name written by us - or by any of the many servers that
-    /// caret-encode - reads back with `^'` in it.
+    /// Own a parameter value already decoded by caldata. Decoding it again
+    /// would change literal caret sequences in saved names and could break
+    /// a TZID's match against the resource's VTIMEZONE.
     fn text_param(&self, name: &str) -> Option<String> {
-        self.param(name).map(unescape_param)
+        self.param(name).map(str::to_owned)
     }
 
     fn value_type_date(&self) -> bool {
@@ -7663,6 +7660,38 @@ mod tests {
     fn parameter_values_use_rfc6868_caret_encoding() {
         assert_eq!(escape_param("Ada \"Ace\" ^ Team"), "Ada ^'Ace^' ^^ Team");
         assert_eq!(escape_param("one\r\ntwo"), "one^ntwo");
+    }
+
+    #[test]
+    fn literal_caret_sequences_survive_parameter_round_trip() {
+        let name = "Ada ^n ^' ^^";
+        let attendee = attendee_to_line(&EventAttendee {
+            email: "ada@example.test".to_string(),
+            name: Some(name.to_string()),
+            role: AttendeeRole::Required,
+            status: RsvpStatus::NeedsAction,
+        })
+        .expect("writable attendee");
+        let tzid = "Site^n";
+        let encoded_tzid = escape_param(tzid);
+        let data = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:{tzid}\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID={encoded_tzid}:20260601T090000\r\n{attendee}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let event = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &data,
+        );
+
+        assert_eq!(
+            event.start.resolved_instant(),
+            Some("2026-06-01T06:00:00Z".parse().unwrap())
+        );
+        assert_eq!(event.attendees[0].name.as_deref(), Some(name));
+        let mut events = [event];
+        restore_resource_local_labels(&mut events);
+        assert_eq!(events[0].start.timezone(), Some(tzid));
     }
 
     #[test]

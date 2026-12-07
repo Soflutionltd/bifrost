@@ -308,8 +308,8 @@ its scope and action.
   `bifrost-types` calendar events. Parsing-in uses `caldata`'s streaming
   `ContentLineParser` (RFC 5545 unfolding that strips exactly one fold WSP,
   and quoted-parameter splitting that tolerates `:`/`;`/`,` inside quoted
-  values). Values are stored raw by caldata; text fields (summary,
-  description, location, CN) are unescaped at read time via a single
+  values). Property values are stored raw by caldata; TEXT fields (summary,
+  description, location) are unescaped at read time via a single
   left-to-right scan. `event_from_ical` projects the ONE VEVENT an event id addresses, and
   `select_block_index` is that selection; the patch writer calls the same
   function (keyed by the event's own `recurrence.recurrence_id`), so a patch
@@ -841,11 +841,12 @@ its scope and action.
   reader's) and `MissingSourceBody` are
   `Internal(InvariantViolated)` with no attempt, because an event projected
   from its own body always has both. Parameter values use
-  RFC 6868 caret encoding in both directions; caldata hands back raw
-  parameters, so the decode of free-text parameters (CN, TZID) is this
-  crate's. RFC 6868 defines no backslash escape, so a backslash is written
-  and read verbatim and CN and TZID both round-trip it. The one legacy
-  tolerance is `normalize_exchange_cn_param`: an unquoted `CN=Doe\, John`
+  RFC 6868 caret encoding on write and are decoded once by caldata on read.
+  Projection and fixed-zone label reservation both use the tokenizer's
+  decoded values. This preserves saved display names and lets literal caret
+  sequences in a TZID match the resource's own VTIMEZONE. RFC 6868 defines no
+  backslash escape, so a backslash is written and read verbatim in CN and TZID.
+  The one legacy tolerance is `normalize_exchange_cn_param`: an unquoted `CN=Doe\, John`
   carrying a genuine `\,` / `\;` separator escape (which caldata would
   otherwise split at the comma) is resolved and re-encoded conformantly
   before tokenization. The CN read path is a pure RFC 6868 decode, which is
@@ -2053,10 +2054,10 @@ factory-returned gate terminate with `AccountClosed`. Repeated close calls succe
 
 `bifrost_dav_core::content_line` owns the 75-octet UTF-8 folding, TEXT
 escaping and unescaping, RFC 6868 parameter encoding and decoding, TEXT and
-parameter validation, and the shared `WriteError`. Both projections call these
-functions directly. URI validation and iCalendar's nonempty raw-value checks
-remain local because their value grammars differ. Unwritable controls are
-refused before I/O rather than stripped: the saved value must match the
+parameter validation, and the shared `WriteError`. CalDAV uses caldata to
+decode parameters during tokenization. URI validation and iCalendar's
+nonempty raw-value checks remain local because their value grammars differ.
+Unwritable controls are refused before I/O rather than stripped: the saved value must match the
 enterprise user's input. Existing protocol writer tests still exercise the
 shared implementation through the real writers.
 
