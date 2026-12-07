@@ -370,7 +370,7 @@ pub(crate) fn update(
                 bifrost_net::url::encode_query_value(&update_fields),
                 bifrost_net::url::encode_query_value(PERSON_FIELDS)
             );
-            let answer: Person = client
+            let answer: UpdateContactAnswer = client
                 .people()
                 .patch(&url, &person, bifrost_net::ReplayPolicy::Never)
                 .await
@@ -384,9 +384,11 @@ pub(crate) fn update(
             // below targets. An Outlook user keeps working with the contact
             // they edited, so the new id is reported rather than left for
             // sync to surface as a destroy plus a create.
-            identity = match answer.resource_name.filter(|name| !name.is_empty()) {
-                Some(name) => Identity::Known(ContactId(name)),
-                None => Identity::Unknown(contact_error(
+            // If the answer has no usable name, the user still expects
+            // acknowledgement that Google stored the edit.
+            identity = match answer.resource_name {
+                Some(Value::String(name)) if !name.is_empty() => Identity::Known(ContactId(name)),
+                _ => Identity::Unknown(contact_error(
                     crate::Error::missing_field("resourceName", UPDATED_WITHOUT_NAME),
                     AccountOperation::ContactUpdate,
                     contact.0.clone(),
@@ -1856,41 +1858,45 @@ mod tests {
     /// unknown id; a photo that would follow is not sent to a guessed name.
     #[tokio::test]
     async fn contact_update_answered_without_a_name_is_unidentified() {
-        let (client, _script) = scripted_client_steps(vec![
-            ok_json(SOURCED_PERSON),
-            ok_json(br#"{"etag":"etag-2"}"#),
-        ]);
-        let updated = update(
-            client,
-            ContactId("people/c1".to_string()),
-            ContactPatch {
-                display_name: Some(Some("Ada Lovelace".to_string())),
-                ..ContactPatch::default()
-            },
-        )
-        .await
-        .expect("fields stored");
-        assert!(updated.id().is_none());
-        assert_eq!(
-            updated.warnings()[0].kind,
-            bifrost_types::WarningKind::UpdatedWithoutIdentity
-        );
+        for answer in [
+            &br#"{"etag":"etag-2"}"#[..],
+            br#"{"resourceName":""}"#,
+            br#"{"resourceName":null}"#,
+            br#"{"resourceName":42}"#,
+            br#"{"resourceName":{}}"#,
+        ] {
+            let (client, _script) =
+                scripted_client_steps(vec![ok_json(SOURCED_PERSON), ok_json(answer)]);
+            let updated = update(
+                client,
+                ContactId("people/c1".to_string()),
+                ContactPatch {
+                    display_name: Some(Some("Ada Lovelace".to_string())),
+                    ..ContactPatch::default()
+                },
+            )
+            .await
+            .expect("fields stored");
+            assert!(updated.id().is_none());
+            assert_eq!(
+                updated.warnings()[0].kind,
+                bifrost_types::WarningKind::UpdatedWithoutIdentity
+            );
 
-        let (client, script) = scripted_client_steps(vec![
-            ok_json(SOURCED_PERSON),
-            ok_json(br#"{"etag":"etag-2"}"#),
-        ]);
-        let error = update(
-            client,
-            ContactId("people/c1".to_string()),
-            name_and_photo_patch(),
-        )
-        .await
-        .expect_err("the photo has no established target");
-        let record = error.partial_commit().expect("the fields landed");
-        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Updated));
-        assert_eq!(record.steps()[0].replay(), StepReplay::Blocking);
-        assert_eq!(script.requests().len(), 2, "no photo request");
+            let (client, script) =
+                scripted_client_steps(vec![ok_json(SOURCED_PERSON), ok_json(answer)]);
+            let error = update(
+                client,
+                ContactId("people/c1".to_string()),
+                name_and_photo_patch(),
+            )
+            .await
+            .expect_err("the photo has no established target");
+            let record = error.partial_commit().expect("the fields landed");
+            assert_eq!(record.steps()[0].effect(), Some(StepEffect::Updated));
+            assert_eq!(record.steps()[0].replay(), StepReplay::Blocking);
+            assert_eq!(script.requests().len(), 2, "no photo request");
+        }
     }
 
     #[test]

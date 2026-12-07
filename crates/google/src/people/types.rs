@@ -28,6 +28,12 @@ pub(crate) struct Person {
     pub(crate) memberships: Option<Vec<Membership>>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateContactAnswer {
+    pub(crate) resource_name: Option<Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PeopleConnectionsResponse {

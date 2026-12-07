@@ -779,11 +779,14 @@ on the provider.
 `contact_update` returns the contact's id afterwards in `ContactUpdated`.
 People documents that an edit linking a contact to a profile (a verified
 email or phone) can change its `resourceName`, so the `updateContact` answer's
-name is the reported id and the target of a following photo leg. An answer
-without a usable name is an unidentified success (`UpdatedWithoutIdentity`,
+name is the reported id and the target of a following photo leg. The update
+decodes only the returned identity. An absent, empty or non-string name is
+an unidentified success (`UpdatedWithoutIdentity`,
 with the `Protocol(MissingField)` leaf); if a photo was still to send, it is
 not sent to a guessed name, and the error carries a partial-commit record of
-the committed fields leg (`Blocking`, targets incomplete). A photo failure
+the committed fields leg (`Blocking`, targets incomplete). An Outlook user
+expects acknowledgement that the fields were saved even if the response
+cannot identify the contact. A photo failure
 after a fields leg that renamed the contact records that leg `Blocking`
 against the new name, since the original request addresses the old one. A
 photo-only update returns the input id. Address-book moves are refused, so
