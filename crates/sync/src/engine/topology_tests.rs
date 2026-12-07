@@ -568,3 +568,58 @@ fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
         .expect("destructive");
     assert_ne!(reissued.issuance(), token.issuance());
 }
+
+#[tokio::test]
+async fn a_topology_cut_blocks_a_fresh_supervisor_establishment() {
+    use super::recovery::ScopeRepair;
+    use super::supervisor::{SupervisorRequest, dispatch};
+
+    let id = AccountId("barred-establishment".into());
+    let store = seeded(&id).await;
+    let provider = Arc::new(account());
+    let engine = attach(&id, &store, vec![Arc::clone(&provider)]).await;
+    let slot = engine.slot(&id).expect("slot");
+    let gone = folder("gone");
+
+    // Model an earlier listing held by the consumer. The supervisor's
+    // rediscovery reads the stub's current listing, which omits the folder.
+    let earlier = evidence_listing(vec![folder("inbox"), gone.clone()]);
+    slot.delivery.install_topology(earlier.clone());
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let (_, before, _) = marker(&first(&mut receiver));
+    drop(slot.pending_deletions.mark(gone.clone()));
+    loop {
+        let event = receiver.recv().await.expect("cut marker");
+        if event.topology_token().is_some() && marker(&event).1 != before {
+            break;
+        }
+    }
+    assert!(slot.delivery.publication_barred(&gone));
+    assert!(!slot.pending_deletions.pending(&gone));
+    assert!(slot.cursors.snapshot(&gone).is_none());
+
+    let establish = || {
+        dispatch(
+            &slot,
+            SupervisorRequest::EstablishIfAbsent {
+                scope: gone.clone(),
+                epoch: slot.cursors.lifecycle_epoch(&gone),
+                generation: Some(slot.current.load().generation()),
+                repair: ScopeRepair::Restart,
+            },
+            slot.deferred_schema_reset.completed(),
+        )
+    };
+
+    establish().await;
+    assert!(
+        !provider.established.lock().unwrap().contains(&gone),
+        "the supervisor must decline provider work for a barred folder"
+    );
+
+    slot.delivery.install_topology(earlier);
+    establish().await;
+    assert!(provider.established.lock().unwrap().contains(&gone));
+
+    engine.detach(&id).await.expect("detach");
+}

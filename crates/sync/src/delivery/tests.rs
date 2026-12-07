@@ -1846,3 +1846,84 @@ async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
     drop(departing);
     assert!(coverage.delivery_gap(&other).is_none());
 }
+
+#[test]
+fn a_rebaseline_page_is_refused_after_its_attempt_is_voided() {
+    use crate::cursor::coverage::RebaselineUnit;
+    use bifrost_types::{Batch, Change, ObjectType, PageBoundary, Rebaseline, RebaselineDomain};
+
+    let h = delivery_harness(8);
+    let evidence = bifrost_types::TopologyEvidence::default();
+    h.delivery.install_topology(evidence.clone());
+    let mut receiver = h.subscribe();
+    receiver.try_recv().expect("bootstrap marker");
+    let scope = CursorScope::Account;
+    let attempt = [1; 16];
+    let demand = [2; 16];
+    let fence = h.coverage.scope_fence(&scope);
+    let event = |unit| {
+        MultiplexerEvent::unacked(
+            EventScope::Cursor(scope.clone()),
+            Arc::new(SyncEvent::Batch(Batch {
+                items: vec![Change::Rebaseline(unit)],
+                page_boundary: PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: None,
+            })),
+        )
+    };
+    let (_, cohort) = h
+        .delivery
+        .send_rebaseline_unit(
+            || {
+                Some(event(Rebaseline::Begin {
+                    demand,
+                    attempt,
+                    domain: RebaselineDomain::AccountType {
+                        ty: ObjectType::Email,
+                        authoritative_memberships: false,
+                    },
+                }))
+            },
+            None,
+            false,
+            &h.coverage,
+            &scope,
+            Some(fence),
+            RebaselineUnit::Begin(attempt),
+        )
+        .expect("begin");
+    receiver.try_recv().expect("the cohort received Begin");
+
+    let admit_page = |reservation| {
+        h.delivery.admit_rebaseline_page(
+            reservation,
+            event(Rebaseline::Entries { demand, attempt }),
+            &h.coverage,
+            &scope,
+            fence,
+            attempt,
+            &cohort,
+        )
+    };
+    assert_eq!(
+        admit_page(h.delivery.try_reserve().expect("first reservation")),
+        FencedSend::Sent(true)
+    );
+    receiver.try_recv().expect("page while the attempt is open");
+
+    // The cut voids the attempt even though the fence and cohort stay valid.
+    let pending = h.delivery.try_reserve().expect("next reservation");
+    h.delivery.begin_topology_transition(1);
+    assert_eq!(
+        h.delivery.cut_topology(evidence, 1, |_| true),
+        Some(Vec::new())
+    );
+    receiver.try_recv().expect("cut marker");
+    assert_eq!(admit_page(pending), FencedSend::Refused);
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
