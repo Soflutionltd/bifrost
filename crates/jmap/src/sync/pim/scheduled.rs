@@ -16,6 +16,10 @@
 //! and stop, the sends queued in their own mailbox. Only a call where no
 //! owner could be read at all is an error.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
 use super::{SubmissionAccount, to_acct_err};
 use crate::email_submission::{
     EmailSubmission, EmailSubmissionGet, EmailSubmissionId, EmailSubmissionQuery, UndoStatus,
@@ -34,6 +38,7 @@ const PAGE: usize = 256;
 
 pub(crate) fn scheduled_sends_list(
     owners: Vec<SubmissionAccount>,
+    sweep_positions: Arc<Mutex<HashMap<String, u64>>>,
 ) -> AccountFuture<Result<Page<ScheduledSend>, AccountError>> {
     Box::pin(async move {
         if owners.is_empty() {
@@ -55,7 +60,11 @@ pub(crate) fn scheduled_sends_list(
                     // The owner's queue was just read, so this is when sends that
                     // declined their Sent copy are seen to have gone out: their
                     // held Emails are removed here, best effort (`held_send`).
-                    super::held_send::sweep(&owner).await;
+                    // The positions live on the account, including for live
+                    // owners whose routing slot is rebuilt on each call.
+                    let mut positions = sweep_positions.lock().await;
+                    let position = positions.entry(owner.id_str().to_owned()).or_default();
+                    super::held_send::sweep(&owner, position).await;
                 }
                 Err(error) => {
                     first_error.get_or_insert_with(|| error.clone());
@@ -290,9 +299,12 @@ mod tests {
     #[tokio::test]
     async fn the_listing_walks_every_owner_and_skips_an_unreadable_one() {
         let server = Queue::default();
-        let page = scheduled_sends_list(vec![owner(&server, "primary"), owner(&server, "shared")])
-            .await
-            .expect("one owner was readable");
+        let page = scheduled_sends_list(
+            vec![owner(&server, "primary"), owner(&server, "shared")],
+            Arc::default(),
+        )
+        .await
+        .expect("one owner was readable");
         let handles: Vec<_> = page
             .items
             .iter()
@@ -321,7 +333,7 @@ mod tests {
             }
         );
 
-        let error = scheduled_sends_list(vec![owner(&server, "shared")])
+        let error = scheduled_sends_list(vec![owner(&server, "shared")], Arc::default())
             .await
             .expect_err("nothing could be read");
         assert_eq!(error.operation(), Some(OP));
@@ -334,7 +346,7 @@ mod tests {
     async fn a_listing_walk_the_server_broke_fails_rather_than_hides_sends() {
         let server = Queue::default();
         for broken in ["skewed", "short"] {
-            let error = scheduled_sends_list(vec![owner(&server, broken)])
+            let error = scheduled_sends_list(vec![owner(&server, broken)], Arc::default())
                 .await
                 .expect_err("the walk cannot be trusted");
             assert_eq!(

@@ -911,7 +911,17 @@ mod tests {
         MailAccount,
         Arc<HashMap<crate::core::id::AccountId, MailAccount>>,
     ) {
-        let session = serde_json::from_value(serde_json::json!({
+        mutation_accounts_with_submission(transport, false)
+    }
+
+    fn mutation_accounts_with_submission(
+        transport: impl Into<crate::transport_reqwest::ReqwestTransport>,
+        submission: bool,
+    ) -> (
+        MailAccount,
+        Arc<HashMap<crate::core::id::AccountId, MailAccount>>,
+    ) {
+        let mut session = serde_json::json!({
             "capabilities": {
                 "urn:ietf:params:jmap:core": {
                     "maxSizeUpload": 1000,
@@ -938,8 +948,14 @@ mod tests {
             "uploadUrl": "https://example.test/upload/{accountId}",
             "eventSourceUrl": "https://example.test/eventsource",
             "state": "session-1"
-        }))
-        .expect("test session parses");
+        });
+        if submission {
+            let uri = "urn:ietf:params:jmap:submission";
+            session["capabilities"][uri] = serde_json::json!({});
+            session["accounts"]["primary"]["accountCapabilities"][uri] =
+                serde_json::json!({"maxDelayedSend": 3600, "submissionExtensions": {}});
+        }
+        let session = serde_json::from_value(session).expect("test session parses");
         let client = crate::client::Client::with_transport(
             transport,
             session,
@@ -1191,6 +1207,217 @@ mod tests {
         assert_eq!(calls[2][0], "Email/get");
         assert_eq!(calls[3][1]["ifInState"], "fresh");
         assert_eq!(calls[3][1]["destroy"], serde_json::json!(["sibling"]));
+    }
+
+    fn submission_lookup_reply(total: usize, list: serde_json::Value, vanished: bool) -> String {
+        let ids = if vanished || list != serde_json::json!([]) {
+            serde_json::json!(["submission"])
+        } else {
+            serde_json::json!([])
+        };
+        let not_found = if vanished {
+            ids.clone()
+        } else {
+            serde_json::json!([])
+        };
+        serde_json::json!({
+            "sessionState": "session-1",
+            "methodResponses": [
+                ["EmailSubmission/query", {
+                    "accountId": "primary", "queryState": "queue", "canCalculateChanges": false,
+                    "position": 0, "ids": ids, "total": total,
+                }, "s0"],
+                ["EmailSubmission/get", {
+                    "accountId": "primary", "state": "submission-state",
+                    "list": list, "notFound": not_found,
+                }, "s1"],
+            ],
+        })
+        .to_string()
+    }
+
+    async fn filed_schedule_case(
+        kind: MutationKind,
+        conflict: bool,
+        overflow: bool,
+        vanished: bool,
+    ) {
+        use bifrost_net::test_support::canned_owned;
+        use serde_json::{Value, json};
+
+        let reply = |name: &str, args: Value| {
+            json!({
+                "sessionState": "session-1", "methodResponses": [[name, args, "s0"]],
+            })
+            .to_string()
+        };
+        let get = |state: &str| {
+            reply(
+                "Email/get",
+                json!({
+                    "accountId": "primary", "state": state,
+                    "list": [{"id": "held", "keywords": {}}, {"id": "sibling", "keywords": {}}],
+                }),
+            )
+        };
+        let pending = json!([{"id": "submission", "emailId": "held"}]);
+        let empty = || submission_lookup_reply(0, json!([]), false);
+        let flags = matches!(kind, MutationKind::Flags(_));
+        let mut replies = vec![get("initial")];
+        if conflict {
+            replies.extend([
+                empty(),
+                reply("error", json!({"type": "stateMismatch"})),
+                get("fresh"),
+            ]);
+        }
+        if vanished {
+            replies.extend((0..2).map(|_| submission_lookup_reply(1, json!([]), true)));
+        } else if overflow {
+            replies.extend([
+                submission_lookup_reply(257, pending.clone(), false),
+                submission_lookup_reply(257, pending.clone(), false),
+                empty(),
+            ]);
+        } else if !flags {
+            replies.push(submission_lookup_reply(1, pending, false));
+        }
+        if !vanished {
+            replies.push(reply("Email/set", json!({
+                "accountId": "primary", "oldState": if conflict { "fresh" } else { "initial" },
+                "newState": "next", "destroyed": ["sibling"],
+                "updated": if flags { json!({"held": null, "sibling": null}) } else { json!({"sibling": null}) },
+            })));
+        }
+        let (transport, script) = replay_transport(
+            replies
+                .iter()
+                .map(|body| canned_owned(reqwest::StatusCode::OK, body.clone()))
+                .collect(),
+        );
+        let (mail, _) = mutation_accounts_with_submission(transport, true);
+        let mut ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
+        let outcome = apply_batch(&mail, &kind, &mut ids).await.unwrap().unwrap();
+        if flags {
+            assert!(outcome.items.iter().all(|item| matches!(item,
+                ItemOutcome::Succeeded(success) if matches!(success.output, MutationSuccess::Applied))));
+        } else if vanished {
+            for item in outcome.items {
+                let ItemOutcome::Failed(failure) = item else {
+                    panic!("{item:?}")
+                };
+                assert_eq!(
+                    failure.error.kind(),
+                    &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::PartialResponse)
+                );
+                assert!(failure.error.recovery().is_retryable());
+            }
+        } else {
+            assert_held_and_applied(
+                &[SyncEvent::Batch(outcome), SyncEvent::Done(None)],
+                operation_for_kind(&kind),
+            );
+        }
+
+        let requests: Vec<Value> = script
+            .requests()
+            .iter()
+            .map(|request| serde_json::from_slice(request.body.as_ref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(requests.len(), replies.len());
+        if !flags {
+            let calls = &requests[1]["methodCalls"];
+            assert_eq!(calls[0][0], "EmailSubmission/query");
+            assert_eq!(
+                calls[0][1]["filter"],
+                json!({"operator": "AND", "conditions": [
+                    {"emailIds": ["held", "sibling"]}, {"undoStatus": "pending"}
+                ]})
+            );
+            assert_eq!(calls[0][1]["limit"], 256);
+            assert_eq!(calls[0][1]["calculateTotal"], true);
+            assert_eq!(calls[1][0], "EmailSubmission/get");
+            assert_eq!(
+                calls[1][1]["#ids"],
+                json!({
+                    "resultOf": calls[0][2], "name": "EmailSubmission/query", "path": "/ids",
+                })
+            );
+            assert_eq!(calls[1][1]["properties"], json!(["emailId"]));
+        }
+        if overflow {
+            for (request, id) in requests[2..4].iter().zip(["held", "sibling"]) {
+                let query = &request["methodCalls"][0][1];
+                assert_eq!(query["limit"], 1);
+                assert_eq!(query["filter"]["conditions"][0]["emailIds"], json!([id]));
+            }
+        }
+        if conflict {
+            let initial = &requests[2]["methodCalls"][0][1];
+            assert_eq!(initial["destroy"], json!(["held", "sibling"]));
+            assert_eq!(initial["ifInState"], "initial");
+            assert_eq!(requests[3]["methodCalls"][0][0], "Email/get");
+            assert_eq!(requests[4]["methodCalls"][0][0], "EmailSubmission/query");
+        }
+        if !vanished {
+            let set = &requests.last().unwrap()["methodCalls"][0][1];
+            assert_eq!(set["ifInState"], if conflict { "fresh" } else { "initial" });
+            match kind {
+                MutationKind::Destroy => assert_eq!(set["destroy"], json!(["sibling"])),
+                MutationKind::Move(_) => {
+                    assert!(set["update"].get("held").is_none());
+                    assert_eq!(
+                        set["update"]["sibling"]["mailboxIds"],
+                        json!({"archive": true})
+                    );
+                }
+                MutationKind::Flags(_) => {
+                    assert_eq!(set["update"]["held"]["keywords"], json!({"$seen": true}));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_move_refuses_pending() {
+        filed_schedule_case(
+            MutationKind::Move(MailboxId::new(pq("archive"))),
+            false,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_destroy_refuses_pending() {
+        filed_schedule_case(MutationKind::Destroy, false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_keyword_write_bypasses_pending_lookup() {
+        filed_schedule_case(
+            MutationKind::Flags(FlagOp::Set(flags(&["$seen"]))),
+            false,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_conflict_rechecks_pending() {
+        filed_schedule_case(MutationKind::Destroy, true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_overflow_falls_back_by_email() {
+        filed_schedule_case(MutationKind::Destroy, false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn filed_schedule_twice_vanished_fails_closed() {
+        filed_schedule_case(MutationKind::Destroy, false, false, true).await;
     }
 
     #[tokio::test]

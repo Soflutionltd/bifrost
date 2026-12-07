@@ -296,7 +296,10 @@ pub(super) async fn submission_naming(
     // server allowed it a row (RFC 8620 s5.5 lets it lower `limit`, even to
     // zero). Anything else proves nothing, and every caller is about to
     // write on the strength of "not submitted", so it fails closed.
-    if found.position() != 0 || found.limit() == Some(0) {
+    if found.position() != 0
+        || found.limit() == Some(0)
+        || found.total().is_some_and(|total| total > 0)
+    {
         return Err(crate::Error::MissingResponseField(
             "an EmailSubmission/query page that can prove no submission names the Email",
         ));

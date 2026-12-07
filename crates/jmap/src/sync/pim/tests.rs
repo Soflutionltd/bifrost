@@ -3268,12 +3268,15 @@ struct SendTransport {
     /// with.
     created_ids_reply: Option<&'static str>,
     /// Staging Emails a restamped send linked to the draft (`Email/query`).
-    stagings: Vec<&'static str>,
+    stagings: Vec<String>,
     /// Whether a submission names those staging Emails.
     staging_sent: bool,
     /// Serve every Email read asking for `messageId` as a verified held
     /// Email (`held_send`) with this Message-ID, in Drafts.
     held_message_id: Option<&'static str>,
+    held_markers: Arc<std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+    withdraw_reply: &'static str,
+    claim_reply: &'static str,
     /// The `undoStatus` of every submission naming a held Email, answered
     /// to a single-status `EmailSubmission/query` (the sweep's reads).
     held_statuses: Vec<&'static str>,
@@ -3336,6 +3339,9 @@ impl SendTransport {
             stagings: Vec::new(),
             staging_sent: false,
             held_message_id: None,
+            held_markers: Arc::default(),
+            withdraw_reply: "applied",
+            claim_reply: "applied",
             held_statuses: Vec::new(),
             restore_mismatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -3364,6 +3370,25 @@ impl SendTransport {
             .flat_map(|request| request.iter())
             .map(|call| call[0].as_str().expect("method name").to_string())
             .collect()
+    }
+
+    fn apply_held_markers(&self, id: &str, patch: &serde_json::Map<String, serde_json::Value>) {
+        let mut all = self.held_markers.lock().unwrap();
+        let markers = all.entry(id.to_owned()).or_default();
+        for (path, value) in patch {
+            let Some(keyword) = path.strip_prefix("keywords/") else {
+                continue;
+            };
+            if keyword.starts_with("$bifrost-withdrawn-")
+                || keyword.starts_with("$bifrost-dispatching-")
+            {
+                if value == true {
+                    markers.insert(keyword.to_owned());
+                } else {
+                    markers.remove(keyword);
+                }
+            }
+        }
     }
 
     fn keyed(key: &str, value: serde_json::Value) -> serde_json::Value {
@@ -3461,7 +3486,7 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 continue;
             }
             if method == "Email/set"
-                && args["update"].is_object()
+                && args["update"]["email-old"]["keywords/$draft"] == true
                 && !args["ifInState"].is_null()
                 && self
                     .restore_mismatches
@@ -3472,6 +3497,10 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     )
                     .is_ok()
             {
+                if self.cleanup_rival {
+                    self.rival_sent
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
                 continue;
             }
@@ -3566,14 +3595,31 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     ],
                     "notFound": []
                 }),
-                "Email/query" => serde_json::json!({
-                    "accountId": account_id,
-                    "queryState": "email-query",
-                    "canCalculateChanges": false,
-                    "position": 0,
-                    "ids": self.stagings,
-                    "total": self.stagings.len()
-                }),
+                "Email/query" => {
+                    let position = args["position"]
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(0);
+                    let ids: Vec<_> = self
+                        .stagings
+                        .iter()
+                        .skip(position)
+                        .take(
+                            args["limit"]
+                                .as_u64()
+                                .and_then(|value| usize::try_from(value).ok())
+                                .unwrap_or(256),
+                        )
+                        .collect();
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "queryState": "email-query",
+                        "canCalculateChanges": false,
+                        "position": position,
+                        "ids": ids,
+                        "total": self.stagings.len()
+                    })
+                }
                 "EmailSubmission/query"
                     if args["filter"]["conditions"][1]["undoStatus"].is_string() =>
                 {
@@ -3657,49 +3703,58 @@ impl crate::test_wire::ServerDouble for SendTransport {
                             "notFound": ids
                         })
                     } else {
-                        let list =
-                            ids.iter()
-                                .map(|id| {
-                                    let mut email = serde_json::json!({"id": id});
-                                    if args["properties"].as_array().is_some_and(|names| {
-                                        names.iter().any(|name| name == "from")
-                                    }) {
-                                        email["from"] =
-                                            serde_json::json!([{"email": "identity@example.test"}]);
-                                        email["to"] =
-                                            serde_json::json!([{"email": "rcpt@example.test"}]);
-                                    }
-                                    if args["properties"].as_array().is_some_and(|names| {
-                                        names.iter().any(|name| name == "blobId")
-                                    }) {
-                                        email["blobId"] = serde_json::json!("draft-blob");
-                                        email["mailboxIds"] = serde_json::json!({"drafts": true});
-                                    }
-                                    if let Some(keywords) = &self.draft_keywords
-                                        && args["properties"].as_array().is_some_and(|names| {
-                                            names.iter().any(|name| name == "keywords")
-                                        })
+                        let list = ids
+                            .iter()
+                            .map(|id| {
+                                let mut email = serde_json::json!({"id": id});
+                                if args["properties"]
+                                    .as_array()
+                                    .is_some_and(|names| names.iter().any(|name| name == "from"))
+                                {
+                                    email["from"] =
+                                        serde_json::json!([{"email": "identity@example.test"}]);
+                                    email["to"] =
+                                        serde_json::json!([{"email": "rcpt@example.test"}]);
+                                }
+                                if args["properties"]
+                                    .as_array()
+                                    .is_some_and(|names| names.iter().any(|name| name == "blobId"))
+                                {
+                                    email["blobId"] = serde_json::json!("draft-blob");
+                                    email["mailboxIds"] = serde_json::json!({"drafts": true});
+                                }
+                                if let Some(keywords) = &self.draft_keywords
+                                    && args["properties"].as_array().is_some_and(|names| {
+                                        names.iter().any(|name| name == "keywords")
+                                    })
+                                {
+                                    email["keywords"] = keywords.clone();
+                                }
+                                if let Some(message_id) = self.held_message_id
+                                    && args["properties"].as_array().is_some_and(|names| {
+                                        names.iter().any(|name| name == "messageId")
+                                    })
+                                {
+                                    let [hold, digest] = super::held_send::hold_keywords(
+                                        message_id,
+                                        &crate::mailbox::MailboxId::new("drafts"),
+                                    );
+                                    email["keywords"] = serde_json::json!({
+                                        hold.as_str(): true, digest.as_str(): true
+                                    });
+                                    email["mailboxIds"] = serde_json::json!({"drafts": true});
+                                    email["messageId"] = serde_json::json!([message_id]);
+                                    if let Some(markers) =
+                                        self.held_markers.lock().unwrap().get(id.as_str().unwrap())
                                     {
-                                        email["keywords"] = keywords.clone();
+                                        for marker in markers {
+                                            email["keywords"][marker] = serde_json::json!(true);
+                                        }
                                     }
-                                    if let Some(message_id) = self.held_message_id
-                                        && args["properties"].as_array().is_some_and(|names| {
-                                            names.iter().any(|name| name == "messageId")
-                                        })
-                                    {
-                                        let [hold, digest] = super::held_send::hold_keywords(
-                                            message_id,
-                                            &crate::mailbox::MailboxId::new("drafts"),
-                                        );
-                                        email["keywords"] = serde_json::json!({
-                                            hold.as_str(): true, digest.as_str(): true
-                                        });
-                                        email["mailboxIds"] = serde_json::json!({"drafts": true});
-                                        email["messageId"] = serde_json::json!([message_id]);
-                                    }
-                                    email
-                                })
-                                .collect::<Vec<_>>();
+                                }
+                                email
+                            })
+                            .collect::<Vec<_>>();
                         serde_json::json!({
                             "accountId": account_id,
                             "state": "email-state",
@@ -3738,6 +3793,26 @@ impl crate::test_wire::ServerDouble for SendTransport {
                             })
                         }
                     } else if let Some(updated) = args["update"].as_object() {
+                        for (id, patch) in updated {
+                            let patch = patch.as_object().unwrap();
+                            let claiming = patch.iter().any(|(path, value)| {
+                                path.starts_with("keywords/$bifrost-dispatching-") && value == true
+                            });
+                            if claiming && self.claim_reply == "lost-race" {
+                                self.held_markers.lock().unwrap().remove(id);
+                                responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
+                                break;
+                            }
+                            self.apply_held_markers(id, patch);
+                            if claiming && self.claim_reply == "lost-answer" {
+                                return Err(crate::test_wire::Refused::lost("claim answer lost"));
+                            }
+                        }
+                        if responses.last().is_some_and(|response| {
+                            response[0] == "error" && response[2] == call_id
+                        }) {
+                            continue;
+                        }
                         let updated = updated
                             .keys()
                             .map(|id| (id.clone(), serde_json::Value::Null))
@@ -3954,12 +4029,47 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     _ => {}
                 }
             }
+            let submission_applied = result["updated"].is_object() || result["created"].is_object();
             responses.push(serde_json::json!([method, result, call_id.clone()]));
+            if method == "EmailSubmission/set"
+                && submission_applied
+                && let Some(patch) = args["onSuccessUpdateEmail"]
+                    .as_object()
+                    .and_then(|updates| updates.values().next())
+                    .and_then(serde_json::Value::as_object)
+                && patch.keys().any(|key| {
+                    key.starts_with("keywords/$bifrost-withdrawn-")
+                        || key.starts_with("keywords/$bifrost-dispatching-")
+                })
+            {
+                let reply = if args["update"].is_object() {
+                    self.withdraw_reply
+                } else {
+                    "applied"
+                };
+                if matches!(reply, "applied" | "lost-answer") {
+                    self.apply_held_markers("email-old", patch);
+                }
+                if matches!(reply, "applied" | "refused") {
+                    let mut implicit = serde_json::json!({
+                        "accountId": account_id, "oldState": "email-state", "newState": "email-state"
+                    });
+                    if reply == "applied" {
+                        implicit["updated"] = serde_json::json!({"email-old": null});
+                    } else {
+                        implicit["notUpdated"] =
+                            serde_json::json!({"email-old": {"type": "forbidden"}});
+                    }
+                    responses.push(serde_json::json!(["Email/set", implicit, call_id]));
+                }
+                continue;
+            }
             let email_success_update = args["onSuccessUpdateEmail"].is_object();
             let email_success_destroy = args["onSuccessDestroyEmail"].is_array();
             if method == "EmailSubmission/set"
                 && self.implicit_email_state.is_some()
                 && !self.fail_submission
+                && !(self.fail_cancel && args["update"].is_object())
                 && (email_success_update || email_success_destroy)
             {
                 // The implicit Email/set answers for the submitted
@@ -3972,6 +4082,9 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     // A `#<creation-id>` reference resolves to the Email
                     // this request created or imported.
                     .filter(|id| !id.starts_with('#'))
+                    // An update (a held cancel's restore) patches the Email
+                    // the updated submission names.
+                    .or_else(|| args["update"].is_object().then_some("email-old"))
                     .unwrap_or("email-created")
                     .to_string();
                 let mut implicit = serde_json::json!({
@@ -6238,7 +6351,7 @@ async fn a_refused_restamped_send_removes_its_staging_email() {
 async fn a_draft_whose_staging_email_was_submitted_completes_without_sending_again() {
     for origination in [None, Some(pressed_send())] {
         let mut transport = SendTransport::new(false, false, false, false);
-        transport.stagings = vec!["email-staged"];
+        transport.stagings = vec!["email-staged".into()];
         transport.staging_sent = true;
         let receipt = draft_send_stamped(&transport, origination)
             .await
@@ -6264,7 +6377,7 @@ async fn a_draft_whose_staging_email_was_submitted_completes_without_sending_aga
 #[tokio::test]
 async fn an_unsubmitted_staging_email_is_never_reused() {
     let mut transport = SendTransport::new(false, false, false, false);
-    transport.stagings = vec!["email-staged"];
+    transport.stagings = vec!["email-staged".into()];
     draft_send_stamped(&transport, Some(pressed_send()))
         .await
         .expect("sent with its own staging Email");
@@ -7301,19 +7414,42 @@ async fn a_schedule_without_its_email_is_cancel_only_not_gone() {
 
 fn held_restore_patch(transport: &SendTransport) -> serde_json::Value {
     let updates = transport.calls("Email/set");
-    assert_eq!(updates.len(), 1, "one restore");
-    // Guarded by the read that verified the hold.
-    assert_eq!(updates[0]["ifInState"], "email-state");
-    updates[0]["update"]["email-old"].clone()
+    let restore = updates.last().expect("restore");
+    assert_eq!(restore["ifInState"], "email-state");
+    restore["update"]["email-old"].clone()
+}
+
+async fn cancel_held_against(
+    transport: &SendTransport,
+) -> Option<Result<Option<super::held_send::Restore>, bifrost_types::AccountError>> {
+    cancel_held(
+        &send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        &crate::email_submission::EmailSubmissionId::new("old-submission"),
+        &bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+}
+
+/// A held cancel's transport: the held Email, its own submission the only
+/// one naming it, and an implicit Email/set answered for the restore.
+fn held_cancel_transport() -> SendTransport {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport.submission_query_ids = vec!["old-submission"];
+    transport.implicit_email_state = Some("email-restored-state");
+    transport
 }
 
 /// Cancelling a held schedule withdraws it under the EmailSubmission state
-/// its own read saw it pending at, then returns the Email to Drafts as a
-/// draft: `$draft` on, both hold keywords off.
+/// its own read saw it pending at, and the same cancel carries the restore
+/// (`onSuccessUpdateEmail`, applied by the server only if the withdrawal
+/// lands): `$draft` on, both hold keywords off. No separate Email write
+/// follows, so no crash between withdrawal and restore can leave it held.
 #[tokio::test]
 async fn cancelling_a_held_schedule_returns_its_email_to_drafts() {
-    let mut transport = SendTransport::new(false, false, false, false);
-    transport.held_message_id = Some("held@example.test");
+    let transport = held_cancel_transport();
     cancel_scheduled_send(
         send_account(transport.clone())
             .view::<crate::core::capability::Submission>()
@@ -7327,11 +7463,11 @@ async fn cancelling_a_held_schedule_returns_its_email_to_drafts() {
         vec![
             "EmailSubmission/get",
             "Email/get",
+            "EmailSubmission/query",
             "EmailSubmission/set",
-            "Email/get",
-            "Email/set"
         ]
     );
+    assert!(transport.calls("Email/set").is_empty());
     let cancel = &transport.calls("EmailSubmission/set")[0];
     assert_eq!(cancel["ifInState"], "submission-state");
     assert_eq!(cancel["update"]["old-submission"]["undoStatus"], "canceled");
@@ -7339,7 +7475,7 @@ async fn cancelling_a_held_schedule_returns_its_email_to_drafts() {
         "held@example.test",
         &crate::mailbox::MailboxId::new("drafts"),
     );
-    let patch = held_restore_patch(&transport);
+    let patch = &cancel["onSuccessUpdateEmail"]["old-submission"];
     assert_eq!(patch["keywords/$draft"], true);
     for keyword in [hold, digest] {
         let path = format!("keywords/{}", keyword.as_str());
@@ -7383,7 +7519,108 @@ async fn a_held_schedule_is_rescheduled_and_stays_held() {
         transport.calls("EmailSubmission/set")[1]["create"][SUBMISSION_CREATE_ID]["emailId"],
         "email-old"
     );
-    assert!(transport.calls("Email/set").is_empty());
+    let submissions = transport.calls("EmailSubmission/set");
+    let withdrawn = submissions[0]["onSuccessUpdateEmail"]["old-submission"]
+        .as_object()
+        .unwrap();
+    let (withdrawn_path, value) = withdrawn.iter().next().unwrap();
+    assert_eq!(value, &true);
+    let suffix = withdrawn_path
+        .strip_prefix("keywords/$bifrost-withdrawn-")
+        .unwrap();
+    let (generation, seconds) = suffix.split_once('-').unwrap();
+    assert_eq!(generation.len(), 16);
+    assert!(u64::from_str_radix(generation, 16).is_ok());
+    assert!(seconds.parse::<u64>().is_ok());
+    let dispatching_path = format!("keywords/$bifrost-dispatching-{generation}");
+    let claims = transport.calls("Email/set");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["ifInState"], "email-state");
+    let claim = claims[0]["update"]["email-old"].as_object().unwrap();
+    assert_eq!(claim.len(), 2);
+    assert_eq!(claim.get(withdrawn_path), Some(&serde_json::Value::Null));
+    assert_eq!(
+        claim.get(&dispatching_path),
+        Some(&serde_json::Value::Bool(true))
+    );
+    let cleanup = submissions[1]["onSuccessUpdateEmail"]["#submit0"]
+        .as_object()
+        .unwrap();
+    assert_eq!(cleanup.len(), 1);
+    assert_eq!(
+        cleanup.get(&dispatching_path),
+        Some(&serde_json::Value::Null)
+    );
+}
+
+#[tokio::test]
+async fn held_intent_preflight_keeps_the_original_schedule() {
+    for marker in [
+        "$bifrost-withdrawn-conflict",
+        "$bifrost-dispatching-conflict",
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport
+            .held_markers
+            .lock()
+            .unwrap()
+            .insert("email-old".into(), [marker.to_owned()].into());
+        let error = reschedule_against(&transport)
+            .await
+            .expect_err("conflicting intent");
+        assert!(error.partial_commit().is_none());
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn held_intent_claim_requires_evidence_and_reads_back_lost_answers() {
+    for (withdraw, claim, replaced) in [
+        ("refused", "applied", true),
+        ("lost-answer", "applied", true),
+        ("lost-answer", "lost-answer", true),
+        ("unknown-absent", "applied", false),
+        ("applied", "lost-race", false),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport.withdraw_reply = withdraw;
+        transport.claim_reply = claim;
+        let result = reschedule_against(&transport).await;
+        assert_eq!(result.is_ok(), replaced, "{withdraw}, {claim}: {result:?}");
+        assert_eq!(
+            transport.calls("EmailSubmission/set").len(),
+            if replaced { 2 } else { 1 }
+        );
+        assert_eq!(
+            !transport.calls("EmailSubmission/query").is_empty(),
+            replaced
+        );
+        if let Err(error) = result {
+            assert_eq!(
+                error.partial_commit().unwrap().steps()[0].effect(),
+                Some(StepEffect::Cancelled)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn held_intent_guard_loss_rechecks_for_rivals_before_restoring() {
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport
+        .restore_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    transport.cleanup_rival = true;
+    reschedule_against(&transport)
+        .await
+        .expect_err("replacement refused");
+    let writes = transport.calls("Email/set");
+    assert_eq!(writes.len(), 2, "claim and one refused restore");
+    assert_eq!(writes[1]["update"]["email-old"]["keywords/$draft"], true);
+    assert_eq!(transport.calls("EmailSubmission/query").len(), 2);
 }
 
 /// A reschedule whose own cancel landed and whose replacement was refused
@@ -7408,60 +7645,54 @@ async fn a_held_reschedule_refused_after_its_cancel_returns_the_email_to_drafts(
     reschedule_against(&rival)
         .await
         .expect_err("another submission holds the Email");
-    assert!(rival.calls("Email/set").is_empty());
+    assert_eq!(rival.calls("Email/set").len(), 1, "claim only");
 }
 
-/// The restore after an owning cancel is guarded by the account-wide Email
-/// state, which unrelated mail moves: a `stateMismatch` re-reads, re-verifies
-/// the hold and patches again at the fresh state instead of leaving the
-/// cancelled message held.
+/// The restore's outcome is read from the cancel's implicit Email/set, and
+/// never turns the landed withdrawal into an error.
 #[tokio::test]
-async fn a_held_cancel_restores_past_unrelated_email_traffic() {
-    let mut transport = SendTransport::new(false, false, false, false);
-    transport.held_message_id = Some("held@example.test");
-    transport
-        .restore_mismatches
-        .store(2, std::sync::atomic::Ordering::Relaxed);
-    cancel_scheduled_send(
-        send_account(transport.clone())
-            .view::<crate::core::capability::Submission>()
-            .unwrap(),
-        bifrost_types::ScheduledSendHandle(pq("old-submission")),
-    )
-    .await
-    .expect("the schedule was cancelled");
-    assert_eq!(
-        transport.method_sequence(),
-        vec![
-            "EmailSubmission/get",
-            "Email/get",
-            "EmailSubmission/set",
-            "Email/get",
-            "Email/set",
-            "Email/get",
-            "Email/set",
-            "Email/get",
-            "Email/set"
-        ]
-    );
-    let restores = transport.calls("Email/set");
-    assert_eq!(restores[2]["update"]["email-old"]["keywords/$draft"], true);
+async fn a_held_cancel_classifies_its_restore_from_the_implicit_answer() {
+    use super::held_send::Restore;
+    for (answer, expected) in [
+        ("applied", Restore::Restored),
+        ("notfound", Restore::Gone),
+        ("refused", Restore::Refused),
+        ("unanswered", Restore::Unconfirmed),
+    ] {
+        let mut transport = held_cancel_transport();
+        transport.implicit_answer = answer;
+        let outcome = cancel_held_against(&transport)
+            .await
+            .expect("held")
+            .expect("the withdrawal landed");
+        assert_eq!(outcome, Some(expected), "{answer}");
+    }
+    // No implicit answer at all: the withdrawal stands, restoration unknown.
+    let mut silent = held_cancel_transport();
+    silent.implicit_email_state = None;
+    let outcome = cancel_held_against(&silent).await.expect("held");
+    assert_eq!(outcome.expect("withdrawn"), Some(Restore::Unconfirmed));
+}
 
-    // Past the bound, the cancel still reports the stopped send.
-    let mut exhausted = SendTransport::new(false, false, false, false);
-    exhausted.held_message_id = Some("held@example.test");
-    exhausted
-        .restore_mismatches
-        .store(9, std::sync::atomic::Ordering::Relaxed);
-    cancel_scheduled_send(
-        send_account(exhausted.clone())
-            .view::<crate::core::capability::Submission>()
-            .unwrap(),
-        bifrost_types::ScheduledSendHandle(pq("old-submission")),
-    )
-    .await
-    .expect("the send was stopped");
-    assert_eq!(exhausted.calls("Email/set").len(), 3);
+/// The restore patch rides on the cancel only when the same submission
+/// state proves no other pending or final submission names the Email. A
+/// rival, or a listing that cannot prove completeness, still gets the
+/// guarded cancel, with no patch: the send stops and the Email stays held.
+#[tokio::test]
+async fn a_held_cancel_beside_another_submission_restores_nothing() {
+    for (name, ids, limit) in [
+        ("rival", vec!["old-submission", "rival-submission"], None),
+        ("clamped", vec!["old-submission"], Some(1)),
+    ] {
+        let mut transport = held_cancel_transport();
+        transport.submission_query_ids = ids;
+        transport.submission_query_limit = limit;
+        let outcome = cancel_held_against(&transport).await.expect("held");
+        assert_eq!(outcome.expect("withdrawn"), None, "{name}");
+        let cancel = &transport.calls("EmailSubmission/set")[0];
+        assert_eq!(cancel["ifInState"], "submission-state", "{name}");
+        assert!(cancel.get("onSuccessUpdateEmail").is_none(), "{name}");
+    }
 }
 
 /// A reschedule restores its held Email only on the LAST attempt's evidence:
@@ -7488,7 +7719,7 @@ async fn a_held_reschedule_restores_only_when_its_last_attempt_proved_no_rival()
     reschedule_against(&terminal)
         .await
         .expect_err("the replacement kept meeting a moved state");
-    assert!(terminal.calls("Email/set").is_empty());
+    assert_eq!(terminal.calls("Email/set").len(), 1, "claim only");
 }
 
 /// Every draft door refuses an Email carrying the hold keyword, even one
@@ -7515,6 +7746,83 @@ async fn a_held_email_is_never_sent_as_a_draft() {
     );
 }
 
+#[tokio::test]
+async fn held_intent_cancel_leaves_an_unresolved_dispatch_held() {
+    let transport = held_cancel_transport();
+    transport.held_markers.lock().unwrap().insert(
+        "email-old".into(),
+        ["$bifrost-dispatching-0000000000000001".into()].into(),
+    );
+    let restore = cancel_held_against(&transport).await.unwrap().unwrap();
+    assert!(restore.is_none());
+    assert!(
+        transport.calls("EmailSubmission/set")[0]
+            .get("onSuccessUpdateEmail")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn held_intent_sweep_advances_past_an_unresolved_prefix() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport.stagings = (0..64)
+        .map(|i| format!("unresolved-{i}"))
+        .chain(["email-old".into()])
+        .collect();
+    let marker = "$bifrost-withdrawn-0000000000000001-1";
+    transport
+        .held_markers
+        .lock()
+        .unwrap()
+        .insert("email-old".into(), [marker.into()].into());
+    let owner = send_account(transport.clone())
+        .view::<crate::core::capability::Submission>()
+        .unwrap();
+    let mut position = 0;
+    super::held_send::sweep(&owner, &mut position).await;
+    assert!(transport.calls("Email/set").is_empty());
+    super::held_send::sweep(&owner, &mut position).await;
+    let queries = transport.calls("Email/query");
+    assert_eq!(queries[0]["position"], 0);
+    assert_eq!(queries[1]["position"], 64);
+    let restore = held_restore_patch(&transport);
+    assert_eq!(restore["keywords/$draft"], true);
+    assert_eq!(
+        restore.get(format!("keywords/{marker}")),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(transport.calls("Email/query").len(), 2);
+}
+
+#[tokio::test]
+async fn held_intent_sweep_preserves_fresh_conflicting_and_submitted_holds() {
+    let old = "$bifrost-withdrawn-0000000000000001-1";
+    let dispatching = "$bifrost-dispatching-0000000000000002";
+    let fresh = format!("$bifrost-withdrawn-0000000000000002-{}", u64::MAX);
+    for (markers, submitted) in [
+        (vec![fresh.as_str()], false),
+        (vec![old, dispatching], false),
+        (vec![dispatching], false),
+        (vec![old, "$bifrost-withdrawn-0000000000000002-1"], false),
+        (vec![old], true),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport.stagings = vec!["email-old".into()];
+        transport.staging_sent = submitted;
+        transport.held_markers.lock().unwrap().insert(
+            "email-old".into(),
+            markers.into_iter().map(str::to_owned).collect(),
+        );
+        let owner = send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap();
+        super::held_send::sweep(&owner, &mut 0).await;
+        assert!(transport.calls("Email/set").is_empty());
+    }
+}
+
 /// The sweep removes a held Email only once a final submission names it and
 /// no pending one does, under the state of the read that verified the hold;
 /// a pending, canceled-only or unsubmitted held Email is left alone.
@@ -7529,12 +7837,13 @@ async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
     ] {
         let mut transport = SendTransport::new(false, false, false, false);
         transport.held_message_id = Some("held@example.test");
-        transport.stagings = vec!["email-old"];
+        transport.stagings = vec!["email-old".into()];
         transport.held_statuses = statuses.clone();
         super::held_send::sweep(
             &send_account(transport.clone())
                 .view::<crate::core::capability::Submission>()
                 .unwrap(),
+            &mut 0,
         )
         .await;
         let sets = transport.calls("Email/set");
@@ -7552,12 +7861,13 @@ async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
     // An Email carrying the hold keyword that does not verify is never
     // destroyed, whatever its submissions say.
     let mut transport = SendTransport::new(false, false, false, false);
-    transport.stagings = vec!["email-old"];
+    transport.stagings = vec!["email-old".into()];
     transport.held_statuses = vec!["final"];
     super::held_send::sweep(
         &send_account(transport.clone())
             .view::<crate::core::capability::Submission>()
             .unwrap(),
+        &mut 0,
     )
     .await;
     assert!(transport.calls("Email/set").is_empty());

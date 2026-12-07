@@ -784,14 +784,28 @@ async fn every_true_pim_flag_reaches_its_milestone() {
 }
 
 async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report: &mut Report) {
-    wire.arm(vec![
-        ok(
-            "Email/get",
-            PRIMARY,
-            json!({"list": [email_row("m1")], "notFound": []}),
-        ),
-        forbidden("Email/set", PRIMARY),
-    ]);
+    let membership_plan = || {
+        vec![
+            ok(
+                "Email/get",
+                PRIMARY,
+                json!({"list": [email_row("m1")], "notFound": []}),
+            ),
+            ok(
+                "EmailSubmission/query",
+                PRIMARY,
+                json!({"queryState": "queue", "canCalculateChanges": false, "position": 0,
+                    "ids": [], "total": 0}),
+            ),
+            ok(
+                "EmailSubmission/get",
+                PRIMARY,
+                json!({"list": [], "notFound": []}),
+            ),
+            forbidden("Email/set", PRIMARY),
+        ]
+    };
+    wire.arm(membership_plan());
     let seen = report.judge(
         "add_to_container",
         wire,
@@ -806,14 +820,7 @@ async fn mail_mutation(account: &dyn bifrost_types::Account, wire: &Wire, report
         format!("Email/set must add the membership: {seen:?}"),
     );
 
-    wire.arm(vec![
-        ok(
-            "Email/get",
-            PRIMARY,
-            json!({"list": [email_row("m1")], "notFound": []}),
-        ),
-        forbidden("Email/set", PRIMARY),
-    ]);
+    wire.arm(membership_plan());
     let seen = report.judge(
         "remove_from_container",
         wire,

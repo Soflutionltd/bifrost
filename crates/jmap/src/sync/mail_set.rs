@@ -1,8 +1,16 @@
 //! Email/set execution and per-target answers shared by bulk and single doors.
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
 use super::state_cache;
+use crate::core::capability::Submission;
+use crate::core::query::Filter;
 use crate::core::{answer::IdAnswer, id::ObjectState, set::SetResponse};
 use crate::email::keyword::Keyword;
 use crate::email::{Email, EmailGet, EmailId, EmailSet, Property};
+use crate::email_submission::{
+    EmailSubmissionGet, EmailSubmissionQuery, Property as SubmissionProperty, UndoStatus,
+    query::Filter as SubmissionFilter,
+};
 use crate::mailbox::MailboxId;
 use bifrost_types::{
     AccountError, AccountOperation, BatchFailure, BatchSuccess, ErrorScope, ItemOutcome,
@@ -175,6 +183,204 @@ fn read_refusal(
     .expect("valid eligibility read refusal")
 }
 
+fn scoped_read_refusal(mail: &MailAccount, id: &EmailId, error: AccountError) -> AccountError {
+    error
+        .into_builder()
+        .scope(message_scope(mail, id))
+        .idempotency_override(true)
+        .try_build()
+        .expect("valid eligibility read refusal")
+}
+
+fn scheduled_refusal(mail: &MailAccount, id: &EmailId, operation: AccountOperation) -> Eligibility {
+    Eligibility::Refused(super::error::unsupported_error(
+        operation,
+        Some(message_scope(mail, id)),
+        bifrost_types::UnsupportedReason::RequestShape,
+        "a scheduled send; cancel or reschedule it from the scheduled queue",
+    ))
+}
+
+enum PendingPage {
+    Complete(HashSet<EmailId>),
+    Overflow,
+    Vanished(crate::Error),
+}
+
+async fn pending_page(
+    owner: &super::registry::Slot<Submission>,
+    emails: &HashSet<EmailId>,
+    limit: usize,
+) -> crate::Result<PendingPage> {
+    let mut ordered: Vec<_> = emails.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+    let mut request = owner.build();
+    let query = request.call(
+        EmailSubmissionQuery::new()
+            .filter(Filter::and([
+                SubmissionFilter::email_ids(ordered.into_iter().cloned()),
+                SubmissionFilter::undo_status(UndoStatus::Pending),
+            ]))
+            .limit(limit)
+            .calculate_total(true),
+    )?;
+    // JMAP includes id even when only emailId is requested.
+    let get = request.call(
+        EmailSubmissionGet::new()
+            .ids_ref(query.result_reference("/ids"))
+            .properties([SubmissionProperty::EmailId]),
+    )?;
+    let mut response = request.send().await?;
+    let page = response.get(&query)?;
+    let ids = page.ids();
+    let applied = page.limit().unwrap_or(limit).min(limit);
+    if page.position() != 0
+        || ids.len() > applied
+        || page.total().is_some_and(|total| total < ids.len())
+        || ids.iter().any(|id| id.as_str().is_empty())
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(crate::Error::MissingResponseField(
+            "a valid first pending EmailSubmission/query page",
+        ));
+    }
+    let complete = page
+        .total()
+        .map_or(ids.len() < applied, |total| total == ids.len());
+    let rows = response.get(&get)?;
+    let mut pending = HashSet::new();
+    for id in ids {
+        let answer = rows.answer(id, |row| row.id() == Some(id));
+        if matches!(answer, IdAnswer::NotFound(_)) {
+            // A vanished Submission leaves the Email's eligibility unknown.
+            return Ok(PendingPage::Vanished(crate::Error::IdUnanswered {
+                id: id.to_string(),
+                context: rows.answer_context,
+            }));
+        }
+        let row = answer.into_result(id.as_str(), rows.answer_context)?;
+        let email = row.email_id().filter(|id| emails.contains(*id)).ok_or(
+            crate::Error::MissingResponseField("a matching EmailSubmission/get emailId"),
+        )?;
+        pending.insert(email.clone());
+    }
+    // For one Email a single correlated pending row proves the refusal,
+    // regardless of how many additional submissions the query matched.
+    if complete {
+        Ok(PendingPage::Complete(pending))
+    } else if limit > 1 || emails.len() > 1 {
+        Ok(PendingPage::Overflow)
+    } else if !pending.is_empty() {
+        Ok(PendingPage::Complete(pending))
+    } else {
+        Err(crate::Error::MissingResponseField(
+            "a complete pending EmailSubmission/query result",
+        ))
+    }
+}
+
+async fn pending_submissions(
+    owner: &super::registry::Slot<Submission>,
+    emails: &HashSet<EmailId>,
+    limit: usize,
+) -> crate::Result<PendingPage> {
+    match pending_page(owner, emails, limit).await? {
+        PendingPage::Vanished(_) => match pending_page(owner, emails, limit).await? {
+            PendingPage::Vanished(error) => Err(error),
+            page => Ok(page),
+        },
+        page => Ok(page),
+    }
+}
+
+async fn refuse_pending(
+    mail: &MailAccount,
+    operation: AccountOperation,
+    targets: &mut [(EmailId, Eligibility)],
+) {
+    if !matches!(
+        operation,
+        AccountOperation::BulkMove
+            | AccountOperation::BulkDestroy
+            | AccountOperation::AddToContainer
+            | AccountOperation::RemoveFromContainer
+    ) || mail
+        .client()
+        .session()
+        .account(mail.id_str())
+        .and_then(|account| account.submission_capabilities())
+        .is_none()
+    {
+        return;
+    }
+
+    let emails: HashSet<_> = targets
+        .iter()
+        .filter(|(_, decision)| matches!(decision, Eligibility::Ready(_)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if emails.is_empty() {
+        return;
+    }
+    // Moving a scheduled message to Trash looks like cancellation to an
+    // Outlook user. Require proof before any move, membership edit or expunge.
+    let error_context = super::error::JmapErrorContext::new(operation);
+    let map_error = |error| super::error::into_account_error(error, error_context.clone());
+    let page = match mail.view::<Submission>() {
+        Ok(owner) => {
+            match pending_submissions(&owner, &emails, mail.limits.max_objects_in_get.get()).await {
+                Ok(PendingPage::Overflow) => {
+                    let mut outcomes = HashMap::new();
+                    for (id, decision) in targets {
+                        if !matches!(decision, Eligibility::Ready(_)) {
+                            continue;
+                        }
+                        let page = match outcomes.entry(id.clone()) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(
+                                pending_submissions(&owner, &HashSet::from([id.clone()]), 1)
+                                    .await
+                                    .map_err(map_error),
+                            ),
+                        };
+                        apply_pending_page(mail, operation, id, decision, page);
+                    }
+                    return;
+                }
+                page => page,
+            }
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(map_error);
+    for (id, decision) in targets {
+        apply_pending_page(mail, operation, id, decision, &page);
+    }
+}
+
+fn apply_pending_page(
+    mail: &MailAccount,
+    operation: AccountOperation,
+    id: &EmailId,
+    decision: &mut Eligibility,
+    page: &Result<PendingPage, AccountError>,
+) {
+    if matches!(decision, Eligibility::Ready(_)) {
+        match page {
+            Ok(PendingPage::Complete(pending)) if pending.contains(id) => {
+                *decision = scheduled_refusal(mail, id, operation);
+            }
+            Ok(PendingPage::Complete(_)) => {}
+            Err(error) => {
+                *decision = Eligibility::Refused(scoped_read_refusal(mail, id, error.clone()));
+            }
+            Ok(PendingPage::Overflow | PendingPage::Vanished(_)) => {
+                unreachable!("single-Email overflow and repeated vanishing resolve before dispatch")
+            }
+        }
+    }
+}
+
 pub(super) async fn write_eligible(
     mail: &MailAccount,
     ids: &[EmailId],
@@ -210,13 +416,7 @@ pub(super) async fn write_eligible(
                         super::error::JmapErrorContext::new(operation),
                     );
                     for id in chunk {
-                        let scoped = error
-                            .clone()
-                            .into_builder()
-                            .scope(message_scope(mail, id))
-                            .idempotency_override(true)
-                            .try_build()
-                            .expect("valid message-scoped read refusal");
+                        let scoped = scoped_read_refusal(mail, id, error.clone());
                         targets.push((id.clone(), Eligibility::Refused(scoped)));
                     }
                     continue;
@@ -241,12 +441,7 @@ pub(super) async fn write_eligible(
                         ))
                     }
                     IdAnswer::Ok(email) if super::pim::held_send::carries_hold(email) => {
-                        Eligibility::Refused(super::error::unsupported_error(
-                            operation,
-                            Some(message_scope(mail, id)),
-                            bifrost_types::UnsupportedReason::RequestShape,
-                            "a scheduled send; cancel or reschedule it from the scheduled queue",
-                        ))
+                        scheduled_refusal(mail, id, operation)
                     }
                     IdAnswer::Ok(email) if in_mailbox.is_some() && !email.has_mailbox_ids() => {
                         Eligibility::Refused(read_refusal(
@@ -300,6 +495,7 @@ pub(super) async fn write_eligible(
                 }
             }
         }
+        refuse_pending(mail, operation, &mut targets).await;
         let ready: Vec<_> = targets
             .iter()
             .filter_map(|(id, decision)| match decision {

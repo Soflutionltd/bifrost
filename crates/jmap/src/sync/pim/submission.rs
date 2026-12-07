@@ -2516,8 +2516,10 @@ pub(crate) fn cancel_scheduled_send(
         let native =
             submission_account.family_wire(&handle.0, AccountOperation::CancelScheduledSend)?;
         let submission_id = crate::email_submission::EmailSubmissionId::from(native);
+        // The restoration outcome is classified but not yet reported: the
+        // door's `Result<(), AccountError>` reports the withdrawal only.
         if let Some(outcome) = cancel_held(&submission_account, &submission_id, &handle).await {
-            return outcome;
+            return outcome.map(drop);
         }
         let mut set = EmailSubmissionSet::new();
         set.update(submission_id.clone())
@@ -2559,22 +2561,38 @@ pub(crate) fn cancel_scheduled_send(
 /// that withdrew it first answers `stateMismatch`, and the fresh read no
 /// longer sees a pending row.
 ///
+/// The restore rides on the cancel itself: `onSuccessUpdateEmail` keyed by
+/// the submission id (RFC 8621 s7.5 runs it after a successful update as
+/// well as a create), patching `$draft` on and both hold keywords off. The
+/// server applies it in the same method as the withdrawal, so no client
+/// crash between the two can leave a withdrawn schedule's Email held. The
+/// cost, accepted: the patch is conditional on the withdrawal, not on the
+/// Email's current contents, so a writer that moved the Email between the
+/// hold read and the cancel gets a draft where it moved it. The patch is
+/// only attached when the same submission state proves no OTHER pending or
+/// final submission names the Email (`only_submission_naming`); a rival
+/// appearing before the cancel moves that state and the guard refuses.
+/// When that cannot be proven the guarded cancel still goes out, with no
+/// patch, and the Email stays held.
+///
 /// `None` hands the call to the unguarded cancel unchanged: the row is not
 /// pending, its Email is not verified held, the account serves no Mail, a
 /// read failed, or the state kept moving. That path still stops the send the
 /// user asked to stop; it restores nothing, so a held Email it leaves stays
-/// held. After the owning cancel the restore retries past unrelated Email
-/// traffic (`held_send::restore`); one it still cannot confirm leaves the
-/// draft restoration unconfirmed, and the cancel reports success anyway: an
-/// Outlook user whose send was stopped must not be told the cancel failed
-/// and invited to retry a withdrawal that landed. The door's
-/// `Result<(), AccountError>` has no slot for "cancelled, draft not back",
-/// so that outcome is not visible to the caller.
-async fn cancel_held(
+/// held.
+///
+/// `Ok` carries the restore's outcome, read from the implicit `Email/set`
+/// answer (`None`: no patch was attached). An unrestored draft still returns
+/// `Ok` from the door: an Outlook user whose send was stopped must not be
+/// told the cancel failed and invited to retry a withdrawal that landed.
+/// The door's `Result<(), AccountError>` has no slot for "cancelled, draft
+/// not back", so that outcome is classified here and not yet visible to the
+/// caller.
+pub(super) async fn cancel_held(
     submission_account: &SubmissionAccount,
     submission_id: &crate::email_submission::EmailSubmissionId,
     handle: &bifrost_types::ScheduledSendHandle,
-) -> Option<Result<(), AccountError>> {
+) -> Option<Result<Option<super::held_send::Restore>, AccountError>> {
     const OP: AccountOperation = AccountOperation::CancelScheduledSend;
     let mail = submission_account
         .view::<crate::core::capability::Mail>()
@@ -2597,35 +2615,98 @@ async fn cancel_held(
                 row.email_id()?.clone()
             }
         };
-        let super::held_send::Hold::Held { .. } =
-            super::held_send::read_hold(&mail, &email_id, super::held_send::Purpose::Restore)
-                .await
-                .ok()?
+        let super::held_send::Hold::Held {
+            digest, markers, ..
+        } = super::held_send::read_hold(&mail, &email_id).await.ok()?
         else {
             return None;
         };
+        // A failed or inconclusive rival read only drops the patch: the
+        // guarded cancel still serves the user's request.
+        // An unresolved dispatch can still have sent this Email. A
+        // withdrawal marker beside a new pending row is also ambiguous.
+        let restore = markers.is_empty()
+            && only_submission_naming(submission_account, &email_id, submission_id)
+                .await
+                .unwrap_or(false);
         let mut cancel = EmailSubmissionSet::new().if_in_state(state);
         cancel
             .update(submission_id.clone())
             .undo_status(UndoStatus::Canceled);
-        let mut response = match submission_account.call(cancel).await {
+        if restore {
+            super::held_send::attach_restore(&mut cancel, submission_id, &digest);
+        }
+        let mut batch = submission_account.build();
+        let call = match batch.call_as(cancel) {
+            Ok(call) => call,
+            Err(error) => return Some(Err(to_acct_err(OP)(error))),
+        };
+        let mut response = match batch.send().await {
             Ok(response) => response,
+            Err(error) => return Some(Err(to_acct_err(OP)(error))),
+        };
+        let mut set_response = match response.get(&call) {
+            Ok(set_response) => set_response,
             Err(error) if crate::sync::error::is_state_mismatch(&error) => continue,
             Err(error) => return Some(Err(to_acct_err(OP)(error))),
         };
         let scope = ErrorScope::Submission {
             id: ObjectId(handle.0.clone()),
         };
-        if let Err(error) = response
+        if let Err(error) = set_response
             .updated(submission_id)
             .map_err(crate::sync::error::withdraw_answer_error(OP, scope))
         {
             return Some(Err(error));
         }
-        let _ = super::held_send::restore(&mail, &email_id).await;
-        return Some(Ok(()));
+        if !restore {
+            return Some(Ok(None));
+        }
+        let (transition, outcome) =
+            take_implicit_email_set(&mut response, &call, &email_id, OnSuccess::File);
+        mail.email_states.observe_set(transition).await;
+        return Some(Ok(Some(match outcome {
+            ImplicitOutcome::Applied => super::held_send::Restore::Restored,
+            ImplicitOutcome::Missing(_) => super::held_send::Restore::Gone,
+            ImplicitOutcome::Refused(_) => super::held_send::Restore::Refused,
+            ImplicitOutcome::Unknown(_) => super::held_send::Restore::Unconfirmed,
+        })));
     }
     None
+}
+
+/// Whether `submission` is provably the only pending or final submission
+/// naming `email`: the first page, with every id it lists being
+/// `submission`, and complete by its `total` or by ending short of the
+/// limit the server applied. Anything less is `false`, and the caller
+/// attaches no restore to its cancel.
+async fn only_submission_naming(
+    submission_account: &SubmissionAccount,
+    email: &EmailId,
+    submission: &crate::email_submission::EmailSubmissionId,
+) -> Result<bool, crate::Error> {
+    use crate::email_submission::query::Filter;
+    const LIMIT: usize = 2;
+    let found = submission_account
+        .call(
+            crate::email_submission::EmailSubmissionQuery::new()
+                .filter(crate::core::query::Filter::and([
+                    crate::core::query::Filter::from(Filter::email_ids([email.clone()])),
+                    crate::core::query::Filter::or([
+                        Filter::undo_status(UndoStatus::Pending),
+                        Filter::undo_status(UndoStatus::Final),
+                    ]),
+                ]))
+                .limit(LIMIT)
+                .calculate_total(true),
+        )
+        .await?;
+    let ids = found.ids();
+    if found.position() != 0 || ids.iter().any(|id| id != submission) {
+        return Ok(false);
+    }
+    let applied = found.limit().unwrap_or(LIMIT);
+    Ok(found.total() == Some(ids.len()) || (applied > 0 && ids.len() < applied))
 }
 
 /// Reschedule a scheduled JMAP submission. JMAP has no in-place
@@ -2697,7 +2778,7 @@ pub(crate) fn reschedule_send(
         // sees `canceled` and refuses. Unrelated submission traffic also
         // moves the state; a bounded number of fresh reads absorbs that.
         let mut attempts_left = RESCHEDULE_CANCEL_ATTEMPTS;
-        let (identity_id, email_id, mail_from, rcpt_to, canceled_state) = loop {
+        let (preflight, canceled_state, intent) = loop {
             attempts_left -= 1;
             let preflight = reschedule_preflight(
                 &submission_account,
@@ -2712,11 +2793,23 @@ pub(crate) fn reschedule_send(
             // the cancel is confirmed the replacement is attempted whatever
             // the clock says, since dropping it would leave nothing queued.
             validate()?;
-            let mut cancel = EmailSubmissionSet::new().if_in_state(preflight.state);
+            let intent = preflight
+                .held
+                .then(super::held_send::Intent::mint)
+                .transpose()?;
+            let mut cancel = EmailSubmissionSet::new().if_in_state(preflight.state.clone());
             cancel
                 .update(submission_id.clone())
                 .undo_status(UndoStatus::Canceled);
-            let mut cancel_response = match submission_account.call(cancel).await {
+            if let Some(intent) = &intent {
+                cancel
+                    .on_success_update_email_id(submission_id.clone())
+                    .keyword(&intent.withdrawn, true);
+            }
+            let mut batch = submission_account.build();
+            let call = batch.call(cancel).map_err(cancel_error)?;
+            let mut response = batch.send().await.map_err(cancel_error)?;
+            let mut cancel_response = match response.get(&call) {
                 Ok(response) => response,
                 Err(error)
                     if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
@@ -2737,14 +2830,33 @@ pub(crate) fn reschedule_send(
                     )(error),
                     error => cancel_error(error),
                 })?;
-            break (
-                preflight.identity_id,
-                preflight.email_id,
-                preflight.mail_from,
-                preflight.rcpt_to,
-                cancel_response.new_state().cloned(),
-            );
+            let intent = if let Some(intent) = intent {
+                let (transition, outcome) = take_implicit_email_set(
+                    &mut response,
+                    &call,
+                    &preflight.email_id,
+                    OnSuccess::File,
+                );
+                mail_account.email_states.observe_set(transition).await;
+                Some((
+                    intent,
+                    matches!(
+                        outcome,
+                        ImplicitOutcome::Refused(_) | ImplicitOutcome::Missing(_)
+                    ),
+                ))
+            } else {
+                None
+            };
+            break (preflight, cancel_response.new_state().cloned(), intent);
         };
+        let ReschedulePreflight {
+            identity_id,
+            email_id,
+            mail_from,
+            rcpt_to,
+            ..
+        } = preflight;
 
         // The replacement create's application follows `reschedule_leg_error`
         // alone (a `notCreated` refusal or a proven HTTP refusal such as a
@@ -2802,6 +2914,20 @@ pub(crate) fn reschedule_send(
                 to_acct_err(AccountOperation::RescheduleSend)(error),
                 Application::NotApplied,
             )
+        };
+        let intent = if let Some((intent, withdrawal_refused)) = intent {
+            if !super::held_send::claim(&mail_account, &email_id, &intent, withdrawal_refused)
+                .await
+                .map_err(lookup_error)?
+            {
+                return Err(unreplaced(
+                    crate::sync::error::reschedule_intent_conflict(submission_scope.clone(), true),
+                    Application::NotApplied,
+                ));
+            }
+            Some(intent)
+        } else {
+            None
         };
         // Once the old submission is canceled, nothing on the server stops
         // another door from submitting the same Email: a `draft_send` of it
@@ -2863,6 +2989,10 @@ pub(crate) fn reschedule_send(
                     submit.email_id(email_id.clone());
                     submit.envelope(mail_from.clone(), rcpt_to.clone());
                 }
+                if let Some(intent) = &intent {
+                    set.on_success_update_email(SUBMISSION_CREATE_ID)
+                        .keyword(&intent.dispatching, false);
+                }
                 // Asks for `createdIds`, as the send doors do: its `submit0`
                 // entry can name the replacement the create answer left out.
                 let mut request = submission_account.build();
@@ -2905,6 +3035,11 @@ pub(crate) fn reschedule_send(
                             replacement_error(error)
                         }
                     })?;
+                if intent.is_some() {
+                    let (transition, _) =
+                        take_implicit_email_set(&mut response, &call, &email_id, OnSuccess::File);
+                    mail_account.email_states.observe_set(transition).await;
+                }
                 break (created, listed);
             };
             let (new_submission, listed) = new_submission;
@@ -2935,11 +3070,20 @@ pub(crate) fn reschedule_send(
             ))
         }
         .await;
-        if replaced.is_err() && restorable.load(relaxed) {
+        if replaced.is_err()
+            && restorable.load(relaxed)
+            && let Some(intent) = &intent
+        {
             // The error already records the withdrawn schedule; the restore
             // is best effort on top of it. One that fails leaves the Email
             // held, which `held_send` documents.
-            let _ = super::held_send::restore(&mail_account, &email_id).await;
+            let _ = super::held_send::restore_claim(
+                &submission_account,
+                &mail_account,
+                &email_id,
+                intent,
+            )
+            .await;
         }
         replaced
     })
@@ -2964,6 +3108,7 @@ struct ReschedulePreflight {
     email_id: EmailId,
     mail_from: SubmissionAddress,
     rcpt_to: Vec<SubmissionAddress>,
+    held: bool,
 }
 
 /// Read and validate everything a reschedule replays, before any write.
@@ -3077,11 +3222,11 @@ async fn reschedule_preflight(
         .call(
             EmailGet::new()
                 .ids([email_id.clone()])
-                .properties([EmailProperty::Id]),
+                .properties(super::held_send::hold_properties()),
         )
         .await
         .map_err(read_error(None))?;
-    match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
+    let email = match email_response.answer(&email_id, |email| email.id() == Some(&email_id)) {
         crate::core::answer::IdAnswer::NotFound(_) => {
             return Err(crate::sync::error::unsupported_error(
                 AccountOperation::RescheduleSend,
@@ -3091,18 +3236,30 @@ async fn reschedule_preflight(
                  be rescheduled. You can still request cancellation.",
             ));
         }
-        answer => {
-            answer
-                .into_result(email_id.as_str(), email_response.answer_context)
-                .map_err(read_error(Some(email_scope)))?;
-        }
+        answer => answer
+            .into_result(email_id.as_str(), email_response.answer_context)
+            .map_err(read_error(Some(email_scope.clone())))?,
+    };
+    if !email.has_keywords() {
+        return Err(read_error(Some(email_scope))(
+            crate::Error::MissingResponseField("Email/get.keywords"),
+        ));
     }
+    // Visible conflicting intent leaves the user's original time intact.
+    if !super::held_send::operation_markers(email).is_empty() {
+        return Err(crate::sync::error::reschedule_intent_conflict(
+            submission_scope.clone(),
+            false,
+        ));
+    }
+    let held = super::held_send::verified_digest(email).is_some();
     Ok(ReschedulePreflight {
         state,
         identity_id,
         email_id,
         mail_from,
         rcpt_to,
+        held,
     })
 }
 

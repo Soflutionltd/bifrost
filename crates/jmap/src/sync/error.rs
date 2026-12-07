@@ -1358,6 +1358,22 @@ pub(super) fn reschedule_rival_submitted(scope: ErrorScope) -> AccountError {
     .expect("valid account error classification")
 }
 
+pub(super) fn reschedule_intent_conflict(scope: ErrorScope, withdrawn: bool) -> AccountError {
+    let text = if withdrawn {
+        "The original send was canceled, but the message could not be claimed for rescheduling."
+    } else {
+        "Another operation is recorded on this scheduled message. Its send time was not changed."
+    };
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::PreconditionFailed {
+        detail: DiagnosticText::user_safe(text),
+    }))
+    .scope(scope)
+    .context(ERROR_CONTEXT)
+    .operation(AccountOperation::RescheduleSend)
+    .try_build()
+    .expect("valid reschedule intent conflict")
+}
+
 /// The per-id answer to an `undoStatus: canceled` update of one scheduled
 /// submission, on `cancel_scheduled_send` and the cancel leg of
 /// `reschedule_send`, scoped to that submission.
