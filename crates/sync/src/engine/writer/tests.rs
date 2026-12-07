@@ -3884,6 +3884,7 @@ async fn a_row_past_a_delivery_gap_writes_its_demand_with_it() {
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
         &GapStage::Hold,
+        false,
     )
     .await
     .expect("withheld");
@@ -3915,12 +3916,16 @@ async fn a_row_past_a_delivery_gap_writes_its_demand_with_it() {
         &mut BackfillPermits::default(),
         &mut HashMap::new(),
         &GapStage::Put(demand.clone(), 1),
+        false,
     )
     .await
     .expect("acknowledge");
     assert_eq!(
         outcome,
-        super::acknowledge::AckPersistOutcome::Committed(None)
+        super::acknowledge::AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: false
+        }
     );
     let durable = store.get_ledger(&account).await.expect("durable ledger");
     assert_eq!(durable.rebaseline_demands(), &[demand]);
@@ -3993,7 +3998,10 @@ async fn acknowledging_a_survivor_keeps_debt_newer_than_its_folded_proof() {
     .expect("acknowledge survivor");
     assert_eq!(
         outcome,
-        super::acknowledge::AckPersistOutcome::Committed(None)
+        super::acknowledge::AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: false
+        }
     );
 
     let durable = store
@@ -5344,6 +5352,95 @@ async fn a_committed_ack_cannot_publish_a_retired_lane_to_the_snapshot() {
     assert!(control.pause().await.unwrap().checkpoints().is_empty());
     drop(writer);
     task.await.unwrap();
+}
+
+/// Stop the writer after the row commits but before it can observe the
+/// departure or process recovery. Attach must retire the provider-valid row
+/// and request a rebaseline from durable state alone.
+#[tokio::test]
+async fn a_local_restart_survives_a_crash_behind_an_in_store_ack() {
+    use std::sync::atomic::Ordering;
+
+    for crash in [false, true] {
+        let account = AccountId("acct".into());
+        let scope = email_scope();
+        let backend = seeded_store().await;
+        let (_, control, writer, task) = retirement_writer(&backend, &account).await;
+        let coverage = control.publication_ledger();
+        let receiver = crate::delivery::ReceiverSequence::for_test(0);
+        coverage.receiver_joined(receiver);
+        coverage.open_establishment(&scope);
+        coverage.arm_establishment_terminal(&scope);
+        let generation = backend
+            .read_change_lane(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let cursor = crate::test_common::cursor_for(&scope, b"valid-fusion-terminal");
+        let publication = coverage.register(
+            Checkpoint::Change(cursor.clone()),
+            crate::cursor::CoverageClaim {
+                lane_generation: Some(generation),
+                reports: Vec::new(),
+                generation: crate::cursor::WalkGeneration::for_test(2),
+            },
+        );
+        backend.stall_transition_reply.store(true, Ordering::SeqCst);
+        let writer = writer.with_coverage(Arc::clone(&coverage));
+        let ack = tokio::spawn(async move { writer.ack(publication).await });
+        backend.transition_committed.notified().await;
+
+        if !crash {
+            backend.release_transition_reply.notify_one();
+            assert_eq!(ack.await.unwrap().unwrap(), AckOutcome::Durable);
+            task.await.unwrap();
+            assert!(
+                backend
+                    .get_ledger(&account)
+                    .await
+                    .unwrap()
+                    .restart_intents
+                    .is_empty()
+            );
+            continue;
+        }
+
+        coverage.receiver_departed(receiver);
+        assert!(coverage.establishment_disturbed(&scope));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(ack.await.unwrap().is_err());
+        assert_eq!(
+            backend.get_change_cursor(&account, &scope).await.unwrap(),
+            Some(cursor)
+        );
+
+        let engine = crate::SyncEngine::builder(Arc::clone(&backend) as _)
+            .build()
+            .unwrap();
+        let provider = Arc::new(crate::test_common::StubAccount::new(vec![scope.clone()]));
+        engine
+            .attach(
+                account.clone(),
+                Arc::new(crate::test_common::StubFactory::queue(vec![provider])),
+            )
+            .await
+            .unwrap();
+        engine.detach(&account).await.unwrap();
+        assert!(
+            backend
+                .get_ledger(&account)
+                .await
+                .unwrap()
+                .rebaseline_demands()
+                .iter()
+                .any(|demand| {
+                    demand.target == crate::RebaselineTarget::Scope(scope.clone())
+                        && demand.reason == crate::RebaselineReason::RestartScope
+                }),
+            "attach must rebaseline the voided establishment even though its cursor is provider-valid"
+        );
+    }
 }
 
 async fn retirement_writer(

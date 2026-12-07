@@ -6650,9 +6650,9 @@ later token. Joining leaves the receiver holding the prefix in place. Then:
   carried as `AckRequest::admitted_whole`), not when the writer reaches it: an
   acknowledgement submitted before the disturbance is not refused for it, so a
   sole consumer that acknowledges `Done` and then drops its receiver during a
-  detach keeps the position (once the writer settles the request) instead of
-  paying the next attachment a re-walk. Its retired claim is answered from the
-  receipt or the folded watermark. Admission carries no receiver identity.
+  detach still receives a durable acknowledgement if its write lands.
+  Its retired claim is answered from the receipt or the folded watermark.
+  Admission carries no receiver identity.
   Overlapping numbered receivers that acknowledge certify the prefix in one
   shared consumer state. Each retry is judged at its own submission. An admitted acknowledgement
   answered `AlreadyPersisted` (a later row landed first, its own exact cursor
@@ -6669,13 +6669,23 @@ later token. Joining leaves the receiver holding the prefix in place. Then:
   certifies only its own prefix. A void publication whose write landed anyway
   (the disturbance landed while the write was pending) is remembered, so a retry is answered durable as
   before;
+- a change acknowledgement of an unconfirmed window writes a restart intent
+  atomically with its row. The acknowledgement clears its own intent only
+  when the terminal window is confirmed undisturbed. If a receiver departs
+  during the store call and the process exits before the live drive's restart
+  is durable, attach uses the intent to retire the row and record the scope's
+  rebaseline before resuming or adopting any saved receipt. A crash before
+  confirmation is saved can also cause an extra walk. Enterprise users expect missing mail
+  to be offered again after a crash. Pinned by
+  `a_local_restart_survives_a_crash_behind_an_in_store_ack`;
 - a reset, lineage begin or account reset clears the scope's state.
 
-The restart rides the scope's first admitted, undeferred drive, and that is a
-decision, not a gap. Its acknowledgements write nothing meanwhile, so waiting
-costs liveness only. A turn deferred by `defer_changes` returns before the
-check: on IMAP, the only provider that defers, a deferred changes turn means
-establishment is deferred too for the same capacity state, so asking there
+The restart rides the scope's first admitted, undeferred drive.
+Acknowledgements submitted after the disturbance write no row, and any row
+from an earlier submission carries the restart intent. A turn deferred by
+`defer_changes` returns before the check. On IMAP, the only provider that
+defers, a deferred changes turn means establishment is deferred too for the
+same capacity state, so asking there
 would broadcast `Terminated` and raise a declined recovery on every poll
 without restarting any sooner. A downstream provider that defers changes while
 establishment could proceed also waits for its next undeferred turn. A

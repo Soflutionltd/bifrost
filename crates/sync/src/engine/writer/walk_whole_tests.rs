@@ -184,7 +184,13 @@ async fn a_whole_walk_writes_its_row_and_proves() {
     )
     .await
     .expect("the acknowledgement is honoured");
-    assert_eq!(outcome, AckPersistOutcome::Committed(None));
+    assert_eq!(
+        outcome,
+        AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: false
+        }
+    );
     let Checkpoint::Backfill(row) = checkpoint else {
         unreachable!()
     };

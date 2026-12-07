@@ -169,6 +169,14 @@ impl Establishments {
         disturbed
     }
 
+    /// Whether this position belongs to the current, still unconfirmed walk.
+    pub(super) fn covers(&self, scope: &CursorScope, number: PublicationNumber) -> bool {
+        self.scopes
+            .get(scope)
+            .and_then(|state| state.window)
+            .is_some_and(|window| window.opened_at <= number)
+    }
+
     /// Whether a change publication of `scope` numbered `number` is void.
     pub(super) fn void(&self, scope: &CursorScope, number: PublicationNumber) -> bool {
         self.scopes.get(scope).is_some_and(|state| {
@@ -192,34 +200,37 @@ impl Establishments {
     /// confirms the window when it is at or past the terminal publication and
     /// the window is undisturbed: the consumer persisted the whole prefix.
     ///
-    /// Answers the backfill lane generation under which the scope's completion
-    /// marker may be written, only when THIS write confirmed a window whose
-    /// walk authorized completion. Every other case - a void write, a write
-    /// below the terminal, a window with no authorization - answers `None`.
+    /// Reports whether this write confirmed the window. If the walk also
+    /// authorized completion, returns the backfill lane generation under
+    /// which the completion marker may be written.
     pub(super) fn committed(
         &mut self,
         scope: &CursorScope,
         number: PublicationNumber,
-    ) -> Option<crate::LaneGeneration> {
+    ) -> (bool, Option<crate::LaneGeneration>) {
         if self.void(scope, number) {
             if let Some(state) = self.scopes.get_mut(scope) {
                 state.committed.insert(number);
             }
-            return None;
+            return (false, None);
         }
-        let state = self.scopes.get_mut(scope)?;
+        let Some(state) = self.scopes.get_mut(scope) else {
+            return (false, None);
+        };
+        let mut confirmed = false;
         let mut completion = None;
         if let Some(window) = state.window
             && !window.disturbed
             && window.terminal.is_some_and(|terminal| number >= terminal)
         {
+            confirmed = true;
             completion = window.completion;
             state.window = None;
         }
         if state.window.is_none() && state.void.is_empty() {
             self.scopes.remove(scope);
         }
-        completion
+        (confirmed, completion)
     }
 
     /// A reset or lineage begin of `scope` moved its fence: every publication
@@ -296,10 +307,10 @@ mod tests {
         state.authorize_completion(&scope, generation);
         state.arm_terminal(&scope);
         state.registered(&scope, n(12));
-        assert_eq!(state.committed(&scope, n(11)), None);
-        assert_eq!(state.committed(&scope, n(12)), Some(generation));
+        assert_eq!(state.committed(&scope, n(11)).1, None);
+        assert_eq!(state.committed(&scope, n(12)), (true, Some(generation)));
         // Confirmed once; a later row authorizes nothing.
-        assert_eq!(state.committed(&scope, n(13)), None);
+        assert_eq!(state.committed(&scope, n(13)).1, None);
 
         // Unauthorized, or reopened after authorization: nothing.
         state.open(&scope, n(20));
@@ -307,7 +318,7 @@ mod tests {
         state.open(&scope, n(21));
         state.arm_terminal(&scope);
         state.registered(&scope, n(22));
-        assert_eq!(state.committed(&scope, n(22)), None);
+        assert_eq!(state.committed(&scope, n(22)).1, None);
 
         // A disturbed window confirms nothing, even its void write that landed.
         state.open(&scope, n(30));
@@ -315,7 +326,7 @@ mod tests {
         state.arm_terminal(&scope);
         state.registered(&scope, n(31));
         state.disturb(n(32));
-        assert_eq!(state.committed(&scope, n(31)), None);
+        assert_eq!(state.committed(&scope, n(31)).1, None);
     }
 
     #[test]

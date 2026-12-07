@@ -103,6 +103,12 @@ impl Writer {
             }
             return;
         }
+        // Capture the window before lane admission. A classified cut can
+        // clear it in memory while this turn is still preparing its write.
+        let establishment_row = matches!(req.checkpoint, Checkpoint::Change(_))
+            && self
+                .coverage
+                .establishment_covers(&req.scope, &req.publication);
         let control = self.control.clone();
         let retirements = control.lane_retirements();
         let lane = match &req.checkpoint {
@@ -230,6 +236,7 @@ impl Writer {
             &mut self.backfill_permits,
             provisional,
             &gap,
+            establishment_row,
         )
         .await;
         if matches!(req.checkpoint, Checkpoint::Change(_))
@@ -239,7 +246,7 @@ impl Writer {
             control.forget_lanes_durable(&req.scope, false, true);
         }
         match &result {
-            Ok(AckPersistOutcome::Committed(_)) => {
+            Ok(AckPersistOutcome::Committed { .. }) => {
                 checkpoint_decision("committed");
                 if let Some((rank, delta)) = page_delta {
                     self.acknowledged_rank = self.acknowledged_rank.max(rank);
@@ -255,7 +262,7 @@ impl Writer {
             (super::rebaseline::GapStage::Covered(revision), _)
             | (
                 super::rebaseline::GapStage::Put(_, revision),
-                Ok(AckPersistOutcome::Committed(_)),
+                Ok(AckPersistOutcome::Committed { .. }),
             ) => coverage.delivery_gap_recorded(&req.scope, *revision),
             _ => {}
         }
@@ -269,22 +276,29 @@ impl Writer {
                 }
             }
             Ok(
-                outcome @ (AckPersistOutcome::Committed(_) | AckPersistOutcome::AlreadyPersisted),
+                outcome @ (AckPersistOutcome::Committed { .. }
+                | AckPersistOutcome::AlreadyPersisted),
             ) => {
                 // A store commit answers the consumer even if ingress retired the
                 // lane before the reply. Only current lanes may publish that
                 // commit to the boundary or advance their local evidence.
                 let mut fused_completion = None;
+                let mut clear_restart_guard = false;
                 let change_row = matches!(&req.checkpoint, Checkpoint::Change(_));
                 let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
-                    let confirmed =
+                    let (confirmed, fused_generation) =
                         coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
-                    if let AckPersistOutcome::Committed(completion) = outcome {
+                    if let AckPersistOutcome::Committed {
+                        completion,
+                        restart_guard,
+                    } = outcome
+                    {
+                        clear_restart_guard = confirmed && restart_guard;
                         // Only a write that landed NOW confirms a fusion
                         // establishment for the marker: a replay answered
                         // `AlreadyPersisted` wrote nothing.
                         if matches!(&req.checkpoint, Checkpoint::Change(_)) {
-                            fused_completion = confirmed;
+                            fused_completion = fused_generation;
                         }
                         if let Some(generation) = completion {
                             self.completed_backfills
@@ -300,6 +314,20 @@ impl Writer {
                 } else {
                     false
                 };
+                if clear_restart_guard {
+                    let mut confirmed = ledger.stage();
+                    confirmed.discharge_restart_intent(&req.scope);
+                    match persist_ledger_only(&account_id, &store, &confirmed).await {
+                        Ok(()) => confirmed.commit(ledger),
+                        Err(error) => tracing::warn!(
+                            target: "bifrost.sync.changes",
+                            account = ?account_id,
+                            scope = ?req.scope,
+                            %error,
+                            "could not clear the confirmed establishment's restart intent"
+                        ),
+                    }
+                }
                 // A rebaseline End's splice is a change publication whose
                 // receipt also names its demand: its acknowledgement is the
                 // consumer's certificate that the sweep is committed.
@@ -544,7 +572,10 @@ pub(super) fn validate_ack_request(
 pub(super) enum AckPersistOutcome {
     /// This acknowledgement's write committed. A completed backfill carries
     /// the generation compared at commit.
-    Committed(Option<crate::LaneGeneration>),
+    Committed {
+        completion: Option<crate::LaneGeneration>,
+        restart_guard: bool,
+    },
     /// An earlier acknowledgement of this exact publication already wrote it.
     /// Still durable to the consumer, but nothing was written now, so the lane's
     /// durable snapshot - which may hold a later write - is not replaced.
@@ -725,6 +756,8 @@ pub(super) async fn persist_ack_request(
         permits,
         provisional,
         &super::rebaseline::GapStage::Clear,
+        matches!(req.checkpoint, Checkpoint::Change(_))
+            && coverage.establishment_covers(&req.scope, &req.publication),
     )
     .await
 }
@@ -742,6 +775,7 @@ pub(super) async fn persist_ack_with_gap(
     permits: &mut BackfillPermits,
     provisional: &mut ProvisionalMap,
     gap: &super::rebaseline::GapStage,
+    establishment_row: bool,
 ) -> Result<AckPersistOutcome, AckFailure> {
     validate_ack_request(coverage, req).map_err(AckFailure::Rejected)?;
     if !coverage.minted_here(&req.publication) {
@@ -786,10 +820,10 @@ pub(super) async fn persist_ack_with_gap(
     // whole (`AckRequest::admitted_whole`) is not refused for a disturbance
     // that landed while it waited in this queue. That is the detach case: the
     // sole consumer persists the walk's `Done`, acknowledges it and drops its
-    // receiver, and the drop's disturbance must not cost the next attachment
-    // a re-walk of a folder the consumer fully persisted. Only an
-    // acknowledgement submitted after the departure can be a successor's that
-    // stands past a prefix the departed receiver held.
+    // receiver. That acknowledgement still commits the consumer's position
+    // and proof. If the window was disturbed, the commit also keeps the
+    // restart recoverable. Only an acknowledgement submitted after the
+    // departure can belong to a successor missing the departed reader's prefix.
     let covered = stored_row_covers(account_id, store, ledger, provisional, coverage, req)
         .await
         .map_err(AckFailure::Store)?;
@@ -1099,6 +1133,16 @@ pub(super) async fn persist_ack_with_gap(
         super::rebaseline::GapStage::Clear | super::rebaseline::GapStage::Covered(_) => {}
     }
 
+    // A receiver can void the establishment while this store call is in
+    // flight. Save the restart with the row so a crash cannot skip a folder
+    // prefix that Outlook users still expect to receive. Only confirmation
+    // of the window can clear this guard, and a pre-existing restart intent
+    // belongs to recovery.
+    let restart_guard = establishment_row && !candidate.restart_intents.contains(&req.scope);
+    if restart_guard {
+        candidate.record_restart_intent(&req.scope);
+    }
+
     if matches!(req.checkpoint, Checkpoint::Change(_)) {
         coverage.confirm_rebaseline_row(
             &mut candidate,
@@ -1128,7 +1172,10 @@ pub(super) async fn persist_ack_with_gap(
         .await
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
-    Ok(AckPersistOutcome::Committed(completion_generation))
+    Ok(AckPersistOutcome::Committed {
+        completion: completion_generation,
+        restart_guard,
+    })
 }
 
 /// How the stored change row stands to an acknowledgement's chain position.

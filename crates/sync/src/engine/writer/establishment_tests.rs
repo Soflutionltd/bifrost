@@ -177,7 +177,13 @@ async fn an_undisturbed_walk_commits_and_is_then_confirmed() {
     let publication = terminal(&coverage, generation);
 
     let outcome = acknowledge(&store, &coverage, &mut ledger, publication.clone()).await;
-    assert_eq!(outcome, AckPersistOutcome::Committed(None));
+    assert_eq!(
+        outcome,
+        AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: true
+        }
+    );
     coverage.settle_checkpoint(publication.clone(), &done());
     coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
     assert!(!coverage.establishment_void(&publication));
@@ -231,8 +237,8 @@ async fn dispatch(
 /// The detach case: the sole consumer persists the walk's `Done`, submits its
 /// acknowledgement and drops its receiver before the writer reaches the
 /// request. The departure voids the window, but the acknowledgement was
-/// submitted whole, so it commits and proves; the next attachment resumes
-/// instead of re-walking the folder.
+/// submitted whole, so it commits and proves. Restart intent is kept for
+/// attach because the local drive can still decide to restart the scope.
 ///
 /// Ablation: judging only at dispatch (`admitted_whole` ignored in
 /// `claim_checkpoint_unless_void`) answers `Withheld(WalkNotWhole)`.
@@ -262,7 +268,13 @@ async fn an_acknowledgement_submitted_before_a_departure_commits() {
     assert!(coverage.establishment_void(&publication));
 
     let outcome = dispatch(&store, &coverage, &mut ledger, &request).await;
-    assert_eq!(outcome, AckPersistOutcome::Committed(None));
+    assert_eq!(
+        outcome,
+        AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: true
+        }
+    );
     assert!(
         store
             .read_change_lane(&account, &scope())
@@ -359,7 +371,10 @@ async fn an_admitted_replay_answered_durable_stays_durable_on_retry() {
 
     assert_eq!(
         dispatch(&store, &coverage, &mut ledger, &successor_request).await,
-        AckPersistOutcome::Committed(None)
+        AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: true
+        }
     );
     coverage.settle_checkpoint(successor, &next);
     assert_eq!(
@@ -428,7 +443,10 @@ async fn an_unversioned_admitted_replay_cannot_confirm_an_establishment() {
     coverage.receiver_departed(crate::delivery::ReceiverSequence::for_test(0));
     assert_eq!(
         dispatch(&store, &coverage, &mut ledger, &successor_request).await,
-        AckPersistOutcome::Committed(None)
+        AckPersistOutcome::Committed {
+            completion: None,
+            restart_guard: true
+        }
     );
     coverage.settle_checkpoint(successor, &next);
     assert!(

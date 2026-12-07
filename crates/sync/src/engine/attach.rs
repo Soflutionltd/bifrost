@@ -573,10 +573,10 @@ impl SyncEngine {
         }
         let barred = writer.prepare_topology(None, &evidence).await?;
         delivery.restore_topology_bars(barred);
-        // A paused directive left the row intact. Once attached and running,
-        // retire it before any resume or saved receipt can use that position.
-        // Replay even if discovery omitted the scope: it can return later
-        // in this session, and the provider already rejected its position.
+        // A paused directive or an unconfirmed establishment can leave a
+        // restart intent with its row. Retire the row before a resume or a
+        // saved receipt can use it. Replay even if discovery omitted the scope:
+        // it can return later in this session with the same condemned position.
         let ledger = writer.get_ledger().await?;
         for scope in &ledger.restart_intents {
             if ledger

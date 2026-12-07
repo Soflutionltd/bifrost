@@ -2318,6 +2318,10 @@ impl PendingCoverage {
         self.guard().fences.establishments.disturbed(scope)
     }
 
+    pub(crate) fn establishment_covers(&self, scope: &CursorScope, id: &AckToken) -> bool {
+        self.guard().fences.establishments.covers(scope, id.0)
+    }
+
     /// Whether `id` is a change publication of this ledger that a delivery
     /// disturbance voided: its acknowledgement writes no row and proves nothing.
     /// `WriterHandle::ack` asks this when the consumer submits, and the writer
@@ -4221,7 +4225,8 @@ impl PendingCoverage {
     /// `AlreadyPersisted`, which would make the engine announce a durable
     /// boundary that does not exist.
     ///
-    /// Answers the backfill lane generation under which the scope's completion
+    /// Reports whether the row confirmed the window and the backfill lane
+    /// generation under which the scope's completion
     /// marker may now be written, when this landing confirmed an inventory
     /// fusion's establishment window whose walk authorized completion (see
     /// [`Self::authorize_establishment_completion`]).
@@ -4229,7 +4234,7 @@ impl PendingCoverage {
         &self,
         id: AckToken,
         checkpoint: &Checkpoint,
-    ) -> Option<crate::LaneGeneration> {
+    ) -> (bool, Option<crate::LaneGeneration>) {
         self.settle_in(id, PublicationStream::of(checkpoint))
     }
 
@@ -4238,7 +4243,11 @@ impl PendingCoverage {
         self.settle_in(id, PublicationStream::Repair);
     }
 
-    fn settle_in(&self, id: AckToken, stream: PublicationStream) -> Option<crate::LaneGeneration> {
+    fn settle_in(
+        &self,
+        id: AckToken,
+        stream: PublicationStream,
+    ) -> (bool, Option<crate::LaneGeneration>) {
         // The watermark orders ids THIS ledger minted. A foreign receipt (an
         // earlier attachment or process) has no place in that order - its
         // segment can sit below, at or above this ledger's - so letting it
@@ -4246,7 +4255,7 @@ impl PendingCoverage {
         // for a write that never landed. `claim_in` reads the mark only for
         // ids minted here; this keeps foreign ids from writing it either.
         if id.1.account != self.account || !self.minted_here(&id) {
-            return None;
+            return (false, None);
         }
         let mut ledger = self.guard();
         // A change row landing is what confirms an establishment window (or,
@@ -4254,7 +4263,7 @@ impl PendingCoverage {
         // what keeps a retry of it answered durable).
         let completion = match &stream {
             PublicationStream::Change(scope) => ledger.fences.establishments.committed(scope, id.0),
-            _ => None,
+            _ => (false, None),
         };
         let watermark = ledger
             .claims
