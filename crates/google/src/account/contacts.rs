@@ -29,7 +29,7 @@ use crate::people::types::*;
 
 use super::error::{self, GmailErrorContext};
 use super::non_empty;
-use super::page_cursor::PageOwner;
+use super::page_cursor::{PageOwner, empty_terminal_page};
 
 const CONTACTS_BOOK_ID: &str = "google:contacts";
 /// Synthetic address book that surfaces Google People `otherContacts`
@@ -513,6 +513,12 @@ pub(crate) fn search(
             AccountOperation::ContactSearch,
             &criteria,
         )?;
+        // A zero limit asks for no hits: the empty terminal page, before the
+        // warmup or any request. Google reads `pageSize=0` as its default
+        // page size, so sending it would return rows the caller declined.
+        if request.limit == Some(0) {
+            return Ok(empty_terminal_page());
+        }
         if let Err(error) = client
             .people()
             .get::<PeopleSearchResponse>(&search_warmup_url(client.people_base()))
@@ -580,6 +586,33 @@ pub(crate) fn directory_search(
         // provider 400 mid-scroll. Limits that cap to the same wire size
         // share a walk. Checked before the warmup, so a foreign cursor costs
         // no request.
+        //
+        // A zero limit asks for no rows: the empty terminal page, before the
+        // warmup or any request (both endpoints read `pageSize=0` as 100).
+        // No request of size zero is ever sent, so a continuation is judged
+        // against its own walk instead: the same query at a size a real
+        // request could have sent.
+        if limit == Some(0) {
+            if let Some(cursor) = page_cursor.as_ref() {
+                let bound = super::page_cursor::bound_criteria(
+                    cursor,
+                    &owner,
+                    AccountOperation::DirectorySearch,
+                )?;
+                let cap = directory_page_size(&query, None);
+                let same_walk = serde_json::from_str::<(String, u32)>(bound).is_ok_and(
+                    |(bound_query, size)| bound_query == query && (1..=cap).contains(&size),
+                );
+                if !same_walk {
+                    return Err(AccountError::invalid_page_cursor(
+                        AccountOperation::DirectorySearch,
+                        bifrost_types::Protocol::GooglePeople,
+                        "Google page cursor does not match this walk",
+                    ));
+                }
+            }
+            return Ok(empty_terminal_page());
+        }
         let page_size = directory_page_size(&query, limit);
         let criteria = serde_json::json!([query, page_size]).to_string();
         let page_token = super::page_cursor::decode(
@@ -2607,6 +2640,55 @@ mod tests {
         directory_search(client, owner(), "Ada".into(), Some(900), Some(directory))
             .await
             .expect("a limit capping to the same page size resumes");
+    }
+
+    /// A zero limit is the empty terminal page on contact and directory
+    /// search, with no warmup and no request (Google reads `pageSize=0` as
+    /// its default size). A continuation is still judged: the directory
+    /// accepts its own walk's cursor at any real size and refuses another
+    /// query's or another account's.
+    #[tokio::test]
+    async fn a_zero_limit_ends_people_searches_without_a_request() {
+        const BODY: &[u8] = br#"{"results":[],"people":[],"nextPageToken":"next"}"#;
+        let ok = || Canned::Response {
+            status: StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(BODY),
+        };
+        let (client, script) = scripted_client_steps((0..4).map(|_| ok()).collect());
+        let directory = directory_search(Arc::clone(&client), owner(), "Ada".into(), None, None)
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        let sent = script.requests().len();
+
+        let mut request = ContactSearchRequest::new("Ada");
+        request.limit = Some(0);
+        let page = search(Arc::clone(&client), owner(), request)
+            .await
+            .expect("zero-limit contact search");
+        assert!(page.items.is_empty() && page.next_cursor.is_none());
+        for cursor in [None, Some(directory.clone())] {
+            let page =
+                directory_search(Arc::clone(&client), owner(), "Ada".into(), Some(0), cursor)
+                    .await
+                    .expect("zero-limit directory search");
+            assert!(page.items.is_empty() && page.next_cursor.is_none());
+        }
+        for (owner, query) in [(owner(), "Bob"), (PageOwner::for_test("other"), "Ada")] {
+            let error = directory_search(
+                Arc::clone(&client),
+                owner,
+                query.into(),
+                Some(0),
+                Some(directory.clone()),
+            )
+            .await
+            .expect_err("another walk");
+            assert!(is_cursor_refusal(&error));
+        }
+        assert_eq!(script.requests().len(), sent);
     }
 
     #[tokio::test]

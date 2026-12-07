@@ -33,14 +33,7 @@ pub(crate) fn search(
         // Gmail treats maxResults=0 as "use the default page size", so a
         // zero limit must short-circuit locally to mean "return nothing".
         if max == 0 {
-            return Ok(Page {
-                truncated: false,
-                items: Vec::new(),
-                next_cursor: None,
-                estimated_total: None,
-                failed_ids: Vec::new(),
-                skipped_scopes: Vec::new(),
-            });
+            return Ok(page_cursor::empty_terminal_page());
         }
         let (threads, next) = client
             .list_threads(query.as_deref(), Some(max), page_token.as_deref())
@@ -88,14 +81,7 @@ pub(crate) fn search_messages(
         // Gmail treats maxResults=0 as "use the default page size", so a
         // zero limit must short-circuit locally to mean "return nothing".
         if max == 0 {
-            return Ok(Page {
-                truncated: false,
-                items: Vec::new(),
-                next_cursor: None,
-                estimated_total: None,
-                failed_ids: Vec::new(),
-                skipped_scopes: Vec::new(),
-            });
+            return Ok(page_cursor::empty_terminal_page());
         }
         let response = client
             .list_messages(query.as_deref(), Some(max), page_token.as_deref())

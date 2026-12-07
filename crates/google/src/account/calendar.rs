@@ -156,6 +156,19 @@ pub(crate) fn events_in_range(
                 )
             })
             .transpose()?;
+        // A zero limit is refused, not answered. Every search surface reads
+        // zero as "return no hits" and ends the walk, but a range read is a
+        // coverage read: a successful empty final page is evidence the window
+        // holds nothing, and a consumer may clear cached appointments on it.
+        // An Outlook user keeps seeing their meetings until the calendar was
+        // actually checked. Google would also read `maxResults=0` as its
+        // default page size rather than as nothing.
+        if range.limit == Some(0) {
+            return Err(caller_input_error(
+                AccountOperation::EventsInRange,
+                "a zero limit cannot read a calendar range".to_string(),
+            ));
+        }
         let mut url = format!(
             "{}/calendars/{encoded}/events?{query}",
             client.calendar_base()
@@ -815,6 +828,20 @@ pub(crate) fn search(
             AccountOperation::EventSearch,
             &criteria,
         )?;
+        let cross_position = if request.calendar_id.is_none() {
+            CrossPosition::parse(position.as_deref())?
+        } else {
+            None
+        };
+        // A zero limit asks for no hits: the empty terminal page, after the
+        // cursor checks and before any request (Google reads `maxResults=0`
+        // as its default page size). It ends the requested walk without
+        // evaluating matches, the same answer Gmail search and the directory
+        // give. Answering with a cursor would hand back a position that never
+        // advances.
+        if request.limit == Some(0) {
+            return Ok(super::page_cursor::empty_terminal_page());
+        }
         if let Some(calendar_id) = request.calendar_id {
             let (mut page, next_token) = search_one_calendar(
                 &client,
@@ -831,107 +858,234 @@ pub(crate) fn search(
             return Ok(page);
         }
 
-        let position = parse_cross_calendar_position(position)?;
         let calendars = calendars_list(Arc::clone(&client)).await?;
-        let calendar_ids = calendars
-            .into_iter()
-            .map(|calendar| calendar.id.0)
-            .collect::<Vec<_>>();
-        let (mut index, mut page_token) = resolve_cross_calendar_position(position, &calendar_ids)?;
+        let calendar_ids = cross_calendar_walk_order(calendars);
+        let (mut index, mut resume) =
+            resolve_cross_calendar_position(cross_position, &calendar_ids)?;
         let limit = request
             .limit
             .and_then(|limit| usize::try_from(limit).ok())
             .unwrap_or(250)
-            .min(2500);
+            .min(MAX_EVENT_PAGE as usize);
         let mut items = Vec::new();
         // The per-calendar pages can now carry refused ids, and this
         // aggregate is the only Page the caller ever sees. Zeroing the lane
         // here would reinstate the silent drop one layer up.
         let mut failed_ids = Vec::new();
-        while let Some(calendar_id) = calendar_ids.get(index) {
-            let remaining = limit.saturating_sub(items.len());
-            if remaining == 0 {
-                return Ok(Page {
-                    truncated: false,
-                    items,
-                    next_cursor: Some(encode_cross_calendar_cursor(
-                        &owner,
-                        &criteria,
-                        calendar_id,
-                        "",
-                    )),
-                    estimated_total: None,
-                    failed_ids,
-                    skipped_scopes: Vec::new(),
-                });
-            }
-            let (page, next_token) = search_one_calendar(
-                &client,
-                calendar_id.clone(),
-                &request.query,
-                Some(u32::try_from(remaining).unwrap_or(2500)),
-                page_token.take(),
-                request.include_cancelled,
-            )
-            .await?;
-            // Google honours `maxResults`, but guard the cap defensively so
-            // a loose page can never push the aggregate over the request
-            // limit. Any clipped tail is recoverable: the page carried a
-            // next_cursor only when more remained, and the boundary cursor
-            // re-enters this calendar otherwise.
-            //
-            // Accepted residual, not an open defect: resume here is by
-            // calendar id AND provider page token, but NOT by position
-            // WITHIN an over-delivered page - a page Google delivers longer
-            // than `maxResults` has its tail discarded rather than resumed.
-            // Adding an intra-page offset would mean minting a third cursor
-            // coordinate for a case that requires the provider to violate
-            // its own documented cap. Low severity, deliberately left.
-            failed_ids.extend(page.failed_ids);
-            for item in page.items {
-                if items.len() >= limit {
-                    break;
-                }
-                items.push(item);
-            }
-            if let Some(next_token) = next_token {
-                return Ok(Page {
-                    truncated: false,
-                    items,
-                    next_cursor: Some(encode_cross_calendar_cursor(
-                        &owner,
-                        &criteria,
-                        calendar_id,
-                        &next_token,
-                    )),
-                    estimated_total: None,
-                    failed_ids,
-                    skipped_scopes: Vec::new(),
-                });
-            }
-            index += 1;
-            if items.len() >= limit {
-                return Ok(Page {
-                    truncated: false,
-                    items,
-                    next_cursor: calendar_ids.get(index).map(|calendar_id| {
-                        encode_cross_calendar_cursor(&owner, &criteria, calendar_id, "")
-                    }),
-                    estimated_total: None,
-                    failed_ids,
-                    skipped_scopes: Vec::new(),
-                });
-            }
-        }
-        Ok(Page {
+        let finish = |items, failed_ids, next: Option<CrossPosition>| Page {
             truncated: false,
             items,
-            next_cursor: None,
+            next_cursor: next.map(|position| position.encode(&owner, &criteria)),
             estimated_total: None,
             failed_ids,
             skipped_scopes: Vec::new(),
-        })
+        };
+        while let Some(calendar_id) = calendar_ids.get(index) {
+            let remaining = limit.saturating_sub(items.len());
+            if remaining == 0 {
+                let next = CrossPosition::Start {
+                    calendar_id: calendar_id.clone(),
+                };
+                return Ok(finish(items, failed_ids, Some(next)));
+            }
+            // Google requires a continuation to repeat the request that
+            // issued its token, `maxResults` included, so a resumed request
+            // sends the size its position recorded, not the room this page
+            // has left. Only a calendar entered afresh picks its size: the
+            // room left.
+            let Resume {
+                page_token,
+                max_results,
+                skip,
+                prefix,
+            } = resume.take().unwrap_or(Resume {
+                page_token: None,
+                max_results: u32::try_from(remaining).unwrap_or(MAX_EVENT_PAGE),
+                skip: 0,
+                prefix: None,
+            });
+            let response = fetch_calendar_events(
+                &client,
+                calendar_id,
+                &request.query,
+                Some(max_results),
+                page_token.as_deref(),
+                request.include_cancelled,
+                AccountOperation::EventSearch,
+            )
+            .await?;
+            let rows = response.items.unwrap_or_default();
+            let total = rows.len();
+            let skip = usize::try_from(skip).unwrap_or(usize::MAX);
+            let mut fingerprint = RowFingerprint::default();
+            // A replay re-reads the page an earlier call stopped inside and
+            // resumes after the rows it consumed. Google does not promise a
+            // replay returns the same rows, so the consumed prefix is checked
+            // first: a page that changed under the walk is a conflict whose
+            // refresh is restarting the search, never a silent skip of a hit
+            // that moved into the consumed slots.
+            if let Some(prefix) = prefix {
+                let Some(consumed) = rows.get(..skip) else {
+                    return Err(cross_calendar_conflict(
+                        "a resumed cross-calendar search page no longer holds the rows already \
+                         returned; restart the search",
+                        Some(bifrost_types::TransmissionState::Acknowledged),
+                    ));
+                };
+                for row in consumed {
+                    let projects = event_from_google(
+                        calendar_id.clone(),
+                        row.clone(),
+                        AccountOperation::EventSearch,
+                    )
+                    .is_ok();
+                    fingerprint.push(RowFingerprint::identity(row), projects);
+                }
+                if fingerprint.hex() != prefix {
+                    return Err(cross_calendar_conflict(
+                        "a resumed cross-calendar search page changed under the walk; restart \
+                         the search",
+                        Some(bifrost_types::TransmissionState::Acknowledged),
+                    ));
+                }
+            }
+            let mut consumed = skip;
+            for row in rows.into_iter().skip(skip) {
+                if items.len() >= limit {
+                    break;
+                }
+                let identity = RowFingerprint::identity(&row);
+                consumed += 1;
+                // Rows are consumed in wire order. A refused row advances the
+                // walk and is reported once, by the page that consumed it; it
+                // does not count toward the caller's limit.
+                let native = join_event_id(calendar_id, row.id.as_deref().unwrap_or_default());
+                match event_from_google(calendar_id.clone(), row, AccountOperation::EventSearch) {
+                    Ok(event) => {
+                        fingerprint.push(identity, true);
+                        items.push(event);
+                    }
+                    Err(_) => {
+                        fingerprint.push(identity, false);
+                        failed_ids.push(native);
+                    }
+                }
+            }
+            if consumed < total {
+                // The page holds rows this call had no room for (Google may
+                // also deliver more than `maxResults`): resume inside it.
+                let next = CrossPosition::Replay {
+                    calendar_id: calendar_id.clone(),
+                    page_token: page_token.unwrap_or_default(),
+                    max_results,
+                    skip: u32::try_from(consumed).unwrap_or(u32::MAX),
+                    prefix: fingerprint.hex(),
+                };
+                return Ok(finish(items, failed_ids, Some(next)));
+            }
+            // An empty token is no continuation: the calendar is done.
+            if let Some(next_token) = response.next_page_token.filter(|token| !token.is_empty()) {
+                // A token handed back unchanged would mint a cursor that
+                // never advances, so the walk is refused instead.
+                if page_token.as_deref() == Some(next_token.as_str()) {
+                    return Err(page_refusal(
+                        AccountOperation::EventSearch,
+                        crate::error::PageRefusal::RepeatedToken(
+                            "Google Calendar event search repeated a page token".to_string(),
+                        ),
+                    ));
+                }
+                let next = CrossPosition::Follow {
+                    calendar_id: calendar_id.clone(),
+                    page_token: next_token,
+                    max_results,
+                };
+                return Ok(finish(items, failed_ids, Some(next)));
+            }
+            index += 1;
+            if items.len() >= limit {
+                let next = calendar_ids
+                    .get(index)
+                    .map(|calendar_id| CrossPosition::Start {
+                        calendar_id: calendar_id.clone(),
+                    });
+                return Ok(finish(items, failed_ids, next));
+            }
+        }
+        Ok(finish(items, failed_ids, None))
     })
+}
+
+/// The largest `maxResults` Google Calendar accepts for `events.list`.
+const MAX_EVENT_PAGE: u32 = 2500;
+
+/// The order the cross-calendar walk visits calendars in: the account's own
+/// (primary) calendar first, then every other calendar by id. Google's
+/// calendar list order is not stable across calls, and the position is a
+/// calendar id resolved against a fresh enumeration, so walking in list
+/// order skipped or repeated calendars whenever the list reordered between
+/// pages. `primary` is a read-only account property and ids never change, so
+/// this order only moves when calendars are added or removed. An Outlook user
+/// sees their own calendar's hits first, and shared calendars in a stable
+/// order. A calendar added mid-walk that sorts before the position is not
+/// visited by that walk; one removed mid-walk is the conflict below.
+fn cross_calendar_walk_order(calendars: Vec<Calendar>) -> Vec<String> {
+    let mut calendars = calendars
+        .into_iter()
+        .map(|calendar| (!calendar.is_default, calendar.id.0))
+        .collect::<Vec<_>>();
+    calendars.sort();
+    calendars.into_iter().map(|(_, id)| id).collect()
+}
+
+/// FNV-1a 64 over the ordered identities of the rows a cross-calendar page
+/// consumed. Change detection, not authentication: the position rides in a
+/// cursor this crate minted and the owner check already binds. Each row is
+/// tagged and length-prefixed: its event id when non-empty, else the decoded
+/// row's serialization, so two different id-less rows never hash alike.
+#[derive(Clone, Copy)]
+struct RowFingerprint {
+    hash: u64,
+}
+
+impl Default for RowFingerprint {
+    fn default() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl RowFingerprint {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.hash ^= u64::from(*byte);
+            self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn identity(row: &GoogleEvent) -> (u8, String) {
+        match row.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => (b'i', id.to_string()),
+            None => (
+                b'r',
+                serde_json::to_string(row).expect("a decoded event re-serializes"),
+            ),
+        }
+    }
+
+    /// One consumed row: its identity and whether it projected. The outcome
+    /// is part of the prefix, so a row reported in `failed_ids` that now
+    /// projects is a changed page, not a hit the replay silently skips.
+    fn push(&mut self, (tag, identity): (u8, String), projects: bool) {
+        self.bytes(&[tag, u8::from(projects)]);
+        self.bytes(&(identity.len() as u64).to_be_bytes());
+        self.bytes(identity.as_bytes());
+    }
+
+    fn hex(self) -> String {
+        format!("{:016x}", self.hash)
+    }
 }
 
 /// The query sends `showDeleted=true` only when the caller set
@@ -951,7 +1105,34 @@ async fn search_one_calendar(
     page_token: Option<String>,
     include_cancelled: bool,
 ) -> Result<(Page<CalendarEvent>, Option<String>), AccountError> {
-    let encoded = bifrost_net::url::encode_path_component(&calendar_id);
+    let response = fetch_calendar_events(
+        client,
+        &calendar_id,
+        query,
+        limit,
+        page_token.as_deref(),
+        include_cancelled,
+        AccountOperation::EventSearch,
+    )
+    .await?;
+    Ok(page_from_events(
+        calendar_id,
+        response,
+        AccountOperation::EventSearch,
+    ))
+}
+
+/// One raw `events.list` search request against one calendar.
+async fn fetch_calendar_events(
+    client: &GmailClient,
+    calendar_id: &str,
+    query: &str,
+    limit: Option<u32>,
+    page_token: Option<&str>,
+    include_cancelled: bool,
+    operation: AccountOperation,
+) -> Result<EventsResponse, AccountError> {
+    let encoded = bifrost_net::url::encode_path_component(calendar_id);
     let show_deleted = if include_cancelled {
         "&showDeleted=true"
     } else {
@@ -964,22 +1145,17 @@ async fn search_one_calendar(
     );
     if let Some(limit) = limit {
         url.push_str("&maxResults=");
-        url.push_str(&limit.min(2500).to_string());
+        url.push_str(&limit.min(MAX_EVENT_PAGE).to_string());
     }
     if let Some(token) = page_token {
         url.push_str("&pageToken=");
-        url.push_str(&bifrost_net::url::encode_query_value(&token));
+        url.push_str(&bifrost_net::url::encode_query_value(token));
     }
-    let response: EventsResponse = client
+    client
         .calendar()
         .get(&url)
         .await
-        .map_err(|error| collection_error(error, AccountOperation::EventSearch))?;
-    Ok(page_from_events(
-        calendar_id,
-        response,
-        AccountOperation::EventSearch,
-    ))
+        .map_err(|error| collection_error(error, operation))
 }
 
 // A projection failure is a fact about ONE event, so it is isolated to that
@@ -1028,89 +1204,185 @@ fn page_from_events(
     (page, response.next_page_token)
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct CalendarSearchKey {
-    calendar_id: String,
-    page_token: String,
+/// Where a cross-calendar search resumes, the payload of an owner- and
+/// walk-checked EventSearch cursor. Three states, each with exactly the
+/// fields it needs:
+///
+/// - `Start`: enter the calendar afresh, at whatever size the call has room
+///   for.
+/// - `Follow`: Google's next page token for the calendar, with the
+///   `maxResults` of the request that issued it, since Google requires a
+///   continuation to repeat that request.
+/// - `Replay`: re-send the request that produced a page the previous call
+///   stopped inside (`page_token` empty for the calendar's first request), at
+///   its recorded size, skip the `skip` raw rows already consumed and check
+///   they still fingerprint to `prefix`.
+///
+/// The tags carry the layout generation. Earlier positions recorded no size
+/// and resolved against Google's list order, so neither the token's size nor
+/// the calendars already visited can be recovered from one: they are refused
+/// as invalid, and the caller restarts the search.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "at")]
+enum CrossPosition {
+    #[serde(rename = "start-2")]
+    Start { calendar_id: String },
+    #[serde(rename = "follow-2")]
+    Follow {
+        calendar_id: String,
+        page_token: String,
+        max_results: u32,
+    },
+    #[serde(rename = "replay-2")]
+    Replay {
+        calendar_id: String,
+        page_token: String,
+        max_results: u32,
+        skip: u32,
+        prefix: String,
+    },
 }
 
-fn encode_cross_calendar_cursor(
-    owner: &PageOwner,
-    criteria: &str,
-    calendar_id: &str,
-    page_token: &str,
-) -> bifrost_types::PageCursor {
-    let key = CalendarSearchKey {
-        calendar_id: calendar_id.to_string(),
-        page_token: page_token.to_string(),
-    };
-    super::page_cursor::encode(
-        owner,
-        AccountOperation::EventSearch,
-        criteria,
-        &serde_json::to_string(&key).expect("string-only cursor serialization"),
-    )
+/// The request a resolved position re-sends.
+#[derive(Debug, PartialEq, Eq)]
+struct Resume {
+    page_token: Option<String>,
+    max_results: u32,
+    skip: u32,
+    prefix: Option<String>,
 }
 
-/// `position` is the payload of an owner- and walk-checked EventSearch
-/// cursor. Parsed before the calendar enumeration, so a malformed position
-/// costs no request.
-fn parse_cross_calendar_position(
-    position: Option<String>,
-) -> Result<Option<CalendarSearchKey>, AccountError> {
-    position
-        .map(|cursor| {
-            serde_json::from_str::<CalendarSearchKey>(&cursor).map_err(|_| {
-                AccountError::invalid_page_cursor(
-                    AccountOperation::EventSearch,
-                    bifrost_types::Protocol::GoogleCalendar,
-                    "invalid cross-calendar search cursor; restart the search",
-                )
-            })
-        })
-        .transpose()
+impl CrossPosition {
+    fn encode(&self, owner: &PageOwner, criteria: &str) -> bifrost_types::PageCursor {
+        super::page_cursor::encode(
+            owner,
+            AccountOperation::EventSearch,
+            criteria,
+            &serde_json::to_string(self).expect("cross-calendar position serializes"),
+        )
+    }
+
+    /// Parsed and checked before the calendar enumeration, so a malformed
+    /// position costs no request.
+    fn parse(position: Option<&str>) -> Result<Option<Self>, AccountError> {
+        let Some(position) = position else {
+            return Ok(None);
+        };
+        let invalid = || {
+            AccountError::invalid_page_cursor(
+                AccountOperation::EventSearch,
+                bifrost_types::Protocol::GoogleCalendar,
+                "invalid cross-calendar search cursor; restart the search",
+            )
+        };
+        let position = serde_json::from_str::<Self>(position).map_err(|_| invalid())?;
+        let size_ok = |size: &u32| (1..=MAX_EVENT_PAGE).contains(size);
+        let valid = match &position {
+            Self::Start { .. } => true,
+            Self::Follow {
+                page_token,
+                max_results,
+                ..
+            } => !page_token.is_empty() && size_ok(max_results),
+            Self::Replay {
+                max_results,
+                skip,
+                prefix,
+                ..
+            } => {
+                size_ok(max_results)
+                    && *skip > 0
+                    && prefix.len() == 16
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+        };
+        valid.then_some(Some(position)).ok_or_else(invalid)
+    }
+
+    fn calendar_id(&self) -> &str {
+        match self {
+            Self::Start { calendar_id }
+            | Self::Follow { calendar_id, .. }
+            | Self::Replay { calendar_id, .. } => calendar_id,
+        }
+    }
+
+    fn into_resume(self) -> Option<Resume> {
+        match self {
+            Self::Start { .. } => None,
+            Self::Follow {
+                page_token,
+                max_results,
+                ..
+            } => Some(Resume {
+                page_token: Some(page_token),
+                max_results,
+                skip: 0,
+                prefix: None,
+            }),
+            Self::Replay {
+                page_token,
+                max_results,
+                skip,
+                prefix,
+                ..
+            } => Some(Resume {
+                page_token: (!page_token.is_empty()).then_some(page_token),
+                max_results,
+                skip,
+                prefix: Some(prefix),
+            }),
+        }
+    }
+}
+
+/// The cross-calendar walk met state that moved under the caller's
+/// pagination: not a caller bug and not a provider fault, so a conflict whose
+/// refresh is restarting the search. `transmission` records whether a
+/// request went out before the walk noticed.
+fn cross_calendar_conflict(
+    text: &'static str,
+    transmission: Option<bifrost_types::TransmissionState>,
+) -> AccountError {
+    let mut builder = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::ConcurrencyConflict,
+    ));
+    if let Some(transmission) = transmission {
+        builder = builder.push_cause(bifrost_types::Cause::Attempt(
+            bifrost_types::AttemptCause::new(transmission),
+        ));
+    }
+    builder
+        .operation(AccountOperation::EventSearch)
+        .context(
+            super::error::GmailErrorContext::calendar_collection(AccountOperation::EventSearch)
+                .identity(),
+        )
+        .text(bifrost_types::DiagnosticText::support_only(text))
+        .try_build()
+        .expect("valid account error classification")
 }
 
 fn resolve_cross_calendar_position(
-    position: Option<CalendarSearchKey>,
+    position: Option<CrossPosition>,
     calendar_ids: &[String],
-) -> Result<(usize, Option<String>), AccountError> {
-    let Some(key) = position else {
+) -> Result<(usize, Option<Resume>), AccountError> {
+    let Some(position) = position else {
         return Ok((0, None));
     };
-    let CalendarSearchKey {
-        calendar_id,
-        page_token,
-    } = key;
     // A cursor this crate minted can name a calendar the account no longer
-    // lists: it was removed between pages. That is state moving under the
-    // caller's pagination, not a caller bug and not a provider fault, so it is
-    // refused before the search request as a conflict whose refresh is
-    // restarting the search.
+    // lists: it was removed between pages. Refused before the search request.
     let index = calendar_ids
         .iter()
-        .position(|candidate| candidate == &calendar_id)
+        .position(|candidate| candidate == position.calendar_id())
         .ok_or_else(|| {
-            bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
-                bifrost_types::StateCause::ConcurrencyConflict,
-            ))
-            .push_cause(bifrost_types::Cause::Attempt(
-                bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
-            ))
-            .operation(AccountOperation::EventSearch)
-            .context(
-                super::error::GmailErrorContext::calendar_collection(AccountOperation::EventSearch)
-                    .identity(),
-            )
-            .text(bifrost_types::DiagnosticText::support_only(
+            cross_calendar_conflict(
                 "cross-calendar search cursor references a calendar no longer listed; \
                  restart the search",
-            ))
-            .try_build()
-            .expect("valid account error classification")
+                Some(bifrost_types::TransmissionState::Unsent),
+            )
         })?;
-    let page_token = (!page_token.is_empty()).then_some(page_token);
-    Ok((index, page_token))
+    Ok((index, position.into_resume()))
 }
 
 fn calendar_from_google(calendar: GoogleCalendarListEntry) -> Calendar {
@@ -2070,9 +2342,22 @@ mod tests {
                 &calendars
             )
             .unwrap(),
-            (0, Some("opaque\ntoken".to_string()))
+            (
+                0,
+                Some(Resume {
+                    page_token: Some("opaque\ntoken".to_string()),
+                    max_results: 250,
+                    skip: 0,
+                    prefix: None,
+                })
+            )
         );
-        assert!(parse_cross_calendar_position(Some("primary\nold-token".to_string())).is_err());
+        assert!(CrossPosition::parse(Some("primary\nold-token")).is_err());
+        // The previous position layout recorded neither the token's size nor
+        // a list-order-independent place in the walk: retired.
+        assert!(
+            CrossPosition::parse(Some(r#"{"calendar_id":"primary","page_token":"t"}"#)).is_err()
+        );
     }
 
     #[test]
@@ -3273,7 +3558,7 @@ mod tests {
                 token,
             )
         } else {
-            encode_cross_calendar_cursor(&test_owner(), &criteria, calendar_id, token)
+            cross_cursor(&test_owner(), &criteria, calendar_id, token)
         }
     }
 
@@ -3363,32 +3648,56 @@ mod tests {
     #[test]
     fn cross_calendar_search_cursor_round_trips_calendar_and_token() {
         let calendars = vec!["primary".to_string(), "work".to_string()];
-        let (index, token) =
+        let (index, resume) =
             resolve_cross_calendar_position(cross_position("work", "next-token"), &calendars)
                 .expect("cursor");
 
         assert_eq!(index, 1);
-        assert_eq!(token.as_deref(), Some("next-token"));
+        let resume = resume.expect("a token follow");
+        assert_eq!(resume.page_token.as_deref(), Some("next-token"));
+        assert_eq!(resume.max_results, 250);
     }
 
     #[test]
     fn cross_calendar_search_cursor_can_resume_at_calendar_boundary() {
         let calendars = vec!["primary".to_string(), "work".to_string()];
-        let (index, token) =
+        let (index, resume) =
             resolve_cross_calendar_position(cross_position("work", ""), &calendars)
                 .expect("cursor");
 
         assert_eq!(index, 1);
-        assert_eq!(token, None);
+        assert_eq!(resume, None);
+    }
+
+    /// Positions that no call could have minted are refused before I/O.
+    #[test]
+    fn cross_calendar_positions_are_checked_per_state() {
+        for position in [
+            r#"{"at":"follow-2","calendar_id":"a","page_token":"","max_results":5}"#,
+            r#"{"at":"follow-2","calendar_id":"a","page_token":"t","max_results":0}"#,
+            r#"{"at":"follow-2","calendar_id":"a","page_token":"t","max_results":2501}"#,
+            r#"{"at":"replay-2","calendar_id":"a","page_token":"","max_results":5,"skip":0,"prefix":"0123456789abcdef"}"#,
+            r#"{"at":"replay-2","calendar_id":"a","page_token":"","max_results":5,"skip":1,"prefix":"xyz"}"#,
+            r#"{"at":"replay-2","calendar_id":"a","max_results":5,"skip":1,"prefix":"0123456789abcdef"}"#,
+        ] {
+            assert!(CrossPosition::parse(Some(position)).is_err(), "{position}");
+        }
+        assert!(
+            CrossPosition::parse(Some(
+                r#"{"at":"replay-2","calendar_id":"a","page_token":"","max_results":5,"skip":1,"prefix":"0123456789abcdef"}"#
+            ))
+            .is_ok()
+        );
     }
 
     fn test_owner() -> PageOwner {
         PageOwner::for_test("test-owner")
     }
 
-    /// The position a cross-calendar cursor carries, through the real codec.
-    fn cross_position(calendar_id: &str, token: &str) -> Option<CalendarSearchKey> {
-        let cursor = encode_cross_calendar_cursor(&test_owner(), "walk", calendar_id, token);
+    /// The position a cross-calendar cursor carries, through the real codec:
+    /// a token follow at size 250, or the calendar's start for an empty token.
+    fn cross_position(calendar_id: &str, token: &str) -> Option<CrossPosition> {
+        let cursor = cross_cursor(&test_owner(), "walk", calendar_id, token);
         let position = super::super::page_cursor::decode(
             Some(&cursor),
             &test_owner(),
@@ -3396,7 +3705,296 @@ mod tests {
             "walk",
         )
         .expect("own cursor");
-        parse_cross_calendar_position(position).expect("own position")
+        CrossPosition::parse(position.as_deref()).expect("own position")
+    }
+
+    fn cross_cursor(
+        owner: &PageOwner,
+        criteria: &str,
+        calendar_id: &str,
+        token: &str,
+    ) -> bifrost_types::PageCursor {
+        let calendar_id = calendar_id.to_string();
+        let position = if token.is_empty() {
+            CrossPosition::Start { calendar_id }
+        } else {
+            CrossPosition::Follow {
+                calendar_id,
+                page_token: token.to_string(),
+                max_results: 250,
+            }
+        };
+        position.encode(owner, criteria)
+    }
+
+    fn timed_event(id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "start": {"dateTime": "2026-06-02T12:00:00Z"},
+            "end": {"dateTime": "2026-06-02T13:00:00Z"}
+        })
+    }
+
+    fn query_value(
+        request: &bifrost_net::test_support::RequestSnapshot,
+        name: &str,
+    ) -> Option<String> {
+        request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    fn native_ids(page: &Page<CalendarEvent>) -> Vec<String> {
+        page.items
+            .iter()
+            .map(|event| event.native_id.clone())
+            .collect()
+    }
+
+    /// A token is resumed at the `maxResults` of the request that issued it,
+    /// not at the room the resuming call has: a calendar entered with 6 rows
+    /// of room keeps size 6 when a call with room for 10 follows its token.
+    #[tokio::test]
+    async fn cross_calendar_search_follows_a_token_at_its_issuing_size() {
+        let list = json!({"items": [{"id": "a", "primary": true}, {"id": "b"}]});
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, list.clone()),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [timed_event("a1"), timed_event("a2"), timed_event("a3"), timed_event("a4")]}),
+            ),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [timed_event("b1")], "nextPageToken": "b-next"}),
+            ),
+            canned_json(StatusCode::OK, list),
+            canned_json(StatusCode::OK, json!({"items": [timed_event("b2")]})),
+        ]);
+        let mut request = EventSearchRequest::new("planning");
+        request.limit = Some(10);
+        let page = search(Arc::clone(&client), test_owner(), request.clone())
+            .await
+            .expect("first page");
+        assert_eq!(page.items.len(), 5);
+        request.page_cursor = page.next_cursor;
+        let page = search(client, test_owner(), request)
+            .await
+            .expect("second page");
+        assert_eq!(native_ids(&page), [join_event_id("b", "b2")]);
+        assert_eq!(page.next_cursor, None);
+
+        let requests = script.requests();
+        assert_eq!(
+            query_value(&requests[2], "maxResults").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            query_value(&requests[4], "maxResults").as_deref(),
+            Some("6")
+        );
+        assert_eq!(
+            query_value(&requests[4], "pageToken").as_deref(),
+            Some("b-next")
+        );
+    }
+
+    /// A page holding more rows than the call has room for is resumed inside
+    /// that page, by replaying its request, instead of dropping its tail; the
+    /// replay's consumed prefix must still be the rows already returned.
+    #[tokio::test]
+    async fn cross_calendar_search_resumes_inside_a_page_and_checks_the_replay() {
+        let list = json!({"items": [{"id": "a"}]});
+        let first = json!({
+            "items": [timed_event("a1"), timed_event("a2"), timed_event("a3")],
+            "nextPageToken": "a-next"
+        });
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, list.clone()),
+            canned_json(StatusCode::OK, first.clone()),
+            canned_json(StatusCode::OK, list.clone()),
+            canned_json(StatusCode::OK, first),
+            canned_json(StatusCode::OK, list),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [timed_event("a0"), timed_event("a2"), timed_event("a3")]}),
+            ),
+        ]);
+        let mut request = EventSearchRequest::new("planning");
+        request.limit = Some(2);
+        let page = search(Arc::clone(&client), test_owner(), request.clone())
+            .await
+            .expect("first page");
+        assert_eq!(
+            native_ids(&page),
+            [join_event_id("a", "a1"), join_event_id("a", "a2")]
+        );
+        let replay = page.next_cursor;
+
+        let mut resumed = request.clone();
+        resumed.page_cursor = replay.clone();
+        let page = search(Arc::clone(&client), test_owner(), resumed)
+            .await
+            .expect("resumed inside the page");
+        assert_eq!(native_ids(&page), [join_event_id("a", "a3")]);
+        assert!(
+            page.next_cursor.is_some(),
+            "the page's token is followed next"
+        );
+
+        // The same replay against a page whose consumed rows changed.
+        let mut resumed = request;
+        resumed.page_cursor = replay;
+        let error = search(client, test_owner(), resumed)
+            .await
+            .expect_err("a changed prefix is a conflict");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+
+        let requests = script.requests();
+        for replayed in [&requests[3], &requests[5]] {
+            assert_eq!(query_value(replayed, "maxResults").as_deref(), Some("2"));
+            assert_eq!(query_value(replayed, "pageToken"), None);
+        }
+    }
+
+    /// The walk order is the primary calendar, then ids, whatever order
+    /// Google lists them in, so a reorder between pages neither skips nor
+    /// repeats a calendar.
+    #[tokio::test]
+    async fn cross_calendar_search_survives_a_reordered_calendar_list() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [{"id": "c"}, {"id": "b"}, {"id": "z", "primary": true}]}),
+            ),
+            canned_json(StatusCode::OK, json!({"items": [timed_event("z1")]})),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [{"id": "z", "primary": true}, {"id": "b"}, {"id": "c"}]}),
+            ),
+            canned_json(StatusCode::OK, json!({"items": [timed_event("b1")]})),
+        ]);
+        let mut request = EventSearchRequest::new("planning");
+        request.limit = Some(1);
+        let page = search(Arc::clone(&client), test_owner(), request.clone())
+            .await
+            .expect("first page");
+        assert_eq!(native_ids(&page), [join_event_id("z", "z1")]);
+        request.page_cursor = page.next_cursor;
+        let page = search(client, test_owner(), request)
+            .await
+            .expect("second page");
+        assert_eq!(native_ids(&page), [join_event_id("b", "b1")]);
+        let requests = script.requests();
+        assert!(requests[3].url.path().contains("/calendars/b/"));
+    }
+
+    /// An empty next token ends the calendar rather than minting a position
+    /// the next call would refuse; a replayed row that failed to project and
+    /// now projects is a changed page.
+    #[tokio::test]
+    async fn cross_calendar_search_reads_an_empty_token_and_a_recovered_row() {
+        let list = json!({"items": [{"id": "a"}, {"id": "b"}]});
+        let broken = json!({
+            "items": [{"id": "a0", "summary": "No times"}, timed_event("a1"), timed_event("a2")],
+            "nextPageToken": ""
+        });
+        let (client, _script) = scripted_client(vec![
+            canned_json(StatusCode::OK, list.clone()),
+            canned_json(StatusCode::OK, broken),
+            canned_json(StatusCode::OK, list.clone()),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [timed_event("a0"), timed_event("a1"), timed_event("a2")]}),
+            ),
+            canned_json(StatusCode::OK, list),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [timed_event("a1")], "nextPageToken": ""}),
+            ),
+            canned_json(StatusCode::OK, json!({"items": [timed_event("b1")]})),
+        ]);
+        let mut request = EventSearchRequest::new("planning");
+        request.limit = Some(1);
+        let page = search(Arc::clone(&client), test_owner(), request.clone())
+            .await
+            .expect("first page");
+        assert_eq!(native_ids(&page), [join_event_id("a", "a1")]);
+        assert_eq!(page.failed_ids, [join_event_id("a", "a0")]);
+        let mut resumed = request.clone();
+        resumed.page_cursor = page.next_cursor;
+        let error = search(Arc::clone(&client), test_owner(), resumed)
+            .await
+            .expect_err("a recovered row changes the replayed prefix");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+
+        request.limit = Some(5);
+        let page = search(client, test_owner(), request)
+            .await
+            .expect("an empty token ends the calendar");
+        assert_eq!(
+            native_ids(&page),
+            [join_event_id("a", "a1"), join_event_id("b", "b1")]
+        );
+        assert_eq!(page.next_cursor, None);
+    }
+
+    /// A token returned unchanged would mint a cursor that never advances.
+    #[tokio::test]
+    async fn cross_calendar_search_refuses_a_repeated_token() {
+        let (client, _script) = scripted_client(vec![
+            canned_json(StatusCode::OK, json!({"items": [{"id": "a"}]})),
+            canned_json(
+                StatusCode::OK,
+                json!({"items": [], "nextPageToken": "same"}),
+            ),
+        ]);
+        let mut request = EventSearchRequest::new("planning");
+        request.page_cursor = Some(cross_cursor(
+            &test_owner(),
+            &event_search_criteria(&request),
+            "a",
+            "same",
+        ));
+        search(client, test_owner(), request)
+            .await
+            .expect_err("a repeated token is refused");
+    }
+
+    /// A zero limit is the empty terminal page in both search modes, with no
+    /// request; the range read, a coverage read, refuses it instead.
+    #[tokio::test]
+    async fn a_zero_limit_ends_a_search_and_refuses_a_range() {
+        let (client, script) = scripted_client(Vec::new());
+        for calendar_id in [None, Some(CalendarId("primary".to_string()))] {
+            let mut request = EventSearchRequest::new("planning");
+            request.calendar_id = calendar_id;
+            request.limit = Some(0);
+            let page = search(Arc::clone(&client), test_owner(), request)
+                .await
+                .expect("zero limit");
+            assert!(page.items.is_empty());
+            assert_eq!(page.next_cursor, None);
+        }
+        let mut range = EventRange::new(
+            CalendarId("primary".into()),
+            EventTime::from_observed("2026-09-29T10:00:00Z", None),
+            EventTime::from_observed("2026-09-30T10:00:00Z", None),
+            bifrost_types::calendar::ViewerZone::utc(),
+        );
+        range.limit = Some(0);
+        let error = events_in_range(client, test_owner(), range)
+            .await
+            .expect_err("a zero-limit range read is refused");
+        assert!(matches!(error.recovery(), RecoveryClass::ClientBug));
+        assert!(script.requests().is_empty());
     }
 
     #[tokio::test]

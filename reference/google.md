@@ -1384,10 +1384,26 @@ The production paging sites are:
   request one provider page and return its token. They are bounded by one request
   per call and resume at page boundaries.
 - Cross-calendar event search first runs the bounded `calendars_list`, then
-  walks the finite calendar vector until the requested result limit or a provider
-  page boundary. Its cursor records calendar id plus provider page token, so it
-  resumes at either boundary. It does not encode an intra-page offset; the code
-  relies on Google's `maxResults` contract and defensively clips a loose page.
+  walks the calendars in a fixed order, the primary calendar first and the
+  rest by id, until the requested result limit or a provider page boundary.
+  Google's list order is not stable between calls, and walking it skipped or
+  repeated calendars when it reordered mid-walk; ids and the primary flag do
+  not move. A calendar added mid-walk that sorts before the position is not
+  visited by that walk. The position names a calendar and one of three
+  states: enter it afresh; follow Google's next token at the `maxResults` of
+  the request that issued it (Google requires a continuation to repeat its
+  request, so the walk never varies the size of a token it follows); or
+  replay the request of a page the previous call stopped inside, at its
+  recorded size, skip the raw rows already consumed and check that they still
+  fingerprint the same (FNV-1a over event ids, the row's serialization for an
+  id-less row, and whether each row projected, so a row once reported in
+  `failed_ids` that now projects is a changed page). An empty next token
+  ends the calendar. A page longer than the room left, including one Google
+  over-delivers, is resumed inside rather than clipped. A replayed prefix
+  that changed is `ConcurrencyConflict` with `AttemptCause(Acknowledged)`,
+  restart the search, never a silent skip. A token handed back unchanged is a
+  repeated-token page refusal. A refused row is consumed in wire order and
+  reported once, and does not count toward the limit.
 
 ## Repairing inventory coverage debt
 
@@ -1947,7 +1963,9 @@ Mapping highlights:
     window on the viewer's clock, and an unsupported address-book id here (`caller_input_error`). A
     cross-calendar search cursor naming a calendar no longer listed is
     state that moved rather than caller input: `ConcurrencyConflict` with
-    `AttemptCause(Unsent)`, retried after a state refresh.
+    `AttemptCause(Unsent)`, retried after a state refresh. A replayed
+    cross-calendar page whose consumed rows changed is the same conflict with
+    `AttemptCause(Acknowledged)`.
   - `Unsupported` and `BlobRangeUnsupported` -> `Unsupported(op)`. An RSVP
     whose event has no attendee for the account is also `Unsupported(EventRsvp)`;
     the provider event state, not caller syntax, has no target for the action.
@@ -2291,9 +2309,11 @@ the same event keeps the same id across an upgrade instead of looking new to a
 consumer that already stored it; the typed JSON key is minted only when a
 component itself contains `::` (Google calendar addresses and base32hex event
 ids never do), and readers accept both. Cross-calendar search cursors are
-transient and now encode a typed JSON key; readers also accept the previous
-calendar/newline/token form. A cursor naming a removed calendar still reports a
-concurrency conflict and asks the caller to restart the search. Enterprise users
+transient and encode a tagged JSON position; every earlier position layout is
+refused as an invalid cursor, since none recorded the size its token was
+issued at or a place in a list-order-independent walk. A cursor naming a
+removed calendar still reports a concurrency conflict and asks the caller to
+restart the search. Enterprise users
 expect saved event references to keep opening the same event. Single-calendar and Gmail search
 cursors retain their provider token bytes.
 
@@ -2577,6 +2597,18 @@ results from the first row, not the tail of the previous walk.
   issued its token, so a changed size is a restart signal rather than a 400
   mid-scroll. The size is the caller's limit capped at the endpoint maximum
   (1000 list, 500 search), so limits capping to the same size share a walk.
+- A zero limit on any search surface (Gmail threads and messages, contact
+  search, directory search, event search in both modes) answers the empty
+  terminal page, no items and no cursor, after the cursor checks and before
+  any request: every one of these endpoints reads a zero page size as its
+  default size, so sending it returned rows the caller declined. It ends the
+  requested walk without evaluating matches. A zero-limit directory
+  continuation is judged by its query and a size a real request could have
+  sent, since no zero-size request exists to match. The calendar range read
+  refuses a zero limit as `Request(Malformed)` instead: a successful empty
+  final page there is coverage evidence a consumer may clear cached
+  appointments on, and an Outlook user keeps seeing their meetings until the
+  calendar was actually checked.
 
 HTTP resource fallback uses only the operation resource hint or typed scope.
 Scopeless filter and directory errors do not invent a Message subject on 403

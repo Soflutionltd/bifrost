@@ -63,6 +63,23 @@ fn invalid(operation: AccountOperation, detail: &'static str) -> AccountError {
     AccountError::invalid_page_cursor(operation, protocol(operation), detail)
 }
 
+/// The page an explicit zero limit answers on every Google search surface
+/// (Gmail, contacts, directory, events): no hits and no continuation, sent
+/// after the cursor checks and before any request, since every one of these
+/// endpoints reads a zero page size as its default size. It ends the
+/// requested walk without evaluating matches. The calendar range read, a
+/// coverage read, refuses a zero limit instead.
+pub(crate) fn empty_terminal_page<T>() -> bifrost_types::Page<T> {
+    bifrost_types::Page {
+        truncated: false,
+        items: Vec::new(),
+        next_cursor: None,
+        estimated_total: None,
+        failed_ids: Vec::new(),
+        skipped_scopes: Vec::new(),
+    }
+}
+
 /// A cursor for `token`, minted by `owner` for `operation` and the walk
 /// `criteria`.
 pub(crate) fn encode(
@@ -103,6 +120,34 @@ pub(crate) fn token<'a>(
     operation: AccountOperation,
     criteria: &str,
 ) -> Result<&'a str, AccountError> {
+    let (bound, token) = owned_parts(cursor, owner, operation)?;
+    if bound != criteria {
+        return Err(invalid(
+            operation,
+            "Google page cursor does not match this walk",
+        ));
+    }
+    Ok(token)
+}
+
+/// The walk criteria `cursor` is bound to, refused unless it was minted by
+/// `owner` for `operation`. For a surface that must judge a cursor against
+/// its walk without the exact criteria a request would send.
+pub(crate) fn bound_criteria<'a>(
+    cursor: &'a [u8],
+    owner: &PageOwner,
+    operation: AccountOperation,
+) -> Result<&'a str, AccountError> {
+    owned_parts(cursor, owner, operation).map(|(bound, _)| bound)
+}
+
+/// `(criteria, token)` of a well-formed cursor minted by `owner` for
+/// `operation`.
+fn owned_parts<'a>(
+    cursor: &'a [u8],
+    owner: &PageOwner,
+    operation: AccountOperation,
+) -> Result<(&'a str, &'a str), AccountError> {
     // An Outlook user expects stale saved results to reload, without clearing
     // durable account state or sending another surface's, walk's or
     // account's token to Google.
@@ -127,13 +172,7 @@ pub(crate) fn token<'a>(
             "Google page cursor belongs to another account",
         ));
     }
-    if bound != criteria {
-        return Err(invalid(
-            operation,
-            "Google page cursor does not match this walk",
-        ));
-    }
-    Ok(token)
+    Ok((bound, token))
 }
 
 pub(crate) fn decode(
