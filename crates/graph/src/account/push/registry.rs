@@ -130,6 +130,9 @@ pub(crate) struct InstanceSink {
     scopes: Mutex<ScopeControl>,
     runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     scope_revision: watch::Sender<u64>,
+    /// This instance's debt sweeper has been started (`webhook::
+    /// ensure_debt_sweeper`); it runs until the account closes or is dropped.
+    debt_sweeper: std::sync::atomic::AtomicBool,
 }
 
 impl InstanceSink {
@@ -161,6 +164,31 @@ struct StoreState {
     /// verdict instead of each sending their own.
     deletes: HashMap<String, DeleteEntry>,
     next_claim: u64,
+    /// Factory-wide pacing of the open accounts' debt sweeps (see
+    /// `WebhookStore::begin_debt_pass`): sibling accounts share one schedule,
+    /// so two open accounts do not each retry the same debt.
+    debt_pass: DebtPacing,
+}
+
+#[derive(Default)]
+struct DebtPacing {
+    /// The earliest moment the next sweep pass may start. Set an interval
+    /// ahead when debt is first waited on, and again when a pass starts.
+    next_at: Option<tokio::time::Instant>,
+    /// A pass is in flight; no sibling starts another until it ends.
+    running: bool,
+}
+
+/// One debt sweep pass's claim on the factory-wide schedule. Dropping it,
+/// however the pass ends, lets the next one start once it is due.
+pub(crate) struct DebtPassPermit {
+    store: Arc<WebhookStore>,
+}
+
+impl Drop for DebtPassPermit {
+    fn drop(&mut self) {
+        self.store.state().debt_pass.running = false;
+    }
 }
 
 /// What a server id in the DELETE ledger is.
@@ -302,11 +330,20 @@ pub(crate) struct WebhookStore {
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     state: Mutex<StoreState>,
     next_instance: AtomicU64,
+    /// Bumped whenever an owned DELETE settles as a failure: the one point
+    /// where cleanup debt is left behind, whoever claimed the attempt, so the
+    /// open accounts' debt sweepers wake on it without a list of call sites.
+    debt: watch::Sender<u64>,
     /// Test seam: every commit that follows a network effect passes through
     /// this, so a test can park a task between "the server answered" and
     /// "the store recorded it".
     #[cfg(test)]
     pub(crate) commit_gate: tokio::sync::RwLock<()>,
+    /// Test seam: a fresh create parks here after its row is recorded and
+    /// before the step returns, still under the row's lock, so a test can
+    /// move the world (a scope change, a retirement) before the install.
+    #[cfg(test)]
+    pub(crate) create_gate: tokio::sync::RwLock<()>,
     /// Test probe: how many DELETE tickets joined an attempt in flight, so a
     /// test can tell a joiner that reached the ledger from one never run.
     #[cfg(test)]
@@ -319,8 +356,11 @@ impl Default for WebhookStore {
             locks: Mutex::default(),
             state: Mutex::default(),
             next_instance: AtomicU64::new(1),
+            debt: watch::Sender::new(0),
             #[cfg(test)]
             commit_gate: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            create_gate: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             joins: AtomicU64::new(0),
         }
@@ -502,6 +542,10 @@ impl WebhookStore {
         {
             state.rows.remove(&resource);
         }
+        drop(state);
+        if !ok {
+            self.debt.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     #[cfg(test)]
@@ -513,6 +557,15 @@ impl WebhookStore {
     #[allow(clippy::unused_async)]
     pub(crate) async fn pass_commit_gate(&self) {}
 
+    #[cfg(test)]
+    pub(crate) async fn pass_create_gate(&self) {
+        drop(self.create_gate.read().await);
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_async)]
+    pub(crate) async fn pass_create_gate(&self) {}
+
     fn new_instance(&self) -> Arc<InstanceSink> {
         let id = self.next_instance.fetch_add(1, Ordering::Relaxed);
         let sink = Arc::new(InstanceSink {
@@ -522,6 +575,7 @@ impl WebhookStore {
             scopes: Mutex::default(),
             runtime: std::sync::OnceLock::new(),
             scope_revision: watch::Sender::new(0),
+            debt_sweeper: std::sync::atomic::AtomicBool::new(false),
         });
         let mut state = self.state();
         state.instances.retain(|_, sink| sink.strong_count() > 0);
@@ -1075,6 +1129,132 @@ impl WebhookStore {
         ))
     }
 
+    /// Whether a row is pure cleanup debt an open account may sweep on its own
+    /// timer: no DELETE in flight on its id, and every lease on it condemned
+    /// (a failed release, rollback or disposal), or no lease at all (a
+    /// rollback or disposal of a row nothing ever leased). A non-condemned
+    /// lease, live or withdrawn, belongs to its holder's own pass; one of a
+    /// dropped, unclosed account is left to close's walk. A zero-lease row
+    /// that is still provisional is safe to test here only under its
+    /// lifecycle lock, which its creator holds until it installs or disposes.
+    fn is_sweepable_debt(state: &StoreState, row: &Row) -> bool {
+        row.leases.values().all(|lease| lease.condemned)
+            && state
+                .deletes
+                .get(&row.server_id)
+                .is_none_or(|entry| entry.claim.is_none())
+    }
+
+    /// The resources holding sweepable debt, plus whether any bare id is
+    /// waiting unclaimed: candidates only, re-decided under each row's lock.
+    pub(crate) fn debt_candidates(&self) -> (Vec<String>, bool) {
+        let state = self.state();
+        let rows = state
+            .rows
+            .iter()
+            .filter(|(_, row)| Self::is_sweepable_debt(&state, row))
+            .map(|(resource, _)| resource.clone())
+            .collect();
+        let bare = state
+            .deletes
+            .values()
+            .any(|entry| entry.target == DeleteTarget::Bare && entry.claim.is_none());
+        (rows, bare)
+    }
+
+    /// A debt sweep's step on one row: re-decide sweepability under the row's
+    /// lock, condemn every lease and claim the DELETE. `None` when the row is
+    /// gone, held again, or its DELETE is already in flight (that attempt's
+    /// settlement publishes any failure again).
+    pub(crate) fn begin_debt_sweep(
+        self: &Arc<Self>,
+        exchange: &Exchange,
+        resource: &str,
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
+        let mut state = self.state();
+        let row = state.rows.get(resource)?;
+        if !Self::is_sweepable_debt(&state, row) {
+            return None;
+        }
+        let row = state.rows.get_mut(resource)?;
+        Self::condemn_all(row);
+        let server_id = row.server_id.clone();
+        Some(self.ticket(
+            &mut state,
+            &server_id,
+            DeleteTarget::Row(resource.to_string()),
+        ))
+    }
+
+    /// Claim a DELETE for every bare id waiting unclaimed, in one state-lock
+    /// step: an entry an earlier attempt already cleared is not turned back
+    /// into work, and one in flight is left to its owner.
+    pub(crate) fn unclaimed_bare_tickets(self: &Arc<Self>) -> Vec<DeleteTicket> {
+        let mut state = self.state();
+        let ids: Vec<String> = state
+            .deletes
+            .iter()
+            .filter(|(_, entry)| entry.target == DeleteTarget::Bare && entry.claim.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.bare_ticket_locked(&mut state, &id))
+            .collect()
+    }
+
+    /// A receiver of the debt signal (see the `debt` field).
+    pub(crate) fn debt_signal(&self) -> watch::Receiver<u64> {
+        self.debt.subscribe()
+    }
+
+    /// How long until the next debt pass may start. A schedule with no
+    /// deadline starts one interval out: an immediate retry of a DELETE that
+    /// just failed would most likely fail the same way. An armed deadline is
+    /// kept, lapsed or not, until a pass consumes it (`begin_debt_pass`), so
+    /// a wait interrupted at its due instant does not push the pass back.
+    /// While a sibling's pass is in flight, wait a whole interval.
+    pub(crate) fn debt_pass_wait(&self, now: tokio::time::Instant) -> std::time::Duration {
+        let interval = super::renewal::RENEWAL_CHECK_INTERVAL;
+        let mut state = self.state();
+        let pacing = &mut state.debt_pass;
+        if pacing.running {
+            return interval;
+        }
+        pacing
+            .next_at
+            .get_or_insert(now + interval)
+            .saturating_duration_since(now)
+    }
+
+    /// A scan found no debt: disarm the schedule, so debt that appears later
+    /// waits a full interval from when it is first waited on rather than
+    /// inheriting a deadline that lapsed while there was nothing to sweep.
+    pub(crate) fn debt_cleared(&self) {
+        let mut state = self.state();
+        if !state.debt_pass.running {
+            state.debt_pass.next_at = None;
+        }
+    }
+
+    /// Start a debt pass if one is due and no sibling's is in flight,
+    /// scheduling the next one an interval out in the same step.
+    pub(crate) fn begin_debt_pass(
+        self: &Arc<Self>,
+        now: tokio::time::Instant,
+    ) -> Option<DebtPassPermit> {
+        let mut state = self.state();
+        let pacing = &mut state.debt_pass;
+        if pacing.running || pacing.next_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        pacing.running = true;
+        pacing.next_at = Some(now + super::renewal::RENEWAL_CHECK_INTERVAL);
+        Some(DebtPassPermit {
+            store: Arc::clone(self),
+        })
+    }
+
     /// How a subscribe transaction will treat each of its resources, read in
     /// ONE state-lock step under the transaction's whole lock set. A row with
     /// a DELETE claim in flight on its id, or with no live lease, is `Debt`
@@ -1399,6 +1579,17 @@ impl WebhookRegistry {
     /// Whether this instance holds a row that failed terminally.
     pub(super) fn has_terminated(&self) -> bool {
         self.store.any_row(self.instance(), true)
+    }
+
+    /// Claim the right to start this instance's debt sweeper: true once.
+    pub(super) fn claim_debt_sweeper(&self) -> bool {
+        !self.sink.debt_sweeper.swap(true, Ordering::SeqCst)
+    }
+
+    /// Give the claim back when the sweeper could not be started, so a
+    /// later push action tries again.
+    pub(super) fn unclaim_debt_sweeper(&self) {
+        self.sink.debt_sweeper.store(false, Ordering::SeqCst);
     }
 
     pub(super) fn remember_runtime(&self) {

@@ -100,6 +100,9 @@ pub(super) async fn subscribe_graph(
     if account.shutdown.is_cancelled() {
         return Err(account_closed_error());
     }
+    // Before the transaction can leave debt (a failed prerequisite DELETE or
+    // rollback), so the first subscribe's own debt has a sweeper.
+    ensure_debt_sweeper(&account, &tokio::runtime::Handle::current());
 
     // Everything from here on runs in a task the ACCOUNT's runtime owns, and
     // this future only waits on it. `push_subscribe` is a caller-visible
@@ -713,6 +716,7 @@ async fn execute_plan(
                 response.id,
                 response.expiration_date_time,
             );
+            store.pass_create_gate().await;
             Ok(StepDone {
                 step: RowStep::Created,
                 introduced: Some(id),
@@ -756,8 +760,9 @@ fn is_standing_resource_refusal(error: &AccountError) -> bool {
 /// dispose_introduced`: kept if a live lease holds the row, else condemned
 /// and its DELETE claimed), every ticket is planned before any is awaited,
 /// and the locks are dropped before the DELETEs run, each in its own tracked
-/// task. A failed DELETE leaves the row as cleanup debt, which the next
-/// subscribe for that resource deletes before creating beside it and any
+/// task. A failed DELETE leaves the row as cleanup debt, which the account's
+/// debt sweeper retries on its timer (`ensure_debt_sweeper`), the next
+/// subscribe for that resource deletes before creating beside it, and any
 /// close retries. Failures are logged by their attempt, not returned: the
 /// caller needs the error that failed the request.
 async fn dispose_introduced(
@@ -803,6 +808,7 @@ fn reconcile_scopes_in_background(account: &GraphAccount, revision: u64) {
     let Some(endpoint) = account.push_config.endpoint().cloned() else {
         return;
     };
+    ensure_debt_sweeper(account, &runtime);
     let shutdown = account.shutdown.clone();
     let client = account.mailboxes.primary().clone();
     let sink = account.webhooks.weak_sink();
@@ -955,11 +961,12 @@ async fn reconcile_scopes(
                         {
                             drop(exchange);
                             // Logged by the attempt. A failure leaves an
-                            // unleased row: rollback debt like a subscribe's,
-                            // which the next subscribe of the resource deletes
-                            // before creating and any close's walk sweeps. This
-                            // pass does not retry it: its own retry walks
-                            // intents, and the row is no intent's any more.
+                            // unleased row: rollback debt like a subscribe's.
+                            // This pass does not retry it (its own retry walks
+                            // intents, and the row is no intent's any more,
+                            // and a superseded pass ends anyway); the
+                            // account's debt sweeper does, as do the next
+                            // subscribe of the resource and any close.
                             let _ = launch_delete(tasks, client, ticket).await;
                         }
                     }
@@ -970,6 +977,116 @@ async fn reconcile_scopes(
         }
     }
     retry
+}
+
+/// Start this account's debt sweeper, once, if it is not closing.
+///
+/// Cleanup debt is a server subscription nobody wants any more whose DELETE
+/// failed: a subscribe's rollback, a withdrawal pass's disposal of a row its
+/// refused install created, a failed release. Every such path used to leave
+/// it for the next subscribe of that resource or the next close, and Graph
+/// keeps POSTing a live subscription to the receiver until its own expiry,
+/// days for mail. An enterprise user who turns push off for a folder expects
+/// the server side to stop too while the client stays open, not at the next
+/// restart, so an open account retries the debt on its own timer.
+///
+/// Started by every push entry point (subscribe, withdrawal pass, release)
+/// before it can leave debt, and it scans before it first waits, so debt
+/// left before it existed, including a sibling account's, is seen. It holds
+/// no strong reference to the account: it ends on the shutdown token
+/// (`close()` cancels it before its join) or when the account is dropped
+/// (its topology sender goes, ending the receiver it waits on).
+fn ensure_debt_sweeper(account: &GraphAccount, runtime: &tokio::runtime::Handle) {
+    if !account.webhooks.claim_debt_sweeper() {
+        return;
+    }
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let client = account.mailboxes.primary().clone();
+    let tasks = account.push_tasks.clone();
+    let shutdown = account.shutdown.clone();
+    let topology = account.webhooks.topology();
+    let admitted = account.push_tasks.admit(move || {
+        runtime.spawn(
+            bifrost_types::WorkClass::Live
+                .scope(sweep_debt(store, client, tasks, shutdown, topology)),
+        )
+    });
+    if !admitted {
+        account.webhooks.unclaim_debt_sweeper();
+    }
+}
+
+/// The debt sweeper's loop: see `ensure_debt_sweeper`. Passes are paced
+/// factory-wide (`WebhookStore::begin_debt_pass`), so sibling accounts share
+/// one schedule rather than each retrying the same id.
+async fn sweep_debt(
+    store: std::sync::Arc<super::registry::WebhookStore>,
+    client: GraphClient,
+    tasks: crate::account::push_tasks::PushTasks,
+    shutdown: tokio_util::sync::CancellationToken,
+    mut topology: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut debt = store.debt_signal();
+    loop {
+        // Marked seen BEFORE the scan: a failure settling after this is a
+        // change the wait below sees, never one marked seen unread.
+        debt.borrow_and_update();
+        let (rows, bare) = store.debt_candidates();
+        if rows.is_empty() && !bare {
+            store.debt_cleared();
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                changed = topology.changed() => if changed.is_err() { return },
+                _ = debt.changed() => {}
+            }
+            continue;
+        }
+        let wait = store.debt_pass_wait(tokio::time::Instant::now());
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            changed = topology.changed() => {
+                if changed.is_err() { return }
+                continue;
+            }
+            () = tokio::time::sleep(wait) => {}
+        }
+        let Some(_permit) = store.begin_debt_pass(tokio::time::Instant::now()) else {
+            continue;
+        };
+        let passes = rows.into_iter().map(|resource| {
+            let store = &store;
+            let (client, tasks, shutdown) = (&client, &tasks, &shutdown);
+            async move {
+                // Stop waiting for a busy resource once the account closes:
+                // close's own walk sweeps the same debt.
+                let exchange = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    exchange = store.lock([resource.clone()]) => exchange,
+                };
+                // No fresh claim once the account is closing: close's walk
+                // owns the debt then, and a claim made after its attempt
+                // failed would make close's join wait out a second one.
+                // Claims already made are tracked and settle.
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                let ticket = store.begin_debt_sweep(&exchange, &resource);
+                drop(exchange);
+                if let Some(ticket) = ticket {
+                    // A failure is logged by its attempt and published again.
+                    let _ = launch_delete(tasks, client, ticket).await;
+                }
+            }
+        });
+        let bare_tickets = if shutdown.is_cancelled() {
+            Vec::new()
+        } else {
+            store.unclaimed_bare_tickets()
+        };
+        let bare = run_tickets(&tasks, &client, bare_tickets);
+        let _ = futures::future::join(futures::future::join_all(passes), bare).await;
+    }
 }
 
 /// `push_unsubscribe` for a webhook handle: release its leases.
@@ -983,6 +1100,7 @@ pub(super) async fn unsubscribe_graph(
     account: GraphAccount,
     handle: SubscriptionHandle,
 ) -> Result<(), AccountError> {
+    ensure_debt_sweeper(&account, &tokio::runtime::Handle::current());
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     let tasks = account.push_tasks.clone();
     // A producer: a release installs no lease, so the walk cannot miss

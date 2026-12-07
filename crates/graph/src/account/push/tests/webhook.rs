@@ -879,22 +879,44 @@ async fn a_subscribe_dropped_before_its_first_poll_touches_nothing() {
     assert!(rows_empty(&account));
 }
 
-/// A closed account refuses before creating anything server-side.
+/// A closed account refuses before creating anything server-side, and
+/// before waiting for any resource lock: a subscribe on a dead account must
+/// not queue behind another account's slow row work to learn it is closed.
 ///
-/// Fails if the early `shutdown.is_cancelled()` check in `subscribe_graph` is
+/// Driven with every resource's lock held, so only the early
+/// `shutdown.is_cancelled()` check in `subscribe_graph` can answer: without
+/// it the spawned transaction waits on the locks (its own refusal under them,
+/// in `create_and_register`, gives the same zero wire attempts, which is why
+/// the outcome alone did not pin the early check). Fails if that check is
 /// removed.
 #[tokio::test]
 async fn subscribing_on_a_closed_account_creates_nothing() {
     let client = GraphClient::new("token");
     client.script_rest([]);
     let account = webhook_account(&client);
+    let resources: Vec<String> = two_resources()
+        .iter()
+        .map(|scope| {
+            resource_for_scope(&account, scope)
+                .expect("resource")
+                .expect("subscribable")
+        })
+        .collect();
+    let held = account.webhooks.store().lock(resources).await;
     account.shutdown.cancel();
 
-    assert!(
-        push_subscribe(account.clone(), two_resources())
-            .await
-            .is_err()
-    );
+    let mut subscribe = Box::pin(push_subscribe(account.clone(), two_resources()));
+    let mut answer = None;
+    for _ in 0..20 {
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut subscribe) {
+            answer = Some(result);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let answer = answer.expect("refused without waiting for the held locks");
+    assert!(answer.is_err());
+    drop(held);
     assert_eq!(client.wire_attempts(), 0);
 }
 
@@ -1043,6 +1065,151 @@ async fn a_restoring_pass_deletes_debt_without_holding_the_lock() {
         })
         .await,
         "the restored handle holds a live lease on the replacement row"
+    );
+}
+
+/// A restoring pass superseded by a re-withdrawal has its install refused and
+/// disposes of the row it created; when that DELETE fails, the open account's
+/// debt sweeper retries it on its timer. No renewal session runs, and no later
+/// subscribe or close happens: before the sweeper, the row stayed until one did.
+///
+/// Fails if `ensure_debt_sweeper` is never started. The re-withdrawal also
+/// wakes the sweeper through topology, so this does not pin the debt signal;
+/// `a_failed_owned_delete_publishes_debt` does.
+#[tokio::test(start_paused = true)]
+async fn a_failed_disposal_of_a_superseded_restore_is_swept_on_the_timer() {
+    use super::fixtures::resource_scope;
+    use bifrost_types::Account;
+    let client = GraphClient::new("token");
+    client.script_rest([deleted(), created("fresh"), server_error(), deleted()]);
+    let account = webhook_account(&client);
+    let resource = "/me/mailFolders/inbox/messages";
+    let scope = resource_scope(resource);
+    lease(&account, "h", resource, "first");
+    account.push_withdraw_scope(&scope);
+    assert!(settle(|| rows_empty(&account)).await, "withdrawn");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    let gate = store.create_gate.write().await;
+    account.push_restore_scope(&scope);
+    assert!(
+        settle(|| client.wire_attempts() == 2).await,
+        "the restore's create"
+    );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        store
+            .rows_for_tests()
+            .get(resource)
+            .is_some_and(|row| row.leases.is_empty()),
+        "the restore is parked before its install"
+    );
+    account.push_withdraw_scope(&scope);
+    drop(gate);
+    assert!(
+        settle(|| client.wire_attempts() == 3).await,
+        "the refused install's disposal DELETE"
+    );
+    assert!(
+        settle(|| {
+            store
+                .rows_for_tests()
+                .get(resource)
+                .is_some_and(|row| row.server_id == "fresh" && row.leases.is_empty())
+        })
+        .await,
+        "the failed disposal left the row as debt"
+    );
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        client.wire_attempts(),
+        3,
+        "nothing retries before the timer"
+    );
+    tokio::time::advance(crate::account::push::renewal::RENEWAL_CHECK_INTERVAL).await;
+    assert!(
+        settle(|| rows_empty(&account)).await,
+        "the sweeper deleted it"
+    );
+    let requests = urls(&client);
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].1.ends_with("/subscriptions/fresh"));
+}
+
+/// An owned DELETE that settles as a failure, here by being dropped unrun,
+/// publishes the store's debt signal, and leaves the row sweepable again:
+/// the one wakeup a parked debt sweeper relies on, whoever claimed the
+/// attempt. Fails if `settle_delete` stops publishing failures.
+#[tokio::test]
+async fn a_failed_owned_delete_publishes_debt() {
+    let client = GraphClient::new("token");
+    let account = webhook_account(&client);
+    let resource = "/me/events";
+    lease(&account, "h", resource, "id");
+    let store = std::sync::Arc::clone(account.webhooks.store());
+    store.edit_for_tests(|rows| {
+        for lease in rows.get_mut(resource).expect("row").leases.values_mut() {
+            lease.condemned = true;
+        }
+    });
+    let mut signal = store.debt_signal();
+    signal.borrow_and_update();
+    let exchange = store.lock([resource.to_string()]).await;
+    let ticket = store.begin_debt_sweep(&exchange, resource).expect("debt");
+    assert!(
+        matches!(ticket, crate::account::push::registry::DeleteTicket::Own(_)),
+        "a fresh claim"
+    );
+    assert!(
+        store.begin_debt_sweep(&exchange, resource).is_none(),
+        "not sweepable while its DELETE is in flight"
+    );
+    assert!(!signal.has_changed().expect("sender alive"));
+    drop(ticket);
+    assert!(
+        signal.has_changed().expect("sender alive"),
+        "failure published"
+    );
+    assert!(
+        store.begin_debt_sweep(&exchange, resource).is_some(),
+        "the debt is sweepable again"
+    );
+}
+
+/// The debt pass schedule: an armed deadline survives a re-wait at or past
+/// its due instant (a topology wake must not push the pass back forever),
+/// a pass consumes it, a sibling waits while one runs, and a debt-free scan
+/// disarms it.
+#[test]
+fn the_debt_pass_deadline_is_kept_until_a_pass_consumes_it() {
+    let interval = crate::account::push::renewal::RENEWAL_CHECK_INTERVAL;
+    let store = std::sync::Arc::new(crate::account::push::registry::WebhookStore::default());
+    let start = tokio::time::Instant::now();
+    assert_eq!(store.debt_pass_wait(start), interval);
+    let due = start + interval;
+    assert_eq!(store.debt_pass_wait(due), std::time::Duration::ZERO);
+    assert_eq!(
+        store.debt_pass_wait(due + interval),
+        std::time::Duration::ZERO,
+        "a lapsed deadline is not re-armed"
+    );
+    assert!(store.begin_debt_pass(start).is_none(), "not due yet");
+    let permit = store.begin_debt_pass(due).expect("due");
+    assert!(
+        store.begin_debt_pass(due + interval * 3).is_none(),
+        "one in flight"
+    );
+    assert_eq!(store.debt_pass_wait(due), interval, "a sibling waits");
+    drop(permit);
+    assert_eq!(store.debt_pass_wait(due), interval, "the pass re-armed it");
+    store.debt_cleared();
+    assert_eq!(
+        store.debt_pass_wait(due + interval * 5),
+        interval,
+        "disarmed"
     );
 }
 
