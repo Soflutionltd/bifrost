@@ -256,6 +256,12 @@ pub(crate) enum SoapFaultCode {
     /// `ReleaseClaim::settle`. At the account boundary it reconnects exactly
     /// like `ErrorStreamingSubscriptionInvalid`.
     ErrorSubscriptionNotFound,
+    /// Microsoft EWS: `ErrorInvalidPropertyRequest`, a requested property
+    /// is not valid for the item's type. Routes exactly like `Unknown`; it
+    /// has its own variant only so the public-folder probe can tell an item
+    /// that changed class between two point reads (`probe_item`) from an
+    /// unrelated fault.
+    ErrorInvalidPropertyRequest,
     /// Unrecognized fault code. Microsoft EWS uses many other
     /// `ErrorXxx` codes; the ones we don't classify explicitly land
     /// here and route to `Protocol(ContractViolation)`.
@@ -282,6 +288,7 @@ impl SoapFaultCode {
                 Self::ErrorSubscriptionNotFound
             }
             "ErrorInternalServerTransientError" => Self::ErrorInternalServerTransientError,
+            "ErrorInvalidPropertyRequest" => Self::ErrorInvalidPropertyRequest,
             "ErrorInvalidSubscription" | "ErrorInvalidWatermark" => {
                 Self::ErrorStreamingSubscriptionInvalid
             }

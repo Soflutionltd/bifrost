@@ -322,18 +322,98 @@ pub(crate) fn deleted_ids(prior_snapshot: &[String], scan_set: &[String]) -> Vec
 }
 
 /// The deletion probe's verdict on one id a full scan did not affirmatively
-/// list (`EwsClient::item_presence`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// list (`probe_item`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Probe {
     /// A correlated `ErrorItemNotFound`, or the item answered as no longer
     /// mail. The id is gone from the mail projection: emit `Destroyed`.
     Gone,
-    /// The item answered as mail. Keep it tracked.
-    Kept,
+    /// The item answered as mail. Keep it tracked. The observation is the
+    /// same update evidence a listed scan row gives - ChangeKey and complete
+    /// flags - and is `None` when the flag read-back lacked either. Kept
+    /// without an observation drives nothing and the cycle certifies no
+    /// frontier: an Outlook user must never be told "up to date" while
+    /// holding a version of the item older than the frontier, and EWS is not
+    /// proven to move the ChangeKey on per-user read state in a public
+    /// folder, so the key alone cannot vouch for the flags.
+    Kept(Option<ProbeObservation>),
     /// The answer settled nothing (no class, a malformed or uncorrelated
     /// reply). Keep it tracked; the next scan asks again. A cycle with an
     /// undecided probe certifies no frontier: a deletion may be unreported.
     Undecided,
+}
+
+/// A kept item's version evidence from the probe's flag read-back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeObservation {
+    pub(crate) change_key: String,
+    pub(crate) flags: u64,
+}
+
+impl ProbeObservation {
+    /// `Some` only when the answer carries a ChangeKey and flags complete
+    /// enough to compare (`ews_complete_flags`): a missing read bit hashes
+    /// the same as the last missing one and would hide a change.
+    fn of(item: &EwsItem) -> Option<Self> {
+        super::get::ews_complete_flags(item).ok()?;
+        Some(Self {
+            change_key: item.change_key.clone()?,
+            flags: item_flags_hash(item),
+        })
+    }
+}
+
+/// Judge one tracked id a complete scan did not settle. First a class-only
+/// point read, valid for every item type, so an item that turned into a
+/// contact or task is never refused over a property. A mail answer is then
+/// read again with the flag shape, whose `message:IsRead` is valid only for
+/// mail: the scan did not list this item, so the probe is the cycle's only
+/// observation of it, and keeping it on presence alone would let the cycle
+/// certify over an update made before the frontier. The second answer is
+/// judged the same way as the first; a property refusal there means the
+/// item changed class between the two reads, which settles nothing until
+/// the next scan. Any other failure is the caller's to terminate on.
+async fn probe_item(
+    ews: &EwsClient,
+    id: &str,
+    headers: &crate::ews::EwsHeaders,
+) -> Result<(Probe, Option<EwsItem>), EwsError> {
+    use crate::ews::SoapFaultCode;
+    let presence = match ews.item_presence(id, headers).await {
+        Ok(item) => item,
+        Err(EwsError::SoapFault {
+            code: SoapFaultCode::ErrorItemNotFound,
+            ..
+        }) => return Ok((Probe::Gone, None)),
+        Err(EwsError::MalformedXml(_)) => return Ok((Probe::Undecided, None)),
+        Err(error) => return Err(error),
+    };
+    if presence.item_class.is_empty() {
+        return Ok((Probe::Undecided, None));
+    }
+    if !presence.is_mail() {
+        return Ok((Probe::Gone, None));
+    }
+    match ews
+        .get_item(id, crate::ews::EwsItemShape::FlagsOnly, headers)
+        .await
+    {
+        Ok(item) if item.item_class.is_empty() => Ok((Probe::Undecided, None)),
+        Ok(item) if item.is_mail() => Ok((Probe::Kept(ProbeObservation::of(&item)), Some(item))),
+        Ok(_) => Ok((Probe::Gone, None)),
+        Err(EwsError::SoapFault {
+            code: SoapFaultCode::ErrorItemNotFound,
+            ..
+        }) => Ok((Probe::Gone, None)),
+        Err(
+            EwsError::MalformedXml(_)
+            | EwsError::SoapFault {
+                code: SoapFaultCode::ErrorInvalidPropertyRequest,
+                ..
+            },
+        ) => Ok((Probe::Undecided, None)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The ids a complete full scan cannot judge off its own rows: every id the
@@ -1777,7 +1857,9 @@ enum PollOutcome {
 /// cycle can certify its frontier, and only when the cursor's baseline has
 /// stood for the consumer since its repair (`PublicFolderCursor::continuous`),
 /// every listed mail row carries a ChangeKey (an update comparison against a
-/// missing key is inconclusive), and every probe decided. Then the poll
+/// missing key is inconclusive), and every probe decided - a kept item with
+/// its ChangeKey and complete flags observed, the evidence a listed row
+/// gives, so its update comparison ran too. Then the poll
 /// covered arrivals, the scan arrivals below the watermark, updates and
 /// deletions, all through an instant before the poll's first request. A
 /// scanless cycle sees no deletion and no update, and a paged scan can tear,
@@ -2003,6 +2085,34 @@ fn reduce_public_folder_poll(
                 }
                 flags.push((item.item_id.clone(), item_flags_hash(item)));
             }
+            // A kept id's probe observation is compared exactly as a listed
+            // row would be, and replaces what it is compared against. With no
+            // observation nothing moves: the evidence stays as the consumer
+            // last saw it, so the next scan or probe still reports a change
+            // made meanwhile, and this cycle does not certify. A same-cycle
+            // admission already sent the consumer to hydrate it, so it only
+            // takes the newer observation.
+            for id in &retained {
+                let Some(Probe::Kept(Some(seen))) = probes.get(id) else {
+                    continue;
+                };
+                if !emitted.contains(id) {
+                    let changed = prior_versions.get(id.as_str())
+                        != Some(&seen.change_key.as_str())
+                        || prior_flags.get(id.as_str()) != Some(&seen.flags);
+                    if changed {
+                        changes.push(Change::ObjectChange(ObjectChange {
+                            id: super::foreign::encode_public_item_id(&folder, id),
+                            kind: ObjectChangeKind::Updated,
+                        }));
+                        emitted.insert(id.clone());
+                    }
+                }
+                versions.retain(|(other, _)| other != id);
+                versions.push((id.clone(), seen.change_key.clone()));
+                flags.retain(|(other, _)| other != id);
+                flags.push((id.clone(), seen.flags));
+            }
         }
         let baseline = capped_baseline(
             extend_live_ids(scan_set, &retained),
@@ -2088,7 +2198,9 @@ fn reduce_public_folder_poll(
         && keyed_scan
         && was_continuous
         && pf.continuous
-        && probes.values().all(|probe| *probe != Probe::Undecided);
+        && probes
+            .values()
+            .all(|probe| !matches!(probe, Probe::Undecided | Probe::Kept(None)));
 
     // (d) Warn once per folder lifetime on newly-seen unhandled classes,
     // pooling the incremental poll's and the full scan's observations.
@@ -2275,20 +2387,18 @@ pub(crate) fn public_folder_changes_stream(
         // mapping and nothing from this cycle applies; only a reply that
         // settles nothing about the item (malformed or uncorrelated) leaves
         // it tracked for the next scan. Every candidate is probed every scan:
-        // a mass purge costs one point read per removed item, once.
+        // a mass purge costs one point read per removed item, once, and a
+        // live unlisted item two (`probe_item`).
         let mut probes = std::collections::HashMap::new();
         if let Some(scan) = &scan {
             let headers = pf.routing.headers();
+            let mut kept_items = Vec::new();
             for id in scan_candidates(&pf, &poll, scan) {
-                let verdict = match ews.item_presence(&id, &headers).await {
-                    Ok(item) if item.item_class.is_empty() => Probe::Undecided,
-                    Ok(item) if item.is_mail() => Probe::Kept,
-                    Ok(_) => Probe::Gone,
-                    Err(EwsError::SoapFault {
-                        code: crate::ews::SoapFaultCode::ErrorItemNotFound,
-                        ..
-                    }) => Probe::Gone,
-                    Err(EwsError::MalformedXml(_)) => Probe::Undecided,
+                let verdict = match probe_item(&ews, &id, &headers).await {
+                    Ok((verdict, kept)) => {
+                        kept_items.extend(kept);
+                        verdict
+                    }
                     Err(error) => {
                         let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
                             .with_scope(ErrorScope::Cursor(scope.clone()));
@@ -2299,6 +2409,9 @@ pub(crate) fn public_folder_changes_stream(
                 };
                 probes.insert(id, verdict);
             }
+            // The probe is the newest class observation of a kept item, so
+            // a hydration it prompts picks the GetItem shape from it.
+            account.public_folders.record_public_item_classes(&folder, &kept_items).await;
         }
 
         match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), atomic, &probes, now) {
@@ -2449,6 +2562,105 @@ mod tests {
         ))
     }
 
+    /// The probe's flag read-back of a mail item: key, read bit, no flag or
+    /// categories (both read as empty).
+    fn flags_get_item(id: &str, key: &str, is_read: bool) -> bifrost_net::test_support::Canned {
+        ews_response(format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="{key}"/><t:ItemClass>IPM.Note</t:ItemClass><t:IsRead>{is_read}</t:IsRead></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+        ))
+    }
+
+    fn get_item_error(code: &str) -> bifrost_net::test_support::Canned {
+        ews_response(format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>{code}</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+        ))
+    }
+
+    /// A continuous cursor tracking K at an old key, unread, whose next scan
+    /// is the one-response read that lists nothing: K is a probe candidate.
+    fn kept_fixture(
+        probe: [bifrost_net::test_support::Canned; 2],
+    ) -> (
+        GraphAccount,
+        std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+        ChangeCursor,
+    ) {
+        let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
+        let [presence, flags] = probe;
+        let (account, script) = scripted_ews_account([
+            find_item_response(empty),
+            find_item_response(empty),
+            presence,
+            flags,
+        ]);
+        let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["K"]);
+        pf.live_versions = vec![("K".to_string(), "ck-old".to_string())];
+        pf.live_flags = vec![("K".to_string(), item_flags_hash(&item("K", None, false)))];
+        pf.continuous = true;
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(pf),
+        )
+        .unwrap();
+        (account, script, installed)
+    }
+
+    /// An item the atomic scan did not list but that is still mail was kept on
+    /// presence alone, and the cycle certified with the consumer holding the
+    /// version from before the frontier. The flag read-back now supplies the
+    /// update evidence a listed row would: a moved key reaches the consumer
+    /// as `Updated`, and with the comparison made the frontier certifies.
+    #[tokio::test]
+    async fn a_kept_item_whose_key_moved_is_updated_before_the_frontier_certifies() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, script, installed) = kept_fixture([
+            present_get_item("K", "IPM.Note"),
+            flags_get_item("K", "ck-new", false),
+        ]);
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [
+            SyncEvent::Batch(batch),
+            SyncEvent::CaughtUp {
+                checkpoint: Some(_),
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected an updated, certified poll: {events:?}");
+        };
+        assert_eq!(script.requests().len(), 4);
+        assert!(request_body(&script, 3).contains("message:IsRead"));
+        let [object] = batch.items.as_slice() else {
+            panic!("exactly the update: {:?}", batch.items);
+        };
+        let Change::ObjectChange(change) = object else {
+            panic!("an object change: {object:?}");
+        };
+        assert_eq!(change.id, emitted_id("K"));
+        assert_eq!(change.kind, ObjectChangeKind::Updated);
+    }
+
+    /// The read-back of an item that changed class after the presence read is
+    /// refused over `message:IsRead`. That settles nothing: no destroy, no
+    /// termination, and no certificate.
+    #[tokio::test]
+    async fn a_refused_flag_read_back_leaves_the_probe_undecided() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        let (account, _script, installed) = kept_fixture([
+            present_get_item("K", "IPM.Note"),
+            get_item_error("ErrorInvalidPropertyRequest"),
+        ]);
+        let events: Vec<_> = account.changes_stream(installed).collect().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = events.as_slice() else {
+            panic!("expected an uncertified poll: {events:?}");
+        };
+        assert!(batch.items.is_empty(), "{:?}", batch.items);
+    }
+
     fn rows(ids: &[&str]) -> String {
         ids.iter()
             .map(|id| {
@@ -2490,6 +2702,9 @@ mod tests {
                 r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
             ),
             present_get_item("C", "IPM.Note"),
+            // The flag read-back answers without a read bit: C stays with the
+            // observation it had.
+            present_get_item("C", "IPM.Note"),
             not_found_get_item(),
         ]);
         let mut pf = cursor(
@@ -2509,7 +2724,7 @@ mod tests {
             panic!("expected a complete live poll: {events:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("E")]);
-        assert_eq!(script.requests().len(), 7);
+        assert_eq!(script.requests().len(), 8);
         let Some(Checkpoint::Change(advanced)) = batch.checkpoint.as_ref() else {
             panic!("an applied poll checkpoints");
         };
@@ -2873,7 +3088,7 @@ mod tests {
             |pf: PublicFolderCursor, scan: &ItemWalk, atomic: bool, probes: &[(&str, Probe)]| {
                 let probes = probes
                     .iter()
-                    .map(|(id, probe)| ((*id).to_string(), *probe))
+                    .map(|(id, probe)| ((*id).to_string(), probe.clone()))
                     .collect();
                 let poll = walk(Vec::new(), &[], true);
                 match super::reduce_public_folder_poll(pf, &poll, Some(scan), atomic, &probes, 5) {
@@ -2929,6 +3144,84 @@ mod tests {
         );
     }
 
+    /// A kept candidate certifies only with an observation, compared like a
+    /// listed row: a moved key or moved flags emit `Updated` and replace the
+    /// evidence; an equal one emits nothing; none at all keeps the prior
+    /// evidence and withholds the certificate.
+    #[test]
+    fn a_kept_candidate_certifies_only_on_a_compared_observation() {
+        let run = |probe: Probe| {
+            let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["a", "b"]);
+            pf.live_versions = vec![
+                ("a".to_string(), "ck-a".to_string()),
+                ("b".to_string(), "ck-b".to_string()),
+            ];
+            pf.live_flags = vec![("b".to_string(), item_flags_hash(&item("b", None, false)))];
+            pf.continuous = true;
+            let scan = walk(vec![item("a", None, false)], &[], true);
+            let poll = walk(Vec::new(), &[], true);
+            let probes = [("b".to_string(), probe)].into_iter().collect();
+            match super::reduce_public_folder_poll(pf, &poll, Some(&scan), true, &probes, 5) {
+                PollOutcome::Apply {
+                    certified,
+                    cursor,
+                    changes,
+                    ..
+                } => (certified, changes, *cursor),
+                PollOutcome::Retry => panic!("a complete poll applies"),
+            }
+        };
+        let seen = |key: &str, read: bool| {
+            Probe::Kept(Some(ProbeObservation {
+                change_key: key.to_string(),
+                flags: item_flags_hash(&item("b", None, read)),
+            }))
+        };
+        let updated = |changes: &[Change]| {
+            changes
+                .iter()
+                .filter(|change| {
+                    matches!(change, Change::ObjectChange(object)
+                        if object.id == emitted_id("b")
+                            && object.kind == ObjectChangeKind::Updated)
+                })
+                .count()
+        };
+
+        let (yes, changes, next) = run(seen("ck-b", false));
+        assert!(
+            yes,
+            "an unchanged observation is the evidence a listed row gives"
+        );
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(next.live_ids.iter().any(|id| id == "b"));
+
+        let (yes, changes, next) = run(seen("ck-moved", false));
+        assert!(yes);
+        assert_eq!(updated(&changes), 1);
+        assert!(
+            next.live_versions
+                .contains(&("b".to_string(), "ck-moved".to_string()))
+        );
+
+        let (yes, changes, next) = run(seen("ck-b", true));
+        assert!(yes);
+        assert_eq!(updated(&changes), 1, "a read-state change the key missed");
+        assert!(
+            next.live_flags
+                .contains(&("b".to_string(), item_flags_hash(&item("b", None, true))))
+        );
+
+        let (yes, changes, next) = run(Probe::Kept(None));
+        assert!(!yes, "presence alone vouches for no version");
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(
+            next.live_versions
+                .contains(&("b".to_string(), "ck-b".to_string()))
+        );
+        assert!(next.continuous);
+    }
+
     /// The probe's verdicts drive the pure reducer: a kept id stays tracked
     /// with its prior observations and emits nothing; a gone incremental
     /// admission withdraws its same-cycle Added rather than sending the
@@ -2948,7 +3241,7 @@ mod tests {
             vec!["kept".to_string(), "fresh".to_string()]
         );
         let probes = [
-            ("kept".to_string(), Probe::Kept),
+            ("kept".to_string(), Probe::Kept(None)),
             ("fresh".to_string(), Probe::Gone),
         ]
         .into_iter()
@@ -2984,7 +3277,9 @@ mod tests {
             true,
         );
         let scan = walk(Vec::new(), &[], true);
-        let probes = [("fresh".to_string(), Probe::Kept)].into_iter().collect();
+        let probes = [("fresh".to_string(), Probe::Kept(None))]
+            .into_iter()
+            .collect();
         let (changes, _, next) = unbox_apply(super::reduce_public_folder_poll(
             pf,
             &poll,

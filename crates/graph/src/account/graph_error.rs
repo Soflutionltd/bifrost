@@ -537,13 +537,15 @@ fn soap_fault_to_account_error(
         SoapFaultCode::ErrorInternalServerTransientError => {
             PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
         }
-        SoapFaultCode::Unknown => PrimaryCause::Protocol {
-            kind: ProtocolErrorKind::ContractViolation,
-            wire: WireCause::MalformedResponse {
-                protocol: ctx.protocol,
-                detail: Some(detail.clone()),
-            },
-        },
+        SoapFaultCode::ErrorInvalidPropertyRequest | SoapFaultCode::Unknown => {
+            PrimaryCause::Protocol {
+                kind: ProtocolErrorKind::ContractViolation,
+                wire: WireCause::MalformedResponse {
+                    protocol: ctx.protocol,
+                    detail: Some(detail.clone()),
+                },
+            }
+        }
     };
     let mut builder = base_builder(ctx, cause.clone()).text(detail);
     builder = push_attempt(builder, TransmissionState::Acknowledged);
