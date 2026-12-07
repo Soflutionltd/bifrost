@@ -1467,6 +1467,9 @@ UID-addressed, uncontradicted and with no skipped result option (no MAX is
 then zero); otherwise the band-splitting UID SEARCH series does, each command
 after the walk's yield point (`WalkSession::search_ceiling`). The ceiling only
 bounds enumeration; the cursor keeps the selection's own baseline.
+Inventory transcripts verify that a valid MAX bounds the FETCH range, a
+UID-addressed answer without MAX completes without a FETCH, and a MAX
+paired with COUNT 0 triggers the plain UID SEARCH fallback.
 If a numeric ESEARCH answer exceeds the expansion cap, inventory and Held
 polls retry membership in successively smaller, finite UID bands. Oversized
 folders remain walkable without accepting a partial response as a complete

@@ -562,6 +562,96 @@ async fn inventory_descending_bands_search_for_missing_uidnext() {
     bounded_inventory(None, false, false).await;
 }
 
+async fn inventory_esearch_ceiling(answer: &str, fallback: bool, expected_uid: Option<u32>) {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 ESEARCH")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let folder = crate::types::MailboxName::new("INBOX").unwrap();
+    let walk = account
+        .inventory_stream(crate::account::folder_scope(&folder))
+        .collect::<Vec<_>>();
+    let script = async {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(
+            &mut server,
+            &format!(
+                "{SELECT_PREAMBLE}* {} EXISTS\r\n* OK [UIDVALIDITY 5] epoch\r\n{} OK selected\r\n",
+                u8::from(expected_uid.is_some()),
+                tag_of(&select),
+            ),
+        )
+        .await;
+        let search = read_line(&mut server).await;
+        let tag = tag_of(&search);
+        assert_eq!(
+            search.trim_end(),
+            format!("{tag} UID SEARCH RETURN (MAX) ALL")
+        );
+        respond(
+            &mut server,
+            &format!("* ESEARCH (TAG \"{tag}\") UID{answer}\r\n{tag} OK found\r\n"),
+        )
+        .await;
+        if fallback {
+            let search = read_line(&mut server).await;
+            let tag = tag_of(&search);
+            assert_eq!(search.trim_end(), format!("{tag} UID SEARCH ALL"));
+            respond(&mut server, &format!("* SEARCH 7\r\n{tag} OK found\r\n")).await;
+        }
+        if let Some(uid) = expected_uid {
+            let fetch = read_line(&mut server).await;
+            assert!(
+                fetch.starts_with(&format!("{} UID FETCH 1:{uid} ", tag_of(&fetch))),
+                "{fetch}"
+            );
+            respond(
+                &mut server,
+                &format!(
+                    "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n{} OK fetched\r\n",
+                    tag_of(&fetch)
+                ),
+            )
+            .await;
+        }
+        let unexpected = read_line(&mut server).await;
+        panic!("unexpected command after establishing the inventory ceiling: {unexpected}");
+    };
+    let events = tokio::select! {
+        biased;
+        () = script => unreachable!(),
+        events = walk => events,
+    };
+    assert!(
+        matches!(events.last(), Some(InventoryEvent::Done(_))),
+        "{events:?}"
+    );
+    let uids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            InventoryEvent::Batch(page) => Some(&page.items),
+            _ => None,
+        })
+        .flatten()
+        .map(|item| uid_of(&item.id))
+        .collect();
+    assert_eq!(uids.as_slice(), expected_uid.as_slice());
+}
+
+#[tokio::test]
+async fn inventory_esearch_max_sets_the_missing_uidnext_ceiling() {
+    inventory_esearch_ceiling(" MAX 11", false, Some(11)).await;
+}
+
+#[tokio::test]
+async fn inventory_esearch_empty_max_needs_no_fallback_or_fetch() {
+    inventory_esearch_ceiling("", false, None).await;
+}
+
+#[tokio::test]
+async fn inventory_esearch_contradictory_max_falls_back_to_plain_search() {
+    inventory_esearch_ceiling(" MAX 11 COUNT 0", true, Some(7)).await;
+}
+
 #[tokio::test]
 async fn inventory_descending_bands_failure_never_commits_partial_cursor() {
     bounded_inventory(Some(65538), true, false).await;
