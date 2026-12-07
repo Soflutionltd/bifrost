@@ -440,7 +440,14 @@ pub(super) async fn write_eligible(
                             crate::Error::MissingResponseField(field),
                         ))
                     }
-                    IdAnswer::Ok(email) if super::pim::held_send::carries_hold(email) => {
+                    // A held Email, or one under a reschedule claim: a
+                    // filed schedule mid-reschedule has no pending row
+                    // between its cancel and its replacement, and only its
+                    // markers, read under this write's own guard, fence it.
+                    IdAnswer::Ok(email)
+                        if super::pim::held_send::carries_hold(email)
+                            || !super::pim::held_send::operation_markers(email).is_empty() =>
+                    {
                         scheduled_refusal(mail, id, operation)
                     }
                     IdAnswer::Ok(email) if in_mailbox.is_some() && !email.has_mailbox_ids() => {

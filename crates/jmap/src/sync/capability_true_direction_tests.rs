@@ -550,7 +550,7 @@ fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
 
 /// The reads a cancel makes on an owner serving Mail before it withdraws:
 /// the pending row, then whether its Email is held. `m1` is not held, so the
-/// cancel that follows is the ordinary unguarded one.
+/// guarded cancel that follows carries no restore patch.
 fn cancel_reads(account: &'static str) -> Vec<Step> {
     vec![
         ok(
@@ -1019,25 +1019,35 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     );
     check_cancels(report, "scheduled_send (cancel)", &seen);
 
-    // Reschedule reads the submission it replaces, confirms its Email, then
-    // cancels it: the cancel update is the first write.
+    // Reschedule reads the submission it replaces, confirms its Email,
+    // claims the (not held) Email, then cancels it. The refused cancel
+    // re-reads the row (still pending) and the Email to release its claim;
+    // this scripted Email shows no claim, so nothing more is written.
+    let pending_row = json!({"list": [{"id": "sub-1", "identityId": "ident-1", "emailId": "m1",
+        "threadId": "t1", "undoStatus": "pending",
+        "sendAt": "2030-01-01T00:00:00Z",
+        "envelope": {"mailFrom": {"email": "user@example.test", "parameters": null},
+                     "rcptTo": [{"email": "rcpt@example.test", "parameters": null}]}}],
+           "notFound": []});
     wire.arm(vec![
-        ok(
-            "EmailSubmission/get",
-            PRIMARY,
-            json!({"list": [{"id": "sub-1", "identityId": "ident-1", "emailId": "m1",
-                "threadId": "t1", "undoStatus": "pending",
-                "sendAt": "2030-01-01T00:00:00Z",
-                "envelope": {"mailFrom": {"email": "user@example.test", "parameters": null},
-                             "rcptTo": [{"email": "rcpt@example.test", "parameters": null}]}}],
-                   "notFound": []}),
-        ),
+        ok("EmailSubmission/get", PRIMARY, pending_row.clone()),
         ok(
             "Email/get",
             PRIMARY,
             json!({"list": [email_row("m1")], "notFound": []}),
         ),
+        ok(
+            "Email/set",
+            PRIMARY,
+            json!({"oldState": "e0", "newState": "e1", "updated": {"m1": null}}),
+        ),
         forbidden("EmailSubmission/set", PRIMARY),
+        ok("EmailSubmission/get", PRIMARY, pending_row),
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"list": [email_row("m1")], "notFound": []}),
+        ),
     ]);
     let seen = report.judge(
         "scheduled_send (reschedule)",
@@ -1849,14 +1859,26 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     // A send queued before the window closed is still cancellable: cancel
     // needs only the owner's Submission, never a window.
-    wire.arm(cancel_plan(
+    // A confirmed withdrawal of a schedule that is not held then reads the
+    // role mailboxes and the Email to return it to Drafts; `m1` sits in
+    // Inbox, so it keeps its place and nothing is written.
+    let mut plan = cancel_plan(
         PRIMARY,
         ok(
             "EmailSubmission/set",
             PRIMARY,
             json!({"oldState": "s0", "newState": "s1", "updated": {"sub-1": null}}),
         ),
-    ));
+    );
+    plan.extend([
+        mailboxes(PRIMARY),
+        ok(
+            "Email/get",
+            PRIMARY,
+            json!({"list": [email_row("m1")], "notFound": []}),
+        ),
+    ]);
+    wire.arm(plan);
     account
         .cancel_scheduled_send(bifrost_types::ScheduledSendHandle(
             crate::sync::foreign::encode_object(PRIMARY, "sub-1"),
@@ -1865,7 +1887,7 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
         .expect("cancel does not depend on the scheduling window");
     let (seen, problems) = wire.take();
     assert!(
-        seen.len() == 3 && problems.is_empty(),
+        seen.len() == 5 && problems.is_empty(),
         "{seen:?} {problems:?}"
     );
     // Reschedule is bounded by the owner's own window, which is closed.

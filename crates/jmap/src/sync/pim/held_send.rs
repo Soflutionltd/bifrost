@@ -45,7 +45,9 @@
 //! replace keywords, add `$draft`, change membership or destroy correlate an Email/get
 //! and refuse the hold marker, including during reschedule. The exact read
 //! state guards every admitted write. Whole-keyword replacement preserves
-//! other reserved markers. Filed schedules have no hold marker.
+//! other reserved markers. Filed schedules have no hold marker; their
+//! reschedule claims the Email with markers of its own (`filed_send`),
+//! which the same doors refuse.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -185,12 +187,19 @@ fn expired_withdrawal(marker: &Keyword, now: u64) -> bool {
             .is_some_and(|seconds| now.saturating_sub(seconds) > WITHDRAWAL_LEASE_SECONDS)
 }
 
-pub(super) fn operation_markers(email: &Email) -> Vec<Keyword> {
+/// Every reschedule marker on the Email, of either kind of schedule: the
+/// held kind's withdrawn and dispatching markers and the filed kind's
+/// (`filed_send`) fixed keyword and withdrawing marker. Any of them makes
+/// the Email a scheduled send under a live or unresolved operation.
+pub(in crate::sync) fn operation_markers(email: &Email) -> Vec<Keyword> {
     email
         .keywords()
         .into_iter()
         .filter(|keyword| {
-            keyword.starts_with(WITHDRAWN_PREFIX) || keyword.starts_with(DISPATCHING_PREFIX)
+            keyword.starts_with(WITHDRAWN_PREFIX)
+                || keyword.starts_with(DISPATCHING_PREFIX)
+                || keyword.starts_with(super::filed_send::WITHDRAWING_PREFIX)
+                || keyword.eq_ignore_ascii_case(super::filed_send::RESCHEDULING_KEYWORD)
         })
         .map(|keyword| Keyword::parse(keyword).expect("decoded Email keyword"))
         .collect()

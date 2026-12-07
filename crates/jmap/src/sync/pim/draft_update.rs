@@ -216,7 +216,11 @@ pub(super) async fn check_editable(
     // (`held_send`). It is refused even when some writer added `$draft` to
     // it: an Outlook user edits or sends a scheduled message by cancelling
     // or rescheduling it, never as a draft beside the live schedule.
-    if super::held_send::carries_hold(email) {
+    // A reschedule claim (either kind) marks a scheduled send whose
+    // submission is being replaced: no pending row may name it right now.
+    if super::held_send::carries_hold(email)
+        || !super::held_send::operation_markers(email).is_empty()
+    {
         return Err(refused(
             UnsupportedReason::RequestShape,
             "the message is a scheduled send; cancel or reschedule it instead",

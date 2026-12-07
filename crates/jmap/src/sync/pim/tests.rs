@@ -3275,6 +3275,11 @@ struct SendTransport {
     /// Email (`held_send`) with this Message-ID, in Drafts.
     held_message_id: Option<&'static str>,
     held_markers: Arc<std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+    /// Serve every keyword read as a filed schedule's Email: in Sent,
+    /// without `$draft` (`filed_send`).
+    filed: bool,
+    /// Report `total` on the default `EmailSubmission/query` answer.
+    submission_query_total: bool,
     withdraw_reply: &'static str,
     claim_reply: &'static str,
     /// The `undoStatus` of every submission naming a held Email, answered
@@ -3340,6 +3345,8 @@ impl SendTransport {
             staging_sent: false,
             held_message_id: None,
             held_markers: Arc::default(),
+            filed: false,
+            submission_query_total: false,
             withdraw_reply: "applied",
             claim_reply: "applied",
             held_statuses: Vec::new(),
@@ -3381,6 +3388,8 @@ impl SendTransport {
             };
             if keyword.starts_with("$bifrost-withdrawn-")
                 || keyword.starts_with("$bifrost-dispatching-")
+                || keyword.starts_with("$bifrost-withdrawing-")
+                || keyword == "$bifrost-rescheduling"
             {
                 if value == true {
                     markers.insert(keyword.to_owned());
@@ -3661,6 +3670,10 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     if let Some(limit) = self.submission_query_limit {
                         result["limit"] = serde_json::json!(limit);
                     }
+                    if self.submission_query_total {
+                        result["total"] =
+                            serde_json::json!(result["ids"].as_array().unwrap().len());
+                    }
                     result
                 }
                 "EmailSubmission/get" => {
@@ -3723,12 +3736,30 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                     email["blobId"] = serde_json::json!("draft-blob");
                                     email["mailboxIds"] = serde_json::json!({"drafts": true});
                                 }
-                                if let Some(keywords) = &self.draft_keywords
-                                    && args["properties"].as_array().is_some_and(|names| {
+                                let wants_keywords =
+                                    args["properties"].as_array().is_some_and(|names| {
                                         names.iter().any(|name| name == "keywords")
-                                    })
+                                    });
+                                if let Some(keywords) = &self.draft_keywords
+                                    && wants_keywords
                                 {
                                     email["keywords"] = keywords.clone();
+                                }
+                                // A filed schedule's Email: in Sent, no
+                                // `$draft`, carrying whatever reschedule
+                                // markers the double has applied.
+                                if self.filed && wants_keywords {
+                                    email["keywords"] = serde_json::json!({"$seen": true});
+                                    email["mailboxIds"] = serde_json::json!({"sent": true});
+                                }
+                                if wants_keywords
+                                    && self.held_message_id.is_none()
+                                    && let Some(markers) =
+                                        self.held_markers.lock().unwrap().get(id.as_str().unwrap())
+                                {
+                                    for marker in markers {
+                                        email["keywords"][marker] = serde_json::json!(true);
+                                    }
                                 }
                                 if let Some(message_id) = self.held_message_id
                                     && args["properties"].as_array().is_some_and(|names| {
@@ -7131,10 +7162,15 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
     );
     assert_eq!(
         transport.method_sequence(),
+        // A schedule that is not held is claimed before its cancel and the
+        // claim moves to dispatching after it (`filed_send`).
         vec![
             "EmailSubmission/get",
             "Email/get",
+            "Email/set",
             "EmailSubmission/set",
+            "Email/get",
+            "Email/set",
             "EmailSubmission/query",
             "EmailSubmission/set"
         ]
@@ -7486,10 +7522,11 @@ async fn cancelling_a_held_schedule_returns_its_email_to_drafts() {
     }
 }
 
-/// A schedule whose Email is not held keeps today's cancel exactly: one
-/// unguarded withdrawal, and nothing written to the Email.
+/// A schedule whose Email is neither held nor provably filed in Sent is
+/// withdrawn under the state its read saw, and its Email keeps its place:
+/// a read that cannot see the Email's mailboxes proves no Sent filing.
 #[tokio::test]
-async fn cancelling_a_schedule_that_is_not_held_touches_no_email() {
+async fn cancelling_a_schedule_outside_sent_leaves_its_email_in_place() {
     let transport = SendTransport::new(false, false, false, false);
     cancel_scheduled_send(
         send_account(transport.clone())
@@ -7501,8 +7538,253 @@ async fn cancelling_a_schedule_that_is_not_held_touches_no_email() {
     .expect("the schedule was cancelled");
     let sets = transport.calls("EmailSubmission/set");
     assert_eq!(sets.len(), 1);
-    assert!(sets[0]["ifInState"].is_null());
+    assert_eq!(sets[0]["ifInState"], "submission-state");
+    assert!(sets[0].get("onSuccessUpdateEmail").is_none());
     assert!(transport.calls("Email/set").is_empty());
+}
+
+fn filed_transport() -> SendTransport {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.filed = true;
+    transport
+}
+
+fn markers_of(transport: &SendTransport) -> std::collections::HashSet<String> {
+    transport
+        .held_markers
+        .lock()
+        .unwrap()
+        .get("email-old")
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn filed_withdrawing(original: &str, minted: u64) -> String {
+    format!(
+        "$bifrost-withdrawing-0000000000000001-{}-{minted}",
+        super::filed_send::submission_hint(&crate::email_submission::EmailSubmissionId::new(
+            original
+        ))
+    )
+}
+
+fn assert_returned_to_drafts(update: &serde_json::Value) {
+    assert_eq!(update["mailboxIds/sent"], serde_json::Value::Null);
+    assert!(update.get("mailboxIds/sent").is_some(), "{update}");
+    assert_eq!(update["mailboxIds/drafts"], true);
+    assert_eq!(update["keywords/$draft"], true);
+}
+
+/// An Outlook user who cancels a scheduled send finds it back in Drafts,
+/// whether or not it kept a Sent copy. A filed one is returned after the
+/// confirmed withdrawal by an exact-state write that moves it from Sent to
+/// Drafts as an editable draft, once a fresh query shows no other
+/// submission naming it. A rival keeps it where it is.
+#[tokio::test]
+async fn cancelling_a_filed_schedule_returns_its_email_to_drafts() {
+    let transport = filed_transport();
+    cancel_scheduled_send(
+        send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the schedule was cancelled");
+    let cancel = &transport.calls("EmailSubmission/set")[0];
+    assert_eq!(cancel["ifInState"], "submission-state");
+    assert!(cancel.get("onSuccessUpdateEmail").is_none());
+    let writes = transport.calls("Email/set");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["ifInState"], "email-state");
+    assert_returned_to_drafts(&writes[0]["update"]["email-old"]);
+
+    let mut rival = filed_transport();
+    rival.submission_query_ids = vec!["rival-submission"];
+    cancel_scheduled_send(
+        send_account(rival.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::ScheduledSendHandle(pq("old-submission")),
+    )
+    .await
+    .expect("the schedule was cancelled");
+    assert!(rival.calls("Email/set").is_empty());
+}
+
+/// The cancel door that withdrew the very submission a reschedule's
+/// withdrawing claim names takes the claim over: it restores the draft and
+/// strips the claim in one exact-state write, which the reschedule's swap
+/// to dispatching then loses. A claim naming another submission is not its
+/// to take.
+#[tokio::test]
+async fn a_filed_cancel_takes_over_only_its_own_submissions_claim() {
+    for (original, taken) in [("old-submission", true), ("another-submission", false)] {
+        let transport = filed_transport();
+        let withdrawing = filed_withdrawing(original, 1);
+        transport.held_markers.lock().unwrap().insert(
+            "email-old".into(),
+            ["$bifrost-rescheduling".to_owned(), withdrawing.clone()].into(),
+        );
+        cancel_scheduled_send(
+            send_account(transport.clone())
+                .view::<crate::core::capability::Submission>()
+                .unwrap(),
+            bifrost_types::ScheduledSendHandle(pq("old-submission")),
+        )
+        .await
+        .expect("the schedule was cancelled");
+        let writes = transport.calls("Email/set");
+        assert_eq!(writes.len(), usize::from(taken), "{original}");
+        if taken {
+            let update = &writes[0]["update"]["email-old"];
+            assert_returned_to_drafts(update);
+            assert!(update[format!("keywords/{withdrawing}")].is_null());
+            assert!(update.get("keywords/$bifrost-rescheduling").is_some());
+            assert!(markers_of(&transport).is_empty());
+        }
+    }
+}
+
+/// A filed reschedule claims its Email under the preflight's exact Email
+/// state BEFORE the cancel, so no generic door can strand the message in
+/// the window with no pending row; after the confirmed cancel the claim
+/// moves to dispatching, and the replacement's own success clears it.
+#[tokio::test]
+async fn a_filed_reschedule_claims_its_email_before_cancelling() {
+    let transport = filed_transport();
+    assert_eq!(
+        reschedule_against(&transport).await.expect("rescheduled"),
+        bifrost_types::ScheduledSendHandle(pq("new-submission"))
+    );
+    assert_eq!(
+        transport.method_sequence(),
+        vec![
+            "EmailSubmission/get",
+            "Email/get",
+            "Email/set",
+            "EmailSubmission/set",
+            "Email/get",
+            "Email/set",
+            "EmailSubmission/query",
+            "EmailSubmission/set",
+        ]
+    );
+    let writes = transport.calls("Email/set");
+    assert_eq!(writes[0]["ifInState"], "email-state");
+    let claim = writes[0]["update"]["email-old"].as_object().unwrap();
+    assert_eq!(claim.len(), 2);
+    assert_eq!(claim["keywords/$bifrost-rescheduling"], true);
+    let withdrawing = claim
+        .keys()
+        .find(|path| path.starts_with("keywords/$bifrost-withdrawing-"))
+        .expect("withdrawing marker");
+    let hint = super::filed_send::submission_hint(
+        &crate::email_submission::EmailSubmissionId::new("old-submission"),
+    );
+    assert!(withdrawing.contains(&format!("-{hint}-")), "{withdrawing}");
+    let swap = writes[1]["update"]["email-old"].as_object().unwrap();
+    assert!(swap[withdrawing].is_null());
+    let dispatching = swap
+        .iter()
+        .find(|(path, value)| path.starts_with("keywords/$bifrost-dispatching-") && **value == true)
+        .expect("dispatching marker")
+        .0;
+    let submissions = transport.calls("EmailSubmission/set");
+    assert!(submissions[0].get("onSuccessUpdateEmail").is_none());
+    let cleanup = submissions[1]["onSuccessUpdateEmail"]["#submit0"]
+        .as_object()
+        .unwrap();
+    assert!(cleanup[dispatching].is_null());
+    assert!(cleanup["keywords/$bifrost-rescheduling"].is_null());
+    assert!(markers_of(&transport).is_empty());
+}
+
+/// A filed reschedule whose cancel was refused while the original still
+/// reads pending releases its claim: the send stays queued and the doors
+/// and later reschedules are free again.
+#[tokio::test]
+async fn a_filed_reschedule_whose_cancel_was_refused_releases_its_claim() {
+    let mut transport = filed_transport();
+    transport.fail_cancel = true;
+    reschedule_against(&transport)
+        .await
+        .expect_err("the cancel was refused");
+    assert_eq!(transport.calls("EmailSubmission/set").len(), 1);
+    assert!(markers_of(&transport).is_empty());
+}
+
+/// A filed reschedule whose replacement was proven refused, with no rival
+/// on its last attempt, returns the withdrawn Email to Drafts and drops its
+/// claim. One that found a rival only releases its claim: the rival's own
+/// pending row fences the doors, and the message is not offered as a draft.
+#[tokio::test]
+async fn a_filed_reschedule_refused_after_its_cancel_returns_the_email_to_drafts() {
+    let mut transport = filed_transport();
+    transport.fail_submission = true;
+    reschedule_against(&transport)
+        .await
+        .expect_err("the replacement was refused");
+    let writes = transport.calls("Email/set");
+    assert_returned_to_drafts(&writes.last().unwrap()["update"]["email-old"]);
+    assert!(markers_of(&transport).is_empty());
+
+    let mut rival = filed_transport();
+    rival.submission_query_ids = vec!["rival-submission"];
+    reschedule_against(&rival)
+        .await
+        .expect_err("another submission holds the Email");
+    let release = rival.calls("Email/set");
+    let update = &release.last().unwrap()["update"]["email-old"];
+    assert!(update.get("keywords/$draft").is_none(), "{update}");
+    assert!(markers_of(&rival).is_empty());
+}
+
+/// Recovery acts on an expired withdrawing claim only once the original
+/// submission, found by its hint on a complete page, is settled: final
+/// releases the claim. A pending original or a fresh claim is left to its
+/// worker.
+#[tokio::test]
+async fn filed_recovery_releases_only_a_settled_expired_claim() {
+    let pending_row = |status: &str| {
+        serde_json::json!([{
+            "id": "old-submission",
+            "emailId": "email-old",
+            "undoStatus": status,
+        }])
+    };
+    for (status, minted, released) in [
+        ("final", 1, true),
+        ("pending", 1, false),
+        ("final", u64::MAX / 2, false),
+    ] {
+        let mut transport = filed_transport();
+        transport.stagings = vec!["email-old".into()];
+        transport.submission_query_ids = vec!["old-submission"];
+        transport.submission_query_total = true;
+        transport.submission_get = Some((pending_row(status), serde_json::json!([])));
+        transport.held_markers.lock().unwrap().insert(
+            "email-old".into(),
+            [
+                "$bifrost-rescheduling".to_owned(),
+                filed_withdrawing("old-submission", minted),
+            ]
+            .into(),
+        );
+        let owner = send_account(transport.clone())
+            .view::<crate::core::capability::Submission>()
+            .unwrap();
+        super::filed_send::sweep(&owner, &mut 0).await;
+        assert_eq!(
+            markers_of(&transport).is_empty(),
+            released,
+            "{status} {minted}"
+        );
+        if released {
+            let update = &transport.calls("Email/set")[0]["update"]["email-old"];
+            assert!(update.get("keywords/$draft").is_none());
+        }
+    }
 }
 
 /// A held schedule moves like any other: the same Email is resubmitted at
@@ -7929,11 +8211,12 @@ async fn a_reschedule_that_loses_the_race_creates_no_second_replacement() {
     assert_eq!(sets.len(), 1, "one guarded cancel, no create: {sets:?}");
     assert_eq!(sets[0]["ifInState"], "submission-state");
     assert!(sets[0].get("create").is_none());
-    assert_eq!(
-        transport.calls("EmailSubmission/get").len(),
-        2,
-        "the stateMismatch is answered by a fresh read"
-    );
+    // The stateMismatch is answered by a fresh read (the claim-release
+    // check of this filed Email) and the restarted preflight.
+    assert_eq!(transport.calls("EmailSubmission/get").len(), 3);
+    // Withdrawn by someone else: the claim is not released, it is left for
+    // the canceller or recovery.
+    assert_eq!(markers_of(&transport).len(), 2);
 }
 
 /// Unrelated submission traffic also moves the state. The fresh read finds

@@ -65,6 +65,13 @@ pub(crate) fn scheduled_sends_list(
                     let mut positions = sweep_positions.lock().await;
                     let position = positions.entry(owner.id_str().to_owned()).or_default();
                     super::held_send::sweep(&owner, position).await;
+                    // Filed Emails under an abandoned reschedule claim walk
+                    // their own window (`filed_send`); a NUL cannot occur in
+                    // an account id, so the key cannot collide.
+                    let position = positions
+                        .entry(format!("{}\0filed", owner.id_str()))
+                        .or_default();
+                    super::filed_send::sweep(&owner, position).await;
                 }
                 Err(error) => {
                     first_error.get_or_insert_with(|| error.clone());

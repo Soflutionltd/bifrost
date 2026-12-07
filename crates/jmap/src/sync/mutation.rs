@@ -1394,6 +1394,70 @@ mod tests {
         filed_schedule_case(MutationKind::Destroy, false, false, false).await;
     }
 
+    /// Between a filed reschedule's cancel and its replacement no pending
+    /// row names the Email; its reschedule claim, read under the write's own
+    /// guard, is what refuses the destroy. The sibling proceeds, and the
+    /// pending lookup is asked about the sibling alone.
+    #[tokio::test]
+    async fn a_filed_schedule_mid_reschedule_refuses_a_destroy_without_a_pending_row() {
+        use bifrost_net::test_support::canned_owned;
+        use serde_json::{Value, json};
+        let reply = |name: &str, args: Value| {
+            json!({"sessionState": "session-1", "methodResponses": [[name, args, "s0"]]})
+                .to_string()
+        };
+        let replies = [
+            reply(
+                "Email/get",
+                json!({
+                    "accountId": "primary", "state": "initial",
+                    "list": [
+                        {"id": "held", "keywords": {
+                            "$seen": true,
+                            "$bifrost-rescheduling": true,
+                            "$bifrost-dispatching-0000000000000001": true,
+                        }},
+                        {"id": "sibling", "keywords": {}},
+                    ],
+                }),
+            ),
+            submission_lookup_reply(0, json!([]), false),
+            reply(
+                "Email/set",
+                json!({"accountId": "primary", "oldState": "initial", "newState": "next",
+                       "destroyed": ["sibling"]}),
+            ),
+        ];
+        let (transport, script) = replay_transport(
+            replies
+                .iter()
+                .map(|body| canned_owned(reqwest::StatusCode::OK, body.clone()))
+                .collect(),
+        );
+        let (mail, _) = mutation_accounts_with_submission(transport, true);
+        let mut ids = ["held", "sibling"].map(|id| ObjectId(pq(id))).to_vec();
+        let outcome = apply_batch(&mail, &MutationKind::Destroy, &mut ids)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_held_and_applied(
+            &[SyncEvent::Batch(outcome), SyncEvent::Done(None)],
+            AccountOperation::BulkDestroy,
+        );
+        let requests: Vec<Value> = script
+            .requests()
+            .iter()
+            .map(|request| serde_json::from_slice(request.body.as_ref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            requests[1]["methodCalls"][0][1]["filter"]["conditions"][0]["emailIds"],
+            json!(["sibling"])
+        );
+        let set = &requests[2]["methodCalls"][0][1];
+        assert_eq!(set["destroy"], json!(["sibling"]));
+        assert_eq!(set["ifInState"], "initial");
+    }
+
     #[tokio::test]
     async fn filed_schedule_keyword_write_bypasses_pending_lookup() {
         filed_schedule_case(

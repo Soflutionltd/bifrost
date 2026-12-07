@@ -5,6 +5,7 @@ mod containers;
 mod draft_edit;
 mod draft_update;
 mod drafts;
+mod filed_send;
 pub(super) mod held_send;
 mod mail_mutation;
 mod message;
