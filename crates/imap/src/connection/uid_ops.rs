@@ -241,7 +241,6 @@ impl ImapConnection {
             .await
     }
 
-    #[cfg(test)]
     /// UID SEARCH with RETURN options (RFC 4731 Section 3.2).
     ///
     /// Returns the full [`EsearchResponse`] with MIN, MAX, COUNT, and ALL fields.
@@ -257,7 +256,7 @@ impl ImapConnection {
         criteria: impl Into<crate::types::SearchCriteria>,
         return_opts: &[&str],
         timeout: Duration,
-    ) -> Result<EsearchResponse, Error> {
+    ) -> Result<crate::types::response::EsearchResponse, Error> {
         let criteria = criteria.into();
         self.execute_request(
             super::request::UidSearchReturn {

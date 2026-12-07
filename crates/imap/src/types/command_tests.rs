@@ -166,6 +166,7 @@ fn command_examine() {
         mailbox: MailboxName::new("INBOX").unwrap(),
         condstore: false,
         qresync: None,
+        deselect_probe: false,
     };
     assert!(matches!(cmd, Command::Examine { .. }));
 }

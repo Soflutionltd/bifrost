@@ -63,6 +63,7 @@ fn encode_examine_qresync() {
         mailbox: MailboxName::new("INBOX").unwrap(),
         condstore: false,
         qresync: Some(QresyncParams::from_raw(100, 50, None, None).unwrap()),
+        deselect_probe: false,
     };
     encode_command_to_buf(&mut buf, "A007", &cmd, &default_opts()).unwrap();
     assert_eq!(&buf[..], b"A007 EXAMINE \"INBOX\" (QRESYNC (100 50))\r\n");
@@ -89,6 +90,7 @@ fn encode_examine() {
         mailbox: MailboxName::new("INBOX").unwrap(),
         condstore: false,
         qresync: None,
+        deselect_probe: false,
     };
     encode_command_to_buf(&mut buf, "A001", &cmd, &default_opts()).unwrap();
     assert_eq!(&buf[..], b"A001 EXAMINE \"INBOX\"\r\n");
@@ -428,6 +430,7 @@ fn encode_examine_condstore() {
         mailbox: MailboxName::new("INBOX").unwrap(),
         condstore: true,
         qresync: None,
+        deselect_probe: false,
     };
     encode_command_to_buf(&mut buf, "A010", &cmd, &default_opts()).unwrap();
     assert_eq!(&buf[..], b"A010 EXAMINE \"INBOX\" (CONDSTORE)\r\n");

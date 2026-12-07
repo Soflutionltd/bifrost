@@ -1186,9 +1186,16 @@ session of its own and serves every lane of that folder from it.
   so a command submitted under a lease runs before the owner's UNSELECT even if
   its caller is cancelled after submitting. Expiry removes the entry, then
   takes the write guard (waiting out every lease), then UNSELECTs and parks the
-  session, or retires it when UNSELECT is unavailable or fails. A lane holds
-  one lease at a time: asking for a second on the same entry can wait behind a
-  queued expiry forever.
+  session, or retires it when UNSELECT is unavailable or fails. Taking a lease
+  never waits: a writer exists only once the entry is unpublished, so a lease
+  of a published entry is granted at once and one that would queue behind a
+  writer is refused as stale. A retained walk blocked on its consumer
+  therefore delays only its own expired generation's release, never a
+  hydration of an id it just emitted. Its terminal `Final` and `Done` are
+  reserved first and enqueued under the lock that withdraws generations, with
+  the cursor, the residency start and the folder's retained-walk record; a
+  generation withdrawn meanwhile ends the walk with the stale-selection error
+  and certifies nothing.
 - Identity. Every id, snapshot thread handle and cursor the selection
   publishes carries the generation: `imap3:<len>:<folder>:<generation>:<uidvalidity>:<uid>`,
   `imapthread3:...`, and `FolderCursor::Held`. Their identity generation
@@ -1454,7 +1461,12 @@ beyond membership, keyword and search entry points.
 
 Inventory retains one selection and walks descending bands of 65,536 UID
 positions, freezing the ceiling at SELECT UIDNEXT minus one. When UIDNEXT is
-absent, UID SEARCH ALL supplies the maximum (zero for an empty result).
+absent (only an old or broken server omits it), `UID SEARCH RETURN (MAX) ALL`
+supplies the maximum where ESEARCH is available, its answer accepted only when
+UID-addressed, uncontradicted and with no skipped result option (no MAX is
+then zero); otherwise the band-splitting UID SEARCH series does, each command
+after the walk's yield point (`WalkSession::search_ceiling`). The ceiling only
+bounds enumeration; the cursor keeps the selection's own baseline.
 If a numeric ESEARCH answer exceeds the expansion cap, inventory and Held
 polls retry membership in successively smaller, finite UID bands. Oversized
 folders remain walkable without accepting a partial response as a complete
@@ -1592,7 +1604,7 @@ the engine does not yet turn them into a retirement.
 
 - `QResync { uidvalidity, modseq, known_uids, known_uids_complete }`: the QRESYNC SELECT supplies VANISHED and changed-FETCH data since the cached MODSEQ. No second `UID FETCH ... CHANGEDSINCE ... VANISHED` is issued. Because the known-UID parameter can restrict SELECT responses to the old baseline (RFC 7162 Section 3.2.5.1), a live UID count that disagrees with EXISTS triggers `UID SEARCH ALL` and a membership diff before checkpointing. A failed SEARCH cannot advance the cursor; a successful reconciliation retains SELECT's HIGHESTMODSEQ so concurrent changes remain eligible for the next poll. VANISHED ranges are subtracted from the live known set before removals are emitted, so unknown UIDs and coalesced holes produce no membership changes.
 - `Condstore { uidvalidity, modseq, known_uids }`: bounded streaming flag diff via `CHANGEDSINCE`; expunge detection via UID-list diff against `known_uids`. `CHANGEDSINCE` returns arrivals as well as updates, so a UID absent from `known_uids` is not emitted as `Updated` - the baseline diff reports it as `Added`, once. The QRESYNC path guards the same hazard through `record_fetch_change` / `fetch_change_seen`. A UID is announced `Updated` once per pass, across flushed pages: an unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives as a second row in the same stream, and every row still records its MODSEQ.
-- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped, unless a SELECT row the selection provably reported names a UID outside the baseline, which disproves the inference and runs the SEARCH. The live set decides membership: a server-authored `changed_messages` UID in both the baseline and the live set is `Updated` (once per pass, however many rows name it); any other is no change here (an arrival is the diff's `Added`, a baseline UID gone from the live set its `Removed`, and a UID in neither arrived and was expunged before the SEARCH), and none invalidates the cursor. A MODSEQ is recorded only for a live UID. Rows the selection could not delimit from a previous mailbox (`SelectedMailbox::changes_ambiguous`: a prior selection of another mailbox, or of this one under another or unknown UIDVALIDITY, and no `[CLOSED]`) are hints like a pending flag check: they count only with FLAGS, record no MODSEQ and never disprove the skip; a QRESYNC pass given such a replay does not consume it and continues as CONDSTORE on the same selection. To keep such a switch from happening, every account SELECT on a session selected on another mailbox, on a server that does not promise `[CLOSED]`, first leaves that mailbox (`ImapConnection::deselect_before_switch`): UNSELECT where advertised, else CLOSE when EXAMINE opened the selection (RFC 3501 section 6.4.2: it removes nothing there), so what the server announces meanwhile is still the old mailbox's evidence and the SELECT starts from no selection. An enterprise Outlook user expects another client's flag change to show, at the price of one round trip per switch on such servers. What remains a legacy switch, and loses the previous mailbox's rows (published nowhere, since they may be either mailbox's): leaving a read-write selection on a server without UNSELECT (CLOSE would expunge), or a refused deselection. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
+- `Basic { uidvalidity, uidnext, known_uids }`: neither extension; UID-list diff for additions and expunges. When SELECT returns the cursor's unchanged nonzero UIDNEXT and EXISTS still equals the baseline count, the exact snapshot is reused and `UID SEARCH ALL` is skipped, unless a SELECT row the selection provably reported names a UID outside the baseline, which disproves the inference and runs the SEARCH. The live set decides membership: a server-authored `changed_messages` UID in both the baseline and the live set is `Updated` (once per pass, however many rows name it); any other is no change here (an arrival is the diff's `Added`, a baseline UID gone from the live set its `Removed`, and a UID in neither arrived and was expunged before the SEARCH), and none invalidates the cursor. A MODSEQ is recorded only for a live UID. Rows the selection could not delimit from a previous mailbox (`SelectedMailbox::changes_ambiguous`: a prior selection of another mailbox, or of this one under another or unknown UIDVALIDITY, and no `[CLOSED]`) are hints like a pending flag check: they count only with FLAGS, record no MODSEQ and never disprove the skip; a QRESYNC pass given such a replay does not consume it and continues as CONDSTORE on the same selection. To keep such a switch from happening, every account SELECT on a session selected on another mailbox, on a server that does not promise `[CLOSED]`, first leaves that mailbox (`ImapConnection::deselect_before_switch`): UNSELECT where advertised, else CLOSE when EXAMINE opened the selection (RFC 3501 section 6.4.2: it removes nothing there), else (a read-write selection without UNSELECT, or a refused UNSELECT) an EXAMINE of a freshly random name (`bifrost-deselect-` and 128 random bits, marked as a deselect probe on the request): RFC 3501 section 6.3.1 says a failed SELECT or EXAMINE leaves nothing selected and section 6.4.2 that its implicit close expunges nothing. The probe's tagged NO establishes the deselection, and because the name cannot exist, the driver releases what the command read before the NO as the old mailbox's evidence, as a `[CLOSED]` would. So what the server announces meanwhile is still the old mailbox's evidence and the SELECT starts from no selection. An enterprise Outlook user expects another client's flag change to show, at the price of one round trip per switch on such servers. A probe the server unexpectedly opened is an ordinary undelimited switch (its rows published nowhere) and is closed again when its answer validated. What remains a legacy switch, and loses the previous mailbox's rows (published nowhere, since they may be either mailbox's): a probe answered BAD, or a refused CLOSE after a probe that opened; both are server misbehaviour, and the session is kept rather than replaced. Without CONDSTORE, SELECT's changed-message FETCH responses are only hints; a flag change another client made is reported only when this account's sessions saw it announced (a pending flag check, see "Scope wakes from data commands"), and otherwise can go unobserved until re-inventory. `CursorDescriptor` has no flag-freshness field, so consumers cannot distinguish this limitation from a current flag view.
 
 All three strategies emit at most `BATCH_ITEMS` changes per page. CONDSTORE
 drives its bounded FETCH receiver and command future together, and treats the
@@ -2915,9 +2927,16 @@ nothing else to rank against):
   first, FIFO among itself, then Live ahead of Backfill with bounded overtaking.
   At the cap sessions circulate by return, so this decides who runs next. An
   enterprise Outlook user who clicks a message during initial sync expects it to
-  open now. Fresh capacity is not ranked: the session semaphore stays FIFO and
-  shared with sibling incarnations and push, and sibling reclamation is
-  class-blind. Push reservations and overlapping-open reclamation rank `Live`.
+  open now. Fresh capacity is ranked by the same queue: the session semaphore
+  grants permits FIFO, but a permit granted to an acquisition of this pool
+  goes to the front of the waiter queue when that is not the acquisition
+  itself (`pool.rs` `offer_permit`); the recipient dials for itself, and the
+  passed-over caller keeps its queue place. A fresh reservation that retired a
+  member to make room keeps the next permit it is granted. Across pools
+  (sibling incarnations, push) the semaphore stays FIFO and sibling
+  reclamation is class-blind; a permit handed to a waiter busy retiring a
+  sibling's member waits for that retirement. Push reservations and
+  overlapping-open reclamation rank `Live`.
 - Provider workers (inventory, hydration, raw open, changes, containers,
   mutations, scope lifecycle) are spawned through `spawn_classed`, which carries
   the operation's class into the task; the class does not cross a spawn on its
@@ -2941,7 +2960,7 @@ nothing else to rank against):
 - Limits: an open waits behind at most one FETCH command of a yielding walk. A
   walk on a retained selection, or on the ordinary one-shot UIDNOTSTICKY
   fallback, does not yield (giving up the selection would invalidate the ids it
-  minted), nor does the `UID SEARCH` that stands in for a missing UIDNEXT. The
+  minted). The
   one-shot walk does not wait on its consumer either: a page the channel cannot
   take at once is kept in order while the walk keeps fetching, and the session
   is dropped before what was kept is sent. An open queued behind it waits for
@@ -2950,7 +2969,10 @@ nothing else to rank against):
   holds. Ending the walk to relist after the open was rejected: its UIDs do not
   survive a reselection, so each relist would meet the same queued checkout
   and never finish. A retained walk still sends while holding its lease; it is
-  a long-lived session, not one ordinary work needs.
+  a long-lived session, not one ordinary work needs, and lease admission never
+  waits on it (Retained selections). The missing-UIDNEXT ceiling search yields
+  before each of its commands, so an open waits behind at most the one SEARCH
+  already on the wire.
 
 No published knob is removed.
 

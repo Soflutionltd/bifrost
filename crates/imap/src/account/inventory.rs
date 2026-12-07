@@ -568,6 +568,94 @@ impl WalkSession {
         Ok(())
     }
 
+    /// The highest UID of a selection that reported no UIDNEXT (which RFC
+    /// 3501 and 9051 require; only an old or broken server omits it). It
+    /// bounds enumeration only: the cursor keeps the original selection's
+    /// baseline, so a message appended after this answer is still the next
+    /// changes pass's arrival.
+    ///
+    /// One `UID SEARCH RETURN (MAX) ALL` where ESEARCH is available, its
+    /// answer accepted only when it is UID-addressed, carries no data that
+    /// contradicts it, and skipped no result option (a MAX-less answer is
+    /// then the empty folder RFC 4731 section 3.1 describes). Otherwise the
+    /// band-splitting `UID SEARCH` series, each command preceded by the
+    /// walk's safe point, so a queued open waits behind at most the one
+    /// SEARCH already on the wire.
+    async fn search_ceiling(
+        &mut self,
+        account: &ImapAccount,
+        walk: &super::FolderWalk,
+        scope: &CursorScope,
+        window: bool,
+    ) -> Result<u32, InventoryError> {
+        use crate::error::ResultLimit::SearchTruncated;
+
+        self.yield_if_demanded(account);
+        self.ensure(account, walk, scope, window).await?;
+        let conn = self.conn.as_ref().expect("session held").connection();
+        if conn
+            .server_profile()
+            .supports(crate::types::Capability::Esearch)
+        {
+            match conn
+                .uid_search_esearch("ALL", &["MAX"], account.command_timeout())
+                .await
+            {
+                Ok(answer) => {
+                    if let crate::types::response::EsearchNumbers::Uids(data) = &answer.numbers
+                        && !answer.skipped_options
+                        && data.min.is_none()
+                        && data.all.is_empty()
+                        && !matches!(
+                            (data.max, answer.count),
+                            (Some(_), Some(0)) | (None, Some(1..))
+                        )
+                    {
+                        return Ok(data.max.map_or(0, crate::types::Uid::get));
+                    }
+                }
+                Err(error) if !conn.is_reusable() => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+        let mut bands = vec![(1, u32::MAX)];
+        let mut ceiling = 0;
+        while let Some((lo, hi)) = bands.pop() {
+            self.yield_if_demanded(account);
+            self.ensure(account, walk, scope, window).await?;
+            let conn = self.conn.as_ref().expect("session held").connection();
+            let criteria = if lo == 1 && hi == u32::MAX {
+                "ALL".to_owned()
+            } else {
+                format!("UID {lo}:{hi}")
+            };
+            match conn.uid_search(criteria, account.command_timeout()).await {
+                Ok(result) => {
+                    let result = result.into_membership()?;
+                    if result.iter().any(|uid| !(lo..=hi).contains(uid)) {
+                        return Err(InventoryError::Imap(crate::Error::Provider(
+                            crate::error::ProviderFailure::Protocol(
+                                "UID SEARCH returned a UID outside its requested inventory band"
+                                    .into(),
+                            ),
+                        )));
+                    }
+                    ceiling = result.into_iter().fold(ceiling, u32::max);
+                }
+                Err(crate::Error::ResultLimit(SearchTruncated {
+                    returned: cap,
+                    omitted: Some(_),
+                })) if u64::from(hi) - u64::from(lo) + 1 > cap as u64 => {
+                    let mid = lo.midpoint(hi);
+                    bands.push((lo, mid));
+                    bands.push((mid + 1, hi));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(ceiling)
+    }
+
     /// Send `event`, giving the session back first whenever the channel is
     /// full: a walk never holds a session while it waits on its consumer.
     ///
@@ -768,21 +856,57 @@ async fn run_inventory(
             undelivered: UidSet::from_numbers(walked.undelivered),
         };
         let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-        // The last wire command is done. A one-shot walk's ordinary session
-        // goes back before anything waits on the consumer; a retained walk
-        // keeps its lease until its turn is recorded below.
-        let _lease = retained.map(|_| conn);
-        for event in walked.spilled {
-            tx.send(event).await.map_err(|_| ChannelDropped)?;
-        }
-        finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
-        // The folder's readable turn starts once its baseline is out; slot
-        // rotation counts its residency from here.
-        if let Some(generation) = retained {
+        let Some(generation) = retained else {
+            // The last wire command is done: a one-shot walk's ordinary
+            // session goes back before anything waits on the consumer.
+            drop(conn);
+            for event in walked.spilled {
+                tx.send(event).await.map_err(|_| ChannelDropped)?;
+            }
+            finish_inventory(&walk, cursor, walked.last_page, &tx, bytes_in).await?;
+            return Ok(());
+        };
+        // A retained walk keeps its lease (and with it its minting pin)
+        // through the terminal output: lease admission never waits on the
+        // gate, so holding it cannot block another lane. The terminal events
+        // are reserved first, then enqueued under the lock that withdraws
+        // generations (`RetainedSelections::commit_walk`), so a generation
+        // withdrawn while the walk waited on its consumer is never certified.
+        let _lease = conn;
+        let checkpoint = Some(Checkpoint::Change(encode_cursor(
+            folder_scope(&walk.name),
+            &cursor,
+        )));
+        // Reserved together, so a channel with room for one never holds the
+        // first slot while waiting for the second.
+        let terminal = if walked.last_page.is_empty() { 1 } else { 2 };
+        let mut permits = tx
+            .reserve_many(terminal)
+            .await
+            .map_err(|_| ChannelDropped)?;
+        let final_page = if terminal == 2 { permits.next() } else { None };
+        let done = permits.next().expect("a reserved slot for Done");
+        let committed = account.retained.commit_walk(&walk.name, generation, || {
+            if let Some(permit) = final_page {
+                permit.send(batch(
+                    walked.last_page,
+                    PageBoundary::Final,
+                    checkpoint.clone(),
+                    bytes_in,
+                ));
+            }
+            done.send(SyncEvent::Done(checkpoint));
+            walk.set_cursor(cursor);
+            // The folder's readable turn starts once its baseline is out;
+            // slot rotation counts its residency from here.
             if let Some(entry) = &walk.entry {
                 entry.record_retained_walk();
             }
-            account.retained.walk_completed(&walk.name, generation);
+        });
+        if !committed {
+            // Unsent permits were released with the closure; the restart
+            // error has room to reach the consumer.
+            return Err(InventoryError::Imap(super::stale_selection(&walk)));
         }
         return Ok(());
     }
@@ -811,19 +935,12 @@ async fn run_inventory(
     if resumable {
         obligations.hold();
     }
-    let mut ceiling = if let Some(progress) = &resume {
-        progress.next_ceiling
+    let known_ceiling = if let Some(progress) = &resume {
+        Some(progress.next_ceiling)
     } else if let Some(window) = window {
-        u32::try_from(window.to() - 1).expect("UID window endpoint fits UID")
+        Some(u32::try_from(window.to() - 1).expect("UID window endpoint fits UID"))
     } else {
-        match selected.mailbox.uid_next {
-            Some(next) => next.get() - 1,
-            None => search_inventory_uids(conn.connection(), account.command_timeout())
-                .await?
-                .into_iter()
-                .max()
-                .unwrap_or(0),
-        }
+        selected.mailbox.uid_next.map(|next| next.get() - 1)
     };
     let mut batch_items = Vec::with_capacity(BATCH_ITEMS);
     let mut known: Vec<u32> = resume
@@ -840,6 +957,14 @@ async fn run_inventory(
         uidvalidity,
         attrs,
         include_modseq,
+    };
+    let mut ceiling = match known_ceiling {
+        Some(ceiling) => ceiling,
+        None => {
+            session
+                .search_ceiling(&account, &walk, &scope, window.is_some())
+                .await?
+        }
     };
     while ceiling >= floor {
         let lower = ceiling.saturating_sub(INVENTORY_UID_BAND - 1).max(floor);

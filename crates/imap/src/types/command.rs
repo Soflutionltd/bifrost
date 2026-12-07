@@ -105,6 +105,11 @@ pub(crate) enum Command {
         condstore: bool,
         /// Optional QRESYNC parameters (RFC 7162 Section 3.2.5.2).
         qresync: Option<super::QresyncParams>,
+        /// Sent only to leave the current mailbox: `mailbox` is a freshly
+        /// random name expected not to exist, so a tagged NO means nothing
+        /// was opened and every response before it was the previous
+        /// mailbox's (RFC 3501 Sections 6.3.1 and 6.4.2). Not on the wire.
+        deselect_probe: bool,
     },
     /// CREATE command (RFC 3501 Section 6.3.3).
     Create { mailbox: MailboxName },

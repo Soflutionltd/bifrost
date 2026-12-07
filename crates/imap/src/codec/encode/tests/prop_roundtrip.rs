@@ -53,6 +53,7 @@ fn arb_simple_command() -> impl Strategy<Value = Command> {
             mailbox,
             condstore: false,
             qresync: None,
+            deselect_probe: false,
         }),
         arb_mailbox().prop_map(|mailbox| Command::Create { mailbox }),
         arb_mailbox().prop_map(|mailbox| Command::Delete { mailbox }),

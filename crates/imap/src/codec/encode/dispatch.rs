@@ -98,6 +98,7 @@ pub(crate) fn encode_command(
             mailbox,
             condstore,
             qresync,
+            ..
         } => {
             let wire = encode_mailbox_name(mailbox, utf8)?;
             encode_select_or_examine(

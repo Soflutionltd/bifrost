@@ -96,7 +96,14 @@ impl ReadLoop {
                 }
                 events.set_stamp(frame.stamp);
             }
-            Response::Tagged(_) => events.set_stamp(before),
+            Response::Tagged(_) => {
+                if let Some(released) = state.take_tagged_released() {
+                    events
+                        .evidence()
+                        .released(&released.provenance, &released.flag_uids);
+                }
+                events.set_stamp(before);
+            }
             _ => {}
         }
         let had_bye = digest.had_bye();

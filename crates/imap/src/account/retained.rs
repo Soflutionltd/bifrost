@@ -343,8 +343,9 @@ struct Pins {
 
 /// A borrow of one retained selection. While it lives the selection is not
 /// released under its holder: the release waits for every lease to drop.
-/// Hold one lease per task at a time; a task that holds a lease and asks for
-/// another on the same entry can wait behind a queued release forever.
+/// Acquiring one never waits (see `RetainedSelections::lease`), so a holder
+/// that stalls (a walk blocked on its consumer) delays only the release of
+/// its own expired generation, never another lane's lease.
 pub(crate) struct HeldLease {
     guard: tokio::sync::OwnedRwLockReadGuard<bool>,
     held: Pinned,
@@ -535,22 +536,6 @@ impl RetainedSelections {
         self.retiring
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Record that the first inventory walk on `generation` completed: its
-    /// readable turn starts now.
-    pub(crate) fn walk_completed(&self, folder: &MailboxName, generation: HeldGeneration) {
-        let state = self.lock();
-        if let Some(held) = state
-            .entries
-            .get(folder)
-            .filter(|held| held.generation == generation)
-        {
-            held.walked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(|| self.now());
-        }
     }
 
     /// Start the background sweeper if it is not running. Called under the
@@ -776,76 +761,104 @@ impl RetainedSelections {
     /// Lease the retained selection of `folder` whose generation is
     /// `generation` (any live generation when `None`). `None` means the
     /// generation has expired or never existed here: its handles are stale.
+    ///
+    /// Never waits. The gate gets a writer (a release, a hierarchy
+    /// barrier) only after the entry was removed from the map, so an entry
+    /// still published under the state lock has a gate any reader takes at
+    /// once, and a reader that would have to queue behind a writer is
+    /// asking for a generation that is already over. Waiting there was a
+    /// deadlock: a retained walk blocked on its consumer holds its lease, a
+    /// hierarchy edit queues the release behind it, and the consumer's
+    /// hydration of an id the walk just emitted would queue its read behind
+    /// that writer (tokio's lock is write-preferring) while the walk waits
+    /// for the consumer. Refusing at once gives the hydration the
+    /// stale-generation answer the expiry already decided. It also means a
+    /// task holding one lease can ask for another on the same entry.
+    // Kept async so callers need not change shape if admission ever has to
+    // wait for something other than the gate.
+    #[allow(clippy::unused_async)]
     pub(crate) async fn lease(
         self: &Arc<Self>,
         folder: &MailboxName,
         registry: Option<&Arc<FolderEntry>>,
         generation: Option<HeldGeneration>,
     ) -> Option<HeldLease> {
-        let pinned = {
-            let mut state = self.lock();
-            // Every lookup sweeps, so an entry whose folder the registry
-            // dropped, or which sat idle past `IDLE_RELEASE`, frees its
-            // session even on an account that only works on other folders.
-            self.sweep_idle(&mut state);
-            let held = Arc::clone(state.entries.get(folder)?);
-            if generation.is_some_and(|wanted| wanted != held.generation)
-                || !same_incarnation(held.registry.as_ref(), registry)
-            {
-                return None;
-            }
-            if !held.usable() {
-                drop(state);
-                self.expire(&held);
-                return None;
-            }
-            // Pinned under the map lock, so the idle sweep never releases an
-            // entry between this lookup and the lease, and rotation never
-            // expires one a minting lane (any lease not naming the
-            // generation it redeems) is about to mint from.
-            Pinned::new(held, generation.is_none())
-        };
-        let guard = Arc::clone(&pinned.gate).read_owned().await;
-        if !*guard {
+        let mut state = self.lock();
+        // Every lookup sweeps, so an entry whose folder the registry
+        // dropped, or which sat idle past `IDLE_RELEASE`, frees its
+        // session even on an account that only works on other folders.
+        self.sweep_idle(&mut state);
+        let held = Arc::clone(state.entries.get(folder)?);
+        if generation.is_some_and(|wanted| wanted != held.generation)
+            || !same_incarnation(held.registry.as_ref(), registry)
+            || !same_incarnation(self.folders.get(folder).as_ref(), held.registry.as_ref())
+        {
             return None;
         }
-        // Still published? An expiry that found the gate busy (another lease
-        // held it) removes the entry and leaves closing the gate to its
-        // release task, which may not have queued yet; the removal alone ends
-        // the generation.
-        // The lease is counted under the lock that removes entries, so a
-        // barrier that finds the entry's teardown without a counted lease
-        // knows no lane will hold the gate for long.
-        let (published, usable) = {
-            let state = self.lock();
-            let published = state
-                .entries
-                .get(folder)
-                .is_some_and(|current| Arc::ptr_eq(current, &pinned))
-                && same_incarnation(self.folders.get(folder).as_ref(), pinned.registry.as_ref());
-            let usable = pinned.usable();
-            if published && usable {
-                pinned
-                    .leases
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            }
-            (published, usable)
-        };
-        if !published {
-            return None;
-        }
-        if !usable {
-            let held = Arc::clone(&pinned);
-            drop(guard);
-            drop(pinned);
+        if !held.usable() {
+            drop(state);
             self.expire(&held);
             return None;
         }
+        // Published, so no writer exists (see above); a failure here would
+        // mean the invariant broke, and the safe answer is still "stale".
+        let guard = Arc::clone(&held.gate).try_read_owned().ok()?;
+        if !*guard {
+            return None;
+        }
+        // Pinned and counted under the map lock, so the idle sweep never
+        // releases an entry under a lease, rotation never expires one a
+        // minting lane (any lease not naming the generation it redeems) is
+        // minting from, and a barrier that finds the entry's teardown
+        // without a counted lease knows no lane holds the gate.
+        let pinned = Pinned::new(held, generation.is_none());
+        pinned
+            .leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(state);
         Some(HeldLease {
             guard,
             held: pinned,
             owner: Arc::clone(self),
         })
+    }
+
+    /// Commit a retained walk's terminal output: under the lock that
+    /// withdraws entries, check `generation` is still the published,
+    /// usable selection of the current incarnation of `folder`, and if so
+    /// run `commit` (which must not block: it enqueues the reserved terminal
+    /// events and records the cursor) and start the generation's readable
+    /// turn. `false` when the generation is over: nothing was published.
+    ///
+    /// A consumer takes the walk's `Done` as proof of coverage under that
+    /// generation, so a walk whose generation was withdrawn while it waited
+    /// on its consumer must not certify it afterwards; an expiry after this
+    /// commit is the ordinary end of a live baseline.
+    pub(crate) fn commit_walk(
+        &self,
+        folder: &MailboxName,
+        generation: HeldGeneration,
+        commit: impl FnOnce(),
+    ) -> bool {
+        let state = self.lock();
+        let Some(held) = state
+            .entries
+            .get(folder)
+            .filter(|held| held.generation == generation)
+        else {
+            return false;
+        };
+        if !held.usable()
+            || !same_incarnation(self.folders.get(folder).as_ref(), held.registry.as_ref())
+        {
+            return false;
+        }
+        commit();
+        held.walked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| self.now());
+        true
     }
 
     /// Retain `walk`'s folder: reserve a slot, SELECT it read-write on a

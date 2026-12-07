@@ -195,13 +195,76 @@ async fn without_unselect_an_examined_mailbox_is_closed_first() {
     );
 }
 
-/// What stays a switch: a read-write selection without UNSELECT (CLOSE would
-/// expunge), a reopen of the same mailbox, and any server that promises
-/// `[CLOSED]`. None of them sends a command.
+/// Without UNSELECT, a read-write selection (CLOSE would expunge) is left by
+/// EXAMINE of a fresh random name: its NO deselects, and what the server
+/// announced before the NO is the old mailbox's evidence.
 #[tokio::test]
-async fn delimited_reopened_or_read_write_selections_are_left_selected() {
+async fn without_unselect_a_read_write_mailbox_is_left_by_a_refused_probe() {
+    let (conn, mut server, recorder) = recorded_pair("IMAP4rev1").await;
+    select(&conn, &mut server, "INBOX", INBOX).await;
+    let target = crate::types::MailboxName::new("Archive").unwrap();
+    let running = conn.deselect_before_switch(&target, T);
+    let script = async {
+        let line = read_line(&mut server).await;
+        respond(
+            &mut server,
+            &format!(
+                "* 4 FETCH (UID 9 FLAGS (\\Seen))\r\n{} NO no such mailbox\r\n",
+                tag_of(&line)
+            ),
+        )
+        .await;
+        line
+    };
+    let (done, line) = tokio::join!(running, script);
+    done.unwrap();
+    assert!(line.contains("EXAMINE \"bifrost-deselect-"), "{line}");
+    assert_eq!(taken(&recorder), vec![("INBOX".to_owned(), Some((5, 9)))]);
+    assert_eq!(
+        conn.session_state(),
+        crate::connection::SessionState::Authenticated
+    );
+}
+
+/// A probe the server unexpectedly opened is an ordinary undelimited switch:
+/// nothing it read is published, and it is closed again (EXAMINE, so CLOSE
+/// removes nothing).
+#[tokio::test]
+async fn a_probe_that_opens_publishes_nothing_and_is_closed() {
+    let (conn, mut server, recorder) = recorded_pair("IMAP4rev1").await;
+    select(&conn, &mut server, "INBOX", INBOX).await;
+    let target = crate::types::MailboxName::new("Archive").unwrap();
+    let running = conn.deselect_before_switch(&target, T);
+    let script = async {
+        let line = read_line(&mut server).await;
+        assert!(line.contains("EXAMINE"), "{line}");
+        respond(
+            &mut server,
+            &format!(
+                "* 4 FETCH (UID 9 FLAGS (\\Seen))\r\n* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 9] v\r\n{} OK [READ-ONLY] examined\r\n",
+                tag_of(&line)
+            ),
+        )
+        .await;
+        let line = read_line(&mut server).await;
+        respond(&mut server, &format!("{} OK closed\r\n", tag_of(&line))).await;
+        line
+    };
+    let (done, line) = tokio::join!(running, script);
+    done.unwrap();
+    assert!(line.contains("CLOSE"), "{line}");
+    assert!(taken(&recorder).is_empty());
+    assert_eq!(
+        conn.session_state(),
+        crate::connection::SessionState::Authenticated
+    );
+}
+
+/// What stays a switch: a reopen of the same mailbox, and any server that
+/// promises `[CLOSED]`. Neither sends a command.
+#[tokio::test]
+async fn delimited_or_reopened_selections_are_left_selected() {
     for (caps, target) in [
-        ("IMAP4rev1", "Archive"),
         ("IMAP4rev1 UNSELECT", "INBOX"),
         ("IMAP4rev1 UNSELECT CONDSTORE", "Archive"),
     ] {

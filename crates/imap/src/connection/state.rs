@@ -73,6 +73,9 @@ pub(crate) struct ProtocolState {
     /// Set by the tagged completion of an opening; taken by the driver to
     /// attribute the events the SELECT consumer reclassifies at finalize.
     finished_opening: Option<FinishedOpening>,
+    /// Held evidence a deselect probe's tagged NO proved the prior
+    /// selection's; published by the read loop in the frame that read it.
+    tagged_released: Option<Released>,
 }
 
 /// The selected mailbox as far as response attribution is concerned.
@@ -173,6 +176,10 @@ struct Opening {
     /// with a prior selection, not published at ingress) would be as the
     /// prior selection's evidence, held until a `[CLOSED]` proves them its.
     held: HeldEvidence,
+    /// An EXAMINE of a freshly random name sent only to leave the prior
+    /// mailbox: its tagged NO proves nothing was opened, so the held
+    /// evidence is the prior's and is released then.
+    deselect_probe: bool,
 }
 
 /// Flag-check UIDs held per opening, matching the account's per-folder bound
@@ -273,7 +280,14 @@ impl ProtocolState {
             opening: None,
             frame: FrameAttribution::default(),
             finished_opening: None,
+            tagged_released: None,
         }
+    }
+
+    /// Evidence the tagged response just read released to the previous
+    /// selection (a deselect probe's NO).
+    pub(in crate::connection) fn take_tagged_released(&mut self) -> Option<Released> {
+        self.tagged_released.take()
     }
 
     /// How the last untagged response read was attributed.
@@ -622,6 +636,13 @@ impl ProtocolState {
                     ambiguous: false,
                     grants_pending: 0,
                     held: HeldEvidence::default(),
+                    deselect_probe: matches!(
+                        command,
+                        Command::Examine {
+                            deselect_probe: true,
+                            ..
+                        }
+                    ),
                 });
                 PendingEffect::Select(mailbox.clone())
             }
@@ -796,8 +817,24 @@ impl ProtocolState {
                 });
             }
             PendingEffect::Select(mailbox) => {
-                let opening = self.opening.take().filter(|opening| opening.tag == t.tag);
+                let mut opening = self.opening.take().filter(|opening| opening.tag == t.tag);
                 let closed_seen = opening.as_ref().is_some_and(|o| o.closed_seen);
+                // A deselect probe refused with NO opened nothing (its name
+                // is fresh and random), so every response it read before the
+                // NO was the prior mailbox's: release what was held, as a
+                // `[CLOSED]` would have. One already released by a `[CLOSED]`
+                // left nothing held.
+                if t.status == crate::types::response::StatusKind::No
+                    && let Some(opening) = opening.as_mut().filter(|o| o.deselect_probe)
+                {
+                    let held = std::mem::take(&mut opening.held);
+                    if let Some(prior) = opening.prior.as_ref().filter(|_| held.changed) {
+                        self.tagged_released = Some(Released {
+                            provenance: prior.provenance(),
+                            flag_uids: held.flag_uids,
+                        });
+                    }
+                }
                 if let Some(opening) = &opening {
                     self.finished_opening = Some(finish_opening(opening, t));
                 }

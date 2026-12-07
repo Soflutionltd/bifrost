@@ -264,6 +264,15 @@ async fn partial_commit_copy_messages_second_folder_failure_keeps_first() {
         let copy = read_line(&mut server).await;
         assert!(copy.contains("UID COPY"));
         respond(&mut server, &format!("{} OK copied\r\n", tag_of(&copy))).await;
+        // Without UNSELECT the read-write selection is left by a probe
+        // EXAMINE of a name that does not exist before the next SELECT.
+        let probe = read_line(&mut server).await;
+        assert!(probe.contains("EXAMINE \"bifrost-deselect-"), "{probe}");
+        respond(
+            &mut server,
+            &format!("{} NO no such mailbox\r\n", tag_of(&probe)),
+        )
+        .await;
         let select = read_line(&mut server).await;
         assert!(select.contains("SELECT"));
         respond(

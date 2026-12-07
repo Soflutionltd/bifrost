@@ -436,6 +436,9 @@ pub(super) struct Selection {
     pub(super) mailbox: MailboxName,
     pub(super) is_examine: bool,
     pub(super) options: crate::types::SelectOptions,
+    /// An EXAMINE sent only to leave the current mailbox
+    /// (`ImapConnection::deselect_before_switch`).
+    pub(super) deselect_probe: bool,
 }
 
 impl Request for Selection {
@@ -445,12 +448,14 @@ impl Request for Selection {
             mailbox,
             is_examine,
             options,
+            deselect_probe,
         } = self;
         let command = if is_examine {
             Command::Examine {
                 mailbox,
                 condstore: options.condstore,
                 qresync: options.qresync,
+                deselect_probe,
             }
         } else {
             Command::Select {

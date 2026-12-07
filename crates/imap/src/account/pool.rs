@@ -90,9 +90,19 @@ impl IdleState {
 
 struct Waiter {
     id: u64,
-    tx: tokio::sync::oneshot::Sender<PoolMember>,
+    tx: tokio::sync::oneshot::Sender<Handoff>,
     precedence: Precedence,
     overtaken: u8,
+    /// Takes only a returned member, never a permit.
+    reclaim_only: bool,
+}
+
+/// What a queued acquisition can be handed: a returned member, or a session
+/// permit another acquisition was granted while this one ranked ahead of it
+/// (`PoolInner::offer_permit`). Either way the waiter left the queue.
+enum Handoff {
+    Member(PoolMember),
+    Permit(OwnedSemaphorePermit),
 }
 
 /// Built under the idle lock in the same synchronous section that pushes its
@@ -103,23 +113,39 @@ struct Waiter {
 struct WaiterGuard {
     pool: Arc<PoolInner>,
     id: u64,
-    rx: tokio::sync::oneshot::Receiver<PoolMember>,
-}
-
-impl WaiterGuard {
-    fn take_handoff(&mut self) -> Option<PoolMember> {
-        let mut idle = self.pool.idle.lock().expect("pool lock poisoned");
-        idle.waiters.retain(|w| w.id != self.id);
-        self.rx.try_recv().ok()
-    }
+    rx: tokio::sync::oneshot::Receiver<Handoff>,
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        if let Some(member) = self.take_handoff() {
+        let handoff = {
+            let mut idle = self.pool.idle.lock().expect("pool lock poisoned");
+            idle.waiters.retain(|w| w.id != self.id);
+            match self.rx.try_recv() {
+                Ok(Handoff::Permit(permit)) => {
+                    // Passed on to the next ranked waiter, or back to the
+                    // semaphore when nobody waits.
+                    drop(self.pool.offer_permit(&mut idle, permit, None));
+                    None
+                }
+                Ok(Handoff::Member(member)) => Some(member),
+                Err(_) => None,
+            }
+        };
+        if let Some(member) = handoff {
             self.pool.return_member(member);
         }
     }
+}
+
+/// What a granted session permit resolved to for the acquisition holding it.
+enum Grant {
+    /// A live member was already handed here; the permit went on.
+    Member(PoolMember),
+    /// Dial (or reserve) with this permit.
+    Permit(OwnedSemaphorePermit),
+    /// A better-ranked waiter took the permit; keep waiting.
+    Passed,
 }
 
 /// Capacity granted for one fresh session, not yet dialed. Dropping it
@@ -469,12 +495,16 @@ impl Pool {
                 }
                 // Admission of an overlapping open keeps the account
                 // current; it is not a click a user waits on.
-                inner.waiter(&mut idle, WorkClass::Live)
+                inner.queue_waiter(&mut idle, WorkClass::Live, true)
             };
             let member = tokio::select! {
                 biased;
                 () = inner.cancel_dials.cancelled() => return Err(Error::closed()),
-                member = &mut waiter.rx => member.map_err(|_| Error::closed())?,
+                handoff = &mut waiter.rx => match handoff {
+                    Ok(Handoff::Member(member)) => member,
+                    Ok(Handoff::Permit(_)) => unreachable!("a reclaim-only waiter is never offered a permit"),
+                    Err(_) => return Err(Error::closed()),
+                },
             };
             Ok(PooledConn {
                 member: Some(member),
@@ -615,14 +645,22 @@ impl PoolInner {
     /// opened) ahead of live polls and backfill walks, as an enterprise
     /// Outlook user expects a click to open while the account syncs. At the
     /// cap sessions circulate by return, so this is the queue that decides
-    /// who runs next. Fresh capacity is not ranked: tokio's semaphore stays
-    /// FIFO and shared with sibling incarnations and push, as does sibling
-    /// reclamation. A new acquisition never adopts while anyone waits, so a
-    /// re-checkout loop cannot overtake a queued waiter, and each acquisition
-    /// holds one semaphore position for its whole call. A waiter granted a
-    /// permit and a member at once keeps the member and releases the permit
-    /// to the next semaphore waiter. No physical-cap property depends on
-    /// ordering; latency at the cap does.
+    /// who runs next. Fresh capacity is ranked by the same queue: the shared
+    /// semaphore grants permits FIFO, but a permit granted to an acquisition
+    /// of this pool goes to the front of the waiter queue when that is not
+    /// the acquisition itself (`offer_permit`), and the passed-over caller
+    /// keeps its queue place and asks the semaphore again (losing only its
+    /// semaphore position, which carries no rank). The recipient dials for
+    /// itself, so a failed dial is never retried on anyone's behalf, and it
+    /// has left the queue, so no member can be returned into its inbox while
+    /// it dials. Across pools (sibling incarnations, push) the semaphore
+    /// stays FIFO, as does sibling reclamation. A permit handed to a waiter
+    /// busy retiring a sibling's member waits there until that retirement
+    /// ends. A new acquisition never adopts while anyone waits, so a
+    /// re-checkout loop cannot overtake a queued waiter. A waiter granted a
+    /// permit and a member at once keeps the member and offers the permit
+    /// on. No physical-cap property depends on ordering; latency at the cap
+    /// does.
     async fn acquire_member(
         self: &Arc<Self>,
         affinity: Option<&MailboxName>,
@@ -655,23 +693,29 @@ impl PoolInner {
                 tokio::select! {
                     biased;
                     () = self.cancel_dials.cancelled() => return Err(Error::closed()),
-                    member = &mut guard.rx => match member {
-                        Ok(m) if m.conn.is_alive() => return Ok(m),
-                        Ok(_) => break,
+                    handoff = &mut guard.rx => match handoff {
+                        Ok(Handoff::Member(m)) if m.conn.is_alive() => return Ok(m),
+                        Ok(Handoff::Member(_)) => break,
+                        Ok(Handoff::Permit(permit)) => {
+                            if self.is_closed() { return Err(Error::closed()); }
+                            return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
+                        }
                         Err(_) => return Err(Error::closed()),
                     },
                     permit = &mut acquire => {
                         let permit = permit.map_err(|_| Error::closed())?;
                         if self.is_closed() { return Err(Error::closed()); }
-                        // A dead member's permit follows its own driver; the
-                        // grant this acquisition already holds dials instead.
-                        if let Some(member) = guard.take_handoff()
-                            && member.conn.is_alive()
-                        {
-                            drop(permit);
-                            return Ok(member);
+                        let (grant, stale) = self.resolve_grant(&mut guard, permit, class);
+                        drop(stale);
+                        match grant {
+                            Grant::Member(member) => return Ok(member),
+                            Grant::Permit(permit) => {
+                                return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
+                            }
+                            Grant::Passed => {
+                                acquire.set(Arc::clone(&self.sessions).acquire_owned());
+                            }
                         }
-                        return Ok(PoolMember { conn: self.dial(permit, Vec::new()).await?, selected: None });
                     }
                     member = self.claim_sibling_parked() => {
                         self.retire_sibling(member).await?;
@@ -730,6 +774,15 @@ impl PoolInner {
     }
 
     fn waiter(self: &Arc<Self>, idle: &mut IdleState, class: WorkClass) -> WaiterGuard {
+        self.queue_waiter(idle, class, false)
+    }
+
+    fn queue_waiter(
+        self: &Arc<Self>,
+        idle: &mut IdleState,
+        class: WorkClass,
+        reclaim_only: bool,
+    ) -> WaiterGuard {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = idle.next_waiter;
         idle.next_waiter = idle.next_waiter.wrapping_add(1);
@@ -743,6 +796,7 @@ impl PoolInner {
                 tx,
                 precedence,
                 overtaken: 0,
+                reclaim_only,
             },
             precedence,
             |waiter| (waiter.precedence, &mut waiter.overtaken),
@@ -762,13 +816,83 @@ impl PoolInner {
             return;
         }
         while let Some(waiter) = idle.waiters.pop_front() {
-            match waiter.tx.send(member) {
+            match waiter.tx.send(Handoff::Member(member)) {
                 Ok(()) => return,
-                Err(m) => member = m,
+                Err(Handoff::Member(m)) => member = m,
+                Err(Handoff::Permit(_)) => unreachable!("a member was sent"),
             }
         }
         idle.parked.push(member);
         self.incarnations.parked_available.notify_waiters();
+    }
+
+    /// Hand `permit` to the best-ranked queued waiter that ranks ahead of
+    /// `own` (the caller's queue entry, if it has one). `Some` gives it back
+    /// to the caller: nobody else waits, or the caller itself is next, in
+    /// which case its entry leaves the queue here. Under the idle lock, so
+    /// it is ordered with every return and every other grant.
+    fn offer_permit(
+        &self,
+        idle: &mut IdleState,
+        mut permit: OwnedSemaphorePermit,
+        own: Option<u64>,
+    ) -> Option<OwnedSemaphorePermit> {
+        loop {
+            // A reclaim-only waiter (`Pool::reclaim_member`) cannot use a
+            // permit and keeps its place for a returned member.
+            let Some(at) = idle.waiters.iter().position(|w| !w.reclaim_only) else {
+                return Some(permit);
+            };
+            let Some(waiter) = idle.waiters.remove(at) else {
+                return Some(permit);
+            };
+            if Some(waiter.id) == own {
+                return Some(permit);
+            }
+            match waiter.tx.send(Handoff::Permit(permit)) {
+                Ok(()) => return None,
+                Err(Handoff::Permit(p)) => permit = p,
+                Err(Handoff::Member(_)) => unreachable!("a permit was sent"),
+            }
+        }
+    }
+
+    /// Resolve a permit the semaphore granted to the acquisition behind
+    /// `guard`, under the idle lock. A live member already handed here wins
+    /// and the permit goes on to the queue. A dead one confers no rank: the
+    /// caller queues again (keeping its class) and the permit is ranked
+    /// against everyone. A permit already handed here is kept and the
+    /// semaphore's goes on. Otherwise the caller keeps it only when it is
+    /// the queue's front. The second value is a guard to drop after the
+    /// lock is released.
+    fn resolve_grant(
+        self: &Arc<Self>,
+        guard: &mut WaiterGuard,
+        permit: OwnedSemaphorePermit,
+        class: WorkClass,
+    ) -> (Grant, Option<WaiterGuard>) {
+        let mut idle = self.idle.lock().expect("pool lock poisoned");
+        let mut stale = None;
+        match guard.rx.try_recv() {
+            Ok(Handoff::Member(member)) if member.conn.is_alive() => {
+                drop(self.offer_permit(&mut idle, permit, None));
+                return (Grant::Member(member), None);
+            }
+            Ok(Handoff::Member(_dead)) => {
+                let fresh = self.waiter(&mut idle, class);
+                stale = Some(std::mem::replace(guard, fresh));
+            }
+            Ok(Handoff::Permit(handed)) => {
+                drop(self.offer_permit(&mut idle, permit, None));
+                return (Grant::Permit(handed), None);
+            }
+            Err(_) => {}
+        }
+        let grant = match self.offer_permit(&mut idle, permit, Some(guard.id)) {
+            Some(permit) => Grant::Permit(permit),
+            None => Grant::Passed,
+        };
+        (grant, stale)
     }
 
     /// Bring every PARKED member recorded as selected on `target` off it
@@ -848,50 +972,128 @@ impl PoolInner {
         // permit was granted at once: the old session must be gone before
         // the replacement dials and the caller's DELETE / RENAME goes out
         // (RFC 2683 2.2.2), rather than tailing its LOGOUT concurrently.
+        let retiring_own = retiring.is_some();
         if let Some(own) = retiring {
             self.retire(own).await;
         }
-        if let std::task::Poll::Ready(permit) = immediate {
-            return self.reservation(permit.map_err(|_| Error::closed())?, extra, false);
-        }
+        let mut granted = match immediate {
+            std::task::Poll::Ready(permit) => Some(permit.map_err(|_| Error::closed())?),
+            std::task::Poll::Pending => None,
+        };
+        let mut waited = false;
+        let mut guard: Option<WaiterGuard> = None;
+        // Set once this call retired a member to make room (its own, a
+        // parked one, or one handed to it as the queue's front): the next
+        // permit it is granted is its own, not ranked again, or a member it
+        // destroyed for capacity would feed another caller's dial while it
+        // waits once more.
+        let mut earned = retiring_own;
         loop {
-            if let std::task::Poll::Ready(permit) = futures::poll!(&mut acquire) {
-                return self.reservation(permit.map_err(|_| Error::closed())?, extra, true);
+            // Every other permit this call is granted is ranked against the
+            // pool's queue (`acquire_member`).
+            if let Some(permit) = granted.take() {
+                if std::mem::take(&mut earned) {
+                    drop(guard);
+                    return self.reservation(permit, extra, waited);
+                }
+                let (kept, returned) = self.fresh_grant(&mut guard, permit, class);
+                if let Some(member) = returned {
+                    self.return_member(member);
+                }
+                if let Some(permit) = kept {
+                    return self.reservation(permit, extra, waited);
+                }
+                acquire.set(Arc::clone(&self.sessions).acquire_owned());
             }
-            let (taken, mut guard) = {
-                let mut idle = self.idle.lock().expect("pool lock poisoned");
-                if self.is_closed() {
-                    return Err(Error::closed());
-                }
-                idle.parked.retain(|m| m.conn.is_alive());
-                if idle.waiters.is_empty() && !idle.parked.is_empty() {
-                    (idle.parked.pop(), None)
-                } else {
-                    (None, Some(self.waiter(&mut idle, class)))
-                }
-            };
-            if let Some(member) = taken {
-                self.retire(member).await;
+            waited = true;
+            if let std::task::Poll::Ready(permit) = futures::poll!(&mut acquire) {
+                granted = Some(permit.map_err(|_| Error::closed())?);
                 continue;
             }
-            let guard = guard.as_mut().expect("fresh waiter present");
-            tokio::select! {
+            if guard.is_none() {
+                let taken = {
+                    let mut idle = self.idle.lock().expect("pool lock poisoned");
+                    if self.is_closed() {
+                        return Err(Error::closed());
+                    }
+                    idle.parked.retain(|m| m.conn.is_alive());
+                    if idle.waiters.is_empty() && !idle.parked.is_empty() {
+                        idle.parked.pop()
+                    } else {
+                        guard = Some(self.waiter(&mut idle, class));
+                        None
+                    }
+                };
+                if let Some(member) = taken {
+                    self.retire(member).await;
+                    earned = true;
+                    continue;
+                }
+            }
+            let waiting = guard.as_mut().expect("fresh waiter present");
+            let handed = tokio::select! {
                 biased;
                 () = self.cancel_dials.cancelled() => return Err(Error::closed()),
                 permit = &mut acquire => {
-                    let permit = permit.map_err(|_| Error::closed())?;
-                    if let Some(member) = guard.take_handoff() { self.return_member(member); }
-                    return self.reservation(permit, extra, true);
+                    granted = Some(permit.map_err(|_| Error::closed())?);
+                    None
                 }
-                member = &mut guard.rx => match member {
-                    Ok(m) => self.retire(m).await,
+                handoff = &mut waiting.rx => match handoff {
+                    Ok(handoff) => Some(handoff),
                     Err(_) => return Err(Error::closed()),
                 },
                 member = self.claim_sibling_parked() => {
                     self.retire_sibling(member).await?;
+                    None
+                }
+            };
+            match handed {
+                None => {}
+                Some(Handoff::Permit(permit)) => {
+                    drop(guard);
+                    return self.reservation(permit, extra, true);
+                }
+                Some(Handoff::Member(member)) => {
+                    // A returned member makes room only by retiring: this
+                    // reservation never adopts one.
+                    guard = None;
+                    self.retire(member).await;
+                    earned = true;
                 }
             }
         }
+    }
+
+    /// `resolve_grant` for a fresh reservation, which may not be queued yet.
+    /// It registers before ranking when anyone else waits. A member already
+    /// handed here goes back through the ranked return (second value; the
+    /// reservation keeps the permit it holds) rather than being retired,
+    /// which would destroy capacity another caller can use.
+    fn fresh_grant(
+        self: &Arc<Self>,
+        guard: &mut Option<WaiterGuard>,
+        permit: OwnedSemaphorePermit,
+        class: WorkClass,
+    ) -> (Option<OwnedSemaphorePermit>, Option<PoolMember>) {
+        let mut idle = self.idle.lock().expect("pool lock poisoned");
+        if let Some(waiting) = guard.as_mut() {
+            match waiting.rx.try_recv() {
+                Ok(Handoff::Member(member)) => {
+                    return (Some(permit), Some(member));
+                }
+                Ok(Handoff::Permit(handed)) => {
+                    drop(self.offer_permit(&mut idle, permit, None));
+                    return (Some(handed), None);
+                }
+                Err(_) => {}
+            }
+        } else if idle.waiters.is_empty() {
+            return (Some(permit), None);
+        } else {
+            *guard = Some(self.waiter(&mut idle, class));
+        }
+        let own = guard.as_ref().map(|waiting| waiting.id);
+        (self.offer_permit(&mut idle, permit, own), None)
     }
 
     fn reservation(
@@ -2459,6 +2661,31 @@ mod tests {
                 .server_profile()
                 .supports(Capability::Binary)
         );
+        assert_eq!(dials.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Fresh capacity is ranked like a returned member: the permit a session
+    /// exit frees goes to the queued open, not to the older backfill
+    /// checkout the semaphore granted it to, and the backfill keeps waiting.
+    #[tokio::test]
+    async fn a_freed_permit_goes_to_an_interactive_waiter_before_older_background_work() {
+        let (pool, peer, mut dials) = budget_pool(1, 1).await;
+        let mut held = pool.checkout_any().await.unwrap();
+        let mut backfill = Box::pin(WorkClass::Backfill.scope(pool.checkout_any()));
+        assert!(futures::poll!(&mut backfill).is_pending());
+        let mut open = Box::pin(pool.checkout_any());
+        assert!(futures::poll!(&mut open).is_pending());
+        held.discard();
+        drop(peer);
+        // The driver exit frees the permit; the backfill holds the older
+        // semaphore position and is granted it first.
+        for _ in 0..100 {
+            assert!(futures::poll!(&mut backfill).is_pending());
+            tokio::task::yield_now().await;
+        }
+        let (open, _peer) = tokio::join!(open, answer_dial(&mut dials));
+        assert!(open.is_ok());
+        assert!(futures::poll!(&mut backfill).is_pending());
         assert_eq!(dials.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

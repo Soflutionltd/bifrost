@@ -195,6 +195,7 @@ impl ImapConnection {
             mailbox: mailbox.mailbox_name()?,
             is_examine,
             options: options.clone(),
+            deselect_probe: false,
         };
         // NO/BAD and validation failures arrive as the ordinary `Err` of this
         // call now that `Finalized::output` carries them. The consumer still
@@ -414,10 +415,22 @@ impl ImapConnection {
     /// Outlook user expects that change to show, so the session leaves the
     /// previous mailbox first, while everything it reads is still that
     /// mailbox's: UNSELECT where it is available, else CLOSE when the
-    /// selection was opened by EXAMINE (which removes nothing there). A
-    /// read-write selection on a server without UNSELECT, or a refused
-    /// deselection, keeps the ambiguous switch. A reopen of the same mailbox
-    /// is attributed by folder already and is left alone.
+    /// selection was opened by EXAMINE (which removes nothing there), else
+    /// (a read-write selection on a server without UNSELECT, or a refused
+    /// UNSELECT) an EXAMINE of a freshly random mailbox name. RFC 3501
+    /// section 6.3.1: a failed SELECT or EXAMINE leaves no mailbox selected,
+    /// and section 6.4.2: their implicit close expunges nothing. RFC 3691
+    /// names this as the historical way to deselect without expunging. The
+    /// name is 128 random bits, so it cannot name an existing folder: a
+    /// tagged NO proves nothing opened and the driver releases what the
+    /// command read to the previous mailbox. An unexpected OK (some server
+    /// resolved the name) is an ordinary ambiguous switch, quarantined as
+    /// any is, and is closed again (EXAMINE: CLOSE removes nothing) when its
+    /// answer validated. What remains ambiguous: a BAD, or a refused CLOSE
+    /// after such an OK; the previous mailbox's announced changes then reach
+    /// no pass, and a Basic folder's flags can stay stale until
+    /// re-inventory. A reopen of the same mailbox is attributed by folder
+    /// already and is left alone.
     ///
     /// For a holder with the session to itself: the decisions read the
     /// driver's published state, which only this holder's commands move.
@@ -441,11 +454,34 @@ impl ImapConnection {
         }
         // Re-read: the refused attempt may itself have moved the session.
         let snapshot = self.state_rx.borrow().clone();
-        if snapshot.session_state != SessionState::Selected
-            || snapshot.selected_by_examine.is_none()
+        if snapshot.session_state != SessionState::Selected {
+            return Ok(());
+        }
+        if snapshot.selected_by_examine.is_none()
             || snapshot.selected_by_examine != snapshot.selected
         {
-            return Ok(());
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).expect("operating system randomness");
+            let name = format!("bifrost-deselect-{:032x}", u128::from_le_bytes(bytes));
+            let probe = super::request::Selection {
+                mailbox: crate::types::MailboxName::new(name)?,
+                is_examine: true,
+                options: SelectOptions::default(),
+                deselect_probe: true,
+            };
+            match self.execute_request(probe, timeout).await {
+                // Opened after all: leave it again below if it validated.
+                Ok(_) => {}
+                Err(error) if !self.is_reusable() => return Err(error),
+                Err(_) => return Ok(()),
+            }
+            let snapshot = self.state_rx.borrow().clone();
+            if snapshot.session_state != SessionState::Selected
+                || snapshot.selected_by_examine.is_none()
+                || snapshot.selected_by_examine != snapshot.selected
+            {
+                return Ok(());
+            }
         }
         match self
             .execute_request(super::request::Close {}, timeout)

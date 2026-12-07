@@ -865,6 +865,53 @@ async fn a_hierarchy_barrier_does_not_wait_for_a_busy_lease() {
     account.close().await.unwrap();
 }
 
+/// A retained walk's terminal output commits only while its generation is
+/// still published: one withdrawn while the walk waited on its consumer
+/// publishes no `Done` that would certify it.
+#[tokio::test]
+async fn a_withdrawn_generation_commits_no_terminal_output() {
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let _ = inventory(&account, "INBOX").await;
+    let entry = account.folders.get(&inbox());
+    let generation = account
+        .retained
+        .current(&inbox(), entry.as_ref())
+        .expect("a live retained selection");
+    let mut ran = false;
+    assert!(
+        account
+            .retained
+            .commit_walk(&inbox(), generation, || ran = true)
+    );
+    assert!(ran, "a live generation commits");
+    let busy = account
+        .retained
+        .lease(&inbox(), entry.as_ref(), Some(generation))
+        .await
+        .expect("a live retained selection");
+    let barrier = account.retained.barrier(&inbox(), Some('/')).await;
+    let mut ran = false;
+    assert!(
+        !account
+            .retained
+            .commit_walk(&inbox(), generation, || ran = true)
+    );
+    assert!(!ran, "a withdrawn generation commits nothing");
+    // Its handles are refused at once, never queued behind the release that
+    // waits for the busy lease.
+    assert!(
+        account
+            .retained
+            .lease(&inbox(), entry.as_ref(), Some(generation))
+            .await
+            .is_none()
+    );
+    drop(barrier);
+    drop(busy);
+    account.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn hierarchy_barrier_waits_for_an_earlier_unselect() {
     let gate = Arc::new(tokio::sync::Notify::new());

@@ -28,8 +28,8 @@ use crate::types::{
 
 #[cfg(test)]
 use crate::types::{
-    AclEntry, EsearchResponse, ListRightsResponse, MailboxAttribute, MetadataResult, QresyncParams,
-    QuotaResource, Response, UidRange, UntaggedResponse, UntaggedStatus,
+    AclEntry, ListRightsResponse, MailboxAttribute, MetadataResult, QresyncParams, QuotaResource,
+    Response, UidRange, UntaggedResponse, UntaggedStatus,
 };
 
 pub(crate) const LOGOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
