@@ -512,7 +512,9 @@ async fn repair_or_park(
     if deletion_pending(ctx, &scope) {
         return RecoveryFollowUp::None;
     }
-    if let Some(parked) = defer_or_park(ctx, &scope, epoch, ScopeRepair::Restart).await {
+    if let Some(parked) =
+        defer_or_park(ctx, &scope, epoch, ScopeRepair::Restart, Condemn::Directive).await
+    {
         if parked {
             emit(&scope, announce);
         }

@@ -301,7 +301,27 @@ pub(super) async fn defer_scope_establishment(
     epoch: crate::cursor::LifecycleEpoch,
     repair: ScopeRepair,
 ) -> bool {
-    defer_or_park(ctx, scope, epoch, repair).await.is_some()
+    defer_or_park(ctx, scope, epoch, repair, Condemn::Record)
+        .await
+        .is_some()
+}
+
+/// How a declined `Restart` condemns its cursorless scope's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Condemn {
+    /// The slot record only. The establishment family (`ScopeCreated`,
+    /// discovery revalidation, recorded obligations) classifies the row
+    /// before it resets: an unreadable row there is the evidence an account
+    /// schema reset needs, so nothing durable is cut before that read. Losing
+    /// the record at detach leaves the successor where a folder created while
+    /// detached leaves it: discovery reads, classifies and resumes the row.
+    Record,
+    /// A directive restart (`RestartScope`, a capability or strategy
+    /// downgrade's restart). Its admitted path cuts the row without a
+    /// classification read, so a capacity decline that the account's running
+    /// state admits cuts it the same way now and defers only the walk; see
+    /// [`condemn_absent`].
+    Directive,
 }
 
 /// [`defer_scope_establishment`], also answering whether a deferral left the
@@ -314,13 +334,15 @@ pub(super) async fn defer_or_park(
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
     repair: ScopeRepair,
+    condemn: Condemn,
 ) -> Option<bool> {
     let current = ctx.current.load_full();
     if !current.defer_establishment(scope) {
         return None;
     }
     let parked = ctx.cursors.snapshot(scope).is_none()
-        && (repair != ScopeRepair::Restart || condemn_absent(ctx, scope, epoch, None).await);
+        && (repair != ScopeRepair::Restart
+            || condemn_absent(ctx, scope, epoch, None, condemn).await);
     if parked {
         ctx.deferred_repairs.park_capacity(
             scope.clone(),
@@ -379,14 +401,27 @@ pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
 /// scope is registered and costs at most one spare reset if the scope becomes
 /// cursorless again at this epoch, never a resume of a condemned row. A
 /// restart whose scope was installed before this decision is not parked, and
-/// that install may descend from the condemned row. The purge record cannot
-/// serve as the restart intent that would catch it: a moved-fence `Restart`
-/// and a `ScopeCreated` reach the same skip with no authority to reset a
-/// registered cursor, and a capacity park bound to its generation dies at a
-/// reattach that carries the registered cursor without consulting the record.
-/// Closing it needs restart intent carried from the producer through parking,
-/// plus a reattach that keeps a carried, condemned cursor's obligation
-/// actionable.
+/// that install may descend from the condemned row. Neither the purge record
+/// nor the scope fence can tell: an equal fence admits a fresh `Ready`
+/// install, and a legacy row's non-deleting lineage bootstrap moves the fence
+/// while keeping the very row. Acting on it needs explicit lineage
+/// provenance carried from the walk's verdict to the install.
+///
+/// `Condemn::Directive` with the account running makes the condemnation
+/// durable before parking: under the owner and an activity guard (so a pause
+/// either refused the guard and sees no cut, or waits for the cut), the
+/// restart's classified retirement is reserved and started, exactly as the
+/// admitted restart starts it, and its op rides the record. The parked wake
+/// then settles that op without a classification read, and a detach before
+/// it leaves the op to the writer's drain and the successor's ledger, so the
+/// next attachment does not resume a row the provider rejected. An
+/// enterprise user whose folder position the server rejected expects the
+/// wrong position gone, not served back after a restart of the client. A
+/// paused account cuts nothing (a repair reaching a paused account deletes
+/// nothing): its record stays memory only until a durable restart intent
+/// exists. An op the slot already holds at this epoch is reused, never a
+/// second one minted. A sealed or standalone control reserves no op; the
+/// record is then memory only, as before.
 ///
 /// The owner is taken without admission and without waiting for `Run`, so a
 /// pause cannot hold it, and `scope_owner` gives up on shutdown.
@@ -399,7 +434,13 @@ async fn condemn_absent(
     scope: &CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
     fence: Option<&crate::cursor::ScopeFence>,
+    condemn: Condemn,
 ) -> bool {
+    // Taken before the owner, the order every establishment keeps.
+    let activity = match condemn {
+        Condemn::Directive => ctx.control.begin_activity(),
+        Condemn::Record => None,
+    };
     let Some(owner) = scope_owner(ctx, scope).await else {
         return false;
     };
@@ -414,10 +455,26 @@ async fn condemn_absent(
     {
         return false;
     }
-    ctx.deferred_repairs
-        .record_purge(scope.clone(), epoch, None);
     let absent = ctx.cursors.snapshot(scope).is_none();
+    let op = if absent && activity.is_some() {
+        let op = ctx
+            .deferred_repairs
+            .retirement_op(scope, epoch)
+            .or_else(|| ctx.control.reserve_classified_restart(scope, || {}));
+        if let Some(op) = op {
+            ctx.control.start_retirement(
+                op,
+                std::slice::from_ref(scope),
+                &[crate::PurgeLane::Change],
+            );
+        }
+        op
+    } else {
+        None
+    };
+    ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
     drop(owner);
+    drop(activity);
     absent
 }
 
@@ -430,7 +487,7 @@ pub(super) async fn park_declined_restart(
     scope: CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
 ) -> RecoveryFollowUp {
-    if condemn_absent(ctx, &scope, epoch, None).await {
+    if condemn_absent(ctx, &scope, epoch, None, Condemn::Record).await {
         RecoveryFollowUp::ParkScope { scope, epoch }
     } else {
         RecoveryFollowUp::None
@@ -509,13 +566,30 @@ pub(in crate::engine) async fn restart_scope_admitted(
     {
         return;
     }
-    let Some(op) = ctx
+    // A cursorless scope whose condemnation an earlier directive already cut
+    // (a capacity decline, see `condemn_absent`) finishes that op rather than
+    // minting a second one for the same row. A registered scope always takes
+    // the authority check and registry cut below: an op from the slot record
+    // may have settled since, and a replacement installed after it is not
+    // what that op retired.
+    let reused = ctx
         .cursors
-        .retire_for_restart(&scope, ctx.failed_drive, &ctx.control)
-    else {
-        // The provider rejected the old cursor. Give the replacement its own
-        // drive and act only if that drive raises a verdict of its own.
-        return;
+        .snapshot(&scope)
+        .is_none()
+        .then(|| ctx.deferred_repairs.retirement_op(&scope, epoch))
+        .flatten();
+    let op = if let Some(op) = reused {
+        Some(op)
+    } else {
+        let Some(op) = ctx
+            .cursors
+            .retire_for_restart(&scope, ctx.failed_drive, &ctx.control)
+        else {
+            // The provider rejected the old cursor. Give the replacement its own
+            // drive and act only if that drive raises a verdict of its own.
+            return;
+        };
+        op
     };
     announce(&scope);
     let purged = finish_restart_purge(ctx, &scope, epoch, op).await;
@@ -695,7 +769,14 @@ async fn park_for_retry(
     }
     let repair = continuation.reader_repair();
     if repair == ScopeRepair::Restart
-        && !condemn_absent(ctx, scope, continuation.epoch, Some(walk_fence)).await
+        && !condemn_absent(
+            ctx,
+            scope,
+            continuation.epoch,
+            Some(walk_fence),
+            Condemn::Record,
+        )
+        .await
     {
         return false;
     }

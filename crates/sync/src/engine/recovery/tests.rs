@@ -985,6 +985,57 @@ async fn a_declined_restart_condemns_only_under_the_establishment_owner() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A directive restart of a cursorless scope that a capacity miss defers cuts
+/// the condemned row durably before it parks: only the walk waits. A detach
+/// before the wake then leaves no row for the next attachment to resume.
+/// Bites: parking with the record alone leaves the seeded row in the store.
+#[tokio::test(start_paused = true)]
+async fn a_capacity_declined_restart_retires_the_row_before_it_parks() {
+    let inner = Arc::new(InMemoryCheckpointStore::new());
+    let store: Arc<DynCheckpointStore> = Arc::<InMemoryCheckpointStore>::clone(&inner);
+    let scope = folder("rejected");
+    let id = AccountId("obligations".into());
+    let fence = inner.claim_attachment(&id).await.expect("claim");
+    inner
+        .put_change_cursor(&id, fence, common::cursor_for(&scope, b"rejected"))
+        .await
+        .expect("seed row");
+    let mut account = inventory_account(vec![]);
+    account.defer_establishment_hook = Some(Arc::new(|_| true));
+    let harness = Harness::new(Some(store), vec![Arc::new(account)]).await;
+    let epoch = harness.slot.cursors.lifecycle_epoch(&scope);
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let followup = handle_account_error(
+            &ctx,
+            Some(scope.clone()),
+            crate::engine_errors::restart_scope_error(
+                scope.clone(),
+                bifrost_types::AccountOperation::EstablishCursor,
+            ),
+        )
+        .await;
+        assert!(matches!(followup, RecoveryFollowUp::None));
+        assert_eq!(
+            ctx.deferred_repairs.parked_repair(&scope),
+            Some(ScopeRepair::Restart)
+        );
+        assert!(ctx.deferred_repairs.owes_purge(&scope, epoch));
+    }
+    turns().await;
+    harness.engine.detach(&harness.id).await.expect("detach");
+    assert!(
+        inner
+            .read_change_lane(&id, &scope)
+            .await
+            .unwrap()
+            .checkpoint
+            .is_none(),
+        "the rejected row is retired before the walk ever ran"
+    );
+}
+
 /// Serves its accounts in order and requests an engine pause while opening the
 /// last one, so the pause lands while a restart holds its activity: the swap
 /// completes, and the pause takes effect before anything after it.
