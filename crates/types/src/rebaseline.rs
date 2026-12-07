@@ -7,7 +7,11 @@ use crate::{
 };
 
 /// Provider proof that a successful live continuation covered changes through
-/// a lower bound in the engine's monotonic clock.
+/// a lower bound in the engine's monotonic clock, according to the provider's
+/// reconciliation model. A snapshot-diff provider certifies the differences
+/// it can observe between its cursor baseline and its new observations.
+/// Intermediate states fetched outside the continuation can escape that
+/// comparison, and the frontier does not attest to consumer application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveFrontier {
     covered_through: Instant,

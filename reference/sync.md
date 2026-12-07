@@ -934,9 +934,9 @@ step's await has answered:
   the same synchronous step, and bounds the whole delete phase by one close
   budget, retaining an unanswered or untried handle as an orphan).
 - The close owed to an account. Until the swap that is the replacement; the
-  swap (`swapped`, with no await after it) hands the guard the previous account
-  instead, so a drop between the swap and `previous.close()` closes the old
-  connection rather than leaking it. The close is awaited through the guard and
+  swap hands the guard the previous account inside the commit hook before
+  fencing scopes or publishing topology. A later unwind closes the old
+  connection and leaves the installed replacement open. The close is awaited through the guard and
   cleared only once it returns, so a drop parked inside a close owes it again.
 - The rollback of provisional cursor rows (`rollback_owed`), armed
   synchronously before the first fresh-scope establishment (whose resume read
@@ -945,13 +945,12 @@ step's await has answered:
   synchronously, by the route a dropped guard uses.
 - The commit of those rows (`commit_owed`), which the swap converts the
   rollback into: past the swap an abort would delete cursors belonging to a
-  reattach that succeeded, so a drop there must promote them, not roll them back.
-  Cleared once the commit is enqueued, or, when the channel had no room within
-  the close budget, once it is posted the same way. That conversion is not
-  observable from a test: once a commit has landed the writer's abort finds
-  nothing provisional and is a no-op, so only a drop between the swap and the
-  commit reaching the queue depends on it, and the only await in that span is
-  the commit's own channel send.
+  reattach that succeeded. The hook transfers the commit obligation and the
+  set of admitted scopes at the swap, so a panic later in the hook still
+  posts a commit for those rows. A reconnect should preserve the replacement
+  cursors once their account is installed. The obligation clears once the
+  commit is enqueued or, if the channel had no room within the close budget,
+  once the verdict is posted through the guard's fallback.
 
 Every writer wait a reattach makes for its provisional rows is bounded by the
 close budget, so an attempt that reaches provisional insertion under a stalled
@@ -7124,7 +7123,14 @@ replacement, including when the old primary is now a share.
   drive generation and the fence it published under. The record's key is the
   registry generation, scope fence, scope incarnation, lane generation and
   chain epoch; a cutover, reset, reinstall, chain restart or splice makes it
-  stale. Certificates prove the account demand's children only.
+  stale. Certificates prove the account demand's children only. The proof
+  uses the provider's reconciliation from the child's anchored baseline
+  through its certified frontier and gap-free delivery of that drive. For
+  Graph EWS public folders this covers differences observed by the scan
+  against its cursor baseline. For example, a read flag hydrated between
+  scans can revert under the same ChangeKey before the next scan, leaving
+  no difference to report. The engine has no proof of the consumer's
+  independently fetched state or what it applied.
   `Account::cursor_continuity_lost` (default `false`; Graph answers it for a
   public-folder cursor whose `continuous` bit cleared) classifies a cursor
   that cannot carry a proof. The verdict is made by the account that admitted
@@ -7205,9 +7211,10 @@ replacement, including when the old primary is now a share.
   that scope demand owed and retried: visible, not held with nothing
   scheduled. The clear's proof is read at one registry cut
   (`Writer::parent_settles`), before the ledger write that records it: the
-  certificates current at that cut proved coverage through their own
-  frontiers, so a loss a drive installs while the write is in flight lands
-  after the clear, exactly as one installed just after the write would.
+  certificates current at that cut proved provider reconciliation coverage
+  through their own frontiers. A loss a drive installs while the write is in
+  flight lands after the clear, exactly as one installed just after the
+  write would.
   Once the account demand is cleared, a later loss re-raises nothing (pinned
   by `a_loss_after_the_parent_cleared_leaves_it_settled`).
 

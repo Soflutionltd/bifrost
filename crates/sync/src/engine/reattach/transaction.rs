@@ -1410,13 +1410,22 @@ pub(in crate::engine) async fn reattach_phased(
                             installed_generation,
                             !selection_resets.is_empty(),
                         );
-                        previous = Some(ctx.current.swap(Arc::new(successor)));
+                        let retired = ctx.current.swap(Arc::new(successor));
+                        // A reconnect owns the installed account and its
+                        // admitted cursors from the swap. If later cutover
+                        // work unwinds, cleanup owes the old account's close
+                        // and must preserve the replacement's cursor rows.
+                        guard.swapped(Arc::clone(retired.account()));
+                        guard.admitted = admitted.take();
+                        previous = Some(retired);
                         let attempt = guard.attempt.durable_id();
                         // From the swap, this attempt's staged demands are the
                         // replacement's to sweep. Before it, none is: an End
                         // the retiring view swept would consume an id this
                         // attempt's abort must still undo.
                         ctx.coverage.mark_rebaseline_cut(attempt);
+                        #[cfg(test)]
+                        tests::panic_after_swap_if_armed();
                         for scope in omitted.iter().chain(selection_resets.keys()) {
                             ctx.control.raise_scope_fence(scope);
                         }
@@ -1429,7 +1438,7 @@ pub(in crate::engine) async fn reattach_phased(
                         // Only replacement cursors and cursorless scopes handed
                         // to replacement establishment can confirm by a later
                         // row write. Carried cursors still describe the old row.
-                        for scope in admitted.borrow().iter() {
+                        for scope in &guard.admitted {
                             ctx.coverage
                                 .fence_staged_rebaseline_cutover(attempt, scope, false);
                         }
@@ -1500,14 +1509,7 @@ pub(in crate::engine) async fn reattach_phased(
                     crate::multiplexer::cancel_scope_token(&ctx.scope_tokens, scope);
                 }
                 let previous = previous.expect("the commit hook runs once");
-                // No await between the swap and this: from here a drop must close the
-                // OLD account (the replacement is live) and promote the provisional
-                // rows instead of rolling them back.
-                guard.swapped(Arc::clone(previous.account()));
                 drop(sealed);
-                // In the swap's own synchronous step: a drop from here on commits
-                // with this set.
-                guard.admitted = admitted.into_inner();
                 // See `reattach_watching`.
                 watched = watch.and_then(|scope| {
                     let kept_carry = carried.contains(scope) && !refused.contains(scope);
@@ -2590,5 +2592,71 @@ pub(in crate::engine) fn reattach_scope_step<T>(result: &Result<T, Error>) -> Re
             ReattachScopeStep::Skip
         }
         Err(_) => ReattachScopeStep::Fail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_common::{StubAccount, StubFactory};
+    use futures::FutureExt;
+    use std::{cell::Cell, panic::AssertUnwindSafe, sync::atomic::Ordering};
+
+    thread_local! {
+        static PANIC_AFTER_SWAP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn panic_after_swap_if_armed() {
+        assert!(!PANIC_AFTER_SWAP.replace(false), "injected cutover panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_the_commit_hook_preserves_the_admitted_cursor() {
+        let scope = CursorScope::Folder(bifrost_types::FolderId("new-folder".into()));
+        let retired = Arc::new(StubAccount::new(vec![]));
+        let replacement = Arc::new(StubAccount::new(vec![scope.clone()]));
+        let store = Arc::new(crate::InMemoryCheckpointStore::new());
+        let engine = SyncEngine::builder(store).build().expect("engine");
+        let id = AccountId("panicking-cutover".into());
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![
+                    Arc::clone(&retired),
+                    Arc::clone(&replacement),
+                ])),
+            )
+            .await
+            .expect("attach");
+        let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
+        let generation = slot.current.load().generation();
+        PANIC_AFTER_SWAP.set(true);
+        let panic = AssertUnwindSafe(engine.reattach(&id)).catch_unwind().await;
+        assert_eq!(
+            panic
+                .expect_err("commit hook must unwind")
+                .downcast_ref::<&str>(),
+            Some(&"injected cutover panic"),
+        );
+        assert_eq!(slot.current.load().generation(), generation.successor());
+
+        // This writer turn follows the verdict enqueued by the unwinding guard.
+        let cursor = slot
+            .writer()
+            .get_change_cursor(scope, None)
+            .await
+            .expect("read");
+        assert!(cursor.is_some(), "the admitted row must survive the unwind");
+
+        // The hook panicked under the registry write lock. Check retirement
+        // directly without driving the poisoned registry again.
+        for _ in 0..100 {
+            if retired.close_returned.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(retired.close_returned.load(Ordering::SeqCst), 1);
+        assert_eq!(replacement.close_returned.load(Ordering::SeqCst), 0);
     }
 }

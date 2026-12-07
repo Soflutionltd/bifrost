@@ -753,7 +753,9 @@ pub enum SyncEvent<T> {
     Done(Option<Checkpoint>),
     /// Terminal live changes event carrying a provider-certified frontier.
     /// Reserved for `Account::changes_stream`. The checkpoint has the same
-    /// publication and acknowledgement semantics as in `Done`.
+    /// publication and acknowledgement semantics as in `Done`. The frontier
+    /// certifies the provider's continuation from the supplied baseline. It
+    /// does not certify what the consumer applied or fetched independently.
     CaughtUp {
         checkpoint: Option<Checkpoint>,
         frontier: crate::LiveFrontier,
