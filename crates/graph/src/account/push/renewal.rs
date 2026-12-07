@@ -18,11 +18,10 @@ use bifrost_types::{AccountError, AccountOperation, CursorScope, ErrorScope};
 use crate::account::GraphAccount;
 use crate::account::graph_error::{GraphErrorContext, into_account_error};
 use crate::webhooks::{
-    ExpiryCheck, check_expiry, create_subscription, delete_subscription, renew_subscription,
-    subscription_is_gone,
+    ExpiryCheck, check_expiry, create_subscription, renew_subscription, subscription_is_gone,
 };
 
-use super::registry::{DueRow, Exchange, InstanceEvent, Row};
+use super::registry::{DeleteTicket, DueRow, Exchange, InstanceEvent, Row};
 
 pub(crate) const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 pub(super) const RENEWAL_THRESHOLD_MINUTES: i64 = 30;
@@ -223,7 +222,22 @@ pub(super) async fn maintain_row(account: &GraphAccount, snapshot: DueRow) -> Ro
         tokio::spawn(bifrost_types::WorkClass::Live.scope(async move {
             let store = std::sync::Arc::clone(owner.webhooks.store());
             let exchange = store.lock([snapshot.resource.clone()]).await;
-            let _ = reply.send(maintain_locked(&owner, &exchange, &snapshot).await);
+            let (outcome, cleanup) = maintain_locked(&owner, &exchange, &snapshot).await;
+            // An unwanted replacement's DELETE runs with the lock dropped, as
+            // every ledger DELETE does, and is started before the reply, so
+            // `Settled` means the cleanup is already a tracked attempt.
+            drop(exchange);
+            if let Some(ticket) = cleanup {
+                super::webhook::ensure_debt_sweeper(&owner, &tokio::runtime::Handle::current());
+                // The attempt runs in its own tracked task and logs its own
+                // failure; its verdict is not this step's to wait for.
+                drop(super::webhook::start_delete(
+                    &owner.push_tasks,
+                    owner.mailboxes.primary(),
+                    ticket,
+                ));
+            }
+            let _ = reply.send(outcome);
         }))
     });
     if !admitted {
@@ -244,19 +258,19 @@ async fn maintain_locked(
     account: &GraphAccount,
     exchange: &Exchange,
     snapshot: &DueRow,
-) -> RowOutcome {
+) -> (RowOutcome, Option<DeleteTicket>) {
     let store = account.webhooks.store();
     let instance = account.webhooks.instance();
     // Another session (the other account of a reopen) may have renewed,
     // recreated or terminated the row since the snapshot.
     if !store.still_due(exchange, instance, snapshot, is_due) {
-        return RowOutcome::Settled;
+        return (RowOutcome::Settled, None);
     }
     let client = account.mailboxes.primary();
     let error = match renew_subscription(client, &snapshot.server_id, None).await {
         Ok(expires_at) => {
             store.renewed(exchange, snapshot, expires_at);
-            return RowOutcome::Settled;
+            return (RowOutcome::Settled, None);
         }
         Err(error) => error,
     };
@@ -268,7 +282,10 @@ async fn maintain_locked(
     let (phase, error) = match account.push_config.endpoint() {
         Some(endpoint) if subscription_is_gone(&error) => {
             match recreate_locked(account, exchange, endpoint, snapshot).await {
-                Ok(_) => return RowOutcome::Settled,
+                Ok(Replacement::Unwanted(cleanup)) => return (RowOutcome::Settled, cleanup),
+                Ok(Replacement::Installed | Replacement::Obsolete) => {
+                    return (RowOutcome::Settled, None);
+                }
                 // Classify the failure that actually blocks recovery: the
                 // original 404 only says the old row is gone.
                 Err(recreate_error) => ("recreate", recreate_error),
@@ -299,24 +316,25 @@ async fn maintain_locked(
         // resource (its folder was deleted, say). Flagged, not removed:
         // renewing stops, but release and close must still DELETE it.
         store.terminate(exchange, snapshot, &account_error);
-        return RowOutcome::Settled;
+        return (RowOutcome::Settled, None);
     }
     let scopes = store.scopes_of(instance, &snapshot.resource);
     if scopes.is_empty() {
-        return RowOutcome::Settled;
+        return (RowOutcome::Settled, None);
     }
-    RowOutcome::Failed(attribute(account_error, &scopes))
+    (RowOutcome::Failed(attribute(account_error, &scopes)), None)
 }
 
 /// What happened to a row a renewal step had to recreate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Replacement {
     /// The fresh subscription took the vanished one's place, and every live
     /// holder is owed a gap.
     Installed,
-    /// Nobody holds the row live any more, so the fresh subscription was
-    /// deleted again instead of installed.
-    Unwanted,
+    /// Nobody holds the row live any more. With a ticket: the fresh
+    /// subscription is recorded on the row, every lease condemned, and its
+    /// ledger DELETE claimed for the caller to start once the row's lock is
+    /// dropped. Without one: nothing was created.
+    Unwanted(Option<DeleteTicket>),
     /// The row changed under the snapshot; another step already handled it.
     Obsolete,
 }
@@ -326,8 +344,9 @@ pub(super) enum Replacement {
 ///
 /// Admission is "the row still has a live lease", of any account: a recreate
 /// started by an account that is closing still finishes for the other
-/// holders, and one whose holders all left undoes its create. Never the
-/// initiating account's shutdown token.
+/// holders, and one whose holders all left undoes its create through the
+/// DELETE ledger (see `WebhookStore::commit_recreate`). Never the initiating
+/// account's shutdown token.
 ///
 /// What cannot be made safe: a create whose response never arrived may have
 /// succeeded on Graph and its id is unknowable (see `run_subscribe` in
@@ -343,7 +362,7 @@ async fn recreate_locked(
         return Ok(Replacement::Obsolete);
     }
     if !store.wanted(exchange, &snapshot.resource) {
-        return Ok(Replacement::Unwanted);
+        return Ok(Replacement::Unwanted(None));
     }
     let response = create_subscription(
         account.mailboxes.primary(),
@@ -354,33 +373,21 @@ async fn recreate_locked(
     )
     .await?;
     store.pass_commit_gate().await;
-    if store.wanted(exchange, &snapshot.resource) {
-        store.recover(
-            exchange,
-            &snapshot.resource,
-            Some(response.id),
-            response.expiration_date_time,
-        );
-        return Ok(Replacement::Installed);
+    // Install for a live holder, or, when every holder left while the create
+    // was in flight (a lease whose account was dropped stops counting),
+    // record the id, condemn the row and claim its DELETE in the ledger: one
+    // store step, so no scope restoration slips between the decision and
+    // the record. Installing for nobody would keep notifications flowing for
+    // coverage nobody wants. The DELETE is a ledger attempt like any other
+    // (joinable by a subscribe or close meeting the id, settled into sweepable
+    // debt on failure), started by the caller with the lock dropped.
+    match store.commit_recreate(
+        exchange,
+        &snapshot.resource,
+        response.id,
+        response.expiration_date_time,
+    ) {
+        None => Ok(Replacement::Installed),
+        Some(ticket) => Ok(Replacement::Unwanted(Some(ticket))),
     }
-    // Every holder left while the create was in flight (a lease whose
-    // account was dropped stops counting). Installing would keep
-    // notifications flowing for coverage nobody wants. If DELETE fails,
-    // preserve the current server id so withdrawal or close can retry it.
-    if let Err(cleanup_error) = delete_subscription(account.mailboxes.primary(), &response.id).await
-    {
-        tracing::warn!(
-            target: "bifrost_graph::webhooks",
-            server_id = %response.id,
-            error = ?cleanup_error,
-            "failed to delete a Graph webhook subscription recreated for a row nobody holds"
-        );
-        store.recover(
-            exchange,
-            &snapshot.resource,
-            Some(response.id),
-            response.expiration_date_time,
-        );
-    }
-    Ok(Replacement::Unwanted)
 }

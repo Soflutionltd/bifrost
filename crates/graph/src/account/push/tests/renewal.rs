@@ -147,20 +147,21 @@ async fn a_recreate_for_a_row_nobody_holds_any_more_deletes_what_it_created() {
     drop(blocked);
 
     assert!(
-        settle(|| client.wire_attempts() == 3).await,
-        "the unwanted replacement is deleted"
+        settle(|| row_ids(&account).is_empty()).await,
+        "the ledger DELETE's success forgets the row naming the replacement"
     );
     let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 3);
     let last = requests.last().expect("recorded");
     assert_eq!(last.method.as_str(), "DELETE");
     assert!(last.url.ends_with("/subscriptions/fresh"));
-    assert_eq!(
-        row_ids(&account),
-        [(RESOURCE.to_string(), "stale".to_string())],
-        "the stale row stays for the condemned lease's retry"
-    );
 }
 
+/// A withdrawal that lands while the replacement create is in flight leaves
+/// nobody holding the row, so the replacement is recorded with every lease
+/// condemned and its DELETE claimed in the ledger. A failed DELETE is then
+/// pure cleanup debt the open account's sweeper takes, not a row kept out of
+/// the sweep by a withdrawn lease, and close still deletes it.
 #[tokio::test]
 async fn withdrawal_during_recreate_keeps_the_replacement_id_if_cleanup_fails() {
     use super::fixtures::resource_scope;
@@ -189,11 +190,30 @@ async fn withdrawal_during_recreate_keeps_the_replacement_id_if_cleanup_fails() 
     );
     drop(blocked);
     assert!(matches!(caller.await.unwrap(), RowOutcome::Settled));
+    let store = account.webhooks.store();
+    assert!(
+        settle(|| client.wire_attempts() == 3 && !store.debt_candidates().0.is_empty()).await,
+        "the failed DELETE settles"
+    );
     assert!(due(&account).is_empty());
     assert_eq!(
         row_ids(&account),
         [(RESOURCE.to_owned(), "fresh".to_owned())]
     );
+    assert_eq!(
+        store.debt_candidates().0,
+        [RESOURCE.to_owned()],
+        "the replacement is sweepable debt"
+    );
+    // A restoration after the disposal finds a condemned lease: it does not
+    // revive coverage onto an id whose DELETE may have taken effect.
+    assert!(
+        account
+            .webhooks
+            .set_scope_withdrawn(&resource_scope(RESOURCE), false)
+            .is_some()
+    );
+    assert!(!account.webhooks.has_live());
 
     crate::account::push::retire_all_graph_subscriptions(&account).await;
     let requests = client.take_rest_requests();

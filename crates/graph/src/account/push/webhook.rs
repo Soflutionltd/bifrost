@@ -990,13 +990,13 @@ async fn reconcile_scopes(
 /// the server side to stop too while the client stays open, not at the next
 /// restart, so an open account retries the debt on its own timer.
 ///
-/// Started by every push entry point (subscribe, withdrawal pass, release)
-/// before it can leave debt, and it scans before it first waits, so debt
+/// Started by every push entry point (subscribe, withdrawal pass, release,
+/// a renewal recreate's undo) before it can leave debt, and it scans before it first waits, so debt
 /// left before it existed, including a sibling account's, is seen. It holds
 /// no strong reference to the account: it ends on the shutdown token
 /// (`close()` cancels it before its join) or when the account is dropped
 /// (its topology sender goes, ending the receiver it waits on).
-fn ensure_debt_sweeper(account: &GraphAccount, runtime: &tokio::runtime::Handle) {
+pub(super) fn ensure_debt_sweeper(account: &GraphAccount, runtime: &tokio::runtime::Handle) {
     if !account.webhooks.claim_debt_sweeper() {
         return;
     }
@@ -1130,7 +1130,7 @@ pub(super) async fn unsubscribe_graph(
 /// lock, so a caller holding one may await it. The `OwnedDelete` moves into
 /// the task before it is spawned: a task dropped before its first poll, or
 /// one that panics, still settles the claim as a failure.
-fn start_delete(
+pub(super) fn start_delete(
     tasks: &crate::account::push_tasks::PushTasks,
     client: &GraphClient,
     ticket: DeleteTicket,

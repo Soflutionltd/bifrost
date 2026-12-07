@@ -1579,7 +1579,7 @@ owns every lease), a refused renewal or withdrawal pass does nothing, and a
 refused EWS session release leaves the id to retirement. CHILDREN - cleanup
 owed by work already counted: an EWS release claimed by the retirement root or
 by a Subscribe task for its own ids, a webhook DELETE claimed by a release,
-walk, withdrawal pass or subscribe - go through `track`, which always
+walk, withdrawal pass, subscribe or renewal recreate's undo - go through `track`, which always
 succeeds; each is published before its parent can finish, so the rescan
 cannot miss one.
 
@@ -2438,17 +2438,26 @@ covered scopes, condemned}`. The rules:
   replacement create) through the ledger too: re-decided under the row's
   lock, the row stays if a live lease holds it (a recovered row's other
   holders), otherwise it is condemned and its DELETE claimed, all tickets
-  planned before any is awaited and the locks dropped first. A recreate's
-  undo in the renewal session is not a ledger DELETE: it runs under the row's
-  lock, on a row no one else can reach meanwhile.
+  planned before any is awaited and the locks dropped first. A renewal
+  recreate whose holders all left while its create was in flight goes
+  through the ledger the same way (`WebhookStore::commit_recreate`): in one
+  store step under the row's lock it records the replacement id on the row,
+  condemns every lease and claims the DELETE, and the step starts the
+  attempt after dropping the lock. A scope restoration (which needs no
+  lifecycle lock) therefore lands either before the decision, and gets the
+  replacement with its gap, or after it, and reacquires coverage as after
+  any ledger DELETE; it never revives a lease onto an id whose DELETE is on
+  the wire. A failed attempt leaves an all-condemned row, so the debt
+  sweeper below takes it.
 - An open account sweeps cleanup debt on its own timer
   (`webhook::ensure_debt_sweeper`), so a failed rollback, disposal or release
   DELETE does not wait for the next subscribe of that resource or the next
   close: an enterprise user who turns push off for a folder expects the
   server side to stop while the client stays open, and Graph otherwise keeps
   POSTing that subscription to the receiver until its own expiry. Every push
-  entry point (subscribe, withdrawal pass, release) starts the account's one
-  sweeper before it can leave debt; it scans before it first waits, so debt
+  entry point (subscribe, withdrawal pass, release, a renewal recreate's
+  undo) starts the account's one
+  sweeper, while the account is open, before it can leave debt; it scans before it first waits, so debt
   left earlier or by a sibling account is seen. It wakes on the store's debt
   signal, which `settle_delete` publishes whenever an owned claim settles as a
   failure, so no producer can leave debt unannounced. It sweeps only pure
@@ -2659,8 +2668,9 @@ A registration established at session start never clears a prior Down state.
 Gone rows (404/410) are recreated inside the same step. Admission is "the row
 still has a live lease", of any account, never the initiating account's
 shutdown: a recreate begun by the old account of a reopen that then closes
-still installs for the replacement, and one whose holders all left deletes
-what it created. An install, like a subscribe's recovery of a terminated row,
+still installs for the replacement, and one whose holders all left records
+what it created as condemned debt and deletes it through the DELETE ledger,
+with the row's lock dropped. An install, like a subscribe's recovery of a terminated row,
 queues a gap for every live lease's scopes to that lease's account, because
 Graph does not replay the missing window. Sessions pop and yield one event at a
 time, before scans and after each pass, so a dropped session loses no
@@ -2730,7 +2740,8 @@ The same holds for the renewal recreate below.
 
 Every renewal step (renew, recreate install-or-undo, terminal flag) runs in an
 account-owned task tracked in `push_tasks`, holding the row's lifecycle lock
-through its commit. A dropped session cannot cancel the task or erase a committed gap or
+through its commit; an undo's ledger DELETE is started, as its own tracked
+task, after the lock is dropped and before the step answers. A dropped session cannot cancel the task or erase a committed gap or
 verdict. Close awaits tracked tasks under one bounded join and, if the bound
 expires, stops waiting without aborting the effects. The registry holds
 shared wrappers over the handles and a join clones them rather than taking

@@ -623,8 +623,9 @@ impl WebhookStore {
         );
     }
 
-    /// The row came back (a PATCH succeeded on a terminated row, or a fresh
-    /// create replaced a vanished one). Every live holder is owed a gap: Graph
+    /// The row came back (a PATCH succeeded on a terminated row, or a
+    /// subscribe's replacement create took a vanished one's place; a renewal
+    /// recreate commits through `commit_recreate` instead). Every live holder is owed a gap: Graph
     /// does not replay what happened while the row was missing or unrenewed.
     /// The new server id is recorded whoever holds the row, so it stays
     /// reachable by release. Returns false, changing nothing, when the row is
@@ -678,6 +679,90 @@ impl WebhookStore {
             sink.poke();
         }
         true
+    }
+
+    /// A renewal recreate's replacement create answered with `server_id`:
+    /// install it or dispose of it, decided in ONE state-lock step under the
+    /// row's lifecycle lock. `None` means installed: some live lease holds the
+    /// row, and every live holder captured in this step is owed a gap. A
+    /// `Some` ticket means nobody holds it live any more: the row is pointed
+    /// at the new id with every lease condemned, and its DELETE claimed in the
+    /// ledger for the caller to start after dropping the lock.
+    ///
+    /// One step, so a scope restoration (which takes the state lock but not
+    /// the lifecycle lock) either lands first and gets the replacement with
+    /// its gap, or lands after and finds a condemned lease, so it reacquires
+    /// coverage the way it does after any ledger DELETE rather than reviving
+    /// a lease onto an id whose DELETE may already have taken effect. A
+    /// failed DELETE leaves an all-condemned row: debt the open account's
+    /// sweeper, the next subscribe of the resource and close all see.
+    ///
+    /// A row that vanished meanwhile (unreachable today: removing it needs a
+    /// ledger claim, which condemns the leases `still_due` read) is recorded
+    /// again as a zero-lease row, so the id stays visible to the next
+    /// subscribe's plan rather than hidden as bare debt it would create
+    /// beside.
+    pub(crate) fn commit_recreate(
+        self: &Arc<Self>,
+        exchange: &Exchange,
+        resource: &str,
+        server_id: String,
+        expires_at: String,
+    ) -> Option<DeleteTicket> {
+        exchange.check(resource);
+        let mut state = self.state();
+        let generation = state.generation();
+        let mut owed = Vec::new();
+        if let Some(row) = state.rows.get(resource) {
+            for lease in row.leases.values() {
+                if state.lease_live(lease)
+                    && let Some(sink) = state.sink(lease.instance)
+                {
+                    let scopes = {
+                        let control = sink.scopes();
+                        lease
+                            .scopes
+                            .iter()
+                            .filter(|scope| !control.withdrawn.contains(*scope))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    };
+                    owed.push((sink, scopes));
+                }
+            }
+        }
+        let row = state
+            .rows
+            .entry(resource.to_string())
+            .or_insert_with(|| Row {
+                server_id: String::new(),
+                generation,
+                expires_at: String::new(),
+                warned_unparseable_expiry: false,
+                terminated: false,
+                leases: HashMap::new(),
+            });
+        row.server_id.clone_from(&server_id);
+        row.generation = generation;
+        row.expires_at = expires_at;
+        row.warned_unparseable_expiry = false;
+        row.terminated = false;
+        if owed.is_empty() {
+            Self::condemn_all(row);
+            return Some(self.ticket(
+                &mut state,
+                &server_id,
+                DeleteTarget::Row(resource.to_string()),
+            ));
+        }
+        drop(state);
+        for (sink, scopes) in owed {
+            for scope in scopes {
+                sink.push(InstanceEvent::Gap(scope));
+            }
+            sink.poke();
+        }
+        None
     }
 
     /// Commit one subscribe's leases in one step, or refuse them all (false)
