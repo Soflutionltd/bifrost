@@ -323,6 +323,11 @@ impl Writer {
                 error = %error, "detach: could not finish reattach rollback");
             return;
         }
+        if let Err(error) = self.retry_cutover_confirmations().await {
+            tracing::warn!(target: "bifrost.sync.reopen", account = ?self.account_id,
+                error = %error, "detach: could not reconcile cutover confirmation");
+            return;
+        }
         self.merge_deferred_ledger_intent();
         let Some(ledger) = self.ledger.as_ref() else {
             return;
@@ -606,6 +611,9 @@ impl Writer {
         if let WriterRequest::ReattachAbort { attempt, .. } = &request {
             self.provisional.pending_aborts.insert(*attempt);
         }
+        if let WriterRequest::ReattachCommit { attempt, .. } = &request {
+            self.provisional.pending_cutovers.insert(*attempt);
+        }
         if let WriterRequest::Ack(req) = request {
             // A valid ack releases its boundary even when the ledger cannot
             // be used. Validate before retiring: a sibling token owns no part
@@ -732,6 +740,11 @@ impl Writer {
             }
         }
         if let Err(error) = self.reconcile_reattach_aborts().await {
+            self.latch_purge(&request);
+            self.refuse_without_ledger(request, error).await;
+            return;
+        }
+        if let Err(error) = self.retry_cutover_confirmations().await {
             self.latch_purge(&request);
             self.refuse_without_ledger(request, error).await;
             return;

@@ -16,16 +16,12 @@ pub struct EngineConfig {
     pub backfill: BackfillConfig,
     pub push: PushConfig,
     pub mutation: MutationConfig,
-    /// Per-PHASE detach / drop timeout. This is not the cost of a
-    /// detach: teardown runs four phases, each with its own fresh budget -
-    /// awaiting the stream workers, draining the ack writer, waiting for an
-    /// in-flight reattach to release the reopen lock, then `Account::close()` -
-    /// so a worst-case detach costs `4 * detach_timeout` (20s at the default),
-    /// and only when all four phases wedge.
+    /// Budget for each detach phase: worker exit, ack writer drain, reopen
+    /// lock wait and provider close. The timed waits total up to four times
+    /// this value per account. Detach also joins cancelled rebaseline attempts
+    /// before provider close, even if the worker phase has spent its budget.
     ///
-    /// `SyncEngine::shutdown()` detaches attached accounts SEQUENTIALLY, so
-    /// worst-case engine shutdown is `4 * detach_timeout * n_accounts` plus
-    /// overhead. Size this knob against that product, not against one phase.
+    /// Engine shutdown detaches accounts sequentially.
     pub detach_timeout: Duration,
     /// Per-lane cap on the scheduler's work-item and admission queues. A zero
     /// value is floored to one. Work-item queues shed the oldest item and

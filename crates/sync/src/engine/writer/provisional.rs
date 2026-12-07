@@ -41,6 +41,8 @@ pub(super) struct ProvisionalRows {
     pending_insert: Option<(CursorScope, ProvisionalRow)>,
     /// Aborts received while a preceding write could not be reconciled.
     pub(super) pending_aborts: HashSet<crate::engine::ReattachAttempt>,
+    /// Cutovers whose demand undo records still need a durable confirmation.
+    pub(super) pending_cutovers: HashSet<crate::engine::ReattachAttempt>,
     /// An abort's demand rollback is applied to the live ledger but its
     /// write was refused: the drain's flush writes the ledger even with no
     /// purge owed, so a clean detach still makes it durable.
@@ -315,6 +317,37 @@ impl Writer {
         Ok(())
     }
 
+    /// Reapply the verdict to the reconciled ledger. A user who completed a
+    /// reconnect expects the new view's repairs to survive a transient store
+    /// failure, even if they detach before another change row is written.
+    pub(super) async fn retry_cutover_confirmations(&mut self) -> Result<(), Error> {
+        if self.provisional.pending_cutovers.is_empty() {
+            return Ok(());
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut confirmed = ledger.stage();
+        let mut changed = false;
+        for attempt in &self.provisional.pending_cutovers {
+            changed |= confirmed.confirm_staged_rebaselines(attempt.durable_id());
+        }
+        if changed {
+            match persist_ledger_only(&self.account_id, &self.store, &confirmed).await {
+                Ok(()) => confirmed.commit(ledger),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "bifrost.sync.reopen",
+                        account = ?self.account_id,
+                        error = %error,
+                        "could not retry durable confirmation of installed reattach demands"
+                    );
+                    return self.reconcile_checkpoint_write().await;
+                }
+            }
+        }
+        self.provisional.pending_cutovers.clear();
+        Ok(())
+    }
+
     /// Apply undo as sticky intent. A refused write is retried by a later
     /// ledger write or the final drain. On the first load all owners are
     /// orphans, since every attempt using this writer started after that load.
@@ -565,12 +598,17 @@ impl Writer {
                     }
                 }
             }
-            Err(error) => tracing::warn!(
-                target: "bifrost.sync.reopen",
-                account = ?account_id,
-                error = %error,
-                "could not durably confirm the installed reattach state"
-            ),
+            Err(error) => {
+                if confirmed {
+                    self.provisional.pending_cutovers.insert(attempt);
+                }
+                tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?account_id,
+                    error = %error,
+                    "could not durably confirm the installed reattach state"
+                );
+            }
         }
     }
     pub(super) async fn get_change_cursor(

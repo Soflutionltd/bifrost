@@ -537,14 +537,9 @@ impl DetachingAccount {
         // and `take_ack_writer` exist to prevent, reached by a different route.
         // A straggler worker must not be able to spend the drain's budget.
         //
-        // WORST CASE. `detach` is now bounded by four sequential budgets, each
-        // one `detach_timeout`: the worker awaits, this writer phase, the wait
-        // for an in-flight reattach's reopen lock, and `Account::close()`. So at
-        // most 4 * `detach_timeout` (20s by default), and only when a wedged
-        // worker, a wedged store, a wedged reattach and a wedged provider close
-        // all coincide. Recorded in `reference/sync.md`, because a
-        // consumer calling `detach` on the way out of a process is bounding its
-        // own shutdown by that number.
+        // Four waits have separate budgets: workers, writer, reopen lock
+        // and provider close. Repair cancellation also joins its children
+        // before closing the provider, even if the worker deadline elapsed.
         //
         // Both awaits are clamped, like every other teardown step. A store whose
         // `delete_backfill` or `put_ledger` hangs must not hang `detach` with it;
@@ -1639,15 +1634,11 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Detach an account. Publishes `Stop`, cancels the slot, drains or
-    /// aborts workers within `detach_timeout`, drains the ack writer within a
-    /// further `detach_timeout`, waits up to a third for an in-flight
-    /// `reattach` to release the reopen lock, closes the live account within a
-    /// fourth, and removes engine registrations. Each phase is separately
-    /// clamped rather than sharing one deadline, so a wedged worker cannot zero
-    /// the budget of the phase behind it; the worst case is therefore
-    /// `4 * detach_timeout` (20s at the default), and only when a worker, the
-    /// checkpoint store, a reattach and the provider's close all hang. It does not wait for a
+    /// Detach an account. Publishes `Stop`, cancels the slot and gives each
+    /// phase its own `detach_timeout`: worker exit, ack writer drain, reopen
+    /// lock wait and provider close. Repair attempts are cancelled and joined
+    /// before provider close, even if their worker's deadline has elapsed.
+    /// Detach removes engine registrations. It does not wait for a
     /// consumer-acked safe boundary and does not destroy server-side
     /// push subscriptions; call [`Self::unsubscribe_push`] first for that,
     /// or [`Self::detach_with_teardown`] to do both in one step

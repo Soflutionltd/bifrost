@@ -80,3 +80,25 @@ async fn a_worker_aborted_on_a_spent_deadline_is_named() {
         "the spent-deadline abort must name the worker's role: {lines:?}"
     );
 }
+
+#[tokio::test]
+async fn syncdrain_repair_drain_is_joined_after_a_spent_worker_deadline() {
+    let (drained, mut witness) = tokio::sync::oneshot::channel();
+    let join = tokio::spawn(async move {
+        drained.send(()).unwrap();
+    });
+    let worker = WorkerTask {
+        role: crate::engine::context::WorkerRole::Rebaseline,
+        abort: join.abort_handle(),
+        join,
+    };
+
+    await_worker_until(
+        tokio::time::Instant::now(),
+        worker,
+        &AccountId("acct".into()),
+    )
+    .await;
+
+    assert_eq!(witness.try_recv(), Ok(()));
+}

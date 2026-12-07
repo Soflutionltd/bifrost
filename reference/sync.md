@@ -268,7 +268,11 @@ establishment cannot strand protocol workers or connections.
 cancels shutdown before spawning the owned teardown task. That task awaits
 stream workers, drains the writer, waits for the reopen lock, closes the
 current account and releases the slot registrations. Each waiting phase has
-its own `EngineConfig::detach_timeout` (default 5s); stragglers are aborted.
+its own `EngineConfig::detach_timeout` (default 5s); stragglers are aborted. The
+repair worker cancels its drive on shutdown and aborts and joins its child
+attempts before exiting. Detach waits for that join even if the worker
+deadline has elapsed, so provider close follows release of repair streams,
+drive leases and establishment owners.
 
 Worker awaits are two-phase and ORDERED: every stream worker first, the ack
 writer last. Each stream worker holds a clone of the writer's request sender,
@@ -285,11 +289,11 @@ Each teardown PHASE carries its own fresh `detach_timeout`; they do not share on
 deadline. There are four: the worker awaits, then the writer phase (the teardown
 discard drain and the ack writer's final drain, which run while the writer is the
 last worker alive), then the wait for the slot's reopen lock, then
-`Account::close()`. So the worst-case `detach` is `4 * detach_timeout` - 20s at
-the default - and only when a wedged worker, a checkpoint store that stops
-answering, a reattach wedged inside a provider call, and a provider close that
-never returns all coincide. A consumer calling `detach` on the way out of a
-process is bounding its own shutdown by that number.
+`Account::close()`. The four timed waits total up to `4 * detach_timeout` (20s at
+the default), plus any repair child drain beyond the worker deadline.
+All four timed waits reach their limits only when a wedged worker, a
+checkpoint store that stops answering, a reattach wedged inside a provider
+call, and a provider close that never returns all coincide.
 
 The reopen-lock wait is what makes detach and a consumer-driven `reattach`
 exclusive. A reattach is not a worker, so nothing else orders the two: the
@@ -7051,7 +7055,11 @@ and retries after reconciliation, and the caller can repost it.
 
 The registry cut drops the old cursor and fences the old scope before
 publishing the topology marker. The commit removes its undo records in a
-ledger write even when it has no provisional row to pardon. An acknowledgement
+ledger write even when it has no provisional row to pardon. If confirmation
+fails, the writer retains the demand verdict, reapplies it against the
+reconciled ledger on subsequent requests, and makes a final attempt during
+detach drain. A completed reconnect's repair therefore survives a transient
+store failure even when no subsequent change row is written. An acknowledgement
 or live establishment can also confirm a demand in the same atomic write
 that makes its change row resumable, using the attempt's replacement scope
 fence. An old-selection row or a born-condemned reattach insert cannot supply

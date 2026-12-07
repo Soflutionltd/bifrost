@@ -37,16 +37,18 @@ pub(super) fn take_ack_writer(workers: &mut Vec<WorkerTask>) -> Option<WorkerTas
 /// The phase's deadline is SHARED by every stream worker, so once one
 /// straggler has spent it, each later worker arrives here with nothing left
 /// and is aborted without being awaited at all. That branch warns too, and
-/// names its role: without it only the FIRST straggler of a slow detach was
-/// ever attributed, and every worker aborted after it went silently.
+/// names its role. The repair worker is joined even after that deadline
+/// because it witnesses the cancellation of its provider streams.
 pub(super) async fn await_worker_until(
     deadline: tokio::time::Instant,
     worker: WorkerTask,
     account_id: &AccountId,
 ) {
     let role = worker.role;
+    let mut join = worker.join;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
+    let repair = role == crate::engine::context::WorkerRole::Rebaseline;
+    if remaining.is_zero() && !repair {
         worker.abort.abort();
         tracing::warn!(
             target: "bifrost.sync.changes",
@@ -57,18 +59,18 @@ pub(super) async fn await_worker_until(
         );
         return;
     }
-    match tokio::time::timeout(remaining, worker.join).await {
-        Ok(Ok(())) => {}
-        Ok(Err(join)) => {
-            if !join.is_cancelled() {
-                tracing::warn!(
-                    target: "bifrost.sync.changes",
-                    account = ?account_id,
-                    role = ?role,
-                    error = ?join,
-                    "worker panic during detach"
-                );
-            }
+    let result = match tokio::time::timeout_at(deadline, &mut join).await {
+        Ok(result) => result,
+        Err(_) if repair => {
+            // Shutdown cancels the repair drive even if the writer stalls.
+            // Keep its child-drain witness alive after the deadline so an
+            // account close cannot race the release of a repair stream.
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?account_id,
+                "repair worker is still draining at the detach deadline"
+            );
+            join.await
         }
         Err(_) => {
             worker.abort.abort();
@@ -78,7 +80,19 @@ pub(super) async fn await_worker_until(
                 role = ?role,
                 "worker exceeded detach timeout; aborted"
             );
+            return;
         }
+    };
+    if let Err(error) = result
+        && !error.is_cancelled()
+    {
+        tracing::warn!(
+            target: "bifrost.sync.changes",
+            account = ?account_id,
+            role = ?role,
+            error = ?error,
+            "worker panic during detach"
+        );
     }
 }
 

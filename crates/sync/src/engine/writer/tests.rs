@@ -4323,6 +4323,51 @@ async fn staged_rebaseline_abort_after_a_lost_staging_reply_owns_the_landed_dema
     task.await.unwrap();
 }
 
+#[tokio::test]
+async fn syncdrain_cutover_confirmation_retries_during_dispatch() {
+    assert_cutover_confirmation_retries(false).await;
+}
+
+#[tokio::test]
+async fn syncdrain_cutover_confirmation_retries_during_detach() {
+    assert_cutover_confirmation_retries(true).await;
+}
+
+async fn assert_cutover_confirmation_retries(drain: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx.clone());
+    let account = AccountId("acct".into());
+    let attempt = crate::engine::ReattachAttempt::for_test(91);
+    writer
+        .prepare_selection_resets(
+            attempt,
+            vec![(email_scope(), PendingCoverage::initial_fence())],
+        )
+        .await
+        .unwrap();
+    store.fail_writes.store(true, SeqCst);
+    commit_reattach(&tx, 91, true).await;
+    let ledger = writer.get_ledger().await.unwrap();
+    assert_eq!(ledger.staged_rebaselines.len(), 1);
+    let installed = ledger.rebaseline_demands()[0].id;
+
+    store.fail_writes.store(false, SeqCst);
+    if !drain {
+        let ledger = writer.get_ledger().await.unwrap();
+        assert!(ledger.staged_rebaselines.is_empty());
+    }
+    drop(writer);
+    drop(tx);
+    task.await.unwrap();
+
+    let ledger = store.inner.get_ledger(&account).await.unwrap();
+    assert!(ledger.staged_rebaselines.is_empty(), "drain = {drain}");
+    assert_eq!(ledger.rebaseline_demands()[0].id, installed);
+}
+
 /// A reattach row is born condemned: the insert's own transition carries the
 /// change-lane purge mark. A verdict that never reaches the writer (detach
 /// stopped it before the abort or the commit was sent) therefore leaves the

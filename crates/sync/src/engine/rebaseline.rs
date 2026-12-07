@@ -30,7 +30,7 @@
 use super::*;
 
 use bifrost_types::{Change, Rebaseline, RebaselineDomain};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 use crate::cursor::continuation::ContinuationKey;
 use crate::delivery::{EventScope, MultiplexerEvent, ReceiverSequence};
@@ -134,14 +134,37 @@ impl ScopeState {
 }
 
 pub(super) async fn run(slot: Arc<AccountSlot>) {
+    drain_attempts(async |running| {
+        tokio::select! {
+            biased;
+            () = slot.shutdown.cancelled() => {}
+            () = drive(&slot, running) => {}
+        }
+    })
+    .await;
+}
+
+async fn drain_attempts<T: Send + 'static>(drive: impl AsyncFnOnce(&mut tokio::task::JoinSet<T>)) {
+    let mut running = tokio::task::JoinSet::new();
+    let result = std::panic::AssertUnwindSafe(async { drive(&mut running).await })
+        .catch_unwind()
+        .await;
+    // Closing an enterprise account must release its active repair streams,
+    // drive leases and establishment owners before closing the provider.
+    // Dropping the JoinSet only requests cancellation. Joining witnesses it.
+    running.shutdown().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+type AttemptResult = (CursorScope, uuid::Uuid, Option<ContinuationKey>, Attempt);
+
+async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<AttemptResult>) {
     let writer = slot.writer();
     let mut scopes: HashMap<CursorScope, ScopeState> = HashMap::new();
-    let mut running = tokio::task::JoinSet::new();
     let mut in_flight: HashMap<tokio::task::Id, CursorScope> = HashMap::new();
     loop {
-        if slot.shutdown.is_cancelled() {
-            return;
-        }
         let certified = slot.cursors.continuation_notified();
         let subscribed = slot.subscriber_notify.notified();
         let gapped = slot.coverage.delivery_gap_raised();
@@ -168,10 +191,8 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
             Ok(ledger) => ledger,
             Err(Error::ShuttingDown) => return,
             Err(_) => {
-                tokio::select! {
-                    () = slot.shutdown.cancelled() => return,
-                    () = tokio::time::sleep(FIRST_BACKOFF) => continue,
-                }
+                tokio::time::sleep(FIRST_BACKOFF).await;
+                continue;
             }
         };
         let demands: Vec<(CursorScope, uuid::Uuid)> = ledger
@@ -238,7 +259,7 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                 state.held = None;
             }
             let warn = state.warned != Some(*demand);
-            let attempt_slot = Arc::clone(&slot);
+            let attempt_slot = Arc::clone(slot);
             let task_scope = scope.clone();
             let demand = *demand;
             let handle = running.spawn(async move {
@@ -260,14 +281,11 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
             .filter(|at| *at > now)
             .min()
             .map_or(now + TICK, |at| at.min(now + TICK));
-        let idle = demands.is_empty() && !parent && running.is_empty();
         tokio::select! {
-            () = slot.shutdown.cancelled() => return,
             () = &mut certified => {}
             () = &mut gapped => {}
             () = &mut subscribed, if !receivers => {}
-            () = tokio::time::sleep_until(wake), if !idle => {}
-            () = idle_wait(&slot), if idle => {}
+            () = tokio::time::sleep_until(wake) => {}
             Some(joined) = running.join_next_with_id(), if !running.is_empty() => {
                 let (scope, demand, continuation, outcome) = match joined {
                     Ok((id, result)) => {
@@ -315,15 +333,6 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
     }
 }
 
-/// With nothing outstanding, wait for something that could change that: a
-/// writer demand surfaces on the next ledger read, so poll slowly.
-async fn idle_wait(slot: &AccountSlot) {
-    tokio::select! {
-        () = slot.shutdown.cancelled() => {}
-        () = tokio::time::sleep(TICK) => {}
-    }
-}
-
 fn begin_event(
     scope: &CursorScope,
     demand: uuid::Uuid,
@@ -348,8 +357,8 @@ fn begin_event(
 
 /// Ends an attempt however it ends: an explicit incomplete exit, a panic
 /// unwinding through the attempt (a provider stream, the enumeration, the
-/// writer call), or the task's cancellation (the worker's `JoinSet` aborts
-/// its attempts when it returns). Armed before the Begin cut.
+/// writer call), or the task's cancellation during the worker's child drain.
+/// Armed before the Begin cut.
 ///
 /// On drop, in this order: the tokenless incomplete End to the cohort
 /// members still live, so a consumer drops the attempt's stage; the release
@@ -845,5 +854,27 @@ mod tests {
         assert!(!state.waiting_for_readiness(replacement, None, next));
         state.defer_readiness(replacement, None, next);
         assert!(!state.waiting_for_readiness(replacement, None, next + FIRST_BACKOFF));
+    }
+
+    #[tokio::test]
+    async fn syncdrain_repair_exit_witnesses_attempt_destructors() {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (stream_owner, mut released) = tokio::sync::oneshot::channel::<()>();
+        drain_attempts(async |running| {
+            running.spawn(async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(stream_owner);
+            });
+            entered.await.unwrap();
+        })
+        .await;
+        assert!(
+            matches!(
+                released.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "repair worker exited before its attempt released the stream owner"
+        );
     }
 }
