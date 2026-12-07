@@ -7,12 +7,30 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub use bifrost_net_core::hold::{Held, HoldDeadline, HoldKind};
 
-#[derive(Default)]
-pub(crate) struct HoldRegistry(Mutex<HashMap<crate::HoldKey, Held>>);
+pub(crate) struct HoldRegistry {
+    entries: Mutex<HashMap<crate::HoldKey, Held>>,
+    /// Bumped after every `record` that leaves a live hold, so a request
+    /// parked in claim or rate admission learns of a hold published on its
+    /// key without waiting to be admitted (`HoldWatch`). One registry-wide
+    /// signal rather than one per key: publications are rare (a provider
+    /// throttle or quota answer), and a waiter woken for another key only
+    /// re-reads its own entry and parks again, keeping its queue place.
+    published: watch::Sender<u64>,
+}
+
+impl Default for HoldRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            published: watch::Sender::new(0),
+        }
+    }
+}
 
 /// A key in a Net-owned registry. Dropping handles cannot erase a hold.
 /// Handles look up the key on every access, so pruning expired entries cannot
@@ -42,31 +60,98 @@ impl SharedHold {
     /// Keep the later deadline with its kind; quota wins an exact tie.
     pub fn record(&self, deadline: HoldDeadline, kind: HoldKind) {
         let now = Instant::now();
-        let mut entries = self.registry.0.lock().expect("hold registry poisoned");
-        entries.retain(|_, held| held.deadline.instant > now);
-        if deadline.instant <= now {
-            return;
+        {
+            let mut entries = self
+                .registry
+                .entries
+                .lock()
+                .expect("hold registry poisoned");
+            entries.retain(|_, held| held.deadline.instant > now);
+            if deadline.instant <= now {
+                return;
+            }
+            let candidate = Held::new(deadline, kind);
+            entries
+                .entry(self.key.clone())
+                .and_modify(|held| {
+                    if deadline.instant > held.deadline.instant
+                        || (deadline.instant == held.deadline.instant
+                            && kind == HoldKind::QuotaExhausted)
+                    {
+                        *held = candidate;
+                    }
+                })
+                .or_insert(candidate);
         }
-        let candidate = Held::new(deadline, kind);
-        entries
-            .entry(self.key.clone())
-            .and_modify(|held| {
-                if deadline.instant > held.deadline.instant
-                    || (deadline.instant == held.deadline.instant
-                        && kind == HoldKind::QuotaExhausted)
-                {
-                    *held = candidate;
-                }
-            })
-            .or_insert(candidate);
+        // Published after the entry is committed and outside its lock, so a
+        // woken waiter's `current()` sees it.
+        self.registry
+            .published
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     #[must_use]
     pub fn current(&self) -> Option<Held> {
         let now = Instant::now();
-        let mut entries = self.registry.0.lock().expect("hold registry poisoned");
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .expect("hold registry poisoned");
         entries.retain(|_, held| held.deadline.instant > now);
         entries.get(&self.key).copied()
+    }
+
+    /// Watch this key for a hold. Subscribed before the caller's own
+    /// `current()` check, so a hold recorded between that check and the
+    /// wait is never missed.
+    pub(crate) fn watch(&self) -> HoldWatch {
+        HoldWatch {
+            published: self.registry.published.subscribe(),
+            hold: self.clone(),
+        }
+    }
+}
+
+/// A subscription to one key's hold (`SharedHold::watch`).
+pub(crate) struct HoldWatch {
+    published: watch::Receiver<u64>,
+    hold: SharedHold,
+}
+
+impl HoldWatch {
+    /// Resolves with the key's live hold: at once if one is current,
+    /// otherwise on the first publication that leaves one. A publication
+    /// for another key, or a hold that expired before it was looked at,
+    /// keeps waiting. Cancellation-safe.
+    pub(crate) async fn held(&mut self) -> Held {
+        loop {
+            if let Some(held) = self.hold.current() {
+                return held;
+            }
+            if self.published.changed().await.is_err() {
+                // The sender lives in the registry this watch keeps alive,
+                // so this never happens; never resolve rather than spin.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Run an admission wait unless this key is held first. The hold is
+    /// polled first, and the admission future is owned here, so a hold
+    /// that wins drops it (its queue place and any partial grant with it).
+    pub(crate) async fn unless_held<F: std::future::Future>(
+        watch: Option<&mut Self>,
+        admission: F,
+    ) -> Result<F::Output, Held> {
+        let Some(watch) = watch else {
+            return Ok(admission.await);
+        };
+        tokio::select! {
+            biased;
+            held = watch.held() => Err(held),
+            admitted = admission => Ok(admitted),
+        }
     }
 }
 
@@ -405,31 +490,94 @@ mod tests {
         assert_eq!(script.requests().len(), 2);
     }
 
+    /// A hold published while a request is parked in rate admission ends
+    /// the wait at once, before any refill could admit it, and releases its
+    /// claim, so a sibling on the same limit is not blocked behind it. A
+    /// publication on another key leaves it parked.
     #[tokio::test(start_paused = true)]
     async fn hold_recorded_during_rate_admission_prevents_dispatch() {
-        let script = ScriptedDispatch::new([canned(StatusCode::OK, b"")]);
+        let script = ScriptedDispatch::new([
+            canned(StatusCode::OK, b""),
+            canned(StatusCode::OK, b"sibling"),
+        ]);
         let net = scripted_net(&script, NetConfig::default());
         let mut spec = AccountSpec::new(None);
         spec.hosts = vec![RateLimit::new("hold.test", 1.0, 1, 1)];
         let account = net.attach_account(AccountId("rate".into()), spec);
+        let limit = ConcurrencyLimit::new(1);
         account
             .get("https://hold.test")
             .without_bearer_auth()
             .send()
             .await
             .unwrap();
-        let mut queued = Box::pin(
+        let mut queued = std::pin::pin!(
             account
                 .get("https://hold.test")
                 .without_bearer_auth()
+                .concurrency_limit(limit.clone())
                 .hold_gate("rate")
-                .send(),
+                .send()
         );
+        assert!(queued.as_mut().now_or_never().is_none());
+        net.shared_hold("elsewhere")
+            .record(deadline(60), HoldKind::RateLimited);
         assert!(queued.as_mut().now_or_never().is_none());
         net.shared_hold("rate")
             .record(deadline(60), HoldKind::RateLimited);
+        assert!(matches!(
+            queued.as_mut().now_or_never(),
+            Some(Err(Error::LocalHold { .. }))
+        ));
+        assert_eq!(script.requests().len(), 1);
+        // The claim went with the wait: an ungated sibling takes the limit
+        // and the token the held request never debited.
+        // Polled only after one refill period, so it completes on its first
+        // poll if, and only if, the claim and the token are free.
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(queued.await, Err(Error::LocalHold { .. })));
+        let sibling = account
+            .get("https://hold.test/sibling")
+            .without_bearer_auth()
+            .concurrency_limit(limit)
+            .send()
+            .now_or_never()
+            .expect("the sibling is not queued behind the held request")
+            .expect("sibling succeeds");
+        assert_eq!(sibling.body, bytes::Bytes::from_static(b"sibling"));
+    }
+
+    /// A hold published while a request queues for a claim ends that wait
+    /// at once, with the claim's holder still running.
+    #[tokio::test(start_paused = true)]
+    async fn hold_recorded_during_a_claim_wait_refuses_without_the_claim() {
+        let script = ScriptedDispatch::new([Canned::Pending]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let limit = ConcurrencyLimit::new(1);
+        let mut first = std::pin::pin!(
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .send()
+        );
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut queued = std::pin::pin!(
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .concurrency_limit(limit)
+                .hold_gate("claim")
+                .send()
+        );
+        assert!(queued.as_mut().now_or_never().is_none());
+        net.shared_hold("claim")
+            .record(deadline(60), HoldKind::QuotaExhausted);
+        assert!(matches!(
+            queued.as_mut().now_or_never(),
+            Some(Err(Error::LocalHold { .. }))
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
         assert_eq!(script.requests().len(), 1);
     }
 

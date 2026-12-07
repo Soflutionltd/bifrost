@@ -244,6 +244,19 @@ dispatching or recording anything back into the hold. Already dispatched
 attempts finish. The claim is released, and an armed rate debit refunded,
 before the hold is decided.
 
+The two admission waits between those checks, the claim queue and rate
+admission, do not wait out a hold published meanwhile: every `record` that
+leaves a live hold signals a registry-wide publication, the request (subscribed
+before its first check of the pass) re-reads its own key, and a hold on it ends
+the wait at once. The queue place, any permits of a multi-limit claim already
+granted, and the claim held through rate admission are all released, and the
+hold is decided as at the checks. An enterprise user whose mailbox the provider
+just throttled expects the throttle reported (or briefly absorbed) now, not a
+request sitting on the mailbox's capacity until a refill admits it or its
+deadline turns the hold into a timeout. A deadline that ends either wait while
+the key is held reports the hold rather than a bare timeout. A publication on
+another key leaves the waiter in its queue place.
+
 `RequestBuilder::absorb_short_holds()` applies the "Who owns a retry" split
 to the gate. At any of those checks, a held key whose remaining time, added
 to the hold time the request has already slept, is at most
@@ -252,9 +265,7 @@ claim and no rate debit, and the pass restarts; any other hold refuses with
 `LocalHold` carrying the hold observed. Bounces never number an attempt. The
 gate sleep allowance is separate from the status-retry one. Graph opts in;
 Gmail's project hold does not, and refuses at whichever check sees the hold.
-Not covered: a request already parked in rate admission when a hold is
-published learns of it only when admitted (or when its deadline ends), still
-holding its claim meanwhile.
+A hold that ends an admission wait is decided the same way.
 
 `evidence.attempts()` retains the earlier diagnostics in order, including transport state and
 response status, headers and capped diagnostic body. An initial refusal has no

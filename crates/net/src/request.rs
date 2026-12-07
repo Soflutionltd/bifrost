@@ -1507,6 +1507,11 @@ async fn exchange(
             // released it before its wait.
             debug_assert!(permit.is_none());
             deadline.remaining()?;
+            // Subscribed before the check below, so a hold published at any
+            // point after it reaches the admission waits of this pass.
+            let mut hold_watch = hold_gate
+                .as_ref()
+                .map(|key| account.shared_hold(key).watch());
             // A hold already known is decided before any admission, token,
             // claim or attempt state is touched, so neither sleeping it nor
             // refusing on it spends any of them. A known-held Graph mailbox
@@ -1623,16 +1628,61 @@ async fn exchange(
             // deadline alone (possibly none) would bound.
             deadline.remaining()?;
             let queued_from = tokio::time::Instant::now();
-            let granted = clock
+            // A hold published on this request's key while it queues ends
+            // the wait at once: the queue place and any permits of a
+            // multi-limit claim already granted are dropped with the wait,
+            // so a held request never sits on capacity its siblings need.
+            // A wait the total deadline ends while the key is held reports
+            // the hold, not a bare timeout.
+            let claimed = clock
                 .total()
-                .bound(acquire_claims(claims.clone(), precedence))
-                .await?;
+                .bound(crate::hold::HoldWatch::unless_held(
+                    hold_watch.as_mut(),
+                    acquire_claims(claims.clone(), precedence),
+                ))
+                .await;
+            // The queue wait is excluded from execution time however it
+            // ended, so an interrupted wait is not charged against the
+            // hold decision below.
             clock.pause_for(queued_from.elapsed());
             deadline = clock.deadline();
+            let claimed = match claimed {
+                Ok(claimed) => claimed,
+                Err(timeout) => match hold_gate
+                    .as_ref()
+                    .and_then(|key| account.shared_hold(key).current())
+                {
+                    Some(held) => Err(held),
+                    None => return Err(timeout),
+                },
+            };
+            let granted = match claimed {
+                Ok(granted) => granted,
+                Err(held) => {
+                    let key = hold_gate.as_ref().expect("a hold comes from the gate");
+                    match absorb_or_refuse(
+                        held,
+                        absorb_short_holds,
+                        policy.max_absorbed_wait.saturating_sub(hold_slept),
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(slept) => {
+                            hold_slept += slept;
+                            continue 'outer;
+                        }
+                        Err(held) => {
+                            return Err(local_hold(key, held, &mut prior_attempts, &ledger));
+                        }
+                    }
+                }
+            };
             permit = Some(granted);
-            deadline.remaining()?;
             // A hold recorded while this request queued is decided before it
-            // joins the rate queue, with the claim released first.
+            // joins the rate queue, with the claim released first. Decided
+            // before the deadline check below, so a grant that lands as both
+            // a hold and the deadline do reports the hold, not a timeout.
             if let Some(key) = hold_gate.as_ref()
                 && let Some(held) = account.shared_hold(key).current()
             {
@@ -1652,21 +1702,64 @@ async fn exchange(
                     Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
                 }
             }
+            deadline.remaining()?;
 
             // Acquire a rate-limit slot. No-op if no host is configured.
             // Surfaces `Error::CostExceedsBurst` if the caller asked for
             // more units than the host's bucket can ever hold; that is a
             // configuration bug, not a transient condition, so we do not
             // burn retry budget on it.
+            //
+            // A hold published on this request's key while it waits here
+            // ends the wait at once (its ticket leaves the queue and wakes
+            // the next head), releases the claim and is decided like the
+            // checks above. A deadline that ends the wait while the key is
+            // held reports the hold rather than a bare timeout.
             let rate_generation = if let Some(ref h) = hop.host {
-                deadline
-                    .bound(account.net().governor().acquire_as(
-                        h,
-                        &hop.quota_scope,
-                        hop.cost_units,
-                        precedence,
+                let admitted = deadline
+                    .bound(crate::hold::HoldWatch::unless_held(
+                        hold_watch.as_mut(),
+                        account.net().governor().acquire_as(
+                            h,
+                            &hop.quota_scope,
+                            hop.cost_units,
+                            precedence,
+                        ),
                     ))
-                    .await??
+                    .await;
+                let admitted = match admitted {
+                    Ok(admitted) => admitted,
+                    Err(timeout) => match hold_gate
+                        .as_ref()
+                        .and_then(|key| account.shared_hold(key).current())
+                    {
+                        Some(held) => Err(held),
+                        None => return Err(timeout),
+                    },
+                };
+                match admitted {
+                    Ok(generation) => generation?,
+                    Err(held) => {
+                        permit = None;
+                        let key = hold_gate.as_ref().expect("a hold comes from the gate");
+                        match absorb_or_refuse(
+                            held,
+                            absorb_short_holds,
+                            policy.max_absorbed_wait.saturating_sub(hold_slept),
+                            deadline,
+                        )
+                        .await
+                        {
+                            Ok(slept) => {
+                                hold_slept += slept;
+                                continue 'outer;
+                            }
+                            Err(held) => {
+                                return Err(local_hold(key, held, &mut prior_attempts, &ledger));
+                            }
+                        }
+                    }
+                }
             } else {
                 None
             };
