@@ -94,12 +94,27 @@ fn read_line(
     // stripping data another client may rely on. RFC 5545 tells a reader to
     // ignore an unknown parameter, not a writer to delete it, and nothing in
     // its name says whether some client still reads it.
-    if !prop.has_only_params(["TZID", "VALUE"]) {
+    if !prop.has_only_params(&["TZID", "VALUE"]) {
         tracing::warn!(
             property = property.name(),
             "CalDAV recurrence line carries a parameter the projection does not keep"
         );
         out.dropped = true;
+    }
+    // A `TZID` or `VALUE` given two different values (`TZID=A;TZID=B`,
+    // `TZID=A,B`) leaves the line with no one meaning: the values are read
+    // under the first, but under the other they may name other occurrences,
+    // so the read is partial, not merely lossy on rewrite. Google marks the
+    // same shape incomplete. A restated identical value has one meaning and
+    // is only not carried whole. For a `RECURRENCE-ID` this makes the key
+    // unreadable, as an unresolvable zone does: an override cannot be filed
+    // under a guessed instant without risking the wrong meeting.
+    if prop.param_conflicts(&["TZID", "VALUE"]) {
+        tracing::warn!(
+            property = property.name(),
+            "CalDAV recurrence line gives TZID or VALUE conflicting values; the read is incomplete"
+        );
+        out.lost = true;
     }
     let line = tzid.as_deref().map(|name| LineZone {
         name,

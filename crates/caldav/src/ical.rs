@@ -521,8 +521,9 @@ pub(crate) enum PatchError {
     /// A recurrence replacement on a resource whose recurrence did not all
     /// project: an RDATE / EXDATE value was dropped (an unresolvable TZID, a
     /// value type the property does not allow, a malformed member), or the
-    /// master carries more than one RRULE where the shared model holds one.
-    /// The replacement would delete what was not read. Also used when a
+    /// master carries more than one RRULE where the shared model holds one, or
+    /// any EXRULE. The replacement would delete or keep what was not read.
+    /// Also used for a start move over kept recurrence values, and when a
     /// rule-only or end-only edit cannot safely express the requested change.
     /// `Unsupported`.
     UnrepresentableRecurrence,
@@ -622,15 +623,14 @@ pub(crate) fn patch_to_ical(
     let rule_edit = patch.rule_edit();
     let end_edit = patch.end_edit();
     let stored_rule = if rule_edit.is_some() || end_edit.is_some() {
-        let mut rules = master
+        let first = master
             .props
             .iter()
             .zip(&master.span.prop_lines)
-            .filter(|(prop, _)| prop.name == "RRULE");
-        let first = rules.next();
+            .find(|(prop, _)| prop.name.eq_ignore_ascii_case("RRULE"));
         // A user editing a repeat rule or cutoff expects existing exceptions
         // to survive. Inspect the stored lines even when projection lost them.
-        if rules.next().is_some() || master.props.iter().any(|prop| prop.name == "EXRULE") {
+        if holds_unmodelled_rule(master) {
             return Err(PatchError::UnrepresentableRecurrence);
         }
         let touches_start = patch.start.is_some() || patch.is_all_day.is_some();
@@ -687,16 +687,17 @@ pub(crate) fn patch_to_ical(
     // (the shared model holds one; RFC 5545 deprecates several and leaves the
     // set they make undefined, but other clients still write them), would be
     // deleted by it. See `recurrence_dates` for why that is refused rather
-    // than written. This guards the body the writer inspected, and both write
+    // than written. An EXRULE is refused too: the splice does not name it, so
+    // a `Set` would silently inherit another client's exclusion rule and a
+    // `Clear` would leave it on a one-off meeting, and deleting it instead
+    // would make it the one unmodelled schedule line a whole-schedule write
+    // drops while a second RRULE is refused. An Outlook user gets the honest
+    // "cannot edit this series here" rather than a schedule they did not set.
+    // This guards the body the writer inspected, and both write
     // paths replace only that body: in place under its validator, and after a
     // MOVE only when the destination still reads byte-identical to it.
     if patch.recurrence_write().is_some()
-        && (master
-            .props
-            .iter()
-            .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
-            .count()
-            > 1
+        && (holds_unmodelled_rule(master)
             || [
                 recurrence_dates::DateProperty::Rdate,
                 recurrence_dates::DateProperty::Exdate,
@@ -942,7 +943,8 @@ pub(crate) fn patch_to_ical(
     // with override VEVENTs refuses a recurrence replacement outright, so
     // such a series cannot be moved through a patch at all). A kept rule
     // `UNTIL` is an inclusive cutoff written for the old start, so a later
-    // start can drop the last meeting. Only a start that lands where it
+    // start can drop the last meeting, and a kept EXRULE is refused for the
+    // same reason as an EXDATE. Only a start that lands where it
     // stood, however spelled, passes this guard. This deliberately refuses some harmless
     // moves too (a weekly series advanced by exactly a week, an RDATE that
     // still adds its own meeting): proving a kept value still does its job
@@ -1374,11 +1376,35 @@ fn canonical_label(time: EventTime) -> EventTime {
     }
 }
 
+/// Whether a VEVENT carries a schedule line the shared model has no room
+/// for: an `RRULE` past the first, or any `EXRULE`. The reader marks such a
+/// read `incomplete`, and every recurrence write refuses it, since no write
+/// here can carry the line and none may silently keep or drop it.
+fn holds_unmodelled_rule(block: &VeventBlock) -> bool {
+    block
+        .props
+        .iter()
+        .filter(|prop| prop.name.eq_ignore_ascii_case("RRULE"))
+        .count()
+        > 1
+        || block
+            .props
+            .iter()
+            .any(|prop| prop.name.eq_ignore_ascii_case("EXRULE"))
+}
+
 /// Whether the body keeps values read on the master's clock that the patch
-/// does not rewrite: any override, or RDATE / EXDATE lines the patch carries
+/// does not rewrite: any override, any `EXRULE` (its `BYHOUR`, `BYDAY` or
+/// `UNTIL` can stop matching the meetings it excluded once the start moves,
+/// and no write here replaces it), or RDATE / EXDATE lines the patch carries
 /// no recurrence replacement for.
 fn keeps_recurrence_values(blocks: &[VeventBlock], patch: &EventPatch) -> bool {
     blocks.iter().any(is_override_block)
+        || blocks
+            .iter()
+            .filter(|block| !is_override_block(block))
+            .flat_map(|block| &block.props)
+            .any(|prop| prop.name.eq_ignore_ascii_case("EXRULE"))
         || (patch.recurrence_write().is_none()
             && blocks
                 .iter()
@@ -2167,6 +2193,47 @@ fn datetime_specificity(prop: &Prop) -> u8 {
     }
 }
 
+/// Every parameter of a line as the tokenizer kept it, in order: its name and
+/// its values, each still in the emitter's escaped spelling (which compares
+/// as the decoded value does). caldata exposes no parameter iterator, so the
+/// list is read back from its own emitter, which writes `NAME=v1,v2;...`,
+/// quotes any value holding `;`, `:` or `,`, and escapes a quote inside one
+/// as `^'`, so a quote only ever opens or closes a value. A name runs to its
+/// first `=` (the tokenizer split it there). `None` when the text does not
+/// have that shape.
+fn param_list(params: &caldata::parser::ContentLineParams) -> Option<Vec<(String, Vec<String>)>> {
+    use caldata::generator::Emitter;
+    let text = params.generate_string();
+    let mut rest = text.as_str();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once('=')?;
+        rest = after;
+        let mut values = Vec::new();
+        loop {
+            let value;
+            if let Some(quoted) = rest.strip_prefix('"') {
+                (value, rest) = quoted.split_once('"')?;
+            } else {
+                let end = rest.find([',', ';']).unwrap_or(rest.len());
+                (value, rest) = rest.split_at(end);
+            }
+            values.push(value.to_owned());
+            match rest.chars().next() {
+                Some(',') => rest = &rest[1..],
+                Some(';') => {
+                    rest = &rest[1..];
+                    break;
+                }
+                None => break,
+                Some(_) => return None,
+            }
+        }
+        out.push((name.to_owned(), values));
+    }
+    Some(out)
+}
+
 #[derive(Debug)]
 struct Props(Vec<Prop>);
 
@@ -2196,24 +2263,48 @@ impl Prop {
         self.params.get_param(name)
     }
 
-    /// Whether the line carries no parameter outside `known` (at most two
-    /// names, upper case, as the tokenizer stores them), each at most once
-    /// and single-valued. caldata exposes no parameter iterator, so the line
-    /// is compared whole against the parameters rebuilt from what `param`
-    /// reads, in either order: anything the comparison misses is something
-    /// `param` alone would silently pass over.
-    fn has_only_params(&self, known: [&str; 2]) -> bool {
-        let present: Vec<(String, Vec<String>)> = known
-            .iter()
-            .filter_map(|name| {
-                self.param(name)
-                    .map(|value| ((*name).to_owned(), vec![value.to_owned()]))
+    /// Whether the line carries no parameter outside `known` (names upper
+    /// case, as the tokenizer stores them), each at most once and
+    /// single-valued.
+    fn has_only_params(&self, known: &[&str]) -> bool {
+        let mut seen = Vec::new();
+        param_list(&self.params).is_some_and(|params| {
+            params.iter().all(|(name, values)| {
+                let fresh = !seen.contains(name);
+                seen.push(name.clone());
+                fresh && values.len() == 1 && known.contains(&name.as_str())
             })
-            .collect();
-        let mut reversed = present.clone();
-        reversed.reverse();
-        self.params == caldata::parser::ContentLineParams::from(present)
-            || self.params == caldata::parser::ContentLineParams::from(reversed)
+        })
+    }
+
+    /// Whether any of `names` is given more than one distinct value on this
+    /// line, by repetition (`TZID=A;TZID=B`) or as a list (`TZID=A,B`): the
+    /// line then has no one reading, and `param` reads only the first. The
+    /// same value restated (`TZID=A;TZID=A`) is not a conflict. A parameter
+    /// list this reader cannot take apart counts as a conflict.
+    fn param_conflicts(&self, names: &[&str]) -> bool {
+        let Some(params) = param_list(&self.params) else {
+            return true;
+        };
+        names.iter().any(|name| {
+            let mut values = params
+                .iter()
+                .filter(|(param, _)| param == name)
+                .flat_map(|(_, values)| values);
+            // `VALUE` is a case-insensitive grammar token; a `TZID` is a
+            // name spelled exactly (a resource-local definition matches by
+            // its exact spelling).
+            let same = |a: &String, b: &String| {
+                if *name == "VALUE" {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            };
+            values
+                .next()
+                .is_some_and(|first| values.any(|value| !same(value, first)))
+        })
     }
 
     /// A parameter carrying free text (CN, TZID) rather than a grammar
@@ -4704,6 +4795,176 @@ mod tests {
         )
         .expect("scalar patch");
         assert!(renamed.contains("EXDATE;TZID=Office:20260603T090000"));
+    }
+
+    /// A stored EXRULE is a schedule line no write here carries: a caller-built
+    /// `Set` would inherit it, a `Clear` would leave it on a one-off meeting,
+    /// and a start move would shift what it excludes. All three are refused;
+    /// a scalar edit and a start landing where it stood keep it verbatim.
+    #[test]
+    fn a_stored_exrule_blocks_whole_schedule_writes_and_start_moves() {
+        let body = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+             EXRULE:FREQ=WEEKLY;BYDAY=MO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+        );
+        let set = EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some("FREQ=WEEKLY".to_string()),
+                ..EventRecurrence::default()
+            })),
+            ..EventPatch::default()
+        };
+        let clear = EventPatch {
+            recurrence: Some(RecurrenceEdit::Clear),
+            ..EventPatch::default()
+        };
+        let moved = EventPatch {
+            start: Some(EventTime::parse("2026-06-02T10:00:00Z", None).unwrap()),
+            ..EventPatch::default()
+        };
+        for patch in [&set, &clear, &moved] {
+            assert_eq!(
+                patch_to_ical(&current, patch),
+                Err(PatchError::UnrepresentableRecurrence),
+                "{patch:?}"
+            );
+        }
+        let same = EventPatch {
+            start: Some(EventTime::parse("2026-06-02T09:00:00Z", None).unwrap()),
+            title: Some(Some("renamed".to_string())),
+            ..EventPatch::default()
+        };
+        assert!(
+            patch_to_ical(&current, &same)
+                .expect("scalar patch")
+                .contains("EXRULE:FREQ=WEEKLY;BYDAY=MO")
+        );
+        // Without the EXRULE the same writes go through.
+        let plain = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &body.replace("EXRULE:FREQ=WEEKLY;BYDAY=MO\r\n", ""),
+        );
+        for patch in [&set, &clear, &moved] {
+            assert!(patch_to_ical(&plain, patch).is_ok(), "{patch:?}");
+        }
+    }
+
+    /// A `TZID` or `VALUE` given two different values leaves a date line with
+    /// no one meaning, so the read is incomplete; the same value restated,
+    /// or an unknown parameter, only blocks a replacement (tested above).
+    #[test]
+    fn a_date_line_with_conflicting_parameters_marks_the_read_incomplete() {
+        let read = |line: &str| {
+            parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                     DTSTART:20260602T090000Z\r\nRRULE:FREQ=DAILY\r\n\
+                     {line}END:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+            .recurrence
+        };
+        for line in [
+            "EXDATE;TZID=Europe/Oslo;TZID=America/New_York:20260603T110000\r\n",
+            "EXDATE;TZID=Europe/Oslo,America/New_York:20260603T110000\r\n",
+            "RDATE;VALUE=DATE-TIME;VALUE=DATE:20260610T090000Z\r\n",
+            "EXDATE;X-NOTE=\"a;b\";TZID=Europe/Oslo;TZID=America/New_York:20260603T110000\r\n",
+        ] {
+            assert!(read(line).incomplete, "{line}");
+        }
+        for line in [
+            "EXDATE;TZID=Europe/Oslo;TZID=Europe/Oslo:20260603T110000\r\n",
+            "EXDATE;VALUE=DATE-TIME,DATE-TIME:20260603T090000Z\r\n",
+            "EXDATE;X-NOTE=\"a,b\";TZID=Europe/Oslo:20260603T110000\r\n",
+            "EXDATE;TZID=Europe/Oslo:20260603T110000\r\n",
+        ] {
+            let recurrence = read(line);
+            assert!(!recurrence.incomplete, "{line}");
+            assert!(!recurrence.exdate.is_empty(), "{line}");
+        }
+    }
+
+    /// An override key whose `VALUE` is restated in another case keeps its
+    /// one meaning and its key; a `TZID` given two zones has none, and the
+    /// resource is not projected rather than filed under a guessed instant.
+    #[test]
+    fn an_override_key_restating_its_parameters_keeps_the_resource() {
+        let keys = |recurrence_id: &str| {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\n\
+                 BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Oslo:20260602T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:u1\r\n{recurrence_id}\r\nDTSTART;TZID=Europe/Oslo:20260603T100000\r\nEND:VEVENT\r\n\
+                 END:VCALENDAR\r\n"
+            );
+            let blocks = parse_vevents(&body).expect("parsed");
+            block_keys(&blocks, &vtimezone::Zones::of(&body)).map(|keys| keys.len())
+        };
+        assert_eq!(
+            keys("RECURRENCE-ID;VALUE=DATE-TIME;VALUE=date-time;TZID=Europe/Oslo:20260603T090000"),
+            Ok(2)
+        );
+        assert_eq!(
+            keys("RECURRENCE-ID;TZID=Europe/Oslo;TZID=Europe/Oslo:20260603T090000"),
+            Ok(2)
+        );
+        assert_eq!(
+            keys("RECURRENCE-ID;TZID=Europe/Oslo;TZID=America/New_York:20260603T090000"),
+            Err(EventProjectionError::UnrepresentableInstance)
+        );
+    }
+
+    /// The parameter list read back from caldata's emitter keeps quoted values
+    /// containing separators whole and counts repeats and list members.
+    #[test]
+    fn param_list_reads_names_and_values_in_order() {
+        let prop = |line: &str| {
+            let line = ContentLineParser::from_slice(line.as_bytes())
+                .next()
+                .expect("one line")
+                .expect("tokenized");
+            Prop {
+                name: line.name,
+                params: line.params,
+                value: line.value,
+            }
+        };
+        let params = |line: &str| param_list(&prop(line).params).expect("read back");
+        let owned = |name: &str, values: &[&str]| {
+            (
+                name.to_owned(),
+                values
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(params("EXDATE:x"), Vec::new());
+        assert_eq!(
+            params("EXDATE;TZID=\"a,b\";X-Y=c,,d;TZID=e:x"),
+            [
+                owned("TZID", &["a,b"]),
+                owned("X-Y", &["c", "", "d"]),
+                owned("TZID", &["e"]),
+            ]
+        );
+        assert_eq!(
+            params("EXDATE;TZID=\"a\",\"b\":x"),
+            [owned("TZID", &["a", "b"])]
+        );
+        assert!(prop("EXDATE;TZID=a;VALUE=DATE-TIME:x").has_only_params(&["TZID", "VALUE"]));
+        assert!(!prop("EXDATE;TZID=a;TZID=a:x").has_only_params(&["TZID", "VALUE"]));
+        assert!(!prop("EXDATE;TZID=a;TZID=a:x").param_conflicts(&["TZID"]));
+        assert!(prop("EXDATE;TZID=a,b:x").param_conflicts(&["TZID"]));
     }
 
     /// A rule line the shared model has no room for (a second RRULE, an

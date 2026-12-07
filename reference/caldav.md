@@ -633,16 +633,29 @@ its scope and action.
   does not allow, a malformed or empty member, the second pass of a fall-back
   hour, a period whose ends are unordered - is dropped with a warning and marks
   the recurrence `incomplete`, never guessed: read as floating it would name a
-  different occurrence. Two keys naming one instant mark it `incomplete` too.
+  different occurrence. Two keys naming one instant mark it `incomplete` too,
+  and so does a date line whose `TZID` or `VALUE` is given two different
+  values (`TZID=A;TZID=B`, `TZID=A,B`): its values are read under the first,
+  but the line has no one meaning, as Google rules. The same value restated
+  is not a conflict (`VALUE` compared case-insensitively, `TZID` exactly). On a `RECURRENCE-ID` such a conflict makes the key
+  unreadable, which fails the resource as any unconvertible override key does.
+  caldata exposes no parameter iterator, so the parameter list is read back
+  from its own emitter (`param_list`).
   Because a recurrence replacement is built from the
   projection, a patch carrying `recurrence` over a target whose dates did not
   all read, whose date lines carry any parameter but one single-valued `TZID`
   and one single-valued `VALUE` (an `X-` parameter, a repeated `TZID`: the
   values still read, but the rewrite would strip it, and RFC 5545 tells a
   reader to ignore an unknown parameter, not a writer to delete it), or whose
-  VEVENT carries more than one `RRULE` (the projection keeps the first), is
+  VEVENT carries more than one `RRULE` (the projection keeps the first) or
+  any `EXRULE` (`holds_unmodelled_rule`), is
   refused as `UnrepresentableRecurrence` (`Unsupported`): a user who only
-  changed the repeat rule must not see a cancelled meeting come back. The
+  changed the repeat rule must not see a cancelled meeting come back. An
+  `EXRULE` is not among the lines the splice replaces, so a `Set` would
+  silently inherit another client's exclusion rule and a `Clear` would leave
+  it on a one-off meeting; deleting it instead would make it the one
+  unmodelled schedule line a whole-schedule write drops while a second
+  `RRULE` is refused, so both are refused alike. The
   check is against the body the writer fetched, and both write paths replace
   only that body: in place under its validator, and after a cross-calendar
   MOVE only when the destination reads back byte-identical to it.
@@ -665,7 +678,9 @@ its scope and action.
   the overrides and a rule `UNTIL` are values written for the master's
   `DTSTART`, so a start or all-day edit that moves it at all - to another
   clock or mode, or to another time on the same clock - is refused as
-  `UnrepresentableRecurrence` while the resource keeps an override, or keeps
+  `UnrepresentableRecurrence` while the resource keeps an override or an
+  `EXRULE` (its `BYHOUR`, `BYDAY` or `UNTIL` can stop matching the meetings it
+  excluded once the start moves; refused even where it still would), or keeps
   RDATE / EXDATE lines or an `RRULE` with `UNTIL` the patch does not replace
   (`master_unmoved`, `keeps_recurrence_values`, `keeps_rule_until`). A
   `09:00Z` exclusion names 11:00 once the series is on Oslo time, and names no
@@ -739,7 +754,8 @@ its scope and action.
   occurrences back).
   Whole-schedule edits use `EventPatch::recurrence_write`
   (`reference/types.md`). `RecurrenceEdit::Clear` removes the projected
-  recurrence lines, subject to the override and dropped-date refusals.
+  recurrence lines, subject to the override, dropped-date and
+  unmodelled-rule refusals.
   A `RecurrenceEdit::Set` with no rule and no dates is treated as a no-op
   before checking whether a relocation needs a content write.
 
