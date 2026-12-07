@@ -229,12 +229,15 @@ impl Writer {
 /// front of it failed.
 ///
 /// Attach and scoped recovery read `SchemaIncompatible` from that read as a
-/// verdict about the cursor ROW and clear the account on it. A ledger the
-/// writer could not decode, or a purge it could not settle, says nothing
-/// about the row, so it must not reach them in that shape.
+/// verdict about the cursor ROW and clear the account on it, and attach's
+/// ledger bootstrap discards the ledger on `LedgerUnreadable`. A ledger the
+/// writer could not decode, or a purge it could not settle, met here in the
+/// middle of an attachment authorizes neither, so it reaches them as a plain
+/// store failure. Only the bootstrap read, before any writer state exists,
+/// may discard a ledger.
 fn purge_read_error(error: Error) -> Error {
     match error {
-        Error::SchemaIncompatible => Error::CheckpointStore(
+        Error::SchemaIncompatible | Error::LedgerUnreadable(_) => Error::CheckpointStore(
             "the debt ledger is unreadable, so whether this scope owes a deletion purge is unknown"
                 .into(),
         ),

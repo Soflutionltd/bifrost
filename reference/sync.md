@@ -2259,9 +2259,10 @@ the numbered queues, checkpoints and walks intact.
   dequeued while the ledger cannot be loaded revokes permits, attempts both
   deletes, and latches each lane whose delete failed into the ledger at its
   first successful load. While the ledger cannot be loaded, both resume reads
-  fail closed, and the change read never answers `SchemaIncompatible` for an
-  unreadable ledger, since attach and scoped recovery read that as a verdict
-  on the cursor row.
+  fail closed, and the change read never answers `SchemaIncompatible` or
+  `LedgerUnreadable` for an unreadable ledger: attach and scoped recovery read
+  the first as a verdict on the cursor row, and only attach's bootstrap read
+  may act on the second.
   When the writer's queue drains at detach, it writes its current ledger once
   more if any purge mark is still owed (loading it first and adopting the
   latch if it never loaded), inside the writer task the exit witness covers,
@@ -5975,8 +5976,21 @@ discovered scope before establishing any. An unreadable envelope or failed
 outer validation clears every checkpoint row of that account with the existing
 ledger, including undiscovered scopes, then establishes every scope fresh.
 Corruption and downgrade conservatively take the same path because this signal
-cannot prove the provenance of retained ids. A failed ledger load or clear fails
-attach and closes the opened account; ordinary store errors propagate.
+cannot prove the provenance of retained ids. A per-scope reset is refused for
+the same reason: an unreadable row carries no evidence of its blast radius, and
+with no compatibility owed across builds a full re-sync is an accepted cost.
+
+Before the cursor pre-read, attach loads the ledger. A row the store read but
+cannot decode (`Error::LedgerUnreadable`: `TooOld`, `TooNew` or `Corrupt`) is
+discarded: attach clears every checkpoint row of the account with an EMPTY
+ledger and the account syncs from empty checkpoints. Refusing it failed every
+attach of the account forever. Open debt, operator waivers and blocks,
+discharge audits and retry budgets are lost (logged at error level); a saved
+receipt handed to `attach_resuming` can bring an old observation back as fresh
+debt without the operator decision that may have closed it; the consumer's
+existing projection is not reconciled. A downgrade takes the same path. Any
+other ledger load error, or a failed clear, fails attach and closes the opened
+account; ordinary store errors propagate.
 `run_establish` also translates an unreadable row into a typed
 `AccountError` with `Engine(SchemaIncompatible)`. Live per-scope recovery routes
 that classification to the account clear immediately, instead of retrying the
@@ -6073,12 +6087,19 @@ ledger half was not, so a persistent backend could store only one of the two
 things the atomicity contract is about. `encode_ledger` / `decode_ledger` in
 `cursor/ledger_envelope.rs` close that, and are maintained together with the
 cursor envelope: same header shape, same little-endian length-prefixed
-primitives, same `Error::SchemaIncompatible` for a version outside
-`[MIN_MIGRATABLE_LEDGER, LEDGER_ENVELOPE_VERSION]` in either direction, same
+primitives, a readable window
+`[MIN_MIGRATABLE_LEDGER, LEDGER_ENVELOPE_VERSION]`, same
 rule that a panic belongs to encode and never to decode. `decode_ledger` is
 likewise the single migration boundary: a version inside the window is migrated
 through `migrate_ledger`, not merely accepted, so what comes out is
-current-shaped ledger state.
+current-shaped ledger state. Every refusal of the public `decode_ledger` is
+`Error::LedgerUnreadable(LedgerFault)`: `TooOld` / `TooNew` outside the window,
+`Corrupt` for framing, tags and validation, including a walk generation past
+the issuable range (half of `u64`), which would otherwise panic the first walk
+after the proof order is restored. A store returns it from `get_ledger` only for
+a row it read completely; attach discards on it (see the attach preflight
+above). An acknowledgement token's nested reports decode through the codec's
+own split, so a token never answers `LedgerUnreadable`.
 
 The discharge audit table and the lineage budget table are appended to the
 PAYLOAD rather than widening the header, so the header keeps one shape. The
@@ -6087,9 +6108,8 @@ the repository owner ruled that no consumer had persisted a ledger when it
 landed, so it raised
 `MIN_MIGRATABLE_LEDGER` to itself instead of synthesizing budgets from the old
 per-entry counters, which for a split lineage disagreed with each other. An
-older row therefore decodes to `Error::SchemaIncompatible`, the classification
-that authorizes clearing the row and re-establishing rather than reading as a
-store failure.
+older row therefore decodes to `LedgerUnreadable(TooOld)`, which attach answers
+by discarding the row rather than reading it as a store failure.
 
 A new tag in a vocabulary the error digest encodes is a version bump too,
 because an older decoder would refuse it: the version that added the
@@ -6500,7 +6520,10 @@ addressing. Other accounts remain untouched. A reset proves no coverage: old
 repair target ids, operator decisions, retry history and audits survive. Later
 coverage discharges debt only when generation and domain comparison allow it;
 an incomparable re-walk can leave debt open and completion blocked. An unreadable
-ledger, including nested barrier checkpoints, fails rather than becoming empty.
+ledger, including nested barrier checkpoints, fails every reader rather than
+becoming empty; the one exception is attach's bootstrap read, which clears the
+account with an empty ledger over it, so the implementation must replace the
+stored ledger without decoding it.
 A scope restart retires the change lane so the next establishment starts
 fresh. Provider deletion retires both lanes. A backfill discard retires
 the backfill lane, including any completion row. Ordinary restart and disable

@@ -97,6 +97,14 @@ pub enum Error {
     /// `EngineDirective::SchemaIncompatible`.
     #[error("checkpoint envelope schema is incompatible")]
     SchemaIncompatible,
+    /// The account's debt ledger row was read in full and its bytes do not
+    /// decode: [`crate::cursor::decode_ledger`] returns this, and only this,
+    /// for every row it refuses. A store returns it from `get_ledger` only
+    /// when it obtained the complete row; a failed retrieval, decryption or
+    /// backend read is a store error, never this, because attach answers this
+    /// one by discarding the row (see `SyncEngine::attach`).
+    #[error("debt ledger row is unreadable: {0}")]
+    LedgerUnreadable(LedgerFault),
     /// Engine is shutting down; no new work accepted.
     #[error("engine is shutting down")]
     ShuttingDown,
@@ -262,6 +270,24 @@ pub enum AckRejection {
     /// current lineage's own publications advance the cursor.
     #[error("publication of a retired scope lineage")]
     RetiredLineage,
+}
+
+/// Why a debt ledger row did not decode. Every variant is answered the same
+/// way at attach (the row is discarded with the account's checkpoints); the
+/// split keeps a downgrade, which discards a newer build's ledger, nameable
+/// apart from corruption in logs and in a consumer's own handling.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LedgerFault {
+    /// Written by an envelope version older than this build reads.
+    #[error("written by ledger envelope version {found}, older than this build reads")]
+    TooOld { found: u32 },
+    /// Written by a newer build: a downgrade.
+    #[error("written by ledger envelope version {found}, newer than this build reads")]
+    TooNew { found: u32 },
+    /// Framing, a tag, or a validation rule failed.
+    #[error("corrupt: {0}")]
+    Corrupt(String),
 }
 
 /// Why a stored acknowledgement token did not open.

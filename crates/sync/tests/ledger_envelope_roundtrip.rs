@@ -667,23 +667,25 @@ fn a_barrier_resume_checkpoint_nests_a_cursor_envelope() {
     assert_eq!(barrier.policy, BarrierPolicy::Undecided);
 }
 
-/// An unreadable durable row must be classified as a SCHEMA problem, in both
-/// directions, because that is the only classification a consumer's healing
-/// path keys on. Corrupt framing must not acquire the same authority: clearing
-/// a ledger is not the right answer to a flipped bit.
+/// Every unreadable durable row is `LedgerUnreadable`, the one class attach
+/// discards on, with a reason that keeps a downgrade nameable apart from
+/// corruption.
 #[test]
-fn an_out_of_window_version_is_schema_incompatible_and_corruption_is_not() {
+fn an_unreadable_row_is_ledger_unreadable_with_its_reason() {
+    use bifrost_sync::{LedgerFault, error::Error};
     let encoded = encode_ledger(&exhaustive_ledger());
 
     for version in [0u32, LEDGER_ENVELOPE_VERSION + 1, u32::MAX] {
         let mut bytes = encoded.clone();
         bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        let expected = if version > LEDGER_ENVELOPE_VERSION {
+            LedgerFault::TooNew { found: version }
+        } else {
+            LedgerFault::TooOld { found: version }
+        };
         assert!(
-            matches!(
-                decode_ledger(&bytes),
-                Err(bifrost_sync::error::Error::SchemaIncompatible)
-            ),
-            "version {version} must be schema-incompatible"
+            matches!(decode_ledger(&bytes), Err(Error::LedgerUnreadable(fault)) if fault == expected),
+            "version {version}"
         );
     }
 
@@ -692,9 +694,9 @@ fn an_out_of_window_version_is_schema_incompatible_and_corruption_is_not() {
     assert!(
         matches!(
             decode_ledger(&corrupt),
-            Err(bifrost_sync::error::Error::Other(_))
+            Err(Error::LedgerUnreadable(LedgerFault::Corrupt(_)))
         ),
-        "bad magic is corruption, not a schema signal"
+        "bad magic is corruption"
     );
 
     let truncated = &encoded[..encoded.len() - 1];

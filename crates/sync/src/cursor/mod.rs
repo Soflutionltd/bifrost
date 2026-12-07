@@ -47,6 +47,7 @@ pub use ledger::{
     PurgeLane, RepairBinding, RepairCandidate, ReplacementProgress, ReplacementRefusal,
     UnixSeconds, discharge_fingerprint,
 };
+pub(crate) use ledger_envelope::decode_ledger_strict;
 pub use ledger_envelope::{
     LEDGER_ENVELOPE_VERSION, MIN_MIGRATABLE_LEDGER, decode_ledger, encode_ledger,
 };

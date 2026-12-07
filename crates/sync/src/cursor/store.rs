@@ -288,6 +288,10 @@ pub trait CheckpointStore: Send + Sync {
     /// ledger is written, or nothing changed. Rows of other accounts are
     /// untouched. The ledger passed in is the account's existing ledger with
     /// retired debt folded in, never an empty one: a reset proves no coverage.
+    /// The one exception is attach meeting [`Error::LedgerUnreadable`]: there
+    /// is no existing ledger to keep, so it writes an empty one over the
+    /// unreadable row. The implementation must therefore replace the stored
+    /// ledger without decoding it first.
     ///
     /// What an implementation needs: one transaction spanning the account's
     /// change cursors, its backfill rows and its ledger, plus a way to address
@@ -351,6 +355,13 @@ pub trait CheckpointStore: Send + Sync {
     /// serve that: it returns one selected row, so even with per-partition
     /// coverage stored correctly, nothing could list what a scope still owes
     /// across all its partitions.
+    ///
+    /// A row the store read completely but whose bytes
+    /// [`crate::cursor::decode_ledger`] refuses is returned as that decoder's
+    /// [`Error::LedgerUnreadable`], unchanged; attach answers it by discarding
+    /// the row with every checkpoint of the account. Return it for nothing
+    /// else: a failed retrieval, a decryption failure or a partial read is a
+    /// store error, which leaves the row in place and fails the attach.
     fn get_ledger<'a>(
         &'a self,
         account: &'a AccountId,

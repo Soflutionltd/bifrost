@@ -56,7 +56,7 @@ pub use consumer::{
 // engine boundary newtype) via `RecoveryPlan::Terminal`.
 pub use error::{
     AckOutcome, AckRejection, AckTokenFault, AdmissionFailure, CompletionRefusal, Error,
-    EstablishFailure, PushAskStall, Warning,
+    EstablishFailure, LedgerFault, PushAskStall, Warning,
 };
 
 // Throttle bucket so consumers / instrumentation can observe engine

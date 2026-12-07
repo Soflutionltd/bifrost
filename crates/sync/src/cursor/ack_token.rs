@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     AckToken, CoverageClaim, DebtLedger, PublicationNumber, PublicationReceipt, UndeliveredMark,
-    WalkGeneration, decode_envelope, decode_ledger, encode_envelope, encode_ledger,
+    WalkGeneration, decode_envelope, decode_ledger_strict, encode_envelope, encode_ledger,
 };
 use crate::{AckTokenFault, Error};
 
@@ -305,7 +305,9 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
     let count = reader.u32()?;
     let mut reports = Vec::new();
     for _ in 0..count {
-        reports.push(decode_ledger(reader.blob()?)?);
+        // The codec's own split: a nested report is token evidence, not a
+        // store row, so it never answers `LedgerUnreadable`.
+        reports.push(decode_ledger_strict(reader.blob()?)?);
     }
     let lineage = if version >= V4 {
         match reader.byte()? {

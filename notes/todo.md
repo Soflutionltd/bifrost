@@ -363,6 +363,27 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
+- **An account reset carries no consumer rebaseline requirement.** Both
+  account-wide clears at attach (an unreadable cursor row, and since
+  LEDGERWEDGE an unreadable ledger row) delete every snapshot baseline and
+  saved-receipt root, so an object deleted on the server while the consumer
+  still holds it is never reported: a fresh snapshot has no reason to emit
+  the deletion. A successful attach does not certify the consumer's
+  projection was rebuilt. Needs a durable "rebaseline owed" signal that
+  survives a lost reply or a failed attach after the clear committed, and
+  covers scopes no longer discovered. (LEDGERWEDGE spar.)
+
+- **Receipt replay after a ledger discard can reopen operator decisions.**
+  After attach discards an unreadable ledger, a saved change receipt handed to
+  `attach_resuming` (or a later `SyncEngine::ack`) for a lineage-free scope
+  imports its old observation as fresh unresolved debt, without the waiver or
+  block an operator may have recorded on it. Documented at the attach heal and
+  in `reference/sync.md`, not pinned by a test. Related: the receipt import's
+  walk-generation floor raise (`raise_generation_floor`) has no overflow guard
+  like the decoder's `GENERATION_CEILING`, so a receipt carrying a generation
+  near `u64::MAX` can panic the next walk; it should be refused before it
+  merges. (LEDGERWEDGE spar.)
+
 - **IMAP mail opens are not ranked ahead of walks.** Net admission now ranks
   requests by `WorkClass` (Interactive ahead of live and backfill, a reserved
   unit at each limit), but IMAP mail never goes through net: the session pool

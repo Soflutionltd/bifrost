@@ -258,6 +258,133 @@ async fn a_deferred_inventory_that_raises_schema_incompatible_is_established_aft
     engine.detach(&id).await.expect("detach");
 }
 
+/// Seed one readable scope's cursor and completion marker, plus a ledger row
+/// served as `bytes` through the real decoder.
+async fn seed_with_ledger_row(
+    store: &PoisonedStore,
+    account_id: &AccountId,
+    scope: &CursorScope,
+    bytes: Vec<u8>,
+) {
+    let fence = store
+        .claim_attachment(account_id)
+        .await
+        .expect("seed ownership");
+    store
+        .put_change_cursor(account_id, fence, cursor_for(scope, b"old"))
+        .await
+        .expect("seed cursor");
+    store
+        .put_backfill(
+            account_id,
+            fence,
+            BackfillCheckpoint {
+                scope: scope.clone(),
+                partition: bifrost_sync::backfill::partitioner::completion_partition(),
+                progress_marker: None,
+                progress: Default::default(),
+                envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+            },
+        )
+        .await
+        .expect("seed marker");
+    *store.ledger_row.lock().expect("ledger row") = Some(bytes);
+}
+
+/// A ledger row the store read but cannot decode - written by a newer build,
+/// or corrupt - is discarded at attach with every checkpoint of the account,
+/// and the account syncs from scratch, instead of failing every attach
+/// forever.
+///
+/// Ablation: let attach propagate `restore_proof_order`'s error (attach fails).
+#[tokio::test]
+async fn an_unreadable_ledger_row_is_discarded_and_the_account_resyncs() {
+    let mut newer = bifrost_sync::cursor::encode_ledger(&DebtLedger::default());
+    newer[4..8].copy_from_slice(&(bifrost_sync::cursor::LEDGER_ENVELOPE_VERSION + 1).to_le_bytes());
+    let mut corrupt = bifrost_sync::cursor::encode_ledger(&DebtLedger::default());
+    corrupt[0] ^= 0xFF;
+    for (label, row) in [("newer", newer), ("corrupt", corrupt)] {
+        let account_id = AccountId(format!("ledger-heal-{label}"));
+        let scope = CursorScope::Type(bifrost_types::ObjectType::Mailbox);
+        let store = Arc::new(PoisonedStore::default());
+        seed_with_ledger_row(&store, &account_id, &scope, row).await;
+        let established = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+            .build()
+            .expect("engine");
+        let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(
+            vec![scope.clone()],
+            Arc::clone(&established),
+            Arc::clone(&closed),
+        ));
+
+        engine
+            .attach(account_id.clone(), factory)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: an unreadable ledger fails attach: {error}"));
+
+        assert_eq!(store.clears.load(Ordering::SeqCst), 1, "{label}");
+        assert!(
+            store
+                .get_ledger(&account_id)
+                .await
+                .expect("the replacement ledger reads")
+                .is_empty(),
+            "{label}: the row is replaced by an empty ledger"
+        );
+        assert!(
+            store
+                .get_backfill(&account_id, &scope)
+                .await
+                .expect("read")
+                .is_none(),
+            "{label}: the completion marker goes with the ledger"
+        );
+        assert_eq!(
+            *established.lock().expect("established"),
+            vec![scope.clone()],
+            "{label}: the scope establishes fresh rather than resuming"
+        );
+        engine.detach(&account_id).await.expect("detach");
+    }
+}
+
+/// A ledger read that fails in the backend is not a verdict on the row: the
+/// attach fails and nothing is cleared.
+#[tokio::test]
+async fn a_failed_ledger_read_fails_the_attach_and_clears_nothing() {
+    let account_id = AccountId("ledger-read-fails".into());
+    let scope = CursorScope::Type(bifrost_types::ObjectType::Mailbox);
+    let store = Arc::new(PoisonedStore::default());
+    seed_with_ledger_row(
+        &store,
+        &account_id,
+        &scope,
+        bifrost_sync::cursor::encode_ledger(&DebtLedger::default()),
+    )
+    .await;
+    store.ledger_read_fails.store(true, Ordering::SeqCst);
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("engine");
+    let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::new(
+        vec![scope.clone()],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+    ));
+
+    assert!(engine.attach(account_id.clone(), factory).await.is_err());
+    assert_eq!(store.clears.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .get_change_cursor(&account_id, &scope)
+            .await
+            .expect("read")
+            .is_some()
+    );
+}
+
 // Mint test proof orders through the same owner as production walks.
 fn walk_generation(value: u64) -> bifrost_sync::cursor::WalkGeneration {
     let coverage = bifrost_sync::cursor::PendingCoverage::new();

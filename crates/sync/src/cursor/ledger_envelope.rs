@@ -12,8 +12,7 @@
 //!
 //! This module is the missing half. It is maintained TOGETHER with
 //! `envelope.rs` and copies its conventions on purpose: same header shape, same
-//! little-endian length-prefixed primitives, same `Error::SchemaIncompatible`
-//! classification for a version outside the readable window, and the same rule
+//! little-endian length-prefixed primitives, a version window, and the same rule
 //! about where a panic is allowed (encode only, never decode).
 //!
 //! # Wire format
@@ -117,7 +116,7 @@ use super::ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
     ErrorDigest, LedgerEntry, LineageBudget, Observation, OperatorId, ProofStatus, UnixSeconds,
 };
-use crate::error::Error;
+use crate::error::{Error, LedgerFault};
 use bifrost_types::wire::ledger::{
     decode_diagnostics, decode_domain, decode_error_kind, decode_error_scope, decode_operation,
     decode_protocol, decode_provider, decode_repair_target, encode_diagnostics, encode_domain,
@@ -155,11 +154,10 @@ const _: () = assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VO
 /// Lowest ledger envelope version still readable by this engine.
 ///
 /// A durable row outside `[MIN_MIGRATABLE_LEDGER, LEDGER_ENVELOPE_VERSION]`
-/// decodes to `Error::SchemaIncompatible`, matching the cursor envelope: both
-/// out-of-range directions describe the same situation, a durable row this
-/// revision cannot read, and that is the only classification a consumer's
-/// healing path can key on. An `Error::Other` would instead read as a store
-/// failure and leave the unreadable row in place for every subsequent load.
+/// decodes to `Error::LedgerUnreadable` (`TooOld` / `TooNew`), as corrupt
+/// bytes do. Attach discards such a row together with every checkpoint of the
+/// account; any other error from `get_ledger` reads as a store failure and
+/// leaves the row in place.
 pub const MIN_MIGRATABLE_LEDGER: u32 = 3;
 
 const MAGIC: u8 = 0xB6;
@@ -355,7 +353,53 @@ fn encode_ledger_layout(
     out
 }
 
-/// Decode a whole `DebtLedger`.
+/// Decode a whole `DebtLedger` read from a store row.
+///
+/// Every refusal is `Error::LedgerUnreadable`: out-of-window versions as
+/// [`LedgerFault::TooOld`] / [`LedgerFault::TooNew`], everything else
+/// (bad magic, truncation, an unknown tag, a failed validation rule) as
+/// [`LedgerFault::Corrupt`]. A store's `get_ledger` passes that through
+/// unchanged, and attach answers it by discarding the row together with the
+/// account's checkpoints: there is no compatibility to preserve, and the
+/// alternative is an account that never attaches again.
+///
+/// A version inside the window is MIGRATED and the result VALIDATED, never
+/// healed: see [`decode_ledger_strict`].
+pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
+    decode_ledger_strict(bytes).map_err(|error| {
+        let fault = match error {
+            Error::SchemaIncompatible => {
+                let found = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                if found > LEDGER_ENVELOPE_VERSION {
+                    LedgerFault::TooNew { found }
+                } else if found < MIN_MIGRATABLE_LEDGER {
+                    LedgerFault::TooOld { found }
+                } else {
+                    // The outer version is readable; a nested cursor
+                    // envelope (a barrier's resume position) is not.
+                    LedgerFault::Corrupt("nested cursor envelope schema is unreadable".into())
+                }
+            }
+            other => LedgerFault::Corrupt(other.to_string()),
+        };
+        Error::LedgerUnreadable(fault)
+    })
+}
+
+/// Highest walk generation a decoded ledger may hold. Restoring the proof
+/// order seeds the allocator one past the ledger's latest generation and
+/// every walk increments it, so a value near `u64::MAX` (which no honest
+/// writer reaches) would panic the first walk; it is refused as corrupt
+/// instead. A ledger already at the ceiling (itself only reachable through
+/// corruption) can still persist one more generation and be refused on the
+/// next load; that costs one more discard and full re-sync, losing whatever
+/// that ledger recorded meanwhile (an operator decision included), but never
+/// a panic or a wedge, so the bound is not carried into issuance.
+const GENERATION_CEILING: u64 = u64::MAX / 2;
+
+/// Decode with the codec's own split, for ledgers that are not store rows
+/// (an acknowledgement token's nested reports keep their token-domain
+/// classification).
 ///
 /// Errors:
 /// - `Error::Other` for malformed bytes (bad magic, truncation, an unknown
@@ -373,7 +417,7 @@ fn encode_ledger_layout(
 /// `Error::Other`: repairing
 /// it would mean choosing which half of a contradiction to believe, and a
 /// guessed retry budget is exactly the silent reset budgets exist to stop.
-pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
+pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
     if bytes.len() < HEADER_LEN {
         return Err(Error::Other("ledger envelope: truncated header".into()));
     }
@@ -574,6 +618,11 @@ pub fn decode_ledger(bytes: &[u8]) -> Result<DebtLedger, Error> {
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
+    if u64::from_le_bytes(ledger.latest_generation().to_le_bytes()) > GENERATION_CEILING {
+        return Err(Error::Other(
+            "ledger envelope: walk generation past the issuable range".into(),
+        ));
+    }
     Ok(ledger)
 }
 
@@ -1102,7 +1151,9 @@ mod tests {
     use bifrost_types::wire::ledger::decode_resource;
     use bifrost_types::{AccountErrorKind, CursorScope};
 
-    use super::{LEDGER_ENVELOPE_VERSION, decode_ledger, encode_ledger};
+    // The codec's own split; the public store-row classification is pinned
+    // by `a_store_row_refusal_is_ledger_unreadable_with_its_reason`.
+    use super::{LEDGER_ENVELOPE_VERSION, decode_ledger_strict as decode_ledger, encode_ledger};
     use crate::cursor::ledger::{DebtLedger, DischargeAudit, DischargeEvidence, ErrorDigest};
     use crate::error::Error;
 
@@ -1434,10 +1485,9 @@ mod tests {
         ));
     }
 
-    /// Malformed framing is `Error::Other`, NOT `SchemaIncompatible`. The two
-    /// mean different things to a consumer: schema-incompatible authorizes
-    /// clearing the row and re-establishing, and corrupt bytes must not quietly
-    /// acquire that authority.
+    /// Inside the codec, malformed framing is `Error::Other`, not
+    /// `SchemaIncompatible`, so the public wrapper can tell a downgrade from
+    /// corruption. (Both discard a store row at attach.)
     #[test]
     fn corrupt_framing_is_not_a_schema_signal() {
         let mut bytes = encode_ledger(&DebtLedger::new());
@@ -1449,6 +1499,65 @@ mod tests {
         assert!(matches!(decode_ledger(&reserved), Err(Error::Other(_))));
 
         assert!(matches!(decode_ledger(&[]), Err(Error::Other(_))));
+    }
+
+    /// A store row's every refusal is `LedgerUnreadable`, the one class
+    /// attach discards on, with the reason that tells a downgrade apart.
+    #[test]
+    fn a_store_row_refusal_is_ledger_unreadable_with_its_reason() {
+        use crate::error::LedgerFault;
+        let encoded = encode_ledger(&DebtLedger::new());
+        let at = |version: u32| {
+            let mut bytes = encoded.clone();
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            super::decode_ledger(&bytes)
+        };
+        assert!(matches!(
+            at(LEDGER_ENVELOPE_VERSION + 1),
+            Err(Error::LedgerUnreadable(LedgerFault::TooNew { found })) if found == LEDGER_ENVELOPE_VERSION + 1
+        ));
+        assert!(matches!(
+            at(0),
+            Err(Error::LedgerUnreadable(LedgerFault::TooOld { found: 0 }))
+        ));
+        let mut corrupt = encoded.clone();
+        corrupt[0] ^= 0xFF;
+        assert!(matches!(
+            super::decode_ledger(&corrupt),
+            Err(Error::LedgerUnreadable(LedgerFault::Corrupt(_)))
+        ));
+        assert!(matches!(
+            super::decode_ledger(&[]),
+            Err(Error::LedgerUnreadable(LedgerFault::Corrupt(_)))
+        ));
+    }
+
+    /// A proof order no further walk could be issued from would panic the
+    /// first walk after attach; the decoder refuses it, so attach discards it.
+    #[test]
+    fn a_walk_generation_past_the_issuable_range_is_refused() {
+        use crate::cursor::WalkGeneration;
+        let at = |generation: u64| {
+            DebtLedger::from_parts(
+                BTreeMap::new(),
+                BTreeMap::new(),
+                vec![(
+                    WalkGeneration::for_test(generation),
+                    bifrost_types::CoverageDomain::full(CursorScope::Account),
+                )],
+                Vec::new(),
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        assert!(decode_ledger(&encode_ledger(&at(super::GENERATION_CEILING))).is_ok());
+        for generation in [super::GENERATION_CEILING + 1, u64::MAX - 1, u64::MAX] {
+            assert!(
+                matches!(decode_ledger(&encode_ledger(&at(generation))), Err(Error::Other(message)) if message.contains("issuable")),
+                "generation {generation} must be refused"
+            );
+        }
     }
 
     /// A truncated payload must be refused rather than silently yielding a

@@ -242,7 +242,11 @@ impl CheckpointStore for FlakyLedgerStore {
             .ledger_incompatible
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Box::pin(async { Err(Error::SchemaIncompatible) });
+            return Box::pin(async {
+                Err(Error::LedgerUnreadable(crate::error::LedgerFault::TooNew {
+                    found: u32::MAX,
+                }))
+            });
         }
         self.inner.get_ledger(account)
     }

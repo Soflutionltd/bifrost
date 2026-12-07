@@ -319,8 +319,54 @@ impl SyncEngine {
         // a retry; a failed attach's cleanup writes only under this fence.
         let fenced =
             Arc::new(writer::FencedStore::claim(Arc::clone(&self.checkpoints), &account_id).await?);
-        let pending_coverage =
-            Arc::new(writer::restore_proof_order(&account_id, self.checkpoints.as_ref()).await?);
+        // A ledger row the store read but cannot decode (`LedgerUnreadable`:
+        // corrupt, older than this build reads, or written by a newer build)
+        // is discarded, not refused: refusing failed every attach of the
+        // account forever, and an enterprise user whose mailbox stops syncing
+        // over bookkeeping they never see expects it to resync instead. The
+        // discard is the account-wide clear with an EMPTY ledger: rows kept
+        // without their ledger would resume past debt nobody remembers, keep
+        // completion markers that suppress the re-walk, and keep rows a
+        // forgotten purge mark condemned, so sync restarts from empty
+        // checkpoints. What is lost: open debt (items outside a re-walk's reach
+        // stay missing), operator waivers and blocks, discharge audits and
+        // retry budgets. A saved receipt handed to `attach_resuming` can bring
+        // an old observation back as fresh debt, without the operator
+        // decision that may have closed it. Nothing here reconciles the
+        // consumer's existing projection. A downgrade takes the same path; no
+        // compatibility is owed across builds. Any other ledger read error is
+        // the store's and fails the attach with nothing touched.
+        let pending_coverage = match writer::restore_proof_order(
+            &account_id,
+            self.checkpoints.as_ref(),
+        )
+        .await
+        {
+            Err(Error::LedgerUnreadable(fault)) => {
+                tracing::warn!(
+                    target: "bifrost.sync.attach",
+                    account = ?account_id,
+                    fault = %fault,
+                    "the debt ledger is unreadable; discarding it with every checkpoint of the account"
+                );
+                // An error here is an unconfirmed outcome (the clear may have
+                // landed with its reply lost); the next attach reads whichever
+                // state committed.
+                fenced
+                    .clear_account_checkpoints(&account_id, crate::cursor::DebtLedger::default())
+                    .await?;
+                tracing::error!(
+                    target: "bifrost.sync.attach",
+                    account = ?account_id,
+                    fault = %fault,
+                    "discarded an unreadable debt ledger: open debt, operator decisions, audits \
+                     and retry budgets are lost, and the account syncs from empty checkpoints"
+                );
+                writer::restore_proof_order(&account_id, self.checkpoints.as_ref()).await?
+            }
+            other => other?,
+        };
+        let pending_coverage = Arc::new(pending_coverage);
 
         // Wire boundary + priority watches.
         let (boundary, boundary_view) = Boundary::new();
@@ -379,6 +425,10 @@ impl SyncEngine {
         // downgrade take the same path, conservatively: those signals cannot be
         // told apart from an encoding change. A failed clear fails the attach -
         // establishing fresh over surviving markers would recreate the defect.
+        // A per-scope reset was considered and refused: it needs independent
+        // evidence of the blast radius (a persisted format or identity epoch)
+        // that an unreadable row does not carry, and with no compatibility
+        // owed across builds a full re-sync is an accepted cost.
         //
         // A scope whose change lane owes a purge the store refuses to complete
         // (a provider deletion's or a restart's mark) is the one exception to

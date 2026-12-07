@@ -33,6 +33,11 @@ pub(crate) struct PoisonedStore {
     pub(crate) fail_reads: bool,
     /// Account-wide clears the engine ran.
     pub(crate) clears: AtomicUsize,
+    /// Raw ledger row bytes served through the real `decode_ledger` until a
+    /// ledger write replaces them.
+    pub(crate) ledger_row: Mutex<Option<Vec<u8>>>,
+    /// `get_ledger` fails as a backend read would, without touching the row.
+    pub(crate) ledger_read_fails: std::sync::atomic::AtomicBool,
 }
 
 impl PoisonedStore {
@@ -70,6 +75,7 @@ impl CheckpointStore for PoisonedStore {
                 .await?;
             self.clears.fetch_add(1, Ordering::SeqCst);
             self.poisoned.lock().expect("poisoned").clear();
+            *self.ledger_row.lock().expect("ledger row") = None;
             Ok(())
         })
     }
@@ -89,14 +95,27 @@ impl CheckpointStore for PoisonedStore {
         fence: bifrost_sync::cursor::AttachmentFence,
         ledger: DebtLedger,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
-        self.inner.put_ledger(account, fence, ledger)
+        Box::pin(async move {
+            self.inner.put_ledger(account, fence, ledger).await?;
+            *self.ledger_row.lock().expect("ledger row") = None;
+            Ok(())
+        })
     }
 
     fn get_ledger<'a>(
         &'a self,
         account: &'a AccountId,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<DebtLedger, Error>> + Send + 'a>> {
-        self.inner.get_ledger(account)
+        Box::pin(async move {
+            if self.ledger_read_fails.load(Ordering::SeqCst) {
+                return Err(Error::CheckpointStore("ledger backend unavailable".into()));
+            }
+            let row = self.ledger_row.lock().expect("ledger row").clone();
+            match row {
+                Some(bytes) => bifrost_sync::cursor::decode_ledger(&bytes),
+                None => self.inner.get_ledger(account).await,
+            }
+        })
     }
 
     fn get_change_cursor<'a>(
