@@ -674,9 +674,14 @@ pub(in crate::engine) async fn run_establish(
                         .await?;
                 }
                 let fence = *walk_fence;
-                if !cursors.put_if(cursor, lane.generation, Some(chain), || {
-                    coverage.scope_fence(&scope) == fence
-                }) {
+                let entry = crate::cursor::RegisteredCursor {
+                    // A resumed stored row may already have lost continuity.
+                    continuity_lost: account.cursor_continuity_lost(&cursor),
+                    cursor,
+                    lane_generation: Some(lane.generation),
+                    chain: Some(chain),
+                };
+                if !cursors.put_if(entry, || coverage.scope_fence(&scope) == fence) {
                     return Err(Error::Superseded);
                 }
                 return Ok(Established {

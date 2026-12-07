@@ -675,6 +675,12 @@ impl InventoryFusion {
                             }
                         }
                     }
+                    let continuity_lost = match (account, &checkpoint) {
+                        (Some(account), Some(Checkpoint::Change(cursor))) => {
+                            account.cursor_continuity_lost(cursor)
+                        }
+                        _ => false,
+                    };
                     let outcome = self
                         .finalize(
                             scope.clone(),
@@ -682,6 +688,7 @@ impl InventoryFusion {
                             fence,
                             lane_generations.change,
                             chain,
+                            continuity_lost,
                         )
                         .await?;
                     if matches!(outcome, FusionOutcome::Invalidated) {
@@ -975,6 +982,7 @@ impl InventoryFusion {
         fence: crate::cursor::ScopeFence,
         lane_generation: crate::LaneGeneration,
         chain: crate::cursor::ChainPosition,
+        continuity_lost: bool,
     ) -> Result<FusionOutcome, Error> {
         let Some(Checkpoint::Change(cursor)) = checkpoint else {
             return Ok(FusionOutcome::NoCursor);
@@ -995,16 +1003,21 @@ impl InventoryFusion {
         // this walk and refuses the installed drive's next publication, which
         // restarts the scope.
         let mut disturbed = false;
-        if !self
-            .cursors
-            .put_if(cursor, lane_generation, Some(chain), || {
+        if !self.cursors.put_if(
+            crate::cursor::RegisteredCursor {
+                cursor,
+                lane_generation: Some(lane_generation),
+                chain: Some(chain),
+                continuity_lost,
+            },
+            || {
                 disturbed = self
                     .publisher
                     .coverage
                     .establishment_disturbed(&expected_scope);
                 !disturbed && self.publisher.coverage.scope_fence(&expected_scope) == fence
-            })
-        {
+            },
+        ) {
             if disturbed {
                 return Ok(FusionOutcome::Undelivered);
             }
@@ -1394,6 +1407,7 @@ mod tests {
                     fusion.expected_fence,
                     fusion.lane_generations.change,
                     crate::cursor::ChainPosition::start(None),
+                    false,
                 )
                 .await
                 .expect("finalize"),

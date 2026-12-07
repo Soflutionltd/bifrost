@@ -41,7 +41,6 @@ pub use coverage::{
 pub use envelope::{
     CursorEnvelope, ENGINE_VERSION, EnvelopeKind, MIN_MIGRATABLE, decode_envelope, encode_envelope,
 };
-pub(crate) use ledger::StagedRebaselinePrior;
 pub(crate) use ledger::check_region_proof;
 pub use ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
@@ -114,6 +113,15 @@ pub(crate) struct RegisteredCursor {
     /// and a saved acknowledgement of one never becomes durable after a
     /// restart.
     pub(crate) chain: Option<ChainPosition>,
+    /// The verdict of `Account::cursor_continuity_lost` for `cursor`, made
+    /// by the account that admitted it (the drive that published it, the
+    /// establishment or attach that installed it). Part of the entry, so it
+    /// travels wherever the entry does: a cutover's overlay of the live
+    /// cursor, a rechain, a lease snapshot, and every whole-entry equality
+    /// check. An entry carrying it refuses continuation certificates
+    /// (`cursor::continuation`) and reopens its repaired child while an
+    /// account rebaseline is owed.
+    pub(crate) continuity_lost: bool,
 }
 
 pub(crate) use bifrost_types::ScopeShapes;
@@ -248,18 +256,12 @@ impl CursorRegistry {
 
     /// Insert only while `admit` holds, evaluated under the registry write lock.
     /// Lock order is registry then coverage, as for live drive publication.
-    pub(crate) fn put_if(
-        &self,
-        cursor: ChangeCursor,
-        lane_generation: LaneGeneration,
-        chain: Option<ChainPosition>,
-        admit: impl FnOnce() -> bool,
-    ) -> bool {
+    pub(crate) fn put_if(&self, entry: RegisteredCursor, admit: impl FnOnce() -> bool) -> bool {
         let mut guard = self.state.write().expect("poisoned");
         if !admit() {
             return false;
         }
-        self.put_locked(&mut guard, cursor, Some(lane_generation), chain);
+        self.put_locked(&mut guard, entry);
         true
     }
 
@@ -377,26 +379,26 @@ impl CursorRegistry {
         if let Some(cancel) = state.drive_cancels.get_mut(&scope) {
             std::mem::take(cancel).cancel();
         }
-        self.put_locked(state, cursor, lane_generation, None);
+        // A value-only replacement has no chain, so it keys no continuation
+        // and the verdict is never read for it.
+        self.put_locked(
+            state,
+            RegisteredCursor {
+                cursor,
+                lane_generation,
+                chain: None,
+                continuity_lost: false,
+            },
+        );
     }
 
     pub(crate) fn put_registered(&self, registered: RegisteredCursor) {
         let mut guard = self.state.write().expect("poisoned");
-        self.put_locked(
-            &mut guard,
-            registered.cursor,
-            registered.lane_generation,
-            registered.chain,
-        );
+        self.put_locked(&mut guard, registered);
     }
 
-    fn put_locked(
-        &self,
-        guard: &mut RegistryState,
-        cursor: ChangeCursor,
-        lane_generation: Option<LaneGeneration>,
-        chain: Option<ChainPosition>,
-    ) {
+    fn put_locked(&self, guard: &mut RegistryState, entry: RegisteredCursor) {
+        let cursor = &entry.cursor;
         debug_assert!(
             cursor.validate_envelope().is_ok(),
             "CursorRegistry received an unsupported ChangeCursor envelope version"
@@ -417,14 +419,7 @@ impl CursorRegistry {
                 .drive_cancels
                 .insert(cursor.scope.clone(), CancellationToken::new());
         }
-        guard.cursors.insert(
-            cursor.scope.clone(),
-            RegisteredCursor {
-                cursor,
-                lane_generation,
-                chain,
-            },
-        );
+        guard.cursors.insert(cursor.scope.clone(), entry);
     }
 
     /// Record the scopes an account's discovery advertised as shapes of the
@@ -948,7 +943,15 @@ impl CursorRegistry {
         };
         let result = publish();
         if let Some(cursor) = cursor {
-            self.put_locked(&mut guard, cursor, None, None);
+            self.put_locked(
+                &mut guard,
+                RegisteredCursor {
+                    cursor,
+                    lane_generation: None,
+                    chain: None,
+                    continuity_lost: false,
+                },
+            );
         }
         Some(result)
     }
@@ -977,16 +980,14 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(published) = &result {
-            if gap(published) {
+            // An install whose cursor lost continuity drops the scope's
+            // certificates in the same cut: no reader sees the scope still
+            // certified on an entry that can no longer carry a proof.
+            if gap(published) || cursor.as_ref().is_some_and(|entry| entry.continuity_lost) {
                 guard.validations.remove(scope);
             }
             if let Some(cursor) = cursor {
-                self.put_locked(
-                    &mut guard,
-                    cursor.cursor,
-                    cursor.lane_generation,
-                    cursor.chain,
-                );
+                self.put_locked(&mut guard, cursor);
             }
         }
         Some(result)

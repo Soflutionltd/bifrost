@@ -388,6 +388,17 @@ pub trait Account: Send + Sync {
         false
     }
 
+    /// Whether this cursor cannot carry a continuation proof: its baseline no
+    /// longer stands for everything the consumer was told, so no live poll
+    /// from it may end in `SyncEvent::CaughtUp`, and a repaired scope holding
+    /// it must be swept again while an account rebaseline is owed. A pure,
+    /// local classifier with no provider I/O. `false` means no known loss,
+    /// and is the answer for a cursor that does not decode.
+    #[admission(exempt)]
+    fn cursor_continuity_lost(&self, _cursor: &ChangeCursor) -> bool {
+        false
+    }
+
     /// Describe the exact domain of the installed cursor before opening an
     /// authoritative consumer rebaseline walk. This is a local cursor
     /// classification with no provider I/O. A provider that cannot recover

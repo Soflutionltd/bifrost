@@ -196,24 +196,24 @@ pub(in crate::engine) struct ReattachGuard {
     pub(super) ask_ctx: super::ask::AskContext,
 }
 
-/// Provisional row owner, minted by replacement-account attempts only.
+/// Durable owner of staging writes, minted by replacement-account attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ReattachAttempt(u64);
+pub struct ReattachAttempt(uuid::Uuid);
 
 impl ReattachAttempt {
     pub(super) fn mint() -> Self {
-        Self(NEXT_REATTACH_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        Self(uuid::Uuid::new_v4())
+    }
+
+    pub(crate) const fn durable_id(self) -> uuid::Uuid {
+        self.0
     }
 
     #[cfg(test)]
     pub(crate) const fn for_test(value: u64) -> Self {
-        Self(value)
+        Self(uuid::Uuid::from_u128(value as u128))
     }
 }
-
-/// Source of reattach attempt ids. Process-wide and monotonic, so an id is
-/// unique across every slot and every writer, not just within one account.
-static NEXT_REATTACH_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl ReattachGuard {
     pub(super) fn new(ctx: &RecoveryContext<'_>, account: Arc<dyn Account>) -> Self {
@@ -796,24 +796,24 @@ async fn delete_within(
 /// way `rollback_owed` is cleared in this step, and until the writer applies
 /// the abort each row still carries its purge mark.
 ///
-/// A writer detach already stopped never receives the abort. That loses
-/// nothing, because every provisional row was written with its scope's
-/// change-lane purge mark and only a commit releases it, so the next
-/// attachment's first read of the lane purges the row instead of resuming it
-/// (see the writer's `ProvisionalRows`).
+/// A writer detach already stopped never receives the abort. The next
+/// writer recovers staged demands from the undo records on its first ledger
+/// load and purges the provisional rows on their first lane read (see the
+/// writer's `ProvisionalRows`).
 pub(super) async fn rollback_reattach_inserts(
     ctx: &RecoveryContext<'_>,
     guard: &mut ReattachGuard,
 ) {
-    let answered = tokio::time::timeout(ctx.close_wait, ctx.writer.reattach_abort(guard.attempt))
-        .await
-        .is_ok();
+    let answered = matches!(
+        tokio::time::timeout(ctx.close_wait, ctx.writer.reattach_abort(guard.attempt)).await,
+        Ok(true)
+    );
     if !answered {
         tracing::warn!(
             target: "bifrost.sync.reopen",
             account = ?&ctx.account_id,
             timeout = ?ctx.close_wait,
-            "the account writer did not answer a reopen's rollback in time; posting it"
+            "the account writer did not complete a reopen's rollback; posting it"
         );
         guard
             .writer

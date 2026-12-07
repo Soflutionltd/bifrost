@@ -634,6 +634,13 @@ pub(crate) async fn drive_changes_stream_admitted(
             closed.set(result.is_none());
             result.flatten()
         };
+        // Classified by THIS drive's account, the incarnation that produced
+        // the cursor, so the verdict never pairs a cursor with another
+        // incarnation's classifier.
+        let continuity_lost = match &checkpoint {
+            Some(Checkpoint::Change(cursor)) => account.cursor_continuity_lost(cursor),
+            _ => false,
+        };
         let change_cursor = match &checkpoint {
             Some(Checkpoint::Change(cursor)) => Some(cursor.clone()),
             _ => None,
@@ -643,6 +650,7 @@ pub(crate) async fn drive_changes_stream_admitted(
                 cursor,
                 lane_generation,
                 chain: next_position,
+                continuity_lost,
             }),
             &scope,
             registry_generation,
@@ -730,6 +738,7 @@ pub(crate) async fn drive_changes_stream_admitted(
                 } else {
                     None
                 },
+                continuity_lost,
             });
         }
         if !reached && let Some(expected) = expected {

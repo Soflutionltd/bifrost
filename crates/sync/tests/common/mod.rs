@@ -465,6 +465,8 @@ pub struct StubAccount {
     /// envelope-valid cursor.
     pub establishment: fn(&CursorScope) -> CursorEstablishment,
     pub cursor_selection_changed: fn(&ChangeCursor) -> bool,
+    /// Answer for `cursor_continuity_lost`. Default: no cursor lost it.
+    pub cursor_continuity_lost: fn(&ChangeCursor) -> bool,
     /// Answer for `inventory_partitioning(scope)`.
     pub partitioning: InventoryPartitioning,
     /// Hook for `inventory_partition_stream`. Default: empty stream.
@@ -808,6 +810,7 @@ impl StubAccount {
             scopes,
             establishment: |scope| CursorEstablishment::Ready(cursor_for(scope, b"stub-ready")),
             cursor_selection_changed: |_| false,
+            cursor_continuity_lost: |_| false,
             partitioning: InventoryPartitioning::Full,
             versioned_flags_error: None,
             bulk_flags_script: Mutex::new(None),
@@ -928,6 +931,10 @@ impl Account for StubAccount {
 
     fn cursor_selection_changed(&self, cursor: &ChangeCursor) -> bool {
         (self.cursor_selection_changed)(cursor)
+    }
+
+    fn cursor_continuity_lost(&self, cursor: &ChangeCursor) -> bool {
+        (self.cursor_continuity_lost)(cursor)
     }
 
     fn protocol(&self) -> bifrost_types::Protocol {

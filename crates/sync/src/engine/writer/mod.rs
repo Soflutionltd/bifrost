@@ -292,7 +292,8 @@ impl Writer {
     /// Rewriting an already-durable mark is harmless, and costs a write only
     /// at a detach while some purge is still owed.
     async fn flush_owed_purges(&mut self) {
-        if self.ledger.is_none() {
+        let first_load = self.ledger.is_none();
+        if first_load {
             if self.latched_purges.is_empty() {
                 return;
             }
@@ -308,6 +309,17 @@ impl Writer {
         if let Err(error) = self.reconcile_checkpoint_write().await {
             tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                 error = %error, "detach: could not reconcile the last checkpoint write");
+            return;
+        }
+        if first_load {
+            self.unwind_staged_demands(None).await;
+            if self.reconcile_checkpoint_write().await.is_err() {
+                return;
+            }
+        }
+        if let Err(error) = self.reconcile_reattach_aborts().await {
+            tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
+                error = %error, "detach: could not finish reattach rollback");
             return;
         }
         self.merge_deferred_ledger_intent();
@@ -567,6 +579,9 @@ impl Writer {
         {
             self.latched_restarts.insert(scope.clone());
         }
+        if let WriterRequest::ReattachAbort { attempt, .. } = &request {
+            self.provisional.pending_aborts.insert(*attempt);
+        }
         if let WriterRequest::Ack(req) = request {
             // A valid ack releases its boundary even when the ledger cannot
             // be used. Validate before retiring: a sibling token owns no part
@@ -622,7 +637,8 @@ impl Writer {
             }
             request => request,
         };
-        if self.ledger.is_none() {
+        let first_load = self.ledger.is_none();
+        if first_load {
             // A deletion or restart still owes a purge when the ledger
             // cannot load. Its intent follows the first successful load.
             self.latch_purge(&request);
@@ -681,7 +697,24 @@ impl Writer {
             self.refuse_without_ledger(request, error).await;
             return;
         }
+        if first_load {
+            self.unwind_staged_demands(None).await;
+            // Rollback is sticky even if its store write was refused. Resolve
+            // that reply before dispatch starts another ledger write.
+            if let Err(error) = self.reconcile_checkpoint_write().await {
+                self.refuse_without_ledger(request, error).await;
+                return;
+            }
+        }
+        if let Err(error) = self.reconcile_reattach_aborts().await {
+            self.latch_purge(&request);
+            self.refuse_without_ledger(request, error).await;
+            return;
+        }
         self.merge_deferred_ledger_intent();
+        self.coverage.retain_rebaseline_cutovers(
+            self.ledger.as_ref().expect("ledger loaded before dispatch"),
+        );
         match request {
             WriterRequest::Ack(req) => self.ack(req).await,
             WriterRequest::ReattachInsert {
@@ -765,7 +798,14 @@ impl Writer {
                 done,
             } => self.operator_decision(key, decision, done).await,
             WriterRequest::ReattachAbort { attempt, done } => {
-                self.reattach_abort(attempt, done).await;
+                match self.reattach_abort(attempt).await {
+                    Ok(()) => {
+                        let _ = done.send(());
+                    }
+                    Err(_) => {
+                        self.provisional.pending_aborts.insert(attempt);
+                    }
+                }
             }
             WriterRequest::ReattachCommit { attempt, admitted } => {
                 self.reattach_commit(attempt, &admitted).await;

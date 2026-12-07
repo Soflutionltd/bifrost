@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Drop, in a staging write's candidate, the undo records of every attempt
+/// whose cutover committed in this attachment, BEFORE the new attempt's undo
+/// is built. A cut attempt's staged demand is the installed view's
+/// obligation; if its own confirming write was refused, a later attempt
+/// would otherwise inherit its undo and an abort would restore the
+/// pre-cutover prior, dropping the live demand. The confirmation becomes
+/// durable with the staging write.
+fn confirm_cut_attempts(
+    coverage: &crate::cursor::PendingCoverage,
+    staged: &mut crate::cursor::DebtLedger,
+) {
+    for attempt in coverage.rebaseline_cut_attempts() {
+        staged.confirm_staged_rebaselines(attempt);
+    }
+}
+
 impl Writer {
     /// Admission for the ledger-only requests a walk sends. They ride no
     /// publication, so this is the only fence they pass.
@@ -169,14 +185,19 @@ impl Writer {
             .any(|demand| demand.target == target)
         {
             let demand = crate::RebaselineDemand::new(target, reason);
-            let id = demand.id;
             let mut staged = ledger.stage();
-            staged.put_rebaseline_demand(demand);
-            persist_ledger_only(&self.account_id, &self.store, &staged).await?;
             if let Some(attempt) = attempt {
-                self.provisional.record_demand(attempt, ledger, &scope, id);
+                confirm_cut_attempts(&self.coverage, &mut staged);
+                staged.stage_rebaseline_demand(attempt.durable_id(), scope.clone(), demand);
+            } else {
+                staged.put_rebaseline_demand(demand);
             }
+            persist_ledger_only(&self.account_id, &self.store, &staged).await?;
             staged.commit(ledger);
+            if let Some(attempt) = attempt {
+                self.coverage
+                    .track_staged_rebaseline(attempt.durable_id(), scope);
+            }
         }
         Ok(())
     }
@@ -199,20 +220,20 @@ impl Writer {
         }
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let mut staged = ledger.stage();
-        let mut written = Vec::new();
-        for (scope, _) in scopes {
+        confirm_cut_attempts(&self.coverage, &mut staged);
+        for (scope, _) in &scopes {
             let demand = crate::RebaselineDemand::new(
                 crate::RebaselineTarget::Scope(scope.clone()),
                 crate::RebaselineReason::RestartScope,
             );
-            written.push((scope, demand.id));
-            staged.put_rebaseline_demand(demand);
+            staged.stage_rebaseline_demand(attempt.durable_id(), scope.clone(), demand);
         }
         persist_ledger_only(&self.account_id, &self.store, &staged).await?;
-        for (scope, id) in &written {
-            self.provisional.record_demand(attempt, ledger, scope, *id);
-        }
         staged.commit(ledger);
+        for (scope, _) in scopes {
+            self.coverage
+                .track_staged_rebaseline(attempt.durable_id(), scope);
+        }
         Ok(())
     }
 

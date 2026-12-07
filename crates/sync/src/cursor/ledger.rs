@@ -980,6 +980,8 @@ pub struct DebtLedger {
     /// child resolved as absent is in neither list. Any write that reopens a
     /// scope's baseline drops it here; the account clear empties it.
     rebaseline_repaired: Vec<(CursorScope, bifrost_types::NamespaceId)>,
+    /// Undo records in staging order, durable even if an abort never runs.
+    pub(crate) staged_rebaselines: Vec<StagedRebaseline>,
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -1052,6 +1054,15 @@ impl std::ops::DerefMut for StagedLedger {
     }
 }
 
+/// Ownership and undo for a demand written by a replacement in staging.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedRebaseline {
+    pub(crate) attempt: uuid::Uuid,
+    pub(crate) scope: CursorScope,
+    pub(crate) staged: uuid::Uuid,
+    pub(crate) prior: StagedRebaselinePrior,
+}
+
 /// What a scope demand staged by a reattach attempt replaced, so its abort
 /// can put it back (`DebtLedger::unstage_rebaseline_demand`).
 #[derive(Debug, Clone)]
@@ -1066,6 +1077,74 @@ pub(crate) enum StagedRebaselinePrior {
 }
 
 impl DebtLedger {
+    pub(crate) fn stage_rebaseline_demand(
+        &mut self,
+        attempt: uuid::Uuid,
+        scope: CursorScope,
+        demand: RebaselineDemand,
+    ) {
+        let prior = if let Some(previous) = self
+            .rebaseline_demands
+            .iter()
+            .find(|previous| previous.target == demand.target)
+        {
+            // An earlier attempt's delayed abort cannot touch this new id.
+            // Inherit its undo so abort order cannot resurrect its demand.
+            let mut prior = StagedRebaselinePrior::Demand(previous.clone());
+            if let Some(entry) = self
+                .staged_rebaselines
+                .iter()
+                .find(|entry| entry.attempt != attempt && entry.staged == previous.id)
+            {
+                prior = entry.prior.clone();
+                // Walk backwards only. The earlier attempt may have staged
+                // the same scope more than once before we inherited its undo.
+                for older in self.staged_rebaselines.iter().rev() {
+                    if matches!(&prior, StagedRebaselinePrior::Demand(d) if d.id == older.staged) {
+                        prior = older.prior.clone();
+                    }
+                }
+            }
+            prior
+        } else if let Some((_, namespace)) = self
+            .rebaseline_repaired
+            .iter()
+            .find(|(repaired, _)| *repaired == scope)
+        {
+            StagedRebaselinePrior::Repaired(namespace.clone())
+        } else {
+            StagedRebaselinePrior::Nothing
+        };
+        self.staged_rebaselines.push(StagedRebaseline {
+            attempt,
+            scope,
+            staged: demand.id,
+            prior,
+        });
+        self.put_rebaseline_demand(demand);
+    }
+
+    /// Remove every matching record, including ones whose demand moved on.
+    /// The id check keeps a later live demand or settlement in place.
+    pub(crate) fn rollback_staged_rebaselines(&mut self, attempt: Option<uuid::Uuid>) -> bool {
+        let (rollback, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.staged_rebaselines)
+            .into_iter()
+            .partition(|entry| attempt.is_none_or(|attempt| entry.attempt == attempt));
+        self.staged_rebaselines = keep;
+        let changed = !rollback.is_empty();
+        for entry in rollback.into_iter().rev() {
+            self.unstage_rebaseline_demand(&entry.scope, entry.staged, entry.prior);
+        }
+        changed
+    }
+
+    pub(crate) fn confirm_staged_rebaselines(&mut self, attempt: uuid::Uuid) -> bool {
+        let count = self.staged_rebaselines.len();
+        self.staged_rebaselines
+            .retain(|entry| entry.attempt != attempt);
+        count != self.staged_rebaselines.len()
+    }
+
     /// Outstanding account and scope rebaselines, in ledger order.
     pub fn rebaseline_demands(&self) -> &[RebaselineDemand] {
         &self.rebaseline_demands
@@ -1107,7 +1186,7 @@ impl DebtLedger {
     /// outstanding demand verbatim, a repaired child, or nothing). Answers
     /// whether the ledger changed. A repaired child is only restored while an
     /// account demand still stands to own it.
-    pub(crate) fn unstage_rebaseline_demand(
+    fn unstage_rebaseline_demand(
         &mut self,
         scope: &CursorScope,
         staged: uuid::Uuid,
@@ -1246,6 +1325,7 @@ impl DebtLedger {
             retirements_owed: Default::default(),
             rebaseline_demands: Vec::new(),
             rebaseline_repaired: Vec::new(),
+            staged_rebaselines: Vec::new(),
         }
     }
 
@@ -1486,6 +1566,7 @@ impl DebtLedger {
             && self.retirements_owed.iter().all(Vec::is_empty)
             && self.rebaseline_demands.is_empty()
             && self.rebaseline_repaired.is_empty()
+            && self.staged_rebaselines.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {

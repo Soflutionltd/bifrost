@@ -920,8 +920,8 @@ by `a_stalled_store_bounds_a_reattach_insert_and_its_rollback`. The writer
 waits inside `run_establish` and the post-cutover vanished-scope cleanup are
 not bounded this way.
 
-Provisional state is attempt-scoped. Each guard mints a unique attempt id from a
-process-wide monotonic counter; every reattach writer request (`ReattachInsert`,
+Provisional state is attempt-scoped. Each guard mints a random UUID that
+can identify the attempt in the durable ledger. Every reattach writer request (`ReattachInsert`,
 `ReattachAbort`, `ReattachCommit`, `ReattachConfirm`, and a claiming read's
 `ReattachClaim`)
 carries it, and the writer keeps a scope-to-attempt map. An abort deletes only
@@ -6459,7 +6459,11 @@ for a child of the account demand the `NamespaceId` its discovery bound the
 scope to. A counted table of repaired children (scope and binding) follows the
 demands. A repeated identity or target, or a repaired child that is also an
 outstanding demand, is corrupt. Versions 3 through 24 decode with
-no demands. The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
+no demands. Version 26 appends the counted staged rebaseline undo table after
+the repaired children. Each record carries the attempt UUID, scope, staged
+demand UUID and a prior of no demand, a complete demand, or a repaired child's
+namespace. Versions through 25 have no undo records.
+The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
@@ -6597,14 +6601,52 @@ A provider can use a stable scope key for a slot whose native selection
 can change. Reattach asks the replacement's local
 `Account::cursor_selection_changed` classifier before retaining such a
 cursor. A proven change makes a new scope demand durable before the
-swap. A reattach that aborts before its swap rolls back every demand it
-staged (a retargeted slot's reset, a staged establishment's demand), newest
-first, to what each replaced, unless the ledger has since moved that scope's
-demand under another id. The rollback lands on the writer's live ledger first
-and is written. A refused write is carried by the next ledger write or the
-drain's flush at detach. An abort the writer never serves (a detach or a
-crash) leaves the staged demands durable. The registry cut drops the old cursor and fences the old scope
-before publishing the topology marker. The new generation owns the
+swap, with an undo record in the same ledger write. Each record names the
+reattach attempt, scope and staged demand id and preserves what the demand
+replaced. An abort restores those priors newest first while the staged id
+still owns the scope. The writer reconciles uncertain staging replies first,
+so a write that landed despite its error still belongs to its attempt. A
+refused reconciliation leaves the abort unanswered. The writer retains it
+and retries after reconciliation, and the caller can repost it.
+
+The registry cut drops the old cursor and fences the old scope before
+publishing the topology marker. The commit removes its undo records in a
+ledger write even when it has no provisional row to pardon. An acknowledgement
+or live establishment can also confirm a demand in the same atomic write
+that makes its change row resumable, using the attempt's replacement scope
+fence. An old-selection row or a born-condemned reattach insert cannot supply
+that evidence. Saved receipt adoption runs after orphan recovery and follows
+stored row ancestry, so a receipt from a prior attachment cannot confirm a live
+cutover.
+
+A staged demand is not swept until its attempt's cutover commits. The
+attempt is marked cut in the same registry critical section as the account
+swap. Before that mark, the only cursor a sweep could walk is the retiring
+view's: the attempt's error path releases its establishment owners before its
+abort is served, and a scope-local establishment failure releases one while
+the attempt goes on. An End settled there would consume the staged id, and the
+abort could no longer restore the prior. The writer's outstanding-demand test
+refuses such a demand for issuance, settlement and lapse alike, and the repair
+worker skips it so no enumeration is spent. After the mark, any End is the
+replacement's, because a key sampled before the swap no longer matches at the
+splice. Settlement drops the settled id's undo record in its own write.
+Every staging write also drops the undo records of attempts already cut in
+this attachment before it builds its own undo. Otherwise, a cut attempt whose
+confirming write was refused would hand its pre-cutover prior to a later
+attempt, and that attempt's abort would erase the installed view's demand. An
+Outlook user expects a failed reconnect to keep the existing repair owed, and
+a completed one to keep the repair its new view asked for. A cut whose
+confirmation never reaches disk before detach is still unwound by the next
+attachment's recovery.
+
+An abort applies undo to the live ledger first. A refused write is carried
+by the next ledger write or the drain at detach. On the first ledger load
+the writer applies the same undo to all leftover records from earlier
+attachments, newest first. An Outlook user expects a failed reconnect to
+leave the existing baseline obligations intact and a later attach to recover
+staging abandoned by detach or process exit. Detached reads through
+`SyncEngine::rebaseline_demands` show the raw durable snapshot, including
+staged demands pending that recovery. The new generation owns the
 scope restart. Attach also checks stored cursors so it can restart from
 a crash that left the previous selection's checkpoint on disk.
 Hydration issued under the retired selection receives a cancellation
@@ -6642,6 +6684,19 @@ replacement, including when the old primary is now a share.
   registry generation, scope fence, scope incarnation, lane generation and
   chain epoch; a cutover, reset, reinstall, chain restart or splice makes it
   stale. Certificates prove the account demand's children only.
+  `Account::cursor_continuity_lost` (default `false`; Graph answers it for a
+  public-folder cursor whose `continuous` bit cleared) classifies a cursor
+  that cannot carry a proof. The verdict is made by the account that admitted
+  the cursor (the drive that published it, with its own handle, and the
+  establishment, fusion or attach that installed it) and is part of the
+  registry entry (`RegisteredCursor::continuity_lost`), so it travels with
+  the entry through a cutover's overlay of the live cursor, a rechain and
+  every whole-entry check. A drive install of a lost entry drops the scope's
+  certificates in the same registry cut, and `record_validation` refuses on
+  a lost entry whatever the provider claimed. A rebaseline attempt whose
+  rebased cursor its account classifies lost is not complete (an incomplete
+  End, the demand kept), so a splice only installs an entry without the
+  loss.
 - **Delivery: the attempt.** Per scope demand whose scope has an installed
   entry with a lane generation and a chain, while a numbered receiver is
   live. The planner samples the continuation key (and with it the fence)
@@ -6669,7 +6724,18 @@ replacement, including when the old primary is now a share.
   whose receipt also names the demand and attempt (codec version 8).
   Observers and receivers that missed Begin get no complete End.
   An attempt that cannot complete sends a tokenless incomplete End to its
-  cohort and backs off (2 s doubling to 5 min) under a fresh attempt id. While
+  cohort and backs off (2 s doubling to 5 min) under a fresh attempt id.
+  That holds however it ends, a panic or a cancellation included: an
+  `AttemptGuard` armed before the Begin sends it on drop, then releases the
+  gate, then the activity guard. Exactly one End follows a Begin that went
+  out: which one is decided under the delivery and coverage locks
+  (`PendingCoverage::with_rebaseline_unit`), so the writer's complete End is
+  refused once the incomplete one went out and the incomplete one once the
+  complete End reached a receiver; a complete End that reached nobody leaves
+  the incomplete one owed. A reset reopens the gate but does not cancel the
+  owed End. A completing End keeps the gate closed until the writer has
+  installed R, whatever became of the attempt. A detach closes delivery
+  before it stops the worker, so a detached attempt sends no End. While
   a delivered End's cohort is live, no new attempt starts for that demand.
   One settleable End per scope demand: a newer one retires the older token.
 - **Settlement through `SyncEngine::ack`.** The End's acknowledgement settles
@@ -6691,17 +6757,26 @@ replacement, including when the old primary is now a share.
   write landed) for this demand and the installed evidence, complete
   discovery, and every discovered child repaired on a continuation whose
   current certificate carries the anchor its sweep was pinned to. A repaired
-  child with no pin in this incarnation (repaired before a restart) or whose
-  installed anchor moved is reopened once, reason `UnprovenContinuation`, and
-  swept again.
+  child with no pin in this incarnation (repaired before a restart), whose
+  installed anchor moved, or whose installed entry lost continuity is
+  reopened once, reason `UnprovenContinuation`, and swept again. A folder
+  that cannot be repaired (a Graph public folder over its item cap) keeps
+  that scope demand owed and retried: visible, not held with nothing
+  scheduled. The clear's proof is read at one registry cut
+  (`Writer::parent_settles`), before the ledger write that records it: the
+  certificates current at that cut proved coverage through their own
+  frontiers, so a loss a drive installs while the write is in flight lands
+  after the clear, exactly as one installed just after the write would.
+  Once the account demand is cleared, a later loss re-raises nothing (pinned
+  by `a_loss_after_the_parent_cleared_leaves_it_settled`).
 
 Consumer contract. Between a Begin and its End nothing else publishes data
 into the domain (the lease and the gate exclude it). The attempt's tagged
 entries and removals are staged under the attempt, not applied. At a
 complete End, apply the stage, delete the domain's edges the stage does not
 hold, commit with the End's checkpoint, then acknowledge the End's token. An
-incomplete End, a Topology marker from a cutover, or a restart discards the
-stage. A hydration result never creates an object or edge, and one for a
+incomplete End, a Topology marker from a cutover, the end of the stream (a
+detach), or a restart discards the stage. A hydration result never creates an object or edge, and one for a
 domain object from a request issued before an applied complete End is
 discarded and re-requested.
 

@@ -81,12 +81,18 @@ pub(crate) struct RebaselineState {
 }
 
 impl Writer {
+    /// Whether `demand` is `scope`'s outstanding demand and may be swept now:
+    /// one a reattach attempt staged is not, until that attempt's cutover
+    /// commits (`PendingCoverage::staged_demand_sweepable`). This one test
+    /// gates issuance, settlement and lapse alike, so an End swept on the
+    /// retiring view while the attempt is in flight is never issued, and its
+    /// abort always finds its staged id to undo.
     fn outstanding_scope_demand(&self, scope: &CursorScope, demand: uuid::Uuid) -> bool {
         self.ledger.as_ref().is_some_and(|ledger| {
             ledger.rebaseline_demands().iter().any(|current| {
                 current.id == demand
                     && current.target == crate::RebaselineTarget::Scope(scope.clone())
-            })
+            }) && self.coverage.staged_demand_sweepable(ledger, demand)
         })
     }
 
@@ -144,37 +150,45 @@ impl Writer {
                     && (end.domain_of)(&entry.cursor).as_ref() == Some(&end.domain)
             },
             |position, lane_generation| {
-                let token = coverage
-                    .register_end_splice(
-                        checkpoint.clone(),
-                        crate::cursor::CoverageClaim {
-                            lane_generation,
-                            reports: Vec::new(),
-                            generation: coverage.next_generation(),
-                        },
-                        end.key.fence,
-                        &crate::cursor::coverage::LineageClaim::Current,
-                        position,
-                        settlement,
-                    )
-                    .ok()?;
-                minted = Some(token.clone());
+                // The token is registered inside the send, after the
+                // attempt's terminal is checked under the delivery lock: an
+                // End the attempt already abandoned must not register a
+                // successor that supersedes the scope's pending boundary.
                 let (_, reached) = delivery.send_rebaseline_unit(
                     || {
-                        end_event(
+                        let token = coverage
+                            .register_end_splice(
+                                checkpoint.clone(),
+                                crate::cursor::CoverageClaim {
+                                    lane_generation,
+                                    reports: Vec::new(),
+                                    generation: coverage.next_generation(),
+                                },
+                                end.key.fence,
+                                &crate::cursor::coverage::LineageClaim::Current,
+                                position,
+                                settlement,
+                            )
+                            .ok()?;
+                        minted = Some(token.clone());
+                        Some(end_event(
                             &end.scope,
                             end.demand,
                             end.attempt,
                             true,
                             Some(token),
                             Some(checkpoint.clone()),
-                        )
+                        ))
                     },
                     Some(&end.cohort),
                     false,
                     &coverage,
                     &end.scope,
                     Some(end.key.fence),
+                    crate::cursor::coverage::RebaselineUnit::End {
+                        attempt: *end.attempt.as_bytes(),
+                        complete: true,
+                    },
                 )?;
                 (!reached.is_empty()).then_some(reached)
             },
@@ -188,6 +202,10 @@ impl Writer {
                 return Ok(EndDelivery::Stale);
             }
         };
+        // R is installed: the splice is over, so the attempt's terminal
+        // closes and its gate reopens here, not on the attempt's side, which
+        // may already be gone (cancelled or panicked after the End went out).
+        coverage.finish_rebaseline_complete(&end.scope, *end.attempt.as_bytes());
         let token = minted.expect("a delivered End was minted");
         let issuance = EndIssuance {
             token,
@@ -276,6 +294,11 @@ impl Writer {
         let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
         let mut staged = ledger.stage();
         staged.settle_scope_rebaseline(demand);
+        // Settled on the installed view of a cut attempt: its undo record is
+        // spent, so no later abort or inheritance can resurrect its prior.
+        staged
+            .staged_rebaselines
+            .retain(|entry| entry.staged != demand);
         let parent = self.parent_settles(&staged, &pins);
         if let Some(parent) = parent {
             staged.clear_account_rebaseline(parent);
@@ -312,6 +335,17 @@ impl Writer {
     /// `Reconciled` for this demand and the installed evidence, complete
     /// discovery, and every discovered child repaired on a validated,
     /// pinned continuation.
+    ///
+    /// The registry read below is the proof's cut. Every caller then awaits
+    /// its ledger write, and a drive may install a continuity loss on a child
+    /// meanwhile; the clear still lands. The certificates current at the cut
+    /// proved coverage through their own frontiers, and a loss does not date
+    /// a missed change at or before one: it says later polls can no longer
+    /// see deletions or updates. A loss installed during the write is the
+    /// same as one installed just after it, which no ordering could prevent;
+    /// re-checking after the write cannot unland it, and re-checking before
+    /// it is this same read. A loss before the cut has already dropped the
+    /// child's certificate in its install cut, so the parent stays owed.
     pub(super) fn parent_settles(
         &self,
         ledger: &crate::cursor::DebtLedger,
@@ -394,17 +428,23 @@ impl Writer {
         // the one its sweep settled on is swept again: one repaired before a
         // restart (no anchor in this incarnation), or one whose installed
         // anchor moved (a chain restart after changes reached no receiver).
+        // So is one whose installed entry lost continuity (a public folder
+        // that degraded or lost a ChangeKey): no certificate can ever prove
+        // it, so only a fresh sweep can, and a held parent with nothing
+        // scheduled is what an Outlook user would see as a sync stuck for
+        // good. A folder that cannot be repaired (over the cap) keeps its
+        // scope demand owed and retried, which stays visible.
         // Reopening moves it off the repaired list, so this fires once.
         let mut pins = self.rebaseline.pins.clone();
         for (scope, _) in ledger.rebaseline_repaired() {
             let installed = self
                 .registry
                 .as_ref()
-                .and_then(|registry| registry.continuation_key(scope, &self.coverage))
-                .map(|(key, _)| key.anchor);
+                .and_then(|registry| registry.continuation_key(scope, &self.coverage));
             let unproven = match (pins.get(scope), installed) {
                 (None, _) => true,
-                (Some(pin), Some(installed)) => *pin != installed,
+                (Some(_), Some((_, entry))) if entry.continuity_lost => true,
+                (Some(pin), Some((key, _))) => *pin != key.anchor,
                 // No installed continuation: nothing to prove against yet.
                 (Some(_), None) => false,
             };

@@ -4052,6 +4052,51 @@ async fn commit_reattach(tx: &mpsc::Sender<WriterRequest>, attempt: u64, admit: 
     .expect("writer alive");
 }
 
+#[tokio::test]
+async fn staged_rebaseline_abort_after_a_lost_staging_reply_owns_the_landed_demand() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let store = seeded_store().await;
+    let (tx, task) = start_flaky_writer(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let attempt = crate::engine::ReattachAttempt::for_test(91);
+    store.lose_ledger_reply.store(true, SeqCst);
+    assert!(
+        writer
+            .prepare_selection_resets(attempt, vec![(scope, PendingCoverage::initial_fence())],)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .rebaseline_demands()
+            .len(),
+        1
+    );
+
+    store.fail_reads.store(true, SeqCst);
+    assert!(
+        !writer.reattach_abort(attempt).await,
+        "failed reconciliation is not an undo"
+    );
+    store.fail_reads.store(false, SeqCst);
+    assert!(writer.reattach_abort(attempt).await);
+    let ledger = store.inner.get_ledger(&account).await.unwrap();
+    assert!(
+        ledger.rebaseline_demands().is_empty(),
+        "the served abort owns the landed demand"
+    );
+    assert!(ledger.staged_rebaselines.is_empty());
+    drop(writer);
+    task.await.unwrap();
+}
+
 /// A reattach row is born condemned: the insert's own transition carries the
 /// change-lane purge mark. A verdict that never reaches the writer (detach
 /// stopped it before the abort or the commit was sent) therefore leaves the

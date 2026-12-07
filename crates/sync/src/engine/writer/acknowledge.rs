@@ -1014,6 +1014,14 @@ pub(super) async fn persist_ack_request(
         return Ok(AckPersistOutcome::AlreadyPersisted);
     }
 
+    if matches!(req.checkpoint, Checkpoint::Change(_)) {
+        coverage.confirm_rebaseline_row(
+            &mut candidate,
+            &req.scope,
+            crate::cursor::coverage::RebaselineRowEvidence::Receipt(&req.publication),
+        );
+    }
+
     // A live position that has a place in its row ancestry is written under
     // it (`cursor::chain`), so a successor's saved receipt can tell after a
     // restart that it descends from this row.

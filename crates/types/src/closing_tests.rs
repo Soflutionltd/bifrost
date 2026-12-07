@@ -505,6 +505,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
         exempt,
         [
             "capabilities",
+            "cursor_continuity_lost",
             "cursor_identity",
             "cursor_selection_changed",
             "defer_changes",

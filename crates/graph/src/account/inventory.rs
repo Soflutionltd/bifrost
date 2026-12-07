@@ -115,6 +115,19 @@ pub(super) fn rebaseline_domain(
     rebaseline_selection(cursor).map(|(_, _, domain)| domain)
 }
 
+/// A public-folder cursor whose baseline stopped standing for the consumer
+/// (`PublicFolderCursor::continuous` cleared: degraded over the cap, or a
+/// tracked row with no recorded ChangeKey, or never repaired) cannot carry a
+/// continuation proof. Same decode and scope/payload match as
+/// [`rebaseline_selection`]; a cursor that does not select is no known loss,
+/// and keeps the recovery its decode fault already has.
+pub(super) fn cursor_continuity_lost(cursor: &ChangeCursor) -> bool {
+    matches!(
+        rebaseline_selection(cursor),
+        Ok((_, GraphCursorPayload::PublicFolder(pf), _)) if !pf.continuous
+    )
+}
+
 fn rebaseline_selection(
     cursor: &ChangeCursor,
 ) -> Result<

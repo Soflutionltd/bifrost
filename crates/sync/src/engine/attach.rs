@@ -1463,6 +1463,7 @@ impl SyncEngine {
                     )
                 };
                 cursors.put_registered(crate::cursor::RegisteredCursor {
+                    continuity_lost: account.cursor_continuity_lost(&cursor),
                     cursor,
                     lane_generation: Some(lane.generation),
                     chain: Some(chain),

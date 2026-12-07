@@ -798,6 +798,10 @@ impl Account for GraphAccount {
         inventory::rebaseline_domain(cursor)
     }
 
+    fn cursor_continuity_lost(&self, cursor: &ChangeCursor) -> bool {
+        inventory::cursor_continuity_lost(cursor)
+    }
+
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
         inventory::rebaseline_stream(self.clone(), cursor)
     }
@@ -1860,6 +1864,27 @@ mod tests {
             GraphCursorPayload::public_folder(pf),
         )
         .unwrap()
+    }
+
+    /// The engine reopens a repaired public folder on this verdict, so it must
+    /// answer the payload's own `continuous`, and stay quiet for a cursor
+    /// that is not a selecting public-folder payload.
+    #[test]
+    fn continuity_lost_reads_the_public_folder_continuous_bit() {
+        let account = account();
+        let lost = public_folder_cursor("AAMkPF=");
+        assert!(account.cursor_continuity_lost(&lost));
+        let mut payload = cursor::decode_cursor(&lost).expect("decodes");
+        let GraphCursorPayload::PublicFolder(pf) = &mut payload else {
+            panic!("a public-folder payload");
+        };
+        pf.continuous = true;
+        let held = encode_cursor(lost.scope.clone(), payload).expect("encodes");
+        assert!(!account.cursor_continuity_lost(&held));
+        // The same payload under a scope it does not belong to selects nothing.
+        let mut mismatched = lost;
+        mismatched.scope = CursorScope::Folder(foreign::public_folder_id("other"));
+        assert!(!account.cursor_continuity_lost(&mismatched));
     }
 
     #[tokio::test]

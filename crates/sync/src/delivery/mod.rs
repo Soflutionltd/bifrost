@@ -1537,25 +1537,36 @@ impl ChangeDelivery {
     /// Never waits:
     /// each copy takes a forced advisory permit, as a Topology marker does
     /// (one unit per attempt). `mint` runs under the delivery lock before the
-    /// fence check, and makes the event (it may mint the End's token); its
-    /// token is retired by the caller when this answers `None` or reaches
-    /// nobody. Answers the receivers the unit was enqueued to, or `None` when
-    /// delivery is closed, bound to another ledger, or the fence moved.
+    /// fence check, and makes the event (it may mint the End's token, and
+    /// answers `None` when it cannot); its token is retired by the caller
+    /// when this answers `None` or reaches nobody. An End's terminal is
+    /// checked BEFORE `mint` as well as at the send: every terminal
+    /// transition is made under this delivery lock, so an End whose attempt
+    /// was already abandoned never mints (and never registers a token that
+    /// would supersede the scope's pending change boundary). Answers the
+    /// receivers the unit was enqueued to, or `None` when delivery is
+    /// closed, bound to another ledger, the fence moved, or (for an End) the
+    /// attempt's End was already decided
+    /// (`PendingCoverage::with_rebaseline_unit`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_rebaseline_unit(
         &self,
-        mint: impl FnOnce() -> MultiplexerEvent,
+        mint: impl FnOnce() -> Option<MultiplexerEvent>,
         cohort: Option<&[ReceiverSequence]>,
         ring: bool,
         coverage: &crate::cursor::PendingCoverage,
         scope: &CursorScope,
         fence: Option<crate::cursor::ScopeFence>,
+        unit: crate::cursor::coverage::RebaselineUnit,
     ) -> Option<(MultiplexerEvent, Vec<ReceiverSequence>)> {
         let state = self.guard();
         if state.tx.is_none() || state.bound_elsewhere(coverage) {
             return None;
         }
-        let event = mint();
+        if !coverage.rebaseline_unit_admitted(scope, unit) {
+            return None;
+        }
+        let event = mint()?;
         let targets: Vec<ReceiverSequence> = match cohort {
             Some(cohort) => cohort
                 .iter()
@@ -1589,18 +1600,21 @@ impl ChangeDelivery {
             }
             reached
         };
-        let sent = match fence {
-            Some(fence) => coverage.with_scope_fence(
-                scope,
-                fence,
-                None,
-                &crate::cursor::coverage::LineageClaim::Current,
-                false,
-                send,
-            ),
-            None => Some(send()),
-        };
-        sent.map(|reached| (event, reached))
+        coverage
+            .with_rebaseline_unit(scope, fence, unit, send)
+            .map(|reached| (event, reached))
+    }
+
+    /// `PendingCoverage::release_rebaseline_attempt` under this delivery
+    /// lock, so it cannot fall between an End's terminal check and its send.
+    pub(crate) fn release_rebaseline_attempt(
+        &self,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        attempt: [u8; 16],
+    ) -> bool {
+        let _state = self.guard();
+        coverage.release_rebaseline_attempt(scope, attempt)
     }
 
     /// Whether any of `cohort` is still a live numbered receiver.

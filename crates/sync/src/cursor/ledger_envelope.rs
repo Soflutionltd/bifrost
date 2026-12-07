@@ -118,7 +118,9 @@ use super::ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
     ErrorDigest, LedgerEntry, LineageBudget, Observation, OperatorId, ProofStatus, UnixSeconds,
 };
-use super::ledger::{RebaselineDemand, RebaselineReason, RebaselineTarget};
+use super::ledger::{
+    RebaselineDemand, RebaselineReason, RebaselineTarget, StagedRebaseline, StagedRebaselinePrior,
+};
 use crate::error::{Error, LedgerFault};
 use bifrost_types::wire::ledger::{
     decode_diagnostics, decode_domain, decode_error_kind, decode_error_scope, decode_operation,
@@ -149,7 +151,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 23 adds the IdentityListingTooLarge unsupported-reason tag (19).
 // Version 24 adds the per-lane retirement op tables before optional reasons.
 // Version 25 adds rebaseline demands before optional reasons.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 25;
+// Version 26 adds the staged rebaseline undo table after repaired children.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 26;
+const STAGED_REBASELINES_VERSION: u32 = 26;
 const REBASELINE_DEMANDS_VERSION: u32 = 25;
 const RETIREMENT_OPS_VERSION: u32 = 24;
 /// First ledger version whose reason table may carry tag 19.
@@ -311,35 +315,31 @@ fn encode_ledger_layout(
         let demands = ledger.rebaseline_demands();
         write_count(&mut out, demands.len(), "rebaseline demands");
         for demand in demands {
-            out.extend_from_slice(demand.id.as_bytes());
-            match &demand.target {
-                RebaselineTarget::Account => out.push(0),
-                RebaselineTarget::Scope(scope) => {
-                    out.push(1);
-                    write_bytes(&mut out, &encode_scope(scope));
-                }
-            }
-            out.push(match demand.reason {
-                RebaselineReason::UnreadableLedger => 0,
-                RebaselineReason::SchemaReset => 1,
-                RebaselineReason::RestartScope => 2,
-                RebaselineReason::MissingCheckpoint => 3,
-                RebaselineReason::UntrustedInventoryResume => 4,
-                RebaselineReason::UnprovenContinuation => 5,
-            });
-            match &demand.namespace {
-                None => out.push(0),
-                Some(namespace) => {
-                    out.push(1);
-                    write_namespace(&mut out, namespace);
-                }
-            }
+            write_rebaseline_demand(&mut out, demand);
         }
         let repaired = ledger.rebaseline_repaired();
         write_count(&mut out, repaired.len(), "repaired rebaseline children");
         for (scope, namespace) in repaired {
             write_bytes(&mut out, &encode_scope(scope));
             write_namespace(&mut out, namespace);
+        }
+        let staged = &ledger.staged_rebaselines;
+        write_count(&mut out, staged.len(), "staged rebaselines");
+        for entry in staged {
+            out.extend_from_slice(entry.attempt.as_bytes());
+            write_bytes(&mut out, &encode_scope(&entry.scope));
+            out.extend_from_slice(entry.staged.as_bytes());
+            match &entry.prior {
+                StagedRebaselinePrior::Nothing => out.push(0),
+                StagedRebaselinePrior::Demand(demand) => {
+                    out.push(1);
+                    write_rebaseline_demand(&mut out, demand);
+                }
+                StagedRebaselinePrior::Repaired(namespace) => {
+                    out.push(2);
+                    write_namespace(&mut out, namespace);
+                }
+            }
         }
     }
     // Optional v15 extension, keyed by record identity so historical digest
@@ -388,6 +388,73 @@ fn encode_ledger_layout(
         }
     }
     out
+}
+
+fn write_rebaseline_demand(out: &mut Vec<u8>, demand: &RebaselineDemand) {
+    out.extend_from_slice(demand.id.as_bytes());
+    match &demand.target {
+        RebaselineTarget::Account => out.push(0),
+        RebaselineTarget::Scope(scope) => {
+            out.push(1);
+            write_bytes(out, &encode_scope(scope));
+        }
+    }
+    out.push(match demand.reason {
+        RebaselineReason::UnreadableLedger => 0,
+        RebaselineReason::SchemaReset => 1,
+        RebaselineReason::RestartScope => 2,
+        RebaselineReason::MissingCheckpoint => 3,
+        RebaselineReason::UntrustedInventoryResume => 4,
+        RebaselineReason::UnprovenContinuation => 5,
+    });
+    match &demand.namespace {
+        None => out.push(0),
+        Some(namespace) => {
+            out.push(1);
+            write_namespace(out, namespace);
+        }
+    }
+}
+
+fn read_rebaseline_demand(reader: &mut Reader<'_>) -> Result<RebaselineDemand, Error> {
+    let id = uuid::Uuid::from_bytes(reader.array()?);
+    let target = match reader.u8()? {
+        0 => RebaselineTarget::Account,
+        1 => RebaselineTarget::Scope(decode_scope(&reader.bytes()?)?),
+        _ => {
+            return Err(Error::Other(
+                "ledger envelope: unknown rebaseline target".into(),
+            ));
+        }
+    };
+    let reason = match reader.u8()? {
+        0 => RebaselineReason::UnreadableLedger,
+        1 => RebaselineReason::SchemaReset,
+        2 => RebaselineReason::RestartScope,
+        3 => RebaselineReason::MissingCheckpoint,
+        4 => RebaselineReason::UntrustedInventoryResume,
+        5 => RebaselineReason::UnprovenContinuation,
+        _ => {
+            return Err(Error::Other(
+                "ledger envelope: unknown rebaseline reason".into(),
+            ));
+        }
+    };
+    let namespace = match reader.u8()? {
+        0 => None,
+        1 => Some(read_namespace(reader)?),
+        _ => {
+            return Err(Error::Other(
+                "ledger envelope: unknown rebaseline binding".into(),
+            ));
+        }
+    };
+    Ok(RebaselineDemand {
+        id,
+        target,
+        reason,
+        namespace,
+    })
 }
 
 /// Decode a whole `DebtLedger` read from a store row.
@@ -581,47 +648,11 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         let mut ids = std::collections::HashSet::new();
         let mut targets = std::collections::HashSet::new();
         for _ in 0..count {
-            let id = uuid::Uuid::from_bytes(reader.array()?);
-            let target = match reader.u8()? {
-                0 => RebaselineTarget::Account,
-                1 => RebaselineTarget::Scope(decode_scope(&reader.bytes()?)?),
-                _ => {
-                    return Err(Error::Other(
-                        "ledger envelope: unknown rebaseline target".into(),
-                    ));
-                }
-            };
-            let reason = match reader.u8()? {
-                0 => RebaselineReason::UnreadableLedger,
-                1 => RebaselineReason::SchemaReset,
-                2 => RebaselineReason::RestartScope,
-                3 => RebaselineReason::MissingCheckpoint,
-                4 => RebaselineReason::UntrustedInventoryResume,
-                5 => RebaselineReason::UnprovenContinuation,
-                _ => {
-                    return Err(Error::Other(
-                        "ledger envelope: unknown rebaseline reason".into(),
-                    ));
-                }
-            };
-            let namespace = match reader.u8()? {
-                0 => None,
-                1 => Some(read_namespace(&mut reader)?),
-                _ => {
-                    return Err(Error::Other(
-                        "ledger envelope: unknown rebaseline binding".into(),
-                    ));
-                }
-            };
-            if !ids.insert(id) || !targets.insert(target.clone()) {
+            let demand = read_rebaseline_demand(&mut reader)?;
+            if !ids.insert(demand.id) || !targets.insert(demand.target.clone()) {
                 return Err(duplicate("rebaseline demand"));
             }
-            demands.push(RebaselineDemand {
-                id,
-                target,
-                reason,
-                namespace,
-            });
+            demands.push(demand);
         }
         let count = reader.u32()?;
         for _ in 0..count {
@@ -635,6 +666,40 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
                 return Err(duplicate("repaired rebaseline child"));
             }
             repaired.push((scope, namespace));
+        }
+    }
+
+    let mut staged = Vec::new();
+    if version >= STAGED_REBASELINES_VERSION {
+        let count = reader.u32()?;
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..count {
+            let attempt = uuid::Uuid::from_bytes(reader.array()?);
+            let scope = decode_scope(&reader.bytes()?)?;
+            let id = uuid::Uuid::from_bytes(reader.array()?);
+            if !ids.insert(id) {
+                return Err(duplicate("staged rebaseline demand"));
+            }
+            let prior = match reader.u8()? {
+                0 => StagedRebaselinePrior::Nothing,
+                1 => {
+                    let demand = read_rebaseline_demand(&mut reader)?;
+                    if demand.target != RebaselineTarget::Scope(scope.clone()) {
+                        return Err(Error::Other(
+                            "ledger envelope: staged prior belongs to another scope".into(),
+                        ));
+                    }
+                    StagedRebaselinePrior::Demand(demand)
+                }
+                2 => StagedRebaselinePrior::Repaired(read_namespace(&mut reader)?),
+                _ => return Err(Error::Other("ledger envelope: unknown staged prior".into())),
+            };
+            staged.push(StagedRebaseline {
+                attempt,
+                scope,
+                staged: id,
+                prior,
+            });
         }
     }
 
@@ -720,6 +785,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         ledger.put_rebaseline_demand(demand);
     }
     ledger.restore_rebaseline_repaired(repaired);
+    ledger.staged_rebaselines = staged;
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1299,8 +1365,8 @@ mod tests {
         let mut ledger = DebtLedger::new();
         let mut v24 = encode_ledger(&ledger);
         v24[4..8].copy_from_slice(&24u32.to_le_bytes());
-        // The demand count and the repaired-children count.
-        v24.truncate(v24.len() - 8);
+        // The demand, repaired-children and staged undo counts.
+        v24.truncate(v24.len() - 12);
         assert!(decode_ledger(&v24).unwrap().rebaseline_demands().is_empty());
 
         ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);

@@ -279,29 +279,62 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
-- **A reattach's staged rebaseline demands survive an abort the writer never
-  serves.** An aborted reattach now rolls back every demand it staged
-  (`Writer::unwind_staged_demands`), but the undo log is in memory: a detach
-  that stops the writer before the abort, or a crash between staging and the
-  cutover, leaves the staged demands durable. A demand for a scope only the
-  replacement discovered then has no installed cursor and, under incomplete
-  evidence, no binding; with an account demand it holds that demand, and
-  with none there is no destructive marker to resolve it, so it can outlive
-  even a complete rediscovery. A replaced prior demand (a retargeted slot) is
-  lost outright. Designed and sparred: chain link 3 of
-  `notes/REBASERES2-design.md` (durable attempt-owned undo records in a v26
-  ledger table, confirmation keyed to the replacement cutover, orphan
-  recovery at a writer's first ledger load).
+- **Graph recurrence edits can persist a malformed COUNT.** For an
+  inexactly read weekly series with COUNT=10, a patch containing
+  `FREQ=WEEKLY;COUNT=12,12` sends a numbered range of 12 to Graph: the
+  matcher deduplicates the two values before classifying the request as a
+  range edit, and the new branch (`crates/graph/src/account/calendar.rs`,
+  `crates/graph/src/calendar/recurrence.rs`) bypasses the shared recurrence
+  parser, which rejects comma-separated counts. Validate the original COUNT
+  value before normalization. (GRAPHCOUNT cold review
+  01a25092-12b7-74d0-aa26-4ddcfaf03693, P2, filed per the scope-fence rule.)
 
-- **A public folder whose continuity was lost holds the account rebaseline
-  demand until something re-sweeps it.** The EWS live poll certifies only on
-  a continuous cursor (`PublicFolderCursor::continuous`); degrading over the
-  cap or a tracked id with no recorded ChangeKey clears the flag until the
-  next repair, but nothing schedules that repair: the engine reopens a
-  repaired child only when its pin is missing or its anchor moved. Designed
-  and sparred: chain link 2 of `notes/REBASERES2-design.md` (an
-  `Account::cursor_continuity_lost` classifier applied by the drive in its
-  install cut, carried with the registry entry, reopening the child).
+- **A transient ledger failure can lose a successful cutover's commit
+  verdict.** If the store rejects the write that removes a reattach's
+  attempt-owned undo records, `pardon_rows`
+  (`crates/sync/src/engine/writer/provisional.rs`) logs the failure and drops
+  the verdict, and ordinary ledger writes carry the undo records forward. If
+  the attachment ends before a qualifying replacement row is persisted, the
+  next writer treats the cutover as abandoned and restores the old priors.
+  Keeping the verdict for retry after reconciliation and through detach
+  drain would close it; that is a durability guarantee the REBASERES2 design
+  did not rule. (REBASERES2 green cold review 01a25081-be3d-7452-9014-
+  f3ebde37cc14, P2, filed per the scope-fence rule.)
+
+- **A panic inside a reattach's commit hook can abort a committed cut.**
+  `replace_topology_committing`'s hook (`engine/reattach/transaction.rs`)
+  swaps the account and marks the attempt cut, then fences scopes and
+  installs the topology; `guard.swapped` runs only after the hook returns. If
+  the hook unwinds in between, the guard still sees `rollback_owed` and posts
+  an abort for a cutover that happened, undoing the replacement's staged
+  demands. The same ambiguity exists for the account swap itself. Fix by
+  moving the guard's commit-ownership transition (and `admitted`) into the
+  hook at the swap. Found by the REBASERES2 link 5 spar
+  (01a25086-9aa3-78f0-a668-09f74683d5f7), not reproduced.
+
+- **A public folder that loses continuity after the account demand cleared
+  gets no repair.** Once the account rebaseline demand is settled, a later
+  `Account::cursor_continuity_lost` verdict on a public folder re-raises
+  nothing (by design: the demand was a finite sweep, pinned by
+  `a_loss_after_the_parent_cleared_leaves_it_settled`). But the loss is real
+  for live sync: an over-cap poll can drop the tracked id of a message the
+  consumer holds, and its later deletion then goes unreported; shrinking
+  below the cap cannot rebuild the id. Whether a loss owes its own scope
+  repair outside an account demand is a live-sync policy question, and the
+  answer must not depend on store latency (a loss landing during the
+  clearing write behaves as a post-clear one). Found by the REBASERES2 link 2
+  spar (01a25057-95f1-7153-a0b1-eaab8b436f3f).
+
+- **An EWS public-folder certificate can be issued over a missed update via
+  `Probe::Kept`.** An item that changes before the poll's frontier, is
+  outside the mail projection when the atomic scan runs, and is back as mail
+  under the same id by the point read is judged `Kept`: it keeps its old key
+  and flags, the presence verdict supplies no update comparison, and the
+  cycle may still certify (`reduce_public_folder_poll`). The consumer then
+  holds the pre-frontier version at `CaughtUp`. Fix by refusing to certify a
+  cycle with a `Kept` candidate, or by supplying the update evidence (a
+  keyed read). Found by the REBASERES2 link 2 spar
+  (01a25057-95f1-7153-a0b1-eaab8b436f3f), not reproduced.
 
 - **Rebaseline attempts are not drained before detach closes the
   provider.** The repair worker's `JoinSet` aborts its attempt tasks when the
@@ -565,20 +598,6 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
-
-- **The Graph RRULE read projection drops fields that decide which dates
-  occur.** `rrule_from_graph` (`crates/graph/src/calendar/recurrence.rs`)
-  emits no `BYSETPOS` for a relative pattern whose `index` is absent (Graph
-  reads it as `first`, so a first-Monday series reads back as every Monday),
-  and matches weekday names, `index` and `firstDayOfWeek` case-sensitively
-  through `graph_day_to_rrule` / `graph_index_to_setpos`, so `"Sunday"` or
-  `"First"` is silently dropped while `pattern_may_admit` reads them
-  case-insensitively. A missing `dayOfMonth` / yearly `month` and a zero
-  `interval` are dropped too. Consumers see a different series than Graph
-  holds, and the date-only echo then accepts that wrong rule as the stored
-  one. The timed-UNTIL echo already declines these shapes
-  (`projection_is_faithful`); the read side itself is unfixed. (GRAPHUNTIL
-  spar lateral.)
 
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")

@@ -38,7 +38,7 @@
 //! So the engine issues its own monotonic `AckToken` per checkpoint-
 //! bearing publication, and the acknowledgement names it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -157,6 +157,12 @@ impl WalkGeneration {
     }
 }
 
+/// Authority carried by a writer of a resumable change row.
+pub(crate) enum RebaselineRowEvidence<'a> {
+    Receipt(&'a AckToken),
+    Establishment(ScopeFence),
+}
+
 /// Exclusive publication bound, issued only under the coverage ledger lock.
 ///
 /// The second field is the scope's observation epoch at the moment the fence
@@ -224,6 +230,31 @@ impl ScopeFence {
 struct ObservationGate {
     epoch: u64,
     closed: Option<[u8; 16]>,
+}
+
+/// Which rebaseline unit a [`PendingCoverage::with_rebaseline_unit`] send is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebaselineUnit {
+    /// The attempt's Begin: once sent, the attempt owes its cohort an End.
+    Begin([u8; 16]),
+    /// The attempt's End, complete (the writer's splice) or incomplete (the
+    /// attempt's abandonment, however it ends).
+    End { attempt: [u8; 16], complete: bool },
+}
+
+/// One open rebaseline attempt's terminal: who may still send its End.
+///
+/// Separate from the observation gate on purpose. A reset reopens the gate
+/// (it voids the attempt), but the consumer still holds the attempt's stage,
+/// so the End stays owed; and a complete End that reached a receiver keeps the
+/// gate closed until the writer has installed the rebased cursor.
+#[derive(Debug, Clone, Copy)]
+struct RebaselineTerminal {
+    attempt: [u8; 16],
+    /// A complete End reached a receiver: the writer owns the rest (installing
+    /// the rebased cursor, then reopening the gate), and no incomplete End
+    /// may follow.
+    completing: bool,
 }
 
 /// Snapshot of a scope's undelivered-page count, issued by its coverage ledger.
@@ -901,6 +932,15 @@ struct Fences {
     /// it stays bounded exactly as `fenced` does.
     fenced_backfill: HashMap<CursorScope, ScopeFence>,
     fenced_change: HashMap<CursorScope, ScopeFence>,
+    /// Live proof for a durable undo record. A staging write registers the
+    /// scope, and only its replacement's cutover can supply the fence.
+    rebaseline_cutovers: HashMap<(uuid::Uuid, CursorScope), Option<ScopeFence>>,
+    /// Reattach attempts whose cutover committed in this attachment, while
+    /// the ledger still holds one of their undo records. Their staged
+    /// demands belong to the installed view: sweepable, and never inherited
+    /// as undo by a later attempt. A staged demand of an attempt not listed
+    /// here is not swept at all (see `staged_demand_sweepable`).
+    rebaseline_cut: HashSet<uuid::Uuid>,
     fenced_backfill_generations: HashMap<(CursorScope, crate::LaneGeneration), ScopeFence>,
     /// Inventory-fusion establishment windows: which change publications a
     /// delivery disturbance has voided. See `cursor::establishment`. Kept with
@@ -911,9 +951,24 @@ struct Fences {
     /// (or of the account) reopens its gate under a fresh epoch: the reset
     /// itself revokes every producer and voids the attempt.
     observations: HashMap<CursorScope, ObservationGate>,
+    /// Rebaseline attempts that published a Begin and have not yet had their
+    /// End decided (`RebaselineTerminal`). Untouched by resets.
+    terminals: HashMap<CursorScope, RebaselineTerminal>,
 }
 
 impl Fences {
+    /// A Begin always; an End only while its attempt's terminal is open and
+    /// not completing.
+    fn admits_rebaseline_unit(&self, scope: &CursorScope, unit: RebaselineUnit) -> bool {
+        match unit {
+            RebaselineUnit::Begin(_) => true,
+            RebaselineUnit::End { attempt, .. } => self
+                .terminals
+                .get(scope)
+                .is_some_and(|open| open.attempt == attempt && !open.completing),
+        }
+    }
+
     fn observation(&self, scope: &CursorScope) -> ObservationGate {
         self.observations.get(scope).copied().unwrap_or_default()
     }
@@ -981,9 +1036,12 @@ impl Default for Fences {
             fenced_account: PendingCoverage::initial_fence(),
             fenced_backfill: HashMap::new(),
             fenced_change: HashMap::new(),
+            rebaseline_cutovers: HashMap::new(),
+            rebaseline_cut: HashSet::new(),
             fenced_backfill_generations: HashMap::new(),
             establishments: super::establishment::Establishments::default(),
             observations: HashMap::new(),
+            terminals: HashMap::new(),
         }
     }
 }
@@ -1991,6 +2049,117 @@ impl PendingCoverage {
         self.wake_capacity();
     }
 
+    pub(crate) fn track_staged_rebaseline(&self, attempt: uuid::Uuid, scope: CursorScope) {
+        self.guard()
+            .fences
+            .rebaseline_cutovers
+            .entry((attempt, scope))
+            .or_default();
+    }
+
+    pub(crate) fn retain_rebaseline_cutovers(&self, debt: &super::DebtLedger) {
+        let mut ledger = self.guard();
+        ledger
+            .fences
+            .rebaseline_cutovers
+            .retain(|(attempt, scope), _| {
+                debt.staged_rebaselines
+                    .iter()
+                    .any(|entry| entry.attempt == *attempt && entry.scope == *scope)
+            });
+        ledger.fences.rebaseline_cut.retain(|attempt| {
+            debt.staged_rebaselines
+                .iter()
+                .any(|entry| entry.attempt == *attempt)
+        });
+    }
+
+    /// Record that `attempt`'s cutover committed: called in the registry
+    /// critical section that swaps the account, so no End is issued for one
+    /// of its staged demands against the view it replaced.
+    pub(crate) fn mark_rebaseline_cut(&self, attempt: uuid::Uuid) {
+        self.guard().fences.rebaseline_cut.insert(attempt);
+    }
+
+    /// Every attempt whose cutover committed in this attachment and still
+    /// has an undo record.
+    pub(crate) fn rebaseline_cut_attempts(&self) -> Vec<uuid::Uuid> {
+        self.guard().fences.rebaseline_cut.iter().copied().collect()
+    }
+
+    /// Whether `demand` may be swept and settled. A scope demand a reattach
+    /// attempt staged belongs to that attempt's replacement until its cutover
+    /// commits: before it, the only cursor to sweep is the retiring view's,
+    /// and an End settled there would consume the id the attempt's abort
+    /// needs to restore what it replaced. A demand with no undo record (never
+    /// staged, or confirmed) is always sweepable.
+    pub(crate) fn staged_demand_sweepable(
+        &self,
+        debt: &super::DebtLedger,
+        demand: uuid::Uuid,
+    ) -> bool {
+        let ledger = self.guard();
+        debt.staged_rebaselines
+            .iter()
+            .filter(|entry| entry.staged == demand)
+            .all(|entry| ledger.fences.rebaseline_cut.contains(&entry.attempt))
+    }
+
+    /// Called in the registry cut before replacement producers can publish.
+    /// Even if its commit is lost, only a row past this attempt's fence can
+    /// keep the demand. A queued acknowledgement can have passed its claim
+    /// check before the cut, so the row write checks its receipt separately.
+    pub(crate) fn fence_staged_rebaseline_cutover(
+        &self,
+        attempt: uuid::Uuid,
+        scope: &CursorScope,
+        already_fenced: bool,
+    ) -> Option<ScopeFence> {
+        let mut ledger = self.guard();
+        let key = (attempt, scope.clone());
+        if !ledger.fences.rebaseline_cutovers.contains_key(&key) {
+            return None;
+        }
+        let fence = if already_fenced {
+            ledger.fences.scope_fence(scope)
+        } else {
+            let fence = self.burn_fence(&mut ledger);
+            ledger.fences.raise_scope(scope, fence);
+            fence
+        };
+        ledger.fences.rebaseline_cutovers.insert(key, Some(fence));
+        let observed = fence.observed(ledger.fences.observation(scope).epoch);
+        drop(ledger);
+        self.wake_capacity();
+        Some(observed)
+    }
+
+    pub(crate) fn confirm_rebaseline_row(
+        &self,
+        debt: &mut super::DebtLedger,
+        scope: &CursorScope,
+        evidence: RebaselineRowEvidence<'_>,
+    ) {
+        let ledger = self.guard();
+        debt.staged_rebaselines.retain(|entry| {
+            if entry.scope != *scope {
+                return true;
+            }
+            let cut = ledger
+                .fences
+                .rebaseline_cutovers
+                .get(&(entry.attempt, scope.clone()))
+                .copied()
+                .flatten();
+            !cut.is_some_and(|fence| match evidence {
+                RebaselineRowEvidence::Receipt(receipt) => {
+                    self.minted_here(receipt) && !fence.excludes(receipt)
+                }
+                RebaselineRowEvidence::Establishment(stamp) => stamp >= fence,
+            })
+        });
+    }
+
     /// Revoke every fence-guarded producer of every scope, now. Retires
     /// nothing. The schema reset raises it before it touches the registry or
     /// the store.
@@ -2900,8 +3069,10 @@ impl PendingCoverage {
         true
     }
 
-    /// Reopen `scope`'s gate under a fresh epoch, if `attempt` still holds it:
-    /// the splice of its complete End, or its abandonment.
+    /// Reopen `scope`'s gate under a fresh epoch, if `attempt` still holds it.
+    /// Production reopens through `finish_rebaseline_complete` and
+    /// `release_rebaseline_attempt`, which also settle the attempt's terminal.
+    #[cfg(test)]
     pub(crate) fn reopen_observation(&self, scope: &CursorScope, attempt: [u8; 16]) {
         let mut ledger = self.guard();
         if let Some(gate) = ledger.fences.observations.get_mut(scope)
@@ -2910,6 +3081,130 @@ impl PendingCoverage {
             gate.closed = None;
             gate.epoch += 1;
         }
+    }
+
+    /// Send one rebaseline unit under the coverage guard, so who sends an
+    /// attempt's End is decided in the same critical section as the fan-out
+    /// (`RebaselineTerminal`). With `fence`, the scope fence and the current
+    /// lineage must hold, as for any fenced send. A Begin that is sent opens
+    /// the attempt's terminal. An End is refused unless that terminal is
+    /// still open for its attempt: so the writer's complete End and the
+    /// attempt's incomplete End can never both go out, whichever of a lost
+    /// reply, a cancellation or a panic decides the order. An incomplete End
+    /// closes the terminal; a complete End marks it completing only once it
+    /// reached a receiver, so a complete End that reached nobody leaves the
+    /// incomplete one available.
+    ///
+    /// The caller holds the delivery lock (delivery, then coverage) and `send`
+    /// must not take delivery, coverage or writer locks. A panic inside `send`
+    /// between two receivers' channel sends is not recovered: that part of the
+    /// cohort may hold the unit and the terminal is left as it was.
+    pub(crate) fn with_rebaseline_unit<R>(
+        &self,
+        scope: &CursorScope,
+        fence: Option<ScopeFence>,
+        unit: RebaselineUnit,
+        send: impl FnOnce() -> Vec<R>,
+    ) -> Option<Vec<R>> {
+        let mut ledger = self.guard();
+        if let Some(expected) = fence {
+            if ledger.fences.scope_fence(scope) != expected {
+                return None;
+            }
+            if ledger.admit_lineage(scope, &LineageClaim::Current).is_err() {
+                return None;
+            }
+        }
+        if !ledger.fences.admits_rebaseline_unit(scope, unit) {
+            return None;
+        }
+        let reached = send();
+        match unit {
+            RebaselineUnit::Begin(attempt) => {
+                // The ring took it even when no numbered receiver did.
+                ledger.fences.terminals.insert(
+                    scope.clone(),
+                    RebaselineTerminal {
+                        attempt,
+                        completing: false,
+                    },
+                );
+            }
+            RebaselineUnit::End {
+                complete: false, ..
+            } => {
+                ledger.fences.terminals.remove(scope);
+            }
+            RebaselineUnit::End { complete: true, .. } => {
+                if !reached.is_empty()
+                    && let Some(open) = ledger.fences.terminals.get_mut(scope)
+                {
+                    open.completing = true;
+                }
+            }
+        }
+        Some(reached)
+    }
+
+    /// Whether `unit` would be admitted now (`with_rebaseline_unit`'s
+    /// terminal check, without the fence). The caller holds the delivery
+    /// lock, under which every transition out of an open terminal is made,
+    /// so the answer holds until its send.
+    pub(crate) fn rebaseline_unit_admitted(
+        &self,
+        scope: &CursorScope,
+        unit: RebaselineUnit,
+    ) -> bool {
+        self.guard().fences.admits_rebaseline_unit(scope, unit)
+    }
+
+    /// The writer installed the rebased cursor of `attempt`'s complete End:
+    /// close its terminal and reopen the scope's gate under a fresh epoch.
+    pub(crate) fn finish_rebaseline_complete(&self, scope: &CursorScope, attempt: [u8; 16]) {
+        let mut ledger = self.guard();
+        if ledger
+            .fences
+            .terminals
+            .get(scope)
+            .is_some_and(|open| open.attempt == attempt)
+        {
+            ledger.fences.terminals.remove(scope);
+        }
+        if let Some(gate) = ledger.fences.observations.get_mut(scope)
+            && gate.closed == Some(attempt)
+        {
+            gate.closed = None;
+            gate.epoch += 1;
+        }
+    }
+
+    /// The attempt is over on its side: close its terminal (if no End
+    /// closed it) and reopen its gate (if it still holds it). Refused, and
+    /// nothing changes, while its complete End is completing: the writer then
+    /// owns the gate until the rebased cursor is installed. Answers whether
+    /// it released. Called under the delivery lock
+    /// (`ChangeDelivery::release_rebaseline_attempt`), as every transition
+    /// out of an open terminal is.
+    pub(crate) fn release_rebaseline_attempt(
+        &self,
+        scope: &CursorScope,
+        attempt: [u8; 16],
+    ) -> bool {
+        let mut ledger = self.guard();
+        match ledger.fences.terminals.get(scope) {
+            Some(open) if open.attempt == attempt && open.completing => return false,
+            Some(open) if open.attempt == attempt => {
+                ledger.fences.terminals.remove(scope);
+            }
+            _ => {}
+        }
+        if let Some(gate) = ledger.fences.observations.get_mut(scope)
+            && gate.closed == Some(attempt)
+        {
+            gate.closed = None;
+            gate.epoch += 1;
+        }
+        true
     }
 
     /// Snapshot of one scope's undelivered counter. A walk compares two
@@ -3873,6 +4168,76 @@ mod tests {
             observed(pending.scope_fence(&scope), true),
             "a reset reopens the gate under a fresh epoch"
         );
+    }
+
+    /// One End per Begin, whoever asks first: the writer's complete End and
+    /// the attempt's incomplete End exclude each other; a complete End that
+    /// reached nobody leaves the incomplete one owed; a completing End keeps
+    /// the gate closed against the attempt's own release until the writer
+    /// finishes; and a reset, which reopens the gate, does not cancel the End.
+    #[test]
+    fn a_rebaseline_attempt_sends_exactly_one_end() {
+        use super::RebaselineUnit::{Begin, End};
+        let pending = PendingCoverage::new();
+        let scope = scope();
+        let send = |unit, reach: &[u32]| {
+            pending.with_rebaseline_unit(&scope, None, unit, || reach.to_vec())
+        };
+        let complete = |attempt| End {
+            attempt,
+            complete: true,
+        };
+        let incomplete = |attempt| End {
+            attempt,
+            complete: false,
+        };
+        let gate_open = || {
+            pending
+                .with_scope_fence(
+                    &scope,
+                    pending.scope_fence(&scope),
+                    None,
+                    &super::LineageClaim::Unchecked,
+                    true,
+                    || (),
+                )
+                .is_some()
+        };
+
+        assert!(
+            send(incomplete([1; 16]), &[7]).is_none(),
+            "no End for a Begin that never went out"
+        );
+
+        // The complete End reaches a receiver: the incomplete one is refused,
+        // and so is the attempt's release, until the writer installs R.
+        assert!(pending.close_observation(&scope, [1; 16]));
+        assert!(send(Begin([1; 16]), &[7]).is_some());
+        assert_eq!(send(complete([1; 16]), &[7]), Some(vec![7]));
+        assert!(send(incomplete([1; 16]), &[7]).is_none());
+        assert!(!pending.release_rebaseline_attempt(&scope, [1; 16]));
+        assert!(!gate_open(), "the gate stays closed through the install");
+        pending.finish_rebaseline_complete(&scope, [1; 16]);
+        assert!(gate_open());
+        assert!(pending.release_rebaseline_attempt(&scope, [1; 16]));
+
+        // The incomplete End first: the writer's complete End is refused.
+        assert!(pending.close_observation(&scope, [2; 16]));
+        assert!(send(Begin([2; 16]), &[7]).is_some());
+        assert!(send(incomplete([2; 16]), &[7]).is_some());
+        assert!(send(complete([2; 16]), &[7]).is_none());
+        assert!(pending.release_rebaseline_attempt(&scope, [2; 16]));
+        assert!(gate_open());
+
+        // A complete End that reached nobody leaves the incomplete one owed,
+        // and a reset in between does not cancel it.
+        assert!(pending.close_observation(&scope, [3; 16]));
+        assert!(send(Begin([3; 16]), &[]).is_some());
+        assert_eq!(send(complete([3; 16]), &[]), Some(Vec::new()));
+        pending.raise_scope_fence(&scope);
+        assert!(gate_open(), "the reset reopened the gate");
+        assert!(send(incomplete([3; 16]), &[7]).is_some());
+        assert!(send(incomplete([3; 16]), &[7]).is_none(), "only one");
     }
 
     #[test]

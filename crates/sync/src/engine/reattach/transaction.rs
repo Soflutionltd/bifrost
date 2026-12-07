@@ -1272,8 +1272,42 @@ pub(in crate::engine) async fn reattach_phased(
                             !selection_resets.is_empty(),
                         );
                         previous = Some(ctx.current.swap(Arc::new(successor)));
+                        let attempt = guard.attempt.durable_id();
+                        // From the swap, this attempt's staged demands are the
+                        // replacement's to sweep. Before it, none is: an End
+                        // the retiring view swept would consume an id this
+                        // attempt's abort must still undo.
+                        ctx.coverage.mark_rebaseline_cut(attempt);
                         for scope in omitted.iter().chain(selection_resets.keys()) {
                             ctx.control.raise_scope_fence(scope);
+                        }
+                        for (scope, epoch) in &selection_resets {
+                            if ctx.cursors.lifecycle_epoch(scope) == *epoch {
+                                ctx.coverage
+                                    .fence_staged_rebaseline_cutover(attempt, scope, true);
+                            }
+                        }
+                        // Only replacement cursors and cursorless scopes handed
+                        // to replacement establishment can confirm by a later
+                        // row write. Carried cursors still describe the old row.
+                        for scope in admitted.borrow().iter() {
+                            ctx.coverage
+                                .fence_staged_rebaseline_cutover(attempt, scope, false);
+                        }
+                        for (scope, epoch, fence) in &mut deferred_walks {
+                            if ctx.cursors.lifecycle_epoch(scope) == *epoch
+                                && let Some(cut) = ctx
+                                    .coverage
+                                    .fence_staged_rebaseline_cutover(attempt, scope, false)
+                            {
+                                *fence = cut;
+                            }
+                        }
+                        for (scope, epoch, ..) in &staged_waits {
+                            if ctx.cursors.lifecycle_epoch(scope) == *epoch {
+                                ctx.coverage
+                                    .fence_staged_rebaseline_cutover(attempt, scope, false);
+                            }
                         }
                         ctx.delivery.install_topology(evidence.clone());
                     },

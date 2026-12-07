@@ -16,9 +16,12 @@ fn retiring_a_deleted_scope_revokes_its_producers_before_its_cursor() {
     let epoch = cursors.lifecycle_epoch(&cursor.scope);
     retire_deleted_scope(&cursors, &control, &cursor.scope);
     assert!(!cursors.put_if(
-        cursor.clone(),
-        crate::LaneGeneration::default(),
-        None,
+        crate::cursor::RegisteredCursor {
+            cursor: cursor.clone(),
+            lane_generation: Some(crate::LaneGeneration::default()),
+            chain: None,
+            continuity_lost: false,
+        },
         || coverage.scope_fence(&cursor.scope) == old
     ));
     assert!(cursors.snapshot(&cursor.scope).is_none());

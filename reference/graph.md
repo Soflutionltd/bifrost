@@ -163,9 +163,13 @@ owed. Degrading over the cap clears it until the next repair, and so
 does a tracked id with no recorded ChangeKey, because either baseline can
 absorb a change the consumer never got. Every other cycle ends in `Done`. A
 repaired folder's first poll scans at once, so it certifies the continuation
-the account demand's children proof waits for. A folder that cannot be
+the account demand's children proof waits for. `Account::cursor_continuity_lost`
+answers `!continuous` for a public-folder cursor (same decode and scope/payload
+match as `rebaseline_domain`, `false` on a decode failure), so a repaired
+folder whose cursor later loses continuity is reopened by the engine and
+swept again rather than held with nothing scheduled. A folder that cannot be
 certified, such as a degraded or over-1,000-row folder, keeps the account demand
-owed. A scan row whose ChangeKey went unobserved keeps the prior key in the
+owed, and its scope repair stays owed and retried. A scan row whose ChangeKey went unobserved keeps the prior key in the
 baseline, so the next keyed scan still reports an update made meanwhile.
 
 ## Module layout
@@ -568,8 +572,22 @@ review-only rounds and immediately caught four defects, and the marginal gain
 Calendar/contact primitives live in `calendar.rs` and `contacts.rs`. Graph
 calendar `color` is a provider token (not projected); reads request `Prefer:
 outlook.timezone="UTC"`. Inbound, Graph's daily/weekly/monthly/yearly
-patterns map to an RRULE and an unrecognised inbound pattern shape is omitted;
-an absolute day 29 to 31 that some month of the pattern lacks is read as
+patterns map to an RRULE and an unrecognised inbound pattern shape is omitted.
+Every field is read the way Graph holds it, by one set of readers that the
+write path's admission check shares: weekday, `index` and `firstDayOfWeek`
+names in any case (Graph's own examples capitalise weekdays), an absent
+relative `index` as Graph's documented default `first` (`BYSETPOS=1`), an
+EWS yearly pattern (which has no `Interval` element) as interval one, and an
+EWS range end with a zone suffix by its leading date. A field that still
+cannot be read (an unrecognised name, a missing or out-of-range day or month,
+a missing interval or one outside 1 to `i32::MAX`, a count outside that
+range, an unparseable or missing end date, a missing or unknown range) is
+left out so the rule falls back to what RFC 5545 takes from `DTSTART`, the
+rule still parses under the shared rule grammar (no `BYSETPOS` without its
+`BYDAY`, no yearly `BYMONTHDAY` or relative parts without their month, no
+out-of-range number), and the event's recurrence is marked `incomplete`; an
+Outlook user expects a meeting Graph returned oddly still shown as recurring,
+not turned into a one-off or failed. An absolute day 29 to 31 that some month of the pattern lacks is read as
 `BYMONTHDAY=28,..,N;BYSETPOS=-1`, since Exchange places it on such a month's
 last day where a plain RFC 5545 `BYMONTHDAY=N` would skip the month; a weekly pattern with an interval above one also carries `WKST` from
 `firstDayOfWeek` (Graph's default Sunday when absent, RFC 5545's Monday
@@ -621,11 +639,42 @@ the stored end when the cutoff rule below, judged against the fetched event
 start (the anchor a replacement would use) and the stored pattern, lands on
 exactly the stored end date, so a client re-sending the rule it wrote keeps
 its series. It is not an echo where that start cannot be dated or the cutoff
-is undeterminable, nor where the read projection dropped a stored field that
-decides which dates occur (an absent or unrecognised relative `index`, an
-empty or unrecognised weekday list, a missing day or month, a zero interval,
-an unrecognised week start on a multi-week series), since the cutoff would
-then be judged on a different series than the rule names. Any other rule replaces the series and is anchored on the fetched
+is undeterminable. An echo of an inexact projection (the read projection could
+not read a stored field that decides which dates occur) is still an echo, DATE
+or timed: the client re-sending exactly the rule it was shown is not asking to
+change the schedule, and compiling it as a replacement would overwrite the
+stored series with the lossy one. The timed cutoff is placed on the stored
+pattern, the series being kept, whose admission check proves only from fields
+it can read, so cutting the stored series there and finding its own end means
+it is unchanged. For the same reason the shown rule of an inexact projection
+with only its range changed is a range edit, not a replacement: `UNTIL` moved
+or added, `COUNT` changed or added, or a shown end dropped. The PATCH sends
+the stored recurrence back with pattern, range start and zone as Graph holds
+them and the range rewritten whole, whatever kind it had: an `endDate` range
+ending on the new inclusive end (a DATE as is, a timed cutoff placed as
+above), a `numbered` range of the new count, or `noEnd`, the unused terminal
+fields left out. An Outlook user changing when a series ends expects its days
+kept, and the request is no evidence the lossy pattern was meant. A `COUNT` is
+counted by Graph from the kept range start, the origin the shown `COUNT` was
+read from, so it means what the consumer read. An explicit bound replaces an
+unreadable stored one (an unreadable end or count, an unknown range kind);
+the shown rule, which left that bound out, is still an echo. A `COUNT` outside
+1 to 2^31-1 is refused. An end is refused before the stored range start or the
+event start (the first occurrence) or where the stored pattern proves the
+range empty, and refused as `Unsupported` where the stored range start cannot
+be read, where an end moved earlier, or added to a series with no readable
+`endDate` (Graph returns a placeholder `endDate` on other range kinds), has no
+datable event start to prove the first occurrence kept, or where a timed
+cutoff cannot be placed (no datable start, an undeterminable cutoff), rather
+than compiled into the lossy rule. A caller
+that does mean to replace the pattern spells a part the shown rule left out.
+An explicit `INTERVAL=1` counts as one where the stored interval could not be
+read, and `WKST=MO` on a weekly series not known to run every week whose week
+start is not known to be Monday (the shown rule leaves the week start out
+there even when it reads Sunday), since each then supplies or changes a field
+the shown rule did not carry; where the field was read as the default or
+decides nothing, the default is read as the default. Over an exact projection the
+same request is an ordinary replacement. Any other rule replaces the series and is anchored on the fetched
 event's start, the rule's DTSTART, dated in the series zone and decoded under
 the event's fetched all-day mode; never on the stored range start, which Graph
 may hold earlier than the event start, where Graph would then add meetings the
@@ -636,7 +685,7 @@ guess, including on a series reporting no zone at all, whose UTC-read start
 has no knowable local date. The echo is recognised before the rule is
 compiled, both before the fetch (where only a malformed rule is refused) and
 after it, since Graph may hold a series in a shape this writer would refuse to
-produce (a relative yearly pattern with its `index` left to Graph's default
+produce (a relative yearly pattern with an `index` the projection cannot read
 reads back as every Monday of a month). On an event that does not recur yet a
 startless rule is `Unsupported`, since its UTC-normalised start can sit on a
 different day than the local one Graph wants and an empty `startDate` is never

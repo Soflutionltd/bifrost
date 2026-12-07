@@ -333,7 +333,15 @@ impl Writer {
         }
         self.coverage
             .raise_generation_floor(ledger.latest_generation());
-        let staged = ledger.clone();
+        let mut staged = ledger.stage();
+        // A saved receipt is foreign, so it cannot vouch for a live cutover.
+        // First-load recovery already unwound the preceding attachment's
+        // unconfirmed records before adoption could read their change lanes.
+        self.coverage.confirm_rebaseline_row(
+            &mut staged,
+            scope,
+            crate::cursor::coverage::RebaselineRowEvidence::Receipt(&request.publication),
+        );
         self.store
             .apply_transition(
                 &self.account_id,
@@ -341,10 +349,11 @@ impl Writer {
                     row_tag: Some(chain.tag),
                     expected_generation: Some(generation),
                     checkpoint: request.checkpoint.clone(),
-                    ledger: staged,
+                    ledger: (*staged).clone(),
                 },
             )
             .await?;
+        staged.commit(ledger);
         tracing::info!(
             target: "bifrost.sync.changes",
             account = ?self.account_id,

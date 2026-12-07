@@ -189,24 +189,24 @@ Provider shutdown guards remain active inside these admitted streams.
 The trait is intentionally broad. Its methods group by independent lane as
 follows:
 
-| Lane | Methods |
-|---|---:|
-| capabilities, provider metadata, and scheduling controls | 5 |
-| cursor discovery, lifecycle, inventory, hydration stream, and changes | 12 |
-| push | 4 |
-| blob and raw-message reads | 3 |
-| streaming bulk mutation | 8 |
-| mail mutation primitives | 8 |
-| compose, attachment, draft, and scheduled-send operations | 10 |
-| search | 2 |
-| containers | 5 |
-| settings | 5 |
-| filters | 5 |
-| contacts and directory | 10 |
-| calendar | 9 |
-| typed thread and message hydration | 2 |
-| provider hooks for thread operations and autocomplete | 4 |
-| close | 1 |
+| Lane |
+|---|
+| capabilities, provider metadata, and scheduling controls |
+| cursor discovery, lifecycle, classification, inventory, hydration stream, and changes |
+| push |
+| blob and raw-message reads |
+| streaming bulk mutation |
+| mail mutation primitives |
+| compose, attachment, draft, and scheduled-send operations |
+| search |
+| containers |
+| settings |
+| filters |
+| contacts and directory |
+| calendar |
+| typed thread and message hydration |
+| provider hooks for thread operations and autocomplete |
+| close |
 
 `Account::cursor_selection_changed` classifies a stored cursor against
 the current native selection without I/O. Providers return true only
@@ -214,6 +214,15 @@ when a scope key still exists but names a different native selection.
 The engine fences and re-establishes that scope and records a consumer
 rebaseline demand. Cursor decoding errors keep their ordinary recovery
 classification. JMAP uses this hook for its primary Type slots.
+
+`Account::cursor_continuity_lost` is its sibling: a pure classifier,
+default `false`, answering true for a cursor whose baseline no longer
+stands for everything the consumer was told, so no continuation proof can
+rest on it. The engine records the verdict on the registry entry, refuses
+certificates for it, reopens a repaired scope holding it while an account
+rebaseline is owed, and refuses to complete a repair whose rebased cursor
+already has it (`reference/sync.md`, "Continuation certificates"). Graph
+answers it for public-folder cursors.
 
 Push, contacts and directory, calendar, filters, and settings are genuinely
 independent optional lanes. They are already separated at the behavioral

@@ -127,7 +127,14 @@ impl CursorRegistry {
         let Some((key, entry)) = self.key_locked(&state, scope, current) else {
             return false;
         };
-        if key.generation != generation || current != fence || &entry != expected {
+        // An entry whose cursor lost continuity proves nothing, whatever its
+        // provider claimed: the certificate would outlive the baseline it
+        // spoke for.
+        if key.generation != generation
+            || current != fence
+            || &entry != expected
+            || entry.continuity_lost
+        {
             return false;
         }
         state
@@ -215,7 +222,18 @@ impl CursorRegistry {
         let published = publish(position, entry.lane_generation);
         if published.is_some() {
             state.validations.remove(scope);
-            self.put_locked(&mut state, rebased, entry.lane_generation, Some(position));
+            // The attempt completes only on a rebased cursor its account
+            // classifies as continuous (`engine::rebaseline::enumerate`), so
+            // the repaired entry starts without the loss.
+            self.put_locked(
+                &mut state,
+                super::RegisteredCursor {
+                    cursor: rebased,
+                    lane_generation: entry.lane_generation,
+                    chain: Some(position),
+                    continuity_lost: false,
+                },
+            );
         }
         Some((position, published))
     }
@@ -230,7 +248,9 @@ impl CursorRegistry {
 mod tests {
     use bifrost_types::{CursorScope, FolderId, LiveFrontier};
 
-    use crate::cursor::{ChainPosition, CursorRegistry, LaneGeneration, PendingCoverage};
+    use crate::cursor::{
+        ChainPosition, CursorRegistry, LaneGeneration, PendingCoverage, RegisteredCursor,
+    };
     use crate::test_common as common;
 
     /// The splice keeps the chain epoch, so a certificate recorded against
@@ -246,6 +266,7 @@ mod tests {
             cursor: common::cursor_for(&scope, b"live"),
             lane_generation: Some(LaneGeneration::default()),
             chain: Some(ChainPosition::start(None)),
+            continuity_lost: false,
         };
         registry.put_registered(entry.clone());
         let (key, _) = registry
@@ -272,6 +293,111 @@ mod tests {
         assert!(
             registry.current_validations(&coverage).is_empty(),
             "no certificate of the pre-splice continuation survives the splice"
+        );
+    }
+
+    fn installed(registry: &CursorRegistry, scope: &CursorScope, lost: bool) -> RegisteredCursor {
+        let entry = RegisteredCursor {
+            cursor: common::cursor_for(scope, b"live"),
+            lane_generation: Some(LaneGeneration::default()),
+            chain: Some(ChainPosition::start(None)),
+            continuity_lost: lost,
+        };
+        registry.put_registered(entry.clone());
+        entry
+    }
+
+    fn certify(
+        registry: &CursorRegistry,
+        coverage: &PendingCoverage,
+        scope: &CursorScope,
+        entry: &RegisteredCursor,
+    ) -> bool {
+        let (key, _) = registry
+            .continuation_key(scope, coverage)
+            .expect("an installed continuation");
+        registry.record_validation(
+            scope,
+            key.generation,
+            entry,
+            key.fence,
+            coverage,
+            LiveFrontier::new(tokio::time::Instant::now()),
+            None,
+        )
+    }
+
+    /// A provider that ends a poll with `CaughtUp` on a cursor that lost
+    /// continuity proves nothing: the certificate is refused.
+    #[test]
+    fn an_entry_that_lost_continuity_refuses_a_certificate() {
+        let scope = CursorScope::Folder(FolderId("public".into()));
+        let registry = CursorRegistry::new();
+        let coverage = PendingCoverage::new();
+        let entry = installed(&registry, &scope, true);
+        assert!(!certify(&registry, &coverage, &scope, &entry));
+        assert!(registry.current_validations(&coverage).is_empty());
+    }
+
+    /// The drive's install of a lost entry drops the scope's standing
+    /// certificate in the same cut, even when its publication reached a
+    /// receiver (no delivery gap).
+    #[test]
+    fn a_published_loss_drops_the_scopes_certificate() {
+        let scope = CursorScope::Folder(FolderId("public".into()));
+        let registry = CursorRegistry::new();
+        let coverage = PendingCoverage::new();
+        let entry = installed(&registry, &scope, false);
+        assert!(certify(&registry, &coverage, &scope, &entry));
+        let generation = registry.drive_generation(&scope);
+        let lost = RegisteredCursor {
+            cursor: common::cursor_for(&scope, b"degraded"),
+            continuity_lost: true,
+            ..entry
+        };
+        let published = registry.publish_if_drive_generation_gated(
+            Some(lost),
+            &scope,
+            generation,
+            || Some(()),
+            |()| false,
+        );
+        assert_eq!(published, Some(Some(())));
+        assert!(
+            registry.current_validations(&coverage).is_empty(),
+            "the certificate of the continuous baseline does not outlive the loss"
+        );
+    }
+
+    /// The loss is part of the entry: a cutover's overlay of the live cursor
+    /// and a rechain both keep it, where a marker kept beside the entry
+    /// would be lost at the cutover.
+    #[test]
+    fn the_loss_travels_through_a_cutover_overlay_and_a_rechain() {
+        let scope = CursorScope::Folder(FolderId("public".into()));
+        let registry = CursorRegistry::new();
+        let entry = installed(&registry, &scope, true);
+        registry.rechain_if(
+            &scope,
+            &entry.cursor,
+            entry.chain,
+            ChainPosition::start(None),
+        );
+        assert!(
+            registry
+                .snapshot_registered(&scope)
+                .is_some_and(|entry| entry.continuity_lost)
+        );
+        // The staged registry holds the same scope without the loss, as a
+        // replacement discovery would install it.
+        let staged = CursorRegistry::new();
+        installed(&staged, &scope, false);
+        registry.replace_topology_preserving_cursors(&staged);
+        assert!(
+            registry
+                .snapshot_registered(&scope)
+                .is_some_and(|entry| entry.continuity_lost),
+            "the retained live entry carries its loss across the cutover"
         );
     }
 }

@@ -124,6 +124,9 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                 crate::RebaselineTarget::Scope(scope) => Some((scope.clone(), demand.id)),
                 _ => None,
             })
+            // A reattach's staged demand waits for its cutover: the writer
+            // refuses its End before it, so do not spend an enumeration.
+            .filter(|(_, id)| slot.coverage.staged_demand_sweepable(&ledger, *id))
             .collect();
         let parent = ledger
             .rebaseline_demands()
@@ -197,7 +200,9 @@ pub(super) async fn run(slot: Arc<AccountSlot>) {
                         in_flight.remove(&id);
                         result
                     }
-                    // A panicked attempt frees its scope and backs off.
+                    // A panicked attempt frees its scope and backs off. Its
+                    // `AttemptGuard` already sent the cohort the incomplete
+                    // End while unwinding.
                     Err(error) => {
                         if let Some(scope) = in_flight.remove(&error.id()) {
                             scopes.entry(scope).or_default().fail(Duration::ZERO);
@@ -261,29 +266,72 @@ fn begin_event(
     )
 }
 
-/// Close an attempt that will publish no complete End: a tokenless
-/// incomplete End to the cohort members still live, so a consumer drops the
-/// attempt's sweep state.
-fn abandon(
-    slot: &AccountSlot,
-    scope: &CursorScope,
+/// Ends an attempt however it ends: an explicit incomplete exit, a panic
+/// unwinding through the attempt (a provider stream, the enumeration, the
+/// writer call), or the task's cancellation (the worker's `JoinSet` aborts
+/// its attempts when it returns). Armed before the Begin cut.
+///
+/// On drop, in this order: the tokenless incomplete End to the cohort
+/// members still live, so a consumer drops the attempt's stage; the release
+/// of the attempt's terminal and observation gate; then the activity guard,
+/// so a pause or `checkpoint_now` never reports quiescence before the End is
+/// decided. Who sends the End is decided under the delivery and coverage
+/// locks (`PendingCoverage::with_rebaseline_unit`), not by this guard: the
+/// incomplete End is refused once the writer's complete End reached a
+/// receiver, and the writer's is refused once this one went out, so a lost
+/// reply or a cancellation racing the splice cannot send both. While the
+/// complete End is completing, the release is refused too and the writer
+/// reopens the gate after installing the rebased cursor.
+///
+/// A detach closes delivery before it stops the workers, so an attempt
+/// cancelled by a detach sends nothing: the end of the stream discards the
+/// stage (`reference/sync.md`, consumer contract).
+struct AttemptGuard {
+    delivery: Arc<crate::delivery::ChangeDelivery>,
+    coverage: Arc<crate::cursor::PendingCoverage>,
+    scope: CursorScope,
     demand: uuid::Uuid,
     attempt: uuid::Uuid,
-    cohort: &[ReceiverSequence],
-) {
-    // Unfenced: it authorizes nothing, and a reset racing it must not leave
-    // the consumer's attempt open.
-    let _ = slot.delivery.send_rebaseline_unit(
-        || end_event(scope, demand, attempt, false, None, None),
-        Some(cohort),
-        true,
-        &slot.coverage,
-        scope,
-        None,
-    );
-    // Observations made while the attempt held the gate are refused even
-    // after it reopens: the epoch moves again.
-    slot.coverage.reopen_observation(scope, *attempt.as_bytes());
+    /// The receivers that took the Begin; empty until the Begin answers.
+    cohort: Vec<ReceiverSequence>,
+    activity: Option<crate::control::SyncActivityGuard>,
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        // Unfenced: it authorizes nothing, and a reset racing it must not
+        // leave the consumer's attempt open. Refused (nothing sent) when no
+        // Begin went out or the End was already decided.
+        let _ = self.delivery.send_rebaseline_unit(
+            || {
+                Some(end_event(
+                    &self.scope,
+                    self.demand,
+                    self.attempt,
+                    false,
+                    None,
+                    None,
+                ))
+            },
+            Some(&self.cohort),
+            true,
+            &self.coverage,
+            &self.scope,
+            None,
+            crate::cursor::coverage::RebaselineUnit::End {
+                attempt: *self.attempt.as_bytes(),
+                complete: false,
+            },
+        );
+        // Observations made while the attempt held the gate are refused even
+        // after it reopens: the epoch moves again.
+        let _ = self.delivery.release_rebaseline_attempt(
+            &self.coverage,
+            &self.scope,
+            *self.attempt.as_bytes(),
+        );
+        drop(self.activity.take());
+    }
 }
 
 /// Answers once the drive boundary asks for anything but `Run`: a pause, a
@@ -401,20 +449,6 @@ async fn attempt(
     }
 }
 
-/// Reopens a scope's observation gate when an attempt ends however it ends.
-/// A no-op once the attempt's own reopening has run.
-struct GateGuard {
-    coverage: Arc<crate::cursor::PendingCoverage>,
-    scope: CursorScope,
-    attempt: [u8; 16],
-}
-
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        self.coverage.reopen_observation(&self.scope, self.attempt);
-    }
-}
-
 struct LeasedAttempt<'a> {
     incarnation: &'a Arc<crate::types::Incarnation>,
     account: &'a dyn Account,
@@ -472,6 +506,21 @@ async fn leased_attempt(
         return Attempt::NotReady;
     }
     let attempt = uuid::Uuid::new_v4();
+    let crate::engine::drive_start::Admitted {
+        activity, permit, ..
+    } = admitted;
+    // Every exit from here, a panic or a cancellation included, ends the
+    // attempt through this guard: the End owed for a Begin that went out,
+    // the gate, then the activity.
+    let mut ending = AttemptGuard {
+        delivery: Arc::clone(&slot.delivery),
+        coverage: Arc::clone(coverage),
+        scope: scope.clone(),
+        demand,
+        attempt,
+        cohort: Vec::new(),
+        activity: Some(activity),
+    };
     // Begin closes the scope's observation gate in its own cut: from here no
     // backfill page or repair hint observed before the splice is applied.
     let Some((_, cohort)) = cursors.with_continuation(scope, coverage, |keyed| {
@@ -479,31 +528,22 @@ async fn leased_attempt(
             && coverage.close_observation(scope, *attempt.as_bytes()))
         .then(|| {
             slot.delivery.send_rebaseline_unit(
-                || begin_event(scope, demand, attempt, domain.clone()),
+                || Some(begin_event(scope, demand, attempt, domain.clone())),
                 None,
                 true,
                 coverage,
                 scope,
                 Some(key.fence),
+                crate::cursor::coverage::RebaselineUnit::Begin(*attempt.as_bytes()),
             )
         })?
     }) else {
-        coverage.reopen_observation(scope, *attempt.as_bytes());
         return Attempt::NotReady;
     };
-    // Every exit, a panicking provider stream included, reopens the gate.
-    let _gate = GateGuard {
-        coverage: Arc::clone(coverage),
-        scope: scope.clone(),
-        attempt: *attempt.as_bytes(),
-    };
+    ending.cohort.clone_from(&cohort);
     if cohort.is_empty() {
-        coverage.reopen_observation(scope, *attempt.as_bytes());
         return Attempt::NoReceivers;
     }
-    let crate::engine::drive_start::Admitted {
-        activity, permit, ..
-    } = admitted;
     let mut admission = crate::engine::drive_start::StreamAdmission {
         scheduler: &slot.scheduler,
         account_id: &account_id,
@@ -534,12 +574,11 @@ async fn leased_attempt(
     // the lease stay held through the writer's decision, so a pause or a
     // `checkpoint_now` never reports quiescence with a splice still queued.
     drop(admission);
+    // Each incomplete exit below ends the attempt through `ending`.
     let Some(rebased) = rebased else {
-        abandon(slot, scope, demand, attempt, &cohort);
         return Attempt::Incomplete;
     };
     if boundary.peek() != crate::cancel::BoundaryRequest::Run || preempted.is_cancelled() {
-        abandon(slot, scope, demand, attempt, &cohort);
         return Attempt::Incomplete;
     }
     let delivered = slot
@@ -556,27 +595,21 @@ async fn leased_attempt(
             cohort: cohort.clone(),
         })
         .await;
-    drop(activity);
+    // `ending` drops on return, after the writer's answer: its incomplete
+    // End is refused once the complete End reached a receiver (the writer
+    // reopened the gate when it installed R), and sent otherwise - a stale
+    // splice, a writer error, or a writer that stood down before serving the
+    // request.
     match delivered {
-        Ok(EndDelivery::Delivered(reached)) => {
-            coverage.reopen_observation(scope, *attempt.as_bytes());
-            Attempt::Delivered(Held {
-                demand,
-                key,
-                domain,
-                domain_of,
-                cohort: reached,
-            })
-        }
-        Ok(EndDelivery::Stale) => {
-            abandon(slot, scope, demand, attempt, &cohort);
-            Attempt::Incomplete
-        }
+        Ok(EndDelivery::Delivered(reached)) => Attempt::Delivered(Held {
+            demand,
+            key,
+            domain,
+            domain_of,
+            cohort: reached,
+        }),
         Err(Error::ShuttingDown) => Attempt::Stopped,
-        Err(_) => {
-            abandon(slot, scope, demand, attempt, &cohort);
-            Attempt::Incomplete
-        }
+        Ok(EndDelivery::Stale) | Err(_) => Attempt::Incomplete,
     }
 }
 
@@ -700,7 +733,11 @@ async fn enumerate(
                     Some(bifrost_types::Checkpoint::Change(rebased)) => rebased.clone(),
                     _ => return None,
                 };
-                return complete.then_some(rebased);
+                // A rebased cursor that already cannot carry a continuation
+                // proof would install a repaired child no certificate can
+                // ever validate: the sweep is not a repair, and its stage
+                // must be discarded rather than applied.
+                return (complete && !account.cursor_continuity_lost(&rebased)).then_some(rebased);
             }
             _ => return None,
         }

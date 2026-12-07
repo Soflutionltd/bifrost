@@ -312,6 +312,108 @@ async fn the_end_splices_the_rebased_cursor_and_its_ack_makes_it_durable() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// A reattach attempt's staged demand belongs to its replacement until the
+/// cutover commits. While the attempt is in flight the retiring view's
+/// cursor is not swept under the staged id, so an abort finds it and puts
+/// the prior demand back verbatim. Once the attempt is marked cut, the same
+/// staged demand is swept and settles.
+#[tokio::test(start_paused = true)]
+async fn a_staged_demand_is_not_swept_before_its_cutover() {
+    let id = AccountId("rebaseline-staged-before-cut".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let mut seed = DebtLedger::new();
+    seed.put_rebaseline_demand(crate::RebaselineDemand::new(
+        RebaselineTarget::Scope(inbox()),
+        RebaselineReason::RestartScope,
+    ));
+    let prior = seed.rebaseline_demands()[0].clone();
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    store.put_ledger(&id, fence, seed).await.expect("seed");
+    let engine = attach(&id, &store, account(false)).await;
+    let slot = engine.slot(&id).expect("slot");
+    let writer = slot.writer();
+    // Staged before any receiver subscribes, so the prior is never swept.
+    let attempt = crate::engine::ReattachAttempt::for_test(7);
+    writer
+        .prepare_selection_resets(
+            attempt,
+            vec![(inbox(), slot.coverage.scope_fence(&inbox()))],
+        )
+        .await
+        .expect("staged");
+    let staged = store
+        .get_ledger(&id)
+        .await
+        .expect("ledger")
+        .rebaseline_demands()[0]
+        .id;
+    assert_ne!(staged, prior.id);
+
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    // A consumer acknowledges everything, complete Ends included: the
+    // writer, not the consumer, must keep the staged id unsettled.
+    let (mut began, mut completed) = (false, false);
+    let window = tokio::time::Instant::now() + Duration::from_secs(120);
+    while tokio::time::Instant::now() < window {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(5), receiver.recv()).await {
+            began |= begins(&event);
+            completed |= end_of(&event) == Some(true);
+            if event.checkpoint.is_some()
+                && let Some(token) = event.ack_token().cloned()
+            {
+                let _ = engine.ack(&id, token).await;
+            }
+        }
+    }
+    assert!(writer.reattach_abort(attempt).await);
+    let restored = store.get_ledger(&id).await.expect("ledger");
+    assert_eq!(restored.rebaseline_demands().len(), 1);
+    assert_eq!(
+        restored.rebaseline_demands()[0].id,
+        prior.id,
+        "the prior is back"
+    );
+    assert!(!completed, "no complete End was issued for the staged id");
+    assert!(!began, "the worker spent no enumeration on the staged id");
+
+    // A second attempt stages again and cuts: now the sweep runs and settles.
+    let attempt = crate::engine::ReattachAttempt::for_test(8);
+    writer
+        .prepare_selection_resets(
+            attempt,
+            vec![(inbox(), slot.coverage.scope_fence(&inbox()))],
+        )
+        .await
+        .expect("staged");
+    slot.coverage.mark_rebaseline_cut(attempt.durable_id());
+    // A sweep of the restored prior may already be in flight; its End is
+    // stale against the new staged id. The staged demand's own End settles.
+    let mut settled = false;
+    for _ in 0..3 {
+        let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+        let token = end.ack_token().cloned().expect("token");
+        if matches!(
+            engine.ack(&id, token).await.expect("ack"),
+            AckOutcome::RebaselineSettled { .. }
+        ) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "the cut attempt's staged demand is swept and settles"
+    );
+    let settled = store.get_ledger(&id).await.expect("ledger");
+    assert!(settled.rebaseline_demands().is_empty());
+    assert!(
+        settled.staged_rebaselines.is_empty(),
+        "settlement spends the cut attempt's undo record"
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A complete enumeration that names no rebased cursor cannot splice: the
 /// attempt ends with an incomplete End and the demand stays owed.
 #[tokio::test(start_paused = true)]
@@ -478,6 +580,43 @@ async fn a_backfill_page_is_refused_for_the_duration_of_a_repair_attempt() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// A provider whose enumeration panics after the Begin went out unwinds the
+/// attempt task. The cohort holds a stage under that attempt, so the unwind
+/// must still close it with a tokenless incomplete End; the demand stays.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_panics_after_its_begin_ends_incomplete() {
+    let id = AccountId("rebaseline-panicked".into());
+    let store = seeded(&id).await;
+    let mut stub = account(false);
+    stub.rebaseline_hook = Some(Arc::new(|_| -> Vec<InventoryEvent> {
+        panic!("provider enumeration panicked")
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let _ = receiver.try_recv().expect("marker");
+    let mut began = false;
+    let end = loop {
+        let event = tokio::time::timeout(Duration::from_secs(600), receiver.recv())
+            .await
+            .expect("an End after the panic")
+            .expect("open");
+        began |= begins(&event);
+        if let Some(complete) = end_of(&event) {
+            break (complete, event.ack_token().is_some());
+        }
+    };
+    assert!(began, "the End closes a Begin the receiver took");
+    assert_eq!(end, (false, false), "an incomplete, tokenless End");
+    assert!(
+        demands(&store, &id)
+            .await
+            .contains(&RebaselineTarget::Scope(inbox())),
+        "a panicked sweep settles nothing"
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// An attempt a pause abandons has already published tagged pages. The
 /// consumer stages those under the attempt id, so the abandonment must reach
 /// it as an incomplete End that carries no token and settles nothing: the
@@ -541,6 +680,186 @@ async fn an_abandoned_attempt_ends_incomplete_after_its_staged_pages() {
         "an abandoned sweep settles nothing"
     );
     pausing.abort();
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+const LOST: &[u8] = b"lost";
+
+/// The stub's continuity classifier: a cursor whose state is `LOST` lost it
+/// (a public folder that degraded or lost a ChangeKey).
+fn lost_continuity(cursor: &bifrost_types::ChangeCursor) -> bool {
+    cursor.server_state.bytes == LOST
+}
+
+/// Ack every checkpoint-bearing event that arrives within `window`.
+async fn consume_for(
+    engine: &SyncEngine,
+    id: &AccountId,
+    receiver: &mut ChangesReceiver,
+    window: Duration,
+) {
+    let until = tokio::time::Instant::now() + window;
+    while tokio::time::Instant::now() < until {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(5), receiver.recv()).await
+            && event.checkpoint.is_some()
+            && let Some(token) = event.ack_token().cloned()
+        {
+            let _ = engine.ack(id, token).await;
+        }
+    }
+}
+
+/// A repaired child whose live polls of the rebased chain lose continuity
+/// (the provider still claiming `CaughtUp`) never certifies, so its anchor
+/// never moves and its pin still matches. It must be swept again, reason
+/// `UnprovenContinuation`, with the account demand still owed - not held
+/// with nothing scheduled.
+#[tokio::test(start_paused = true)]
+async fn a_repaired_child_whose_cursor_loses_continuity_is_swept_again() {
+    let id = AccountId("rebaseline-continuity-lost".into());
+    let store = seeded(&id).await;
+    let mut stub = account(false);
+    stub.cursor_continuity_lost = lost_continuity;
+    stub.changes_hook = Some(Arc::new(|cursor| {
+        vec![SyncEvent::CaughtUp {
+            checkpoint: Some(Checkpoint::Change(common::cursor_for(&cursor.scope, LOST))),
+            frontier: LiveFrontier::new(tokio::time::Instant::now()),
+        }]
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let topology = receiver
+        .try_recv()
+        .expect("marker")
+        .topology_token()
+        .expect("destructive");
+    let _ = engine
+        .ack_topology(&id, topology, TopologyVerdict::Reconciled)
+        .await
+        .expect("ack");
+    let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+    let token = end.ack_token().cloned().expect("token");
+    assert_eq!(
+        engine.ack(&id, token).await.expect("ack"),
+        AckOutcome::RebaselineSettled {
+            account_settled: false
+        }
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        let owed = demands(&store, &id).await;
+        if owed.contains(&RebaselineTarget::Scope(inbox())) {
+            assert!(
+                owed.contains(&RebaselineTarget::Account),
+                "the account demand stays owed while its child is swept again"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a repaired child that lost continuity is reopened"
+        );
+        consume_for(&engine, &id, &mut receiver, Duration::from_secs(5)).await;
+    }
+    let reason = store
+        .get_ledger(&id)
+        .await
+        .expect("ledger")
+        .rebaseline_demands()
+        .iter()
+        .find(|demand| demand.target == RebaselineTarget::Scope(inbox()))
+        .map(|demand| demand.reason);
+    assert_eq!(reason, Some(RebaselineReason::UnprovenContinuation));
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// A sweep whose rebased cursor already lost continuity is no repair: it
+/// ends incomplete, so the consumer discards the stage, and the scope demand
+/// stays owed.
+#[tokio::test(start_paused = true)]
+async fn a_rebased_cursor_that_lost_continuity_ends_incomplete() {
+    let id = AccountId("rebaseline-rebased-lost".into());
+    let store = seeded(&id).await;
+    let mut stub = account(false);
+    stub.cursor_continuity_lost = |cursor| cursor.server_state.bytes == REBASED;
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let _ = receiver.try_recv().expect("marker");
+    let complete = loop {
+        let event = tokio::time::timeout(Duration::from_secs(600), receiver.recv())
+            .await
+            .expect("an End")
+            .expect("open");
+        if let Some(complete) = end_of(&event) {
+            break complete;
+        }
+    };
+    assert!(
+        !complete,
+        "a rebased cursor that lost continuity splices nothing"
+    );
+    assert!(
+        demands(&store, &id)
+            .await
+            .contains(&RebaselineTarget::Scope(inbox()))
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// The account demand's clear is decided on the registry cut its proof was
+/// read at (`Writer::parent_settles`). A loss installed after a cleared
+/// parent re-raises nothing: the settled demand stays settled, the same as
+/// a loss arriving while the clearing write was in flight.
+#[tokio::test(start_paused = true)]
+async fn a_loss_after_the_parent_cleared_leaves_it_settled() {
+    let id = AccountId("rebaseline-loss-after-clear".into());
+    let store = seeded(&id).await;
+    let degrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut stub = account(false);
+    stub.cursor_continuity_lost = lost_continuity;
+    let degrading = Arc::clone(&degrade);
+    stub.changes_hook = Some(Arc::new(move |cursor| {
+        let state: &[u8] = if degrading.load(std::sync::atomic::Ordering::SeqCst) {
+            LOST
+        } else {
+            b"live"
+        };
+        vec![SyncEvent::CaughtUp {
+            checkpoint: Some(Checkpoint::Change(common::cursor_for(&cursor.scope, state))),
+            frontier: LiveFrontier::new(tokio::time::Instant::now()),
+        }]
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let topology = receiver
+        .try_recv()
+        .expect("marker")
+        .topology_token()
+        .expect("destructive");
+    let _ = engine
+        .ack_topology(&id, topology, TopologyVerdict::Reconciled)
+        .await
+        .expect("ack");
+    let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+    let token = end.ack_token().cloned().expect("token");
+    let _ = engine.ack(&id, token).await.expect("ack");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    while !demands(&store, &id).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the parent clears on the rebased chain's certificate"
+        );
+        consume_for(&engine, &id, &mut receiver, Duration::from_secs(5)).await;
+    }
+    degrade.store(true, std::sync::atomic::Ordering::SeqCst);
+    consume_for(&engine, &id, &mut receiver, Duration::from_secs(120)).await;
+    assert!(
+        demands(&store, &id).await.is_empty(),
+        "a settled account demand is not resurrected by a later loss"
+    );
     drop(receiver);
     engine.detach(&id).await.expect("detach");
 }

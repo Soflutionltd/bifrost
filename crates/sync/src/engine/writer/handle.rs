@@ -902,16 +902,13 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
-    pub(crate) async fn reattach_abort(&self, attempt: crate::engine::ReattachAttempt) {
+    pub(crate) async fn reattach_abort(&self, attempt: crate::engine::ReattachAttempt) -> bool {
         let (done, recv) = oneshot::channel();
-        if self
-            .tx
+        self.tx
             .send(WriterRequest::ReattachAbort { attempt, done })
             .await
             .is_ok()
-        {
-            let _ = recv.await;
-        }
+            && recv.await.is_ok()
     }
 
     pub(crate) async fn reattach_commit(

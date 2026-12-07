@@ -447,6 +447,7 @@ async fn ckpt_live_drive_keeps_fusion_authority_through_cutover() {
         cursor: cursor(b"H1"),
         lane_generation: Some(fusion.lane_generations.change),
         chain: None,
+        continuity_lost: false,
     });
     fusion
         .cursors

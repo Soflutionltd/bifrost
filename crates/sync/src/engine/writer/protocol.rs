@@ -916,9 +916,9 @@ impl WriterRequest {
             WriterRequest::GetChangeCursorClassified { done, .. } => {
                 let _ = done.send(Err(ChangeRead::Failed(super::purge_read_error(error))));
             }
-            WriterRequest::ReattachAbort { done, .. } => {
-                let _ = done.send(());
-            }
+            // An unapplied abort is unanswered. Its caller may repost it,
+            // and its durable undo remains recoverable on the next attach.
+            WriterRequest::ReattachAbort { .. } => {}
             WriterRequest::ReattachCommit { .. } => {}
             // Dropped unanswered: an unapplied confirmation must fail the
             // establishment, never let it report a pardonable row.

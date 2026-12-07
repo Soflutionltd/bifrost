@@ -1257,7 +1257,8 @@ impl SyncEngine {
     }
 
     /// List outstanding consumer rebaseline obligations for this account.
-    /// Detached accounts expose their last durable ledger.
+    /// Detached accounts expose their last durable ledger, including staged
+    /// demands pending recovery when the next attachment loads it.
     pub async fn rebaseline_demands(
         &self,
         account_id: &AccountId,

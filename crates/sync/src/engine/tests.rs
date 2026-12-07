@@ -2155,6 +2155,243 @@ async fn an_aborted_reattach_rolls_back_its_staged_demands() {
     writer.await.expect("writer exits");
 }
 
+/// Exercise a process boundary by handing the next writer a codec round trip
+/// of the detached ledger, with no abort or commit from the first writer.
+#[tokio::test]
+async fn staged_rebaseline_recovery_restores_priors_from_the_durable_ledger() {
+    let (account, store, coverage, tx, task) = writer_harness();
+    let writer = WriterHandle::new(tx);
+    let email = email_scope();
+    let contacts = CursorScope::Type(ObjectType::Contact);
+    let calendar = CursorScope::Type(ObjectType::CalendarEvent);
+    let mut prior = crate::DebtLedger::new();
+    prior.rebaseline_after_account_clear(crate::RebaselineReason::SchemaReset);
+    let namespace = bifrost_types::NamespaceId {
+        family: bifrost_types::NamespaceFamily("primary".into()),
+        key: "me".into(),
+    };
+    prior.activate_topology_evidence(&bifrost_types::TopologyEvidence {
+        namespaces: vec![bifrost_types::RebaselineNamespace {
+            namespace,
+            discovered: vec![email.clone(), contacts.clone()],
+            disposition: bifrost_types::NamespaceDisposition::Complete,
+        }],
+        authoritative_families: Vec::new(),
+        families_complete: false,
+    });
+    let contacts_demand = prior
+        .rebaseline_demands()
+        .iter()
+        .find(|demand| demand.target == crate::RebaselineTarget::Scope(contacts.clone()))
+        .unwrap()
+        .id;
+    assert!(prior.settle_scope_rebaseline(contacts_demand));
+    store
+        .put_ledger(
+            &account,
+            crate::cursor::AttachmentFence::new(0),
+            prior.clone(),
+        )
+        .await
+        .unwrap();
+
+    let attempt = crate::engine::ReattachAttempt::for_test(990);
+    writer
+        .ensure_rebaseline_demand(
+            calendar.clone(),
+            coverage.scope_fence(&calendar),
+            crate::RebaselineReason::MissingCheckpoint,
+            Some(attempt),
+        )
+        .await
+        .unwrap();
+    writer
+        .prepare_selection_resets(
+            attempt,
+            vec![
+                (email.clone(), coverage.scope_fence(&email)),
+                (contacts.clone(), coverage.scope_fence(&contacts)),
+                (calendar.clone(), coverage.scope_fence(&calendar)),
+            ],
+        )
+        .await
+        .unwrap();
+    drop(writer);
+    task.await.unwrap();
+
+    let detached = store.get_ledger(&account).await.unwrap();
+    assert_ne!(detached.rebaseline_demands(), prior.rebaseline_demands());
+    let restored = crate::cursor::decode_ledger(&crate::cursor::encode_ledger(&detached)).unwrap();
+    let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    store
+        .put_ledger(&account, crate::cursor::AttachmentFence::new(0), restored)
+        .await
+        .unwrap();
+    let (_, _, _, tx, task, _) = writer_harness_with_store(Arc::clone(&store));
+    let writer = WriterHandle::new(tx);
+    writer.get_ledger().await.unwrap();
+    let recovered = store.get_ledger(&account).await.unwrap();
+    assert_eq!(recovered.rebaseline_demands(), prior.rebaseline_demands());
+    assert_eq!(recovered.rebaseline_repaired(), prior.rebaseline_repaired());
+    assert!(recovered.staged_rebaselines.is_empty());
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_rebaseline_old_selection_ack_does_not_confirm_the_reset() {
+    let (account, store, coverage, tx, task) = writer_harness();
+    let writer = WriterHandle::new(tx.clone());
+    let scope = email_scope();
+    let attempt = crate::engine::ReattachAttempt::for_test(991);
+    writer
+        .prepare_selection_resets(attempt, vec![(scope.clone(), coverage.scope_fence(&scope))])
+        .await
+        .unwrap();
+    let generation = store
+        .read_change_lane(&account, &scope)
+        .await
+        .unwrap()
+        .generation;
+    let checkpoint = bifrost_types::Checkpoint::Change(change_cursor(b"old selection"));
+    let receipt = register(
+        &coverage,
+        &checkpoint,
+        degraded_claim("old").with_test_generation(generation),
+    );
+    assert_eq!(
+        ack(&tx, checkpoint, receipt).await.unwrap(),
+        crate::AckOutcome::Durable
+    );
+    assert!(writer.reattach_abort(attempt).await);
+    let ledger = store.get_ledger(&account).await.unwrap();
+    assert!(
+        ledger.rebaseline_demands().is_empty(),
+        "the old row never confirmed the reset"
+    );
+    assert!(ledger.staged_rebaselines.is_empty());
+    drop(writer);
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_rebaseline_replacement_change_rows_confirm_without_commit() {
+    for use_ack in [false, true] {
+        let (account, store, coverage, tx, task) = writer_harness();
+        let writer = WriterHandle::new(tx.clone());
+        let scope = email_scope();
+        let attempt = crate::engine::ReattachAttempt::for_test(992);
+        writer
+            .prepare_selection_resets(attempt, vec![(scope.clone(), coverage.scope_fence(&scope))])
+            .await
+            .unwrap();
+        let cut = coverage
+            .fence_staged_rebaseline_cutover(attempt.durable_id(), &scope, false)
+            .expect("durable staging registers the cutover scope");
+        let generation = store
+            .read_change_lane(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let cursor = change_cursor(b"replacement");
+        if use_ack {
+            let checkpoint = bifrost_types::Checkpoint::Change(cursor);
+            let receipt = register(
+                &coverage,
+                &checkpoint,
+                degraded_claim("replacement").with_test_generation(generation),
+            );
+            assert_eq!(
+                ack(&tx, checkpoint, receipt).await.unwrap(),
+                crate::AckOutcome::Durable
+            );
+        } else {
+            let stamp = crate::engine::writer::EstablishedStamp {
+                fence: cut,
+                epoch: crate::cursor::LifecycleEpoch::initial(),
+            };
+            writer
+                .persist_established_at(cursor, Some(stamp), generation)
+                .await
+                .unwrap();
+        }
+        let durable = store.get_ledger(&account).await.unwrap();
+        assert_eq!(durable.rebaseline_demands().len(), 1);
+        assert!(
+            durable.staged_rebaselines.is_empty(),
+            "replacement row confirms (ack: {use_ack})"
+        );
+        drop(writer);
+        drop(tx);
+        task.await.unwrap();
+    }
+}
+
+/// A cut attempt whose confirming write never landed still owns the
+/// installed view's demand: a later attempt staging the same scope must not
+/// inherit its undo, or that attempt's abort restores the pre-cutover prior
+/// and the replacement's demand is gone.
+#[tokio::test]
+async fn staged_rebaseline_a_later_abort_keeps_a_cut_attempts_demand() {
+    let (account, store, coverage, tx, task) = writer_harness();
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let first = crate::engine::ReattachAttempt::for_test(994);
+    writer
+        .prepare_selection_resets(first, vec![(scope.clone(), coverage.scope_fence(&scope))])
+        .await
+        .unwrap();
+    // The cutover committed; its commit write is never served.
+    coverage.mark_rebaseline_cut(first.durable_id());
+    let cut = store
+        .get_ledger(&account)
+        .await
+        .unwrap()
+        .rebaseline_demands()[0]
+        .clone();
+    let second = crate::engine::ReattachAttempt::for_test(995);
+    writer
+        .prepare_selection_resets(second, vec![(scope.clone(), coverage.scope_fence(&scope))])
+        .await
+        .unwrap();
+    assert!(writer.reattach_abort(second).await);
+    let durable = store.get_ledger(&account).await.unwrap();
+    assert_eq!(durable.rebaseline_demands().len(), 1);
+    assert_eq!(
+        durable.rebaseline_demands()[0].id,
+        cut.id,
+        "the cut demand stands"
+    );
+    assert!(durable.staged_rebaselines.is_empty());
+    drop(writer);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_rebaseline_commit_without_a_provisional_row_confirms_durably() {
+    let (account, store, coverage, tx, task) = writer_harness();
+    let writer = WriterHandle::new(tx);
+    let scope = email_scope();
+    let attempt = crate::engine::ReattachAttempt::for_test(993);
+    writer
+        .prepare_selection_resets(attempt, vec![(scope.clone(), coverage.scope_fence(&scope))])
+        .await
+        .unwrap();
+    writer
+        .reattach_commit(attempt, Default::default())
+        .await
+        .unwrap();
+    drop(writer);
+    task.await.unwrap();
+    let durable = store.get_ledger(&account).await.unwrap();
+    assert_eq!(durable.rebaseline_demands().len(), 1);
+    assert!(
+        durable.staged_rebaselines.is_empty(),
+        "commit made its own ledger write"
+    );
+}
+
 /// Routine cursor invalidation must NOT drop backfill state.
 ///
 /// `delete_backfill` drops the completion marker, and that marker is the
