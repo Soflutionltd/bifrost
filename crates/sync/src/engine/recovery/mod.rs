@@ -22,7 +22,7 @@ pub(super) use schema::handle_schema_incompatible;
 pub(super) use scoped::{disable_scope, re_establish_scope_with_backoff};
 
 pub(crate) use dispatch::handle_account_error;
-pub(super) use dispatch::{stale_attribution, stale_generation};
+pub(super) use dispatch::{retain_walked_scope, stale_attribution, stale_generation};
 pub(super) use parked::CAPACITY_RECHECK;
 pub(super) use parked::ScopeRepair;
 pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};

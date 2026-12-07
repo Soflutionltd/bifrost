@@ -1395,9 +1395,16 @@ attachment. Pinned by
 
 A deferred inventory walk's failure is dispatched with its scope and recorded
 epoch (`RecoveryContext::attributed`). Under the reopen lock, before any
-effect, it is declined once that epoch has moved, and a scoped directive is
-declined unless it targets the walked scope; the account-restart and
-strategy-downgrade paths apply the same check where they take the lock.
+effect, it is declined once that epoch has moved; the account-restart and
+strategy-downgrade paths apply the same check where they take the lock. A
+scoped directive naming another scope is never dispatched: the walk's epoch
+cannot authorize acting on that scope, so `recover_walk` drops it, and since it
+still says the walk failed (and nothing against the walked row) the walked
+scope goes to the listener as a `SupersededWalk` carrying the walk's fence,
+which establishes it with `Resume` while the fence still holds and `Restart`
+once it has moved. An enterprise user whose folder listing failed expects the
+folder to fill in, not to stay empty because the server blamed another one.
+Pinned by `a_walk_failing_with_a_directive_for_another_scope_resumes_its_own`.
 Inline, a scoped establishment acts on `DisableScope` only for its own scope,
 and a failure from an attempt whose entry epoch has moved is dropped before
 any disable, schema clear or exhaustion warning.
@@ -7542,6 +7549,16 @@ over meanwhile is satisfied, not failed, so it neither terminates nor pauses
 the replacement. A push fault on the final attempt's
 recreate ask does not reach this tail: that attempt commits with push polled
 (see the reopen asks under push subscriptions).
+When the restart came from a deferred walk, the walked scope is cursorless and
+no poll would raise anything for it after resume, so under the same lock and
+before the pause (`retain_walked_scope`, also run by the wait-allowance
+give-ups and by an operator-override pause a walk raised) it is parked as a
+`Resume` bound to the walk's incarnation, unless something already owns it
+(a parked obligation, a pending clear it then joins, a cursor, a deletion) or
+its fence moved. `Resume`, not `Restart`: a failed restart is no evidence
+against the walk's acknowledged progress. An enterprise user who resumes the
+account expects the interrupted folder to fill in. Pinned by
+`a_walk_restart_that_exhausts_its_budget_keeps_the_scope_for_resume`.
 Account exhaustion then publishes
 `AccountControl::Pause(PauseReason::RetryBudgetExhausted)` and
 flips the boundary to `Pause` so workers park, unless detach has already

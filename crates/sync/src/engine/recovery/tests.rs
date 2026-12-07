@@ -148,13 +148,17 @@ impl Harness {
         store: Option<Arc<DynCheckpointStore>>,
         accounts: Vec<Arc<common::StubAccount>>,
     ) -> Self {
+        Self::with_factory(store, Arc::new(common::StubFactory::queue(accounts))).await
+    }
+
+    async fn with_factory(
+        store: Option<Arc<DynCheckpointStore>>,
+        factory: Arc<dyn AccountFactory>,
+    ) -> Self {
         let store = store.unwrap_or_else(|| Arc::new(InMemoryCheckpointStore::new()));
         let engine = SyncEngine::builder(store).build().expect("engine");
         let id = AccountId("obligations".into());
-        engine
-            .attach(id.clone(), Arc::new(common::StubFactory::queue(accounts)))
-            .await
-            .expect("attach");
+        engine.attach(id.clone(), factory).await.expect("attach");
         let slot = Arc::clone(engine.accounts.get(&id).expect("slot").value());
         Self { engine, slot, id }
     }
@@ -539,6 +543,150 @@ async fn a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_sc
         harness.slot.cursors.snapshot(&orphan).is_some(),
         "the superseded walk's scope must be established"
     );
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// A walk that terminates with a scoped directive naming another scope gets no
+/// action on that scope (its epoch says nothing about it), but its own scope
+/// is handed on and established. Resumed, not restarted: nothing condemned the
+/// walked scope's row, so its fence is not raised.
+///
+/// Ablation: dispatching the directive as before declines it on the target
+/// check and leaves the scope cursorless; handing it on as a `Restart` raises
+/// the fence.
+#[tokio::test(start_paused = true)]
+async fn a_walk_failing_with_a_directive_for_another_scope_resumes_its_own() {
+    let orphan = folder("orphan");
+    let other = folder("other");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&orphan).is_none());
+    let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
+    let generation = harness.slot.current.load().generation();
+    let walk_fence = harness.slot.coverage.scope_fence(&orphan);
+    let observed = harness.slot.deferred_schema_reset.completed();
+    let other_epoch = harness.slot.cursors.lifecycle_epoch(&other);
+    harness
+        .slot
+        .recover_walk(
+            crate::engine_errors::restart_scope_error(
+                other.clone(),
+                bifrost_types::AccountOperation::EstablishCursor,
+            ),
+            generation,
+            (orphan.clone(), epoch),
+            walk_fence,
+            observed,
+        )
+        .await;
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&orphan).is_some(),
+        "the walked scope must be established"
+    );
+    assert_eq!(harness.slot.coverage.scope_fence(&orphan), walk_fence);
+    assert!(harness.slot.cursors.snapshot(&other).is_none());
+    assert_eq!(harness.slot.cursors.lifecycle_epoch(&other), other_epoch);
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
+/// Serves `initial` once; every later open fails with a retryable error.
+struct OpensOnce {
+    initial: Arc<common::StubAccount>,
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl AccountFactory for OpensOnce {
+    fn open(
+        &self,
+        _: AccountId,
+    ) -> AccountFuture<Result<bifrost_types::OpenedAccount, AccountError>> {
+        let first = self.opens.fetch_add(1, Ordering::SeqCst) == 0;
+        let result = if first {
+            Ok(bifrost_types::OpenedAccount::complete(
+                Arc::clone(&self.initial) as Arc<dyn bifrost_types::Account>,
+            ))
+        } else {
+            Err(
+                bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Server(
+                    bifrost_types::ServerCause::Unavailable { retry_hint: None },
+                ))
+                .try_build()
+                .expect("valid failure"),
+            )
+        };
+        Box::pin(async move { result })
+    }
+}
+
+/// A walk that terminates with `RestartAccount` whose every replacement open
+/// fails pauses the account; the walked scope is kept for resume as a
+/// `Resume` and established once the consumer resumes.
+///
+/// Ablation: without `retain_walked_scope` in the give-up nothing is parked
+/// and the scope stays cursorless after resume.
+#[tokio::test(start_paused = true)]
+async fn a_walk_restart_that_exhausts_its_budget_keeps_the_scope_for_resume() {
+    let orphan = folder("orphan");
+    let factory = Arc::new(OpensOnce {
+        initial: Arc::new(inventory_account(vec![])),
+        opens: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let harness =
+        Harness::with_factory(None, Arc::clone(&factory) as Arc<dyn AccountFactory>).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
+    let generation = harness.slot.current.load().generation();
+    let walk_fence = harness.slot.coverage.scope_fence(&orphan);
+    let observed = harness.slot.deferred_schema_reset.completed();
+    let restart = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::CapabilityChanged { delta: None },
+    ))
+    .try_build()
+    .expect("restart error");
+    harness
+        .slot
+        .recover_walk(
+            restart,
+            generation,
+            (orphan.clone(), epoch),
+            walk_fence,
+            observed,
+        )
+        .await;
+    assert!(factory.opens.load(Ordering::SeqCst) > 1, "the restart ran");
+    assert_eq!(harness.slot.current.load().generation(), generation);
+    assert_eq!(
+        harness.slot.deferred_repairs.parked_repair(&orphan),
+        Some(ScopeRepair::Resume)
+    );
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&orphan).is_none(),
+        "a paused account establishes nothing"
+    );
+    harness.engine.resume_account(&harness.id).expect("resume");
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&orphan).is_some(),
+        "the walked scope must be established after resume"
+    );
+    assert_eq!(harness.slot.coverage.scope_fence(&orphan), walk_fence);
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 

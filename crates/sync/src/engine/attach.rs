@@ -1843,6 +1843,7 @@ async fn walk_deferred_item(
                 scope,
                 epoch: inventory.epoch,
                 generation: provenance,
+                walked_fence: None,
             };
             tokio::select! {
                 () = shutdown.cancelled() => {}
@@ -1919,6 +1920,7 @@ async fn walk_deferred_item(
                             scope,
                             epoch: inventory.epoch,
                             generation: provenance,
+                            walked_fence: None,
                         };
                         tokio::select! {
                             () = shutdown.cancelled() => {}
@@ -2193,6 +2195,7 @@ async fn walk_deferred_item(
                         scope,
                         epoch: inventory.epoch,
                         generation: provenance,
+                        walked_fence: None,
                     }
                 } else {
                     SupervisorRequest::EstablishIfAbsent {

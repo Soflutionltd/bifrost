@@ -368,6 +368,8 @@ async fn handle_engine_directive(
                 None,
                 operator_override_warning(reason, error),
             );
+            // Under the dispatch's reopen guard, before the pause.
+            retain_walked_scope(ctx);
             engine_pause(ctx, PauseReason::OperatorOverrideRequired);
         }
         EngineDirective::DisableScope(directive_scope) => {
@@ -560,7 +562,10 @@ pub(in crate::engine) fn stale_generation(ctx: &RecoveryContext<'_>) -> bool {
 /// a provider deletion or a quarantine reports about the retired lifecycle: it
 /// must not restart, disable or schema-clear on its behalf, and in particular
 /// must not establish a quarantined scope again. The walk's epoch describes
-/// only the scope walked, so it cannot authorize an action on another one.
+/// only the scope walked, so it cannot authorize an action on another one. A
+/// deferred walk never reaches the target check with such a directive:
+/// `recover_walk` drops it first and hands its own scope on, so the check
+/// guards every other attributed request.
 pub(in crate::engine) fn stale_attribution(
     ctx: &RecoveryContext<'_>,
     directive: &EngineDirective,
@@ -601,6 +606,42 @@ pub(in crate::engine) fn stale_attribution(
         );
     }
     stale
+}
+
+/// Before a deferred walk's recovery pauses the account (an account restart
+/// that exhausted its budget or wait allowance, an operator override), keep
+/// the walked scope for resume. The scope is cursorless, so no poll raises
+/// anything after resume; an enterprise user who resumes an account expects
+/// the folder whose listing was interrupted to fill in, not to stay empty
+/// until the next restart.
+///
+/// Called under the reopen lock, before the pause is published, so a schema
+/// clear dispatched later finds the obligation parked and takes it. Parked as
+/// a `Resume` bound to the walk's incarnation: the failure says nothing
+/// against the stored row, so the walk's acknowledged progress is kept, and a
+/// replacement installed meanwhile owns the scope through its own discovery.
+/// A no-op for every other producer (only a walk carries `attributed_fence`),
+/// for a moved fence (the superseded-walk handoff owns that case), and for a
+/// scope something else owns already (see [`AccountSlot::walk_scope_unowned`]).
+pub(in crate::engine) fn retain_walked_scope(ctx: &RecoveryContext<'_>) {
+    let (Some((scope, epoch)), Some(fence)) = (&ctx.attributed, ctx.attributed_fence) else {
+        return;
+    };
+    let generation = ctx
+        .expected_generation
+        .unwrap_or_else(|| ctx.current.load().generation());
+    if ctx.coverage.scope_fence(scope) != fence
+        || !ctx.walk_scope_unowned(scope, *epoch, generation)
+    {
+        return;
+    }
+    ctx.deferred_repairs.park_until_run(
+        scope.clone(),
+        *epoch,
+        generation,
+        ScopeRepair::Resume,
+        ctx.slot,
+    );
 }
 
 /// Keep the bounded reason for routing and the rejected advice for support.

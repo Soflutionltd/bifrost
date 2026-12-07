@@ -2061,6 +2061,7 @@ async fn restart_account_attempts(
                         // Still under this attempt's reopen guard.
                         if !superseded(ctx, baseline) {
                             warn_wait_budget(ctx, CursorScope::Account);
+                            retain_walked_scope(ctx);
                             engine_pause(ctx, PauseReason::RetryBudgetExhausted);
                         }
                         return None;
@@ -2203,6 +2204,9 @@ async fn give_up(
         ),
         GiveUp::WaitBudget => warn_wait_budget(ctx, CursorScope::Account),
     }
+    // A deferred walk's restart keeps its cursorless scope for resume; see
+    // `retain_walked_scope`.
+    retain_walked_scope(ctx);
     engine_pause(ctx, PauseReason::RetryBudgetExhausted);
 }
 

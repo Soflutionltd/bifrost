@@ -226,6 +226,40 @@ impl AccountSlot {
         fence: crate::cursor::ScopeFence,
         observed_schema_reset: super::recovery::ResetCount,
     ) {
+        // A scoped directive naming another scope is not the walk's to act on:
+        // its epoch says nothing about that scope, which may be quarantined or
+        // deleted, so the directive is dropped. It does say the walk failed,
+        // and nothing about the walked scope's stored position, so the scope
+        // is handed on with its fence to resume from its acknowledged
+        // progress, under the same ownership checks as a superseded walk. An
+        // enterprise user whose folder listing failed expects the folder to
+        // fill in, not to stay empty because the server blamed another one.
+        if let crate::recovery::RecoveryPlan::Engine(directive) =
+            crate::recovery::plan_recovery(error.clone())
+            && let Some(target) = directive.target_scope()
+            && target != attributed.0
+        {
+            tracing::warn!(
+                target: "bifrost.sync.recovery",
+                account = ?&self.account_id,
+                scope = ?attributed.0,
+                directive = ?directive,
+                "deferred walk failed with a directive naming another scope; \
+                 dropping it and handing the walked scope on"
+            );
+            let (scope, epoch) = attributed;
+            let request = SupervisorRequest::SupersededWalk {
+                scope,
+                epoch,
+                generation: walked_generation,
+                walked_fence: Some(fence),
+            };
+            tokio::select! {
+                () = self.shutdown.cancelled() => {}
+                _ = self.reopen_tx.send(request) => {},
+            }
+            return;
+        }
         let superseded = std::sync::atomic::AtomicBool::new(false);
         {
             let writer = self.writer();
@@ -244,6 +278,7 @@ impl AccountSlot {
                 scope,
                 epoch,
                 generation: walked_generation,
+                walked_fence: None,
             };
             tokio::select! {
                 () = self.shutdown.cancelled() => {}
@@ -301,6 +336,30 @@ impl AccountSlot {
 }
 
 impl AccountSlot {
+    /// Whether a deferred walk's scope, walked at `epoch` on the `generation`
+    /// incarnation, is still cursorless with nobody else owing it, so the
+    /// walk's handoff must establish it. Called under the reopen lock. False
+    /// for a replaced incarnation (the replacement's discovery owns the
+    /// scope), a moved lifecycle, a registered cursor, a pending deletion, or
+    /// a parked obligation that owns the scope at `epoch`; and false, having
+    /// joined it, when an account clear is pending, which would undo an
+    /// establishment run before it.
+    pub(in crate::engine) fn walk_scope_unowned(
+        &self,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
+    ) -> bool {
+        generation == self.current.load().generation()
+            && self.cursors.lifecycle_epoch(scope) == epoch
+            && self.cursors.snapshot(scope).is_none()
+            && !self.pending_deletions.pending(scope)
+            && !self.deferred_repairs.owns(scope, epoch, generation)
+            && !self
+                .deferred_schema_reset
+                .adopt(scope.clone(), epoch, generation)
+    }
+
     /// Clone the writer while this slot still owns it. Once detach begins, old slot holders get a closed endpoint rather than a replacement
     /// attachment's writer.
     pub(super) fn writer(&self) -> WriterHandle {

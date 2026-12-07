@@ -229,10 +229,17 @@ pub(crate) enum SupervisorRequest {
     /// cannot say whether a clear committed or a restart condemned the row,
     /// so the fallback resets: a spare re-walk of one folder, never a resume
     /// of a condemned position.
+    ///
+    /// `walked_fence` is set by a walk whose recovery was declined while its
+    /// fence still held (a directive naming another scope): nothing has
+    /// condemned the row, so when the scope's fence still equals it under the
+    /// lock the establishment resumes the walk's acknowledged progress rather
+    /// than resetting it. A fence moved by then falls back to `Restart`.
     SupersededWalk {
         scope: CursorScope,
         epoch: crate::cursor::LifecycleEpoch,
         generation: crate::types::AccountGeneration,
+        walked_fence: Option<crate::cursor::ScopeFence>,
     },
 }
 
@@ -582,27 +589,23 @@ pub(super) async fn dispatch(
             scope,
             epoch,
             generation,
+            walked_fence,
         } => {
             let _guard = reopen_ctx.reopen_lock.lock().await;
-            if generation != reopen_ctx.current.load().generation()
-                || reopen_ctx.cursors.lifecycle_epoch(&scope) != epoch
-                || reopen_ctx.cursors.snapshot(&scope).is_some()
-                || reopen_ctx.pending_deletions.pending(&scope)
-                || reopen_ctx.deferred_repairs.owns(&scope, epoch, generation)
-                || reopen_ctx
-                    .deferred_schema_reset
-                    .adopt(scope.clone(), epoch, generation)
-            {
+            if !reopen_ctx.walk_scope_unowned(&scope, epoch, generation) {
                 return;
             }
-            establish_obligation(
-                reopen_ctx,
-                scope,
-                epoch,
-                Some(generation),
-                super::recovery::ScopeRepair::Restart,
-            )
-            .await;
+            // Chosen under the lock, after the ownership checks: a reset or
+            // repair that moved the fence while the request queued may have
+            // condemned the row.
+            let repair = if walked_fence
+                .is_some_and(|fence| reopen_ctx.coverage.scope_fence(&scope) == fence)
+            {
+                super::recovery::ScopeRepair::Resume
+            } else {
+                super::recovery::ScopeRepair::Restart
+            };
+            establish_obligation(reopen_ctx, scope, epoch, Some(generation), repair).await;
         }
         SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
             handle_deletion(reopen_ctx, scope, None, None).await;
