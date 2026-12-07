@@ -1473,12 +1473,19 @@ async fn a_declined_schema_reset_keeps_the_scopes_it_owes() {
         ),
     ]);
     let lock = ctx.reopen_lock.lock().await;
-    let RecoveryFollowUp::ParkSchemaReset(owed) =
-        handle_schema_incompatible(&ctx, extra.clone()).await
+    let RecoveryFollowUp::ParkSchemaReset {
+        scopes: owed,
+        generation,
+        started,
+    } = handle_schema_incompatible(&ctx, extra.clone()).await
     else {
         panic!("must park")
     };
     assert_eq!(owed, extra);
+    // A decline before any effect is an observation of the installed
+    // incarnation, not an unfinished clear.
+    assert_eq!(generation, ctx.current.load().generation());
+    assert!(!started);
     assert_eq!(
         ctx.deferred_schema_reset.completed(),
         ResetCount::for_test(0)

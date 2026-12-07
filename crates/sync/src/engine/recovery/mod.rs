@@ -24,9 +24,11 @@ pub(super) use scoped::{disable_scope, re_establish_scope_with_backoff};
 pub(crate) use dispatch::handle_account_error;
 pub(super) use dispatch::{stale_attribution, stale_generation};
 pub(super) use parked::CAPACITY_RECHECK;
-pub(crate) use parked::ResetCount;
 pub(super) use parked::ScopeRepair;
 pub(crate) use parked::{DeferredSchemaReset, DeferredScopeRepairs};
+pub(crate) use parked::{ResetClaim, ResetCount};
+pub(crate) use schema::run_claimed_schema_reset;
+#[cfg(test)]
 pub(crate) use schema::run_parked_schema_reset;
 pub(crate) use scoped::establish_if_absent;
 pub(super) use scoped::establish_without_reset;
@@ -58,6 +60,12 @@ pub(crate) struct RecoveryContext<'a> {
     pub attributed_fence: Option<crate::cursor::ScopeFence>,
     /// Reset count active while this directive queued for recovery.
     pub observed_schema_reset: Option<ResetCount>,
+    /// Set by [`stale_attribution`] when it declines the request for its
+    /// `attributed_fence` alone (the lifecycle, target and presence all still
+    /// hold). A deferred walk's recovery owns the flag and, when set, hands
+    /// its scope on as a superseded walk: whoever moved the fence may not owe
+    /// the cursorless scope. `None` for every other producer.
+    pub superseded: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// The registry state of an attributed scope a recovery request was raised
@@ -109,8 +117,15 @@ pub(crate) enum RecoveryFollowUp {
         epoch: crate::cursor::LifecycleEpoch,
     },
     /// An account reset declined or exhausted; scopes it owes re-establishment
-    /// (scope -> lifecycle epoch).
-    ParkSchemaReset(HashMap<CursorScope, crate::cursor::LifecycleEpoch>),
+    /// (scope -> lifecycle epoch), the incarnation installed when it was
+    /// declined (under the reopen lock), and whether its clear had already
+    /// deleted the registry's cursors (an exhausted clear). See
+    /// [`DeferredSchemaReset`].
+    ParkSchemaReset {
+        scopes: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+        generation: crate::types::AccountGeneration,
+        started: bool,
+    },
     /// Several cursorless establishments declined under a pause: what a parked
     /// schema reset, finding a reset already committed since its decline, owes
     /// when a second pause refuses the establishments it runs instead.

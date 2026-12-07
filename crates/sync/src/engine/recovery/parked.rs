@@ -104,6 +104,24 @@ impl DeferredScopeRepairs {
         state.parked.remove(scope).map(|parked| parked.stamp)
     }
 
+    /// Whether a parked obligation already owns establishing `scope` at
+    /// `epoch` for the `installed` incarnation: its wake re-offers it and its
+    /// claim would not decline it as stale. A superseded walk's handoff yields
+    /// to such an entry rather than replace it (a `Restart` replacing a
+    /// post-clear `AfterSchemaReset` park would reset a row the clear already
+    /// served). A condemnation is still honoured: every path the entry runs
+    /// consults the purge record before reading the row.
+    pub(crate) fn owns(
+        &self,
+        scope: &CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        installed: crate::types::AccountGeneration,
+    ) -> bool {
+        self.guard().parked.get(scope).is_some_and(|parked| {
+            parked.stamp.epoch == epoch && parked.stamp.generation.is_none_or(|g| g == installed)
+        })
+    }
+
     /// The repair parked for `scope`, if any.
     #[cfg(test)]
     pub(crate) fn parked_repair(&self, scope: &CursorScope) -> Option<ScopeRepair> {
@@ -501,25 +519,45 @@ impl DeferredScopeRepairs {
     }
 }
 
-/// An account-wide schema reset owed after a decline, plus the reset
-/// generation that keeps a parked reset from repeating one that already ran.
+/// An account-wide schema reset owed after a decline, plus the reset count
+/// that keeps a parked reset from repeating one that already ran.
 ///
 /// A reset declined under a pause, or one whose clear exhausted its retry
 /// budget, cannot rely on a registered failing cursor to raise the directive
 /// again: a deferred inventory trigger has none, and the reset already removed
 /// the registered ones from the registry before an exhausted clear. The owed
 /// scopes are kept here instead, merged across declines (per scope, the greater
-/// epoch), and one task re-raises them as [`SupervisorRequest::SchemaReset`] once
-/// the account runs.
+/// epoch), and one task wakes the listener with [`SupervisorRequest::SchemaReset`]
+/// once the account runs. The obligation stays here until the listener claims
+/// it under the reopen lock ([`Self::claim`]), not until the wake is sent, so a
+/// superseded walk's handoff dispatched while the wake is queued can still see
+/// a pending clear and join it ([`Self::adopt`]).
 ///
-/// The generation: on a paused decline the still-registered failing cursors
+/// The reset count: on a paused decline the still-registered failing cursors
 /// re-raise the directive after resume as well, and without a check one decline
 /// would cost two complete resets, the second wiping the cursors and in-flight
 /// backfill the first just established. `completed` counts resets whose clear
 /// committed during this attachment and `parked_at` records it at the newest
-/// decline; the listener compares them at EXECUTION (not when the task takes
-/// the map), so a parked request queued behind a poll's directive still sees
-/// the reset that directive ran, and only establishes the owed scopes.
+/// decline; the listener compares them at EXECUTION, so a parked request queued
+/// behind a poll's directive still sees the reset that directive ran, and only
+/// establishes the owed scopes.
+///
+/// The incarnation. A decline made before any effect is an observation of the
+/// incarnation it was raised against, and carries that account generation: a
+/// replacement installed since owns its own verdict (its workers re-drive the
+/// preserved cursors and raise the directive again if the fault persists, its
+/// discovery establishes cursorless scopes), so the obligation is discarded at
+/// claim, as every stale `SchemaIncompatible` is. An exhausted clear is
+/// different: it already deleted the registry's cursors and left the rows, an
+/// unfinished change to durable state that the replacement inherits, so it is
+/// kept as `unfinished` (the reset count it exhausted at) and survives a
+/// cutover. Only its scope map is dropped there, since the replacement may not
+/// discover a scope the old incarnation owed; the clear then runs owing the
+/// replacement's registered scopes, and its staged deferred walks see the
+/// account fence and hand themselves off. Until the wake runs the replacement
+/// may serve the surviving rows; the committed clear's destructive topology
+/// marker then tells the consumer to rebuild. An `unfinished` clear is
+/// discharged by any clear that commits after it.
 #[derive(Default, Clone)]
 pub(crate) struct DeferredSchemaReset {
     state: Arc<std::sync::Mutex<ParkedReset>>,
@@ -545,23 +583,60 @@ struct ParkedReset {
     /// an empty map is still an owed reset: its scopes are the registered ones
     /// the reset snapshots when it runs.
     owed: Option<HashMap<CursorScope, crate::cursor::LifecycleEpoch>>,
-    /// Whether a task is parked waiting to send `owed`.
+    /// The incarnation `owed` was parked under; `Some` whenever `owed` is.
+    generation: Option<crate::types::AccountGeneration>,
+    /// Whether a task is parked waiting to wake the listener.
     task: bool,
     /// Account resets whose clear committed during this attachment.
     completed: ResetCount,
-    /// `completed` as of the most recent `park`.
+    /// `completed` as of the most recent `park` of `owed`.
     parked_at: ResetCount,
+    /// `completed` when a clear that had already deleted the registry's
+    /// cursors exhausted its budget. Live only while no clear has committed
+    /// since (`completed` still equals it); see [`DeferredSchemaReset`].
+    unfinished: Option<ResetCount>,
 }
 
 impl Default for ParkedReset {
     fn default() -> Self {
         Self {
             owed: None,
+            generation: None,
             task: false,
             completed: ResetCount(0),
             parked_at: ResetCount(0),
+            unfinished: None,
         }
     }
+}
+
+impl ParkedReset {
+    /// Whether an exhausted clear is still owed: no clear committed since.
+    fn unfinished_live(&self) -> bool {
+        self.unfinished == Some(self.completed)
+    }
+
+    /// Whether a clear is pending for the `installed` incarnation: an
+    /// observation of it parked after the last committed clear, or a live
+    /// unfinished clear.
+    fn clear_pending(&self, installed: crate::types::AccountGeneration) -> bool {
+        self.unfinished_live()
+            || (self.owed.is_some()
+                && self.generation == Some(installed)
+                && self.completed <= self.parked_at)
+    }
+}
+
+/// What the listener does with a claimed [`DeferredSchemaReset`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ResetClaim {
+    /// Nothing owed: no obligation, or an observation of a replaced
+    /// incarnation.
+    Nothing,
+    /// Run the account clear, owing these scopes re-establishment.
+    Clear(HashMap<CursorScope, crate::cursor::LifecycleEpoch>),
+    /// A clear committed since the decline: establish these scopes only.
+    Establish(HashMap<CursorScope, crate::cursor::LifecycleEpoch>),
 }
 
 impl DeferredSchemaReset {
@@ -577,6 +652,24 @@ impl DeferredSchemaReset {
             let entry = owed.entry(scope).or_insert(epoch);
             *entry = (*entry).max(epoch);
         }
+    }
+
+    /// The state half of [`Self::park`].
+    fn record(
+        state: &mut ParkedReset,
+        scopes: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+        generation: crate::types::AccountGeneration,
+        started: bool,
+    ) {
+        if started {
+            state.unfinished = Some(state.completed);
+        }
+        if state.generation != Some(generation) {
+            state.owed = None;
+        }
+        Self::merge(state, scopes);
+        state.generation = Some(generation);
+        state.parked_at = state.completed;
     }
 
     /// How many account resets have committed during this attachment.
@@ -598,19 +691,24 @@ impl DeferredSchemaReset {
         }
     }
 
-    /// Merge `scopes` into the owed reset, stamp the newest decline's
-    /// generation, and spawn the re-raising task unless one is already parked.
+    /// Record a declined reset: `scopes` owed by an observation of the
+    /// `generation` incarnation, and, when `started`, a clear that already
+    /// deleted the registry's cursors before exhausting. A map parked under
+    /// another incarnation is replaced, not merged: that observation is
+    /// stale. Spawns the waking task unless one is already parked. Called
+    /// under the reopen lock.
     pub(crate) fn park(
         &self,
         scopes: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+        generation: crate::types::AccountGeneration,
+        started: bool,
         control: SyncControl,
         shutdown: CancellationToken,
         reopen_tx: mpsc::Sender<SupervisorRequest>,
     ) {
         {
             let mut state = self.guard();
-            Self::merge(&mut state, scopes);
-            state.parked_at = state.completed;
+            Self::record(&mut state, scopes, generation, started);
             if state.task {
                 return;
             }
@@ -619,18 +717,58 @@ impl DeferredSchemaReset {
         let reset = self.clone();
         tokio::spawn(async move {
             let runs = control.wait_until_running(&shutdown).await;
-            let (owed, parked_at) = {
-                let mut state = reset.guard();
-                state.task = false;
-                (state.owed.take(), state.parked_at)
-            };
-            if runs && let Some(reestablish) = owed {
+            reset.guard().task = false;
+            if runs {
                 tokio::select! {
                     () = shutdown.cancelled() => {},
-                    _ = reopen_tx.send(SupervisorRequest::SchemaReset { reestablish, parked_at }) => {},
+                    _ = reopen_tx.send(SupervisorRequest::SchemaReset) => {},
                 }
             }
         });
+    }
+
+    /// Take the obligation for the `installed` incarnation. Called by the
+    /// listener under the reopen lock. A live unfinished clear is left
+    /// recorded: it is discharged only by a clear that commits, so a re-run
+    /// declined again by a pause still owes it.
+    pub(crate) fn claim(&self, installed: crate::types::AccountGeneration) -> ResetClaim {
+        let mut state = self.guard();
+        let clear = state.clear_pending(installed);
+        let current = state.generation == Some(installed);
+        let owed = state.owed.take();
+        state.generation = None;
+        match owed {
+            Some(owed) if current && clear => ResetClaim::Clear(owed),
+            Some(owed) if current => ResetClaim::Establish(owed),
+            _ if state.unfinished_live() => ResetClaim::Clear(HashMap::new()),
+            _ => ResetClaim::Nothing,
+        }
+    }
+
+    /// Join `scope` to a pending account clear for the `installed`
+    /// incarnation, owed re-establishment at `epoch`; `false` when no clear is
+    /// pending. A superseded walk's handoff joins the clear rather than run a
+    /// scope restart that the clear, running later, would undo. Called under
+    /// the reopen lock.
+    pub(crate) fn adopt(
+        &self,
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        installed: crate::types::AccountGeneration,
+    ) -> bool {
+        let mut state = self.guard();
+        if !state.clear_pending(installed) {
+            return false;
+        }
+        if state.generation != Some(installed) {
+            // Only a live unfinished clear reaches here: the stale map would
+            // be dropped at claim anyway.
+            state.owed = Some(HashMap::new());
+            state.generation = Some(installed);
+            state.parked_at = state.completed;
+        }
+        Self::merge(&mut state, HashMap::from([(scope, epoch)]));
+        true
     }
 }
 
@@ -708,5 +846,111 @@ mod tests {
                 )
             ]))
         );
+    }
+
+    const G0: crate::types::AccountGeneration = crate::types::AccountGeneration::for_test(0);
+    const G1: crate::types::AccountGeneration = crate::types::AccountGeneration::for_test(1);
+    const G2: crate::types::AccountGeneration = crate::types::AccountGeneration::for_test(2);
+
+    fn owed(epoch: u64) -> HashMap<CursorScope, crate::cursor::LifecycleEpoch> {
+        HashMap::from([(SCOPE, crate::cursor::LifecycleEpoch::for_test(epoch))])
+    }
+
+    fn record(
+        reset: &DeferredSchemaReset,
+        scopes: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+        generation: crate::types::AccountGeneration,
+        started: bool,
+    ) {
+        DeferredSchemaReset::record(&mut reset.guard(), scopes, generation, started);
+    }
+
+    /// A schema observation declined under a pause before any effect belongs
+    /// to its incarnation: once a replacement is installed it is discarded,
+    /// not run as an account clear against the replacement.
+    #[test]
+    fn a_parked_observation_of_a_replaced_incarnation_is_discarded() {
+        let reset = DeferredSchemaReset::default();
+        record(&reset, owed(0), G0, false);
+        assert_eq!(reset.claim(G1), ResetClaim::Nothing);
+        record(&reset, owed(0), G1, false);
+        assert_eq!(reset.claim(G1), ResetClaim::Clear(owed(0)));
+        assert_eq!(reset.claim(G1), ResetClaim::Nothing);
+    }
+
+    /// A newer incarnation's decline replaces the stale map, never merges.
+    #[test]
+    fn a_park_under_a_new_incarnation_replaces_the_stale_map() {
+        let reset = DeferredSchemaReset::default();
+        record(
+            &reset,
+            HashMap::from([(
+                CursorScope::Account,
+                crate::cursor::LifecycleEpoch::for_test(0),
+            )]),
+            G0,
+            false,
+        );
+        record(&reset, owed(1), G1, false);
+        assert_eq!(reset.claim(G1), ResetClaim::Clear(owed(1)));
+    }
+
+    /// An exhausted clear already deleted the registry's cursors: it survives
+    /// a cutover, without the old incarnation's scope map, until a clear
+    /// commits. A re-run declined by a pause still owes it.
+    #[test]
+    fn an_unfinished_clear_survives_a_cutover_until_a_clear_commits() {
+        let reset = DeferredSchemaReset::default();
+        record(&reset, owed(0), G0, true);
+        assert_eq!(reset.claim(G1), ResetClaim::Clear(HashMap::new()));
+        // Declined again by a pause on the replacement.
+        record(&reset, HashMap::new(), G1, false);
+        assert_eq!(reset.claim(G2), ResetClaim::Clear(HashMap::new()));
+        reset.reset_completed();
+        assert_eq!(reset.claim(G2), ResetClaim::Nothing);
+    }
+
+    /// An unfinished clear discharged by a later committed one lends no
+    /// authority to a newer observation merged after it: that observation
+    /// keeps its own incarnation and is discarded after a replacement.
+    #[test]
+    fn a_discharged_unfinished_clear_lends_no_authority_to_a_later_park() {
+        let reset = DeferredSchemaReset::default();
+        record(&reset, owed(0), G0, true);
+        reset.reset_completed();
+        record(&reset, owed(0), G1, false);
+        assert_eq!(reset.claim(G2), ResetClaim::Nothing);
+    }
+
+    /// A superseded walk joins a pending clear of the installed incarnation,
+    /// including an unfinished one whose map a cutover made stale, and finds
+    /// nothing to join once the clear committed.
+    #[test]
+    fn a_superseded_walk_joins_only_a_pending_clear() {
+        let other = CursorScope::Account;
+        let epoch = crate::cursor::LifecycleEpoch::for_test(0);
+        let reset = DeferredSchemaReset::default();
+        assert!(!reset.adopt(other.clone(), epoch, G0));
+        record(&reset, owed(0), G0, false);
+        assert!(
+            !reset.adopt(other.clone(), epoch, G1),
+            "a stale observation"
+        );
+        assert!(reset.adopt(other.clone(), epoch, G0));
+        let mut both = owed(0);
+        both.insert(other.clone(), epoch);
+        assert_eq!(reset.claim(G0), ResetClaim::Clear(both));
+
+        record(&reset, owed(0), G0, true);
+        assert!(reset.adopt(other.clone(), epoch, G1));
+        assert_eq!(
+            reset.claim(G1),
+            ResetClaim::Clear(HashMap::from([(other.clone(), epoch)]))
+        );
+
+        record(&reset, owed(0), G1, false);
+        reset.reset_completed();
+        assert!(!reset.adopt(other, epoch, G1), "the clear committed");
+        assert_eq!(reset.claim(G1), ResetClaim::Establish(owed(0)));
     }
 }

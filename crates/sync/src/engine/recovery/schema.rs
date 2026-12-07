@@ -6,9 +6,10 @@ use super::{
     *,
 };
 
-/// The `SchemaReset` arm, called under the reopen lock.
+/// A schema directive observed at reset count `parked_at`, called under the
+/// reopen lock.
 ///
-/// If a reset committed after the newest decline, its clear was account-wide,
+/// If a reset committed after that observation, its clear was account-wide,
 /// so every owed scope's rows are already gone: establish each owed scope that
 /// is still absent instead of running a second reset. Otherwise run the reset.
 pub(crate) async fn run_parked_schema_reset(
@@ -19,6 +20,14 @@ pub(crate) async fn run_parked_schema_reset(
     if ctx.deferred_schema_reset.completed() <= parked_at {
         return handle_schema_incompatible(ctx, reestablish).await;
     }
+    establish_owed(ctx, reestablish).await
+}
+
+/// Establish, without a reset, each owed scope a committed clear served.
+async fn establish_owed(
+    ctx: &RecoveryContext<'_>,
+    reestablish: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
+) -> RecoveryFollowUp {
     let mut declined = HashMap::new();
     for (scope, epoch) in reestablish {
         if let RecoveryFollowUp::ParkScope { scope, epoch } =
@@ -79,7 +88,14 @@ pub(in crate::engine) async fn handle_schema_incompatible(
             "schema recovery deferred: the account is paused; the reset is parked and \
              re-runs after resume"
         );
-        return RecoveryFollowUp::ParkSchemaReset(extra);
+        // Nothing was touched: an observation of the incarnation installed now
+        // (under the reopen lock, past any stale-generation check), discarded
+        // if a replacement is installed before it runs.
+        return RecoveryFollowUp::ParkSchemaReset {
+            scopes: extra,
+            generation: ctx.current.load().generation(),
+            started: false,
+        };
     };
     let admitted = ctx.control.admitted_by(&activity);
     ctx.coverage.raise_account_fence();
@@ -165,5 +181,24 @@ pub(in crate::engine) async fn handle_schema_incompatible(
     );
     drop(activity);
     engine_pause(ctx, PauseReason::RetryBudgetExhausted);
-    RecoveryFollowUp::ParkSchemaReset(owed)
+    // The registry's cursors are already gone and the rows are not: an
+    // unfinished change to durable state, owed even to a replacement.
+    RecoveryFollowUp::ParkSchemaReset {
+        scopes: owed,
+        generation: ctx.current.load().generation(),
+        started: true,
+    }
+}
+
+/// The `SchemaReset` wake, called by the listener under the reopen lock:
+/// claim the parked obligation for the installed incarnation and run it.
+pub(crate) async fn run_claimed_schema_reset(ctx: &RecoveryContext<'_>) -> RecoveryFollowUp {
+    match ctx
+        .deferred_schema_reset
+        .claim(ctx.current.load().generation())
+    {
+        ResetClaim::Nothing => RecoveryFollowUp::None,
+        ResetClaim::Clear(owed) => handle_schema_incompatible(ctx, owed).await,
+        ResetClaim::Establish(owed) => establish_owed(ctx, owed).await,
+    }
 }

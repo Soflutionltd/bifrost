@@ -212,15 +212,27 @@ pub(crate) enum SupervisorRequest {
         scope: CursorScope,
         revision: u64,
     },
-    /// Re-run an account-wide schema reset that was declined under a pause
-    /// or exhausted its retry budget, owing re-establishment to
-    /// `reestablish` (scope -> lifecycle epoch). `parked_at` is the count of
-    /// completed account resets as of the newest decline; a reset that has
-    /// committed since already cleared every row, so the listener then only
-    /// establishes the owed scopes.
-    SchemaReset {
-        reestablish: HashMap<CursorScope, crate::cursor::LifecycleEpoch>,
-        parked_at: crate::engine::ResetCount,
+    /// Wake for an account-wide schema reset that was declined under a pause
+    /// or exhausted its retry budget. Carries nothing: the listener claims
+    /// the obligation from [`super::DeferredSchemaReset`] under the reopen
+    /// lock, where its reset count and incarnation are judged (a reset
+    /// committed since only establishes the owed scopes; an observation of a
+    /// replaced incarnation is discarded).
+    SchemaReset,
+    /// A deferred inventory walk whose scope's fence moved after it was
+    /// admitted: the reset or repair that moved it may not owe the cursorless
+    /// scope. Under the reopen lock: dropped for a replaced incarnation (the
+    /// replacement's discovery owns the scope); yielded to a parked
+    /// obligation that already owns the scope at `epoch`; joined to a pending
+    /// account clear, which would otherwise undo a scope restart run before
+    /// it; else the `Restart` of [`Self::EstablishIfAbsent`]. A moved fence
+    /// cannot say whether a clear committed or a restart condemned the row,
+    /// so the fallback resets: a spare re-walk of one folder, never a resume
+    /// of a condemned position.
+    SupersededWalk {
+        scope: CursorScope,
+        epoch: crate::cursor::LifecycleEpoch,
+        generation: crate::types::AccountGeneration,
     },
 }
 
@@ -559,16 +571,38 @@ pub(super) async fn dispatch(
             let followup = super::recovery::establish_if_absent(&recovery, scope, epoch).await;
             reopen_ctx.park_followup(followup);
         }
-        SupervisorRequest::SchemaReset {
-            reestablish,
-            parked_at,
-        } => {
+        SupervisorRequest::SchemaReset => {
             let writer = reopen_ctx.writer();
             let recovery = reopen_ctx.recovery(&writer);
             let _guard = reopen_ctx.reopen_lock.lock().await;
-            let followup =
-                super::recovery::run_parked_schema_reset(&recovery, reestablish, parked_at).await;
+            let followup = super::recovery::run_claimed_schema_reset(&recovery).await;
             reopen_ctx.park_followup(followup);
+        }
+        SupervisorRequest::SupersededWalk {
+            scope,
+            epoch,
+            generation,
+        } => {
+            let _guard = reopen_ctx.reopen_lock.lock().await;
+            if generation != reopen_ctx.current.load().generation()
+                || reopen_ctx.cursors.lifecycle_epoch(&scope) != epoch
+                || reopen_ctx.cursors.snapshot(&scope).is_some()
+                || reopen_ctx.pending_deletions.pending(&scope)
+                || reopen_ctx.deferred_repairs.owns(&scope, epoch, generation)
+                || reopen_ctx
+                    .deferred_schema_reset
+                    .adopt(scope.clone(), epoch, generation)
+            {
+                return;
+            }
+            establish_obligation(
+                reopen_ctx,
+                scope,
+                epoch,
+                Some(generation),
+                super::recovery::ScopeRepair::Restart,
+            )
+            .await;
         }
         SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
             handle_deletion(reopen_ctx, scope, None, None).await;

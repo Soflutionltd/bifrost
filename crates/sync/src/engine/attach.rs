@@ -1834,12 +1834,15 @@ async fn walk_deferred_item(
         // reset costs one re-walk of one folder after a rare schema clear; a
         // wrong resume would serve the user a condemned position. Considered
         // and refused on that asymmetry.
+        //
+        // It goes as a `SupersededWalk`, which yields to an obligation that
+        // already owns the scope (a clear's post-clear park) and joins a pending
+        // account clear, rather than run a scope restart that clear would undo.
         if coverage.scope_fence(&scope) != inventory.fence {
-            let request = SupervisorRequest::EstablishIfAbsent {
+            let request = SupervisorRequest::SupersededWalk {
                 scope,
                 epoch: inventory.epoch,
-                generation: Some(provenance),
-                repair: super::recovery::ScopeRepair::Restart,
+                generation: provenance,
             };
             tokio::select! {
                 () = shutdown.cancelled() => {}
@@ -1903,6 +1906,19 @@ async fn walk_deferred_item(
                             } else {
                                 super::recovery::ScopeRepair::Restart
                             },
+                        };
+                        tokio::select! {
+                            () = shutdown.cancelled() => {}
+                            _ = ctx.reopen_tx.send(request) => {},
+                        }
+                        return Step::Finished;
+                    }
+                    Reread::Superseded => {
+                        drop(owner_guard);
+                        let request = SupervisorRequest::SupersededWalk {
+                            scope,
+                            epoch: inventory.epoch,
+                            generation: provenance,
                         };
                         tokio::select! {
                             () = shutdown.cancelled() => {}
@@ -2168,12 +2184,23 @@ async fn walk_deferred_item(
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
             // scope is absent and its lifecycle epoch has not moved since attach.
+            // A moved fence goes as a `SupersededWalk` (see the pre-walk
+            // check); an owed purge alone keeps the plain `Restart`, the
+            // condemnation being the evidence that the row must go.
             Ok(crate::multiplexer::FusionOutcome::Invalidated) => {
-                let request = SupervisorRequest::EstablishIfAbsent {
-                    scope,
-                    epoch: inventory.epoch,
-                    generation: Some(provenance),
-                    repair: super::recovery::ScopeRepair::Restart,
+                let request = if coverage.scope_fence(&scope) != inventory.fence {
+                    SupervisorRequest::SupersededWalk {
+                        scope,
+                        epoch: inventory.epoch,
+                        generation: provenance,
+                    }
+                } else {
+                    SupervisorRequest::EstablishIfAbsent {
+                        scope,
+                        epoch: inventory.epoch,
+                        generation: Some(provenance),
+                        repair: super::recovery::ScopeRepair::Restart,
+                    }
                 };
                 tokio::select! {
                     () = shutdown.cancelled() => {}
@@ -2307,6 +2334,9 @@ enum Reread {
     Listener,
     /// The row is condemned and unpurged: the scope needs a restart.
     Invalidated,
+    /// The scope's fence moved past the item's (a reset or repair superseded
+    /// it): handed on as a `SupersededWalk`, like any fence-moved walk.
+    Superseded,
     /// A lane retirement still awaiting its store confirmation refused the
     /// read: the writer finishes it on its own, so wait it out and read again.
     /// A restart requested over it carried no fence and could condemn the
@@ -2385,7 +2415,7 @@ async fn reread_deferred(
             .await
     {
         return match error {
-            Error::Superseded => Reread::Invalidated,
+            Error::Superseded => Reread::Superseded,
             _ => Reread::Failed,
         };
     }

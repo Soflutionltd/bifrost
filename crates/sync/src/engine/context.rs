@@ -210,6 +210,14 @@ impl AccountSlot {
     /// can have cleared the account, or a repair superseded this scope, while
     /// this walk waited on its provider, and its failure must not be read as
     /// an observation of the newer state.
+    ///
+    /// The walk dropped its scope's establishment owner before this dispatch
+    /// takes the reopen lock, and a reset or repair can move the scope's fence
+    /// in that gap without owing the scope (an account schema clear owes only
+    /// registered, parked and triggering scopes; this one is none of them). A
+    /// dispatch declined for that fence alone therefore hands the scope on as
+    /// [`SupervisorRequest::SupersededWalk`], exactly as the walk would have
+    /// had the fence moved a moment earlier, before it returned.
     pub(super) async fn recover_walk(
         &self,
         error: AccountError,
@@ -218,15 +226,30 @@ impl AccountSlot {
         fence: crate::cursor::ScopeFence,
         observed_schema_reset: super::recovery::ResetCount,
     ) {
-        let writer = self.writer();
-        let mut recovery = self.recovery(&writer);
-        recovery.expected_generation = Some(walked_generation);
-        let scope = attributed.0.clone();
-        recovery.attributed = Some(attributed);
-        recovery.attributed_fence = Some(fence);
-        recovery.observed_schema_reset = Some(observed_schema_reset);
-        let followup = handle_account_error(&recovery, Some(scope), error).await;
-        self.park_followup(followup);
+        let superseded = std::sync::atomic::AtomicBool::new(false);
+        {
+            let writer = self.writer();
+            let mut recovery = self.recovery(&writer);
+            recovery.expected_generation = Some(walked_generation);
+            recovery.attributed = Some(attributed.clone());
+            recovery.attributed_fence = Some(fence);
+            recovery.observed_schema_reset = Some(observed_schema_reset);
+            recovery.superseded = Some(&superseded);
+            let followup = handle_account_error(&recovery, Some(attributed.0.clone()), error).await;
+            self.park_followup(followup);
+        }
+        if superseded.load(std::sync::atomic::Ordering::Relaxed) {
+            let (scope, epoch) = attributed;
+            let request = SupervisorRequest::SupersededWalk {
+                scope,
+                epoch,
+                generation: walked_generation,
+            };
+            tokio::select! {
+                () = self.shutdown.cancelled() => {}
+                _ = self.reopen_tx.send(request) => {},
+            }
+        }
     }
 
     /// Hand a recovery follow-up to the parked state that owns it.
@@ -243,8 +266,14 @@ impl AccountSlot {
                         .park_after_schema_reset(scope, epoch, generation, self);
                 }
             }
-            RecoveryFollowUp::ParkSchemaReset(scopes) => self.deferred_schema_reset.park(
+            RecoveryFollowUp::ParkSchemaReset {
                 scopes,
+                generation,
+                started,
+            } => self.deferred_schema_reset.park(
+                scopes,
+                generation,
+                started,
                 self.control.clone(),
                 self.shutdown.clone(),
                 self.reopen_tx.clone(),
@@ -302,6 +331,7 @@ impl AccountSlot {
             scope_presence: None,
             failed_drive: None,
             attributed_fence: None,
+            superseded: None,
         }
     }
 }

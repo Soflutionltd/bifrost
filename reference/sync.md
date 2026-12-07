@@ -1478,7 +1478,7 @@ Deferred inventory items capture fence zero and their lifecycle epoch at attach
 instant). The worker compares that fence when it pops an item and again once
 admission is in hand, immediately before opening the stream, since a reset can
 commit inside any pause, throttle or admission wait; stale items and
-invalidated fusions request `EstablishIfAbsent` with no admission held. This
+invalidated fusions request `SupersededWalk` with no admission held. This
 keeps a queued stale resume cursor, whose first provider call is the likeliest
 thing to fail with the same schema error, from triggering another account
 clear.
@@ -1505,6 +1505,24 @@ carries the reset count and fence it was admitted under
 (`RecoveryContext::attributed_fence`): the dispatch declines it, under the
 reopen lock, once the scope's fence has moved, and a schema reset sees the
 reset count the walk observed, not the current one.
+
+The walk drops its scope's establishment owner before that dispatch takes the
+reopen lock, and whatever moves the fence in between need not owe the
+cursorless scope: an account schema clear owes only registered, parked and
+triggering scopes. A dispatch declined for the fence alone (lifecycle, target
+and presence all still hold; `RecoveryContext::superseded` records it) is
+therefore followed by the same handoff the walk would have made had the fence
+moved before it returned. Every fence-moved handoff is a `SupersededWalk`
+request, which under the reopen lock is dropped for a replaced incarnation or
+a scope that is registered, re-epoched or pending deletion; yields to a parked
+obligation already owning the scope at that epoch for the installed
+incarnation (a post-clear `AfterSchemaReset` park must not be replaced by a
+`Restart`); joins a pending account clear's owed set (a scope restart run
+before that clear would publish a listing the clear then invalidates); and
+otherwise runs the `EstablishIfAbsent` `Restart`. A fusion invalidated by an
+owed purge alone keeps the plain `Restart`. Pinned by
+`a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_scope`
+and `a_superseded_walk_joins_only_a_pending_clear`.
 
 A walk ended by a transient failure (a `Retry` or `Reconcile` plan) is retried
 by the worker itself, without limit, after a backoff doubling from two seconds
@@ -4016,10 +4034,27 @@ exhausted clear, which also pauses with `RetryBudgetExhausted`) parks an
 explicit `DeferredSchemaReset` obligation with the scopes it owes, cursorless
 triggers included; it does not rely on still-registered cursors re-raising the
 directive. Parked maps merge by maximum lifecycle epoch. Each decline records
-the completed-reset generation; at listener execution a newer committed reset
+the completed-reset count; at listener execution a newer committed reset
 turns the obligation into establish-if-absent work rather than clearing freshly
 rebuilt state again. Provider deletion removes parked scope entries and
-execution rechecks epochs. If another pause declines only the establishments of
+execution rechecks epochs. The obligation stays on the slot until the
+listener claims it under the reopen lock; the timer only sends a payloadless
+`SchemaReset` wake. A paused decline is an observation of the incarnation
+installed when it was declined and carries that account generation: a park
+under another incarnation replaces the stale map, and a claim after a reattach
+or account restart discards it, as every stale `SchemaIncompatible` is
+declined (the replacement re-raises the fault it can still observe). An
+exhausted clear has already deleted the registry's cursors and left the rows,
+so it is recorded as unfinished at the reset count it exhausted at and
+survives a cutover until any clear commits; after a cutover it runs without
+the old incarnation's scope map (the replacement may not discover those
+scopes), owing the replacement's registered scopes, while the replacement's
+staged walks see the account fence and hand themselves off. Until it runs the
+replacement may serve the surviving rows; the committed clear's destructive
+topology marker then tells the consumer to rebuild. Pinned by
+`a_parked_observation_of_a_replaced_incarnation_is_discarded`,
+`an_unfinished_clear_survives_a_cutover_until_a_clear_commits` and
+`a_discharged_unfinished_clear_lends_no_authority_to_a_later_park`. If another pause declines only the establishments of
 an already completed reset, those entries park as incarnation-bound scope
 repairs. The timer re-offers establishment after 30 seconds once the account
 is running. The retry skips both the account clear and the per-scope reset.
@@ -7845,7 +7880,8 @@ queue. The queue item is the crate-private `SupervisorRequest`: a public
 worker's `ReopenRequest` (`Recovery` with its `Stamp`, `ScopeCreated`,
 `ScopeDeleted`), or one of the engine's parked obligations
 (`EstablishIfAbsent` at a recorded lifecycle epoch, a `ParkedRepair` wake
-naming the revision it claims, a parked `SchemaReset`),
+naming the revision it claims, a `SchemaReset` wake that claims the parked
+schema obligation, a deferred walk's `SupersededWalk` handoff),
 which no public worker raises and whose epochs and reset counts mean nothing
 outside the engine. All of them share one channel so the listener drives them
 in a single FIFO. Public workers (multiplexer, push reconciler, push sink
@@ -8328,7 +8364,7 @@ a lifecycle epoch and an account generation cannot be substituted at a call.
 | `cursor::ScopeIncarnation` | `CursorRegistry` mints membership identity on insertion; backfill scan keys pair the scope with this typed identity. Cursor advancement preserves it. |
 | `types::AccountGeneration` | `Incarnation` supplies initial and replacement identities. Recovery requests, push health, lifecycle watches and reconciler holds retain the installed connection's identity. |
 | `engine::ReattachAttempt` | `ReattachGuard` issues process-wide provisional-row ownership ids; writer claims, commit and abort carry them unchanged. |
-| `engine::ResetCount` | `DeferredSchemaReset` counts committed clears and snapshots that count when parking an owed reset. |
+| `engine::ResetCount` | `DeferredSchemaReset` counts committed clears and snapshots that count when parking an owed reset or recording an unfinished clear. |
 | `delivery::ReceiverSequence` | `ChangeDelivery` numbers admitted subscribers. Coverage records delivery and readership against those numbers without issuing them. |
 | `backfill::scope_walk::WalkTotal` | `ScopeWalkDriver` folds observed partition counts; the total supplies exact completion progress and exposes `count` for reporting. |
 

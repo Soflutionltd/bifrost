@@ -241,6 +241,7 @@ async fn handle_engine_directive(
                     failed_drive: ctx.failed_drive,
                     attributed_fence: ctx.attributed_fence,
                     observed_schema_reset: ctx.observed_schema_reset,
+                    superseded: ctx.superseded,
                 };
                 let sampled = match error.scope() {
                     Some(ErrorScope::Cursor(scoped)) => {
@@ -463,6 +464,7 @@ pub(super) fn tail_context<'a>(
         scope_presence,
         failed_drive: None,
         observed_schema_reset: ctx.observed_schema_reset,
+        superseded: ctx.superseded,
     })
 }
 
@@ -572,14 +574,24 @@ pub(in crate::engine) fn stale_attribution(
         | EngineDirective::DowngradeCapabilityForScope(scope) => Some(scope),
         _ => None,
     };
-    let stale = ctx.cursors.lifecycle_epoch(walked) != *epoch
+    let ended = ctx.cursors.lifecycle_epoch(walked) != *epoch
         || target.is_some_and(|target| target != walked)
         || ctx
             .scope_presence
-            .is_some_and(|presence| presence.lost(&ctx.cursors, walked))
-        || ctx
+            .is_some_and(|presence| presence.lost(&ctx.cursors, walked));
+    let superseded = !ended
+        && ctx
             .attributed_fence
             .is_some_and(|fence| ctx.coverage.scope_fence(walked) != fence);
+    // Declined for the fence alone: the lifecycle the walk reported on is
+    // still the scope's, but its lineage was superseded by a reset or repair
+    // that need not owe this cursorless scope (an account schema clear owes
+    // only registered, parked and triggering scopes). The producer hands the
+    // scope on rather than leave it with no wakeup.
+    if superseded && let Some(flag) = ctx.superseded {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let stale = ended || superseded;
     if stale {
         tracing::debug!(
             target: "bifrost.sync.recovery",

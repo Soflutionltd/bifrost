@@ -487,6 +487,61 @@ async fn a_schema_clear_absorbs_a_parked_restart() {
     harness.engine.detach(&harness.id).await.expect("detach");
 }
 
+/// A deferred walk drops its scope's owner before its recovery takes the
+/// reopen lock. A sibling's schema clear landing in that gap raises the fence
+/// without owing the cursorless scope (neither registered nor parked), and the
+/// walk's own dispatch is then declined for the moved fence. The walk hands the
+/// scope on instead of leaving the folder with no wakeup.
+#[tokio::test(start_paused = true)]
+async fn a_walk_recovery_declined_by_a_clear_in_its_gap_still_establishes_its_scope() {
+    let orphan = folder("orphan");
+    let account = Arc::new(inventory_account(vec![]));
+    let harness = Harness::new(None, vec![Arc::clone(&account)]).await;
+    let _consumer = harness
+        .engine
+        .account_changes_stream(&harness.id)
+        .expect("subscribe");
+    step(1).await;
+    assert!(harness.slot.cursors.snapshot(&orphan).is_none());
+    let epoch = harness.slot.cursors.lifecycle_epoch(&orphan);
+    let generation = harness.slot.current.load().generation();
+    let walk_fence = harness.slot.coverage.scope_fence(&orphan);
+    let observed = harness.slot.deferred_schema_reset.completed();
+    // The sibling's clear, run in the gap.
+    {
+        let writer = harness.slot.writer();
+        let ctx = harness.slot.recovery(&writer);
+        let _lock = harness.slot.reopen_lock.lock().await;
+        let followup = handle_schema_incompatible(&ctx, HashMap::new()).await;
+        ctx.park_followup(followup);
+    }
+    assert_ne!(harness.slot.coverage.scope_fence(&orphan), walk_fence);
+    assert!(harness.slot.cursors.snapshot(&orphan).is_none());
+    let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::SchemaIncompatible,
+    ))
+    .try_build()
+    .expect("valid failure");
+    harness
+        .slot
+        .recover_walk(
+            error,
+            generation,
+            (orphan.clone(), epoch),
+            walk_fence,
+            observed,
+        )
+        .await;
+    for _ in 0..4 {
+        step(30).await;
+    }
+    assert!(
+        harness.slot.cursors.snapshot(&orphan).is_some(),
+        "the superseded walk's scope must be established"
+    );
+    harness.engine.detach(&harness.id).await.expect("detach");
+}
+
 /// A `Restart` parked before any reset ran condemns the row as surely as one
 /// whose reset failed. Its wake is stamped with the incarnation a reattach
 /// retires, so it is declined after the cutover; the replacement must still
