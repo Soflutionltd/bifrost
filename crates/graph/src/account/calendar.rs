@@ -1438,7 +1438,7 @@ fn patch_recurrence(
     // compiled, since Graph may hold a series in a shape this writer would
     // refuse to produce. A timed `UNTIL` is judged against the same anchor a
     // replacement would be compiled on. The shown rule of a series read
-    // inexactly, with only its end moved, keeps the stored pattern rather
+    // inexactly, with only its range changed, keeps the stored pattern rather
     // than compiling the lossy rule over it.
     let stored_anchor = series.start_anchor();
     if start.is_none()
@@ -1446,9 +1446,9 @@ fn patch_recurrence(
     {
         match match_stored_rule(rrule, stored, stored_anchor.as_ref()).map_err(refuse)? {
             StoredRuleMatch::Echo => return Ok(None),
-            StoredRuleMatch::EndEdit(end) => {
+            StoredRuleMatch::RangeEdit(end) => {
                 return Ok(Some(Some(
-                    stored_end_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
+                    stored_range_moved(stored, end, stored_anchor.as_ref()).map_err(refuse)?,
                 )));
             }
             StoredRuleMatch::Replace => {}
@@ -1480,16 +1480,21 @@ fn patch_recurrence(
     Ok(Some(Some(rule.anchored(&anchor).map_err(refuse)?)))
 }
 
-/// The stored recurrence with only its range `endDate` moved to `end`: the
-/// end edit of a series whose pattern this crate could not read in full, so
+/// The stored recurrence with only its range end rewritten to `end`: the
+/// range edit of a series whose pattern this crate could not read in full, so
 /// the pattern, range start and zone go back as Graph holds them. The range
-/// order is checked against the stored `startDate`, the range being sent; an
-/// end before the event start is refused too, since the event start is the
-/// series' first occurrence and such an end would leave it none. Only a
-/// pattern this crate can read proves the range otherwise empty.
-fn stored_end_moved(
+/// kind and both terminal fields are set together, whatever the stored range
+/// held, the unused one cleared as a compiled rule leaves it. A `COUNT` is
+/// counted by Graph from the kept range start, the origin the shown `COUNT`
+/// was read from, so it means what the consumer read; neither it nor `NoEnd`
+/// can exclude the first occurrence. An `endDate` is checked against the
+/// stored `startDate`, the range being sent; an end before the event start is
+/// refused too, since the event start is the series' first occurrence and
+/// such an end would leave it none. Only a pattern this crate can read proves
+/// the range otherwise empty.
+fn stored_range_moved(
     stored: &GraphRecurrence,
-    end: jiff::civil::Date,
+    end: RangeEnd,
     anchor: Option<&RecurrenceAnchor>,
 ) -> Result<GraphRecurrence, RecurrenceRefusal> {
     let mut recurrence = stored.clone();
@@ -1502,43 +1507,62 @@ fn stored_end_moved(
         .and_then(|value| value.parse::<jiff::civil::Date>().ok())
         .ok_or_else(|| {
             unexpressible(
-                "Graph recurrence end cannot be moved on a series whose range start could not \
+                "Graph recurrence end cannot be changed on a series whose range start could not \
                  be read",
             )
         })?;
-    let stored_end = recurrence
-        .range
-        .as_ref()
-        .and_then(|range| range.end_date.as_deref())
-        .and_then(parse_start_date);
-    // Without a datable event start the first occurrence is unknown, and a
-    // pattern this crate cannot read may put it past the range start, so an
-    // end moved earlier could leave the series empty. Moving it later keeps
-    // a range Graph already holds valid.
-    let first = match anchor {
-        Some(anchor) => anchor.start.max(range_start),
-        None if stored_end.is_some_and(|stored_end| end >= stored_end) => range_start,
-        None => {
-            return Err(unexpressible(
-                "Graph recurrence end cannot be moved earlier on a series whose start could not \
-                 be read: restate the start in the same patch",
-            ));
+    let (kind, end_date, count) = match end {
+        RangeEnd::Until(end) => {
+            if end < range_start {
+                return Err(malformed_rrule(format!(
+                    "Graph recurrence UNTIL ends on {end}, before the series starts on \
+                     {range_start}"
+                )));
+            }
+            // Only an `endDate` range's end is a stored end: Graph fills the
+            // field with a placeholder on the other kinds.
+            let stored_end = recurrence
+                .range
+                .as_ref()
+                .filter(|range| range.kind.as_deref() == Some("endDate"))
+                .and_then(|range| range.end_date.as_deref())
+                .and_then(parse_start_date);
+            // Without a datable event start the first occurrence is unknown,
+            // and a pattern this crate cannot read may put it past the range
+            // start, so an end moved earlier, or put on a series that had
+            // none, could leave the series empty. Moving a stored end later
+            // keeps a range Graph already holds valid.
+            let first = match anchor {
+                Some(anchor) => anchor.start.max(range_start),
+                None if stored_end.is_some_and(|stored_end| end >= stored_end) => range_start,
+                None => {
+                    return Err(unexpressible(
+                        "Graph recurrence end cannot be moved earlier, or added, on a series \
+                         whose start could not be read: restate the start in the same patch",
+                    ));
+                }
+            };
+            if end < first {
+                return Err(malformed_rrule(format!(
+                    "Graph recurrence UNTIL ends on {end}, before the series starts on {first}"
+                )));
+            }
+            if let Some(pattern) = recurrence.pattern.as_ref()
+                && range_provably_empty(pattern, first, end)
+            {
+                return Err(unexpressible(format!(
+                    "Graph recurrence from {first} to {end} holds no date its pattern selects"
+                )));
+            }
+            ("endDate", Some(end.to_string()), None)
         }
+        RangeEnd::Count(count) => ("numbered", None, Some(count)),
+        RangeEnd::NoEnd => ("noEnd", None, None),
     };
-    if end < first {
-        return Err(malformed_rrule(format!(
-            "Graph recurrence UNTIL ends on {end}, before the series starts on {first}"
-        )));
-    }
-    if let Some(pattern) = recurrence.pattern.as_ref()
-        && range_provably_empty(pattern, first, end)
-    {
-        return Err(unexpressible(format!(
-            "Graph recurrence from {first} to {end} holds no date its pattern selects"
-        )));
-    }
     if let Some(range) = recurrence.range.as_mut() {
-        range.end_date = Some(end.to_string());
+        range.kind = Some(kind.to_string());
+        range.end_date = end_date;
+        range.number_of_occurrences = count;
     }
     Ok(recurrence)
 }
@@ -3703,6 +3727,117 @@ mod tests {
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
         );
+    }
+
+    /// Any other range change on an inexactly read series rewrites only the
+    /// range: a COUNT keeps the stored range start Graph counts from, and an
+    /// end added to a numbered series whose start cannot be dated is refused
+    /// rather than trusted to Graph's placeholder `endDate`.
+    #[test]
+    fn graph_event_patch_inexact_series_range_edit_keeps_the_stored_pattern() {
+        let mut stored = existing_series("2026-05-04");
+        if let Some(pattern) = stored.pattern.as_mut() {
+            pattern.kind = Some("weekly".to_string());
+            pattern.days_of_week = Some(vec!["funday".to_string()]);
+        }
+        if let Some(range) = stored.range.as_mut() {
+            range.kind = Some("numbered".to_string());
+            range.end_date = Some("0001-01-01".to_string());
+            range.number_of_occurrences = Some(10);
+        }
+        assert_eq!(
+            rrule_from_graph(&stored).as_deref(),
+            Some("FREQ=WEEKLY;COUNT=10")
+        );
+        // The first meeting is on the 18th, after the range start.
+        let fetched = GraphDateTime {
+            date_time: Some("2026-05-18T09:00:00".to_string()),
+            time_zone: Some("UTC".to_string()),
+        };
+        let series = CurrentSeries {
+            recurrence: Some(&stored),
+            time_zone: Some("UTC"),
+            start: Some(&fetched),
+            is_all_day: Some(false),
+            stored_bounds: None,
+        };
+        let sent = |rule: &str, series: CurrentSeries<'_>| {
+            let patch =
+                graph_event_from_patch(&recurrence_patch(rule, None), series).expect("range edit");
+            serde_json::to_value(
+                patch
+                    .recurrence
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .expect("recurrence sent"),
+            )
+            .expect("json")
+        };
+        let range = |kind: &str, end: Option<&str>, count: Option<u32>| {
+            let mut expected = stored.clone();
+            if let Some(range) = expected.range.as_mut() {
+                range.kind = Some(kind.to_string());
+                range.end_date = end.map(str::to_string);
+                range.number_of_occurrences = count;
+            }
+            serde_json::to_value(&expected).expect("json")
+        };
+        assert_eq!(
+            sent("FREQ=WEEKLY;COUNT=12", series),
+            range("numbered", None, Some(12))
+        );
+        assert_eq!(
+            sent("FREQ=WEEKLY;UNTIL=20260615", series),
+            range("endDate", Some("2026-06-15"), None)
+        );
+        assert_eq!(sent("FREQ=WEEKLY", series), range("noEnd", None, None));
+        for rule in [
+            "FREQ=WEEKLY;COUNT=12,12",
+            "FREQ=WEEKLY;COUNT=10,10",
+            "FREQ=WEEKLY;COUNT=+12",
+            "FREQ=WEEKLY;COUNT=12;count=12",
+            "FREQ=WEEKLY;UNTIL=20260631",
+            "FREQ=WEEKLY;UNTIL=20260615 ",
+            "FREQ=WEEKLY;UNTIL=20260615;until=20260615",
+            "FREQ=WEEKLY;COUNT=12;UNTIL=20260615",
+        ] {
+            let error =
+                graph_event_from_patch(&recurrence_patch(rule, None), series).expect_err(rule);
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                ),
+                "{rule}"
+            );
+        }
+        let unreadable = CurrentSeries {
+            start: None,
+            ..series
+        };
+        assert_eq!(
+            sent("FREQ=WEEKLY;COUNT=12", unreadable),
+            range("numbered", None, Some(12))
+        );
+        let error = graph_event_from_patch(
+            &recurrence_patch("FREQ=WEEKLY;UNTIL=20260615", None),
+            unreadable,
+        )
+        .expect_err("an added end needs the first occurrence");
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        // An end before the range start is malformed whatever the anchor.
+        let error = graph_event_from_patch(
+            &recurrence_patch("FREQ=WEEKLY;UNTIL=20260401", None),
+            unreadable,
+        )
+        .expect_err("an end before the range start");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(_)
+        ));
     }
 
     /// Moving `start` on a recurring event without restating the recurrence

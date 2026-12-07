@@ -658,9 +658,11 @@ kept, and the request is no evidence the lossy pattern was meant. A `COUNT` is
 counted by Graph from the kept range start, the origin the shown `COUNT` was
 read from, so it means what the consumer read. An explicit bound replaces an
 unreadable stored one (an unreadable end or count, an unknown range kind);
-the shown rule, which left that bound out, is still an echo. A `COUNT` outside
-1 to 2^31-1 is refused. An end is refused before the stored range start or the
-event start (the first occurrence) or where the stored pattern proves the
+the shown rule, which left that bound out, is still an echo. The shared RRULE
+parser validates the original text before matching, so malformed or repeated
+`COUNT` or `UNTIL` parts are refused as `Request(Malformed)`. `COUNT` must be
+a single unsigned integer from 1 to 2^31-1. An end is refused before the
+stored range start or the event start (the first occurrence) or where the stored pattern proves the
 range empty, and refused as `Unsupported` where the stored range start cannot
 be read, where an end moved earlier, or added to a series with no readable
 `endDate` (Graph returns a placeholder `endDate` on other range kinds), has no

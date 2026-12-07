@@ -557,11 +557,23 @@ pub(crate) fn rrule_echoes(
 pub(crate) enum StoredRuleMatch {
     /// The rule the consumer reads: the recurrence is left out of the patch.
     Echo,
-    /// The shown rule of an inexactly read series with only its end moved:
-    /// the stored recurrence is sent back with this inclusive `endDate`.
-    EndEdit(civil::Date),
+    /// The shown rule of an inexactly read series with only its range
+    /// changed: the stored recurrence is sent back with this range end.
+    RangeEdit(RangeEnd),
     /// Compile the request as the new series.
     Replace,
+}
+
+/// How a range edit ends the stored series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeEnd {
+    /// An `endDate` range ending on this inclusive date.
+    Until(civil::Date),
+    /// A `numbered` range of this many occurrences, counted by Graph from the
+    /// stored range start, the origin the shown `COUNT` was read from.
+    Count(u32),
+    /// A `noEnd` range.
+    NoEnd,
 }
 
 /// Whether `requested` restates exactly the rule a consumer reads for
@@ -573,8 +585,8 @@ pub(crate) enum StoredRuleMatch {
 /// stored pattern already skips; an Outlook user editing a series' title
 /// expects its schedule untouched. Parts are compared by name, in any order,
 /// with `INTERVAL=1` and `WKST=MO` read as the RFC 5545 defaults they are,
-/// numbers by value and `BYDAY` as a set. A rule naming a part twice is never
-/// an echo.
+/// numbers by value and `BYDAY` as a set. The original request must pass
+/// shared RRULE validation before it can match as an echo or range edit.
 ///
 /// Graph keeps a series end as a date, so the rule read back carries a DATE
 /// `UNTIL` where the consumer may have written a timed one. A timed `UNTIL`
@@ -591,11 +603,14 @@ pub(crate) enum StoredRuleMatch {
 /// inexact one (`project_graph_rule` could not read a stored field that
 /// decides which dates occur) compiling the request would overwrite the
 /// stored series with the lossy rule, so a request that restates the shown
-/// rule with only its `UNTIL` changed is an end edit
-/// ([`StoredRuleMatch::EndEdit`]): an Outlook user moving a series' end date
-/// expects its days kept. Such a request whose cutoff cannot be placed on the
-/// stored series (no anchor, an undeterminable cutoff) is refused rather than
-/// compiled into the lossy rule; a caller that does mean to replace the
+/// rule with only its range changed (`UNTIL` moved or added, `COUNT` changed
+/// or added, a shown end dropped) is a range edit
+/// ([`StoredRuleMatch::RangeEdit`]): an Outlook user changing when a series
+/// ends expects its days kept. The stored range is rewritten whole, so its
+/// old kind and an unreadable old end do not matter. Such a request whose
+/// cutoff cannot be placed on the stored series (no anchor, an
+/// undeterminable cutoff) or whose `COUNT` is out of range is refused rather
+/// than compiled into the lossy rule; a caller that does mean to replace the
 /// pattern says so by spelling a part the shown rule left out.
 pub(crate) fn match_stored_rule(
     requested: &str,
@@ -646,6 +661,11 @@ pub(crate) fn match_stored_rule(
     let Some(projection) = project_graph_rule(stored) else {
         return Ok(StoredRuleMatch::Replace);
     };
+    // Comparison normalizes part values. Validate the original text first
+    // so a malformed bound cannot become a valid range edit after normalization.
+    let parsed = requested
+        .parse::<bifrost_types::calendar::RecurrenceRule>()
+        .map_err(|error| malformed_rrule(error.to_string()))?;
     // The projection never writes the defaults, so an explicit `INTERVAL=1`
     // or `WKST=MO` may supply the very field it could not read: an
     // unreadable interval, or on a weekly series whose interval is not known
@@ -696,21 +716,46 @@ pub(crate) fn match_stored_rule(
             if requested == projected {
                 return Ok(StoredRuleMatch::Echo);
             }
-            let (Some(until), Some(_)) = (requested.remove("UNTIL"), projected.remove("UNTIL"))
-            else {
-                return Ok(StoredRuleMatch::Replace);
-            };
+            let until = requested.remove("UNTIL");
+            requested.remove("COUNT");
+            let projected_until = projected.remove("UNTIL");
+            projected.remove("COUNT");
             if requested != projected {
                 return Ok(StoredRuleMatch::Replace);
             }
-            match requested_end(&until, stored, anchor) {
-                Ok(end) if Some(end) == range_end_date_of(stored) => Ok(StoredRuleMatch::Echo),
+            if projection.exact {
                 // Over an exact projection the request names the stored
-                // series with another end, and compiling it writes exactly
+                // series with another range, and compiling it writes exactly
                 // that; an undeterminable cutoff is refused by the compiler.
-                _ if projection.exact => Ok(StoredRuleMatch::Replace),
-                result => result.map(StoredRuleMatch::EndEdit),
+                // Only a timed UNTIL landing on the stored end is an echo.
+                return Ok(match (until, projected_until) {
+                    (Some(until), Some(_))
+                        if requested_end(&until, stored, anchor).ok()
+                            == range_end_date_of(stored) =>
+                    {
+                        StoredRuleMatch::Echo
+                    }
+                    _ => StoredRuleMatch::Replace,
+                });
             }
+            // Over an inexact projection only the range differs, so the
+            // stored pattern is kept and the range rewritten whole, whatever
+            // kind it had: an explicit new bound replaces an unreadable one,
+            // and dropping a visible end makes the series run on. The
+            // request's pattern parts are the shown ones, so it never comes
+            // here asking for an unreadable bound to be cleared: that rule is
+            // the echo above.
+            let end = match until {
+                Some(until) => {
+                    let end = requested_end(&until, stored, anchor)?;
+                    if Some(end) == range_end_date_of(stored) {
+                        return Ok(StoredRuleMatch::Echo);
+                    }
+                    RangeEnd::Until(end)
+                }
+                None => parsed.count().map_or(RangeEnd::NoEnd, RangeEnd::Count),
+            };
+            Ok(StoredRuleMatch::RangeEdit(end))
         }
         _ => Ok(StoredRuleMatch::Replace),
     }
@@ -1957,12 +2002,12 @@ mod tests {
             ("FREQ=WEEKLY;UNTIL=20260429T080000Z", StoredRuleMatch::Echo),
             (
                 "FREQ=WEEKLY;UNTIL=20260520",
-                StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)),
+                StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(2026, 5, 20))),
             ),
             // 07:00 UTC on 20 May is before that day's 10:00 Oslo meeting.
             (
                 "FREQ=WEEKLY;UNTIL=20260520T070000Z",
-                StoredRuleMatch::EndEdit(civil::date(2026, 5, 19)),
+                StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(2026, 5, 19))),
             ),
             // A part the shown rule left out is a deliberate replacement.
             (
@@ -1977,20 +2022,29 @@ mod tests {
             // nothing here, is the default.
             (
                 "FREQ=WEEKLY;WKST=MO;UNTIL=20260520",
-                StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)),
+                StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(2026, 5, 20))),
             ),
             (
                 "FREQ=WEEKLY;INTERVAL=1;UNTIL=20260429",
                 StoredRuleMatch::Echo,
             ),
-            ("FREQ=WEEKLY", StoredRuleMatch::Replace),
+            // Any other range change keeps the stored pattern too: a COUNT
+            // in place of the end, or the shown end dropped.
+            (
+                "FREQ=WEEKLY;COUNT=6",
+                StoredRuleMatch::RangeEdit(RangeEnd::Count(6)),
+            ),
+            ("FREQ=WEEKLY", StoredRuleMatch::RangeEdit(RangeEnd::NoEnd)),
         ] {
             assert_eq!(check(rule, Some(&anchor), &stored), Ok(expected), "{rule}");
         }
+        assert!(check("FREQ=WEEKLY;COUNT=6;UNTIL=20260520", Some(&anchor), &stored).is_err());
         // A DATE end needs no anchor; a timed one cannot be placed without.
         assert_eq!(
             check("FREQ=WEEKLY;UNTIL=20260520", None, &stored),
-            Ok(StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)))
+            Ok(StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(
+                2026, 5, 20
+            ))))
         );
         assert!(check("FREQ=WEEKLY;UNTIL=20260520T070000Z", None, &stored).is_err());
         // A spelled default that supplies the unread field restates the
@@ -2052,7 +2106,9 @@ mod tests {
                 Some(&anchor),
                 &unread_week_start
             ),
-            Ok(StoredRuleMatch::EndEdit(civil::date(2026, 5, 20)))
+            Ok(StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(
+                2026, 5, 20
+            ))))
         );
         // Readable weekdays: the same request names the stored series with
         // another end and compiles exactly.
@@ -2068,6 +2124,85 @@ mod tests {
         );
         assert_eq!(
             check("FREQ=WEEKLY;BYDAY=WE;UNTIL=20260520T070000Z", None, &stored),
+            Ok(StoredRuleMatch::Replace)
+        );
+    }
+
+    /// Over an inexact projection the stored range is classified directly: a
+    /// numbered, noEnd, unknown-kind or unreadable range takes any explicit
+    /// new bound as a range edit, a rule restating the shown one (which left
+    /// an unreadable bound out) is an echo, and a COUNT out of range is
+    /// refused rather than compiled into the lossy rule.
+    #[test]
+    fn an_inexact_series_takes_any_range_edit_without_its_lossy_rule() {
+        let mut weekly = pattern("weekly");
+        weekly.days_of_week = Some(vec!["funday".to_string()]);
+        let stored = |kind: &str, end: Option<&str>, count: Option<u32>| GraphRecurrence {
+            pattern: Some(weekly.clone()),
+            range: Some(GraphRecurrenceRange {
+                kind: Some(kind.to_string()),
+                start_date: Some("2026-04-01".to_string()),
+                end_date: end.map(str::to_string),
+                recurrence_time_zone: Some("Europe/Oslo".to_string()),
+                number_of_occurrences: count,
+            }),
+        };
+        let check = |rule: &str, stored: &GraphRecurrence| {
+            match_stored_rule(rule, stored, None).map_err(|refusal| format!("{refusal:?}"))
+        };
+        let numbered = stored("numbered", Some("0001-01-01"), Some(10));
+        assert_eq!(
+            project_graph_rule(&numbered).map(|projection| projection.rule),
+            Some("FREQ=WEEKLY;COUNT=10".to_string())
+        );
+        for (rule, expected) in [
+            ("FREQ=WEEKLY;COUNT=10", StoredRuleMatch::Echo),
+            (
+                "FREQ=WEEKLY;COUNT=12",
+                StoredRuleMatch::RangeEdit(RangeEnd::Count(12)),
+            ),
+            (
+                "FREQ=WEEKLY;UNTIL=20260520",
+                StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(2026, 5, 20))),
+            ),
+            ("FREQ=WEEKLY", StoredRuleMatch::RangeEdit(RangeEnd::NoEnd)),
+            ("FREQ=WEEKLY;BYDAY=MO;COUNT=12", StoredRuleMatch::Replace),
+        ] {
+            assert_eq!(check(rule, &numbered), Ok(expected), "{rule}");
+        }
+        assert!(check("FREQ=WEEKLY;COUNT=0", &numbered).is_err());
+        assert!(check("FREQ=WEEKLY;COUNT=2147483648", &numbered).is_err());
+        // A noEnd series, and ranges whose end or kind cannot be read: the
+        // shown rule has no bound, so restating it is an echo and an explicit
+        // bound is a range edit.
+        for stored in [
+            stored("noEnd", Some("0001-01-01"), None),
+            stored("endDate", Some("someday"), None),
+            stored("sometimes", None, None),
+            stored("numbered", None, Some(0)),
+        ] {
+            assert_eq!(check("FREQ=WEEKLY", &stored), Ok(StoredRuleMatch::Echo));
+            assert_eq!(
+                check("FREQ=WEEKLY;COUNT=4", &stored),
+                Ok(StoredRuleMatch::RangeEdit(RangeEnd::Count(4)))
+            );
+            assert_eq!(
+                check("FREQ=WEEKLY;UNTIL=20260520", &stored),
+                Ok(StoredRuleMatch::RangeEdit(RangeEnd::Until(civil::date(
+                    2026, 5, 20
+                ))))
+            );
+        }
+        // Over an exact projection a range change is still a replacement.
+        let mut readable = numbered.clone();
+        readable.pattern.as_mut().expect("pattern").days_of_week =
+            Some(vec!["Wednesday".to_string()]);
+        assert_eq!(
+            check("FREQ=WEEKLY;BYDAY=WE;COUNT=12", &readable),
+            Ok(StoredRuleMatch::Replace)
+        );
+        assert_eq!(
+            check("FREQ=WEEKLY;BYDAY=WE", &readable),
             Ok(StoredRuleMatch::Replace)
         );
     }
