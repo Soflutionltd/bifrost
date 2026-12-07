@@ -109,6 +109,12 @@ impl Zones {
         }
     }
 
+    /// Whether the body carries a VTIMEZONE of exactly this spelling, in any
+    /// form (bare and unevaluable ones included).
+    pub(super) fn defines(&self, tzid: &str) -> bool {
+        self.defined.contains_key(tzid)
+    }
+
     /// The rules `tzid` resolves by, when there are any.
     pub(super) fn zone(&self, tzid: &str) -> Option<TimeZone> {
         match self.lookup(tzid) {

@@ -739,20 +739,244 @@ pub(crate) fn patch_to_ical(
     // rewritten for what it never touched. A kept DURATION runs from the
     // start as written, so a moved 12:00 + PT1H meeting is not ordered against
     // its stale projected end.
-    if !start_written && !end_written {
+    let body = if !start_written && !end_written {
+        body
+    } else {
+        check_written_bounds(
+            &body,
+            target,
+            start_written.then_some(&merged.start),
+            end_written.then_some(&merged.end),
+            (&merged.start, &merged.end),
+        )
+        .map_err(|refusal| match refusal {
+            BoundsRefusal::Write(error) => PatchError::Write(error),
+            BoundsRefusal::Unreadable => PatchError::NoSpliceableVevent,
+        })?
+    };
+    define_written_zones(body, target, &replace_names)
+}
+
+/// Give every zone this patch wrote a bound or recurrence value under a
+/// VTIMEZONE when the body has none of that spelling, as RFC 5545 section
+/// 3.2.19 requires: a start dragged from Oslo to `America/New_York` must not
+/// leave a server that does not know the name reading it by a guess.
+///
+/// Only names on properties this patch emitted and that survived the
+/// written-bounds check count (a `DTEND` it removed defines nothing), so an
+/// attendee-only edit or an RSVP never touches the zone context. Every guard
+/// above ran under the source context, where an undefined name already falls
+/// through to the tz database; the component added here carries exactly the
+/// tz database's transitions over every date ANY property of the resource
+/// spells under that name (overrides, recurrence lists, period and duration
+/// ends), with a hundred years past the latest of them (and any `UNTIL`), so
+/// the body reads the same instants with it as without it. That is verified,
+/// not assumed: the resource is projected before and after, and a change is
+/// refused `ZONE_DEFINITION`. Past the reach a server trusting the component
+/// reads its last offset, the approximation create records too.
+///
+/// A name the tz database does not know gets the bare component create writes:
+/// it names the zone for a server that resolves it itself. That is a
+/// compatibility choice, not a portable definition; refusing it would let an
+/// event be created in a zone no bound could later be moved into. A VTIMEZONE
+/// the body already carries for the name, bare or not, is left as it is: it is
+/// what the server reads every existing reference by.
+fn define_written_zones(
+    body: String,
+    target: usize,
+    replace_names: &[&str],
+) -> Result<String, PatchError> {
+    let blocks = parse_vevents(&body).map_err(|_| PatchError::NoSpliceableVevent)?;
+    let block = blocks.get(target).ok_or(PatchError::NoSpliceableVevent)?;
+    let zones = vtimezone::Zones::of(&body);
+    let mut names: Vec<String> = Vec::new();
+    // Every property of these names in the target VEVENT is one this patch
+    // wrote: the splice removed each stored one it replaced.
+    for prop in block.props.iter().filter(|prop| {
+        ["DTSTART", "DTEND", "RDATE", "EXDATE"]
+            .iter()
+            .any(|name| prop.name == *name && replace_names.contains(name))
+    }) {
+        if let Some(tzid) = prop.text_param("TZID").filter(|tzid| !tzid.is_empty())
+            && !zones.defines(&tzid)
+            && !names.contains(&tzid)
+        {
+            names.push(tzid);
+        }
+    }
+    if names.is_empty() {
         return Ok(body);
     }
-    check_written_bounds(
-        &body,
-        target,
-        start_written.then_some(&merged.start),
-        end_written.then_some(&merged.end),
-        (&merged.start, &merged.end),
+    let mut components = Vec::new();
+    for name in &names {
+        let text = text_value("vtimezone tzid", name).map_err(PatchError::Write)?;
+        match known_zone(Some(name)) {
+            Some(zone) => {
+                let (floor, ceiling) = zone_reference_coverage(&blocks, name);
+                components.extend(vtimezone_component(&text, &zone, floor, ceiling));
+            }
+            None => components.extend([
+                "BEGIN:VTIMEZONE".to_string(),
+                format!("TZID:{text}"),
+                "END:VTIMEZONE".to_string(),
+            ]),
+        }
+    }
+    let insert_at = calendar_child_line(&body).ok_or(PatchError::NoSpliceableVevent)?;
+    let defined =
+        splice_lines(&body, insert_at, &[], components).ok_or(PatchError::NoSpliceableVevent)?;
+    if projected_times(&body) != projected_times(&defined) {
+        return Err(PatchError::Write(WriteError {
+            field: "start",
+            reason: ZONE_DEFINITION,
+        }));
+    }
+    Ok(defined)
+}
+
+/// One VEVENT's id (its recurrence key), bounds and recurrence values.
+type ProjectedTimes = (EventId, EventTime, Option<EventTime>, EventRecurrence);
+
+/// What a zone definition can change about a resource's projection: each
+/// VEVENT's id (its recurrence key), bounds and recurrence values.
+fn projected_times(body: &str) -> Option<Vec<ProjectedTimes>> {
+    let events = events_from_ical(String::new(), CalendarId(String::new()), None, body).ok()?;
+    Some(
+        events
+            .into_iter()
+            .map(|event| (event.id, event.start, event.end, event.recurrence))
+            .collect(),
     )
-    .map_err(|refusal| match refusal {
-        BoundsRefusal::Write(error) => PatchError::Write(error),
-        BoundsRefusal::Unreadable => PatchError::NoSpliceableVevent,
-    })
+}
+
+/// The instants a VTIMEZONE added for `tzid` must cover: from before the
+/// earliest date any VEVENT property spells under it (a `DTSTART` with a
+/// `DURATION` reaching to the end that duration names, a period to its end)
+/// to a hundred years past the latest of those and of any rule's `UNTIL`.
+fn zone_reference_coverage(blocks: &[VeventBlock], tzid: &str) -> (Timestamp, Timestamp) {
+    let date_of = |text: &str| {
+        text.get(..8)
+            .and_then(|digits| civil::Date::strptime("%Y%m%d", digits).ok())
+    };
+    let past = |date: civil::Date, duration: &str| {
+        let duration = shared_dates::RfcDuration::parse(duration.trim_start_matches('+'))?;
+        let days = duration
+            .days
+            .saturating_add(duration.exact.as_secs().abs() / 86_400)
+            .saturating_add(1);
+        // An end past what a date holds saturates: the definition then runs
+        // to the end of time rather than stopping short of a real end.
+        Some(
+            days.checked_mul(86_400)
+                .and_then(|seconds| {
+                    date.checked_add(jiff::SignedDuration::from_secs(seconds))
+                        .ok()
+                })
+                .unwrap_or(civil::Date::MAX),
+        )
+    };
+    let mut dates: Vec<civil::Date> = Vec::new();
+    // Recurrence values and override keys are converted onto the clock of the
+    // series start whatever their own line names (a UTC `RDATE` beside a New
+    // York start is a New York key), so once a start is on this zone every
+    // date-valued line of the resource counts.
+    let series_on_zone = blocks.iter().any(|block| {
+        block
+            .props
+            .iter()
+            .any(|prop| prop.name == "DTSTART" && prop.text_param("TZID").as_deref() == Some(tzid))
+    });
+    for block in blocks {
+        let duration = block
+            .props
+            .iter()
+            .find(|prop| prop.name == "DURATION")
+            .map(|prop| prop.value.as_str());
+        for prop in &block.props {
+            if prop.name == "RRULE" {
+                // The shared parser, so a lowercase `until` is read too. The
+                // last occurrence ends a `DURATION` past it.
+                let until = prop
+                    .value
+                    .parse::<bifrost_types::calendar::RecurrenceRule>()
+                    .ok()
+                    .and_then(|rule| rule.until())
+                    .and_then(until_date);
+                if let Some(until) = until {
+                    dates.push(until);
+                    dates.extend(duration.and_then(|duration| past(until, duration)));
+                }
+                continue;
+            }
+            let converted = series_on_zone
+                && ["DTSTART", "DTEND", "RDATE", "EXDATE", "RECURRENCE-ID"]
+                    .contains(&prop.name.as_str());
+            if !converted && prop.text_param("TZID").as_deref() != Some(tzid) {
+                continue;
+            }
+            // Trimmed as the recurrence reader trims each member.
+            for item in prop.value.split(',').map(str::trim) {
+                let (start, end) = match item.split_once('/') {
+                    Some((start, end)) => (start.trim(), Some(end.trim())),
+                    None => (item, None),
+                };
+                let Some(start) = date_of(start) else {
+                    continue;
+                };
+                dates.push(start);
+                match end {
+                    Some(end) => dates.extend(date_of(end).or_else(|| past(start, end))),
+                    None if prop.name == "DTSTART" => {
+                        dates.extend(duration.and_then(|duration| past(start, duration)));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let at_midnight = |date: civil::Date| {
+        Offset::UTC
+            .to_timestamp(date.to_datetime(civil::Time::midnight()))
+            .ok()
+    };
+    let floor = dates
+        .iter()
+        .min()
+        .copied()
+        .and_then(at_midnight)
+        .and_then(|at| at.checked_sub(VTIMEZONE_MARGIN).ok())
+        .unwrap_or(Timestamp::MIN);
+    let ceiling = dates
+        .iter()
+        .max()
+        .copied()
+        .and_then(at_midnight)
+        .and_then(|at| at.checked_add(VTIMEZONE_OPEN_SERIES).ok())
+        .unwrap_or(Timestamp::MAX);
+    (floor, ceiling)
+}
+
+/// The line of the first component directly inside the top-level VCALENDAR,
+/// where a VTIMEZONE is added: before it, at the level RFC 5545 puts it.
+fn calendar_child_line(body: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    for line in LineReader::from_slice(body.as_bytes()) {
+        let line = line.ok()?;
+        let number = line.number();
+        let mut parser = ContentLineParser::from_slice(line.as_str().as_bytes());
+        let Some(Ok(content)) = parser.next() else {
+            continue;
+        };
+        if content.name == "BEGIN" {
+            if depth == 1 {
+                return Some(number);
+            }
+            depth += 1;
+        } else if content.name == "END" {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    None
 }
 
 /// The resource master's series clock and all-day mode, `None` without a
@@ -3489,6 +3713,132 @@ mod tests {
             body.contains("DTSTART;TZID=W. Europe Standard Time:20260602T090000\r\n"),
             "{body}"
         );
+    }
+
+    /// A bound moved into a zone the body defines nothing for brings that
+    /// zone's VTIMEZONE along, at calendar level, from the tz database; one
+    /// the tz database does not know gets the bare component create writes.
+    #[test]
+    fn a_patch_into_a_new_zone_defines_it() {
+        let stored = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260701T070000Z\r\nDTEND:20260701T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let york = |value: &str| {
+            EventTime::from_observed(value.to_string(), Some("America/New_York".to_string()))
+        };
+        let body = patch_to_ical(
+            &stored,
+            &EventPatch {
+                start: Some(york("2026-07-01T09:00:00")),
+                end: Some(york("2026-07-01T10:00:00")),
+                ..EventPatch::default()
+            },
+        )
+        .expect("moved");
+        assert!(
+            body.contains("DTSTART;TZID=America/New_York:20260701T090000\r\n"),
+            "{body}"
+        );
+        assert_eq!(body.matches("BEGIN:VTIMEZONE").count(), 1, "{body}");
+        let zone = body.find("TZID:America/New_York\r\n").expect("defined");
+        assert!(zone < body.find("BEGIN:VEVENT").unwrap(), "{body}");
+        assert!(body.contains("TZOFFSETTO:-0400"), "{body}");
+        let read = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &body,
+        );
+        assert_eq!(
+            read.start.resolved_instant(),
+            Some("2026-07-01T13:00:00Z".parse().unwrap())
+        );
+
+        let body = patch_to_ical(
+            &stored,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-07-01T09:00:00".to_string(),
+                    Some("Office Zone".to_string()),
+                )),
+                end: Some(EventTime::from_observed(
+                    "2026-07-01T10:00:00".to_string(),
+                    Some("Office Zone".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+        )
+        .expect("unknown zone");
+        assert!(
+            body.contains("BEGIN:VTIMEZONE\r\nTZID:Office Zone\r\nEND:VTIMEZONE\r\n"),
+            "{body}"
+        );
+    }
+
+    /// The added definition covers every date the resource spells under the
+    /// name, not only the one the patch wrote: a January 2025 override keyed
+    /// on New York standard time keeps its key when the master's end is
+    /// moved onto New York daylight time in July 2026.
+    #[test]
+    fn a_new_zone_definition_covers_untouched_references() {
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260701T130000Z\r\nDTEND:20260701T140000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=America/New_York:20250105T090000\r\nDTSTART;TZID=America/New_York:20250105T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let ids = |body: &str| {
+            events_from_ical(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                body,
+            )
+            .expect("projects")
+            .into_iter()
+            .map(|event| (event.id, event.start.resolved_instant()))
+            .collect::<Vec<_>>()
+        };
+        let stored = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            raw,
+        );
+        let body = patch_to_ical(
+            &stored,
+            &EventPatch {
+                end: Some(EventTime::from_observed(
+                    "2026-07-01T10:30:00".to_string(),
+                    Some("America/New_York".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+        )
+        .expect("end moved");
+        assert!(body.contains("TZID:America/New_York\r\n"), "{body}");
+        assert!(body.contains("TZOFFSETTO:-0500"), "{body}");
+        assert_eq!(ids(&body)[1], ids(raw)[1]);
+
+        // A UTC RDATE a century and a half out is a key on the New York
+        // series clock, so the definition reaches past it too.
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART;TZID=America/New_York:20260701T090000\r\nRDATE:20260702T130000Z, 21760101T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let stored = parse_event(
+            "/cal/two.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            raw,
+        );
+        let body = patch_to_ical(
+            &stored,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-07-01T10:00:00".to_string(),
+                    Some("America/New_York".to_string()),
+                )),
+                ..EventPatch::default()
+            },
+        )
+        .expect("start moved");
+        assert!(body.contains("TZID:America/New_York\r\n"), "{body}");
     }
 
     /// A timed end naming the same time as the start is written as no end

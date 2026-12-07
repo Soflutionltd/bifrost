@@ -509,7 +509,29 @@ its scope and action.
   the body keeps, rather than as a `TZID=Europe/Berlin` nothing in the body
   defines. The consequence is that a patch cannot switch such a bound to the
   tz database's rules under the same label. Any other label is written as
-  given (`a_patch_keeps_the_stored_tzid_spelling`). A zoned bound carrying an
+  given (`a_patch_keeps_the_stored_tzid_spelling`), and when the body has no
+  VTIMEZONE of that exact spelling the patch adds one at calendar level, before
+  the first component (`define_written_zones`, RFC 5545 section 3.2.19). Only
+  names on `DTSTART`, `DTEND`, `RDATE` and `EXDATE` lines the patch wrote and
+  the written-bounds check kept count, so an attendee-only edit or an RSVP
+  never touches the zone context. A name the tz database knows gets
+  `vtimezone_component` covering every date any VEVENT of the resource spells
+  under it (overrides' `RECURRENCE-ID`, recurrence lists, period and
+  `DURATION` ends; once a start is on the zone, every date-valued line, since
+  recurrence values are converted onto the series clock whatever their own
+  TZID) from two days before the earliest to a hundred years past
+  the latest and any `UNTIL` (plus the `DURATION` its last occurrence
+  runs); inside that span it is the tz database, which an
+  undefined name already resolved through, so every existing reference reads
+  as before. That is checked: the resource is projected with and without the
+  component, and any change to an id, bound or recurrence value is refused
+  `ZONE_DEFINITION` (`a_new_zone_definition_covers_untouched_references`). An
+  unknown name gets the bare component create writes, a compatibility choice
+  that names the zone for a server resolving it itself without making the
+  time portable; refusing it would let an event be created in a zone no bound
+  could later be moved into. A VTIMEZONE the body already carries for the
+  name, bare or not, is kept as it is
+  (`a_patch_into_a_new_zone_defines_it`). A zoned bound carrying an
   attached instant must name it under the resource's definition: the later
   pass of a fold at that same wall clock is the repeated-hour case (written as
   a DURATION end, refused as a start), and any other disagreement is refused
