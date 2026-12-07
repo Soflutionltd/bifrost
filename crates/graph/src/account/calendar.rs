@@ -30,7 +30,7 @@ const DEFAULT_CALENDAR_ID: &str = "calendar";
 /// are minted with this segment to keep `event_get`/`update`/`delete`
 /// routing honest.
 const MAILBOX_SCOPE: &str = "$mailbox";
-const EVENT_SELECT: &str = "id,subject,body,location,start,end,isAllDay,showAs,sensitivity,organizer,attendees,originalStart,originalStartTimeZone,webLink,categories,responseStatus,isCancelled,changeKey,recurrence,type";
+const EVENT_SELECT: &str = "id,subject,body,location,start,end,isAllDay,showAs,sensitivity,organizer,attendees,originalStart,originalStartTimeZone,seriesMasterId,webLink,categories,responseStatus,isCancelled,changeKey,recurrence,type";
 const EVENT_TIMEZONE_PREFER: &str = "outlook.timezone=\"UTC\"";
 const EVENT_SEARCH_FIELDS: &[&str] = &[
     "id",
@@ -46,6 +46,7 @@ const EVENT_SEARCH_FIELDS: &[&str] = &[
     "attendees",
     "originalStart",
     "originalStartTimeZone",
+    "seriesMasterId",
     "webLink",
     "categories",
     "responseStatus",
@@ -1698,15 +1699,21 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         Some(recurrence) => Some(project_graph_rule(recurrence)),
         None => is_master.then_some(SeriesProjection::Unreadable),
     };
-    // An occurrence whose original slot has no key (no readable
-    // `originalStart`, or none at all on a row Graph types as an occurrence
-    // or exception) lost its link to the series.
     let is_instance = graph_row_is_instance(row_type, event.original_start.is_some());
+    // Outlook users expect a rescheduled meeting to replace its original
+    // slot. Share the master's UID while keeping the instance's own row id
+    // for operations and originalStart for matching the slot.
+    let uid = if is_instance {
+        event.series_master_id.filter(|id| !id.is_empty())
+    } else {
+        Some(event.id)
+    };
+    let instance_incomplete = is_instance && (uid.is_none() || recurrence_id.is_none());
     CalendarEvent {
         id: EventId(native.clone()),
         calendar_id: CalendarId(calendar_id.clone()),
         native_id: native.clone(),
-        uid: Some(event.id.clone()),
+        uid,
         version: event
             .change_key
             .as_deref()
@@ -1759,17 +1766,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
                 .as_ref()
                 .and_then(SeriesProjection::rule)
                 .map(str::to_string),
-            // The shared model documents `recurrence_id` as identifying
-            // an OVERRIDDEN OCCURRENCE (iCalendar RECURRENCE-ID
-            // semantics). Graph's `originalStart` is that identity;
-            // `seriesMasterId` - the previous mapping - names the whole
-            // series and misled consumers following the docstring.
-            // An occurrence whose original slot has no key lost its link to
-            // the series; say so rather than look like a standalone event.
-            // A rule that could not name the stored series exactly, or a
-            // series whose pattern kind could not be read at all, is partial
-            // recurrence data too.
-            incomplete: (is_instance && recurrence_id.is_none())
+            incomplete: instance_incomplete
                 || projection
                     .as_ref()
                     .is_some_and(SeriesProjection::incomplete),
@@ -3147,6 +3144,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn graph_range_instances_share_their_master_uid() {
+        let client = crate::client::GraphClient::new("token");
+        let account =
+            GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
+        client.script_rest([crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({"value": [
+                {"id": "master", "type": "seriesMaster"},
+                {"id": "occ", "type": "occurrence", "seriesMasterId": "master",
+                 "originalStart": "2026-01-05T12:00:00Z", "originalStartTimeZone": "UTC"},
+                {"id": "exc", "type": "exception", "seriesMasterId": "master",
+                 "originalStart": "2026-01-12T12:00:00Z", "originalStartTimeZone": "UTC"},
+                {"id": "single", "type": "singleInstance"},
+                {"id": "unlinked", "type": "exception",
+                 "originalStart": "2026-01-19T12:00:00Z", "originalStartTimeZone": "UTC"}
+            ]}),
+        )]);
+        let page = events_in_range(account, january(None))
+            .await
+            .expect("range");
+        let [master, occurrence, exception, single, unlinked] = page.items.as_slice() else {
+            panic!("expected all five rows");
+        };
+        assert_eq!(master.uid.as_deref(), Some("master"));
+        for (instance, native) in [(occurrence, "calendar::occ"), (exception, "calendar::exc")] {
+            assert_eq!(instance.uid, master.uid);
+            assert_eq!(instance.native_id, native);
+            assert!(instance.recurrence.recurrence_id.is_some());
+            assert!(!instance.recurrence.incomplete);
+        }
+        assert_ne!(
+            occurrence.recurrence.recurrence_id,
+            exception.recurrence.recurrence_id
+        );
+        assert_eq!(single.uid.as_deref(), Some("single"));
+        assert_eq!(unlinked.uid, None);
+        assert!(unlinked.recurrence.incomplete);
+        assert!(
+            client.take_rest_requests()[0]
+                .url
+                .contains("seriesMasterId")
+        );
+    }
+
     /// The nextLink carries the first request's calendar and interval, so a
     /// cursor reused under another viewer zone, other bounds or another
     /// calendar used to keep fetching the old walk. It is now the
@@ -3494,6 +3536,7 @@ mod tests {
                     }),
                 }]),
                 original_start: None,
+                series_master_id: None,
                 recurrence: None,
                 web_link: None,
                 response_status: Some(json!({"response": "tentativelyAccepted"})),
@@ -3532,6 +3575,7 @@ mod tests {
             organizer: None,
             attendees: None,
             original_start: None,
+            series_master_id: None,
             recurrence: None,
             web_link: None,
             response_status: None,
@@ -3617,6 +3661,7 @@ mod tests {
             organizer: None,
             attendees: None,
             original_start: None,
+            series_master_id: None,
             recurrence: None,
             web_link: None,
             response_status: None,
@@ -4283,6 +4328,7 @@ mod tests {
                 organizer: None,
                 attendees: None,
                 original_start: None,
+                series_master_id: None,
                 recurrence: None,
                 web_link: None,
                 response_status: None,
@@ -4367,6 +4413,7 @@ mod tests {
                 organizer: None,
                 attendees: None,
                 original_start: None,
+                series_master_id: None,
                 recurrence: Some(GraphRecurrence {
                     pattern: Some(GraphRecurrencePattern {
                         kind: Some("weekly".to_string()),
@@ -7411,6 +7458,7 @@ mod tests {
                 organizer: None,
                 attendees: None,
                 original_start: None,
+                series_master_id: None,
                 recurrence: None,
                 web_link: None,
                 response_status: None,

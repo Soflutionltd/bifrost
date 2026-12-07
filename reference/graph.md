@@ -1353,6 +1353,15 @@ Expanded instances do not carry a master RRULE. All-day UTC boundaries are
 converted into the supplied item zone before taking their dates; an unresolved
 all-day zone is refused rather than shifted silently.
 
+REST occurrences and exceptions use `seriesMasterId` as their `uid`.
+Masters and standalone events use their own Graph id. The row's own id still
+routes reads and writes, and `recurrence_id` identifies the original slot.
+An Outlook user expects a moved meeting to replace the original slot, so
+consumers can match the series by UID and the slot by occurrence key. When
+Graph omits the master id, the instance stays visible with no UID and with
+`recurrence.incomplete` set. Older page links that omitted the field need a
+fresh walk to pick up the new selection.
+
 On the REST lanes an occurrence's `originalStart` (an instant) becomes
 `recurrence_id` as the shared key (`reference/types.md`, "Recurrence date
 keys") on the series clock. A timed series master is projected in its series

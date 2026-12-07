@@ -85,6 +85,7 @@ pub(crate) struct GraphEvent {
     /// Graph's analog of iCalendar RECURRENCE-ID and of Google's
     /// `originalStartTime`.
     pub(crate) original_start: Option<String>,
+    pub(crate) series_master_id: Option<String>,
     pub(crate) recurrence: Option<GraphRecurrence>,
     pub(crate) web_link: Option<String>,
     pub(crate) response_status: Option<Value>,
