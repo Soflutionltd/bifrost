@@ -1778,11 +1778,12 @@ removals.
 membership, so only folder scopes announce (`cursor::lineage`); a stamp on a
 wider scope is evidence and nothing more. For a folder scope:
 
-- Every batch an establishment walk publishes, and a checkpoint-free page of
-  its own before its terminal checkpoint (so an empty folder announces too),
-  carries `Change::MembershipGeneration` at its head. Every live batch repeats
-  the INPUT cursor's generation, and a checkpoint-bearing live `Done` is
-  preceded by an announcement-only page, so a consumer that missed the
+- Every batch an establishment walk publishes, and the announcement-only lead
+  of its terminal checkpoint's send (or, for a walk with no checkpoint to
+  publish, a checkpoint-free page of its own; so an empty folder announces
+  too), carries `Change::MembershipGeneration` at its head. Every live batch
+  repeats the INPUT cursor's generation, and a checkpoint-bearing live `Done`
+  is led by an announcement-only page in the same send, so a consumer that missed the
   establishment's announcement (for example, after a restart) learns it from the next live
   publication. Backfill pages announce their stamp's generation.
 - Announcing is destructive, so its authority is durable: a **scope lineage**

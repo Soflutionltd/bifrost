@@ -527,10 +527,14 @@ impl InventoryFusion {
                         return Ok(self.identity_contract(&scope));
                     }
                     walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
-                    // An announcing walk ends with the announcement on a page
-                    // of its own, so even an empty folder - which yields no
-                    // page at all - tells the consumer which generation it now
-                    // holds before the terminal checkpoint lands.
+                    // An announcing walk always ends by announcing, so even an
+                    // empty folder - which yields no page at all - tells the
+                    // consumer which generation it now holds. With a terminal
+                    // checkpoint the announcement is the lead of the terminal
+                    // send below (one fenced send, one queue unit, so no
+                    // receiver can take the `Done` without it); only a walk
+                    // with no checkpoint to publish sends it on a page of its
+                    // own here.
                     if announced.is_some() && checkpoint.is_none() {
                         let empty = bifrost_types::InventoryBatch {
                             items: Vec::new(),
