@@ -749,21 +749,27 @@ absence.
 `Page` appears only on on-demand QUERY surfaces (`search`,
 `search_messages`, `contacts_list`, `contacts_search`, `directory_*`, the
 calendar list/range walks), never in the background sync pipeline, which
-runs on streams and `SyncEvent`. The engine forwards four of them
-(`contacts_list`, `directory_search`, `directory_groups_list`,
-`directory_group_expand`) and does not expose the rest at all, so in every
+runs on streams and `SyncEvent`. The engine forwards some of them
+(`contacts_list`, `events_in_range`, `event_search`, `directory_search`,
+`directory_groups_list`, `directory_group_expand`) and does not expose the
+rest (`search`, `search_messages`, `contacts_search`) at all, so in every
 case the consumer physically receives both lanes in the returned `Page`.
 That copy is the actionable one: it names the scopes and carries their
 errors.
 
 What the engine adds is an announcement, not a record.
-`announce_page_loss` emits a `SyncEvent::Warning`
-(`WarningKind::Engine(EngineNotice::IncompletePage { skipped_scopes, failed_ids })`,
-with a `next_action` pointing at the lanes) on
-the account's normal change stream when a forwarded page comes back with
-either lane non-empty. The message carries COUNTS only - `failed_ids`
+`announce_page_loss` emits ONE `SyncEvent::Warning`
+(`WarningKind::Engine(EngineNotice::IncompletePage { skipped_scopes, failed_ids, truncated })`,
+with a `next_action` pointing at whichever signals are present) on the
+account's normal change stream when a forwarded page comes back with
+either lane non-empty or with `Page::truncated` set. Truncation joins the
+lanes because a result limit (a CardDAV directory gateway's 507, or
+overflow past the caller's limit) otherwise reads as an ordinary end of
+results, where an enterprise Outlook user searching the directory expects
+"there may be more results". It warns even beside a `next_cursor`: the cut
+part has no continuation. The message carries COUNTS only - `failed_ids`
 holds native provider identifiers, which are not user-safe text. A page
-with both lanes empty emits nothing.
+with both lanes empty and `truncated` unset emits nothing.
 
 This is deliberately an event rather than engine state, and the reasoning
 is worth keeping: a page lane is true of one walk at one moment. Unlike

@@ -561,7 +561,8 @@ async fn calendar_pages_preserve_loss_and_announce_only_degraded_pages() {
                     warning.kind,
                     WarningKind::Engine(EngineNotice::IncompletePage {
                         skipped_scopes: 1,
-                        failed_ids: 1
+                        failed_ids: 1,
+                        truncated: false,
                     })
                 );
                 assert!(warning.message.value.contains(method));

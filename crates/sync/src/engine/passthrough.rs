@@ -130,11 +130,19 @@ impl SyncEngine {
         })))
     }
 
-    /// Announce that a forwarded page came back with a non-empty loss
-    /// lane, on the account's normal warning channel.
+    /// Announce that a forwarded page came back non-exhaustive - a
+    /// non-empty loss lane or `Page::truncated` - on the account's normal
+    /// warning channel.
     ///
-    /// This surfaces nothing the caller does not already hold - both
-    /// lanes ride out in the returned `Page`, and that copy stays the
+    /// `truncated` joins the guard for the same reason the lanes are in
+    /// it: a result limit (a CardDAV gateway's 507 or overflow past the
+    /// caller's limit) otherwise reads as an ordinary end of results, and
+    /// an enterprise Outlook user searching the directory expects "there
+    /// may be more results", not a silently short list. It warns even
+    /// beside a `next_cursor`: the cut part has no continuation.
+    ///
+    /// This surfaces nothing the caller does not already hold - every
+    /// signal rides out in the returned `Page`, and that copy stays the
     /// actionable one (it names the scopes and carries their classified
     /// errors). What it fixes is an asymmetry: an open-time skip is
     /// announced (`open_skipped_scopes` plus a log line) while a
@@ -145,9 +153,8 @@ impl SyncEngine {
     /// true of ONE walk at ONE moment: there is no later point at which
     /// it can be said to have healed, so accumulating it would need an
     /// invented expiry, an invented dedupe key, and a cap. It would also
-    /// be systematically incomplete - `search`, `search_messages`,
-    /// `contacts_search`, and the calendar range walks are not exposed
-    /// by the engine at all, so an accessor that looked authoritative
+    /// be systematically incomplete - `search`, `search_messages` and
+    /// `contacts_search` are not exposed by the engine at all, so an accessor that looked authoritative
     /// would report "no skips" while a direct `Account` call had just
     /// quarantined three scopes. A warning stream carries no such claim.
     ///
@@ -159,28 +166,40 @@ impl SyncEngine {
         method: &'static str,
         page: &bifrost_types::Page<T>,
     ) {
-        if page.failed_ids.is_empty() && page.skipped_scopes.is_empty() {
+        if page.failed_ids.is_empty() && page.skipped_scopes.is_empty() && !page.truncated {
             return;
         }
         let Some(slot) = self.accounts.get(account_id) else {
             return;
         };
+        let mut parts = Vec::new();
+        let mut actions = Vec::new();
+        if !page.skipped_scopes.is_empty() || !page.failed_ids.is_empty() {
+            parts.push(format!(
+                "{} unsearched scope(s), {} resource(s) the provider could not return",
+                page.skipped_scopes.len(),
+                page.failed_ids.len(),
+            ));
+            actions.push(
+                "inspect Page::skipped_scopes and Page::failed_ids; results from a \
+                 skipped scope are missing, not absent",
+            );
+        }
+        if page.truncated {
+            parts.push("a result limit was reached, so there may be more matches".to_owned());
+            actions.push("Page::truncated is set; narrow the search to see what the limit cut");
+        }
+        let message = format!("{method} returned an incomplete page: {}", parts.join("; "));
+        let next_action = actions.join("; ");
         let warning = bifrost_types::Warning::user_safe(
             bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::IncompletePage {
                 skipped_scopes: page.skipped_scopes.len(),
                 failed_ids: page.failed_ids.len(),
+                truncated: page.truncated,
             }),
-            format!(
-                "{method} returned an incomplete page: {} unsearched scope(s), \
-                 {} resource(s) the provider could not return",
-                page.skipped_scopes.len(),
-                page.failed_ids.len(),
-            ),
+            message,
         )
-        .with_next_action(bifrost_types::DiagnosticText::user_safe(
-            "inspect Page::skipped_scopes and Page::failed_ids; results from a \
-             skipped scope are missing, not absent",
-        ));
+        .with_next_action(bifrost_types::DiagnosticText::user_safe(next_action));
         slot.delivery.publish_warning(EventScope::Account, warning);
     }
 

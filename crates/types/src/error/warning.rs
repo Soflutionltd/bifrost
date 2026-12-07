@@ -202,9 +202,17 @@ pub enum EngineNotice {
         lane: Option<crate::PushLane>,
     },
     DedupeByClientId,
+    /// A page an engine passthrough forwarded is not exhaustive: it skipped
+    /// scopes, could not return some resources, or a result limit cut it
+    /// short (`Page::truncated`). One notice per page, carrying every signal
+    /// the page holds; the returned `Page` stays the actionable copy.
     IncompletePage {
         skipped_scopes: usize,
         failed_ids: usize,
+        /// A provider or caller result limit cut the results with no
+        /// continuation for the cut part. Holds even when the page also
+        /// carries a `next_cursor`.
+        truncated: bool,
     },
     /// The provider cannot rebaseline this scope's installed continuation
     /// (`Account::rebaseline_domain` refused). The scope's rebaseline demand

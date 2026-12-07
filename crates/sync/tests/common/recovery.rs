@@ -221,10 +221,9 @@ pub(crate) struct HealAccount {
     /// stream ends. Empty means every stream ends immediately, which is
     /// the shape most tests want.
     pub(crate) lifecycle_script: Arc<Mutex<VecDeque<ScopeLifecycleEvent>>>,
-    /// When set, `contacts_list` answers with a page carrying both loss
-    /// lanes populated. Off by default so the stub stays neutral for
-    /// every test that does not care.
-    pub(crate) degraded_contacts: bool,
+    /// The page `contacts_list` answers with. `Clean` by default so the
+    /// stub stays neutral for every test that does not care.
+    pub(crate) contacts_page: ContactsPage,
     /// When set, `close()` announces that it has been entered and then
     /// parks until released, holding `detach` open inside its teardown
     /// window. `None` for every test that does not stage that window.
@@ -237,6 +236,20 @@ pub(crate) struct HealAccount {
     pub(crate) bad_boundary_batches: Option<Arc<AtomicUsize>>,
     /// Emit ONE well-formed `Final` batch carrying a change checkpoint.
     pub(crate) live_checkpoint_batch: bool,
+}
+
+/// Which page shape the stub's `contacts_list` returns.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ContactsPage {
+    /// Both loss lanes empty, not truncated, terminal.
+    #[default]
+    Clean,
+    /// Both loss lanes populated, not truncated.
+    Lossy,
+    /// Lanes empty, `truncated` set, with a `next_cursor`.
+    TruncatedOnly,
+    /// Both loss lanes populated and `truncated` set.
+    LossyAndTruncated,
 }
 
 /// Test handle for pinning `detach` inside `Account::close()`.
@@ -253,7 +266,7 @@ pub(crate) struct HealFactory {
     pub(crate) scopes: Vec<CursorScope>,
     pub(crate) established: Arc<Mutex<Vec<CursorScope>>>,
     pub(crate) closed: Arc<AtomicUsize>,
-    pub(crate) degraded_contacts: bool,
+    pub(crate) contacts_page: ContactsPage,
     /// Handed to every account this factory opens; the first `close()`
     /// consumes it.
     pub(crate) close_gate: Arc<Mutex<Option<CloseGate>>>,
@@ -269,7 +282,7 @@ impl HealFactory {
             scopes,
             established,
             closed,
-            degraded_contacts: false,
+            contacts_page: ContactsPage::Clean,
             close_gate: no_close_gate(),
         }
     }
@@ -288,15 +301,15 @@ impl HealFactory {
         }
     }
 
-    /// Opens accounts whose `contacts_list` returns a page that lost
-    /// resources and skipped a scope.
-    pub(crate) fn with_degraded_contacts(
+    /// Opens accounts whose `contacts_list` returns the given page shape.
+    pub(crate) fn with_contacts_page(
         scopes: Vec<CursorScope>,
         established: Arc<Mutex<Vec<CursorScope>>>,
         closed: Arc<AtomicUsize>,
+        contacts_page: ContactsPage,
     ) -> Self {
         Self {
-            degraded_contacts: true,
+            contacts_page,
             ..Self::new(scopes, established, closed)
         }
     }
@@ -310,7 +323,7 @@ impl AccountFactory for HealFactory {
         let scopes = self.scopes.clone();
         let established = Arc::clone(&self.established);
         let closed = Arc::clone(&self.closed);
-        let degraded_contacts = self.degraded_contacts;
+        let contacts_page = self.contacts_page;
         let close_gate = Arc::clone(&self.close_gate);
         Box::pin(async move {
             let account: Arc<dyn Account> = Arc::new(
@@ -326,7 +339,7 @@ impl AccountFactory for HealFactory {
                     unsubscribe_failures: Arc::new(AtomicUsize::new(0)),
                     lifecycle_calls: Arc::new(Mutex::new(Vec::new())),
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
-                    degraded_contacts,
+                    contacts_page,
                     close_gate: Arc::clone(&close_gate),
                     bad_boundary_batches: None,
                     live_checkpoint_batch: false,
@@ -394,7 +407,7 @@ impl AccountFactory for RotatingFactory {
                     unsubscribe_failures,
                     lifecycle_calls,
                     lifecycle_script: Arc::new(Mutex::new(VecDeque::new())),
-                    degraded_contacts: false,
+                    contacts_page: ContactsPage::Clean,
                     close_gate: no_close_gate(),
                     bad_boundary_batches: None,
                     live_checkpoint_batch: false,
@@ -529,18 +542,41 @@ impl HealAccount {
         let config_for_hook = Arc::clone(&config);
         stub.lanes.pages.contacts_list = Some(Arc::new(move |_address_book, _page_cursor| {
             let config = &config_for_hook;
-            if !config.degraded_contacts {
+            let truncated = match config.contacts_page {
                 // A successful page with both lanes empty - the shape that
                 // must stay silent. An `Err` here would exercise the `?`
                 // instead of the emptiness guard.
-                return Box::pin(async { Ok(Page::single(Vec::new(), Vec::new(), Vec::new())) });
-            }
+                ContactsPage::Clean => {
+                    return Box::pin(async {
+                        Ok(Page::single(Vec::new(), Vec::new(), Vec::new()))
+                    });
+                }
+                // A non-terminal page whose lanes are empty but whose
+                // results a provider limit cut: the cursor continues the
+                // walk, and the cut part has no continuation.
+                ContactsPage::TruncatedOnly => {
+                    return Box::pin(async {
+                        Ok(Page {
+                            truncated: true,
+                            items: Vec::new(),
+                            next_cursor: Some(bifrost_types::PageCursor::from_bytes(
+                                b"next-page".to_vec(),
+                            )),
+                            estimated_total: None,
+                            failed_ids: Vec::new(),
+                            skipped_scopes: Vec::new(),
+                        })
+                    });
+                }
+                ContactsPage::Lossy => false,
+                ContactsPage::LossyAndTruncated => true,
+            };
             // A walk that returned some cards, could not materialize one
             // resource, and gave up on a whole address book part way
             // through - the DAV shape this test models.
-            Box::pin(async {
+            Box::pin(async move {
                 Ok(Page {
-                    truncated: false,
+                    truncated,
                     items: Vec::new(),
                     next_cursor: None,
                     estimated_total: None,

@@ -23,10 +23,11 @@ async fn a_forwarded_page_with_a_loss_lane_warns_on_the_change_stream() {
     let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
         .build()
         .expect("default engine config is valid");
-    let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::with_degraded_contacts(
+    let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::with_contacts_page(
         vec![scope],
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(AtomicUsize::new(0)),
+        ContactsPage::Lossy,
     ));
     engine
         .attach(account_id.clone(), factory)
@@ -56,6 +57,7 @@ async fn a_forwarded_page_with_a_loss_lane_warns_on_the_change_stream() {
         bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::IncompletePage {
             skipped_scopes: 1,
             failed_ids: 1,
+            truncated: false,
         })
     );
     let text = warning.message.value.clone();
@@ -70,6 +72,92 @@ async fn a_forwarded_page_with_a_loss_lane_warns_on_the_change_stream() {
     );
 
     engine.detach(&account_id).await.expect("detach succeeds");
+}
+
+/// Attach an account whose `contacts_list` answers with `shape`, call it
+/// once, and return the page plus every warning the call published.
+async fn forwarded_contacts_page(
+    shape: ContactsPage,
+) -> (
+    bifrost_types::Page<bifrost_types::ContactCard>,
+    Vec<bifrost_types::Warning>,
+) {
+    let account_id = AccountId("page-shape".to_owned());
+    let engine = SyncEngine::builder(Arc::new(bifrost_sync::InMemoryCheckpointStore::new()))
+        .build()
+        .expect("default engine config is valid");
+    let factory: Arc<dyn AccountFactory> = Arc::new(HealFactory::with_contacts_page(
+        vec![CursorScope::Account],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+        shape,
+    ));
+    engine
+        .attach(account_id.clone(), factory)
+        .await
+        .expect("attach succeeds");
+    let mut events = engine
+        .account_changes_stream(&account_id)
+        .expect("attached account has a change stream");
+    let page = engine
+        .contacts_list(&account_id, None, None)
+        .await
+        .expect("the page is a successful call");
+    // The warning is published synchronously inside the call, so the
+    // stream already holds everything this call produced.
+    let mut warnings = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SyncEvent::Warning(warning) = event.event.as_ref() {
+            warnings.push(warning.clone());
+        }
+    }
+    engine.detach(&account_id).await.expect("detach succeeds");
+    (page, warnings)
+}
+
+/// A result limit that cut the results is not an ordinary end of
+/// results: the page warns even with both loss lanes empty and a
+/// `next_cursor` present, because the cut part has no continuation. The
+/// cursor reaches the caller untouched.
+#[tokio::test]
+async fn a_truncated_page_with_a_continuation_warns_once() {
+    let (page, warnings) = forwarded_contacts_page(ContactsPage::TruncatedOnly).await;
+    assert!(page.truncated);
+    assert!(page.next_cursor.is_some(), "the continuation is preserved");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    assert_eq!(
+        warning.kind,
+        bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::IncompletePage {
+            skipped_scopes: 0,
+            failed_ids: 0,
+            truncated: true,
+        })
+    );
+    let text = &warning.message.value;
+    assert!(text.contains("result limit"), "{text}");
+    assert!(
+        !text.contains("unsearched"),
+        "a truncation-only page names no empty lanes: {text}"
+    );
+    let action = &warning.next_action.as_ref().expect("next action").value;
+    assert!(action.contains("Page::truncated"), "{action}");
+}
+
+/// A page carrying every signal produces ONE notice holding all three,
+/// not one notice per signal.
+#[tokio::test]
+async fn a_lossy_truncated_page_warns_once_with_every_signal() {
+    let (_page, warnings) = forwarded_contacts_page(ContactsPage::LossyAndTruncated).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        warnings[0].kind,
+        bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::IncompletePage {
+            skipped_scopes: 1,
+            failed_ids: 1,
+            truncated: true,
+        })
+    );
 }
 
 /// The complement: a clean page must stay silent, or the warning is
