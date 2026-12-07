@@ -2732,6 +2732,17 @@ pub(super) fn refuse_rekeyed_overrides(
     // `until` has no all-day form. A rule that read before the toggle and
     // would not after is refused, since an Outlook user would see the
     // series' schedule vanish from view.
+    //
+    // A toggle that RESTATES the recurrence is exempt, keys included, and
+    // judging its keys against the new mode was considered and refused:
+    // the toggle leaves the start label alone, so a restated key encodes to
+    // the same JSCalendar key with or without it (a date key is midnight
+    // either way, the rekey runs on the stored zone on both sides), and the
+    // key is the caller's own authored data, which an untoggled `Set` does
+    // not check against its occurrences either (a non-midnight added date on
+    // an all-day series is a real extra occurrence). Re-raise only with a
+    // write whose keys a toggle makes mean something an untoggled `Set` of
+    // the same keys would not.
     let all_day = |value: Option<&Value>| value.and_then(Value::as_bool).unwrap_or(false);
     let stored_mode = all_day(stored.property("showWithoutTime"));
     let mode = all_day(effective("showWithoutTime"));
@@ -2760,6 +2771,30 @@ pub(super) fn refuse_rekeyed_overrides(
         || zone(effective("timeZone")) != zone(stored_zone);
     if !moved {
         return Ok(());
+    }
+    // A start moved under a kept rule onto a date the rule does not select
+    // (a `byDay` Monday series moved to a Tuesday) would hold a start its
+    // rule does not generate, which JSCalendar keeps as an extra occurrence
+    // and the shared RRULE + DTSTART projection cannot say. Refused on
+    // `start` as the caller's malformed move, as every provider refuses it:
+    // an Outlook user moving a series onto another weekday restates the
+    // pattern. Only where the stored start was itself on the pattern, so a
+    // series already held that way is not refused for what it held.
+    if supplied.is_none()
+        && let Some(rules) = stored_rules(stored, "recurrenceRules")
+        && let (Some(Some(new)), Some(Some(old))) = (wall(effective("start")), wall(stored_start))
+    {
+        for rule in rules.iter().filter_map(decoded_stored_rule) {
+            if rule.admits_start(new, mode) == Some(false)
+                && rule.admits_start(old, stored_mode) != Some(false)
+            {
+                return Err(malformed_time(
+                    operation,
+                    "start",
+                    "the moved start falls on a date the series' repeat pattern does not select; move the start onto the pattern or send the recurrence with the move".into(),
+                ));
+            }
+        }
     }
     let has_keys = |name| {
         stored

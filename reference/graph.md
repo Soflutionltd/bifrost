@@ -813,7 +813,9 @@ whole day. A create or restated rule whose end, projected this way, falls
 before the range start is `Request(Malformed)` naming `recurrence.rrule`,
 which includes a cutoff before the first occurrence's time of day on the start
 date. A written rule whose event start falls on a date the pattern cannot select
-(`FREQ=WEEKLY;BYDAY=MO` from a Tuesday) is `Unsupported`: Graph's first
+(`FREQ=WEEKLY;BYDAY=MO` from a Tuesday) is `Request(Malformed)` naming
+`recurrence.rrule`, the caller's contradiction as on every provider (JMAP,
+Google and CalDAV judge it with `RecurrenceRule::admits_start`): Graph's first
 occurrence is the first pattern date on or after `startDate`, so the meeting on
 the start would be silently dropped, RFC 5545 leaves an unsynchronized start
 undefined, and moving the start onto the pattern writes a start nobody asked
@@ -822,7 +824,13 @@ dates. The event start is the create's or patch's own `start`, or for a
 startless replacement the fetched start it is anchored on (a stored Monday
 series restated to Wednesdays is refused). An echo is not checked, so a rule
 sent back over a start its stored pattern already skips stands as Graph holds
-it. A start-only move keeps Graph's pattern as held and is not checked. An end
+it. A start-only move keeps Graph's pattern as held, and one onto a date that
+pattern cannot select (a Monday series moved to a Tuesday) is
+`Request(Malformed)` naming `start`: an Outlook user moving a series onto
+another weekday restates the pattern. It is judged against the stored event
+start (the series' first meeting, not `range.startDate`, which may lie before
+it) and refused only where that start was itself on the pattern, so a series
+Graph already holds off its pattern is not refused for it. An end
 before the start is still refused first as `Request(Malformed)`. An ordered
 range in which no date can carry an occurrence of the pattern (a Monday-only
 series from a Tuesday start to the Wednesday after) is
@@ -945,14 +953,23 @@ restate them. A partial patch in the stored mode sends no `isAllDay`, so a
 conversion made between the fetch and the write is not undone by a flag
 alone; a startless recurrence replacement is therefore always in the stored
 mode, and its timed `UNTIL` is judged against the stored clock. A patch
-carrying exactly one all-day bound is `Unsupported` even in the stored mode,
-for the same reason: neither the untouched bound's zone nor its civil date is
-known, so the sent date could name another zone or an empty range. Copied
-all-day bounds are the exception: when every bound an all-day update carries
-copies the read and the patch has no recurrence write, they are all left off
-the wire, so a title edit from an all-day read copy (whole, or start only)
-rewrites no dates, which matters because a UTC-projected date need not be the
-civil date Graph holds. A pair mixing a copied all-day bound with an edited
+carrying exactly one all-day bound in the stored mode, under an `If-Match`
+naming the fetch and with no recurrence change, is completed into a pair with
+the other bound as the read shows it (`complete_one_all_day_bound`) and then
+takes the copy rules below: a lone bound that copies the read is no edit, and
+an edited one is written beside the kept bound's civil date, so an Outlook user
+dragging only the last day of a multi-day event keeps its first. A lone bound
+named on a zone other than the event's own keeps the refusal (`Unsupported`,
+send both bounds), as does any one-bound all-day patch outside those
+conditions, since the untouched bound's zone and civil date are then unknown.
+Copied all-day bounds are left off the wire when every bound an all-day update
+carries copies the read and the patch has no recurrence write, or its
+recurrence write lands on a series master with a stored anchor (which plans
+the write from that anchor whether the copied start is sent or not, so the full
+read of an all-day series sent back with its shown rule is a title edit, not a
+date write); a title edit from an all-day read copy (whole, or start only)
+therefore rewrites no dates, which matters because a UTC-projected date need
+not be the civil date Graph holds. A pair mixing a copied all-day bound with an edited
 one reads the event again under `Prefer: outlook.timezone` naming its
 `originalStartTimeZone` (`civil_all_day_bounds`), which returns the stored
 midnights whatever Graph does to all-day bounds under UTC, and writes the copy
@@ -1101,7 +1118,14 @@ guard: a read with no change key (absent or empty) sends a plain DELETE,
 because an Outlook user deleting a meeting expects it gone and a refusal over
 a validator the server never sent would leave no way to delete it; a change
 key that came back but is not a usable entity tag is a broken answer and is
-refused `Protocol(MissingField)`, `Unsent`, before the DELETE.
+refused `Protocol(MissingField)`, `Unsent`, before the DELETE. The versionless
+contact delete treats its read's `@odata.etag` the same way: absent or empty
+sends a plain DELETE, a value that is not a valid HTTP entity tag is refused
+`Protocol(MissingField)`, `Unsent`, scoped to the contact, and a usable one
+goes back as `If-Match` as sent. An event delete whose subject is already gone
+fails as `NotFound(Event)` scoped to the event, at the change-key read and the
+DELETE alike, for the reason the contact delete below does: an Outlook user
+deleting a meeting removed elsewhere expects it gone from view.
 A contact delete whose subject is already gone fails as `NotFound(Contact)`
 scoped to that contact, whether the etag read or the DELETE meets the 404, so
 a contact vanishing between the legs answers like one gone before the call.

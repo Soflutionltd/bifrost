@@ -325,7 +325,11 @@ pub(crate) fn update(
         } else {
             (None, None)
         };
-        let needs_snapshot = patch.changes_recurrence() || partial_mode.is_some();
+        // A moved start is judged against the stored rule (see
+        // `prepare_snapshot_patch`), which only the snapshot holds.
+        let needs_snapshot = patch.changes_recurrence()
+            || partial_mode.is_some()
+            || (has_field_patch && patch.start.is_some());
         let mut if_match = expected.clone();
         if needs_snapshot {
             let current: GoogleEvent = client
@@ -536,6 +540,25 @@ fn prepare_snapshot_patch(
     if let Some(rule) = &written_rule {
         let start = patch.start.clone().unwrap_or_else(stored_start);
         refuse_unsynchronized_rule(rule, &start, AccountOperation::EventUpdate)?;
+    } else if let Some(start) = &patch.start
+        && !patch.changes_recurrence()
+    {
+        refuse_start_off_kept_rule(current, start, &stored_start())?;
+    }
+    // A cutoff before the series start is the caller's contradiction on
+    // every door that authors one (create and `Set` judge it in
+    // `recurrence_lines`).
+    if let Some(until) = patch
+        .rule_edit()
+        .and_then(bifrost_types::calendar::RecurrenceRule::until)
+    {
+        let start = patch.start.clone().unwrap_or_else(stored_start);
+        refuse_until_before_start(until, &start, AccountOperation::EventUpdate)?;
+    } else if let Some(bifrost_types::calendar::RecurrenceEndKind::Until(until)) = patch
+        .end_edit()
+        .map(bifrost_types::calendar::RecurrenceEnd::kind)
+    {
+        refuse_until_before_start(until, &stored_start(), AccountOperation::EventUpdate)?;
     }
     if let Some(rule) = patch.rule_edit() {
         let lines = recurrence::StoredLines::parse(current.recurrence.as_deref())
@@ -2214,12 +2237,46 @@ fn recurrence_lines(
     operation: AccountOperation,
 ) -> Result<Option<Vec<String>>, AccountError> {
     // Validate before rendering so malformed caller rules never reach Calendar.
-    recurrence
+    let rule = recurrence
         .parsed_rule()
         .map_err(|error| caller_input_error(operation, error.to_string()))?;
     let mut lines = Vec::new();
-    if let Some(rrule) = &recurrence.rrule {
-        lines.push(format!("RRULE:{rrule}"));
+    if let Some(rule) = rule {
+        // A cutoff is put on the start's clock as a `Rule` edit puts it:
+        // one whose form cannot be written exactly there (a date beside a
+        // timed start, a local time in a fold or gap) is refused as on that
+        // door, a zoned local time is written in UTC, and one before the
+        // start is the caller's contradiction. Only reached with the real
+        // start: `recurrence_needs_clock` holds a startless `Set` carrying
+        // an `UNTIL` for the snapshot.
+        let mut text = recurrence
+            .rrule
+            .clone()
+            .unwrap_or_else(|| rule.as_str().to_owned());
+        if let Some(until) = rule.until() {
+            let native = recurrence::until_on_clock(until, start).map_err(|message| {
+                error::into_account_error(
+                    crate::error::Error::unsupported_with(operation, message),
+                    GmailErrorContext::calendar_collection(operation),
+                )
+            })?;
+            refuse_until_before_start(native, start, operation)?;
+            if native != until {
+                text = bifrost_types::calendar::RecurrenceEnd::until(native)
+                    .and_then(|end| end.applied_to(rule.as_str()))
+                    .map_err(|_| {
+                        error::into_account_error(
+                            crate::error::Error::unsupported_with(
+                                operation,
+                                "Google recurrence UNTIL cannot be written exactly on the series clock",
+                            ),
+                            GmailErrorContext::calendar_collection(operation),
+                        )
+                    })?
+                    .to_string();
+            }
+        }
+        lines.push(format!("RRULE:{text}"));
     }
     let series = recurrence::series_clock(start);
     let exdate = recurrence
@@ -2251,16 +2308,7 @@ fn refuse_unsynchronized_rule(
     start: &EventTime,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
-    // Google expands on the start's `timeZone` clock; an explicit offset
-    // there is converted into it (whichever pass of a fold it names).
-    let zone = start.timezone().filter(|name| !name.is_empty());
-    let wall = match (start.instant(), zone) {
-        (Some(at), Some(name)) => jiff::tz::TimeZone::get(name)
-            .ok()
-            .map(|zone| zone.to_datetime(at)),
-        _ => start.local_datetime(),
-    };
-    if wall.and_then(|wall| rule.admits_start(wall, start.is_all_day())) == Some(false) {
+    if rule_misses_start(rule, start) {
         return Err(caller_input_error(
             operation,
             "recurrence.rrule: the recurrence rule does not generate the series start; move the start onto the pattern".to_string(),
@@ -2269,10 +2317,86 @@ fn refuse_unsynchronized_rule(
     Ok(())
 }
 
+/// Whether `rule` is proven not to generate `start` on the clock Google
+/// expands it on: the start's `timeZone`, an explicit offset converted into
+/// it (whichever pass of a fold it names). A pattern the shared predicate
+/// cannot judge, or a start whose wall clock is unknown, is not.
+fn rule_misses_start(rule: &bifrost_types::calendar::RecurrenceRule, start: &EventTime) -> bool {
+    let zone = start.timezone().filter(|name| !name.is_empty());
+    let wall = match (start.instant(), zone) {
+        (Some(at), Some(name)) => jiff::tz::TimeZone::get(name)
+            .ok()
+            .map(|zone| zone.to_datetime(at)),
+        _ => start.local_datetime(),
+    };
+    wall.and_then(|wall| rule.admits_start(wall, start.is_all_day())) == Some(false)
+}
+
+/// Refuse a start moved under the kept rule onto a date the rule does not
+/// select (a `BYDAY=MO` series moved to a Tuesday): Google would expand the
+/// start as an extra occurrence beside a pattern it is not on. Refused as
+/// the caller's malformed move on `start`, as every provider refuses it; an
+/// Outlook user moving a series onto another weekday restates the pattern.
+/// Only where the stored start was itself on the pattern, so a series
+/// already held that way is not refused for what it held. A rule the
+/// projection cannot parse is not judged.
+fn refuse_start_off_kept_rule(
+    current: &GoogleEvent,
+    start: &EventTime,
+    stored_start: &EventTime,
+) -> Result<(), AccountError> {
+    let Some(rule) = recurrence::read(
+        current.recurrence.as_deref(),
+        &recurrence::series_clock(stored_start),
+    )
+    .rrule
+    .and_then(|rule| rule.parse::<bifrost_types::calendar::RecurrenceRule>().ok()) else {
+        return Ok(());
+    };
+    if rule_misses_start(&rule, start) && !rule_misses_start(&rule, stored_start) {
+        return Err(caller_input_error(
+            AccountOperation::EventUpdate,
+            "start: the moved start falls on a date the series' repeat pattern does not select; move the start onto the pattern or send the recurrence with the move".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a recurrence cutoff that falls before the series start: such a
+/// rule holds no occurrence past the start, a contradiction an Outlook user
+/// is told about rather than shown a one-meeting "series". Compared in the
+/// cutoff's own domain (a date against the start's date, a UTC cutoff
+/// against the start's instant, a floating one against its wall clock);
+/// `UNTIL` is inclusive, so a cutoff at the start passes. A cutoff whose
+/// form does not fit the start is left to `until_on_clock`'s refusal.
+fn refuse_until_before_start(
+    until: bifrost_types::calendar::RecurrenceUntil,
+    start: &EventTime,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let Ok(native) = recurrence::until_on_clock(until, start) else {
+        return Ok(());
+    };
+    if recurrence::until_precedes_start(native, start) {
+        return Err(caller_input_error(
+            operation,
+            "recurrence.rrule: the recurrence UNTIL falls before the series start".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a recurrence write needs to know the series clock: it carries
-/// dates, whose keys are on that clock.
+/// dates, whose keys are on that clock, or a rule `UNTIL`, which is checked
+/// against the start and written on its clock.
 fn recurrence_needs_clock(recurrence: &EventRecurrence) -> bool {
-    !recurrence.rdate.is_empty() || !recurrence.exdate.is_empty()
+    !recurrence.rdate.is_empty()
+        || !recurrence.exdate.is_empty()
+        || recurrence
+            .parsed_rule()
+            .ok()
+            .flatten()
+            .is_some_and(|rule| rule.until().is_some())
 }
 
 fn event_status(value: Option<&str>) -> EventStatus {
@@ -5696,6 +5820,96 @@ mod tests {
             google_event_from_create(&event).expect_err("create").kind(),
             AccountErrorKind::Request(_)
         ));
+    }
+
+    /// A start moved under the stored rule onto a date it does not select
+    /// is refused after the snapshot read, with no PATCH; one moved along
+    /// the pattern is written under the snapshot's etag.
+    #[tokio::test]
+    async fn a_start_moved_off_the_kept_rule_is_refused() {
+        let snapshot = || {
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "start": {"dateTime": "2026-06-01T09:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "end": {"dateTime": "2026-06-01T10:00:00+02:00", "timeZone": "Europe/Oslo"},
+                    "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO"],
+                }),
+            )
+        };
+        let moved = |day: &str| EventPatch {
+            start: Some(EventTime::from_observed(
+                format!("{day}T09:00:00+02:00"),
+                Some("Europe/Oslo".to_string()),
+            )),
+            end: Some(EventTime::from_observed(
+                format!("{day}T10:00:00+02:00"),
+                Some("Europe/Oslo".to_string()),
+            )),
+            ..EventPatch::default()
+        };
+        let (client, script) = scripted_client(vec![snapshot()]);
+        let error = update(
+            client,
+            EventId(join_event_id("primary", "series")),
+            moved("2026-06-02"),
+        )
+        .await
+        .expect_err("a Tuesday start under a Monday rule");
+        assert!(
+            matches!(error.kind(), AccountErrorKind::Request(_)),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 1, "only the snapshot read");
+
+        let (client, script) =
+            scripted_client(vec![snapshot(), canned_json(StatusCode::OK, json!({}))]);
+        update(
+            client,
+            EventId(join_event_id("primary", "series")),
+            moved("2026-06-08"),
+        )
+        .await
+        .expect("the next Monday");
+        assert_eq!(script.requests().len(), 2);
+    }
+
+    /// A create or `Set` cutoff goes through the checks a `Rule` cutoff
+    /// does: a form the start's clock cannot hold is refused, a zoned local
+    /// cutoff is written in UTC, and one before the start is malformed.
+    #[test]
+    fn a_set_or_create_until_is_judged_against_the_start() {
+        let start =
+            EventTime::from_observed("2026-06-01T09:00:00+02:00", Some("Europe/Oslo".to_string()));
+        let lines = |rrule: &str| {
+            recurrence_lines(
+                &EventRecurrence {
+                    rrule: Some(rrule.to_string()),
+                    ..EventRecurrence::default()
+                },
+                &start,
+                AccountOperation::EventCreate,
+            )
+        };
+        assert!(matches!(
+            lines("FREQ=DAILY;UNTIL=20260610")
+                .expect_err("a date on a timed start")
+                .kind(),
+            AccountErrorKind::Unsupported(_)
+        ));
+        assert_eq!(
+            lines("FREQ=DAILY;UNTIL=20260610T090000").expect("zoned local"),
+            Some(vec!["RRULE:FREQ=DAILY;UNTIL=20260610T070000Z".to_string()])
+        );
+        assert!(matches!(
+            lines("FREQ=DAILY;UNTIL=20260531T070000Z")
+                .expect_err("before the start")
+                .kind(),
+            AccountErrorKind::Request(_)
+        ));
+        // `UNTIL` is inclusive: a cutoff at the start is a one-meeting series.
+        lines("FREQ=DAILY;UNTIL=20260601T070000Z").expect("at the start");
     }
 
     /// A recurrence copied from an incomplete read is refused before any

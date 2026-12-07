@@ -649,12 +649,38 @@ pub(crate) async fn update(
             .map(|time| shown_bound(time, stored_all_day, series_zone.as_ref()))
     };
     let shown_start = shown(&current.start);
+    let shown_end = shown(&current.end);
+    // A series master with a stored anchor plans any recurrence write the
+    // same with or without a copied start (`patch_recurrence` prefers the
+    // stored anchor to an echoed start), so copied all-day bounds beside one
+    // can stay off the wire.
+    let recurrence_keeps_anchor = {
+        let probe = CurrentSeries {
+            recurrence: current.recurrence.as_ref(),
+            time_zone: current.original_start_time_zone.as_deref(),
+            start: current.start.as_ref(),
+            is_all_day: current.is_all_day,
+            row_type: current.row_type.as_deref(),
+            ..CurrentSeries::default()
+        };
+        probe.is_master() && probe.start_anchor().is_some()
+    };
+    if snapshot_written {
+        complete_one_all_day_bound(
+            &mut patch,
+            shown_start.as_ref(),
+            shown_end.as_ref(),
+            stored_all_day,
+            current.original_start_time_zone.as_deref(),
+        );
+    }
     let echoes = if snapshot_written {
         drop_unwritable_echoes(
             &mut patch,
             shown_start.as_ref(),
-            shown(&current.end).as_ref(),
+            shown_end.as_ref(),
             stored_all_day,
+            recurrence_keeps_anchor,
         )
     } else {
         Echoes::default()
@@ -770,6 +796,54 @@ enum CopiedBound {
     End,
 }
 
+/// Completes a one-bound all-day edit into a pair by adding the other bound
+/// as the read shows it, a copy. Graph wants an all-day event's bounds
+/// together at midnight in one zone, so one bound cannot go alone; but an
+/// Outlook user dragging only the last day of a multi-day event expects the
+/// first kept, not a demand to restate it. With the copy beside it the pair
+/// takes the mixed path (`drop_unwritable_echoes`, then
+/// `civil_all_day_bounds`): the kept bound is written as the civil date read
+/// on the event's own clock, the edited one as given, ordered on those dates.
+/// A lone bound that itself copies the read is then a whole copy and stays
+/// off the wire, as before.
+///
+/// Only in the stored all-day mode, under a write guarded by the snapshot
+/// (the caller checks), with no recurrence change (the mixed path refuses
+/// one), for an all-day bound with no zone or the event's own zone: a date
+/// named on another zone's clock would be a zone change folded into a date
+/// edit, and keeps the refusal that asks for both bounds.
+fn complete_one_all_day_bound(
+    patch: &mut EventPatch,
+    shown_start: Option<&EventTime>,
+    shown_end: Option<&EventTime>,
+    stored_all_day: bool,
+    event_zone: Option<&str>,
+) {
+    if !stored_all_day || patch.is_all_day == Some(false) || patch.changes_recurrence() {
+        return;
+    }
+    let end_supplied = patch.end.as_ref().is_some_and(|end| !is_blank_time(end));
+    let supplied = match (patch.start.as_ref(), end_supplied) {
+        (Some(start), false) => start,
+        (None, true) => patch.end.as_ref().expect("end supplied"),
+        _ => return,
+    };
+    let zone_fits = supplied
+        .timezone()
+        .filter(|zone| !zone.is_empty())
+        .is_none_or(|zone| Some(zone) == event_zone);
+    if !supplied.is_all_day() || !zone_fits {
+        return;
+    }
+    if patch.start.is_some() {
+        if let Some(end) = shown_end {
+            patch.end = Some(end.clone());
+        }
+    } else if let Some(start) = shown_start {
+        patch.start = Some(start.clone());
+    }
+}
+
 /// Leaves off the wire a copied bound Graph already holds. Runs only under
 /// an `If-Match` naming the snapshot the bounds were compared with, so
 /// "already holds" stays true up to the write. A bound is copied when it
@@ -789,19 +863,22 @@ enum CopiedBound {
 /// - All-day: the read is projected on the UTC clock, so a shown date need
 ///   not be the civil date Graph holds, and writing it back could move the
 ///   event a day. When every bound the patch carries is a copy they all stay
-///   off, so a title edit from an all-day copy (whole, or start only, which
-///   the one-bound all-day rule otherwise refuses) rewrites no dates. Only
-///   without a recurrence write: a series rule replaced alongside would then
-///   anchor on the stored start, the same UTC-projected date, by a path
-///   this change does not open. A pair mixing a copied all-day bound with an
-///   edited one keeps both (the two-bound rule needs them) and is reported
-///   in `mixed_all_day`: `update` then writes the copy as the civil date
-///   Graph holds (`civil_all_day_bounds`).
+///   off, so a title edit from an all-day copy (whole, or start only) rewrites
+///   no dates. Beside a recurrence write only when `recurrence_keeps_anchor`
+///   (a series master with a stored anchor): `patch_recurrence` then plans
+///   the write from the stored anchor whether the copied start is sent or
+///   not, so the full read of an all-day series sent back with its shown
+///   rule (an echo) rewrites no dates either. Elsewhere the copied start is
+///   the only anchor a new rule has, and it stays. A pair mixing a copied
+///   all-day bound with an edited one keeps both (the two-bound rule needs
+///   them) and is reported in `mixed_all_day`: `update` then writes the copy
+///   as the civil date Graph holds (`civil_all_day_bounds`).
 fn drop_unwritable_echoes(
     patch: &mut EventPatch,
     shown_start: Option<&EventTime>,
     shown_end: Option<&EventTime>,
     stored_all_day: bool,
+    recurrence_keeps_anchor: bool,
 ) -> Echoes {
     let mut echoes = Echoes::default();
     if patch
@@ -819,7 +896,7 @@ fn drop_unwritable_echoes(
         let end_supplied = patch.end.as_ref().is_some_and(|end| !is_blank_time(end));
         let any = patch.start.is_some() || end_supplied;
         let all_copied = (patch.start.is_none() || start_copied) && (!end_supplied || end_copied);
-        if any && all_copied && !patch.changes_recurrence() {
+        if any && all_copied && (!patch.changes_recurrence() || recurrence_keeps_anchor) {
             patch.start = None;
             if end_supplied {
                 patch.end = None;
@@ -1045,6 +1122,18 @@ pub(crate) async fn delete_if_version(
         expected_version.as_ref(),
         bifrost_types::Protocol::Graph,
     )?;
+    // A meeting already gone is a NotFound scoped to this event, at the
+    // change-key read and at the DELETE alike, as the contact delete answers:
+    // an Outlook user deleting a meeting removed elsewhere expects it gone
+    // from view, which the consumer does when `permits_absence_inference`
+    // holds for the event, while an `Ok(())` would claim this call deleted it.
+    let scoped = |error| {
+        graph_error::into_account_error(
+            error,
+            GraphErrorContext::graph(AccountOperation::EventDelete)
+                .with_scope(bifrost_types::ErrorScope::Event { id: event.clone() }),
+        )
+    };
     let etag = if let Some(version) = &expected_version {
         Some(
             version
@@ -1057,13 +1146,16 @@ pub(crate) async fn delete_if_version(
         )
     } else {
         let (calendar_id, event_id) = split_event_id(&event.0, AccountOperation::EventDelete)?;
-        let current = fetch_graph_event(
-            &account,
-            &calendar_id,
-            &event_id,
-            AccountOperation::EventDelete,
-        )
-        .await?;
+        let current = account
+            .mailboxes
+            .primary()
+            .get_json_prefer::<GraphEvent>(
+                Resource::Outlook,
+                &event_url(&account, &calendar_id, &event_id),
+                EVENT_TIMEZONE_PREFER,
+            )
+            .await
+            .map_err(scoped)?;
         // The versionless door deletes this event by identity; the read only
         // lends it a guard against a change made since. A change key Graph
         // omitted leaves the delete unguarded rather than refused: an Outlook
@@ -1110,7 +1202,7 @@ pub(crate) async fn delete_if_version(
             .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
             .await
     };
-    result.map_err(|error| into_error(error, AccountOperation::EventDelete))
+    result.map_err(scoped)
 }
 
 pub(crate) async fn rsvp(
@@ -2220,6 +2312,31 @@ fn restarted_series(
             ),
         });
     }
+    // A start moved onto a date the kept pattern cannot select (a Monday
+    // series moved to a Tuesday) would be written with that meeting dropped,
+    // Graph beginning at the next pattern date, and the start and the rule
+    // would disagree. Refused on `start` as the caller's malformed move, as
+    // every provider refuses it: an Outlook user moving one series' start
+    // onto another weekday restates the pattern with it. Judged against the
+    // series' first meeting (the stored event start, not `range.startDate`,
+    // which may lie before it), and only where that meeting was itself on
+    // the pattern, so an already unsynchronized series is not refused for a
+    // disagreement it held before the move.
+    if let Some(pattern) = recurrence.pattern.as_ref()
+        && pattern_may_admit(pattern, anchor.start) == Some(false)
+        && series
+            .start_anchor()
+            .is_none_or(|stored| pattern_may_admit(pattern, stored.start) != Some(false))
+    {
+        return Err(RecurrenceRefusal::Malformed {
+            field: "start",
+            message: format!(
+                "the moved start falls on {}, which the series' repeat pattern does not select: \
+                 move the start onto the pattern or restate the recurrence",
+                anchor.start
+            ),
+        });
+    }
     let Some(range) = recurrence.range.as_mut() else {
         return Ok(None);
     };
@@ -2278,7 +2395,10 @@ fn graph_event_from_patch(
     // reason: Graph wants both at midnight in one zone, and neither the
     // untouched bound's zone nor (from the UTC-projected read) its civil date
     // is known here, so the sent date could name another zone or an empty
-    // range. The caller restates both bounds, as for a mode change.
+    // range. Under a guarded write `update` first completes such a patch
+    // into a pair read on the event's own clock (`complete_one_all_day_bound`),
+    // so this refuses only what that cannot establish; the caller then
+    // restates both bounds, as for a mode change.
     if effective_all_day && (patch.start.is_some() != end.is_some()) {
         return Err(unsupported_error(
             AccountOperation::EventUpdate,
@@ -5151,12 +5271,13 @@ mod tests {
             .expect("a counted replacement");
         assert_eq!(range_start(&patch), Some("2026-03-09"));
         // Restated to Wednesdays without a start, the series would lose its
-        // Monday meeting: refused, though the patch moved no start.
+        // Monday meeting: refused as the malformed pair, though the patch
+        // moved no start.
         let error = graph_event_from_patch(&restate("FREQ=WEEKLY;BYDAY=WE"), stored)
             .expect_err("the stored Monday start is not a Wednesday");
         assert_eq!(
             error.kind(),
-            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
         );
         // Graph may hold the event start itself off its pattern; the rule
         // the consumer reads, sent back, is an echo the PATCH leaves out.
@@ -5178,7 +5299,7 @@ mod tests {
                 .expect_err("the Tuesday start is no Monday");
         assert_eq!(
             error.kind(),
-            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
         );
         // The same rule from a caller's Tuesday start would drop that
         // meeting, and is refused whatever its range holds.
@@ -5189,7 +5310,7 @@ mod tests {
         .expect_err("an off-pattern caller start");
         assert_eq!(
             error.kind(),
-            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
         );
 
         let mut mondays = existing_series("2026-03-02");
@@ -5244,12 +5365,26 @@ mod tests {
             ("FREQ=YEARLY;INTERVAL=4;COUNT=19", "2028-02-29"),
             // A huge interval must not overflow its way to acceptance.
             ("FREQ=MONTHLY;INTERVAL=2147483647", "2026-01-31"),
-            // A start the day does not select is refused before the month
-            // walk: Graph would drop the instance the caller placed there.
+        ];
+        // A start the day does not select is refused before the month walk,
+        // as the caller's malformed pair: Graph would drop the instance the
+        // caller placed there.
+        for (rrule, start) in [
             ("FREQ=MONTHLY;BYMONTHDAY=15;COUNT=1", "2026-01-20"),
             ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2027-03-01"),
             ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;COUNT=1", "2028-03-29"),
-        ];
+        ] {
+            assert!(
+                matches!(
+                    graph_recurrence_from_rrule(rrule, start),
+                    Err(RecurrenceRefusal::Malformed {
+                        field: "recurrence.rrule",
+                        ..
+                    })
+                ),
+                "{rrule:?} from {start}"
+            );
+        }
         // The shared RRULE parser bounds INTERVAL at i32::MAX, so a larger one
         // is refused as a malformed rule before it reaches the series check.
         assert!(matches!(
@@ -6004,6 +6139,182 @@ mod tests {
         assert_eq!(script.requests().len(), 1);
     }
 
+    /// A one-bound all-day edit is completed into a pair: the kept bound is
+    /// the civil date read on the event's own clock, the edited one as
+    /// given. A lone bound named on another zone keeps the refusal.
+    #[tokio::test]
+    async fn a_one_bound_all_day_edit_keeps_the_other_bound_as_its_civil_date() {
+        const ZONE: &str = "Line Islands Standard Time";
+        let projected = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-01T10:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-03T10:00:00.0000000", "timeZone": "UTC"},
+        });
+        let own_clock = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "isAllDay": true,
+            "originalStartTimeZone": ZONE,
+            "originalEndTimeZone": ZONE,
+            "start": {"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": ZONE},
+            "end": {"dateTime": "2026-06-04T00:00:00.0000000", "timeZone": ZONE},
+        });
+        for (patch, start, end) in [
+            (
+                EventPatch {
+                    end: Some(EventTime::from_observed("2026-06-06", None)),
+                    ..EventPatch::default()
+                },
+                "2026-06-02",
+                "2026-06-06",
+            ),
+            (
+                EventPatch {
+                    start: Some(EventTime::from_observed("2026-06-03", None)),
+                    ..EventPatch::default()
+                },
+                "2026-06-03",
+                "2026-06-04",
+            ),
+        ] {
+            let (account, script) = scripted_search_account_pages(vec![
+                projected.clone(),
+                own_clock.clone(),
+                json!({}),
+            ]);
+            update(account, EventId("calendar::e1".to_string()), patch)
+                .await
+                .expect("a one-bound all-day edit");
+            let requests = script.requests();
+            assert_eq!(requests.len(), 3);
+            let body: Value =
+                serde_json::from_slice(requests[2].body.as_ref().expect("body")).expect("json");
+            assert_eq!(
+                body["start"],
+                json!({"dateTime": format!("{start}T00:00:00.0000000"), "timeZone": ZONE})
+            );
+            assert_eq!(
+                body["end"],
+                json!({"dateTime": format!("{end}T00:00:00.0000000"), "timeZone": ZONE})
+            );
+        }
+
+        let (account, script) = scripted_search_account_pages(vec![projected]);
+        let patch = EventPatch {
+            end: Some(EventTime::from_observed(
+                "2026-06-06",
+                Some("UTC".to_string()),
+            )),
+            ..EventPatch::default()
+        };
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("a lone bound on another zone");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(_)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// The full read of an all-day series sent back with a new title and its
+    /// shown rule (a recurrence echo) rewrites no dates: the copied bounds
+    /// stay off the wire and the rule resolves as the echo it is.
+    #[tokio::test]
+    async fn an_all_day_series_copy_beside_its_rule_echo_rewrites_no_dates() {
+        let current = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "type": "seriesMaster",
+            "isAllDay": true,
+            "originalStartTimeZone": "UTC",
+            "start": {"dateTime": "2026-06-02T00:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-03T00:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "daily", "interval": 1},
+                "range": {"type": "noEnd", "startDate": "2026-06-02", "recurrenceTimeZone": "UTC"},
+            },
+        });
+        let read = event_from_graph(
+            "calendar".to_string(),
+            serde_json::from_value(current.clone()).expect("graph event"),
+        );
+        assert!(read.recurrence.rrule.is_some());
+        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        let patch = EventPatch {
+            title: Some(Some("Renamed".to_string())),
+            start: Some(read.start.clone()),
+            end: read.end.clone(),
+            recurrence: Some(RecurrenceEdit::Set(read.recurrence.clone())),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("a title edit");
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let body: Value =
+            serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
+        assert_eq!(body, json!({"subject": "Renamed"}));
+    }
+
+    /// A start moved off the kept weekly pattern is refused on `start`; one
+    /// moved along it is written with the range moved too.
+    #[tokio::test]
+    async fn a_start_moved_off_the_kept_pattern_is_refused() {
+        let current = json!({
+            "id": "e1",
+            "changeKey": "ck1",
+            "type": "seriesMaster",
+            "originalStartTimeZone": "UTC",
+            "start": {"dateTime": "2026-06-01T09:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-06-01T10:00:00.0000000", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"], "firstDayOfWeek": "sunday"},
+                "range": {"type": "noEnd", "startDate": "2026-06-01", "recurrenceTimeZone": "UTC"},
+            },
+        });
+        let moved = |day: &str| EventPatch {
+            start: Some(timed(&format!("{day}T09:00:00Z"))),
+            end: Some(timed(&format!("{day}T10:00:00Z"))),
+            ..EventPatch::default()
+        };
+        let (account, script) = scripted_search_account_pages(vec![current.clone()]);
+        let error = update(
+            account,
+            EventId("calendar::e1".to_string()),
+            moved("2026-06-02"),
+        )
+        .await
+        .expect_err("a Tuesday start under a Monday pattern");
+        assert!(
+            matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Request(
+                    bifrost_types::RequestErrorKind::Malformed
+                )
+            ),
+            "{error:?}"
+        );
+        assert_eq!(script.requests().len(), 1);
+
+        let (account, script) = scripted_search_account_pages(vec![current, json!({})]);
+        update(
+            account,
+            EventId("calendar::e1".to_string()),
+            moved("2026-06-08"),
+        )
+        .await
+        .expect("the next Monday");
+        assert_eq!(script.requests().len(), 2);
+    }
+
     /// A timed one-off read on the UTC clock and written back whole with a
     /// new title rewrites no time field (sending `timeZone: UTC` would rezone
     /// the event). An edited end beside the copied start goes alone. A copy
@@ -6109,6 +6420,52 @@ mod tests {
                 "{error:?}"
             );
             assert_eq!(script.requests().len(), 1);
+        }
+    }
+
+    /// A meeting removed elsewhere answers a delete as NotFound scoped to the
+    /// event, at the change-key read and at the DELETE alike, so the consumer
+    /// may infer it gone.
+    #[tokio::test]
+    async fn event_delete_of_a_gone_event_is_scoped_not_found_at_either_leg() {
+        let gone = || {
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::NOT_FOUND,
+                json!({"error": {"code": "ErrorItemNotFound"}}),
+            )
+        };
+        let read = || {
+            crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "e1", "changeKey": "ck1"}),
+            )
+        };
+        for script in [vec![gone()], vec![read(), gone()]] {
+            let legs = script.len();
+            let client = crate::client::GraphClient::new("token");
+            client.script_rest(script);
+            let account = GraphAccount::new_for_tests(
+                client.clone(),
+                super::super::PushMode::GraphSubscriptions,
+            );
+            let id = EventId("calendar::e1".into());
+            let error = delete(account, id.clone())
+                .await
+                .expect_err("a gone event is not reported deleted");
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Event)
+                ),
+                "{legs} legs: {:?}",
+                error.kind()
+            );
+            assert_eq!(
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Event { id })
+            );
+            assert!(error.permits_absence_inference(bifrost_types::ResourceKind::Event));
+            assert_eq!(client.take_rest_requests().len(), legs);
         }
     }
 

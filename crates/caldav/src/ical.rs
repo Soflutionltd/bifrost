@@ -862,6 +862,7 @@ pub(crate) fn patch_to_ical(
                 .clone()
                 .unwrap_or_else(|| series_clock(anchor, &zones));
             let clock = fixed_clock.as_ref().unwrap_or(written_clock);
+            refuse_unsynchronized_rule(rule, anchor, clock)?;
             let text = rule_text_on_clock(rule, anchor, &keys, clock, true)?;
             replacements.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
             replace_names.push("RRULE");
@@ -956,6 +957,29 @@ pub(crate) fn patch_to_ical(
             && (keeps_recurrence_values(&after, patch) || keeps_rule_until(&after, patch))
         {
             return Err(PatchError::UnrepresentableRecurrence);
+        }
+    }
+    // A start moved under a kept RRULE onto a date the rule does not select
+    // (a `BYDAY=MO` series moved to a Tuesday) leaves an RRULE / DTSTART
+    // pair RFC 5545 leaves undefined, so the move is refused on `start` as
+    // the caller's malformed request, as every provider refuses it; an
+    // Outlook user moving a series onto another weekday restates the
+    // pattern. Judged on the clock each DTSTART is written in, and only
+    // where the stored start was itself on the pattern, so a series already
+    // held unsynchronized is not refused for what it held. After the
+    // kept-values guard above, which refuses any move over kept data first.
+    if start_written && !patch.changes_recurrence() {
+        let written_clock = fixed.as_ref().map(FixedStart::clock);
+        let written_clock = written_clock.as_ref().unwrap_or(&wire);
+        for prop in master.props.iter().filter(|prop| prop.name == "RRULE") {
+            let Ok(rule) = prop.value.parse::<RecurrenceRule>() else {
+                continue;
+            };
+            if rule_misses_start(&rule, &merged.start, written_clock)
+                && !rule_misses_start(&rule, &current_start, &master_series)
+            {
+                return Err(PatchError::Write(START_OFF_PATTERN));
+            }
         }
     }
     // Only an edit that wrote a bound is checked: a rename or an attendee
@@ -3594,6 +3618,7 @@ fn push_recurrence_on(
         .unwrap_or_else(|| series_clock(start, zones));
     let wire = fixed_clock.as_ref().unwrap_or(wire);
     if let Some(rule) = parsed_write_rule(recurrence)? {
+        refuse_unsynchronized_rule(&rule, start, wire)?;
         let text = rule_text_on_clock(&rule, start, &keys, wire, false)?;
         lines.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
     }
@@ -3626,6 +3651,57 @@ fn push_recurrence_on(
     // never rewrite the recurrence lines.
     Ok(())
 }
+
+/// The wall clock of `start` as the `DTSTART` written on `wire` spells it:
+/// the instant converted into the wire clock's zone (a UTC-spelled start
+/// under a `TZID` is read on that zone, where a Monday 00:30Z can be a
+/// Sunday evening), else the start's own wall clock (a date, a floating
+/// time, a clock with no resolvable zone).
+fn written_wall(start: &EventTime, wire: &SeriesClock) -> Option<jiff::civil::DateTime> {
+    if start.is_all_day() {
+        return start.local_datetime();
+    }
+    match (start.instant(), wire.zone()) {
+        (Some(at), Some(zone)) => Some(zone.to_datetime(at)),
+        _ => start.local_datetime(),
+    }
+}
+
+/// Whether `rule` is proven not to generate `start` as written on `wire`
+/// (`RecurrenceRule::admits_start`); a pattern the predicate cannot judge,
+/// or a start with no wall clock, is not.
+fn rule_misses_start(rule: &RecurrenceRule, start: &EventTime, wire: &SeriesClock) -> bool {
+    written_wall(start, wire).and_then(|wall| rule.admits_start(wall, start.is_all_day()))
+        == Some(false)
+}
+
+/// Refuse a written rule (create, `Set` or `Rule`) whose pattern does not
+/// generate the series start the body will carry. RFC 5545 leaves such an
+/// RRULE / DTSTART pair undefined (servers differ on whether DTSTART is an
+/// extra occurrence), and Graph drops the start: an Outlook user who asks
+/// for every Tuesday from a Monday start does not expect a Monday meeting.
+/// `Request(Malformed)`, as JMAP, Google and Graph refuse the same pair. An
+/// `End` edit keeps the stored pattern and anchor, and is not judged.
+fn refuse_unsynchronized_rule(
+    rule: &RecurrenceRule,
+    start: &EventTime,
+    wire: &SeriesClock,
+) -> Result<(), WriteError> {
+    if rule_misses_start(rule, start, wire) {
+        return Err(UNSYNCHRONIZED_RULE);
+    }
+    Ok(())
+}
+
+const UNSYNCHRONIZED_RULE: WriteError = WriteError {
+    field: "recurrence rrule",
+    reason: "does not generate the series start; move the start onto the pattern",
+};
+
+const START_OFF_PATTERN: WriteError = WriteError {
+    field: "start",
+    reason: "falls on a date the series' repeat pattern does not select; move the start onto the pattern or restate the recurrence",
+};
 
 fn rule_text_on_clock(
     rule: &RecurrenceRule,
@@ -5034,6 +5110,67 @@ mod tests {
         assert!(ended.contains(dates));
         assert!(ended.contains("rRuLe;X-INFO=\"a:b\":FREQ=WEEKLY;BYDAY=MO\r\n"));
         assert!(!ended.contains(rule));
+    }
+
+    /// A written rule that does not generate the start the body carries is
+    /// refused on create, `Set` and `Rule`, judged on the clock the DTSTART
+    /// is written in: 2026-06-01T00:30Z is a Monday in UTC and a Sunday
+    /// evening in New York.
+    #[test]
+    fn a_rule_that_does_not_generate_the_written_start_is_refused() {
+        let utc_monday = EventTime::from_observed("2026-06-01T00:30:00Z", None);
+        let new_york =
+            EventTime::from_observed("2026-06-01T00:30:00Z", Some("America/New_York".to_string()));
+        for (start, rrule, refused) in [
+            (&utc_monday, "FREQ=WEEKLY;BYDAY=TU", true),
+            (&utc_monday, "FREQ=WEEKLY;BYDAY=MO", false),
+            (&new_york, "FREQ=WEEKLY;BYDAY=MO", true),
+            (&new_york, "FREQ=WEEKLY;BYDAY=SU", false),
+        ] {
+            let mut lines = Vec::new();
+            let recurrence = EventRecurrence {
+                rrule: Some(rrule.to_string()),
+                ..EventRecurrence::default()
+            };
+            let result = push_recurrence(&mut lines, &recurrence, start);
+            assert_eq!(
+                result.err(),
+                refused.then_some(UNSYNCHRONIZED_RULE),
+                "{rrule} from {start:?}"
+            );
+        }
+        let current = recurrence_edit_fixture("DTSTART:20260601T090000Z", "RRULE:FREQ=DAILY\r\n");
+        let rule = EventPatch {
+            recurrence: Some(RecurrenceEdit::Rule(
+                "FREQ=WEEKLY;BYDAY=TU".parse().expect("rule"),
+            )),
+            ..EventPatch::default()
+        };
+        assert_eq!(
+            patch_to_ical(&current, &rule),
+            Err(PatchError::Write(UNSYNCHRONIZED_RULE))
+        );
+    }
+
+    /// A start moved under a kept rule onto a date it does not select is
+    /// refused on `start`; one moved along the pattern, or an edit over a
+    /// series already held off its pattern, is not.
+    #[test]
+    fn a_start_moved_off_the_kept_rule_is_refused() {
+        let moved = |start: &str| EventPatch {
+            start: Some(EventTime::from_observed(start, None)),
+            ..EventPatch::default()
+        };
+        let mondays =
+            recurrence_edit_fixture("DTSTART:20260601T090000Z", "RRULE:FREQ=WEEKLY;BYDAY=MO\r\n");
+        assert_eq!(
+            patch_to_ical(&mondays, &moved("2026-06-02T09:00:00Z")),
+            Err(PatchError::Write(START_OFF_PATTERN))
+        );
+        assert!(patch_to_ical(&mondays, &moved("2026-06-08T10:00:00Z")).is_ok());
+        let held_off =
+            recurrence_edit_fixture("DTSTART:20260602T090000Z", "RRULE:FREQ=WEEKLY;BYDAY=MO\r\n");
+        assert!(patch_to_ical(&held_off, &moved("2026-06-03T09:00:00Z")).is_ok());
     }
 
     #[test]

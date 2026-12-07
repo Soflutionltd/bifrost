@@ -2448,6 +2448,42 @@ fn an_all_day_toggle_is_refused_only_when_a_kept_rule_stops_reading() {
     assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
 }
 
+/// A start moved under a kept rule onto a date it does not select is
+/// refused on `start`; one moved along the pattern passes, and so does a
+/// move of a series already held off its pattern.
+#[test]
+fn a_start_moved_off_the_kept_rule_is_refused() {
+    let series = |start: &str| {
+        stored_event(json!({
+            "id": "e1",
+            "start": start,
+            "timeZone": "Etc/UTC",
+            "recurrenceRules": [{
+                "@type": "RecurrenceRule",
+                "frequency": "weekly",
+                "byDay": [{"@type": "NDay", "day": "mo"}]
+            }]
+        }))
+    };
+    let mondays = series("2026-06-01T09:00:00");
+    let error = rekey_gate(&time("2026-06-02T09:00:00Z"), None, &mondays)
+        .expect_err("a Tuesday start under a Monday rule");
+    assert!(
+        matches!(
+            error.kind(),
+            AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        ),
+        "{error:?}"
+    );
+    rekey_gate(&time("2026-06-08T10:00:00Z"), None, &mondays).expect("the next Monday");
+    rekey_gate(
+        &time("2026-06-03T09:00:00Z"),
+        None,
+        &series("2026-06-02T09:00:00"),
+    )
+    .expect("a series already off its pattern");
+}
+
 #[test]
 fn event_patch_clears_nullable_fields_with_null() {
     let patch = patch_with_patch_context(

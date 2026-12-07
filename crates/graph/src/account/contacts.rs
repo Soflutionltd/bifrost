@@ -1037,10 +1037,33 @@ pub(crate) async fn delete_if_version(
                 .to_string(),
         )
     } else {
-        read_card(&account, &contact, AccountOperation::ContactDelete)
-            .await?
+        // As the event delete: the versionless door deletes this card by
+        // identity and the read only lends it a guard. An `@odata.etag` Graph
+        // omitted (absent or empty) leaves the DELETE unguarded rather than
+        // refused, since an Outlook user deleting a card expects it gone; one
+        // that came back but is no valid HTTP entity tag is a broken answer,
+        // refused before the DELETE rather than wrapped into `If-Match`.
+        let read = read_card(&account, &contact, AccountOperation::ContactDelete).await?;
+        match read
             .version
-            .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
+            .as_ref()
+            .and_then(|version| version.entity_tag())
+        {
+            None => None,
+            Some(tag) if tag.as_str().is_empty() => None,
+            Some(tag) if tag.valid_http(false) => Some(tag.as_str().to_owned()),
+            Some(_) => {
+                return Err(graph_error::protocol_violation(
+                    bifrost_types::ProtocolErrorKind::MissingField,
+                    AccountOperation::ContactDelete,
+                    Some(bifrost_types::ErrorScope::Contact {
+                        id: contact.clone(),
+                    }),
+                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+                    "Graph contact read carried an @odata.etag that is not a usable entity tag",
+                ));
+            }
+        }
     };
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
@@ -3903,6 +3926,50 @@ mod tests {
             requests[3].if_match.as_deref(),
             Some("W/\"delete-version\"")
         );
+    }
+
+    /// The versionless contact delete treats its read's etag as the event
+    /// delete treats a change key: absent or empty deletes unguarded, one
+    /// that is no valid entity tag is refused before the DELETE.
+    #[tokio::test]
+    async fn a_contact_delete_without_an_etag_proceeds_and_a_broken_one_is_refused() {
+        for read in [
+            json!({"id": "contact-1"}),
+            json!({"id": "contact-1", "@odata.etag": ""}),
+        ] {
+            let (client, account) = test_account();
+            client.script_rest([
+                crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, read),
+                crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            ]);
+            delete(account, ContactId("contact-1".into()))
+                .await
+                .expect("an unguarded delete");
+            let requests = client.take_rest_requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, "DELETE");
+            assert_eq!(requests[1].if_match, None);
+        }
+        for tag in ["W/\"a\"b\"", "W/\"ck 1\"", "plain"] {
+            let (client, account) = test_account();
+            client.script_rest([crate::client::ScriptedRestResponse::json(
+                reqwest::StatusCode::OK,
+                json!({"id": "contact-1", "@odata.etag": tag}),
+            )]);
+            let error = delete(account, ContactId("contact-1".into()))
+                .await
+                .expect_err("a broken etag");
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::Protocol(
+                        bifrost_types::ProtocolErrorKind::MissingField
+                    )
+                ),
+                "{tag}: {error:?}"
+            );
+            assert_eq!(client.take_rest_requests().len(), 1, "{tag}");
+        }
     }
 
     /// A valid contacts nextLink used to pass the directory decoder's

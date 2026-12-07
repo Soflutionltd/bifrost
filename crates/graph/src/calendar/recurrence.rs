@@ -1247,9 +1247,12 @@ impl GraphRecurrenceRule {
         // they placed to exist, and a refusal is the honest answer when Graph
         // cannot hold it. Interval and `firstDayOfWeek` only remove dates, so
         // `Some(false)` is a proof, not a guess. An inverted range is refused
-        // first, as the caller's own contradiction.
+        // first, as the caller's own contradiction. Like it, the pair is the
+        // caller's contradiction (a rule that does not generate the start it
+        // is written beside), so it is `Request(Malformed)` on
+        // `recurrence.rrule`, as every provider refuses that pair.
         if pattern_may_admit(&pattern, start) == Some(false) {
-            return Err(unexpressible(format!(
+            return Err(malformed_rrule(format!(
                 "Graph recurrence cannot hold the event start on {start}, which its pattern \
                  does not select: Graph would begin the series on a later pattern date and drop \
                  that meeting"
@@ -1884,10 +1887,11 @@ mod tests {
                 "{rule}"
             );
         }
-        // A start that is not a month end is not selected by the rule.
+        // A start that is not a month end is not selected by the rule: the
+        // caller's malformed pair.
         assert!(matches!(
             graph_recurrence_from_rrule("FREQ=MONTHLY;BYMONTHDAY=-1", "2026-01-30"),
-            Err(RecurrenceRefusal::Unsupported(_))
+            Err(RecurrenceRefusal::Malformed { .. })
         ));
         for rule in [
             "FREQ=MONTHLY;BYMONTHDAY=-2",
@@ -2569,7 +2573,8 @@ mod tests {
     }
 
     /// A caller's start the pattern cannot select would be written with that
-    /// meeting dropped, since Graph begins at the next pattern date: refused.
+    /// meeting dropped, since Graph begins at the next pattern date: refused
+    /// as the caller's malformed rule, as every provider refuses that pair.
     #[test]
     fn off_pattern_start_is_refused() {
         // 2026-06-02 is a Tuesday, 2026-06-01 a Monday.
@@ -2582,7 +2587,10 @@ mod tests {
             assert!(
                 matches!(
                     graph_recurrence_from_rrule(rrule, start),
-                    Err(RecurrenceRefusal::Unsupported(_))
+                    Err(RecurrenceRefusal::Malformed {
+                        field: "recurrence.rrule",
+                        ..
+                    })
                 ),
                 "{rrule} from {start}"
             );
@@ -2598,8 +2606,8 @@ mod tests {
                 "{rrule} from {start}"
             );
         }
-        // An end before an off-pattern start stays the caller's malformed
-        // range, not an unsupported start.
+        // An end before an off-pattern start is refused as the inverted
+        // range, which is judged first.
         assert!(matches!(
             graph_recurrence_from_rrule("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260601", "2026-06-02"),
             Err(RecurrenceRefusal::Malformed { .. })

@@ -2466,7 +2466,21 @@ series start Google will hold is the same malformed-request refusal
 would add the start as an extra occurrence; an Outlook user asking for every
 Tuesday from a Monday start does not expect a Monday meeting. An
 unjudgeable pattern, or a start whose zone the tz database does not know,
-passes.
+passes. A start moved with no recurrence edit onto a date the stored RRULE does
+not select (a Monday series moved to a Tuesday) is the same refusal naming
+`start`, judged on the snapshot, which every start move therefore reads (the
+PATCH then goes under the snapshot's etag); only where the stored start was
+itself on the pattern, so a series already held off it is not refused for it.
+An Outlook user moving a series onto another weekday restates the pattern.
+
+A create or `Set` rule's `UNTIL` goes through the same conversion a `Rule`
+edit's does (below): a form the start's clock cannot hold exactly is
+`Unsupported`, a zoned local cutoff is written in UTC. A startless `Set`
+carrying an `UNTIL` is rendered from the snapshot's start for that reason. On
+create, `Set`, `Rule` and `End` alike an `UNTIL` before the series start is
+the malformed-request refusal on `recurrence.rrule`, compared in the cutoff's
+own domain (dates, instants, or floating wall clocks; inclusive, so a cutoff at
+the start passes): such a rule holds no meeting past the start.
 
 The `recurrence[]` array is read by `account/calendar/recurrence.rs`, which
 tokenises the lines and resolves TZIDs through the bundled tzdb; the RDATE and

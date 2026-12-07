@@ -1271,9 +1271,13 @@ wall clock on the series clock) is an occurrence of the rule's pattern,
 `None` where it cannot judge (`BYSETPOS`, `BYWEEKNO`, `RSCALE`, `SKIP`,
 extensions, time parts on a date-only start, `BYSECOND=60`). RFC 5545 s3.8.5.3
 leaves an unsynchronized pair undefined, RFC 8984 adds the start as an extra
-occurrence and Graph keeps only the pattern, so the JMAP and Google writers
-refuse a written rule that is proven not to generate the start, as
-`Request(Malformed)`.
+occurrence and Graph keeps only the pattern, so the JMAP, Google and CalDAV
+writers refuse a written rule (create, `Set`, `Rule`) that is proven not to
+generate the start, as `Request(Malformed)` on the rule, and a start moved
+under a kept rule onto a date it does not select, as `Request(Malformed)` on
+`start` (unless the stored start was already off the pattern). Graph answers
+the same two questions with its own predicate over its compiled pattern
+(`pattern_may_admit`), with the same refusals.
 
 `EventRecurrence::rrule` deliberately retains observed text, including malformed
 server text. Replacing the observation with an infallibly valid value would

@@ -260,7 +260,52 @@ impl<'a> StoredLines<'a> {
 const UNREPRESENTABLE_END: &str =
     "Google recurrence UNTIL cannot be written exactly on the series clock";
 
-fn until_on_clock(
+/// Whether a cutoff already on `start`'s clock (`until_on_clock`) falls
+/// before it, compared in the cutoff's own domain: a date against the
+/// start's date, a UTC date-time against the start's instant, a floating one
+/// against its wall clock. `UNTIL` is inclusive, so equality is not before.
+/// A start the comparison cannot read is never judged before.
+pub(super) fn until_precedes_start(until: RecurrenceUntil, start: &EventTime) -> bool {
+    use RecurrenceUntil::{Date, DateTime};
+
+    let wall = |date: jiff::civil::Date, hour: u8, minute: u8, second: u8| {
+        let time = jiff::civil::Time::new(
+            i8::try_from(hour).ok()?,
+            i8::try_from(minute).ok()?,
+            i8::try_from(second.min(59)).ok()?,
+            0,
+        )
+        .ok()?;
+        Some(date.to_datetime(time))
+    };
+    match until {
+        Date(date) => start
+            .local_datetime()
+            .is_some_and(|local| date < local.date()),
+        DateTime {
+            date,
+            hour,
+            minute,
+            second,
+            utc: true,
+        } => wall(date, hour, minute, second)
+            .and_then(|civil| TimeZone::UTC.to_timestamp(civil).ok())
+            .zip(start.instant())
+            .is_some_and(|(cutoff, at)| cutoff < at),
+        DateTime {
+            date,
+            hour,
+            minute,
+            second,
+            utc: false,
+        } => wall(date, hour, minute, second)
+            .zip(start.local_datetime())
+            .is_some_and(|(cutoff, local)| cutoff < local),
+        _ => false,
+    }
+}
+
+pub(super) fn until_on_clock(
     until: RecurrenceUntil,
     start: &EventTime,
 ) -> Result<RecurrenceUntil, &'static str> {
