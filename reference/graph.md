@@ -249,8 +249,6 @@ resumes within an over-delivered page (see "Bounded `nextLink` traversal").
   - `push/renewal.rs` - due-row maintenance sessions, account-owned renew,
     recreate and terminal steps run under the row's lifecycle lock, and
     per-account event delivery.
-  - `push/mod.rs` - `leased_session`, which runs a session stream under its
-    lane lease and frees the lease before the terminal item is yielded.
   - `push/ews.rs` - the EWS streaming arm: native folder ids from `GraphScope`, the
     `restId` -> `ewsId` translation (`translation_input_chunks` /
     `reconcile_translated_ews_scopes`), and the `EwsSubscriptionState`
@@ -713,7 +711,14 @@ its zone (Windows names included), and one nothing resolves is refused
 `Request(InvalidArgument)` before any request rather than read as UTC. The
 REST `calendarView` receives the window's instants in UTC, since Graph reads
 a zoneless bound as UTC; the public-folder CalendarView reads the same
-instants. Accepted limit: only the timed window is sent and no local guard
+instants. The REST page cursor (`paging::encode_bound_link_cursor`) carries the
+`nextLink` beside the walk it continues: the calendar id and the two UTC bounds
+as sent. The link holds the first request's calendar and interval, so a cursor
+reused under another week, viewer zone or calendar used to keep fetching the
+old walk; it is now refused with `invalid_page_cursor`, the restart-paging
+signal an Outlook user flipping weeks expects. The viewer zone acts only
+through those bounds (responses are pinned to UTC), and the page size is not
+bound: the original `$top` rides the link. Accepted limit: only the timed window is sent and no local guard
 runs on these lanes, so an all-day row on a calendar kept in a zone far from
 the viewer's can fall outside a query for its own date. Graph's all-day
 selection basis is not established here, and the REST projection takes an
@@ -901,8 +906,10 @@ CalendarView has no offset. A non-final response or one reaching the requested
 250-row cap is discarded and its time window bisected, left child first.
 Both children share the split boundary. The versioned JSON cursor binds the
 native folder, original start/end strings and zones, the bounds' ticks (the
-two passes of a fall-back hour share a string and zone; a cursor without
-ticks, from before they were bound, is checked as before), pending windows, accepted
+two passes of a fall-back hour share a string and zone; the ticks are also what
+binds the viewer zone, since a floating or date bound planned on another
+viewer's clock lands on other ticks; they are required, and a cursor without
+them is refused), pending windows, accepted
 instance ids awaiting delivery, seen ids and cumulative request count. Stable
 native instance ids deduplicate events spanning multiple windows. Accepted
 ids drain in caller-sized pages without repeating FindItem, and are hydrated
@@ -1613,7 +1620,7 @@ already in flight and otherwise leaves the id to retirement, and the session
 no longer releases orphans at its start (a poll after close would have started
 an Unsubscribe close could not see).
 
-The session runs under its lane lease through `leased_session`, which drops
+The session runs under its lane lease through `bifrost_types::leased_push_session`, which drops
 the session body and then the lease BEFORE yielding the terminal item (renewal
 sessions too): a consumer may keep an ended stream while it opens the
 replacement session, and a lease held across the terminal yield made that
@@ -3715,6 +3722,11 @@ through the REST `response_to_account_error` path, `SoapFault` onto
 `SoapFaultCode` (Server -> Unavailable, Client/MustUnderstand/VersionMismatch
 -> 400, Unknown -> ContractViolation), and `MalformedXml` to
 `Protocol(ParseFailed)`. EWS errors stamp `Protocol::Ews`.
+`ErrorInternalServerTransientError` parses to its own variant, not the
+streaming-subscription bucket, because every operation the shared scans cover
+can return it; it maps to `Server(Unavailable)` with no retry hint, since
+Microsoft documents it as retry-later and an Outlook user expects a retry, and
+diagnostics then name the real code rather than a streaming failure.
 
 `EwsClient::execute` screens every 200-OK body through `check_soap_fault` then
 `check_response_error` before any operation parser sees it, because EWS reports

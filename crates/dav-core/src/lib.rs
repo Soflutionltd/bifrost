@@ -70,7 +70,7 @@ pub use snapshot::{
     DecodedSnapshot, PageSlice, SnapshotDecodeError, SnapshotDecodeErrorKind, SnapshotEntry,
     decode_snapshot, decode_watermark_cursor, diff_snapshots, encode_snapshot,
     encode_watermark_cursor, inventory_entry, object_change, preserve_unobserved_entries,
-    slice_after_watermark,
+    slice_after_watermark, walk_criteria,
 };
 pub use transport::{
     DAV_CLIENT_TIMEOUT, DavBody, DavRequest, DavResponse, origin_is_secure, settle_body, url_origin,

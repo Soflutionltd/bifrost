@@ -377,7 +377,13 @@ Supported contact primitives:
   filed after it is served on a later page. An empty payload is a corrupt
   cursor, refused rather than read as a silent restart from the first
   contact; a watermark past every href is an empty final page that spends no
-  multiget at all. The page is re-sorted by `native_id` after hydration,
+  multiget at all. The cursor is bound to its walk through a
+  `bifrost_dav_core::walk_criteria` digest (`contacts_list`: the operation and
+  the address book; `contact_search`: the address book and the query as
+  sent), so a cursor from another book, another query or the other operation
+  is refused with `AccountError::invalid_page_cursor`, the restart-paging
+  signal, instead of continuing a different walk from a foreign href. The lane
+  and page size are not bound, so a mid-walk degrade keeps the cursor. The page is re-sorted by `native_id` after hydration,
   since a multiget answers in whatever order it likes. Multiget REPORTs enumerate
   hrefs in the body and use `Depth: 0`; `addressbook-query` uses `Depth: 1`.
   A hydrated vCard that

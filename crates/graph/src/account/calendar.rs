@@ -103,6 +103,16 @@ pub(crate) async fn primary_calendars(
     Ok(calendars)
 }
 
+/// What a REST `calendarView` page cursor is bound to: the calendar and the
+/// window bounds exactly as sent.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RangeWalk {
+    calendar: String,
+    start: String,
+    end: String,
+}
+
 pub(crate) async fn events_in_range(
     account: GraphAccount,
     range: EventRange,
@@ -112,10 +122,23 @@ pub(crate) async fn events_in_range(
         return public::range(&account, folder, &range, &window).await;
     }
     let operation = AccountOperation::EventsInRange;
-    let cursor = crate::paging::decode_link_cursor(
+    // The nextLink carries the original calendar and interval, so a
+    // continuation fetched as is under a changed week or viewer zone would keep
+    // walking the old one. The cursor is bound to what reaches the server: the
+    // calendar and the window's bounds as sent (the viewer zone acts only
+    // through them; responses are pinned to UTC). An Outlook user who flips
+    // weeks expects the view to reload, so another walk is the restart-paging
+    // signal. The page size is not bound: the original `$top` rides the link.
+    let walk = RangeWalk {
+        calendar: range.calendar_id.0.clone(),
+        start: graph_range_bound(window.start()),
+        end: graph_range_bound(window.end()),
+    };
+    let cursor = crate::paging::decode_bound_link_cursor(
         account.mailboxes.primary(),
         range.page_cursor,
         operation,
+        &walk,
     )
     .map_err(|detail| {
         AccountError::invalid_page_cursor(operation, bifrost_types::Protocol::Graph, detail)
@@ -124,13 +147,13 @@ pub(crate) async fn events_in_range(
         Some(url) => url,
         None => {
             let prefix = account.mailboxes.primary().api_path_prefix();
-            let calendar = bifrost_net::url::encode_path_component(&range.calendar_id.0);
+            let calendar = bifrost_net::url::encode_path_component(&walk.calendar);
             account
                 .mailboxes.primary()
                 .api_url(&format!(
                     "{prefix}/calendars/{calendar}/calendarView?startDateTime={}&endDateTime={}&$select={EVENT_SELECT}&$top={}",
-                    bifrost_net::url::encode_query_value(&graph_range_bound(window.start())),
-                    bifrost_net::url::encode_query_value(&graph_range_bound(window.end())),
+                    bifrost_net::url::encode_query_value(&walk.start),
+                    bifrost_net::url::encode_query_value(&walk.end),
                     range.limit.unwrap_or(250).clamp(1, 250)
                 ))
                 .map_err(|error| into_error(error, operation))?
@@ -142,13 +165,13 @@ pub(crate) async fn events_in_range(
         .primary()
         .admit_next(page.next_link.as_ref())
         .map_err(|error| into_error(error, operation))?
-        .map(|next| crate::paging::encode_cursor(operation, &next.as_str()));
+        .map(|next| crate::paging::encode_bound_link_cursor(operation, &next, &walk));
     Ok(Page {
         truncated: false,
         items: page
             .value
             .into_iter()
-            .map(|event| event_from_graph(range.calendar_id.0.clone(), event))
+            .map(|event| event_from_graph(walk.calendar.clone(), event))
             .collect(),
         next_cursor,
         estimated_total: None,
@@ -1865,6 +1888,85 @@ mod tests {
             date_time: Some(value.to_string()),
             time_zone: Some("UTC".to_string()),
         }
+    }
+
+    fn january(page_cursor: Option<bifrost_types::PageCursor>) -> EventRange {
+        EventRange {
+            calendar_id: bifrost_types::CalendarId("calendar".to_string()),
+            start: EventTime::from_observed("2026-01-01".to_string(), None),
+            end: EventTime::from_observed("2026-02-01".to_string(), None),
+            viewer_zone: bifrost_types::calendar::ViewerZone::utc(),
+            page_cursor,
+            limit: None,
+        }
+    }
+
+    /// The nextLink carries the first request's calendar and interval, so a
+    /// cursor reused under another viewer zone, other bounds or another
+    /// calendar used to keep fetching the old walk. It is now the
+    /// restart-paging signal, refused before any request, while the same
+    /// range continues on the link as served.
+    #[tokio::test]
+    async fn a_range_cursor_reused_under_another_walk_restarts_paging() {
+        let client = crate::client::GraphClient::new("token");
+        let account =
+            GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
+        let link =
+            "https://graph.microsoft.com/v1.0/me/calendars/calendar/calendarView?$skiptoken=two";
+        client.script_rest([crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"value": [], "@odata.nextLink": link}),
+        )]);
+        let cursor = events_in_range(account.clone(), january(None))
+            .await
+            .expect("first page")
+            .next_cursor
+            .expect("continuation");
+        assert_eq!(client.take_rest_requests().len(), 1);
+
+        let mut other_zone = january(Some(cursor.clone()));
+        other_zone.viewer_zone = bifrost_types::calendar::ViewerZone::new("Europe/Oslo").unwrap();
+        let mut other_end = january(Some(cursor.clone()));
+        other_end.end = EventTime::from_observed("2026-03-01".to_string(), None);
+        let mut other_calendar = january(Some(cursor.clone()));
+        other_calendar.calendar_id = bifrost_types::CalendarId("other".to_string());
+        for reused in [other_zone, other_end, other_calendar] {
+            let error = events_in_range(account.clone(), reused)
+                .await
+                .expect_err("another walk restarts paging");
+            assert!(
+                error.chain().iter().any(|cause| matches!(
+                    cause,
+                    bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                        field: Some("page_cursor"),
+                        ..
+                    })
+                )),
+                "{error:?}"
+            );
+            assert!(
+                client.take_rest_requests().is_empty(),
+                "refused before any request"
+            );
+        }
+
+        client.script_rest([crate::client::ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            serde_json::json!({"value": []}),
+        )]);
+        let mut same = january(Some(cursor));
+        same.limit = Some(7);
+        let last = events_in_range(account, same)
+            .await
+            .expect("the same walk continues whatever the page size");
+        assert!(last.next_cursor.is_none());
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].url.contains("skiptoken=two"),
+            "{}",
+            requests[0].url
+        );
     }
 
     #[tokio::test]

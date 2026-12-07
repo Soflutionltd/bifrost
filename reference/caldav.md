@@ -875,7 +875,24 @@ Supported calendar primitives:
   which an integer offset did not: an event filed BEFORE the watermark
   between two pages cannot displace the unserved remainder, and one filed
   after it is served on a later page. An empty payload is a corrupt cursor,
-  refused rather than read as a silent restart from the first member. A
+  refused rather than read as a silent restart from the first member.
+
+  The cursor is BOUND to its walk: `bifrost_dav_core::encode_watermark_cursor`
+  writes a versioned payload carrying a `walk_criteria` digest (SHA-256 over
+  the operation and the walk's inputs) beside the href, and a continuation
+  under other criteria, an unversioned cursor or bytes this crate never minted
+  are refused with `AccountError::invalid_page_cursor`, the restart-paging
+  signal. A range binds the resolved calendar URL, the planned window's
+  instants and dates, the viewer zone and the rendered `CALDAV:timezone`
+  (`range_walk`: rendered once, so the bytes sent are the bytes bound; a
+  skipped-date plan binds no timezone). A search binds the calendar, the query
+  as sent and `include_cancelled`. The lane and the page size are not bound,
+  so a mid-walk degrade from REPORT to listing keeps the cursor. Without the
+  binding a cursor reused under another week or viewer zone continued a
+  different walk from a foreign href and skipped whatever sorted before it; an
+  Outlook user flipping weeks expects the view to reload, never to miss
+  events. A tzdb or renderer change between pages also restarts paging, which
+  is the accepted cost. A
   `limit` of zero is an exhausted page - no items and no continuation -
   rather than an empty page that names its own watermark again and loops a
   cursor-following consumer forever.

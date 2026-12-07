@@ -585,10 +585,7 @@ impl Account for CalDavAccount {
     ) -> AccountFuture<Result<Page<CalendarEvent>, AccountError>> {
         let client = Arc::clone(&self.client);
         Box::pin(async move {
-            let watermark = Kernel::decode_page_cursor(
-                range.page_cursor.clone(),
-                AccountOperation::EventsInRange,
-            )?;
+            let operation = AccountOperation::EventsInRange;
             let calendar_url = client.resolve_url(&range.calendar_id.0);
             // Named window bounds are resolved once, then planned on the
             // viewer's clock, for the wire filter and the local guard alike.
@@ -596,6 +593,9 @@ impl Account for CalDavAccount {
             range.start = crate::ical::resolve_bound(range.start);
             range.end = crate::ical::resolve_bound(range.end);
             let window = range_window(&range)?;
+            let (plan, criteria) = range_walk(&calendar_url, &window);
+            let watermark =
+                Kernel::decode_page_cursor(range.page_cursor.clone(), &criteria, operation)?;
             // An omitted `limit` means `EVENT_PAGE_SIZE`; an explicit one is
             // honoured as given (a `u32` that does not fit `usize` saturates,
             // which truncates nothing).
@@ -606,19 +606,14 @@ impl Account for CalDavAccount {
             // provably disjoint intervals; the server resolves recurrences,
             // floating times and dates on the viewer's zone, which the query
             // carries as its CALDAV:timezone.
-            let filtered = match caldav_query_range(&window) {
-                Some((range_start, range_end)) => {
-                    let until = window
-                        .end()
-                        .checked_add(VIEWER_ZONE_HORIZON)
-                        .unwrap_or(jiff::Timestamp::MAX);
-                    let timezone = crate::ical::viewer_timezone_calendar(window.zone(), until);
+            let filtered = match &plan {
+                Some((range_start, range_end, timezone)) => {
                     client
                         .query_event_hrefs_in_range(
                             &calendar_url,
-                            Some(&range_start),
-                            Some(&range_end),
-                            Some(&timezone),
+                            Some(range_start),
+                            Some(range_end),
+                            Some(timezone),
                         )
                         .await?
                 }
@@ -635,18 +630,20 @@ impl Account for CalDavAccount {
                 // depth-1 PROPFIND, still hydrates only the page, and returns
                 // the same events for the same cursor.
                 FilteredHrefs::FilterUnsupported => (
-                    listing_candidates(&client, &calendar_url, AccountOperation::EventsInRange)
-                        .await?,
+                    listing_candidates(&client, &calendar_url, operation).await?,
                     RangeLane::Listing,
                 ),
             };
             hydrated_event_page(
                 &client,
-                &calendar_url,
-                candidates,
-                watermark.as_deref(),
-                page_size,
-                AccountOperation::EventsInRange,
+                bifrost_dav_core::collection_account::PageRequest {
+                    collection: &calendar_url,
+                    candidates,
+                    watermark: watermark.as_deref(),
+                    criteria: &criteria,
+                    page_size,
+                },
+                operation,
                 |events| select_range_resource(&window, events, lane),
             )
             .await
@@ -955,14 +952,17 @@ impl Account for CalDavAccount {
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
         Box::pin(async move {
-            let watermark = Kernel::decode_page_cursor(
-                request.page_cursor.clone(),
-                AccountOperation::EventSearch,
-            )?;
             let calendar_url = Self::calendar_url(
                 &client,
                 default_calendar_url.as_deref(),
                 request.calendar_id,
+                AccountOperation::EventSearch,
+            )?;
+            let criteria =
+                search_criteria(&calendar_url, &request.query, request.include_cancelled);
+            let watermark = Kernel::decode_page_cursor(
+                request.page_cursor.clone(),
+                &criteria,
                 AccountOperation::EventSearch,
             )?;
             let needle = request.query.to_lowercase();
@@ -994,10 +994,13 @@ impl Account for CalDavAccount {
             };
             hydrated_event_page(
                 &client,
-                &calendar_url,
-                candidates,
-                watermark.as_deref(),
-                page_size,
+                bifrost_dav_core::collection_account::PageRequest {
+                    collection: &calendar_url,
+                    candidates,
+                    watermark: watermark.as_deref(),
+                    criteria: &criteria,
+                    page_size,
+                },
                 AccountOperation::EventSearch,
                 // The server-side text-match is a PREFILTER; the local match
                 // stays the authority over the page. An empty needle matches
@@ -1137,20 +1140,13 @@ fn select_range_resource(
 /// `Page::failed_ids` contract) and the ones this page's own multiget lost.
 async fn hydrated_event_page<K: Fn(Vec<CalendarEvent>) -> Vec<CalendarEvent>>(
     client: &CalDavClient,
-    calendar_url: &str,
-    candidates: HrefQuery,
-    watermark: Option<&str>,
-    page_size: usize,
+    request: bifrost_dav_core::collection_account::PageRequest<'_>,
     operation: AccountOperation,
     select: K,
 ) -> Result<Page<CalendarEvent>, AccountError> {
+    let calendar_url = request.collection;
     Kernel::hydrated_page(
-        bifrost_dav_core::collection_account::PageRequest {
-            collection: calendar_url,
-            candidates,
-            watermark,
-            page_size,
-        },
+        request,
         |hrefs| async move { client.fetch_events(calendar_url, &hrefs, operation).await },
         |event| {
             events_from_ical(
@@ -1625,6 +1621,61 @@ fn caldav_query_range(window: &bifrost_types::calendar::RangeWindow) -> Option<(
     })
 }
 
+/// A range walk's REPORT plan (time-range bounds and the rendered
+/// `CALDAV:timezone`, or `None` for a skipped date) and the digest its page
+/// cursor is bound to. The timezone is rendered once, so the bytes the server
+/// is asked to apply are the bytes bound.
+///
+/// A continuation belongs to the whole plan: the calendar, the window's
+/// instants and dates, the viewer zone and the timezone rules sent. A cursor
+/// reused under another week or another viewer zone restarts paging rather
+/// than skipping the events that sort before its href in the new walk, which
+/// is what an Outlook user flipping weeks expects. The lane is not bound (a
+/// refused REPORT degrades to the listing under the same cursor), nor is the
+/// page size.
+fn range_walk(
+    calendar_url: &str,
+    window: &bifrost_types::calendar::RangeWindow,
+) -> (Option<(String, String, String)>, String) {
+    let plan = caldav_query_range(window).map(|(range_start, range_end)| {
+        let until = window
+            .end()
+            .checked_add(VIEWER_ZONE_HORIZON)
+            .unwrap_or(jiff::Timestamp::MAX);
+        let timezone = crate::ical::viewer_timezone_calendar(window.zone(), until);
+        (range_start, range_end, timezone)
+    });
+    let (first_date, last_date) = window.dates();
+    let criteria = bifrost_dav_core::walk_criteria(
+        AccountOperation::EventsInRange,
+        &[
+            calendar_url,
+            &window.start().to_string(),
+            &window.end().to_string(),
+            &first_date.to_string(),
+            &last_date.to_string(),
+            window.zone().name(),
+            plan.as_ref()
+                .map_or("", |(_, _, timezone)| timezone.as_str()),
+        ],
+    );
+    (plan, criteria)
+}
+
+/// The digest an `event_search` page cursor is bound to: the calendar, the
+/// query as sent to the server's text-match, and the cancelled filter. Another
+/// of any of them restarts paging instead of continuing from a foreign href.
+fn search_criteria(calendar_url: &str, query: &str, include_cancelled: bool) -> String {
+    bifrost_dav_core::walk_criteria(
+        AccountOperation::EventSearch,
+        &[
+            calendar_url,
+            query,
+            if include_cancelled { "1" } else { "0" },
+        ],
+    )
+}
+
 fn event_matches(event: &CalendarEvent, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -1841,7 +1892,11 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/cal/b.ics".to_vec().into()),
+            Some(search_cursor(
+                "",
+                false,
+                "https://dav.example.test/cal/b.ics"
+            )),
             "the cursor is the last href served"
         );
         assert_eq!(page.estimated_total, Some(3));
@@ -1901,7 +1956,11 @@ mod tests {
                 query: String::new(),
                 calendar_id: None,
                 limit: Some(2),
-                page_cursor: Some(b"https://dav.example.test/cal/b.ics".to_vec().into()),
+                page_cursor: Some(search_cursor(
+                    "",
+                    false,
+                    "https://dav.example.test/cal/b.ics",
+                )),
                 include_cancelled: false,
             })
             .await
@@ -2201,6 +2260,27 @@ mod tests {
         page.items.iter().map(|event| event.id.0.clone()).collect()
     }
 
+    /// The cursor `events_in_range` mints for `range` after serving `href`.
+    fn range_cursor(range: &EventRange, href: &str) -> bifrost_types::PageCursor {
+        let mut range = range.clone();
+        range.start = crate::ical::resolve_bound(range.start);
+        range.end = crate::ical::resolve_bound(range.end);
+        let window = range_window(&range).expect("valid range");
+        encode_watermark_cursor(&range_walk(&range.calendar_id.0, &window).1, href)
+    }
+
+    /// The cursor `event_search` on the test calendar mints after `href`.
+    fn search_cursor(
+        query: &str,
+        include_cancelled: bool,
+        href: &str,
+    ) -> bifrost_types::PageCursor {
+        encode_watermark_cursor(
+            &search_criteria("https://dav.example.test/cal/", query, include_cancelled),
+            href,
+        )
+    }
+
     fn range_over_2026() -> EventRange {
         EventRange {
             calendar_id: CalendarId("https://dav.example.test/cal/".to_string()),
@@ -2245,7 +2325,10 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/cal/b.ics".to_vec().into()),
+            Some(range_cursor(
+                &range_over_2026(),
+                "https://dav.example.test/cal/b.ics"
+            )),
             "the cursor is the last href served"
         );
         assert_eq!(page.estimated_total, Some(3));
@@ -2369,6 +2452,66 @@ mod tests {
 
         assert_eq!(second.items.len(), MEMBERS - EVENT_PAGE_SIZE);
         assert_eq!(second.next_cursor, None);
+    }
+
+    /// A range cursor belongs to its plan. Reused under another viewer zone,
+    /// other bounds or another calendar it used to continue a different walk
+    /// from a foreign href, silently skipping whatever sorted before it there;
+    /// now it is the restart-paging signal, refused before any request. A
+    /// changed page size alone continues the same walk.
+    #[tokio::test]
+    async fn a_range_cursor_reused_under_another_plan_restarts_paging() {
+        let href = "https://dav.example.test/cal/e100.ics";
+        let minted = range_cursor(&large_range(None, None), href);
+        let mut other_zone = large_range(None, Some(minted.clone()));
+        other_zone.viewer_zone = bifrost_types::calendar::ViewerZone::new("Europe/Oslo").unwrap();
+        let mut other_end = large_range(None, Some(minted.clone()));
+        other_end.end = time("2026-07-01T00:00:00Z");
+        let mut other_calendar = large_range(None, Some(minted.clone()));
+        other_calendar.calendar_id = CalendarId("https://dav.example.test/other/".to_string());
+        for reused in [other_zone, other_end, other_calendar] {
+            let script = dav_script(Vec::<DavResponse>::new());
+            let client = CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            );
+            let account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            let error = account
+                .events_in_range(reused)
+                .await
+                .expect_err("a cursor from another plan restarts paging");
+            assert!(
+                error.chain().iter().any(|cause| matches!(
+                    cause,
+                    bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                        field: Some("page_cursor"),
+                        ..
+                    })
+                )),
+                "{error:?}"
+            );
+            assert!(
+                transcripts(&script).is_empty(),
+                "refused before any request"
+            );
+        }
+        assert_ne!(
+            range_cursor(&large_range(None, None), href),
+            range_cursor(
+                &EventRange {
+                    viewer_zone: bifrost_types::calendar::ViewerZone::new("Europe/Oslo").unwrap(),
+                    ..large_range(None, None)
+                },
+                href
+            ),
+            "the zone is bound"
+        );
+        assert_eq!(
+            range_cursor(&large_range(Some(7), None), href),
+            minted,
+            "the page size is not part of the walk"
+        );
     }
 
     /// An explicit large `limit` still serves the whole collection in one
@@ -2530,9 +2673,12 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/cal/b.ics".to_vec().into()),
-            "the degrade lane keys the cursor on the href too, so a mid-walk \
-             degrade neither re-serves nor skips"
+            Some(range_cursor(
+                &range_over_2026(),
+                "https://dav.example.test/cal/b.ics"
+            )),
+            "the degrade lane keys the cursor on the href and binds the same \
+             plan, so a mid-walk degrade neither re-serves, skips nor refuses"
         );
 
         let requests = transcripts(&script);
@@ -3593,16 +3739,24 @@ mod tests {
     #[test]
     fn the_event_page_cursor_round_trips_as_the_last_id_served() {
         let slice = href_page(&["a", "b", "c"], None, 2);
-        let cursor = encode_watermark_cursor(&slice.next_watermark.expect("page one truncates"));
+        let criteria = search_criteria("https://dav.example.test/cal/", "", false);
+        let cursor = encode_watermark_cursor(
+            &criteria,
+            &slice.next_watermark.expect("page one truncates"),
+        );
         assert_eq!(
-            Kernel::decode_page_cursor(Some(cursor), AccountOperation::EventsInRange)
+            Kernel::decode_page_cursor(Some(cursor), &criteria, AccountOperation::EventSearch)
                 .expect("valid cursor")
                 .as_deref(),
             Some("b")
         );
         assert!(
-            Kernel::decode_page_cursor(Some(Vec::new().into()), AccountOperation::EventsInRange)
-                .is_err(),
+            Kernel::decode_page_cursor(
+                Some(Vec::new().into()),
+                &criteria,
+                AccountOperation::EventSearch
+            )
+            .is_err(),
             "an empty cursor is corrupt, not a restart from the first event"
         );
     }

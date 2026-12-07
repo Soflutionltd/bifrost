@@ -256,6 +256,56 @@ pub(crate) fn decode_link_cursor(
         .transpose()
 }
 
+/// A `nextLink` position pinned to the walk that minted it. The link carries
+/// the ORIGINAL request's parameters, so a continuation that fetched it as is
+/// under a caller's changed query would keep walking the old one; `walk`
+/// names what the caller asked for, and a continuation under anything else is
+/// refused with the restart-paging signal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundLinkCursor<B> {
+    url: String,
+    walk: B,
+}
+
+pub(crate) fn encode_bound_link_cursor<B: Serialize>(
+    operation: AccountOperation,
+    url: &AdmittedUrl,
+    walk: &B,
+) -> PageCursor {
+    encode_cursor(
+        operation,
+        &BoundLinkCursor {
+            url: url.as_str().to_string(),
+            walk,
+        },
+    )
+}
+
+/// Decode a [`encode_bound_link_cursor`] position: refused when it was minted
+/// for another `walk`, and admitted onto this client's API origin before the
+/// bearer is used, as every link cursor is.
+pub(crate) fn decode_bound_link_cursor<B: serde::de::DeserializeOwned + PartialEq>(
+    client: &GraphClient,
+    cursor: Option<PageCursor>,
+    operation: AccountOperation,
+    walk: &B,
+) -> Result<Option<AdmittedUrl>, String> {
+    cursor
+        .map(|cursor| {
+            let BoundLinkCursor { url, walk: minted }: BoundLinkCursor<B> =
+                decode_cursor(&cursor, operation)?;
+            if &minted != walk {
+                return Err("page cursor was minted by a walk with other criteria".to_string());
+            }
+            if reqwest::Url::parse(&url).is_err() {
+                return Err("page cursor is not an absolute URL".to_string());
+            }
+            admit_cursor_url(client, &url)
+        })
+        .transpose()
+}
+
 pub(crate) fn encode_paged_cursor(
     url: &AdmittedUrl,
     skip: usize,
@@ -418,6 +468,64 @@ mod tests {
         }
         let legacy = br#"{"url":"https://graph.microsoft.com/v1.0/users","skip":0}"#;
         assert!(decode_cursor::<PagedCursor>(legacy, AccountOperation::ContactSearch).is_err());
+    }
+
+    /// A bound link continues only the walk it was minted for; another walk,
+    /// an unbound link cursor and a foreign origin are all refused.
+    #[test]
+    fn a_bound_link_cursor_continues_only_its_own_walk() {
+        let client = GraphClient::new("token");
+        let link = client
+            .admit_target("https://graph.microsoft.com/v1.0/me/calendarView?$skip=10")
+            .expect("same origin");
+        let walk = ("cal".to_string(), "2026-01-01T00:00:00Z".to_string());
+        let cursor = super::encode_bound_link_cursor(AccountOperation::EventsInRange, &link, &walk);
+        assert_eq!(
+            super::decode_bound_link_cursor(
+                &client,
+                Some(cursor.clone()),
+                AccountOperation::EventsInRange,
+                &walk
+            )
+            .expect("same walk"),
+            Some(link)
+        );
+        let other = ("cal".to_string(), "2026-02-01T00:00:00Z".to_string());
+        assert!(
+            super::decode_bound_link_cursor(
+                &client,
+                Some(cursor),
+                AccountOperation::EventsInRange,
+                &other
+            )
+            .is_err()
+        );
+        let unbound = encode_cursor(
+            AccountOperation::EventsInRange,
+            &"https://graph.microsoft.com/v1.0/me/calendarView",
+        );
+        assert!(
+            super::decode_bound_link_cursor(
+                &client,
+                Some(unbound),
+                AccountOperation::EventsInRange,
+                &walk
+            )
+            .is_err()
+        );
+        let foreign = encode_cursor(
+            AccountOperation::EventsInRange,
+            &serde_json::json!({"url": "https://elsewhere.example/x", "walk": walk}),
+        );
+        assert!(
+            super::decode_bound_link_cursor(
+                &client,
+                Some(foreign),
+                AccountOperation::EventsInRange,
+                &walk
+            )
+            .is_err()
+        );
     }
 
     #[test]

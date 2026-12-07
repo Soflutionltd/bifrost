@@ -21,7 +21,7 @@ use bifrost_types::{
     ObjectChangeKind, ObjectId, ServerVersion,
 };
 
-use crate::error::{DavProtocol, local_error};
+use crate::error::DavProtocol;
 use crate::{DavHrefKey, dav_href_key};
 
 /// One member of a polled collection: the href that identifies it and the
@@ -502,8 +502,47 @@ fn read_u32(input: &mut &[u8], label: &str) -> Result<usize, SnapshotDecodeError
     Ok(value as usize)
 }
 
+/// The version tag every DAV page cursor starts with.
+const WATERMARK_CURSOR_V1: &str = "dav-page-1:";
+
+/// Hex length of the SHA-256 walk digest inside a page cursor.
+const CRITERIA_HEX_LEN: usize = 64;
+
+/// The digest a page cursor is bound to: SHA-256, hex, over the operation and
+/// every input that selects the walk (the collection, the window and viewer
+/// zone a range is planned on, the query a search sends), each length-prefixed
+/// so two part lists can never spell the same bytes.
+///
+/// A watermark is only a position inside ONE ordering of ONE candidate set. A
+/// cursor reused under another window, zone, query or collection used to
+/// continue a different walk from a foreign href, skipping whatever sorts
+/// before it there. An Outlook user who changes the week shown or the search
+/// text expects the list to reload, never to silently miss events, so the
+/// mismatch refuses with the restart-paging signal instead. The page size and
+/// the lane (server REPORT or listing degrade) are deliberately NOT part of
+/// it: both lanes order the same hrefs, so one cursor stays valid across a
+/// mid-walk degrade. Hashing keeps raw search text out of caller-held bytes.
+#[must_use]
+pub fn walk_criteria(operation: AccountOperation, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let operation = format!("{operation:?}");
+    for part in std::iter::once(operation.as_str()).chain(parts.iter().copied()) {
+        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Read a page watermark cursor: the sort key of the LAST item the previous
-/// page served. An absent cursor is the start of the collection.
+/// page served, bound to the walk `criteria` (see [`walk_criteria`]). An
+/// absent cursor is the start of the collection; a cursor minted under other
+/// criteria, an unversioned one, or bytes this crate never minted are refused
+/// through [`AccountError::invalid_page_cursor`], the restart-paging signal.
 ///
 /// The watermark replaced an integer offset outright. An offset is only
 /// meaningful against a materialized result set, so every continuation had to
@@ -519,33 +558,43 @@ fn read_u32(input: &mut &[u8], label: &str) -> Result<usize, SnapshotDecodeError
 /// with no symptom.
 pub fn decode_watermark_cursor(
     cursor: Option<bifrost_types::PageCursor>,
+    criteria: &str,
     operation: AccountOperation,
     protocol: DavProtocol,
 ) -> Result<Option<String>, AccountError> {
     let Some(cursor) = cursor else {
         return Ok(None);
     };
-    let value = String::from_utf8(cursor.into_bytes()).map_err(|error| {
-        local_error(
+    let refuse = |detail: &str| {
+        AccountError::invalid_page_cursor(
             operation,
-            format!("invalid {} page cursor: {error}", protocol.label()),
-            protocol,
+            protocol.protocol(),
+            format!("{} page cursor {detail}", protocol.label()),
         )
-    })?;
-    if value.is_empty() {
-        return Err(local_error(
-            operation,
-            format!("empty {} page cursor", protocol.label()),
-            protocol,
-        ));
+    };
+    let value = String::from_utf8(cursor.into_bytes()).map_err(|_| refuse("is not UTF-8"))?;
+    let body = value
+        .strip_prefix(WATERMARK_CURSOR_V1)
+        .ok_or_else(|| refuse("is malformed or retired"))?;
+    let (digest, watermark) = body
+        .split_at_checked(CRITERIA_HEX_LEN)
+        .and_then(|(digest, rest)| Some((digest, rest.strip_prefix(':')?)))
+        .ok_or_else(|| refuse("is malformed"))?;
+    if digest != criteria {
+        return Err(refuse("was minted by a walk with other criteria"));
     }
-    Ok(Some(value))
+    if watermark.is_empty() {
+        return Err(refuse("has an empty watermark"));
+    }
+    Ok(Some(watermark.to_owned()))
 }
 
-/// Mint the cursor bytes for a watermark.
+/// Mint the cursor bytes for a watermark, bound to the walk `criteria`.
 #[must_use]
-pub fn encode_watermark_cursor(watermark: &str) -> bifrost_types::PageCursor {
-    watermark.as_bytes().to_vec().into()
+pub fn encode_watermark_cursor(criteria: &str, watermark: &str) -> bifrost_types::PageCursor {
+    format!("{WATERMARK_CURSOR_V1}{criteria}:{watermark}")
+        .into_bytes()
+        .into()
 }
 
 /// One page taken out of a key-sorted sequence, plus the watermark that
@@ -812,10 +861,12 @@ mod tests {
 
     #[test]
     fn a_watermark_cursor_round_trips_through_its_codec() {
-        let bytes = encode_watermark_cursor("/c/two.ics");
+        let criteria = walk_criteria(AccountOperation::EventsInRange, &["/c/"]);
+        let bytes = encode_watermark_cursor(&criteria, "/c/two.ics");
         assert_eq!(
             decode_watermark_cursor(
                 Some(bytes),
+                &criteria,
                 AccountOperation::EventsInRange,
                 DavProtocol::CalDav
             )
@@ -823,27 +874,74 @@ mod tests {
             Some("/c/two.ics".to_string())
         );
         assert_eq!(
-            decode_watermark_cursor(None, AccountOperation::EventsInRange, DavProtocol::CalDav)
-                .expect("absent cursor"),
-            None
-        );
-        // An empty payload is a corrupt cursor, not a silent restart from the
-        // first member of the collection.
-        assert!(
             decode_watermark_cursor(
-                Some(Vec::new().into()),
+                None,
+                &criteria,
                 AccountOperation::EventsInRange,
                 DavProtocol::CalDav
             )
-            .is_err()
+            .expect("absent cursor"),
+            None
         );
-        assert!(
-            decode_watermark_cursor(
-                Some(vec![0xff, 0xfe].into()),
-                AccountOperation::ContactsList,
-                DavProtocol::CardDav
+        // An empty payload, an empty watermark, a bare href and non-UTF-8
+        // bytes are corrupt or retired cursors, never a silent restart from
+        // the first member of the collection.
+        for corrupt in [
+            Vec::new(),
+            encode_watermark_cursor(&criteria, "").into_bytes(),
+            b"/c/two.ics".to_vec(),
+            vec![0xff, 0xfe],
+        ] {
+            let error = decode_watermark_cursor(
+                Some(corrupt.into()),
+                &criteria,
+                AccountOperation::EventsInRange,
+                DavProtocol::CalDav,
             )
-            .is_err()
+            .expect_err("corrupt cursor");
+            assert!(is_page_cursor_refusal(&error), "{error:?}");
+        }
+    }
+
+    fn is_page_cursor_refusal(error: &AccountError) -> bool {
+        error.chain().iter().any(|cause| {
+            matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )
+        })
+    }
+
+    /// A cursor is a position inside one walk: another collection, another
+    /// query, the same parts under another operation, or the same parts split
+    /// differently are all other walks and get the restart-paging signal.
+    #[test]
+    fn a_watermark_cursor_minted_under_other_criteria_is_refused() {
+        let minted = walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-01"]);
+        let cursor = encode_watermark_cursor(&minted, "/c/two.ics");
+        for other in [
+            walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-02"]),
+            walk_criteria(AccountOperation::EventsInRange, &["/d/", "2026-01-01"]),
+            walk_criteria(AccountOperation::EventSearch, &["/c/", "2026-01-01"]),
+            walk_criteria(AccountOperation::EventsInRange, &["/c/2026-01-01"]),
+        ] {
+            assert_ne!(other, minted);
+            let error = decode_watermark_cursor(
+                Some(cursor.clone()),
+                &other,
+                AccountOperation::EventsInRange,
+                DavProtocol::CalDav,
+            )
+            .expect_err("foreign walk");
+            assert!(is_page_cursor_refusal(&error), "{error:?}");
+        }
+        assert_eq!(
+            walk_criteria(AccountOperation::EventsInRange, &["/c/", "2026-01-01"]),
+            minted,
+            "the digest is deterministic"
         );
     }
 

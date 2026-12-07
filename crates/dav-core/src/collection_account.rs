@@ -470,9 +470,10 @@ impl<D: Dialect> DavCollectionAccount<D> {
 
     pub fn decode_page_cursor(
         cursor: Option<PageCursor>,
+        criteria: &str,
         operation: AccountOperation,
     ) -> Result<Option<String>, AccountError> {
-        crate::decode_watermark_cursor(cursor, operation, D::DAV)
+        crate::decode_watermark_cursor(cursor, criteria, operation, D::DAV)
     }
 
     pub fn local_error(operation: AccountOperation, message: impl Into<String>) -> AccountError {
@@ -769,6 +770,9 @@ pub struct PageRequest<'a> {
     pub collection: &'a str,
     pub candidates: crate::HrefQuery,
     pub watermark: Option<&'a str>,
+    /// The walk digest (`walk_criteria`) the continuation is bound to; the
+    /// one the incoming watermark was decoded against.
+    pub criteria: &'a str,
     pub page_size: usize,
 }
 
@@ -793,6 +797,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
             collection,
             candidates,
             watermark,
+            criteria,
             page_size,
         } = request;
         let crate::HrefQuery {
@@ -829,7 +834,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
             next_cursor: slice
                 .next_watermark
                 .as_deref()
-                .map(crate::encode_watermark_cursor),
+                .map(|watermark| crate::encode_watermark_cursor(criteria, watermark)),
             estimated_total: Some(total),
             failed_ids: failed_hrefs,
             skipped_scopes,

@@ -376,20 +376,13 @@ impl CardDavAccount {
     /// `Page::failed_ids` contract) and the ones this page's own multiget lost.
     async fn hydrated_contacts_page<K: Fn(&ContactCard) -> bool>(
         client: &CardDavClient,
-        addressbook: &str,
-        candidates: HrefQuery,
-        watermark: Option<&str>,
-        page_size: usize,
+        request: bifrost_dav_core::collection_account::PageRequest<'_>,
         operation: AccountOperation,
         keep: K,
     ) -> Result<Page<ContactCard>, AccountError> {
+        let addressbook = request.collection;
         Kernel::hydrated_page(
-            bifrost_dav_core::collection_account::PageRequest {
-                collection: addressbook,
-                candidates,
-                watermark,
-                page_size,
-            },
+            request,
             |hrefs| async move { client.fetch_vcards(addressbook, &hrefs, operation).await },
             |card| {
                 contact_from_vcard(
@@ -649,7 +642,8 @@ impl Account for CardDavAccount {
                 operation,
             )?;
             client.refuse_directory_access(&addressbook, operation)?;
-            let watermark = Kernel::decode_page_cursor(page_cursor, operation)?;
+            let criteria = contacts_list_criteria(&addressbook);
+            let watermark = Kernel::decode_page_cursor(page_cursor, &criteria, operation)?;
             let candidates = Self::listing_candidates(&client, &addressbook, operation).await?;
             // No request limit: the trait's `contacts_list` takes an address
             // book and a cursor and nothing else, so the page size is fixed
@@ -658,10 +652,13 @@ impl Account for CardDavAccount {
             // published-signature change in `bifrost-types`.
             Self::hydrated_contacts_page(
                 &client,
-                &addressbook,
-                candidates,
-                watermark.as_deref(),
-                CONTACT_PAGE_SIZE,
+                bifrost_dav_core::collection_account::PageRequest {
+                    collection: &addressbook,
+                    candidates,
+                    watermark: watermark.as_deref(),
+                    criteria: &criteria,
+                    page_size: CONTACT_PAGE_SIZE,
+                },
                 operation,
                 |_| true,
             )
@@ -911,7 +908,9 @@ impl Account for CardDavAccount {
                 operation,
             )?;
             client.refuse_directory_access(&addressbook, operation)?;
-            let watermark = Kernel::decode_page_cursor(request.page_cursor.clone(), operation)?;
+            let criteria = contact_search_criteria(&addressbook, &request.query);
+            let watermark =
+                Kernel::decode_page_cursor(request.page_cursor.clone(), &criteria, operation)?;
             let needle = request.query.to_lowercase();
             // A zero limit is honored as an empty exhausted page, not clamped
             // up to one. Clamping silently served a contact the caller had
@@ -951,10 +950,13 @@ impl Account for CardDavAccount {
             };
             Self::hydrated_contacts_page(
                 &client,
-                &addressbook,
-                candidates,
-                watermark.as_deref(),
-                page_size,
+                bifrost_dav_core::collection_account::PageRequest {
+                    collection: &addressbook,
+                    candidates,
+                    watermark: watermark.as_deref(),
+                    criteria: &criteria,
+                    page_size,
+                },
                 operation,
                 // The server-side text-match is a PREFILTER; the local match
                 // stays the authority over the page. An empty needle matches
@@ -1362,6 +1364,20 @@ fn partition_hydrated_vcards(
         }
     }
     (cards, failed_ids)
+}
+
+/// The digest a `contacts_list` page cursor is bound to: the address book. A
+/// cursor from another book restarts paging rather than continuing from a
+/// foreign href and skipping whatever sorts before it there.
+fn contacts_list_criteria(addressbook: &str) -> String {
+    bifrost_dav_core::walk_criteria(AccountOperation::ContactsList, &[addressbook])
+}
+
+/// The digest a `contact_search` page cursor is bound to: the address book and
+/// the query as sent to the server's text-match. An Outlook user who edits the
+/// search text expects the results to reload, so another query restarts paging.
+fn contact_search_criteria(addressbook: &str, query: &str) -> String {
+    bifrost_dav_core::walk_criteria(AccountOperation::ContactSearch, &[addressbook, query])
 }
 
 fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
@@ -1898,7 +1914,10 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/books/b.vcf".to_vec().into()),
+            Some(search_cursor(
+                "plan",
+                "https://dav.example.test/books/b.vcf"
+            )),
             "the cursor is the last href served"
         );
         assert_eq!(page.estimated_total, Some(3), "three candidates, not 24");
@@ -2067,9 +2086,12 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/books/a.vcf".to_vec().into()),
-            "the degrade lane keys the cursor on the href too, so a mid-walk \
-             degrade neither re-serves nor skips"
+            Some(search_cursor(
+                "plan",
+                "https://dav.example.test/books/a.vcf"
+            )),
+            "the degrade lane keys the cursor on the href and binds the same \
+             walk, so a mid-walk degrade neither re-serves, skips nor refuses"
         );
 
         let requests = transcripts(&script);
@@ -2191,7 +2213,7 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/books/c249.vcf".to_vec().into()),
+            Some(search_cursor("", "https://dav.example.test/books/c249.vcf")),
             "a bounded default must hand back a continuation for the remainder"
         );
         assert_eq!(page.estimated_total, Some(300));
@@ -2199,6 +2221,57 @@ mod tests {
             transcripts(&script).len(),
             6,
             "one listing and five multiget chunks: the page, not the collection"
+        );
+    }
+
+    /// The cursor `contact_search` on the test address book mints after `href`.
+    fn search_cursor(query: &str, href: &str) -> bifrost_types::PageCursor {
+        bifrost_dav_core::encode_watermark_cursor(
+            &contact_search_criteria("https://dav.example.test/books/", query),
+            href,
+        )
+    }
+
+    /// A search cursor reused under other text, or as a `contacts_list`
+    /// cursor, restarts paging before any request instead of continuing a
+    /// different walk from its href.
+    #[tokio::test]
+    async fn a_contact_cursor_from_another_walk_restarts_paging() {
+        let minted = search_cursor("plan", "https://dav.example.test/books/b.vcf");
+        let script = dav_script(Vec::<DavResponse>::new());
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account =
+            CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
+        let refused = |error: AccountError| {
+            error.chain().iter().any(|cause| {
+                matches!(
+                    cause,
+                    bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                        field: Some("page_cursor"),
+                        ..
+                    })
+                )
+            })
+        };
+        let other_text = account
+            .contact_search(ContactSearchRequest {
+                query: "plans".into(),
+                address_book_id: None,
+                limit: Some(2),
+                page_cursor: Some(minted.clone()),
+            })
+            .await
+            .expect_err("another query");
+        assert!(refused(other_text));
+        let listed = account
+            .contacts_list(None, Some(minted))
+            .await
+            .expect_err("another operation");
+        assert!(refused(listed));
+        assert!(
+            transcripts(&script).is_empty(),
+            "refused before any request"
         );
     }
 
@@ -2253,7 +2326,7 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(b"https://dav.example.test/books/b.vcf".to_vec().into()),
+            Some(search_cursor("", "https://dav.example.test/books/b.vcf")),
             "the cursor is the last href served"
         );
         assert_eq!(page.estimated_total, Some(3));
@@ -2297,7 +2370,7 @@ mod tests {
                 query: String::new(),
                 address_book_id: None,
                 limit: Some(2),
-                page_cursor: Some(b"https://dav.example.test/books/b.vcf".to_vec().into()),
+                page_cursor: Some(search_cursor("", "https://dav.example.test/books/b.vcf")),
             })
             .await
             .expect("continued page");
@@ -2340,7 +2413,10 @@ mod tests {
         let page = account
             .contacts_list(
                 None,
-                Some(b"https://dav.example.test/books/z.vcf".to_vec().into()),
+                Some(bifrost_dav_core::encode_watermark_cursor(
+                    &contacts_list_criteria("https://dav.example.test/books/"),
+                    "https://dav.example.test/books/z.vcf",
+                )),
             )
             .await
             .expect("final page");
@@ -2623,21 +2699,30 @@ mod tests {
 
     #[test]
     fn the_contact_page_cursor_carries_the_last_href_served() {
+        let criteria = contacts_list_criteria("/book/");
         assert_eq!(
             Kernel::decode_page_cursor(
-                Some(b"/book/two.vcf".to_vec().into()),
+                Some(bifrost_dav_core::encode_watermark_cursor(
+                    &criteria,
+                    "/book/two.vcf"
+                )),
+                &criteria,
                 AccountOperation::ContactsList
             )
             .unwrap(),
             Some("/book/two.vcf".to_string())
         );
         assert_eq!(
-            Kernel::decode_page_cursor(None, AccountOperation::ContactsList).unwrap(),
+            Kernel::decode_page_cursor(None, &criteria, AccountOperation::ContactsList).unwrap(),
             None
         );
         assert!(
-            Kernel::decode_page_cursor(Some(Vec::new().into()), AccountOperation::ContactsList)
-                .is_err(),
+            Kernel::decode_page_cursor(
+                Some(Vec::new().into()),
+                &criteria,
+                AccountOperation::ContactsList
+            )
+            .is_err(),
             "an empty cursor is corrupt, not a restart from the first contact"
         );
     }

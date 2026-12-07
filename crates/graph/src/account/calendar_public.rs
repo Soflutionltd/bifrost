@@ -116,9 +116,12 @@ struct Position {
     windows: Vec<(i64, i64)>,
     /// The query's bounds in ticks. Two passes of a fall-back hour share a
     /// wall clock and zone, so the spelled bounds alone cannot tell a cursor
-    /// begun on one from a query on the other. Absent in older cursors.
-    #[serde(default)]
-    bounds: Option<(i64, i64)>,
+    /// begun on one from a query on the other. They are also what binds the
+    /// viewer zone: a floating or date bound planned on another viewer's
+    /// clock lands on other ticks, so a reused cursor restarts paging.
+    /// Required: a cursor without them could not be checked, and a stale
+    /// cursor restarting is the accepted cost.
+    bounds: (i64, i64),
     seen: BTreeSet<String>,
     ready: Vec<String>,
     requests: u32,
@@ -173,7 +176,7 @@ pub(super) async fn range(
             || p.end != query.end.value()
             || p.start_zone.as_deref() != query.start.timezone()
             || p.end_zone.as_deref() != query.end.timezone()
-            || p.bounds.is_some_and(|bounds| bounds != (start, end))
+            || p.bounds != (start, end)
             || (p.windows.is_empty() && p.ready.is_empty())
             || p.windows
                 .iter()
@@ -194,7 +197,7 @@ pub(super) async fn range(
             start_zone: query.start.timezone().map(str::to_owned),
             end_zone: query.end.timezone().map(str::to_owned),
             windows: vec![(start, end)],
-            bounds: Some((start, end)),
+            bounds: (start, end),
             seen: BTreeSet::new(),
             ready: Vec::new(),
             requests: 0,
