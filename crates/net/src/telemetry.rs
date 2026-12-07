@@ -274,6 +274,86 @@ pub(crate) fn body_drained(span: &tracing::Span, outcome: Result<(), &Error>) {
     metrics::counter!("bifrost_net_buffered_bodies_total", "outcome" => outcome).increment(1);
 }
 
+/// Observe how a body handed to the caller as a stream ends: `complete` on
+/// the first observed end of stream, the error's kind on the first yielded
+/// error, `dropped` when the caller drops it before either (never polled
+/// included). Exactly one outcome per body.
+///
+/// The end is recorded on its own `bifrost.net.body` span, made here while
+/// the request span is still live: it follows from the request span and
+/// carries the exchange's `trace_id`, so the two correlate in any exporter
+/// without holding the request span open for the body's lifetime (its close
+/// stays the header handoff its fields describe). The span is released at the
+/// terminal outcome, so a caller retaining a finished stream holds nothing.
+///
+/// A consumer that stops reading after the last chunk it wanted, without
+/// polling the end of stream, reads as `dropped`: only an observed end is
+/// `complete`.
+pub(crate) fn observe_streamed_body(
+    request: &tracing::Span,
+    method: &Method,
+    trace_id: Option<&str>,
+    body: crate::ByteStream,
+) -> crate::ByteStream {
+    let span = tracing::info_span!(
+        target: TARGET,
+        "bifrost.net.body",
+        method = method_label(method),
+        trace_id,
+    );
+    span.follows_from(request);
+    Box::pin(StreamedBody {
+        body,
+        span: Some(span),
+    })
+}
+
+struct StreamedBody {
+    body: crate::ByteStream,
+    span: Option<tracing::Span>,
+}
+
+impl StreamedBody {
+    fn finish(&mut self, outcome: &'static str) {
+        if let Some(span) = self.span.take() {
+            streamed_body_ended(&span, outcome);
+        }
+    }
+}
+
+impl futures::Stream for StreamedBody {
+    type Item = Result<bytes::Bytes, Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let polled = self.body.as_mut().poll_next(cx);
+        match &polled {
+            std::task::Poll::Ready(None) => self.finish("complete"),
+            std::task::Poll::Ready(Some(Err(error))) => self.finish(error.kind_name()),
+            _ => {}
+        }
+        polled
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for StreamedBody {
+    fn drop(&mut self) {
+        self.finish("dropped");
+    }
+}
+
+fn streamed_body_ended(span: &tracing::Span, outcome: &'static str) {
+    tracing::debug!(target: TARGET, parent: span, outcome, "streamed body ended");
+    #[cfg(feature = "metrics")]
+    metrics::counter!("bifrost_net_streamed_bodies_total", "outcome" => outcome).increment(1);
+}
+
 fn final_status(error: &Error) -> Option<StatusCode> {
     match error {
         Error::AttemptHistory { source, .. } => final_status(source),
@@ -314,5 +394,75 @@ impl Drop for ExchangeGuard {
         if !self.ended {
             exchange_ended(&self.span, &self.method, &ExchangeEnd::Cancelled);
         }
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::{CompositeKey, MetricKind};
+
+    fn body(items: Vec<Result<bytes::Bytes, Error>>) -> crate::ByteStream {
+        observe_streamed_body(
+            &tracing::Span::none(),
+            &Method::GET,
+            None,
+            Box::pin(futures::stream::iter(items)),
+        )
+    }
+
+    #[test]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "metrics 0.25 Key caches its hash in a cell; the map is only compared"
+    )]
+    fn a_streamed_body_ends_exactly_once_with_what_the_caller_saw() {
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            futures::FutureExt::now_or_never(async {
+                // Never polled, then dropped.
+                drop(body(vec![Ok(bytes::Bytes::from_static(b"a"))]));
+                // Read to the end, polled past it, retained, then dropped.
+                let mut complete = body(vec![Ok(bytes::Bytes::from_static(b"a"))]);
+                while complete.next().await.is_some() {}
+                assert!(complete.next().await.is_none());
+                drop(complete);
+                // An error, then dropped: the error alone.
+                let mut failed = body(vec![Err(Error::Cancelled)]);
+                assert!(failed.next().await.expect("item").is_err());
+                drop(failed);
+                // Read partway, then dropped.
+                let mut partial = body(vec![
+                    Ok(bytes::Bytes::from_static(b"a")),
+                    Ok(bytes::Bytes::from_static(b"b")),
+                ]);
+                assert!(partial.next().await.expect("item").is_ok());
+                drop(partial);
+            })
+            .expect("in-memory streams are always ready");
+        });
+        let actual: std::collections::HashMap<_, _> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, _, _, value)| (key, value))
+            .collect();
+        let expected = [("dropped", 2), ("complete", 1), ("cancelled", 1)]
+            .into_iter()
+            .map(|(outcome, count)| {
+                let key = metrics::Key::from_parts(
+                    "bifrost_net_streamed_bodies_total",
+                    &[("outcome", outcome)],
+                );
+                (
+                    CompositeKey::new(MetricKind::Counter, key),
+                    DebugValue::Counter(count),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

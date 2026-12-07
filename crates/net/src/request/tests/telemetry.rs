@@ -239,12 +239,44 @@ async fn request_telemetry_tracks_wire_attempts_and_handoff() {
         );
     }
     assert_eq!(log.matches("buffered body drained").count(), 1, "{log}");
+    // The streamed body dropped unread ends once, on its own span, which
+    // carries the exchange's trace id rather than holding the request open.
+    let streamed: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("streamed body ended"))
+        .collect();
+    assert_eq!(streamed.len(), 1, "{log}");
+    let wire = sent_traceparent(&requests[4]).unwrap();
+    let context = bifrost_types::TraceContext::parse(&wire, None).unwrap();
+    for field in [
+        "consumer:bifrost.net.body",
+        "outcome=\"dropped\"",
+        "method=\"GET\"",
+    ] {
+        assert!(streamed[0].contains(field), "{field} in {}", streamed[0]);
+    }
+    assert!(
+        streamed[0].contains(&format!("trace_id=\"{}\"", context.trace_id_hex())),
+        "{}",
+        streamed[0]
+    );
     assert_eq!(log.matches("request ended").count(), 3, "{log}");
     assert_eq!(
         log.lines()
-            .filter(|line| line.contains("INFO") && line.contains("bifrost.net.request: close"))
+            .filter(|line| line.contains("INFO")
+                && line.contains("bifrost.net.request: close")
+                && !line.contains("bifrost.net.body"))
             .count(),
         4,
+        "{log}"
+    );
+    // The body span shares the request target and closes once, at its end.
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("bifrost.net.body")
+                && line.contains("bifrost.net.request: close"))
+            .count(),
+        1,
         "{log}"
     );
 
@@ -311,6 +343,7 @@ fn assert_request_metrics(recorder: &metrics_util::debugging::DebuggingRecorder)
         ("retries", &[("reason", "status")], 2),
         ("returned_waits", &[("status", "4xx")], 1),
         ("buffered_bodies", &[("outcome", "complete")], 1),
+        ("streamed_bodies", &[("outcome", "dropped")], 1),
     ];
     let mut expected = HashMap::new();
     for (name, labels, value) in counters {

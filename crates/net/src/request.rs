@@ -902,6 +902,7 @@ impl RequestBuilder {
     /// download endpoints.
     pub async fn send_streaming(self) -> Result<StreamingResponse, Error> {
         let credential_url = self.inner.credential_url;
+        let method = self.inner.method.clone();
         let internal = send_streaming_inner(self, false).await.map_err(|error| {
             if credential_url {
                 error.redact_request_text()
@@ -929,7 +930,13 @@ impl RequestBuilder {
             status: internal.status,
             headers: internal.headers,
             retry_after: internal.retry_after,
-            body: hold_permit(body, internal.permit),
+            // Outermost, so its outcome is what the caller saw.
+            body: crate::telemetry::observe_streamed_body(
+                &internal.span,
+                &method,
+                internal.trace_id.as_deref(),
+                hold_permit(body, internal.permit),
+            ),
             bytes_in: internal.bytes_in,
             bytes_out: internal.bytes_out,
             ledger,
@@ -1166,6 +1173,9 @@ pub(crate) struct InternalStreaming {
     /// The exchange's `bifrost.net.request` span, for events about the body
     /// after the walker returned.
     pub(crate) span: tracing::Span,
+    /// The trace id this exchange sent (`None` when declined), carried onto
+    /// the streamed body's own span so the two correlate.
+    pub(crate) trace_id: Option<String>,
 }
 
 /// Tie concurrency claims to a body stream: released when the stream ends or
@@ -2256,6 +2266,7 @@ async fn exchange(
                     .take()
                     .expect("a dispatched attempt holds its claims"),
                 span,
+                trace_id: trace.trace_id(),
             })
         }
         Err(error) => {

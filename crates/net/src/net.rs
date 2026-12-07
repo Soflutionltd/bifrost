@@ -832,7 +832,8 @@ impl AccountNet {
             bytes_out: _,
             bytes_in,
             permit,
-            span: _,
+            span,
+            trace_id,
         } = send_streaming_inner(builder, false).await?;
 
         // Ranged-download safety: if the caller asked for a specific
@@ -874,9 +875,13 @@ impl AccountNet {
         }
         // Wrap the body in a metering + bandwidth-cap adapter.
         let metered = wrap_metered(body, self.clone(), deadline, bytes_in);
-        Ok(crate::request::hold_permit(
-            evidence.wrap_stream(metered),
-            permit,
+        // A range refused above is a pre-handoff rejection and the zero-length
+        // short-circuit has no HTTP body: neither is a streamed body.
+        Ok(crate::telemetry::observe_streamed_body(
+            &span,
+            &reqwest::Method::GET,
+            trace_id.as_deref(),
+            crate::request::hold_permit(evidence.wrap_stream(metered), permit),
         ))
     }
 

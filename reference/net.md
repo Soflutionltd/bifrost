@@ -1762,6 +1762,21 @@ over `max_absorbed_wait` or past the deadline), `request failed` (info) /
 `request ended` (debug), and `buffered body drained` for `send`. Nothing logs a
 path, query, header value, body, `tracestate` or foreign error text.
 
+A body handed to the caller as a stream (`send_streaming`, and the blob
+download behind `download_stream_gated`) ends on its own `info` span
+`bifrost.net.body` (fields `method`, `trace_id`), made at the handoff as a
+child of whatever is current and following from the request span. It does not
+hold the request span open, so that span still closes at header handoff, and
+it is released at the body's terminal outcome. One debug event `streamed body
+ended` records `outcome` exactly once: `complete` on the first observed end of
+stream, the error's `kind_name` on the first yielded error, `dropped` when the
+caller drops it before either (never polled included). A caller that stops
+after the last chunk it wanted without polling the end reads as `dropped`: an
+enterprise support engineer must be able to tell a download the user saw to
+its end from one abandoned, and only an observed end says the former. A range
+refused before handoff and a zero-length range answered locally are not
+streamed bodies.
+
 The token refresher (`OAuthRefresher`, in net-core) runs each single-flight
 issuer refresh in its own root span `bifrost.net.token_refresh` (target
 `bifrost.net.auth`), never a child of the request that started it, since it
@@ -1772,18 +1787,19 @@ error kind and consecutive failures).
 
 ### Metrics
 
-Behind the optional `metrics` feature (net-core's, net's, and sync's, which
-enable each other downward), through the `metrics` facade; a no-op until the
+Behind the optional `metrics` features (net-core's, net's and sync's; net's and
+sync's each enable net-core's, and sync's does not enable net's), through the `metrics` facade; a no-op until the
 consumer installs a recorder. Labels are bounded; none names an account.
 
 | Name | Kind | Labels | Counted |
 |---|---|---|---|
-| `bifrost_net_exchanges_total` | counter | method, outcome, status | once per exchange, at header handoff (a streamed body's own end is not counted) |
+| `bifrost_net_exchanges_total` | counter | method, outcome, status | once per exchange, at header handoff (a streamed body's end is `bifrost_net_streamed_bodies_total`) |
 | `bifrost_net_attempts_total` | counter | method, result (status class or `transport_error`) | per wire attempt answered or failed |
 | `bifrost_net_retries_total` | counter | reason | per decision to make another attempt (a wait begun, a refresh done, a redirect followed) |
 | `bifrost_net_absorbed_wait_seconds` | histogram | source | elapsed time of each wait slept in full |
 | `bifrost_net_returned_waits_total` | counter | status | server waits returned to the caller |
 | `bifrost_net_buffered_bodies_total` | counter | outcome | `send` body drains |
+| `bifrost_net_streamed_bodies_total` | counter | outcome (`complete`, error kind, `dropped`) | once per streamed body handed to the caller, at its terminal outcome |
 | `bifrost_net_token_refreshes_total` | counter | outcome | once per issuer refresh flight |
 
 ## Error model
