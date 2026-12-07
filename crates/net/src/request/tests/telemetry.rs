@@ -253,6 +253,10 @@ async fn request_telemetry_tracks_wire_attempts_and_handoff() {
 }
 
 #[cfg(feature = "metrics")]
+#[expect(
+    clippy::mutable_key_type,
+    reason = "metrics 0.25 Key caches its hash in a cell; the map is only compared"
+)]
 fn assert_request_metrics(recorder: &metrics_util::debugging::DebuggingRecorder) {
     use metrics_util::debugging::DebugValue;
     use metrics_util::{CompositeKey, MetricKind};

@@ -183,6 +183,10 @@ async fn token_refresh_telemetry_counts_flights_and_keeps_them_at_the_root() {
     }
 
     #[cfg(feature = "metrics")]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "metrics 0.25 Key caches its hash in a cell; the map is only compared"
+    )]
     {
         use metrics_util::debugging::DebugValue;
         use metrics_util::{CompositeKey, MetricKind};

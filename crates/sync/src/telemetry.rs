@@ -112,6 +112,10 @@ mod tests {
     use metrics_util::{CompositeKey, MetricKind};
 
     #[test]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "metrics 0.25 Key caches its hash in a cell; the map is only compared"
+    )]
     fn engine_telemetry_counters_record_only_bounded_labels() {
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
