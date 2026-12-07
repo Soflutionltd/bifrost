@@ -249,18 +249,33 @@ by the yardstick, then build.
   post-send GET could establish addressability at one instant and would
   still leave queue membership unconfirmed. Found by the cold review of the
   typed receipt id.
-- **A JMAP no-Sent-copy schedule cannot be rescheduled.** With
-  `save_to_sent = Some(false)`, RFC 8621 s7.5 runs `onSuccessDestroyEmail`
-  when the submission is created, so the schedule has no Email to resubmit;
-  `reschedule_send` refuses it `Unsupported(RescheduleSend)` / `RequestShape`
-  (still queued, still cancellable), and the `SendRequest::scheduled` doc
-  tells a caller so before queueing. An Outlook user still expects to move
-  the send time without keeping a Sent copy. Delivering both needs a durable
-  owner of the scheduled payload (exact MIME, account, identity, envelope)
-  until the schedule resolves - a consumer-owned store or a server-side
-  holding mailbox somebody durably cleans up - so a reschedule can prepare a
-  replacement Email before cancelling, and recover a confirmed cancel
-  followed by a refused or uncertain replacement.
+- **JMAP generic mail doors do not protect a held schedule's Email.** A
+  scheduled no-Sent-copy send keeps its Email held in Drafts
+  (`crates/jmap/src/sync/pim/held_send.rs`). The generic flag, move and
+  destroy doors (`crates/jmap/src/sync/mutation.rs`,
+  `pim/mail_mutation.rs`) act on it like any message: a `FlagOp::Set` can
+  strip the hold and add `$draft`, opening `draft_send` on a message whose
+  schedule may still be live or mid-reschedule (a duplicate needs the
+  provider to also purge that send's submission before the reschedule's
+  rival query); a destroy between a reschedule's cancel and its replacement
+  strands the schedule, as destroying a filed schedule's Sent copy already
+  does; `check_editable` does not refuse the hold keyword. The digest
+  keyword stops a copied marker from authorizing the sweep or a restore.
+  Decide whether held Emails (and filed schedules' Emails) are refused or
+  routed through cancel by those doors, and whether the `$bifrost-` keyword
+  namespace is reserved against caller flag writes. Found while building
+  the held send (spar 01a250d2).
+- **A JMAP cancel that withdrew a held schedule but failed to restore its
+  draft reports plain success.** `cancel_held`
+  (`crates/jmap/src/sync/pim/submission.rs`) returns `Ok(())` when its
+  owning cancel landed and `held_send::restore` failed, leaving the message
+  held in Drafts as a non-draft no door edits, with no signal to the user;
+  `reschedule_send` likewise drops a failed restore beside its own error.
+  The spar partner argued for a partial outcome ("stopped, draft not
+  restored"); the cancel door's `Result<(), AccountError>` has no slot for
+  one short of an error that would read as "not cancelled". Decide the
+  shape (a receipt type for cancel, or a warning channel). Found while
+  building the held send.
 - **JMAP plan derivation has no non-gating role for an unproven staging
   create beside a refused send.** `failed_submission`
   (`crates/jmap/src/sync/pim/submission.rs`) keeps an unanswered,
@@ -370,19 +385,25 @@ by the yardstick, then build.
   snapshot diff from R never mentions it. The general inventory/live race;
   explicitly not closed by the rebaseline observation gate (same spar).
 
-- **Live data lost with a departing receiver is never recovered.** A live
-  batch (say a deletion of X) is enqueued to receiver R; R departs before
-  committing it; receiver S subscribes after the enqueue, never sees it, and
-  acknowledges a later position of the same chain, which commits past the
-  deletion. The departure sweep leaves ordinary live batches unjudged
-  (`PendingCoverage::receiver_departed`), so nothing records the gap. Every
-  scope has this hole; for a child repaired by a rebaseline sweep it means
-  the account demand can clear over a projection that missed the deletion.
-  Proposed: record a gap when an uncommitted live prefix loses its last
-  eligible reader, and answer it with a scope rebaseline demand (reason
-  DeliveryGap), which the CONSUMERSIG repair drive then sweeps. (CONSUMERSIG
-  link 4c spar 01a24ec1-22a3-7ce0-be08-2cea8bdd38a7, filed as out of the
-  ruled scope.)
+- **A DeliveryGap demand for a scope with no installed cursor waits for
+  ever.** Live exposure and gaps survive fences on purpose (a fence proves no
+  absence), so a provider-deleted or quarantined folder that lost live data
+  just before it went gets a `DeliveryGap` scope demand the repair drive can
+  never sweep (it needs an installed cursor): it retries `NotReady` every 2 s
+  and holds any account demand, until the scope returns or a topology
+  absence resolves it. Same shape as the entry below; whatever rediscovery
+  rule closes that one should cover this. (LIVEGAP spar
+  01a250e0-3d4f-7820-9fc2-7a790799fd32.)
+
+- **A live delivery gap is lost if the process ends before the writer
+  records it.** `cursor::delivery_gap` keeps detected gaps in memory until
+  the repair worker (woken at once), the next change row of the scope, or the
+  detach drain writes the demand; a crash in between loses it, even with no
+  later acknowledgement (a snapshot-diff provider then never re-reports the
+  deletion). Closing it needs a durable exposure marker armed before live
+  data is sent, amortized over an epoch so it does not cost a store write per
+  batch. Documented as a limit in `reference/sync.md` ("Live delivery
+  gaps"). (LIVEGAP spar 01a250e0-3d4f-7820-9fc2-7a790799fd32.)
 
 - **A provider-deleted folder holds the account rebaseline demand until the
   next cutover.** Discovery lists folders A and B; the consumer answers
@@ -650,13 +671,6 @@ by the yardstick, then build.
   reconciling the conflict at the producer, would make it so. Found by the
   inventory-content spar.
 
-- **Raw IMAP submission ignores `Resent-*` routing.** The envelope comes from
-  From/Sender/To/Cc/Bcc (`HeaderMap::submission_envelope`) even when the raw
-  message carries a resent block (RFC 5322 section 3.6.6), so a resend goes
-  to the original recipients. Raw submission is an original submission today
-  (reference/imap.md, Submission); supporting resend means routing from the
-  newest resent block only. `Resent-Bcc` is already stripped from the wire
-  copy. Found by the spar on the Bcc-stripping entry.
 - **A parked, unclassified restart condemnation is forgotten at detach.**
   A classified restart now retires the change lane durably at ingress
   (`invalidate_scope` under a retirement op), so only a `Restart` parked
