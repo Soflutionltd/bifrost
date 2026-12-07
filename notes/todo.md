@@ -75,25 +75,32 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **The fusion walk's deleting lineage begin reads a stale-authority refusal
-  as a lost walk.** `multiplexer/fusion.rs` converts only `Superseded` (to
-  `Invalidated`, which a scoped repair answers by returning with nothing
-  parked) and passes `LaneRetirementPending` up as an error the deferred
-  worker answers with `recover_walk(restart_scope_error)`, condemning the row.
-  `BeginFailure::reread` now tells a stale read from a moved fence; fusion
-  does not consult it. Filed by the SYNCRES3 pass.
-- **A pending change-lane retirement at attach fails the attach through the
-  saved-token ack.** Unadopted saved tokens are acknowledged the ordinary way
-  (`engine/attach.rs`), and `ack` answers `AckStore(LaneRetirementPending)`,
-  which attach treats as fatal. Pre-existing for every scope; adoption for a
-  deferred scope now routes an interrupted adoption's remainder there too.
-  Filed by the SYNCRES3 pass.
-- **Schema evidence can be purged before preflight sees it.** The classified
-  read settles an owed change purge before reading the row, so an unreadable
-  condemned row is deleted unclassified (on every scope, and before the
-  `inspect_change_row` probe on a refused one). Capturing the verdict in the
-  writer before a destructive settle would close it. Filed by the SYNCRES3
-  pass.
+- **A scoped repair's read refused by a change retirement in flight owes a
+  restart.** `run_establish` answers `ChangeRead::PurgeBlocked(error, op)` as
+  `PurgeEvidence::Failed(op)` whatever the error, so a classified read refused
+  only because an op-ordered change retirement awaits its store confirmation
+  (`LaneRetirementPending`, often with no op) records an owed purge and parks a
+  `Restart` over a retirement already in flight. The deferred-inventory
+  reread now waits such a refusal out (`Reread::Pending`); the scoped repair
+  path and the attach establishment rereads (`read.into_error()`) do not.
+  Filed by the SYNCRES4 pass.
+- **An unreadable row met outside preflight never reaches schema
+  recovery on every path.** The deferred-inventory worker answers
+  `ChangeRead::Failed(SchemaIncompatible)` with unbounded backoff
+  (`Reread::Failed`), a reattach charges the decode failure to the account
+  restart budget, and `finish_classified_restart` reads it as a failed purge.
+  Runtime classified reads also still purge a condemned row unread, so only
+  attach preflight is guaranteed to see every surviving row's verdict; a
+  store-level verdict at the destructive operation would extend that. Filed
+  by the SYNCRES4 pass.
+- **An account schema clear can forget an op whose invalidation has not
+  landed.** A restored owed op whose `invalidate_scope` stalls, followed by
+  the account clear (which drops the durable owed mark) and a fresh row in
+  that scope: the stalled call can still apply under the current attachment
+  fence and retire the replacement row, since the store's high-water mark
+  stops only a repeat. The clear would have to supersede outstanding ops at
+  the store, or establishment stay gated until they cannot land. Filed by the
+  SYNCRES4 pass (spar finding, not reproduced).
 
 ## 2. Blocked on a live probe
 
@@ -287,28 +294,31 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
-- **Rebaseline review residue (CONSUMERSIG cold review, round 3, codex
-  01a24f8e-4520-7462-a664-561b794a07ff; none fixed).**
-  (a) An EWS public folder can hold the account rebaseline demand open: its
-  live poll always ends in `SyncEvent::Done`, and only `CaughtUp` records a
-  continuation certificate, so the parent's validated-continuation proof
-  never holds for it. Needs a certified EWS live path where a read can prove
-  its frontier, and a settlement test through the account demand
-  (`public_folder.rs` live poll, `multiplexer/changes.rs` certificate record).
-  (b) A topology marker reissue (a holder departs) mints a fresh `evidence`
-  id while a sweep's Begin may still be open on a surviving receiver; the
-  marker has no separate discovery identity, so that receiver cannot tell a
-  reissue from a cutover (which requires discarding staged entries). Give
-  discovery and issuance separate identities in the marker.
-  (c) A `Reconciled` then `Unresolved` verdict on one token forgets the
-  reconciliation proof but leaves the issuance marked acknowledged, so if the
-  holders then depart a replacement gets a snapshot only. Make the gate's
-  acknowledged state follow the latest accepted verdict.
-  (d) An aborted reattach leaves a scope demand written at staging with no
-  namespace binding; the ledger now resolves such a demand under a complete
-  discovery that lists the scope nowhere, but under an incomplete discovery it
-  still holds the account demand. Rolling the staged write back with the
-  other provisional state would close it.
+- **A reattach's staged rebaseline demands survive an abort the writer never
+  serves.** An aborted reattach now rolls back every demand it staged
+  (`Writer::unwind_staged_demands`), but the undo log is in memory: a detach
+  that stops the writer before the abort, or a crash between staging and the
+  cutover, leaves the staged demands durable. A demand for a scope only the
+  replacement discovered then has no installed cursor and, under incomplete
+  evidence, no binding; with an account demand it holds that demand, and
+  with none there is no destructive marker to resolve it, so it can outlive
+  even a complete rediscovery. A replaced prior demand (a retargeted slot) is
+  lost outright. Closing it needs the staged state durable with its prior
+  (a provisional-demand form in the ledger codec) and recovery at the next
+  attach.
+
+- **A public folder whose continuity was lost holds the account rebaseline
+  demand until something re-sweeps it.** The EWS live poll certifies only on
+  a continuous cursor (`PublicFolderCursor::continuous`); degrading over the
+  cap or a tracked id with no recorded ChangeKey clears the flag until the
+  next repair, but nothing schedules that repair: the engine reopens a
+  repaired child only when its pin is missing or its anchor moved. Needs a
+  provider signal (or a certificate-starvation rule) that reopens the child.
+
+- **A rebaseline worker panic after Begin sends no incomplete End.** The
+  observation gate reopens through `GateGuard` on unwind, but the cohort that
+  took the Begin is never told the attempt ended, so its stage stays open
+  until a cutover or restart (engine/rebaseline.rs attempt cleanup).
 
 - **Graph EWS public-folder repair refuses every folder over 1,000 items.**
   `fetch_rebaseline_items` needs one exhausted FindItem response, now asked
@@ -583,6 +593,13 @@ by the yardstick, then build.
 
 ## 5. Low priority
 
+- **A zero search `limit` means different things per provider.** Google
+  search surfaces, Gmail and CalDAV/CardDAV answer a zero `limit` with an
+  empty terminal page and no request (Google's `page_cursor::
+  empty_terminal_page`); Graph floors it to 1 and IMAP refuses it. Pick one
+  meaning for the shared door and apply it on Graph and IMAP. (GOOGLEWALK2
+  implementer.)
+
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
   still lists a fusion baseline whose `Done` acknowledgement never landed as
@@ -842,16 +859,13 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-- **Graph event Search API cursors carry only the `from` offset.**
-  `SearchApiPosition { from }` in `crates/graph/src/account/calendar.rs`
-  binds neither the query nor `include_cancelled`, and `search` takes the
-  Search API branch on any decodable position before checking first-page
-  eligibility, so a continuation with edited search text starts the new
-  query at the old offset (skipping its first hits), and one naming an
-  ordinary calendar id is served mailbox-wide. Bind the position to the
-  query, the cancelled filter and the mailbox-wide route, as the REST range
-  cursor binds its walk. Found by the spar on account binding of page
-  cursors; walk binding, not account binding, so filed rather than fixed.
+- **A Graph event Search API page with no hits but `moreResultsAvailable`
+  ends the walk as if exhausted.** `search_with_graph_api` in
+  `crates/graph/src/account/calendar.rs` mints a next cursor only when the
+  page held at least one wire hit, so a server claiming more results while
+  returning none reads as a complete result list, with no signal. Decide
+  whether that is a provider contract violation or a retry. Found by the
+  spar on event-search cursor binding.
 
 - **No persistence contract for a `ChangeCursor` held outside the engine.**
   bifrost#3 offered it as the alternative to the UID polling surface; the
