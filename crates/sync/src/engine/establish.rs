@@ -395,6 +395,7 @@ pub(in crate::engine) async fn run_establish(
     ctx: &RecoveryContext<'_>,
     pacing: &mut RepairPacing,
     walk_fence: &mut crate::cursor::ScopeFence,
+    lifecycle: crate::cursor::LifecycleEpoch,
     purge: &mut PurgeEvidence,
     walks: WalkPolicy,
 ) -> Result<Established, Error> {
@@ -418,15 +419,14 @@ pub(in crate::engine) async fn run_establish(
         };
         // The previous holder may have reset, deleted or re-established the
         // scope while this waited.
-        if coverage.scope_fence(&scope) != *walk_fence {
+        // Check the epoch after the fence. Retirement bumps the epoch before
+        // raising the fence, and the caller's baseline must still own the scope
+        // even if the fence has yet to move.
+        if coverage.scope_fence(&scope) != *walk_fence
+            || ctx.cursors.lifecycle_epoch(&scope) != lifecycle
+        {
             return Err(Error::Superseded);
         }
-        // Read AFTER the fence was confirmed: a retirement bumps the epoch
-        // before it raises the fence, so one this sample misses raises the
-        // fence after the check above, and the persist's fence check sees it.
-        // The live registry's, which the writer checks against: a reattach
-        // passes its staged registry as `cursors`.
-        let lifecycle = ctx.cursors.lifecycle_epoch(&scope);
         // Only a reattach passes an attempt. Its resume read claims a still
         // provisional row through the writer. An ordinary read (the live
         // scope's recovery) is shown a still-provisional row as absent and
@@ -651,17 +651,9 @@ pub(in crate::engine) async fn run_establish(
                     EstablishOrigin::CreatedFresh => None,
                 });
                 if persist_ready && origin == EstablishOrigin::CreatedFresh {
-                    // A retirement whose epoch bump preceded the `lifecycle`
-                    // sample above but whose fence raise has not landed yet
-                    // passes both stamp checks. The lifecycle reader marks a
-                    // deletion pending before it bumps, and only the listener
-                    // (under the reopen lock every caller of this function
-                    // holds) or a reader whose send failed after its
-                    // synchronous retirement releases the mark, so the mark
-                    // is visible here whenever such a bump is. A quarantine
-                    // retires under the reopen lock and cannot interleave. A
-                    // consumer-built `ReopenSender` takes no mark: that
-                    // window stays open for it.
+                    // A lifecycle reader can mark a deletion before it bumps
+                    // the epoch. Decline while the mark is held so a known
+                    // deleted folder cannot acquire a fresh durable cursor.
                     if ctx.pending_deletions.pending(&scope) {
                         return Err(Error::Superseded);
                     }

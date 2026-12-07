@@ -661,6 +661,8 @@ fn operator_override_warning(
         }
         _ => reason.to_string(),
     };
+    // Operator override is IT configuration. Keep its details visible to
+    // support and out of the user-facing warning.
     bifrost_types::Warning::support_only(
         bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::OperatorOverrideRequired(
             reason,

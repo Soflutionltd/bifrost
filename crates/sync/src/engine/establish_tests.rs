@@ -26,19 +26,31 @@ async fn attach(account: common::StubAccount) -> (SyncEngine, Arc<AccountSlot>, 
     (engine, slot, id)
 }
 
-/// A retirement whose epoch bump preceded the establishment's epoch sample,
-/// with its fence raise not landed yet, passes both stamp checks at the
-/// writer. The lifecycle reader marks the deletion pending before that bump,
-/// so a fresh live establishment declines on the mark instead of writing a
-/// row only the queued purge would remove.
+/// A deletion mark can reach establishment before the retirement moves the
+/// epoch or fence.
 #[tokio::test(start_paused = true)]
 async fn a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothing() {
+    assert_retired_establishment_writes_nothing(true).await;
+}
+
+/// A consumer-built reopen sender can bump the epoch without setting a
+/// pending mark. Park the retirement before it raises the fence.
+#[tokio::test(start_paused = true)]
+async fn an_unmarked_retirement_invalidates_the_establishments_baseline_epoch() {
+    assert_retired_establishment_writes_nothing(false).await;
+}
+
+async fn assert_retired_establishment_writes_nothing(mark_pending: bool) {
     let (engine, slot, id) = attach(common::StubAccount::new(vec![])).await;
     let account = common::StubAccount::new(vec![]);
     let writer = slot.writer();
     let ctx = slot.recovery(&writer);
-    let mark = slot.pending_deletions.mark(SCOPE);
+    let epoch = ctx.cursors.lifecycle_epoch(&SCOPE);
     let mut fence = ctx.coverage.scope_fence(&SCOPE);
+    let mark = mark_pending.then(|| slot.pending_deletions.mark(SCOPE));
+    if !mark_pending {
+        ctx.cursors.bump_lifecycle_epoch(&SCOPE);
+    }
     let result = run_establish(
         &id,
         &account,
@@ -54,6 +66,7 @@ async fn a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothin
         &ctx,
         &mut RepairPacing::default(),
         &mut fence,
+        epoch,
         &mut PurgeEvidence::None,
         super::WalkPolicy::Walk,
     )
@@ -128,6 +141,7 @@ async fn a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read() {
             &ctx,
             &mut RepairPacing::default(),
             &mut fence,
+            epoch,
             &mut PurgeEvidence::None,
             // The deferred walk leaves the claimed row unconfirmed too; the
             // fusion arm pins the same outcome on the walking path.
