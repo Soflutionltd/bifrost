@@ -9,13 +9,16 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::{
-    AccountError, AccountOperation, CursorScope, ErrorScope, ProtocolErrorKind, SubscriptionHandle,
+    AccountError, AccountOperation, CursorScope, ErrorScope, ProtocolErrorKind, ServerCause,
+    SubscriptionHandle,
 };
 
 use crate::account::GraphAccount;
 use crate::account::graph_error::{
     GraphErrorContext, id_translation_refused, into_account_error, protocol_violation,
 };
+
+use crate::ews::SoapFaultCode;
 
 use super::common::{
     account_closed_error, ews_handle, new_handle_token, operational_push_fault,
@@ -247,31 +250,6 @@ pub(super) struct TranslationEvidence {
     pub(super) budgets: HashMap<String, bifrost_types::ThrottleBudget>,
 }
 
-/// Per-id `errorDetails` codes that report the mailbox or service being
-/// momentarily unable to convert, rather than a verdict on the id. Graph
-/// does not document the codes a `convertIdResult` can carry, so this is
-/// the Exchange transient vocabulary, matched exactly.
-///
-/// The list is deliberately closed. A code read as transient fails the
-/// whole subscribe with `Err`, and a reopen's recreate ask aborts on it, so
-/// a misread permanent code would keep the reopen failing; a transient code
-/// misread as a refusal only leaves that folder polling until the next push
-/// ask, which asks for a refused scope again. Unknown and message-only
-/// `errorDetails` therefore stay refusals.
-const TRANSIENT_TRANSLATION_CODES: &[&str] = &[
-    "ErrorServerBusy",
-    "TooManyRequests",
-    "ErrorMailboxStoreUnavailable",
-    "MailboxStoreUnavailable",
-    "ErrorTimeoutExpired",
-    "ErrorInternalServerTransientError",
-    "ErrorMailboxMoveInProgress",
-];
-
-/// The throttling subset of `TRANSIENT_TRANSLATION_CODES`: these hold the
-/// mailbox budget the POST was metered against.
-const THROTTLED_TRANSLATION_CODES: &[&str] = &["ErrorServerBusy", "TooManyRequests"];
-
 /// Folds every answer Graph gave for one id into one verdict. Agreeing
 /// duplicates are one answer: two copies of the same conversion or the same
 /// refusal subscribe or refuse the same folder, and failing on harmless
@@ -318,43 +296,72 @@ fn fold_verdicts(answers: &[&TranslatedExchangeId]) -> Option<IdVerdict> {
     Some(first)
 }
 
-/// The operational fault for a per-id answer carrying a transient code:
-/// an idempotent preflight that did not convert, so a plain retry, and for
-/// a throttling code a hold on the budget the POST was metered against
-/// (no provider timing exists per id, so the hold takes the hintless wait).
+/// Per-id `errorDetails` codes that report the mailbox or service being
+/// momentarily unable to convert, rather than a verdict on the id. Graph
+/// does not document the codes a `convertIdResult` can carry, so this is
+/// the Exchange transient vocabulary, matched exactly.
+///
+/// The set of retryable codes is deliberately closed. A code read as transient fails the
+/// whole subscribe with `Err`, and a reopen's recreate ask aborts on it, so
+/// a misread permanent code would keep the reopen failing; a transient code
+/// misread as a refusal only leaves that folder polling until the next push
+/// ask, which asks for a refused scope again. Unknown and message-only
+/// `errorDetails` therefore stay refusals.
+///
+/// A throttling code holds the budget the POST was metered against, using
+/// a hintless wait because provider timing is unavailable per id.
 fn transient_translation_error(
     code: &str,
-    error_scope: ErrorScope,
+    error_scope: &ErrorScope,
     budget: Option<&bifrost_types::ThrottleBudget>,
-) -> AccountError {
-    use bifrost_types::{AccountErrorBuilder, Cause, PrimaryCause, ServerCause, WireCause};
-    let primary = if THROTTLED_TRANSLATION_CODES.contains(&code) {
-        PrimaryCause::Server(ServerCause::RateLimited {
+) -> Option<AccountError> {
+    use bifrost_types::{AccountErrorBuilder, Cause, PrimaryCause, WireCause};
+
+    // Graph's JSON code is a bare identifier. SOAP fault parsing also accepts
+    // XML prefixes, which are not part of the Graph translation vocabulary.
+    if code.contains(':') {
+        return None;
+    }
+    let throttled = match (SoapFaultCode::parse(code), code) {
+        (SoapFaultCode::ErrorServerBusy, _) | (_, "TooManyRequests") => true,
+        (
+            SoapFaultCode::ErrorMailboxStoreUnavailable
+            | SoapFaultCode::ErrorInternalServerTransientError
+            | SoapFaultCode::ErrorMailboxMoveInProgress,
+            _,
+        )
+        | (_, "MailboxStoreUnavailable" | "ErrorTimeoutExpired") => false,
+        _ => return None,
+    };
+    let cause = if throttled {
+        ServerCause::RateLimited {
             retry_hint: None,
             throttle: bifrost_types::Throttle {
                 scope: Some(bifrost_types::ThrottleScope::Account),
                 budgets: budget.cloned().into_iter().collect(),
                 local_hold: false,
             },
-        })
+        }
     } else {
-        PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
+        ServerCause::Unavailable { retry_hint: None }
     };
-    AccountErrorBuilder::new(primary)
-        .operation(AccountOperation::PushSubscribe)
-        .context(translate_error_context().identity())
-        .idempotency_override(true)
-        .scope(error_scope)
-        .native_code(code.to_string())
-        .push_cause(Cause::Wire(WireCause::Graph(crate::error::classify_code(
-            code,
-        ))))
-        // A preflight: the subscription it gates was never sent.
-        .push_cause(Cause::Attempt(bifrost_types::AttemptCause::new(
-            bifrost_types::TransmissionState::Unsent,
-        )))
-        .try_build()
-        .expect("valid transient translation classification")
+    Some(
+        AccountErrorBuilder::new(PrimaryCause::Server(cause))
+            .operation(AccountOperation::PushSubscribe)
+            .context(translate_error_context().identity())
+            .idempotency_override(true)
+            .scope(error_scope.clone())
+            .native_code(code.to_string())
+            .push_cause(Cause::Wire(WireCause::Graph(crate::error::classify_code(
+                code,
+            ))))
+            // A preflight: the subscription it gates was never sent.
+            .push_cause(Cause::Attempt(bifrost_types::AttemptCause::new(
+                bifrost_types::TransmissionState::Unsent,
+            )))
+            .try_build()
+            .expect("valid transient translation classification"),
+    )
 }
 
 /// One scope that passed the shape checks, carried with its lane id and the
@@ -395,9 +402,8 @@ pub(super) fn translation_input_chunks(pending: &[PendingEwsScope]) -> Vec<Vec<S
 ///
 /// - refused (`errorDetails` with a non-blank code or message, no target):
 ///   Graph answered, and the answer is "not this id". Terminal,
-///   scope-correlated, carries Graph's code. A code in
-///   `TRANSIENT_TRANSLATION_CODES` is the exception: the mailbox could not
-///   convert just now, which is an outage, not a verdict.
+///   scope-correlated, carries Graph's code. A transient code is an
+///   operational fault because the mailbox could not convert just now.
 /// - the chunk carrying it never got an answer at all, because its POST
 ///   failed. `TranslationEvidence::chunk_failures` maps those ids to the
 ///   transport error, re-filed against each affected scope.
@@ -484,18 +490,26 @@ pub(super) fn reconcile_translated_ews_scopes(
                 });
                 continue;
             }
-            Some(IdVerdict::Refused {
-                code: Some(code), ..
-            }) if TRANSIENT_TRANSLATION_CODES.contains(&code.as_str()) => {
-                operational.push(item);
-                transient_translation_error(&code, error_scope, evidence.budgets.get(&source_id))
+            Some(IdVerdict::Refused { code, .. }) => {
+                let transient = code.as_deref().and_then(|code| {
+                    transient_translation_error(
+                        code,
+                        &error_scope,
+                        evidence.budgets.get(&source_id),
+                    )
+                });
+                if let Some(error) = transient {
+                    operational.push(item);
+                    error
+                } else {
+                    id_translation_refused(
+                        AccountOperation::PushSubscribe,
+                        error_scope,
+                        code.as_deref(),
+                        bifrost_types::TransmissionState::Acknowledged,
+                    )
+                }
             }
-            Some(IdVerdict::Refused { code, .. }) => id_translation_refused(
-                AccountOperation::PushSubscribe,
-                error_scope,
-                code.as_deref(),
-                bifrost_types::TransmissionState::Acknowledged,
-            ),
             Some(IdVerdict::Malformed) => {
                 operational.push(item);
                 violation("translateExchangeIds answered without one usable target id or error")

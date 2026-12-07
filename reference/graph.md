@@ -2892,8 +2892,11 @@ because the request itself has no in-process seam:
   disagree. Agreeing duplicates (one target, or refusals with one code,
   else one message) count as one answer, since failing on harmless
   redundancy would cost what an omission costs. A blank `targetId` reads
-  as absent. A refusal code in `TRANSIENT_TRANSLATION_CODES` (Exchange's
-  busy, unavailable, timeout and throttling codes) is an outage rather
+  as absent. The push preflight recognizes Exchange's transient refusal codes
+  through `SoapFaultCode`, including `ErrorInternalServerTransientError`.
+  Graph's per-id codes are bare identifiers, and the preflight also recognizes
+  `TooManyRequests`, `MailboxStoreUnavailable` and `ErrorTimeoutExpired`.
+  A recognized transient refusal indicates an outage rather
   than a verdict: an operational fault classified as a retryable server
   failure, and for `ErrorServerBusy` / `TooManyRequests` a hintless
   throttle stamped with the mailbox budget that chunk's POST was metered
@@ -4677,6 +4680,38 @@ pass origin admission before bearer use. Refusals use
 `AccountError::invalid_page_cursor` with Protocol::Graph. An enterprise Outlook
 user expects an unrelated or stale saved page to reload only that walk, without
 searching another collection or resetting durable sync state.
+
+The envelope (version 2) is also bound to the ACCOUNT that minted it: an
+`owner` field the decode compares before interpreting the position, so a
+cursor from another account is refused before any URL is admitted. A `/me`
+nextLink continued under another account's bearer would otherwise walk that
+account's mailbox from a foreign position. `GraphAccount::page_owner` is read
+once at open (`GraphClient::page_owner`): the Graph API base, the bearer's
+user object id, the factory client's mailbox route key (`me` or the shared
+mailbox id) and the object id that route resolved to. For a factory built on
+a shared-mailbox client the profile path is `/users/{mailbox}`, which names
+the mailbox and not who authenticates, so the bearer subject is read through
+an explicit `/me?$select=id`. The engine `AccountId` is deliberately not the
+identity: what a position means is decided by who the server authenticates,
+so a label reused for another login refuses while two labels on one login
+share. The open-time read rests on the `TokenSource` contract that a source
+serves one principal for its lifetime.
+
+Exchange public-folder positions (public calendars and contacts over EWS)
+bind `public_page_owner` instead: `page_owner` plus a random per-handle
+nonce. EWS can authenticate with an independent Outlook token source and a
+separately configured endpoint, neither of which has an identity readable
+here, so those positions continue only on the handle that minted them and
+restart paging after a reopen.
+
+Known limit: a configured shared mailbox is identified by its routing key
+(usually its address), as it is for every other operation on the handle. If
+that address is reassigned to another mailbox between pages, a cursor
+(including a mail search cursor whose pinned mailbox set still matches) can
+continue across the reassignment; a fresh walk would start on the new
+mailbox. Resolving every configured mailbox's object id at open was declined
+as N extra round trips for a case the rest of the handle does not detect
+either.
 
 ## Discovery degradation evidence
 
