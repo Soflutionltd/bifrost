@@ -1337,6 +1337,27 @@ pub(super) fn reschedule_not_found(scope: ErrorScope) -> AccountError {
     .expect("valid account error classification")
 }
 
+/// A reschedule canceled its submission and then found the same Email held
+/// by another pending or final submission (a concurrent send of it), so it
+/// created no replacement: `Request(PreconditionFailed)`, terminal, since
+/// repeating the reschedule cannot help. An enterprise user is told the
+/// scheduled send was replaced by another send of the same message, which is
+/// queued or already went out, not that it vanished; the caller's partial
+/// record carries the committed cancel.
+pub(super) fn reschedule_rival_submitted(scope: ErrorScope) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::PreconditionFailed {
+        detail: DiagnosticText::user_safe(
+            "The scheduled send was canceled, and the message has meanwhile been sent or \
+             scheduled by another send of it, so it was not rescheduled.",
+        ),
+    }))
+    .scope(scope)
+    .context(ERROR_CONTEXT)
+    .operation(AccountOperation::RescheduleSend)
+    .try_build()
+    .expect("valid account error classification")
+}
+
 /// The per-id answer to an `undoStatus: canceled` update of one scheduled
 /// submission, on `cancel_scheduled_send` and the cancel leg of
 /// `reschedule_send`, scoped to that submission.

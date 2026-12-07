@@ -27,6 +27,31 @@ fn response_get_extracts_typed_result() {
     assert_eq!(result.list()[0].name.as_deref(), Some("hello"));
 }
 
+/// A malformed `createdIds` never fails the envelope: the one entry a caller
+/// reads is judged alone, and a repeated key with different values is
+/// malformed rather than collapsed last-wins.
+#[test]
+fn created_ids_entries_are_judged_without_failing_the_envelope() {
+    use super::CreatedId;
+    let read = |created: &str| {
+        let body = format!(r#"{{"sessionState":"s","methodResponses":[],"createdIds":{created}}}"#);
+        serde_json::from_str::<Response>(&body)
+            .expect("the envelope decodes whatever createdIds holds")
+            .created_id("c0")
+    };
+    assert_eq!(read(r#"{"c0":"A","c1":"B"}"#), CreatedId::Named("A".into()));
+    assert_eq!(read(r#"{"c1":"B"}"#), CreatedId::Absent);
+    assert_eq!(read("null"), CreatedId::Absent);
+    assert_eq!(read(r#"{"c0":"A","c0":"A"}"#), CreatedId::Named("A".into()));
+    assert_eq!(read(r#"{"c0":"A","c0":"B"}"#), CreatedId::Malformed);
+    assert_eq!(read(r#"{"c0":42}"#), CreatedId::Malformed);
+    assert_eq!(read("[]"), CreatedId::Malformed);
+    assert_eq!(read("\"c0\""), CreatedId::Malformed);
+    assert_eq!(read(r#"{"c0":"a\u001fb"}"#), CreatedId::Malformed);
+    // A malformed entry beside the one read does not taint it.
+    assert_eq!(read(r#"{"c0":"A","c1":42}"#), CreatedId::Named("A".into()));
+}
+
 /// The RFC 8887 WebSocket door cannot deserialize a frame straight into
 /// `Response` - the frame carries `@type` and `requestId` beside the
 /// envelope fields - so it decodes the `methodResponses` array through
@@ -45,18 +70,17 @@ fn frame_parts_decode_into_the_same_response_the_envelope_produces() {
 
     let mut response = Response::from_frame_parts(
         &method_responses,
-        Some(std::collections::HashMap::from([(
-            "k".to_string(),
-            "v".to_string(),
-        )])),
+        Some(super::CreatedIds::new(
+            serde_json::value::RawValue::from_string(r#"{"k":"v"}"#.to_string()).unwrap(),
+        )),
         "abc".into(),
     )
     .unwrap();
 
     assert_eq!(response.session_state(), "abc");
     assert_eq!(
-        response.created_ids().and_then(|ids| ids.get("k")),
-        Some(&"v".to_string())
+        response.created_id("k"),
+        super::CreatedId::Named("v".to_string())
     );
 
     let result: GetResponse<TestObj> = response.get(&make_handle::<TestGet>("s0")).unwrap();

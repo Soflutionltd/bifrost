@@ -3241,6 +3241,9 @@ struct SendTransport {
     drop_mailbox_get: bool,
     /// Replace the `Identity/get` rows of one account, over `identity_rows`.
     identity_rows_for: HashMap<&'static str, serde_json::Value>,
+    /// The raw `createdIds` JSON a request asking for the map is answered
+    /// with.
+    created_ids_reply: Option<&'static str>,
 }
 
 /// The server-side submission the race double serves: its `undoStatus`
@@ -3288,6 +3291,7 @@ impl SendTransport {
             identity_limit: None,
             drop_mailbox_get: false,
             identity_rows_for: HashMap::new(),
+            created_ids_reply: None,
         }
     }
 
@@ -3849,13 +3853,20 @@ impl crate::test_wire::ServerDouble for SendTransport {
             }
         }
 
-        Ok(bytes::Bytes::from(
-            serde_json::json!({
-                "sessionState": "session-1",
-                "methodResponses": responses
-            })
-            .to_string(),
-        ))
+        let envelope = serde_json::json!({
+            "sessionState": "session-1",
+            "methodResponses": responses
+        })
+        .to_string();
+        // Spliced in as raw text so a test can send what a JSON value cannot
+        // hold, such as a repeated key.
+        Ok(bytes::Bytes::from(match self.created_ids_reply {
+            Some(created) if !request["createdIds"].is_null() => format!(
+                "{},\"createdIds\":{created}}}",
+                envelope.strip_suffix('}').expect("an object")
+            ),
+            _ => envelope,
+        }))
     }
 
     fn upload(
@@ -5564,6 +5575,86 @@ async fn acknowledged_send_with_an_unnamed_email_is_a_correlated_receipt() {
     }
 }
 
+/// Both send doors ask for `createdIds`, and an Email the create answer left
+/// unnamed is identified by its entry: the receipt names it and the implicit
+/// filing is attributed to it. An entry that disagrees with the submission's
+/// echo, or a malformed one, identifies nothing. The double answers
+/// `createdIds` only to a request that asked for it, so the identified
+/// receipt also proves the ask.
+#[tokio::test]
+async fn created_ids_name_an_email_the_create_answer_left_unnamed() {
+    let send = |transport: &SendTransport, raw: bool| {
+        let account = crate::sync::registry::Slot::from_test(
+            send_account(transport.clone()),
+            send_state_map(),
+        )
+        .view::<crate::core::capability::Submission>()
+        .unwrap();
+        async move {
+            if raw {
+                send_raw_message(account, Bytes::from_static(b"raw message"), None).await
+            } else {
+                send_message(account, 0, None, basic_send_request()).await
+            }
+        }
+    };
+    for raw in [false, true] {
+        let creation = if raw { "i0" } else { "c0" };
+        let named: &'static str = if raw {
+            r#"{"i0":"email-created","submit0":"new-submission"}"#
+        } else {
+            r#"{"c0":"email-created","submit0":"new-submission"}"#
+        };
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_reply = Some("missing_email_id");
+        transport.implicit_email_state = Some("email-after-send");
+        transport.created_ids_reply = Some(named);
+        let receipt = send(&transport, raw).await.expect("a sent message");
+        assert_eq!(
+            receipt.id,
+            bifrost_types::SubmissionRef::Message(ObjectId(pq("email-created"))),
+            "{creation}"
+        );
+        assert!(
+            matches!(receipt.sent_copy, bifrost_types::SentCopy::Filed { .. }),
+            "{receipt:?}"
+        );
+        assert!(receipt.staging.is_none());
+
+        let disagreeing: &'static str = if raw {
+            r#"{"i0":"email-other"}"#
+        } else {
+            r#"{"c0":"email-other"}"#
+        };
+        let repeated: &'static str = if raw {
+            r#"{"i0":"email-created","i0":"email-other"}"#
+        } else {
+            r#"{"c0":"email-created","c0":"email-other"}"#
+        };
+        for (reply, echo) in [
+            (disagreeing, Some("email-created")),
+            (repeated, None),
+            (r#"{"c0":42,"i0":42}"#, None),
+            ("[]", None),
+        ] {
+            let mut transport = SendTransport::new(false, false, false, false);
+            transport.submission_reply = Some("missing_email_id");
+            transport.submission_echo = echo;
+            transport.created_ids_reply = Some(reply);
+            let error = send(&transport, raw)
+                .await
+                .expect_err("contradictory evidence identifies nothing");
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Protocol(
+                    bifrost_types::ProtocolErrorKind::ContractViolation
+                ),
+                "{reply}"
+            );
+        }
+    }
+}
+
 /// A scheduled send whose submission and Email were both left unnamed is
 /// still a queued send: `ScheduledUnidentified` over a minted token, never a
 /// partial error.
@@ -6349,6 +6440,7 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
             "EmailSubmission/get",
             "Email/get",
             "EmailSubmission/set",
+            "EmailSubmission/query",
             "EmailSubmission/set"
         ]
     );
@@ -6356,6 +6448,8 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
     assert_eq!(sets.len(), 2);
     assert!(sets[0]["update"]["old-submission"].is_object());
     assert!(sets[0].get("create").is_none());
+    // The replacement is guarded by the state the cancel produced.
+    assert_eq!(sets[1]["ifInState"], "submission-state-after");
     assert!(
         sets[1]["create"][SUBMISSION_CREATE_ID]
             .get("undoStatus")
@@ -6701,6 +6795,77 @@ async fn a_reschedule_retries_its_cancel_after_unrelated_submission_churn() {
     assert_eq!(sets.len(), 3, "mismatched cancel, cancel, create");
     assert_eq!(sets[0]["ifInState"], "submission-state");
     assert_eq!(sets[1]["ifInState"], "submission-state-moved");
+    assert!(sets[2]["create"].is_object());
+}
+
+/// The replacement is only refused for a rival this read can see: the
+/// cancel's error record carries the committed cancel and an unapplied
+/// replacement, and nothing is submitted over the rival.
+fn assert_rival_refusal(error: &AccountError) {
+    assert_eq!(
+        error.kind(),
+        &bifrost_types::AccountErrorKind::Request(
+            bifrost_types::RequestErrorKind::PreconditionFailed
+        )
+    );
+    assert!(error.recovery().is_terminal());
+    let record = error.partial_commit().expect("the cancel committed");
+    assert_eq!(record.primary().effect, Some(StepEffect::Submitted));
+    assert_eq!(record.primary().application, Application::NotApplied);
+    assert_eq!(record.steps()[0].effect(), Some(StepEffect::Cancelled));
+}
+
+/// A send of the same Email that lands once the old submission is canceled
+/// (a `draft_send` whose `$draft` survived) holds the message: the
+/// replacement would send it a second time, so it is not created.
+#[tokio::test]
+async fn a_reschedule_does_not_replace_over_a_send_that_landed_after_its_cancel() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.submission_query_ids = vec!["rival-submission"];
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("the Email is already submitted");
+    assert_rival_refusal(&error);
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 1, "the cancel only");
+    assert!(sets[0]["update"].is_object());
+}
+
+/// A rival landing between the replacement's query and its create moves the
+/// state; the mismatch re-runs the query, which finds it.
+#[tokio::test]
+async fn a_rival_send_racing_the_replacement_create_is_found_on_the_retry() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.create_mismatches = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    transport.mismatch_is_rival_send = true;
+    let error = reschedule_against(&transport)
+        .await
+        .expect_err("the rival holds the Email");
+    assert_rival_refusal(&error);
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 2, "cancel, mismatched create");
+    assert_eq!(transport.calls("EmailSubmission/query").len(), 2);
+}
+
+/// Unrelated submission traffic after the cancel moves the state too: the
+/// fresh read and query find no rival, and the replacement goes through
+/// under the fresh state.
+#[tokio::test]
+async fn a_reschedule_replacement_retries_after_unrelated_churn() {
+    let transport = SendTransport::new(false, false, false, false);
+    transport
+        .create_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        reschedule_against(&transport)
+            .await
+            .expect("the schedule moves"),
+        bifrost_types::ScheduledSendHandle(pq("new-submission"))
+    );
+    let sets = transport.calls("EmailSubmission/set");
+    assert_eq!(sets.len(), 3, "cancel, mismatched create, create");
+    assert_eq!(sets[1]["ifInState"], "submission-state-after");
+    assert_eq!(sets[2]["ifInState"], "submission-state");
     assert!(sets[2]["create"].is_object());
 }
 

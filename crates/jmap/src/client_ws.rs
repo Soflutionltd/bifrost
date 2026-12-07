@@ -76,7 +76,7 @@ pub(crate) struct WebSocketResponse {
     method_responses: Box<serde_json::value::RawValue>,
 
     #[serde(rename = "createdIds")]
-    created_ids: Option<HashMap<String, String>>,
+    created_ids: Option<Box<serde_json::value::RawValue>>,
 
     #[serde(rename = "sessionState")]
     session_state: SessionStateToken,
@@ -830,7 +830,9 @@ where
                                 // `serde_json::Value` envelope.
                                 let outcome = Response::from_frame_parts(
                                     &response.method_responses,
-                                    response.created_ids,
+                                    response
+                                        .created_ids
+                                        .map(crate::core::response::CreatedIds::new),
                                     response.session_state,
                                 )
                                 .map_err(crate::Error::EnvelopeDecode);
@@ -1279,8 +1281,8 @@ mod tests {
         };
         assert_eq!(response.session_state(), "s-1");
         assert_eq!(
-            response.created_ids().and_then(|ids| ids.get("k")),
-            Some(&"v".to_string())
+            response.created_id("k"),
+            crate::core::response::CreatedId::Named("v".to_string())
         );
     }
 

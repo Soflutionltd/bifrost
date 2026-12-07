@@ -505,42 +505,100 @@ fn take_unattributed_implicit(
     }
 }
 
-/// The Email an acknowledged submission submitted. The Email create's own
-/// answer wins; when it named no usable id or proved nothing, the
-/// submission's echoed `emailId` (same account, native) identifies it. A
-/// refused create beside a submission naming an Email, or two ids that
-/// disagree, is a contradiction and identifies nothing: a consumer must not
-/// be handed an Email target nobody can vouch for.
+/// What the Email create's (or import's) own answer proved.
+enum CreateEvidence {
+    /// Created, under this id.
+    Named(EmailId),
+    /// A correlated `created` row with no usable id: the Email exists, its id
+    /// is unknown.
+    Unnamed,
+    /// Proven not created (`notCreated`, or a method-level refusal).
+    Refused(AccountError),
+    /// Nothing readable either way.
+    Unknown,
+}
+
+impl CreateEvidence {
+    /// Read the create's answer: `Ok` is the method's answer (its per-item
+    /// result for the creation id), `Err` the whole method's failure.
+    fn read(
+        answer: Result<Result<Email, crate::Error>, crate::Error>,
+        op: AccountOperation,
+    ) -> Self {
+        match answer {
+            Ok(Ok(email)) => match require_created_email_id(&email, op) {
+                Ok(id) => Self::Named(id),
+                Err(_) => Self::Unnamed,
+            },
+            Ok(Err(error)) if proves_not_created(&error) => Self::Refused(answer_error(op)(error)),
+            Err(error) if proves_not_created(&error) => Self::Refused(to_acct_err(op)(error)),
+            Ok(Err(_)) | Err(_) => Self::Unknown,
+        }
+    }
+}
+
+/// The Email an acknowledged submission submitted, from three sources: the
+/// create's own answer, the response's `createdIds` entry for the create's
+/// creation id (RFC 8620 s3.4; the send asks for the map), and the
+/// submission's echoed `emailId` (same account, native). Every source that
+/// names an id must name the same one. A refused create beside any source
+/// naming an Email, a malformed `createdIds` entry, or two ids that disagree,
+/// is a contradiction and identifies nothing: a consumer must not be handed
+/// an Email target nobody can vouch for. `created` on a contradiction is
+/// whether the create's own answer proved an Email exists.
 ///
-/// A create the server did not refuse, answered with no usable id (or not
-/// readably), beside a submission that echoes none, is `Unidentified`: the
-/// acknowledged submission referenced the create by its creation id, which
-/// resolves only once the Email exists, so the Email was created and the
-/// message went out; only its id is unknown.
+/// A create the server did not refuse, with no source naming an id, is
+/// `Unidentified`: the acknowledged submission referenced the create by its
+/// creation id, which resolves only once the Email exists, so the Email was
+/// created and the message went out; only its id is unknown.
 fn submitted_email_id(
-    created: Result<EmailId, AccountError>,
-    create_refused: bool,
+    created: CreateEvidence,
+    listed: crate::core::response::CreatedId,
     submission: &crate::email_submission::EmailSubmission,
     op: AccountOperation,
 ) -> SubmittedEmail {
-    let echo = submission.email_id().filter(|id| !id.as_str().is_empty());
-    match (created, echo) {
-        (Ok(id), Some(echo)) if id.as_str() != echo.as_str() => SubmittedEmail::Contradicted {
-            error: crate::sync::error::submitted_email_contradicted(op),
-            created: true,
-        },
-        (Ok(id), _) => SubmittedEmail::Identified(id),
-        (Err(_), Some(_)) if create_refused => SubmittedEmail::Contradicted {
-            error: crate::sync::error::submitted_email_contradicted(op),
-            created: false,
-        },
-        (Err(_), Some(echo)) => SubmittedEmail::Identified(EmailId::new(echo.as_str())),
-        (Err(error), None) if create_refused => SubmittedEmail::Contradicted {
-            error,
-            created: false,
-        },
-        (Err(_), None) => SubmittedEmail::Unidentified,
+    use crate::core::response::CreatedId;
+    let contradicted = |created| SubmittedEmail::Contradicted {
+        error: crate::sync::error::submitted_email_contradicted(op),
+        created,
+    };
+    let echo = submission
+        .email_id()
+        .filter(|id| !id.as_str().is_empty())
+        .map(|id| EmailId::new(id.as_str()));
+    let listed = match listed {
+        CreatedId::Absent => None,
+        CreatedId::Named(id) => Some(EmailId::new(id)),
+        CreatedId::Malformed => {
+            return contradicted(matches!(
+                created,
+                CreateEvidence::Named(_) | CreateEvidence::Unnamed
+            ));
+        }
+    };
+    let (answered, proved) = match created {
+        CreateEvidence::Refused(error) => {
+            return if listed.is_some() || echo.is_some() {
+                contradicted(false)
+            } else {
+                SubmittedEmail::Contradicted {
+                    error,
+                    created: false,
+                }
+            };
+        }
+        CreateEvidence::Named(id) => (Some(id), true),
+        CreateEvidence::Unnamed => (None, true),
+        CreateEvidence::Unknown => (None, false),
+    };
+    let mut named = [answered, listed, echo].into_iter().flatten();
+    let Some(first) = named.next() else {
+        return SubmittedEmail::Unidentified;
+    };
+    if named.any(|other| other.as_str() != first.as_str()) {
+        return contradicted(proved);
     }
+    SubmittedEmail::Identified(first)
 }
 
 /// Which Email an acknowledged submission submitted.
@@ -953,6 +1011,10 @@ pub(crate) fn send_message(
         // Each Email response is observed from its own oldState, so a
         // concurrent edit cannot be blessed by an unrelated send.
         let mut batch = mail.build();
+        // An empty `createdIds` asks the server to return the map (RFC 8620
+        // s3.3): a third source for the created Email's id when its create
+        // answer names none (`submitted_email_id`).
+        batch.created_ids = Some(std::collections::HashMap::new());
         let email_handle = batch
             .call(email_set)
             .map_err(to_acct_err(AccountOperation::Send))?;
@@ -1006,25 +1068,13 @@ pub(crate) fn send_message(
             }
         };
 
-        let (email_result, create_refused) = match email_result {
-            Ok((mut result, _)) => match result.created(&email_create_id) {
-                Ok(email) => (
-                    require_created_email_id(&email, AccountOperation::Send),
-                    false,
-                ),
-                Err(error) => {
-                    let refused = proves_not_created(&error);
-                    (Err(answer_error(AccountOperation::Send)(error)), refused)
-                }
-            },
-            Err(error) => {
-                let refused = proves_not_created(&error);
-                (Err(to_acct_err(AccountOperation::Send)(error)), refused)
-            }
-        };
+        let created = CreateEvidence::read(
+            email_result.map(|(mut result, _)| result.created(&email_create_id)),
+            AccountOperation::Send,
+        );
         let email_result = submitted_email_id(
-            email_result,
-            create_refused,
+            created,
+            response.created_id(&email_create_id),
             &submission,
             AccountOperation::Send,
         );
@@ -1246,6 +1296,8 @@ pub(crate) fn send_raw_message(
         };
 
         let mut batch = mail.build();
+        // Asks for `createdIds`, as `send_message` does.
+        batch.created_ids = Some(std::collections::HashMap::new());
         let import_handle = batch
             .call(import_req)
             .map_err(to_acct_err(AccountOperation::Send))?;
@@ -1295,25 +1347,13 @@ pub(crate) fn send_raw_message(
                 ));
             }
         };
-        let (email_result, import_refused) = match email_result {
-            Ok((mut result, _)) => match result.created(&import_create_id) {
-                Ok(email) => (
-                    require_created_email_id(&email, AccountOperation::Send),
-                    false,
-                ),
-                Err(error) => {
-                    let refused = proves_not_created(&error);
-                    (Err(answer_error(AccountOperation::Send)(error)), refused)
-                }
-            },
-            Err(error) => {
-                let refused = proves_not_created(&error);
-                (Err(to_acct_err(AccountOperation::Send)(error)), refused)
-            }
-        };
+        let created = CreateEvidence::read(
+            email_result.map(|(mut result, _)| result.created(&import_create_id)),
+            AccountOperation::Send,
+        );
         let email_result = submitted_email_id(
-            email_result,
-            import_refused,
+            created,
+            response.created_id(&import_create_id),
             &submission,
             AccountOperation::Send,
         );
@@ -1452,8 +1492,10 @@ pub(crate) fn draft_send(
         // moves the state; a bounded number of attempts absorbs it, then the
         // mismatch surfaces as the refusal it is. Limits: a server that
         // discards a submission once accepted (RFC 8621 lets a plain relay
-        // do so) leaves nothing for a later read to find, and a reschedule
-        // between its cancel and its unguarded replacement is not seen.
+        // do so) leaves nothing for a later read to find. A reschedule of
+        // the same Email, between its cancel and its replacement, is seen by
+        // either side: the replacement is guarded the same way and queries
+        // for this send first (`reschedule_send`).
         let mut attempts_left = DRAFT_SEND_ATTEMPTS;
         let (submission, mut response, submission_handle, prior_state) = loop {
             attempts_left -= 1;
@@ -1832,7 +1874,7 @@ pub(crate) fn reschedule_send(
         // sees `canceled` and refuses. Unrelated submission traffic also
         // moves the state; a bounded number of fresh reads absorbs that.
         let mut attempts_left = RESCHEDULE_CANCEL_ATTEMPTS;
-        let (identity_id, email_id, mail_from, rcpt_to) = loop {
+        let (identity_id, email_id, mail_from, rcpt_to, canceled_state) = loop {
             attempts_left -= 1;
             let preflight = reschedule_preflight(
                 &submission_account,
@@ -1877,23 +1919,16 @@ pub(crate) fn reschedule_send(
                 preflight.email_id,
                 preflight.mail_from,
                 preflight.rcpt_to,
+                cancel_response.new_state().cloned(),
             );
         };
 
-        let mut set = EmailSubmissionSet::new();
-        {
-            let submit = set.create_with_id(SUBMISSION_CREATE_ID);
-            submit.identity_id(identity_id);
-            submit.email_id(email_id);
-            submit.envelope(mail_from, rcpt_to);
-        }
         // The replacement create's application follows `reschedule_leg_error`
         // alone (a `notCreated` refusal or a proven HTTP refusal such as a
         // 429 or 501 is `NotApplied`, a gateway 5xx `Uncertain`); a second
         // status-only classifier here would re-raise the proven refusals it
         // lowered. The confirmed cancel is a committed `Cancelled` step.
-        let replacement_error = |error: crate::Error| {
-            let (error, application) = reschedule_leg_error(error);
+        let unreplaced = |error: AccountError, application: Application| {
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),
@@ -1907,13 +1942,85 @@ pub(crate) fn reschedule_send(
             );
             finish_partial(error, record)
         };
-        let mut set_response = submission_account
-            .call(set)
-            .await
-            .map_err(replacement_error)?;
-        let new_submission = set_response
-            .created(SUBMISSION_CREATE_ID)
-            .map_err(replacement_error)?;
+        let replacement_error = |error: crate::Error| {
+            let (error, application) = reschedule_leg_error(error);
+            unreplaced(error, application)
+        };
+        // A read between the cancel and the replacement wrote nothing more:
+        // the cancel stands committed and no replacement was sent.
+        let lookup_error = |error: crate::Error| {
+            unreplaced(
+                to_acct_err(AccountOperation::RescheduleSend)(error),
+                Application::NotApplied,
+            )
+        };
+        // Once the old submission is canceled, nothing on the server stops
+        // another door from submitting the same Email: a `draft_send` of it
+        // (its `$draft` survived a failed Sent move) passes its eligibility
+        // query, which skips canceled submissions. Replacing unguarded would
+        // then send the message twice. So every replacement is preceded by
+        // that same query (is the Email pending or final in another
+        // submission?) and created under `ifInState` with an EmailSubmission
+        // state read no later than the query: the cancel's own `newState`
+        // first, a fresh read after a `stateMismatch`. A rival found is
+        // reported, never replaced over; a rival landing after the query
+        // moves the state and its mismatch re-runs the query. Unrelated
+        // submission traffic also moves the state, and a bounded number of
+        // attempts absorbs it; exhausting them surfaces the mismatch with
+        // the canceled schedule recorded and no replacement created (the
+        // write behind the last mismatch may itself be a rival send, so the
+        // error claims nothing about what is queued). An unguarded fallback
+        // was rejected: an Outlook user told the reschedule failed can look
+        // and reschedule again, while a duplicate sent to customers cannot
+        // be taken back. Limit: duplicates are prevented while the rival's
+        // submission stays observable; a server that discards a submission
+        // once relayed (RFC 8621 lets a plain relay do so) can hide a rival
+        // immediate send from the query, the same limit `draft_send` has.
+        let mut guard = canceled_state;
+        let mut attempts_left = RESCHEDULE_REPLACE_ATTEMPTS;
+        let new_submission = loop {
+            attempts_left -= 1;
+            let state = match guard.take() {
+                Some(state) => state,
+                None => submission_account
+                    .call(
+                        crate::email_submission::EmailSubmissionGet::new()
+                            .ids(Vec::<crate::email_submission::EmailSubmissionId>::new()),
+                    )
+                    .await
+                    .map_err(lookup_error)?
+                    .state()
+                    .clone(),
+            };
+            if super::draft_update::email_submitted(&submission_account, &email_id)
+                .await
+                .map_err(lookup_error)?
+            {
+                return Err(unreplaced(
+                    crate::sync::error::reschedule_rival_submitted(submission_scope.clone()),
+                    Application::NotApplied,
+                ));
+            }
+            let mut set = EmailSubmissionSet::new().if_in_state(state);
+            {
+                let submit = set.create_with_id(SUBMISSION_CREATE_ID);
+                submit.identity_id(identity_id.clone());
+                submit.email_id(email_id.clone());
+                submit.envelope(mail_from.clone(), rcpt_to.clone());
+            }
+            let mut set_response = match submission_account.call(set).await {
+                Ok(response) => response,
+                Err(error)
+                    if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(replacement_error(error)),
+            };
+            break set_response
+                .created(SUBMISSION_CREATE_ID)
+                .map_err(replacement_error)?;
+        };
         let new_id =
             require_created_submission_id(&new_submission, AccountOperation::RescheduleSend)
                 .map_err(|error| {
@@ -1944,6 +2051,10 @@ const DRAFT_SEND_ATTEMPTS: u32 = 3;
 /// Guarded cancel attempts a reschedule makes before surfacing a
 /// `stateMismatch` as a concurrency conflict.
 const RESCHEDULE_CANCEL_ATTEMPTS: u32 = 3;
+
+/// Guarded replacement creates a reschedule makes after its cancel before
+/// surfacing a `stateMismatch`.
+const RESCHEDULE_REPLACE_ATTEMPTS: u32 = 3;
 
 /// What one reschedule attempt read before it may cancel.
 struct ReschedulePreflight {

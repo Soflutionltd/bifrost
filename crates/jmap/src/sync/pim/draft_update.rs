@@ -215,21 +215,7 @@ pub(super) async fn check_editable(
     let Some(submission) = submission else {
         return Ok(());
     };
-    use crate::email_submission::{UndoStatus, query::Filter};
-    let pending = submission
-        .call(
-            crate::email_submission::EmailSubmissionQuery::new()
-                // Pending is a scheduled send; final means the message already
-                // went out. Canceled returns the draft to editing.
-                .filter(crate::core::query::Filter::and([
-                    crate::core::query::Filter::from(Filter::email_ids([id.clone()])),
-                    crate::core::query::Filter::or([
-                        Filter::undo_status(UndoStatus::Pending),
-                        Filter::undo_status(UndoStatus::Final),
-                    ]),
-                ]))
-                .limit(1),
-        )
+    let submitted = email_submitted(submission, id)
         .await
         // A read before any write: retrying it cannot send or save anything,
         // whatever the door's own operation says.
@@ -240,7 +226,7 @@ pub(super) async fn check_editable(
                 .try_build()
                 .expect("valid draft eligibility read error")
         })?;
-    if pending.ids().is_empty() {
+    if !submitted {
         Ok(())
     } else {
         Err(refused(
@@ -248,6 +234,32 @@ pub(super) async fn check_editable(
             "the draft is scheduled to send or was already sent; a scheduled send is cancelled or rescheduled instead",
         ))
     }
+}
+
+/// Whether any EmailSubmission names `id` as pending (a scheduled send) or
+/// final (the message already went out). Canceled ones do not count: a
+/// canceled submission returns its Email to editing. Shared by the draft
+/// eligibility check and the reschedule replacement, which both must not
+/// submit an Email another submission already holds.
+pub(super) async fn email_submitted(
+    submission: &SubmissionAccount,
+    id: &EmailId,
+) -> Result<bool, crate::Error> {
+    use crate::email_submission::{UndoStatus, query::Filter};
+    let found = submission
+        .call(
+            crate::email_submission::EmailSubmissionQuery::new()
+                .filter(crate::core::query::Filter::and([
+                    crate::core::query::Filter::from(Filter::email_ids([id.clone()])),
+                    crate::core::query::Filter::or([
+                        Filter::undo_status(UndoStatus::Pending),
+                        Filter::undo_status(UndoStatus::Final),
+                    ]),
+                ]))
+                .limit(1),
+        )
+        .await?;
+    Ok(!found.ids().is_empty())
 }
 
 /// One fresh Message-ID per call, kept across re-reads, under the domain of

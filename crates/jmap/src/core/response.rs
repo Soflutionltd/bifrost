@@ -16,7 +16,88 @@ pub(crate) struct Response {
     /// moves every answer under it here at once and judges the group.
     groups: HashMap<String, CallGroup>,
     session_state: SessionStateToken,
-    created_ids: Option<HashMap<String, String>>,
+    created_ids: Option<CreatedIds>,
+}
+
+/// The response's RFC 8620 s3.4 `createdIds`, kept as the raw JSON the
+/// server sent. A request that asks for the map (a send, to recover an Email
+/// id its create answer left unnamed) must not have a malformed map fail the
+/// whole envelope: the batch may carry an acknowledged submission, and a
+/// decode failure would turn a message that went out into an uncertain send.
+/// The one entry a caller consumes is judged on its own
+/// ([`CreatedIds::entry`]).
+#[derive(Debug)]
+pub(crate) struct CreatedIds(Box<serde_json::value::RawValue>);
+
+/// What `createdIds` says about one creation id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreatedId {
+    /// Not named, or the map was not sent.
+    Absent,
+    /// Named once (or repeated with the same value) as a valid native id.
+    Named(String),
+    /// The map is not an object, or the entry is not a string, is not a
+    /// valid native id, or is repeated with different values. JSON parsers
+    /// collapse a repeated key last-wins; for a fallback identity source that
+    /// would turn contradictory evidence into a concrete target.
+    Malformed,
+}
+
+impl CreatedIds {
+    pub(crate) fn new(raw: Box<serde_json::value::RawValue>) -> Self {
+        Self(raw)
+    }
+
+    /// The entry for `creation_id`.
+    pub(crate) fn entry(&self, creation_id: &str) -> CreatedId {
+        struct Seek<'a>(&'a str);
+        impl<'de> serde::de::DeserializeSeed<'de> for Seek<'_> {
+            type Value = CreatedId;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<CreatedId, D::Error> {
+                deserializer.deserialize_any(self)
+            }
+        }
+        impl<'de> serde::de::Visitor<'de> for Seek<'_> {
+            type Value = CreatedId;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a createdIds object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<CreatedId, A::Error> {
+                let mut found = CreatedId::Absent;
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if key != self.0 {
+                        continue;
+                    }
+                    let entry = match value {
+                        serde_json::Value::String(id)
+                            if super::id::validate_native(&id).is_ok() =>
+                        {
+                            CreatedId::Named(id)
+                        }
+                        _ => CreatedId::Malformed,
+                    };
+                    found = match (found, entry) {
+                        (CreatedId::Absent, entry) => entry,
+                        (CreatedId::Named(seen), CreatedId::Named(id)) if seen == id => {
+                            CreatedId::Named(seen)
+                        }
+                        _ => CreatedId::Malformed,
+                    };
+                }
+                Ok(found)
+            }
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(self.0.get());
+        serde::de::DeserializeSeed::deserialize(Seek(creation_id), &mut deserializer)
+            .unwrap_or(CreatedId::Malformed)
+    }
 }
 
 type Answer = (String, RawCallResult);
@@ -308,8 +389,11 @@ impl Response {
         &self.session_state
     }
 
-    pub(crate) fn created_ids(&self) -> Option<&HashMap<String, String>> {
-        self.created_ids.as_ref()
+    /// What `createdIds` says about `creation_id`.
+    pub(crate) fn created_id(&self, creation_id: &str) -> CreatedId {
+        self.created_ids
+            .as_ref()
+            .map_or(CreatedId::Absent, |ids| ids.entry(creation_id))
     }
 
     /// Build a `Response` from the already-split parts of an RFC 8887
@@ -327,7 +411,7 @@ impl Response {
     /// rebuild followed by a second deserialization of it.
     pub(crate) fn from_frame_parts(
         method_responses: &serde_json::value::RawValue,
-        created_ids: Option<HashMap<String, String>>,
+        created_ids: Option<CreatedIds>,
         session_state: SessionStateToken,
     ) -> Result<Self, serde_json::Error> {
         let calls: Vec<(String, Box<serde_json::value::RawValue>, String)> =
@@ -432,7 +516,7 @@ impl<'de> Deserialize<'de> for Response {
             #[serde(rename = "methodResponses")]
             method_responses: Vec<(String, Box<serde_json::value::RawValue>, String)>,
             #[serde(rename = "createdIds")]
-            created_ids: Option<HashMap<String, String>>,
+            created_ids: Option<Box<serde_json::value::RawValue>>,
             #[serde(rename = "sessionState")]
             session_state: SessionStateToken,
         }
@@ -444,7 +528,7 @@ impl<'de> Deserialize<'de> for Response {
             raw,
             groups: HashMap::new(),
             session_state: envelope.session_state,
-            created_ids: envelope.created_ids,
+            created_ids: envelope.created_ids.map(CreatedIds::new),
         })
     }
 }

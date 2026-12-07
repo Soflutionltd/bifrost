@@ -2318,18 +2318,22 @@ fn instant_wall(
     }
 }
 
-/// Whether writing `start` moves its wall clock off the one the caller
-/// spelled: an explicit instant written in a zone whose offset differs from
-/// the value's own.
+/// Whether writing `start` moves it off the clock the caller's keys are on:
+/// a zoneless explicit instant whose own offset is not UTC, written in
+/// `Etc/UTC` (`wire_time_zone`). A start that names a zone is on that zone's
+/// clock however its instant is spelled: the zone is the clock its supplied
+/// keys are read on (`SeriesClock::of_start`) and the clock it is written in,
+/// so `10:00+01:00` annotated `Etc/UTC` is the same write as `09:00+00:00`
+/// annotated `Etc/UTC`, and the spelled offset proves nothing about which
+/// clock the caller means kept keys on.
 fn start_clock_moves(start: &EventTime) -> bool {
+    if start.timezone().is_some_and(|name| !name.is_empty()) {
+        return false;
+    }
     let Some(instant) = start.instant() else {
         return false;
     };
-    let written = match start.timezone() {
-        None => Some(Offset::UTC.to_datetime(instant)),
-        Some(name) => known_zone(Some(name)).map(|zone| zone.to_datetime(instant)),
-    };
-    written.is_some_and(|written| Some(written) != start.local_datetime())
+    Some(Offset::UTC.to_datetime(instant)) != start.local_datetime()
 }
 
 /// Refuse a write whose `start` is moved onto another wall clock while the

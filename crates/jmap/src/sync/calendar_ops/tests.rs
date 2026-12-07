@@ -1114,6 +1114,36 @@ fn a_moved_start_clock_over_stored_recurrence_keys_is_refused() {
     refuse_rekeyed_overrides(Some(&moved), None, Some(&in_utc), op).expect("same stored clock");
 }
 
+/// A start that names the series zone keeps the series clock however its
+/// instant is spelled: `10:00+01:00` annotated `Etc/UTC` is the write
+/// `09:00+00:00` annotated `Etc/UTC` makes, so kept keys and a kept `until`
+/// stay on the clock they were stored on and the write passes either way.
+#[test]
+fn a_named_zone_start_spelled_in_another_offset_keeps_its_clock() {
+    let op = AccountOperation::EventUpdate;
+    let stored: JmapCalendarEvent = serde_json::from_value(json!({
+        "id": "e1",
+        "start": "2026-06-01T08:00:00",
+        "timeZone": "Etc/UTC",
+        "recurrenceRules": [{
+            "@type": "RecurrenceRule",
+            "frequency": "daily",
+            "until": "2026-07-01T08:00:00"
+        }],
+        "excludedDates": { "2026-06-03T08:00:00": true }
+    }))
+    .expect("stored event");
+    for spelled in ["2026-06-01T10:00:00+01:00", "2026-06-01T09:00:00+00:00"] {
+        let start = EventTime::from_observed(spelled.to_string(), Some("Etc/UTC".to_string()));
+        refuse_rekeyed_overrides(Some(&start), None, Some(&stored), op)
+            .unwrap_or_else(|error| panic!("{spelled} keeps the series clock: {error}"));
+    }
+    // The same instant with no zone is written in UTC from a +01:00 clock,
+    // which leaves the caller's meaning for the kept keys unstated.
+    let zoneless = time("2026-06-01T10:00:00+01:00");
+    assert!(refuse_rekeyed_overrides(Some(&zoneless), None, Some(&stored), op).is_err());
+}
+
 /// A zoneless offset start is written in `Etc/UTC`, and its rule's BY parts
 /// cannot be rekeyed with it: a rule that would expand on the wrong wall
 /// clock is refused, supplied or kept; one proven alike passes.
