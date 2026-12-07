@@ -981,6 +981,9 @@ pub(super) async fn persist_ack_with_gap(
         .await
         .map_err(AckFailure::Store)?;
         candidate.settle_purge(&req.scope, lane);
+        if lane == PurgeLane::Change && !ledger.restart_intents.contains(&req.scope) {
+            candidate.discharge_restart_intent(&req.scope);
+        }
         if let Some(op) = retirement {
             candidate.settle_retirement(&req.scope, lane, op);
         }

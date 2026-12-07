@@ -995,6 +995,8 @@ pub struct DebtLedger {
     pub(crate) topology_listed: Vec<CursorScope>,
     /// Scopes exposed to live delivery in an attachment that has not closed cleanly.
     pub(crate) live_exposure: Vec<CursorScope>,
+    /// Directive restarts declined before a change retirement could run.
+    pub(crate) restart_intents: Vec<CursorScope>,
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -1341,6 +1343,7 @@ impl DebtLedger {
             staged_rebaselines: Vec::new(),
             topology_listed: Vec::new(),
             live_exposure: Vec::new(),
+            restart_intents: Vec::new(),
         }
     }
 
@@ -1429,8 +1432,27 @@ impl DebtLedger {
         self.retirements_owed[lane.index()].retain(|(owed, op)| owed != scope || *op > applied);
     }
 
+    pub(crate) fn record_restart_intent(&mut self, scope: &CursorScope) {
+        if !self.restart_intents.contains(scope) {
+            self.restart_intents.push(scope.clone());
+        }
+    }
+
+    pub(crate) fn discharge_restart_intent(&mut self, scope: &CursorScope) {
+        self.restart_intents.retain(|owed| owed != scope);
+    }
+
     pub(crate) fn settle_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
         self.purge_table_mut(lane).retain(|owed| owed != scope);
+    }
+
+    /// Release obligations after a committed lane purge. Releasing a
+    /// provisional birth mark without deleting its row uses `settle_purge`.
+    pub(crate) fn settle_deleted_row(&mut self, scope: &CursorScope, lane: PurgeLane) {
+        self.settle_purge(scope, lane);
+        if lane == PurgeLane::Change {
+            self.discharge_restart_intent(scope);
+        }
     }
 
     /// What an account schema clear does to this ledger, applied to the ledger
@@ -1461,6 +1483,7 @@ impl DebtLedger {
         }
         self.backfill_purges_owed.clear();
         self.change_purges_owed.clear();
+        self.restart_intents.clear();
     }
 
     /// The per-lineage budgets, in their durable order. Crate-private for the
@@ -1584,6 +1607,7 @@ impl DebtLedger {
             && self.staged_rebaselines.is_empty()
             && self.topology_listed.is_empty()
             && self.live_exposure.is_empty()
+            && self.restart_intents.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {

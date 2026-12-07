@@ -41,6 +41,9 @@
 //! attachment epoch and a u64 sequence. Earlier versions owe no retirement
 //! ops.
 //!
+//! Version 32 adds the counted directive restart intent table after live
+//! exposure. Each row is a length-prefixed scope.
+//!
 //! Version 15 may append a `u32` reason count and `(record kind u8, key bytes,
 //! reason tag u8)` rows. This table is omitted when every reason is unknown.
 //! The payload must be consumed exactly; trailing bytes are refused.
@@ -159,7 +162,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // Version 29 adds the namespace-bound topology listing history.
 // Version 30 adds a counted table of scopes armed for live exposure.
 // Version 31 adds the InventorySighting rebaseline reason tag (7).
-pub const LEDGER_ENVELOPE_VERSION: u32 = 31;
+// Version 32 adds the counted directive restart intent table before optional reasons.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 32;
+const RESTART_INTENT_VERSION: u32 = 32;
 const INVENTORY_SIGHTING_VERSION: u32 = 31;
 const LIVE_EXPOSURE_VERSION: u32 = 30;
 const TOPOLOGY_LISTED_VERSION: u32 = 29;
@@ -361,6 +366,12 @@ fn encode_ledger_layout(
         }
         write_count(&mut out, ledger.live_exposure.len(), "live exposure");
         for scope in &ledger.live_exposure {
+            write_bytes(&mut out, &encode_scope(scope));
+        }
+    }
+    if !single_domain {
+        write_count(&mut out, ledger.restart_intents.len(), "restart intents");
+        for scope in &ledger.restart_intents {
             write_bytes(&mut out, &encode_scope(scope));
         }
     }
@@ -758,6 +769,19 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
+    let mut restart_intents = Vec::new();
+    if version >= RESTART_INTENT_VERSION {
+        let count = reader.u32()?;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..count {
+            let scope = decode_scope(&reader.bytes()?)?;
+            if !seen.insert(scope.clone()) {
+                return Err(duplicate("restart intent"));
+            }
+            restart_intents.push(scope);
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -843,6 +867,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
     ledger.staged_rebaselines = staged;
     ledger.topology_listed = topology_listed;
     ledger.live_exposure = live_exposure;
+    ledger.restart_intents = restart_intents;
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1416,11 +1441,34 @@ mod tests {
     }
 
     #[test]
+    fn restart_intents_round_trip_and_v31_starts_without_them() {
+        // Empty v31 header and eleven zero payload counts.
+        let mut v31 = [0; 64];
+        v31[0] = 0xB6;
+        v31[4] = 31;
+        let mut ledger = decode_ledger(&v31).expect("outgoing v31 layout");
+        assert!(ledger.restart_intents.is_empty());
+
+        ledger.record_restart_intent(&CursorScope::Account);
+        ledger.record_restart_intent(&CursorScope::Account);
+        assert!(!ledger.is_empty());
+        let bytes = encode_ledger(&ledger);
+        let mut restored = decode_ledger(&bytes).expect("v32 intent");
+        assert_eq!(restored.restart_intents, [CursorScope::Account]);
+        assert!(restored.purges_owed(crate::PurgeLane::Change).is_empty());
+        restored.forget_cleared_rows();
+        assert!(restored.is_empty());
+
+        ledger.restart_intents.push(CursorScope::Account);
+        assert!(decode_ledger(&encode_ledger(&ledger)).is_err());
+    }
+
+    #[test]
     fn live_exposure_round_trips_and_v29_starts_unarmed() {
         let mut ledger = DebtLedger::new();
         let mut v29 = encode_ledger(&ledger);
         v29[4..8].copy_from_slice(&29u32.to_le_bytes());
-        v29.truncate(v29.len() - 4);
+        v29.truncate(v29.len() - 8);
         assert!(decode_ledger(&v29).unwrap().live_exposure.is_empty());
 
         ledger.live_exposure.push(CursorScope::Account);
@@ -1439,8 +1487,8 @@ mod tests {
         let mut ledger = DebtLedger::new();
         let mut v24 = encode_ledger(&ledger);
         v24[4..8].copy_from_slice(&24u32.to_le_bytes());
-        // The demand, repaired-children, staged undo, listing and exposure counts.
-        v24.truncate(v24.len() - 20);
+        // Demand, repaired children, staged undo, listing, exposure and restart counts.
+        v24.truncate(v24.len() - 24);
         assert!(decode_ledger(&v24).unwrap().rebaseline_demands().is_empty());
 
         ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);

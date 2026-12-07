@@ -472,7 +472,7 @@ impl Writer {
         }
         let mut settled = ledger.stage();
         for scope in &deleted {
-            settled.settle_purge(scope, PurgeLane::Change);
+            settled.settle_deleted_row(scope, PurgeLane::Change);
         }
         match persist_ledger_only(&account_id, &store, &settled).await {
             Ok(()) => settled.commit(ledger),

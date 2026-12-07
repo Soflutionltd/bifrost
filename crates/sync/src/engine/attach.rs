@@ -573,6 +573,28 @@ impl SyncEngine {
         }
         let barred = writer.prepare_topology(None, &evidence).await?;
         delivery.restore_topology_bars(barred);
+        // A paused directive left the row intact. Once attached and running,
+        // retire it before any resume or saved receipt can use that position.
+        // Replay even if discovery omitted the scope: it can return later
+        // in this session, and the provider already rejected its position.
+        let ledger = writer.get_ledger().await?;
+        for scope in &ledger.restart_intents {
+            if ledger
+                .owed_retirement(scope, crate::PurgeLane::Change)
+                .is_some()
+                || ledger.purge_owed(scope, crate::PurgeLane::Change)
+            {
+                // The existing cut discharges the intent on confirmation.
+                continue;
+            }
+            if let Some(op) = control.reserve_classified_restart(scope, || {}) {
+                control.start_retirement(
+                    op,
+                    std::slice::from_ref(scope),
+                    &[crate::PurgeLane::Change],
+                );
+            }
+        }
         let scopes: Vec<_> = discovered
             .iter()
             .filter(|scope| !delivery.publication_barred(scope))

@@ -160,7 +160,7 @@ impl Writer {
         let mut staged = ledger.stage();
         staged.settle_purge(&scope, PurgeLane::Backfill);
         if delete_change_cursor {
-            staged.settle_purge(&scope, PurgeLane::Change);
+            staged.settle_deleted_row(&scope, PurgeLane::Change);
         }
         let written = store
             .begin_scope_lineage(

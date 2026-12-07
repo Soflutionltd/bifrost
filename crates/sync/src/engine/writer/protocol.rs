@@ -387,6 +387,11 @@ pub(crate) enum WriterRequest {
     ReevaluateRebaseline {
         done: oneshot::Sender<Result<(), Error>>,
     },
+    RecordRestartIntent {
+        scope: CursorScope,
+        fence: crate::cursor::ScopeFence,
+        done: oneshot::Sender<Result<(), Error>>,
+    },
     /// Read the authoritative ledger, including debt retained after a failed write.
     GetLedger {
         done: oneshot::Sender<Result<crate::cursor::DebtLedger, Error>>,
@@ -706,6 +711,10 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("ArmLiveExposure")
                 .field("scope", scope)
                 .finish(),
+            Self::RecordRestartIntent { scope, .. } => f
+                .debug_struct("RecordRestartIntent")
+                .field("scope", scope)
+                .finish(),
             Self::GetLedger { .. } => f.debug_struct("GetLedger").finish(),
             Self::GetBackfill { scope, .. } => {
                 f.debug_struct("GetBackfill").field("scope", scope).finish()
@@ -892,7 +901,8 @@ impl WriterRequest {
             | WriterRequest::OperatorDecision { done, .. } => {
                 let _ = done.send(Err(error));
             }
-            WriterRequest::ArmLiveExposure { done, .. } => {
+            WriterRequest::ArmLiveExposure { done, .. }
+            | WriterRequest::RecordRestartIntent { done, .. } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::ScopeBarrierBlocked { done, .. } => {

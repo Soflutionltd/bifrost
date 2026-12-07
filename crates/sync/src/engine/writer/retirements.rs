@@ -80,7 +80,7 @@ impl Writer {
         let mut staged = ledger.stage();
         for (scope, lane, op) in settled {
             staged.settle_retirement(&scope, lane, op);
-            staged.settle_purge(&scope, lane);
+            staged.settle_deleted_row(&scope, lane);
         }
         persist_ledger_only(&self.account_id, &self.store, &staged).await?;
         staged.commit(ledger);
@@ -160,7 +160,7 @@ impl Writer {
             for &lane in &retirement.lanes {
                 if confirmed.contains(&(scope.clone(), lane)) {
                     staged.settle_retirement(scope, lane, op);
-                    staged.settle_purge(scope, lane);
+                    staged.settle_deleted_row(scope, lane);
                 } else {
                     staged.owe_retirement(scope.clone(), lane, op);
                 }

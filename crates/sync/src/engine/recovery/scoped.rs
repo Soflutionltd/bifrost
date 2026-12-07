@@ -39,13 +39,13 @@ pub(crate) async fn establish_if_absent(
         return RecoveryFollowUp::None;
     }
     if clear_pending(ctx) {
-        return park_declined_restart(ctx, scope, epoch).await;
+        return park_declined_restart(ctx, scope, epoch, Condemn::Record).await;
     }
     if defer_scope_establishment(ctx, &scope, epoch, ScopeRepair::Restart).await {
         return RecoveryFollowUp::None;
     }
     let Some(activity) = begin_scope_repair(ctx, &scope) else {
-        return park_declined_restart(ctx, scope, epoch).await;
+        return park_declined_restart(ctx, scope, epoch, Condemn::Record).await;
     };
     // The scope's establishment owner, preempting a deferred-attach walk, from
     // the absence decision through the reset or the recorded failure: without
@@ -470,9 +470,8 @@ pub(super) fn attribution_lost(ctx: &RecoveryContext<'_>, scope: &CursorScope) -
 /// next attachment does not resume a row the provider rejected. An
 /// enterprise user whose folder position the server rejected expects the
 /// wrong position gone, not served back after a restart of the client. A
-/// paused account cuts nothing (a repair reaching a paused account deletes
-/// nothing): its record stays memory only until a durable restart intent
-/// exists. An op the slot already holds at this epoch is reused, never a
+/// paused account writes only a restart intent, leaving its cursor untouched.
+/// An op the slot already holds at this epoch is reused, never a
 /// second one minted. A sealed or standalone control reserves no op; the
 /// record is then memory only, as before.
 ///
@@ -497,6 +496,7 @@ async fn condemn_absent(
     let Some(owner) = scope_owner(ctx, scope).await else {
         return false;
     };
+    let intent_fence = ctx.coverage.scope_fence(scope);
     // A deletion or quarantine since owns the scope; its epoch makes any
     // record inert, so none is written. Nor is one written once the request's
     // own attribution is lost (the incarnation it was about was replaced while
@@ -509,11 +509,9 @@ async fn condemn_absent(
         return false;
     }
     let absent = ctx.cursors.snapshot(scope).is_none();
+    let existing_op = ctx.deferred_repairs.retirement_op(scope, epoch);
     let op = if absent && activity.is_some() {
-        let op = ctx
-            .deferred_repairs
-            .retirement_op(scope, epoch)
-            .or_else(|| ctx.control.reserve_classified_restart(scope, || {}));
+        let op = existing_op.or_else(|| ctx.control.reserve_classified_restart(scope, || {}));
         if let Some(op) = op {
             ctx.control.start_retirement(
                 op,
@@ -526,6 +524,19 @@ async fn condemn_absent(
         None
     };
     ctx.deferred_repairs.record_purge(scope.clone(), epoch, op);
+    if absent
+        && activity.is_none()
+        && existing_op.is_none()
+        && matches!(condemn, Condemn::Directive)
+        && let Err(error) = ctx
+            .writer
+            .record_restart_intent(scope.clone(), intent_fence)
+            .await
+        && !matches!(error, Error::Superseded)
+    {
+        tracing::warn!(target: "bifrost.sync.changes", account = ?ctx.account_id,
+            scope = ?scope, error = %error, "could not persist paused directive restart intent");
+    }
     drop(owner);
     drop(activity);
     absent
@@ -539,8 +550,9 @@ pub(super) async fn park_declined_restart(
     ctx: &RecoveryContext<'_>,
     scope: CursorScope,
     epoch: crate::cursor::LifecycleEpoch,
+    condemn: Condemn,
 ) -> RecoveryFollowUp {
-    if condemn_absent(ctx, &scope, epoch, None, Condemn::Record).await {
+    if condemn_absent(ctx, &scope, epoch, None, condemn).await {
         RecoveryFollowUp::ParkScope { scope, epoch }
     } else {
         RecoveryFollowUp::None

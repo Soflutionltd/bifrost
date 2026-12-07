@@ -1655,10 +1655,16 @@ same classified retirement its admitted path would, so only the walk waits,
 and a detach before the wake leaves the op to the ledger instead of handing
 the next attachment the rejected row. An op the slot already holds at that
 epoch is reused, never minted twice; `restart_scope_admitted` reuses it too
-for a scope still cursorless. A paused account cuts nothing (a repair reaching
-a paused account deletes nothing), so a pause-declined restart still relies on
-the slot record and is forgotten at detach until a durable restart intent
-exists. The establishment family (`ScopeCreated`, discovery revalidation,
+for a scope still cursorless. A pause-declined directive restart records a
+durable restart intent while leaving the checkpoint and lane authority intact.
+A successor turns the intent into the same classified change retirement after
+the attach schema preflight, before resuming any row or adopting a saved receipt.
+It also replays intents for scopes omitted by discovery, since those scopes
+can return during the attachment. A confirmed change purge or deletion, or a
+committed account clear, discharges the intent. An enterprise user expects a
+paused account to keep its saved position until sync runs again, and expects
+sync to rebuild from a fresh position once the server rejects the saved one.
+The establishment family (`ScopeCreated`, discovery revalidation,
 recorded obligations) keeps the memory-only record on purpose: it classifies
 the row before resetting, an unreadable row being the evidence an account
 schema reset needs, and losing that record at detach is the same as the folder
@@ -7056,6 +7062,9 @@ Version 30 adds the counted live exposure scope table after the topology
 listings and before the optional reasons. Versions through 29 start with no
 armed scopes. Duplicate exposure scopes are rejected.
 Version 31 adds the inventory sighting reason to scope rebaseline demands.
+Version 32 adds the counted directive restart intent table after live exposure
+and before optional reasons. Each row is a length-prefixed scope. Duplicate
+scopes are corrupt, and versions 3 through 31 restore an empty intent table.
 The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through

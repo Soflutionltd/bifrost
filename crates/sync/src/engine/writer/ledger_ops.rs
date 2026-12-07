@@ -391,6 +391,19 @@ impl Writer {
         })
     }
 
+    pub(super) async fn record_restart_intent(
+        &mut self,
+        scope: &CursorScope,
+        fence: &crate::cursor::ScopeFence,
+    ) -> Result<(), Error> {
+        if self.coverage.scope_fence(scope) != *fence {
+            return Err(Error::Superseded);
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        self.store.accrue(ledger).record_restart_intent(scope);
+        persist_ledger_only(&self.account_id, &self.store, ledger).await
+    }
+
     pub(super) async fn get_ledger(
         &mut self,
         done: oneshot::Sender<Result<crate::cursor::DebtLedger, Error>>,

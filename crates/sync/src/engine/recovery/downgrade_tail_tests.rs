@@ -294,7 +294,8 @@ async fn an_absent_tail_repair_leaves_a_cursor_installed_since_alone() {
         "the repair reset a cursor installed after it read the scope absent"
     );
 
-    let followup = scoped::park_declined_restart(&ctx, late.clone(), epoch).await;
+    let followup =
+        scoped::park_declined_restart(&ctx, late.clone(), epoch, scoped::Condemn::Directive).await;
     assert!(matches!(followup, RecoveryFollowUp::None));
     assert!(
         !slot.deferred_repairs.owes_purge(&late, epoch),

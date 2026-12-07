@@ -628,6 +628,15 @@ impl WriterHandle {
         recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
+    pub(crate) async fn record_restart_intent(
+        &self,
+        scope: CursorScope,
+        fence: crate::cursor::ScopeFence,
+    ) -> Result<(), Error> {
+        self.request(|done| WriterRequest::RecordRestartIntent { scope, fence, done })
+            .await?
+    }
+
     /// Read authoritative debt, including reports retained after a store refusal.
     pub async fn get_ledger(&self) -> Result<crate::cursor::DebtLedger, Error> {
         let (done, recv) = oneshot::channel();

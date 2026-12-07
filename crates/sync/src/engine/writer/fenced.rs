@@ -84,11 +84,12 @@ enum Accrual {
         crate::cursor::WalkGeneration,
         i64,
     ),
-    ReplayAck(DebtLedger, i64),
+    ReplayAck(Box<DebtLedger>, i64),
     /// One folded receipt, admitted whole as it was (see
     /// `DebtLedger::admit_folded_debt`).
     Folded(Vec<DebtLedger>, i64),
     OwePurge(CursorScope, PurgeLane),
+    RestartIntent(CursorScope),
     Rebaseline(crate::RebaselineDemand),
 }
 
@@ -101,6 +102,7 @@ impl Accrual {
             Self::ReplayAck(report, now) => ledger.accrue().replay_ack_debt(report, *now),
             Self::Folded(reports, now) => ledger.accrue().admit_folded_debt(reports, *now),
             Self::OwePurge(scope, lane) => ledger.owe_purge(scope, *lane),
+            Self::RestartIntent(scope) => ledger.record_restart_intent(scope),
             Self::Rebaseline(demand) => ledger.put_rebaseline_demand(demand.clone()),
         }
     }
@@ -131,7 +133,12 @@ impl JournaledLedger<'_> {
     }
 
     pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {
-        self.record(Accrual::ReplayAck(report.clone(), now));
+        self.ledger.accrue().replay_ack_debt(report, now);
+        if let Some(pending) = self.store.ledger_state().pending.as_mut() {
+            pending
+                .journal
+                .push(Accrual::ReplayAck(Box::new(report.clone()), now));
+        }
     }
 
     pub(crate) fn admit_folded_debt(&mut self, receipt: &[DebtLedger], now: i64) {
@@ -140,6 +147,10 @@ impl JournaledLedger<'_> {
 
     pub(crate) fn owe_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
         self.record(Accrual::OwePurge(scope.clone(), lane));
+    }
+
+    pub(crate) fn record_restart_intent(&mut self, scope: &CursorScope) {
+        self.record(Accrual::RestartIntent(scope.clone()));
     }
 
     pub(crate) fn put_rebaseline_demand(&mut self, demand: crate::RebaselineDemand) {

@@ -407,6 +407,7 @@ impl Writer {
         // An aborted reattach's demand rollback whose write was refused is
         // carried here too (`ProvisionalRows::rollback_unflushed`).
         if !self.provisional.rollback_unflushed
+            && ledger.restart_intents.is_empty()
             && PurgeLane::ALL.iter().all(|lane| {
                 ledger.purges_owed(*lane).is_empty() && ledger.retirements_owed(*lane).is_empty()
             })
@@ -415,7 +416,7 @@ impl Writer {
         }
         if let Err(error) = persist_ledger_only(&self.account_id, &self.store, ledger).await {
             tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
-                error = %error, "detach: owed purge marks could not be made durable");
+                error = %error, "detach: owed ledger work could not be made durable");
         }
     }
 }
@@ -972,6 +973,9 @@ impl Writer {
                 done,
             } => {
                 let _ = done.send(self.ack_topology(token, verdict).await);
+            }
+            WriterRequest::RecordRestartIntent { scope, fence, done } => {
+                let _ = done.send(self.record_restart_intent(&scope, &fence).await);
             }
             WriterRequest::GetLedger { done } => self.get_ledger(done).await,
             WriterRequest::GetBackfill { scope, done } => self.get_backfill(scope, done).await,

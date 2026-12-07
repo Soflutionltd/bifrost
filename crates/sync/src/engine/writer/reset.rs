@@ -509,8 +509,9 @@ impl Writer {
                     .retire_current(&account_id, &scope, PurgeLane::Change)
                     .await;
                 cursor_gone = deleted.is_ok();
-                if kind != ScopeReset::Restart || deleted.is_err() {
-                    return deleted;
+                deleted?;
+                if kind != ScopeReset::Restart && !ledger.restart_intents.contains(&scope) {
+                    return Ok(());
                 }
                 // The row is gone; release the mark durably. A refused
                 // release answers `Err` even though the row is gone: the lane
@@ -518,7 +519,7 @@ impl Writer {
                 // would fail on the same write), and the restart's retry owner
                 // must stay armed until it is.
                 let mut settled = ledger.stage();
-                settled.settle_purge(&scope, PurgeLane::Change);
+                settled.settle_deleted_row(&scope, PurgeLane::Change);
                 let released = persist_ledger_only(&account_id, &store, &settled).await;
                 if released.is_ok() {
                     settled.commit(ledger);
@@ -562,7 +563,7 @@ impl Writer {
                 settled.settle_purge(&scope, PurgeLane::Backfill);
             }
             if cursor.is_ok() {
-                settled.settle_purge(&scope, PurgeLane::Change);
+                settled.settle_deleted_row(&scope, PurgeLane::Change);
             }
             let recorded = persist_ledger_only(&account_id, &store, &settled).await;
             if recorded.is_ok() {
@@ -741,7 +742,7 @@ pub(super) async fn settle_purge(
         }
         let mut settled = ledger.stage();
         settled.settle_retirement(scope, lane, op);
-        settled.settle_purge(scope, lane);
+        settled.settle_deleted_row(scope, lane);
         persist_ledger_only(account_id, store, &settled).await?;
         settled.commit(ledger);
     }
@@ -771,7 +772,7 @@ pub(super) async fn settle_purge(
         }
     }
     let mut settled = ledger.stage();
-    settled.settle_purge(scope, lane);
+    settled.settle_deleted_row(scope, lane);
     persist_ledger_only(account_id, store, &settled).await?;
     settled.commit(ledger);
     Ok(())

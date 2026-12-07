@@ -513,7 +513,7 @@ async fn repair_or_park(
         if ctx.cursors.snapshot(&scope).is_some() {
             return RecoveryFollowUp::None;
         }
-        let followup = park_declined_restart(ctx, scope.clone(), epoch).await;
+        let followup = park_declined_restart(ctx, scope.clone(), epoch, Condemn::Directive).await;
         if matches!(followup, RecoveryFollowUp::ParkScope { .. }) {
             emit(&scope, announce);
         }

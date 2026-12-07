@@ -1190,6 +1190,84 @@ async fn a_capacity_declined_restart_retires_the_row_before_it_parks() {
     );
 }
 
+/// A pause keeps the rejected row intact until a successor can retire it.
+/// Exercise both a direct pause decline and a capacity decline during a pause.
+#[tokio::test(start_paused = true)]
+async fn a_paused_directive_restart_survives_detach() {
+    for capacity_declines in [false, true] {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let scope = folder("rejected");
+        let id = AccountId("obligations".into());
+        let rejected = common::cursor_for(&scope, b"rejected");
+        let fence = store.claim_attachment(&id).await.expect("claim");
+        store
+            .put_change_cursor(&id, fence, rejected.clone())
+            .await
+            .expect("seed rejected row");
+        let mut account = inventory_account(vec![]);
+        account.defer_establishment_hook = Some(Arc::new(move |_| capacity_declines));
+        let harness = Harness::new(
+            Some(Arc::<InMemoryCheckpointStore>::clone(&store)),
+            vec![Arc::new(account)],
+        )
+        .await;
+        crate::Control::pause(&harness.slot.control)
+            .await
+            .expect("pause");
+        {
+            let writer = harness.slot.writer();
+            let ctx = harness.slot.recovery(&writer);
+            let followup = handle_account_error(
+                &ctx,
+                Some(scope.clone()),
+                crate::engine_errors::restart_scope_error(
+                    scope.clone(),
+                    bifrost_types::AccountOperation::EstablishCursor,
+                ),
+            )
+            .await;
+            assert!(matches!(followup, RecoveryFollowUp::None));
+            assert_eq!(
+                ctx.deferred_repairs.parked_repair(&scope),
+                Some(ScopeRepair::Restart)
+            );
+        }
+        let ledger = store.get_ledger(&id).await.expect("paused ledger");
+        assert_eq!(ledger.restart_intents, std::slice::from_ref(&scope));
+        assert!(ledger.purges_owed(crate::PurgeLane::Change).is_empty());
+        assert_eq!(
+            store.get_change_cursor(&id, &scope).await.expect("row"),
+            Some(rejected),
+        );
+        assert!(ledger.retirements_owed(crate::PurgeLane::Change).is_empty());
+        harness
+            .engine
+            .detach(&id)
+            .await
+            .expect("detach while paused");
+
+        let successor = Arc::new(inventory_account(vec![scope.clone()]));
+        harness
+            .engine
+            .attach(
+                id.clone(),
+                Arc::new(common::StubFactory::queue(vec![successor])),
+            )
+            .await
+            .expect("successor");
+        for _ in 0..4 {
+            step(30).await;
+        }
+        let ledger = store.get_ledger(&id).await.expect("successor ledger");
+        assert!(ledger.restart_intents.is_empty());
+        assert!(ledger.rebaseline_demands().iter().any(|demand| {
+            demand.target == crate::RebaselineTarget::Scope(scope.clone())
+                && demand.reason == crate::RebaselineReason::RestartScope
+        }));
+        harness.engine.detach(&id).await.expect("detach successor");
+    }
+}
+
 /// Serves its accounts in order and requests an engine pause while opening the
 /// last one, so the pause lands while a restart holds its activity: the swap
 /// completes, and the pause takes effect before anything after it.
