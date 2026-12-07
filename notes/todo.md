@@ -75,21 +75,19 @@ happen, plus one surface gap that matters if the consumer relies on it.
   one), and a lost classified restart is decided again only if the provider
   rejects the old row again (closable only by a replayable lifecycle feed
   whose durable position advances after the effect is durable).
-- **A terminated deferred walk's schema recovery can strand its scope.** The
-  deferred-inventory worker drops the scope's establishment owner before
-  `SlotContext::recover_walk`. A schema clear taking the reopen lock in that
-  gap raises the scope's fence without owing the scope (it is neither
-  registered nor parked), so the walk's dispatch then declines on
-  `stale_attribution`'s fence check before the reset-count comparison could
-  turn it into establishment, and the cursorless folder has no wakeup.
-  Same shape for any producer of an attributed, fenced schema directive.
-  Filed by the SYNCRES5 pass (spar finding, not reproduced).
-- **A parked schema reset carries no incarnation.** A schema directive
-  declined under a pause returns `RecoveryFollowUp::ParkSchemaReset`, whose
-  `SupervisorRequest::SchemaReset` holds scope epochs and a reset count but
-  no account generation, so an observation made against one incarnation can
-  clear the account after a reattach installed another. Filed by the
-  SYNCRES5 pass (spar finding, not reproduced).
+- **A deferred walk's recovery declined for naming another scope strands its
+  own.** `stale_attribution` declines a walk-attributed `RestartScope`,
+  `DisableScope` or `DowngradeCapabilityForScope` whose target is not the
+  walked scope, with the fence unchanged, so no `SupersededWalk` handoff
+  follows and the walked cursorless scope has no wakeup. Needs a policy for a
+  mismatched directive (treat as an ordinary failed walk and retry, or hand
+  the walked scope on). Filed by the SYNCRES6 pass (spar finding, not
+  reproduced).
+- **A walk's `RestartAccount` that exhausts its budget does not retain the
+  walked scope.** `restart_account` gives up and pauses without installing a
+  replacement; the walked cursorless scope is neither parked nor owed, so
+  resume does not re-offer it. Filed by the SYNCRES6 pass (spar finding, not
+  reproduced).
 
 ## 2. Blocked on a live probe
 
@@ -315,16 +313,27 @@ by the yardstick, then build.
   clearing write behaves as a post-clear one). Found by the REBASERES2 link 2
   spar (01a25057-95f1-7153-a0b1-eaab8b436f3f).
 
-- **An EWS public-folder certificate can be issued over a missed update via
-  `Probe::Kept`.** An item that changes before the poll's frontier, is
-  outside the mail projection when the atomic scan runs, and is back as mail
-  under the same id by the point read is judged `Kept`: it keeps its old key
-  and flags, the presence verdict supplies no update comparison, and the
-  cycle may still certify (`reduce_public_folder_poll`). The consumer then
-  holds the pre-frontier version at `CaughtUp`. Fix by refusing to certify a
-  cycle with a `Kept` candidate, or by supplying the update evidence (a
-  keyed read). Found by the REBASERES2 link 2 spar
-  (01a25057-95f1-7153-a0b1-eaab8b436f3f), not reproduced.
+- **An EWS public-folder listed row with incomplete flags can certify over a
+  read-state change.** `reduce_public_folder_poll` compares a listed scan
+  row's flags through `item_flags_hash`, which hashes an absent or
+  malformed `IsRead` as unknown; `keyed_scan` checks only the ChangeKey. If
+  EWS keeps the ChangeKey across a per-user read-state change in a public
+  folder (unverified, see the live-verification entry), a row listed twice
+  without a usable read bit compares equal and the cycle certifies while
+  the consumer shows the old state. The kept-probe path already refuses
+  this (`ProbeObservation::of` runs `ews_complete_flags`); the listed-row
+  path and the repair admission do not. Found by the PROBEKEPT spar
+  (01a250a4-0e09-77a2-ad90-999004e65fcb).
+
+- **An EWS public-folder admission's baseline is observed before the
+  consumer hydrates it.** Every admission (poll row, scan row or kept
+  probe) seeds the cursor's key and flags from an observation made before
+  the consumer's hydration. A read toggle that keeps the ChangeKey, landing
+  between that observation and the hydration and reverted before the next
+  frontier, compares equal next cycle and can certify while the consumer
+  shows the intermediate state. Only matters if EWS keeps the ChangeKey
+  across per-user read state in public folders. Found by the PROBEKEPT spar
+  (01a250a4-0e09-77a2-ad90-999004e65fcb).
 
 - **Rebaseline attempts are not drained before detach closes the
   provider.** The repair worker's `JoinSet` aborts its attempt tasks when the
@@ -588,6 +597,33 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
+
+- **Copying a read recurrence with no rule into a patch clears the series.**
+  A series whose rule cannot be read (Graph's unknown pattern kind, EWS's
+  unknown pattern element) is delivered as `EventRecurrence { rrule: None,
+  incomplete: true }`. A consumer that copies that value into
+  `EventPatch.recurrence` while editing only the title gets `"recurrence":
+  null` from Graph's `patch_recurrence`: the series becomes a one-off.
+  `incomplete` is documented "Ignored on writes" in `crates/types`, so the
+  writer cannot tell a copied unreadable recurrence from an intentional
+  clear. Needs a shared-contract ruling (an explicit clear operation, or
+  write semantics for `incomplete`); applies to every provider that delivers
+  rule-less incomplete series.
+
+- **A REST series master with no `recurrence` object reads as a one-off.**
+  `event_from_graph` (`crates/graph/src/account/calendar.rs`) flags a
+  present-but-unreadable recurrence `incomplete`, but a `seriesMaster` row
+  whose `recurrence` is absent or null bypasses the projector, and neither
+  `EVENT_SELECT`, the delta field list nor `GraphEvent` carries Graph's
+  `type`, so the row cannot be recognised as a master. The EWS lane already
+  delivers a `RecurringMaster` lacking `Recurrence` as an incomplete series.
+
+- **A startless Graph recurrence replacement needs a stored range.**
+  `CurrentSeries::start_anchor` (`crates/graph/src/account/calendar.rs`)
+  returns `None` when the stored recurrence has no `range`, though the anchor
+  only needs the fetched start, its mode and a resolvable clock
+  (`originalStartTimeZone`). Such a patch is refused as `Unsupported` where
+  it could be compiled.
 
 - **Two durable docs still describe the ghost the rebaseline demand now
   covers.** `reference/sync.md` ("Accepted limits, each recovering nothing")
