@@ -645,10 +645,24 @@ representation. Debug output reports only its length. Restoring bytes does not
 validate them: the owning provider does that when resuming. Each provider
 versions its own payload and decides what a cursor is bound to (the query,
 the folder scope, the owning account, a pinned query state); that binding is
-stated in the provider's reference. IMAP, JMAP, Graph, Google, CalDAV and
-CardDAV refuse foreign, retired or mismatched cursors through
-`AccountError::invalid_page_cursor`, so an enterprise user's stale results
-reload without clearing durable account state.
+stated in the provider's reference. Cursor refusals through
+`AccountError::invalid_page_cursor` tell callers to restart the page walk
+without clearing durable account state.
+
+- CalDAV and CardDAV bind the cursor's walk digest to the absolute
+  `current-user-principal` URL resolved at account open.
+- Graph checks the version 2 envelope's `owner`, which identifies the API
+  base, authenticated user and factory mailbox route and its resolved mailbox.
+  Exchange public-folder cursors additionally bind to the handle that minted
+  them through a per-handle nonce.
+- JMAP binds mail search and contact and calendar page cursors to the native
+  `accountId` queried, including for walks on the primary account.
+- IMAP mail search cursors carry the folder, UIDVALIDITY and UID, with no
+  account identity. For folders with non-sticky UIDs, they also carry the
+  generation of the retained selection and can resume only in that selection.
+- Google cursor envelopes carry no account or session identity. They tag the
+  operation and wrap Google's opaque page token, adding walk criteria for
+  Gmail search and Calendar range queries.
 
 `Page<T>` (`page.rs`) is the envelope `search`, `search_messages`, and the
 other paged list surfaces return: `items`, an opaque protocol-owned
