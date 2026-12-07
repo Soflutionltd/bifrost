@@ -1058,12 +1058,15 @@ inline under the current settlement contracts: `run_establish`'s requests
 for the scoped repairs and discovery revalidation, the scoped
 repairs' own reads and resets, schema recovery's account reset,
 `handle_deletion`'s two-lane reset, and the cutover's topology and
-vanished-scope requests. The exception is a provider deletion's in-place
-topology cut (`commit_topology_cut`): its `prepare_topology` and
-`activate_topology` go through a bounded clone, since neither needs its
-caller to settle a late landing, and a prepare that overruns leaves the cut
-uncommitted and re-defers the revalidation batch to the capacity recheck,
-paced from the failure. A timeout on the reply would not stop the request: the
+vanished-scope requests. For a provider deletion's in-place
+topology cut (`commit_topology_cut`), an over-budget prepare leaves the cut
+uncommitted and defers the discovery batch to the capacity recheck, paced
+from the failure. An over-budget activation keeps the committed topology and
+finishes its writer exchange outside the reopen lock. Once that exchange
+answers, the supervisor can retry establishment for the same account
+generation and folder lifecycle. Detach cancels the wait. A user expects
+newly listed folders to fill in after the store recovers while reconnects and
+deletions can proceed during the stall. A timeout on the reply would not stop the request: the
 writer still runs it, so each of these live mutating requests would need a
 contract for landing after its caller gave up (a scoped repair's retry carries
 its walk fence across attempts, so a lineage begin it abandoned would leave
@@ -7255,8 +7258,13 @@ baseline and deleted before the first live observation can be absent from
 both ends of a live diff. The sweep removes that sighting if it has vanished,
 as an Outlook user expects. If a sweep begins before the inventory is sent,
 the observation fence refuses the page. An already-issued End cannot settle
-the demand for a later sighting. The repair lets an active backfill continue
-while it makes progress, and runs after it finishes, parks, or stalls.
+the demand for a later sighting. Backfill persists the sighting demand before
+reserving numbered delivery capacity, so a stalled store leaves that capacity
+available to other folders. A page refused after the write may leave a
+conservative sweep owed for the provider observation. The demand certifies
+no delivery, and the reservation and publication still check the walk fence.
+The repair lets an active backfill continue while it makes progress, and runs
+after it finishes, parks, or stalls.
 Continuity losses and live delivery gaps still get their own repair without
 that delay. Graph calendar backfill enumerates the installed calendar window
 so the same repair covers all its sightings.

@@ -831,7 +831,7 @@ async fn handle_deletion(
 /// quarantine during the delay is not undone. What the establishment
 /// itself awaits is the scoped repair path's, unbounded as everywhere else
 /// that path runs.
-async fn revalidate_discovery(
+pub(super) async fn revalidate_discovery(
     reopen_ctx: &SlotContext,
     batch: Vec<crate::multiplexer::Revalidation>,
 ) {
@@ -977,14 +977,18 @@ async fn revalidate_discovery(
     // Scopes the committed cut newly lists with no cursor get retryable
     // establishment after its marker, through the same checks as any
     // creation (a pending deletion, a moved epoch, a bar declines it).
-    if let Some(newly_listed) = committed {
-        for scope in newly_listed {
-            if live.iter().any(|(owed, _)| owed.scope == scope)
-                || reopen_ctx.cursors.snapshot(&scope).is_some()
-            {
-                continue;
-            }
-            let epoch = epochs_before.get(&scope).copied().unwrap_or_default();
+    let (newly_listed, activation) = committed.unwrap_or_default();
+    let mut after_activation = Vec::new();
+    for scope in newly_listed {
+        if live.iter().any(|(owed, _)| owed.scope == scope)
+            || reopen_ctx.cursors.snapshot(&scope).is_some()
+        {
+            continue;
+        }
+        let epoch = epochs_before.get(&scope).copied().unwrap_or_default();
+        if activation.is_some() {
+            after_activation.push((scope, epoch));
+        } else {
             establish_obligation(
                 reopen_ctx,
                 scope,
@@ -1043,6 +1047,10 @@ async fn revalidate_discovery(
         // Listed: a folder recreated since its deletion (or a stale listing,
         // which the provider deletion stream will retire again). An Outlook
         // user who recreated a folder expects it to fill in.
+        if activation.is_some() {
+            after_activation.push((owed.scope, epoch));
+            continue;
+        }
         establish_obligation(
             reopen_ctx,
             owed.scope.clone(),
@@ -1056,6 +1064,39 @@ async fn revalidate_discovery(
         if deletions.revision(&owed.scope) != owed.revision {
             deletions.reowe(owed);
         }
+    }
+    if let Some(activation) = activation {
+        let slot = Arc::clone(reopen_ctx);
+        let generation = incarnation.generation();
+        tokio::spawn(async move {
+            // Outlook users expect the folder to fill in once local storage
+            // answers, while reconnects and deletions remain available.
+            // Detach cancels the wait and releases the cloned writer handle.
+            let result = tokio::select! {
+                biased;
+                () = slot.shutdown.cancelled() => return,
+                result = activation => result,
+            };
+            report_topology_activation(result, &slot.account_id);
+            let _guard = tokio::select! {
+                biased;
+                () = slot.shutdown.cancelled() => return,
+                guard = slot.reopen_lock.lock() => guard,
+            };
+            for (scope, epoch) in after_activation {
+                if !deletion_seen.touched_since(&scope, &slot.pending_deletions)
+                    && slot.walk_scope_unowned(&scope, epoch, generation)
+                {
+                    slot.deferred_repairs.park_until_run(
+                        scope,
+                        epoch,
+                        Some(generation),
+                        super::recovery::ScopeRepair::Restart,
+                        &slot,
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -1073,7 +1114,8 @@ fn wake_at(reopen_ctx: &SlotContext, at: tokio::time::Instant) {
 
 /// Commit a targeted topology cut of `evidence` on the live incarnation; the
 /// caller holds the reopen lock. Answers the scopes the cut newly lists (for
-/// establishment after its marker), or `None` when it changed nothing.
+/// establishment after its marker) and an activation still in flight, or
+/// `None` when it changed nothing.
 ///
 /// A provider deletion retires a folder's cursor and purges its rows, but
 /// tells a consumer's numbered projection nothing: only an acknowledged
@@ -1109,23 +1151,15 @@ async fn commit_topology_cut(
         crate::cursor::LifecycleEpoch,
     )],
     deletion_seen: &crate::multiplexer::DeletionSnapshot,
-) -> Option<Vec<CursorScope>> {
+) -> Option<(Vec<CursorScope>, Option<TopologyActivation>)> {
     let delivery = &reopen_ctx.delivery;
     let transition = crate::delivery::next_transition_id();
     let _transition = crate::delivery::TransitionGuard {
         delivery: Arc::clone(delivery),
         id: transition,
     };
-    // Both writer requests are bounded by the reopen step budget: this runs on
-    // the listener under the reopen lock, and an enterprise user whose
-    // checkpoint store hangs expects the folder cut to be retried, not every
-    // later reconnect, repair and deletion queued behind it. Neither request
-    // needs its caller to settle a late landing (`WriterHandle::bounded`): a
-    // late prepare's transition begin is refused once this guard ended it, and
-    // a late activation writes the children of whatever evidence is installed
-    // then. A stalled prepare returns `None`, and the caller re-defers the
-    // batch to the capacity recheck like any other cut that did not commit;
-    // the deletions themselves already took effect at ingress.
+    // A late prepare cannot begin a transition after the guard has ended
+    // it. A stalled prepare leaves the cut uncommitted for a paced retry.
     let writer = reopen_ctx.writer().bounded(reopen_ctx.reopen_step_wait);
     if let Err(error) = writer.prepare_topology(Some(transition), &evidence).await {
         tracing::warn!(
@@ -1190,16 +1224,26 @@ async fn commit_topology_cut(
     for scope in &retired {
         crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, scope);
     }
-    // The cut's children, durable. Best effort, as at a cutover: an
-    // acknowledgement activates the same evidence first in its own write.
-    if let Err(error) = writer.activate_topology().await {
-        tracing::warn!(
-            target: "bifrost.sync.reopen",
-            account = ?reopen_ctx.account_id,
-            error = %error,
-            "could not record a topology cut's rebaseline children"
-        );
-    }
+    // Keep the same exchange alive across the timeout, including if it
+    // was still waiting for queue capacity. Activation reconciles the then
+    // current evidence without moving a fence.
+    let writer = reopen_ctx.writer();
+    let mut activation = async move { writer.activate_topology().await }.boxed();
+    let activation = match tokio::time::timeout(reopen_ctx.reopen_step_wait, &mut activation).await
+    {
+        Ok(result) => {
+            report_topology_activation(result, &reopen_ctx.account_id);
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?reopen_ctx.account_id,
+                "topology activation exceeded the reopen step budget; finishing in the background"
+            );
+            Some(activation)
+        }
+    };
     tracing::info!(
         target: "bifrost.sync.reopen",
         account = ?reopen_ctx.account_id,
@@ -1207,7 +1251,20 @@ async fn commit_topology_cut(
         listed = newly_listed.len(),
         "installed a topology cut on the live incarnation"
     );
-    Some(newly_listed)
+    Some((newly_listed, activation))
+}
+
+type TopologyActivation = futures::future::BoxFuture<'static, Result<(), Error>>;
+
+fn report_topology_activation(result: Result<(), Error>, account: &AccountId) {
+    if let Err(error) = result {
+        tracing::warn!(
+            target: "bifrost.sync.reopen",
+            ?account,
+            %error,
+            "could not record a topology cut's rebaseline children"
+        );
+    }
 }
 
 #[cfg(test)]

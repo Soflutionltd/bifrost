@@ -818,6 +818,25 @@ impl HeldPage {
                 }
             }
         }
+        let (kept, kept_removed) =
+            filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        // Persist the repair for the provider sighting before taking any
+        // delivery capacity. Outlook users expect other folders to keep
+        // publishing while a local store write is blocked. A later refusal
+        // can leave a conservative sweep owed: the provider did see the
+        // object, and neither the demand nor the sweep asserts it was sent.
+        if publisher.backfill_sighting_repair.is_some() && !kept.is_empty() {
+            release(admission);
+        }
+        if let Err(error) = arm_sighting_repair(publisher, mint, !kept.is_empty()).await {
+            release(admission);
+            record_refused_debt(
+                publisher,
+                claim.coverage_claim(&self.batch.coverage, mint.generation),
+            )
+            .await;
+            return Err(error);
+        }
         let reservation =
             match reserve_page(publisher, &mint.scope, mint.walk_fence, admission).await {
                 Ok(reservation) => reservation,
@@ -832,24 +851,6 @@ impl HeldPage {
                 }
                 Err(error) => return Err(error),
             };
-        let (kept, kept_removed) =
-            filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
-        // The sighting demand is a local writer request, which can stall:
-        // provider capacity is handed back first, and the next poll's resume
-        // reacquires it. Only sighting-repair walks with entries pay the
-        // reacquisition.
-        if publisher.backfill_sighting_repair.is_some() && !kept.is_empty() {
-            release(admission);
-        }
-        if let Err(error) = arm_sighting_repair(publisher, mint, !kept.is_empty()).await {
-            release(admission);
-            record_refused_debt(
-                publisher,
-                claim.coverage_claim(&self.batch.coverage, mint.generation),
-            )
-            .await;
-            return Err(error);
-        }
         // Only the page carrying the completion's report was the partition's
         // last: it alone closes the window for a positional resume (see
         // `WindowMark`). The barrier and failure paths publish debt-only, and
@@ -1127,6 +1128,91 @@ mod tests {
             }
         }
         assert_eq!(pages, 2);
+    }
+
+    #[tokio::test]
+    async fn a_sighting_demand_wait_leaves_delivery_capacity_free() {
+        use crate::engine::writer::{WriterHandle, WriterRequest};
+        use bifrost_types::{
+            CoverageDomain, InventoryBatch, InventoryCoverageReport, PageBoundary, PageCheckpoint,
+        };
+
+        let scope = CursorScope::Account;
+        let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, _) = crate::cancel::Boundary::new();
+        let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new_with_publications(
+            bifrost_types::AccountId("sighting-capacity".into()),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_capacities(1, 1));
+        let mut receiver = delivery.subscribe(control.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut publisher = crate::delivery::PagePublisher::new(
+            Arc::clone(&delivery),
+            control,
+            WriterHandle::new(tx),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        publisher.backfill_sighting_repair = Some(crate::delivery::BackfillSightingRepair::Scope);
+        let page = HeldPage {
+            batch: InventoryBatch {
+                items: vec![entry("sighting")],
+                removed: Vec::new(),
+                page_boundary: PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: PageCheckpoint::None,
+                coverage: InventoryCoverageReport::complete(CoverageDomain::full(scope.clone())),
+                identity: None,
+            },
+            seen_total: 1,
+        };
+        let mint = PageMint {
+            partition: partition_key(&InventoryPartition::Full),
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
+            generation: coverage.next_generation(),
+            walk_fence: coverage.scope_fence(&scope),
+            undelivered_before: coverage.undelivered_watermark(&scope),
+            scope,
+        };
+        let live = LiveSupersedes::new();
+        let mut admission = None;
+        let mut walk = InventoryWalk::default();
+        let publish = page.publish(
+            &mint,
+            &publisher,
+            &live,
+            &mut admission,
+            &mut walk,
+            PageClaim::Debt,
+        );
+        tokio::pin!(publish);
+        let request = tokio::select! {
+            result = &mut publish => panic!("page finished before writer reply: {result:?}"),
+            request = rx.recv() => request.expect("request"),
+        };
+        let WriterRequest::EnsureRebaselineDemand { done, .. } = request else {
+            panic!("expected sighting demand, got {request:?}");
+        };
+        let reservation = delivery.try_reserve().expect("the only slot is still free");
+        done.send(Ok(())).expect("publisher waiting");
+        assert!(futures::poll!(&mut publish).is_pending());
+        drop(reservation);
+        publish
+            .await
+            .expect("page publishes after capacity returns");
+        assert!(
+            receiver
+                .try_recv()
+                .expect("published page")
+                .ack_token()
+                .is_some()
+        );
     }
 
     #[tokio::test]

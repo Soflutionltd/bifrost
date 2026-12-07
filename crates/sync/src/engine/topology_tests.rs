@@ -569,6 +569,96 @@ fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
     assert_ne!(reissued.issuance(), token.issuance());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_topology_activation_releases_reopen_before_establishment() {
+    use super::supervisor::revalidate_discovery;
+    use super::writer::{WriterHandle, WriterRequest};
+
+    let id = AccountId("stalled-cut-activation".into());
+    let store = seeded(&id).await;
+    let inbox = folder("inbox");
+    let archive = folder("archive");
+    let mut provider = account();
+    let [TopologyDiscovery::Namespace(primary), ..] =
+        provider.topology.as_deref_mut().expect("topology")
+    else {
+        panic!("expected primary namespace");
+    };
+    primary.discovered.push(archive.clone());
+    let engine = attach(&id, &store, vec![Arc::new(provider)]).await;
+    let slot = engine.slot(&id).expect("slot");
+
+    // Model an earlier cut that barred both scopes. Only the inbox has an
+    // explicit return obligation. The archive comes from the new listing.
+    let transition = crate::delivery::next_transition_id();
+    slot.delivery.begin_topology_transition(transition);
+    slot.delivery
+        .cut_topology(evidence_listing(vec![]), transition, |_| true)
+        .expect("bar earlier listing");
+    for scope in [&inbox, &archive] {
+        assert!(slot.delivery.publication_barred(scope));
+        slot.cursors.delete(scope);
+    }
+    let owed = crate::multiplexer::PendingDeletions::default();
+    owed.owe_return(inbox.clone());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let original = slot
+        .writer
+        .lock()
+        .unwrap()
+        .replace(WriterHandle::new(tx))
+        .expect("writer");
+    let action = revalidate_discovery(&slot, owed.take_runnable());
+    tokio::pin!(action);
+    let WriterRequest::PrepareTopology {
+        transition, done, ..
+    } = (tokio::select! {
+        () = &mut action => panic!("cut finished before prepare"),
+        request = rx.recv() => request.expect("prepare request"),
+    })
+    else {
+        panic!("expected prepare");
+    };
+    slot.delivery
+        .begin_topology_transition(transition.expect("cut transition"));
+    done.send(Ok(Vec::new())).expect("prepare reply");
+    let WriterRequest::ActivateTopology { done } = (tokio::select! {
+        () = &mut action => panic!("cut finished before activation"),
+        request = rx.recv() => request.expect("activation request"),
+    }) else {
+        panic!("expected activation");
+    };
+
+    tokio::time::timeout(slot.reopen_step_wait * 2, &mut action)
+        .await
+        .expect("the cut releases the lock while activation is stalled");
+    assert!(slot.reopen_lock.try_lock().is_ok());
+    for scope in [&inbox, &archive] {
+        assert!(slot.cursors.snapshot(scope).is_none());
+        assert!(!slot.delivery.publication_barred(scope));
+    }
+    *slot.writer.lock().unwrap() = Some(original);
+    done.send(Ok(()))
+        .expect("activation reply still has an owner");
+    for _ in 0..1000 {
+        if [&inbox, &archive]
+            .into_iter()
+            .all(|scope| slot.cursors.snapshot(scope).is_some())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for scope in [&inbox, &archive] {
+        assert!(
+            slot.cursors.snapshot(scope).is_some(),
+            "{scope:?} establishes after activation answers"
+        );
+    }
+    engine.detach(&id).await.expect("detach");
+}
+
 #[tokio::test]
 async fn a_topology_cut_blocks_a_fresh_supervisor_establishment() {
     use super::recovery::ScopeRepair;
