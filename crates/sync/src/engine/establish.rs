@@ -370,6 +370,15 @@ pub(in crate::engine) async fn ready_lineage(
 /// winning: the caller initialises it to [`PurgeEvidence::None`]. A moved
 /// fence is not that evidence, since the reset raises it before its store
 /// write and it is adopted whether or not the write succeeded.
+///
+/// Every writer request here is awaited with no time bound, although callers
+/// hold the reopen lock. A reply timeout would not stop the request, which the
+/// writer still runs, and none of these requests has a contract for landing
+/// after its caller gave up; a stalled store already stops the account's
+/// durable sync, and detach is bounded without these waits. What the stall does
+/// hold is listed in `reference/sync.md` (the push controls, writer-free
+/// lifecycle work behind the listener, an old account's close past a cutover);
+/// freeing that needs settlement moved off the reopen lock, not a timeout.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn run_establish(
     account_id: &AccountId,

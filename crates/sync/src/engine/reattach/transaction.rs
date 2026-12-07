@@ -1610,6 +1610,13 @@ pub(in crate::engine) async fn reattach_phased(
         // scope resumes from it, which is valid. A retired stream's late ack
         // can likewise re-persist such a row after this delete - the same
         // benign leak, never data loss.
+        //
+        // Awaited with no bound, under the reopen lock: a `Disable` abandoned
+        // on a timeout would still run in the writer, forgetting lanes and
+        // invalidating publication for whatever incarnation of the scope is
+        // current when it lands, and nothing fences it to the retired one. A
+        // stalled store therefore delays the old account's push drain and
+        // close below; see `reference/sync.md` on writer waits under the lock.
         for scope in &vanished {
             if let Err(error) = ctx.writer.reset_scope_for_disable(scope.clone()).await {
                 tracing::warn!(

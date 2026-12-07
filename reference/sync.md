@@ -748,10 +748,12 @@ absence.
 
 `Page` appears only on on-demand QUERY surfaces (`search`,
 `search_messages`, `contacts_list`, `contacts_search`, `directory_*`, the
-calendar list/range walks), never in the background sync pipeline, which
-runs on streams and `SyncEvent`. The engine forwards some of them
-(`contacts_list`, `events_in_range`, `event_search`, `directory_search`,
-`directory_groups_list`, `directory_group_expand`) and does not expose the
+calendar list/range walks, `scheduled_sends_list`), never in the background
+sync pipeline, which runs on streams and `SyncEvent`. The engine forwards some
+of them (`contacts_list`, `events_in_range`, `event_search`, `directory_search`,
+`directory_groups_list`, `directory_group_expand`, `scheduled_sends_list`,
+whose skipped scope is a Submission owner whose queue could not be fully read)
+and does not expose the
 rest (`search`, `search_messages`, `contacts_search`) at all, so in every
 case the consumer physically receives both lanes in the returned `Page`.
 That copy is the actionable one: it names the scopes and carries their
@@ -921,9 +923,12 @@ step's await has answered:
   the commit's own channel send.
 
 Every writer wait a reattach makes for its provisional rows is bounded by the
-close budget, because it holds the reopen lock and a stalled checkpoint store
-would otherwise hold the reopen listener, detach's lock wait and
-`restart_account` behind it. The inserts share one deadline and an insert that
+close budget, so an attempt that reaches provisional insertion under a stalled
+checkpoint store can be abandoned before cutover: it returns
+`Error::CheckpointStore`, the old generation stays installed, and the reopen
+lock is freed for work that needs no writer (`subscribe_push`,
+`unsubscribe_push`). It is no end-to-end deadline for a reattach: the waits
+before insertion are not bounded. The inserts share one deadline and an insert that
 does not answer fails the attempt with `Error::CheckpointStore`; an abandoned
 insert either never reached the writer's queue or sits ahead of the abort,
 which deletes it. A rollback or commit that does not answer is posted
@@ -932,9 +937,32 @@ the next attempt's claiming read (that read flushes posted verdicts first). A
 timed-out abort may therefore reach the writer twice; the second deletes only
 what the attempt still owns. Under a stalled store a failed reattach can
 return before its rows are deleted, each still carrying its purge mark. Pinned
-by `a_stalled_store_bounds_a_reattach_insert_and_its_rollback`. The writer
-waits inside `run_establish` and the post-cutover vanished-scope cleanup are
-not bounded this way.
+by `a_stalled_store_bounds_a_reattach_insert_and_its_rollback`. The commit's
+bound covers only its handoff to the writer (queue admission, else the
+mailbox), with ordering against a later claiming read; it does not wait for
+the commit to land.
+
+Every other writer wait made under the reopen lock is deliberately awaited
+inline under the current settlement contracts: `run_establish`'s requests
+(shared with the scoped repairs and discovery revalidation), the scoped
+repairs' own reads and resets, schema recovery's account reset,
+`handle_deletion`'s two-lane reset, and the cutover's topology and
+vanished-scope requests. A timeout on the reply would not stop the request: the
+writer still runs it, so each mutating request would need a contract for
+landing after its caller gave up, and the store calls themselves get no
+timeout at all, because an abandoned `apply_transition` that lands after a
+newer write rewinds the row (only `invalidate_scope` gives up inside its own
+attempt). A single writer serves the account, so a stalled store already stops
+its durable sync whatever the lock does. Detach does not depend on these waits:
+its worker phase aborts the reopen listener at its deadline, its writer phase
+requests the writer's abort at its own budget (a pending writer call observes
+channel loss once the writer future is dropped), and its reopen-lock wait has a
+fresh budget of its own. What a stalled inline wait does hold up, and what a
+redesign of settlement would have to free, is: the push controls, which take
+the reopen lock but need no writer; writer-free lifecycle work queued behind
+the listener's current dispatch (a registered retirement's local
+`handle_deletion` work); and, past a cutover, the old account's push drain and
+close, which run after the topology and vanished-scope writer requests.
 
 Provisional state is attempt-scoped. Each guard mints a random UUID that
 can identify the attempt in the durable ledger. Every reattach writer request (`ReattachInsert`,
@@ -3936,22 +3964,31 @@ teardown accounting stay with the registry of the attachment that asked.
 Pinned by `an_unanswered_ask_holds_off_the_next_attachment_of_the_same_id`.
 
 `subscribe_push` is also refused, before the provider is asked, while a hold
-is pending: the account-wide throttle hold, or the latest account-wide or
-budget hold a push subscribe refusal on this account id named (in time or
-late, on this attachment or an earlier one). Folder and owner holds and
+is pending: the account-wide throttle hold, a bucket hold on any key the
+account declares for the registration (`ThrottleWork::PushRegistration`,
+whoever recorded it, a sibling account included), or the latest account-wide
+hold a push subscribe refusal on this account id named (in time or late, on
+this attachment or an earlier one). Folder and owner holds and
 operation-local hints are not consulted: they name one resource or one call.
-The refusal's deadline is kept on the admission rather than read from the
-bucket because no keys are declared for push registration work (the declared
-scope keys describe polling, which can hold budgets a registration never
-uses) and because a retired attachment cannot write account holds into the
-bucket. Both holds are read under the admission's lock once the slot is known
-free, so a hold the previous ask recorded before releasing the slot is always
-seen. An enterprise user asking for live updates while the server has said
-"not yet" expects to be told when to try again with mail still syncing, not to
-be blocked for the server's wait while holding the reopen lock. A reopen's
-asks are not checked here; repair pacing paces them. Pinned by
-`a_retry_inside_a_refusals_hold_is_told_to_wait` and
-`a_refusal_after_detach_holds_off_the_next_attachment`.
+Registration keys are not the scope keys: those describe polling, which can
+hold budgets a registration never spends (a Graph webhook create is
+unmetered). Only the account-wide refusal deadline is kept on the admission,
+because a retired attachment cannot write account holds into the bucket; a
+refusal's budget holds land in the bucket even after retirement and are read
+back through the declaration, so a refusal on one budget never holds an ask
+that spends another. Both holds are read under the admission's lock once the
+slot is known free, and the ask writes both before releasing the slot, so a
+hold the previous ask recorded is always seen. An enterprise user asking for
+live updates while the server has said "not yet" expects to be told when to
+try again with mail still syncing, not to be blocked for the server's wait
+while holding the reopen lock. A reopen's asks are not checked here; repair
+pacing paces them on the repaired scope's keys and the account-wide hold, not
+on the registration's declared keys, so a reopen's recreate ask can still be
+sent inside a budget hold it would spend. Pinned by `a_retry_inside_a_refusals_hold_is_told_to_wait`,
+`a_refusal_after_detach_holds_off_the_next_attachment`,
+`a_budget_refusal_after_detach_holds_off_the_next_attachment`,
+`a_refusal_on_one_budget_does_not_hold_an_ask_spending_another` and
+`a_sibling_budget_hold_refuses_only_a_registration_that_declares_it`.
 
 What a stalled ask does to its caller:
 
@@ -6542,7 +6579,13 @@ outstanding demand, is corrupt. Versions 3 through 24 decode with
 no demands. Version 26 appends the counted staged rebaseline undo table after
 the repaired children. Each record carries the attempt UUID, scope, staged
 demand UUID and a prior of no demand, a complete demand, or a repaired child's
-namespace. Versions through 25 have no undo records.
+namespace. Versions through 25 have no undo records. Version 28 changes no
+layout: it adopts shared vocabulary version 28, which advertises operation tag
+83, `ScheduledSendsList`. That tag shipped before any bump, while the ledger
+was at version 23, and the public ledger API could already write it, so it
+decodes from version 23 (`wire::ledger::SCHEDULED_SENDS_LIST_OPERATION_VERSION`)
+rather than from 28: a stricter floor would read such a row as corrupt, and
+attach clears a corrupt ledger with every checkpoint of the account.
 The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through
@@ -7743,8 +7786,12 @@ deadline across the account-wide keys and the declared ones. `Owner`, `Folder` a
 mailbox's work, and reach it only by declaration. IMAP declares its
 `ThrottleKey::Folder` for a folder scope, a folder's objects and a folder
 membership; Graph declares the Outlook mailbox `ThrottleKey::Budget` each
-scope, object and destination folder is routed to; every other crate
-declares nothing and waits on account-wide holds only.
+scope, object and destination folder is routed to, plus the primary
+mailbox's budget for an EWS push registration (its id translation); Google
+declares its Gmail project budget for the work routed to Gmail, `users.watch`
+included; every other crate declares nothing and waits on account-wide holds
+only. `subscribe_push` is the push registration wait site, reading
+`ThrottleWork::PushRegistration`.
 
 `engine/drive_start.rs::DriveStart` owns new wire admission. The slot exposes
 it through `AccountSlot::drive_start`; worker contexts borrow the same services.
