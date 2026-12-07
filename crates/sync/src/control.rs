@@ -159,15 +159,31 @@ impl SyncControl {
         if scopes.is_empty() {
             return None;
         }
-        let registry = self.lane_retirements();
-        let op = registry.post_ingress(self, store.fence(), scopes, lanes);
-        if store
-            .invalidate_scope(&self.inner.account, op, scopes, lanes)
-            .await
-            .is_ok()
-        {
-            registry.landed(op);
-        }
+        let op = self
+            .lane_retirements()
+            .post_ingress(self, store.fence(), scopes, lanes);
+        // Registration is the commitment: the lanes are gated and the writer
+        // owns resolving the op from here, by its own wake and at close. The
+        // early store attempt runs detached so the caller never waits on the
+        // store: the lifecycle reader awaiting it froze on a stalled reply,
+        // holding its deletion marks and polling no further events, even
+        // after the writer's own attempt had landed. A late landing is
+        // harmless, as the store orders invalidations by op.
+        let control = self.clone();
+        let scopes = scopes.to_vec();
+        let lanes = lanes.to_vec();
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                if store
+                    .invalidate_scope(&control.inner.account, op, &scopes, &lanes)
+                    .await
+                    .is_ok()
+                {
+                    control.lane_retirements().landed(op);
+                }
+            },
+            tracing::Span::current(),
+        ));
         Some(op)
     }
 

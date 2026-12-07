@@ -178,6 +178,11 @@ impl LaneRetirements {
             .collect()
     }
 
+    /// Whether any registered retirement is still unresolved.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.lock().work.is_empty()
+    }
+
     pub(crate) fn finish(&self, op: RetirementOp) {
         let mut state = self.lock();
         if let Some(retirement) = state.work.remove(&op) {

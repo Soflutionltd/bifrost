@@ -117,6 +117,13 @@ pub(crate) async fn ack_writer(
     // A posted verdict (see `Verdicts`) is served when the channel has
     // nothing ready, and whatever is left once it closes, so a verdict whose
     // flusher never ran is still applied before this attachment ends.
+    //
+    // A retirement the store refused stays registered and keeps its lanes
+    // gated. Nothing else may post or wake again, so a failed drain arms a
+    // timed retry with backoff: a recreated folder must start syncing once the
+    // store recovers, not after the next detach. The deadline survives
+    // ordinary requests and an expired one is served ahead of them.
+    let mut retirement_retry = RetirementRetry::default();
     loop {
         let request = tokio::select! {
             biased;
@@ -126,6 +133,17 @@ pub(crate) async fn ack_writer(
                     writer.stand_down();
                     return;
                 }
+                retirement_retry.after_drain(retirement_control.lane_retirements().has_work());
+                continue;
+            },
+            () = retirement_retry.expired(), if retirement_retry.armed() => {
+                retirement_retry.fired();
+                writer.drain_retirements().await;
+                if writer.store.displaced() {
+                    writer.stand_down();
+                    return;
+                }
+                retirement_retry.after_drain(retirement_control.lane_retirements().has_work());
                 continue;
             },
             request = rx.recv() => match request {
@@ -161,6 +179,53 @@ pub(crate) async fn ack_writer(
         return;
     }
     writer.flush_owed_purges().await;
+}
+
+/// The timed retry of registered lane retirements a drain could not resolve.
+struct RetirementRetry {
+    deadline: Option<tokio::time::Instant>,
+    delay: std::time::Duration,
+}
+
+impl RetirementRetry {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+    const fn armed(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    async fn expired(&self) {
+        if let Some(deadline) = self.deadline {
+            tokio::time::sleep_until(deadline).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    const fn fired(&mut self) {
+        self.deadline = None;
+    }
+
+    /// Arm (with the next backoff step) while work stays unresolved; an
+    /// earlier deadline is kept, so fresh posts cannot postpone a retry.
+    fn after_drain(&mut self, unresolved: bool) {
+        if !unresolved {
+            *self = Self::default();
+        } else if self.deadline.is_none() {
+            self.deadline = Some(tokio::time::Instant::now() + self.delay);
+            self.delay = (self.delay * 2).min(Self::MAX);
+        }
+    }
+}
+
+impl Default for RetirementRetry {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            delay: Self::FIRST,
+        }
+    }
 }
 
 impl Writer {
@@ -421,7 +486,7 @@ impl Writer {
             return;
         };
         for (scope, lane) in self.latched_purges.drain() {
-            ledger.owe_purge(&scope, lane);
+            self.store.accrue(ledger).owe_purge(&scope, lane);
             if lane == PurgeLane::Change
                 && let Some(row) = self.provisional.rows.get_mut(&scope)
             {
@@ -434,7 +499,9 @@ impl Writer {
         }
         let now = jiff::Timestamp::now().as_second();
         for (report, generation) in self.pending_debt.drain(..) {
-            ledger.accrue().ingest_debt_only(&report, generation, now);
+            self.store
+                .accrue(ledger)
+                .ingest_debt_only(&report, generation, now);
         }
     }
 

@@ -111,9 +111,11 @@ impl Writer {
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
 
-        ledger
-            .accrue()
-            .ingest_debt_only(&report, generation, jiff::Timestamp::now().as_second());
+        store.accrue(ledger).ingest_debt_only(
+            &report,
+            generation,
+            jiff::Timestamp::now().as_second(),
+        );
         let result = persist_ledger_only(&account_id, &store, ledger).await;
         let _ = done.send(result);
     }

@@ -139,8 +139,8 @@ impl Writer {
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            ledger
-                .accrue()
+            store
+                .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         let lineage = ScopeLineage {

@@ -16,6 +16,8 @@ struct FlakyLedgerStore {
     fail_backfill_deletes: std::sync::atomic::AtomicBool,
     fail_clears: std::sync::atomic::AtomicBool,
     fail_invalidations: std::sync::atomic::AtomicBool,
+    /// An invalidation never answers.
+    stall_invalidations: std::sync::atomic::AtomicBool,
     fail_cursor_deletes: std::sync::atomic::AtomicBool,
     fail_lineage_reads: std::sync::atomic::AtomicBool,
     ledger_incompatible: std::sync::atomic::AtomicBool,
@@ -55,6 +57,12 @@ impl CheckpointStore for FlakyLedgerStore {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Box::pin(async { Err(Error::CheckpointStore("invalidation refused".into())) });
+        }
+        if self
+            .stall_invalidations
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(std::future::pending());
         }
         self.inner
             .invalidate_scope(account, fence, op, scopes, lanes)
@@ -460,6 +468,7 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         fail_backfill_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_clears: std::sync::atomic::AtomicBool::new(false),
         fail_invalidations: std::sync::atomic::AtomicBool::new(false),
+        stall_invalidations: std::sync::atomic::AtomicBool::new(false),
         fail_cursor_deletes: std::sync::atomic::AtomicBool::new(false),
         fail_lineage_reads: std::sync::atomic::AtomicBool::new(false),
         ledger_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -1627,6 +1636,159 @@ async fn failed_ack_proof_does_not_leak_into_an_unrelated_write() {
         .is_ok()
     );
     assert_eq!(ledger.open_debt().count(), 0);
+}
+
+/// A transition that commits coverage proof and then loses its reply: the
+/// writer adopts the committed ledger at reconciliation, so its next ledger
+/// write cannot put back the debt the proof discharged, and a sticky mark
+/// accrued while the reply was unresolved survives the adoption. Bites:
+/// reconciling marks only leaves the debt in the writer's copy, and the
+/// unrelated write restores it durably.
+#[tokio::test]
+async fn lost_reply_reconciliation_keeps_committed_coverage_proof() {
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let shared = Arc::clone(&store);
+    let erased = Arc::new(FencedStore::claim(shared, &account).await.expect("claim"));
+    let mut ledger = erased.get_ledger(&account).await.expect("seeded");
+    let coverage = PendingCoverage::new();
+    let checkpoint = Checkpoint::Change(change_cursor(b"proof"));
+    let generation = store
+        .inner
+        .read_change_lane(&account, &email_scope())
+        .await
+        .expect("read authority")
+        .generation;
+    let publication = coverage.register(
+        checkpoint.clone(),
+        crate::cursor::CoverageClaim::new(
+            bifrost_types::InventoryCoverageReport::complete(bifrost_types::CoverageDomain::full(
+                email_scope(),
+            )),
+            crate::cursor::WalkGeneration::for_test(2),
+        )
+        .with_test_generation(generation),
+    );
+    let request = AckRequest {
+        scope: email_scope(),
+        checkpoint,
+        publication,
+        admitted_whole: false,
+        complete: None,
+    };
+    store
+        .lose_transition_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        persist_ack_request(
+            &account,
+            &erased,
+            &coverage,
+            &mut ledger,
+            &request,
+            &mut HashMap::new(),
+            &mut super::BackfillPermits::default(),
+            &mut HashMap::new(),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(ledger.open_debt().count(), 1, "the reply was lost");
+    let other = CursorScope::Folder(bifrost_types::FolderId("other".into()));
+    erased
+        .accrue(&mut ledger)
+        .owe_purge(&other, PurgeLane::Backfill);
+    erased
+        .reconcile_ledger(&account, &mut ledger)
+        .await
+        .expect("reconcile the lost reply");
+    assert_eq!(ledger.open_debt().count(), 0, "committed proof adopted");
+    assert!(
+        ledger.purge_owed(&other, PurgeLane::Backfill),
+        "mark accrued meanwhile kept"
+    );
+    super::persist_ledger_only(&account, &erased, &ledger)
+        .await
+        .expect("unrelated ledger write");
+    assert_eq!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .expect("read")
+            .open_debt()
+            .count(),
+        0
+    );
+}
+
+/// The ingress attempt of a lane retirement runs detached: a store that never
+/// answers it cannot hold the caller (the lifecycle reader), whose deletion
+/// marks and later events wait on it. Bites: awaiting the ingress
+/// invalidation inline never returns.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_ingress_invalidation_does_not_hold_its_caller() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    store
+        .stall_invalidations
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let backend: Arc<DynCheckpointStore> = Arc::clone(&store) as _;
+    let fenced = Arc::new(FencedStore::claim(backend, &account).await.expect("claim"));
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    control.bind_retirement_store(&fenced);
+    let op = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.retire_at_ingress(std::slice::from_ref(&scope), &[PurgeLane::Change]),
+    )
+    .await
+    .expect("the caller is not held by the stalled store");
+    assert!(op.is_some());
+    assert!(matches!(
+        control
+            .lane_retirements()
+            .admit(&scope, &[PurgeLane::Change]),
+        Err(Error::LaneRetirementPending)
+    ));
+}
+
+/// A retirement the store refused stays gated only until the store recovers:
+/// the writer retries it on a timer, without a new post, request or close.
+/// Bites: with only the posted wake and the close drain, the lane stays gated
+/// for the life of the writer.
+#[tokio::test(start_paused = true)]
+async fn a_refused_retirement_is_retried_after_the_store_recovers() {
+    use std::sync::atomic::Ordering;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fence, control, writer, task) = retirement_writer(&store, &account).await;
+    let op = crate::RetirementOp::new(fence, 1);
+    store.fail_invalidations.store(true, Ordering::SeqCst);
+    store.fail_writes.store(true, Ordering::SeqCst);
+    control
+        .lane_retirements()
+        .post(&control, op, vec![scope.clone()], vec![PurgeLane::Change]);
+    assert!(matches!(
+        writer.read_change_lane(scope.clone()).await,
+        Err(Error::LaneRetirementPending)
+    ));
+    store.fail_invalidations.store(false, Ordering::SeqCst);
+    store.fail_writes.store(false, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert!(
+        control
+            .lane_retirements()
+            .admit(&scope, &[PurgeLane::Change])
+            .is_ok(),
+        "the timed retry resolved the retirement"
+    );
+    drop(writer);
+    task.await.unwrap();
 }
 
 /// The binding a repair planned now against `key` carries, read from the

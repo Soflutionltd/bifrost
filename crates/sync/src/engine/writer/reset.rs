@@ -304,8 +304,8 @@ impl Writer {
         let debt = coverage.invalidate_account();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            ledger
-                .accrue()
+            store
+                .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         // Pass 1 made every outstanding discard request stale, and a stale
@@ -315,7 +315,9 @@ impl Writer {
         // a committed clear forgets the marks with the rows, a failed one keeps
         // them, and the failure-path write makes them durable.
         for request in coverage.take_backfill_discards() {
-            ledger.owe_purge(&request.scope, PurgeLane::Backfill);
+            store
+                .accrue(ledger)
+                .owe_purge(&request.scope, PurgeLane::Backfill);
         }
         // What the clear deletes, the ledger written with it stops naming:
         // barrier resume positions and owed backfill purges. Staged, so a
@@ -351,8 +353,8 @@ impl Writer {
         let carried = !debt.reports.is_empty();
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            ledger
-                .accrue()
+            store
+                .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         // Requests recorded during the clear's await, now stale too. After a
@@ -361,7 +363,9 @@ impl Writer {
         // which the failure-path write below persists.
         for request in coverage.take_backfill_discards() {
             if cleared.is_err() {
-                ledger.owe_purge(&request.scope, PurgeLane::Backfill);
+                store
+                    .accrue(ledger)
+                    .owe_purge(&request.scope, PurgeLane::Backfill);
             }
         }
         // Written after a FAILED clear too: pass 1 already removed its
@@ -413,7 +417,7 @@ impl Writer {
         // baseline.
         if delete_backfill {
             self.backfill_permits.revoke_scope(&scope);
-            ledger.owe_deletion_purge(&scope);
+            store.accrue(ledger).owe_deletion_purge(&scope);
         }
         // A restart condemns the change row. The mark is owed before the first
         // await too, and it stays in this writer's ledger whatever the store
@@ -424,7 +428,7 @@ impl Writer {
         // the lane purges the row instead of resuming it. A disable owes
         // nothing (see `ScopeReset::Disable`).
         if kind == ScopeReset::Restart {
-            ledger.owe_purge(&scope, PurgeLane::Change);
+            store.accrue(ledger).owe_purge(&scope, PurgeLane::Change);
         }
         // A restart or deletion owes the scope's change-lane mark on its own
         // account, so a provisional row there is no longer born-only: flagged
@@ -464,13 +468,14 @@ impl Writer {
         let mut debt = coverage.invalidate_scope(&scope);
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            ledger
-                .accrue()
+            store
+                .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         if !delete_backfill {
             carry_backfill_loss(
                 &coverage,
+                &store,
                 ledger,
                 &self.control,
                 &mut self.backfill_permits,
@@ -575,6 +580,7 @@ impl Writer {
         let owes_loss = !delete_backfill
             && carry_backfill_loss(
                 &coverage,
+                &store,
                 ledger,
                 &self.control,
                 &mut self.backfill_permits,
@@ -584,8 +590,8 @@ impl Writer {
         if !debt.reports.is_empty() || owes_loss {
             let now = jiff::Timestamp::now().as_second();
             for stamped in &debt.reports {
-                ledger
-                    .accrue()
+                store
+                    .accrue(ledger)
                     .ingest_debt_only(&stamped.report, stamped.generation, now);
             }
             if let Err(error) = persist_ledger_only(&account_id, &store, ledger).await {
@@ -636,6 +642,7 @@ impl Writer {
 /// reset's turn reaches the writer after it, stale, and is refused.
 pub(super) fn carry_backfill_loss(
     coverage: &PendingCoverage,
+    store: &super::FencedStore,
     ledger: &mut crate::cursor::DebtLedger,
     control: &crate::control::SyncControl,
     permits: &mut super::BackfillPermits,
@@ -646,7 +653,7 @@ pub(super) fn carry_backfill_loss(
     }
     control.forget_lanes_durable(scope, false, true);
     permits.revoke_scope(scope);
-    ledger.owe_purge(scope, PurgeLane::Backfill);
+    store.accrue(ledger).owe_purge(scope, PurgeLane::Backfill);
     true
 }
 
@@ -784,8 +791,8 @@ pub(super) async fn discard_backfill(
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
     let now = jiff::Timestamp::now().as_second();
     for stamped in &debt.reports {
-        ledger
-            .accrue()
+        store
+            .accrue(ledger)
             .ingest_debt_only(&stamped.report, stamped.generation, now);
     }
     let result = async {
@@ -822,8 +829,8 @@ pub(super) async fn discard_backfill(
     if !debt.reports.is_empty() {
         let now = jiff::Timestamp::now().as_second();
         for stamped in &debt.reports {
-            ledger
-                .accrue()
+            store
+                .accrue(ledger)
                 .ingest_debt_only(&stamped.report, stamped.generation, now);
         }
         if let Err(error) = persist_ledger_only(account_id, store, ledger).await {

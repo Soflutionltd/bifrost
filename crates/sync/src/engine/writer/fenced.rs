@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use bifrost_types::{AccountId, BackfillCheckpoint, CursorScope};
 
+use crate::cursor::ledger_envelope::encode_ledger;
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore, LineageBegin};
 use crate::cursor::{AttachmentFence, DebtLedger, PurgeLane, ScopeLineage};
 use crate::error::Error;
@@ -50,6 +51,9 @@ fn retirement_marks(ledger: &DebtLedger) -> RetirementMarks {
 struct LedgerWrites {
     confirmed: PurgeMarks,
     confirmed_ops: RetirementMarks,
+    /// The encoding of the ledger last known durable. A pending write whose
+    /// ledger equals it proves nothing by reading back equal.
+    confirmed_ledger: Option<Vec<u8>>,
     pending: Option<PendingLedgerWrite>,
 }
 
@@ -57,6 +61,85 @@ struct PendingLedgerWrite {
     marks: PurgeMarks,
     ops: RetirementMarks,
     effect: LedgerEffect,
+    /// The ledger the unanswered write submitted. When the durable ledger
+    /// reads back equal to it, it is the account's ledger, committed proof
+    /// and discharges included, and replaces the writer's copy.
+    submitted: DebtLedger,
+    /// Sticky mutations applied to the writer's ledger since the write went
+    /// unanswered, replayed in order onto `submitted` when it is adopted.
+    journal: Vec<Accrual>,
+}
+
+/// One sticky ledger mutation: it can add debt or a purge mark, never
+/// discharge, prove or change operator policy.
+enum Accrual {
+    DebtOnly(
+        bifrost_types::InventoryCoverageReport,
+        crate::cursor::WalkGeneration,
+        i64,
+    ),
+    ReplayAck(DebtLedger, i64),
+    /// One folded receipt, admitted whole as it was (see
+    /// `DebtLedger::admit_folded_debt`).
+    Folded(Vec<DebtLedger>, i64),
+    OwePurge(CursorScope, PurgeLane),
+}
+
+impl Accrual {
+    fn apply(&self, ledger: &mut DebtLedger) {
+        match self {
+            Self::DebtOnly(report, generation, now) => {
+                ledger.accrue().ingest_debt_only(report, *generation, *now);
+            }
+            Self::ReplayAck(report, now) => ledger.accrue().replay_ack_debt(report, *now),
+            Self::Folded(reports, now) => ledger.accrue().admit_folded_debt(reports, *now),
+            Self::OwePurge(scope, lane) => ledger.owe_purge(scope, *lane),
+        }
+    }
+}
+
+/// The writer's only door for sticky mutations of its live ledger (see
+/// [`FencedStore::accrue`]).
+pub(crate) struct JournaledLedger<'a> {
+    store: &'a FencedStore,
+    ledger: &'a mut DebtLedger,
+}
+
+impl JournaledLedger<'_> {
+    fn record(&mut self, accrual: Accrual) {
+        accrual.apply(self.ledger);
+        if let Some(pending) = self.store.ledger_state().pending.as_mut() {
+            pending.journal.push(accrual);
+        }
+    }
+
+    pub(crate) fn ingest_debt_only(
+        &mut self,
+        report: &bifrost_types::InventoryCoverageReport,
+        generation: crate::cursor::WalkGeneration,
+        now: i64,
+    ) {
+        self.record(Accrual::DebtOnly(report.clone(), generation, now));
+    }
+
+    pub(crate) fn replay_ack_debt(&mut self, report: &DebtLedger, now: i64) {
+        self.record(Accrual::ReplayAck(report.clone(), now));
+    }
+
+    pub(crate) fn admit_folded_debt(&mut self, receipt: &[DebtLedger], now: i64) {
+        self.record(Accrual::Folded(receipt.to_vec(), now));
+    }
+
+    pub(crate) fn owe_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
+        self.record(Accrual::OwePurge(scope.clone(), lane));
+    }
+
+    /// Both lanes, as a provider deletion owes them.
+    pub(crate) fn owe_deletion_purge(&mut self, scope: &CursorScope) {
+        for lane in PurgeLane::ALL {
+            self.owe_purge(scope, lane);
+        }
+    }
 }
 
 enum LedgerEffect {
@@ -168,19 +251,40 @@ impl FencedStore {
             .is_some_and(|confirmed| *confirmed >= op)
     }
 
+    /// The door for every sticky mutation of the writer's live ledger (debt
+    /// admission and purge marks). While a ledger write is unanswered it also
+    /// journals the mutation, so adopting that write's ledger at
+    /// reconciliation keeps what the writer accrued meanwhile. A mutation
+    /// made to the live ledger any other way while a write is pending would
+    /// be lost by that adoption; proof, discharges and policy reach the live
+    /// ledger only through `StagedLedger::commit` after a write succeeds,
+    /// which the pending write's gate excludes.
+    pub(crate) fn accrue<'a>(&'a self, ledger: &'a mut DebtLedger) -> JournaledLedger<'a> {
+        JournaledLedger {
+            store: self,
+            ledger,
+        }
+    }
+
     fn observe_ledger<T>(
         &self,
         result: Result<T, Error>,
-        marks: PurgeMarks,
-        ops: RetirementMarks,
+        submitted: DebtLedger,
         effect: LedgerEffect,
     ) -> Result<T, Error> {
         let mut state = self.ledger_state();
         if result.is_ok() {
-            state.confirmed = marks;
-            state.confirmed_ops = ops;
+            state.confirmed = purge_marks(&submitted);
+            state.confirmed_ops = retirement_marks(&submitted);
+            state.confirmed_ledger = Some(encode_ledger(&submitted));
         } else if !matches!(result, Err(Error::AttachmentFenced(_))) {
-            state.pending = Some(PendingLedgerWrite { marks, ops, effect });
+            state.pending = Some(PendingLedgerWrite {
+                marks: purge_marks(&submitted),
+                ops: retirement_marks(&submitted),
+                effect,
+                submitted,
+                journal: Vec::new(),
+            });
         }
         self.observe(result)
     }
@@ -225,8 +329,36 @@ impl FencedStore {
         let Some(pending) = state.pending.take() else {
             return Ok(());
         };
-        // Reconcile the attempted purge changes only. Local intent that had
-        // not yet become durable (and local debt and proof) stays in memory.
+        // The durable ledger reads back as the one submitted, and that differs
+        // from the ledger durable before it: the write committed, so the
+        // account's ledger now carries whatever proof and discharges it held.
+        // The writer adopts it and replays what it accrued since. Restoring
+        // only marks here let the next write put back debt the committed
+        // checkpoint had discharged. This writer is the only one under its
+        // fence, so the durable ledger is either the one before the write or
+        // the one submitted. A submitted ledger equal to the prior one proves
+        // nothing (a refused clear that drops marks only on success submits
+        // exactly that), so it takes the mark reconciliation below. Row and
+        // lineage effects keep their own evidence.
+        let durable_bytes = encode_ledger(&durable);
+        let submitted_bytes = encode_ledger(&pending.submitted);
+        let prior = state.confirmed_ledger.replace(durable_bytes.clone());
+        if durable_bytes == submitted_bytes && prior.is_some_and(|prior| prior != submitted_bytes) {
+            let PendingLedgerWrite {
+                submitted, journal, ..
+            } = pending;
+            *ledger = submitted;
+            for accrual in &journal {
+                accrual.apply(ledger);
+            }
+            state.confirmed = marks;
+            state.confirmed_ops = retirement_marks(&durable);
+            return Ok(());
+        }
+        // Not committed. The journal's mutations are already in the live
+        // ledger; reconcile the attempted purge changes only. Local intent
+        // that had not yet become durable (and local debt and proof) stays in
+        // memory.
         if lineage_committed {
             for (scope, lane) in pending.marks.difference(&state.confirmed) {
                 if marks.contains(&(scope.clone(), *lane)) {
@@ -263,8 +395,7 @@ impl FencedStore {
         transition: CheckpointTransition,
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
-        let marks = purge_marks(&transition.ledger);
-        let ops = retirement_marks(&transition.ledger);
+        let submitted = transition.ledger.clone();
         let effect = match &transition.checkpoint {
             bifrost_types::Checkpoint::Change(cursor) => LedgerEffect::Change(cursor.scope.clone()),
             _ => LedgerEffect::Marks,
@@ -273,7 +404,7 @@ impl FencedStore {
             .store
             .apply_transition(account, self.fence, transition)
             .await;
-        self.observe_ledger(result, marks, ops, effect)
+        self.observe_ledger(result, submitted, effect)
     }
 
     pub(crate) async fn clear_account_checkpoints(
@@ -282,13 +413,12 @@ impl FencedStore {
         ledger: DebtLedger,
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
-        let marks = purge_marks(&ledger);
-        let ops = retirement_marks(&ledger);
+        let submitted = ledger.clone();
         let result = self
             .store
             .clear_account_checkpoints(account, self.fence, ledger)
             .await;
-        self.observe_ledger(result, marks, ops, LedgerEffect::Clear)
+        self.observe_ledger(result, submitted, LedgerEffect::Clear)
     }
 
     pub(crate) async fn put_ledger(
@@ -297,10 +427,9 @@ impl FencedStore {
         ledger: DebtLedger,
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
-        let marks = purge_marks(&ledger);
-        let ops = retirement_marks(&ledger);
+        let submitted = ledger.clone();
         let result = self.store.put_ledger(account, self.fence, ledger).await;
-        self.observe_ledger(result, marks, ops, LedgerEffect::Marks)
+        self.observe_ledger(result, submitted, LedgerEffect::Marks)
     }
 
     pub(crate) async fn invalidate_scope(
@@ -349,14 +478,13 @@ impl FencedStore {
         ledger: DebtLedger,
     ) -> Result<crate::ScopeGenerations, Error> {
         self.admit_ledger_write()?;
-        let marks = purge_marks(&ledger);
-        let ops = retirement_marks(&ledger);
+        let submitted = ledger.clone();
         let effect = LedgerEffect::Lineage(begin.scope.clone(), begin.lineage.id);
         let result = self
             .store
             .begin_scope_lineage(account, self.fence, begin, ledger)
             .await;
-        self.observe_ledger(result, marks, ops, effect)
+        self.observe_ledger(result, submitted, effect)
     }
 
     pub(crate) async fn get_ledger(&self, account: &AccountId) -> Result<DebtLedger, Error> {
@@ -364,6 +492,7 @@ impl FencedStore {
         let mut state = self.ledger_state();
         state.confirmed = purge_marks(&ledger);
         state.confirmed_ops = retirement_marks(&ledger);
+        state.confirmed_ledger = Some(encode_ledger(&ledger));
         Ok(ledger)
     }
 

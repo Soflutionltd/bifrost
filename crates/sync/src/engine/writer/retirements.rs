@@ -59,7 +59,7 @@ impl Writer {
         }
         self.control.publish_boundary_progress();
         // An op is its own pre-load latch. A failed ledger read leaves it
-        // registered for the next wake or close; the emergency bare deletes
+        // registered for the next wake, timed retry or close; the emergency bare deletes
         // in dispatch never discharge this work.
         if self.ledger.is_none() {
             let ledger = self.store.get_ledger(&self.account_id).await?;
@@ -81,6 +81,7 @@ impl Writer {
                 // queued discard the restart's scope fence made stale.
                 super::reset::carry_backfill_loss(
                     &self.coverage,
+                    &self.store,
                     ledger,
                     &control,
                     &mut self.backfill_permits,

@@ -642,6 +642,8 @@ async fn classified_restart_ingress_retires_change_before_the_writer_answers() {
         ));
     }
 
+    // The ingress attempt runs detached; give it its turn.
+    tokio::task::yield_now().await;
     let after = inner.read_change_lane(&harness.id, &scope).await.unwrap();
     assert!(
         after.checkpoint.is_none(),

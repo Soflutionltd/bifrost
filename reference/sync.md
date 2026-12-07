@@ -167,6 +167,13 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    so a write it was parked in cannot land after a successor attach (which
    gets `AccountAlreadyAttached` meanwhile). Pinned by
    `failed_attach_holds_the_id_until_an_aborted_writer_has_exited`.
+   The store claim (`claim_attachment`) runs as a task the cleanup owns. An
+   attach cancelled while the claim is pending holds the id until the claim
+   answers, never aborting it: a claim landing after a retry's would advance
+   the epoch past it and fence the retry's writer out. The join is unbounded,
+   like the aborted-writer join; a claim task that panics releases the id
+   with an error log. Pinned by
+   `a_cancelled_attach_holds_the_id_until_its_claim_answers`.
    Cleanup uses the runtime handle captured by attach,
    so dropping the attach future outside an entered runtime does not panic.
    The captured Tokio runtime must remain alive to execute cleanup.
@@ -491,8 +498,11 @@ topology, or dropped with the request when the send is refused or cancelled. A r
 never cancels a send already under way: the reader notices a new generation
 only when it next pulls its stream. Before the first send, the reader
 registers one retirement op for all affected scopes and both lanes, removes
-their durable snapshots, and asks the store to invalidate those lanes. The
-writer can resolve that same op through an independent wake and at detach.
+their durable snapshots, and starts a detached attempt to invalidate those
+lanes in the store; the reader does not wait for it, so a store that never
+answers cannot stop lifecycle processing. The registration gates the lanes
+and the writer resolves that same op through an independent wake, its timed
+retry and at detach.
 A cancelled send or an undispatched request therefore leaves the writer
 responsible for making the retirement durable. The listener still orders parked repairs and
 topology changes and releases the mark under the reopen lock.
@@ -6362,8 +6372,16 @@ after commit if it lost the reply. It must ensure no part of that invocation,
 including internal retries, can take effect after returning. A dropped future
 can still leave work in progress under its original attachment fence. After an
 ambiguous ledger write, the writer blocks further account-wide ledger
-replacements until it reconciles the changed purge marks with the store.
-It also checks row tags for provisional ownership and the lineage id for
+replacements until it reconciles with the store. When the durable ledger
+encodes equal to the one submitted, and the submitted one differs from the
+ledger last known durable (so the equality proves the write landed), that
+ledger is the account's, with the
+proof and discharges it carried: the writer adopts it and replays, in order,
+the sticky mutations (debt admission and purge marks) it journaled since the
+write went unanswered. Every such mutation of the writer's ledger goes through
+`FencedStore::accrue`, which journals while a write is pending; anything else
+reaches the ledger only by committing a staged copy after a successful write.
+Otherwise it reconciles the changed purge and retirement marks. It also checks row tags for provisional ownership and the lineage id for
 a failed lineage begin. An unresolved write blocks the detach flush too.
 
 Attach claims before restoring proof order. An in-slot reattach keeps the
@@ -6398,14 +6416,18 @@ is the caller's current authority; the op may have been born under an earlier
 attachment, which is how a successor settles a durable mark.
 
 The writer drains registered retirements on a dedicated wake and again on
-close. It reuses the registered op, or uses the confirmed store result when
+close. A drain that leaves work unresolved (the store refused it, or the
+ledger could not load or take the fallback mark) arms a timed retry with
+backoff, one second doubling to a minute, served ahead of queued requests
+once due: a recreated folder starts syncing once the store recovers, not at
+the next detach. It reuses the registered op, or uses the confirmed store result when
 that op already landed. It retires the affected lanes' publication boundaries,
 carries their debt and revokes the local authority they earned before opening
 the gate. If the store refuses invalidation, the writer can open the gate
 after durably marking the same op in the ledger. The next authority read
 settles that mark by applying the original op. A lost ledger-write reply is
 reconciled against the durable op table, and an unresolved ledger load leaves
-the op registered for the close drain.
+the op registered for the timed retry and the close drain.
 
 Folding and replay watermarks use both publication stream and lane generation.
 A ceilinged backfill discard also limits its retirement and fence to the
@@ -6431,8 +6453,8 @@ generation after a schema clear and before asking the provider to establish.
 A folder retired while the provider prepares a fresh cursor must establish again
 under its replacement generation.
 
-The writer has an attachment-local lane retirement gate. Registry
-registration is currently exercised by in-process tests. A classified change read needs both lane revisions
+The writer has an attachment-local lane retirement gate. Lifecycle deletion
+and classified restart register into it. A classified change read needs both lane revisions
 because it supplies both generations to a possible lineage begin. Backfill
 reads and permits need only the backfill revision. The writer checks those
 revisions again before adopting the result of a store call. Even a store

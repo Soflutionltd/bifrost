@@ -556,7 +556,7 @@ pub(super) async fn persist_ack_request(
         );
         let now = jiff::Timestamp::now().as_second();
         for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
-            ledger.accrue().replay_ack_debt(report, now);
+            store.accrue(ledger).replay_ack_debt(report, now);
         }
         persist_ledger_only(account_id, store, ledger)
             .await
@@ -576,8 +576,8 @@ pub(super) async fn persist_ack_request(
                 // Enterprise users expect a failed save to retry owed work,
                 // never to report coverage progress through an unrelated save.
                 // Keep debt sticky, but apply proof only to the candidate.
-                ledger
-                    .accrue()
+                store
+                    .accrue(ledger)
                     .ingest_debt_only(&stamped.report, stamped.generation, now);
             }
             for stamped in &claim.reports {
@@ -587,7 +587,7 @@ pub(super) async fn persist_ack_request(
         ClaimLookup::Replay(reports) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &reports {
-                ledger.accrue().replay_ack_debt(report, now);
+                store.accrue(ledger).replay_ack_debt(report, now);
                 candidate.replay_ack_report(report, now, true);
             }
         }
@@ -595,7 +595,7 @@ pub(super) async fn persist_ack_request(
         // `DebtLedger::admit_folded_debt`.
         ClaimLookup::Folded(reports) => {
             let now = jiff::Timestamp::now().as_second();
-            ledger.accrue().admit_folded_debt(&reports, now);
+            store.accrue(ledger).admit_folded_debt(&reports, now);
             candidate.admit_folded_debt(&reports, now);
         }
         // Already persisted by an earlier acknowledgement of this exact
@@ -628,7 +628,7 @@ pub(super) async fn persist_ack_request(
             return Ok(AckPersistOutcome::AlreadyPersisted);
         }
         ClaimLookup::AlreadyPersisted => {
-            ledger.accrue().admit_folded_debt(
+            store.accrue(ledger).admit_folded_debt(
                 &crate::cursor::coverage::receipt_debt(&req.publication),
                 jiff::Timestamp::now().as_second(),
             );
@@ -647,7 +647,7 @@ pub(super) async fn persist_ack_request(
         ClaimLookup::Unknown if !coverage.minted_here(&req.publication) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &crate::cursor::coverage::receipt_debt(&req.publication) {
-                ledger.accrue().replay_ack_debt(report, now);
+                store.accrue(ledger).replay_ack_debt(report, now);
             }
         }
         ClaimLookup::Unknown => {

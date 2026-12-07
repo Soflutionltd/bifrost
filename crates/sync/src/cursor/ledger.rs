@@ -1131,7 +1131,9 @@ impl DebtLedger {
         }
     }
 
-    /// A provider deletion owes both lanes.
+    /// A provider deletion owes both lanes. The writer owes them through
+    /// `FencedStore::accrue`, which journals the marks.
+    #[cfg(test)]
     pub(crate) fn owe_deletion_purge(&mut self, scope: &CursorScope) {
         for lane in PurgeLane::ALL {
             self.owe_purge(scope, lane);

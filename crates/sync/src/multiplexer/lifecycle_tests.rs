@@ -666,6 +666,17 @@ async fn deletion_ingress_retires_both_lanes_before_a_cancelled_send() {
         tokio::pin!(transition);
         assert!(futures::poll!(transition).is_pending());
     }
+    // Registration gated both lanes before the send could block; the early
+    // store attempt runs detached and lands on its own turn.
+    for scope in &scopes {
+        assert!(
+            control
+                .lane_retirements()
+                .admit(scope, &crate::PurgeLane::ALL)
+                .is_err()
+        );
+    }
+    tokio::task::yield_now().await;
     for scope in &scopes {
         assert!(!deletions.pending(scope), "send was cancelled");
         let after = store.read_change_lane(&account, scope).await.unwrap();

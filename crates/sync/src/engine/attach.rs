@@ -22,6 +22,11 @@ struct AttachingWriter {
         AccountId,
     )>,
     account: Option<Arc<dyn Account>>,
+    /// The store claim while it has not answered. A claim that lands after
+    /// the reservation is released advances the epoch past a retry's claim
+    /// and fences the retry's writer out, so cleanup joins it (never aborts:
+    /// a dropped claim future need not cancel work the store handed off).
+    claim: Option<tokio::task::JoinHandle<Result<writer::FencedStore, Error>>>,
     writer: Option<tokio::task::JoinHandle<()>>,
     close_timeout: Duration,
     runtime: tokio::runtime::Handle,
@@ -50,6 +55,7 @@ impl AttachingWriter {
     fn launch_cleanup(&mut self) -> tokio::sync::oneshot::Receiver<()> {
         let lifecycle = self.lifecycle.take();
         let account = self.account.take();
+        let claim = self.claim.take();
         let writer = self.writer.take();
         let close_timeout = self.close_timeout;
         let bandwidth_budget = self.bandwidth_budget.take();
@@ -99,7 +105,30 @@ impl AttachingWriter {
                 // Decided now, after the close, not at the abort: a writer that
                 // finished meanwhile needs no join, and must not cost an immediate
                 // retry a spurious refusal.
-                if let Some(writer) = aborted_writer.filter(|writer| !writer.is_finished()) {
+                if let Some(claim) = claim.filter(|claim| !claim.is_finished()) {
+                    // Attach was dropped while the store claim was pending.
+                    // Hold the id until the claim answers: its reply is its
+                    // terminal outcome, after which it cannot advance the
+                    // epoch past a retry's claim. Unbounded, like the aborted
+                    // writer join below; a retry meanwhile is refused
+                    // `AccountAlreadyAttached`.
+                    let _ = bounded_done.send(());
+                    if let Err(error) = claim.await {
+                        // No reply exists for a panicked or shut-down claim.
+                        // The id is released anyway rather than reserved for
+                        // the process lifetime; a claim the store handed off
+                        // can still land late, the same residue the store
+                        // contract names for handed-off work.
+                        tracing::error!(
+                            target: "bifrost.sync.attach",
+                            error = %error,
+                            "the attachment claim task ended without a reply; releasing the account"
+                        );
+                    }
+                    if let Some((inflight, account_id)) = lifecycle {
+                        inflight.lock().await.remove(&account_id);
+                    }
+                } else if let Some(writer) = aborted_writer.filter(|writer| !writer.is_finished()) {
                     let _ = bounded_done.send(());
                     // Observe the aborted writer's exit before the id is reusable.
                     // Its outcome is already known to be a forfeit; only the exit
@@ -206,6 +235,7 @@ impl SyncEngine {
         let mut cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&self.lifecycle_inflight), account_id.clone())),
             account: None,
+            claim: None,
             writer: None,
             close_timeout: self.config.detach_timeout,
             runtime: tokio::runtime::Handle::current(),
@@ -329,9 +359,19 @@ impl SyncEngine {
         // to this attachment: work an earlier owner handed off and the store
         // lands later is refused at its point of effect. Inside the lifecycle
         // reservation, so an abandoned claim of this engine can never overtake
-        // a retry; a failed attach's cleanup writes only under this fence.
-        let fenced =
-            Arc::new(writer::FencedStore::claim(Arc::clone(&self.checkpoints), &account_id).await?);
+        // a retry: the claim runs as a task cleanup owns, and a cancelled
+        // attach's cleanup joins it before the id is released. A failed
+        // attach's cleanup writes only under this fence.
+        let claim = cleanup.claim.insert(tokio::spawn({
+            let store = Arc::clone(&self.checkpoints);
+            let account = account_id.clone();
+            async move { writer::FencedStore::claim(store, &account).await }
+        }));
+        let claimed = claim.await;
+        cleanup.claim = None;
+        let fenced = Arc::new(claimed.map_err(|error| {
+            Error::CheckpointStore(format!("the attachment claim task failed: {error}"))
+        })??);
         // A ledger row the store read but cannot decode (`LedgerUnreadable`:
         // corrupt, older than this build reads, or written by a newer build)
         // is discarded, not refused: refusing failed every attach of the
@@ -1999,6 +2039,7 @@ mod tests {
         let mut cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&lifecycle), id.clone())),
             account: None,
+            claim: None,
             writer: Some(writer),
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
@@ -2068,6 +2109,7 @@ mod tests {
         let mut cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&lifecycle), id.clone())),
             account: None,
+            claim: None,
             writer: Some(writer),
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),
@@ -2091,6 +2133,50 @@ mod tests {
         );
     }
 
+    /// A store claim still pending when attach is dropped keeps the id
+    /// reserved until it answers, so a retry cannot claim first and then be
+    /// fenced out by the abandoned claim landing late. Bites: releasing the
+    /// reservation without joining the claim frees the id while the reply is
+    /// still held back.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_attach_holds_the_id_until_its_claim_answers() {
+        let id = AccountId("cancelled-attach-pending-claim".into());
+        let lifecycle = Arc::new(AsyncMutex::new(std::collections::HashSet::from([
+            id.clone()
+        ])));
+        let (reply, answered) = tokio::sync::oneshot::channel::<()>();
+        let claim = tokio::spawn(async move {
+            let _ = answered.await;
+            Err::<writer::FencedStore, _>(Error::ShuttingDown)
+        });
+        let mut cleanup = AttachingWriter {
+            lifecycle: Some((Arc::clone(&lifecycle), id.clone())),
+            account: None,
+            claim: Some(claim),
+            writer: None,
+            close_timeout: Duration::from_secs(1),
+            runtime: tokio::runtime::Handle::current(),
+            bandwidth_budget: None,
+            span: tracing::Span::none(),
+        };
+        let _ = cleanup.launch_cleanup().await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            lifecycle.lock().await.contains(&id),
+            "the id was released while the claim was unanswered"
+        );
+        reply.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while lifecycle.lock().await.contains(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reservation released once the claim answered");
+    }
+
     #[tokio::test]
     async fn attaching_cleanup_can_be_dropped_outside_an_entered_runtime() {
         let id = AccountId("attach-drop-outside-runtime".into());
@@ -2100,6 +2186,7 @@ mod tests {
         let cleanup = AttachingWriter {
             lifecycle: Some((Arc::clone(&lifecycle), id.clone())),
             account: None,
+            claim: None,
             writer: None,
             close_timeout: Duration::from_secs(1),
             runtime: tokio::runtime::Handle::current(),

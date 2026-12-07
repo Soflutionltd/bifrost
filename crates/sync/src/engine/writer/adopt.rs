@@ -188,23 +188,22 @@ impl Writer {
             return Ok(false);
         };
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut accrue = self.store.accrue(ledger);
         let now = jiff::Timestamp::now().as_second();
         match lookup {
             // A token handed back in memory, never encoded, still carries its
             // live claim rather than codec-restored reports.
             ClaimLookup::Apply(claim) => {
                 for stamped in &claim.reports {
-                    ledger
-                        .accrue()
-                        .ingest_debt_only(&stamped.report, stamped.generation, now);
+                    accrue.ingest_debt_only(&stamped.report, stamped.generation, now);
                 }
             }
             ClaimLookup::Replay(reports) => {
                 for report in &reports {
-                    ledger.accrue().replay_ack_debt(report, now);
+                    accrue.replay_ack_debt(report, now);
                 }
             }
-            ClaimLookup::Folded(reports) => ledger.accrue().admit_folded_debt(&reports, now),
+            ClaimLookup::Folded(reports) => accrue.admit_folded_debt(&reports, now),
             // Behind a reset or discard fence the position is refused, as a
             // fenced foreign receipt is on the ordinary path; its debt reaches
             // the ledger there.

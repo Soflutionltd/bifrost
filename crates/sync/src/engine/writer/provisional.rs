@@ -327,7 +327,7 @@ impl Writer {
         // it) and the writer never unloads it.
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         for scope in &condemned {
-            ledger.owe_purge(scope, PurgeLane::Change);
+            store.accrue(ledger).owe_purge(scope, PurgeLane::Change);
         }
         if let Err(error) = persist_ledger_only(&account_id, &store, ledger).await {
             tracing::warn!(
