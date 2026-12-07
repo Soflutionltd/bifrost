@@ -635,7 +635,14 @@ pub(in crate::engine) async fn reattach_phased(
             reset_fences.push((scope.clone(), fence));
             selection_resets.insert(scope.clone(), epoch);
         }
-        ctx.writer.prepare_selection_resets(reset_fences).await?;
+        // The demands are this attempt's staged state: armed before the
+        // request is queued, so a drop while it waits still rolls them back.
+        if !reset_fences.is_empty() {
+            guard.rollback_owed = true;
+        }
+        ctx.writer
+            .prepare_selection_resets(guard.attempt, reset_fences)
+            .await?;
 
         pacing.observed = false;
         pacing.failed_keys.clear();

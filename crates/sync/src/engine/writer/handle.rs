@@ -444,6 +444,7 @@ impl WriterHandle {
         scope: CursorScope,
         fence: crate::cursor::ScopeFence,
         reason: crate::RebaselineReason,
+        attempt: Option<crate::engine::ReattachAttempt>,
     ) -> Result<(), Error> {
         let (done, recv) = oneshot::channel();
         self.tx
@@ -451,6 +452,7 @@ impl WriterHandle {
                 scope,
                 fence,
                 reason,
+                attempt,
                 done,
             })
             .await
@@ -460,6 +462,7 @@ impl WriterHandle {
 
     pub(crate) async fn prepare_selection_resets(
         &self,
+        attempt: crate::engine::ReattachAttempt,
         scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
     ) -> Result<(), Error> {
         if scopes.is_empty() {
@@ -467,7 +470,11 @@ impl WriterHandle {
         }
         let (done, recv) = oneshot::channel();
         self.tx
-            .send(WriterRequest::PrepareSelectionResets { scopes, done })
+            .send(WriterRequest::PrepareSelectionResets {
+                attempt,
+                scopes,
+                done,
+            })
             .await
             .map_err(|_| Error::ShuttingDown)?;
         recv.await.map_err(|_| Error::ShuttingDown)?

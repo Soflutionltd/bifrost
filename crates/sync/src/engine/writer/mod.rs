@@ -314,9 +314,13 @@ impl Writer {
         let Some(ledger) = self.ledger.as_ref() else {
             return;
         };
-        if PurgeLane::ALL.iter().all(|lane| {
-            ledger.purges_owed(*lane).is_empty() && ledger.retirements_owed(*lane).is_empty()
-        }) {
+        // An aborted reattach's demand rollback whose write was refused is
+        // carried here too (`ProvisionalRows::rollback_unflushed`).
+        if !self.provisional.rollback_unflushed
+            && PurgeLane::ALL.iter().all(|lane| {
+                ledger.purges_owed(*lane).is_empty() && ledger.retirements_owed(*lane).is_empty()
+            })
+        {
             return;
         }
         if let Err(error) = persist_ledger_only(&self.account_id, &self.store, ledger).await {
@@ -778,12 +782,20 @@ impl Writer {
                 scope,
                 fence,
                 reason,
+                attempt,
                 done,
             } => {
-                let _ = done.send(self.ensure_rebaseline_demand(scope, fence, reason).await);
+                let _ = done.send(
+                    self.ensure_rebaseline_demand(scope, fence, reason, attempt)
+                        .await,
+                );
             }
-            WriterRequest::PrepareSelectionResets { scopes, done } => {
-                let _ = done.send(self.prepare_selection_resets(scopes).await);
+            WriterRequest::PrepareSelectionResets {
+                attempt,
+                scopes,
+                done,
+            } => {
+                let _ = done.send(self.prepare_selection_resets(attempt, scopes).await);
             }
             WriterRequest::BeginTopologyTransition { transition, done } => {
                 if let Some(delivery) = self.coverage.bound_delivery() {

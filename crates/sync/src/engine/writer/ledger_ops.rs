@@ -156,20 +156,26 @@ impl Writer {
         scope: CursorScope,
         fence: crate::cursor::ScopeFence,
         reason: crate::RebaselineReason,
+        attempt: Option<crate::engine::ReattachAttempt>,
     ) -> Result<(), Error> {
         if self.coverage.scope_fence(&scope) != fence {
             return Err(Error::Superseded);
         }
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
-        let target = crate::RebaselineTarget::Scope(scope);
+        let target = crate::RebaselineTarget::Scope(scope.clone());
         if !ledger
             .rebaseline_demands()
             .iter()
             .any(|demand| demand.target == target)
         {
+            let demand = crate::RebaselineDemand::new(target, reason);
+            let id = demand.id;
             let mut staged = ledger.stage();
-            staged.put_rebaseline_demand(crate::RebaselineDemand::new(target, reason));
+            staged.put_rebaseline_demand(demand);
             persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+            if let Some(attempt) = attempt {
+                self.provisional.record_demand(attempt, ledger, &scope, id);
+            }
             staged.commit(ledger);
         }
         Ok(())
@@ -178,8 +184,11 @@ impl Writer {
     /// Replace the demands for retargeted slots in one durable write. The
     /// caller holds their establishment owners until it fences the old
     /// selections, so an old repair cannot start with one of these new ids.
+    /// The demands are `attempt`'s staged state: its abort puts back what
+    /// they replaced (`Writer::unwind_staged_demands`).
     pub(super) async fn prepare_selection_resets(
         &mut self,
+        attempt: crate::engine::ReattachAttempt,
         scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
     ) -> Result<(), Error> {
         if scopes
@@ -190,13 +199,19 @@ impl Writer {
         }
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let mut staged = ledger.stage();
+        let mut written = Vec::new();
         for (scope, _) in scopes {
-            staged.put_rebaseline_demand(crate::RebaselineDemand::new(
-                crate::RebaselineTarget::Scope(scope),
+            let demand = crate::RebaselineDemand::new(
+                crate::RebaselineTarget::Scope(scope.clone()),
                 crate::RebaselineReason::RestartScope,
-            ));
+            );
+            written.push((scope, demand.id));
+            staged.put_rebaseline_demand(demand);
         }
         persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+        for (scope, id) in &written {
+            self.provisional.record_demand(attempt, ledger, scope, *id);
+        }
         staged.commit(ledger);
         Ok(())
     }
@@ -275,15 +290,17 @@ impl Writer {
         }
         if let Err(error) = persist_ledger_only(&self.account_id, &self.store, &staged).await {
             self.swap_reconciled(previous);
+            delivery.topology_verdict_resolved(token, crate::delivery::VerdictWrite::Failed);
             return Err(error);
         }
         staged.commit(ledger);
-        // An unresolved verdict leaves the issuance live: if its holder
-        // departs, the marker is reissued so a later Reconciled can still
-        // settle the demand.
-        if reconciled {
-            delivery.topology_acknowledged(token);
-        }
+        // The gate follows the verdict just recorded: a Reconciled one stops
+        // reissues, an Unresolved one (even after a Reconciled on the same
+        // issuance, whose proof the swap above just forgot) leaves the
+        // issuance reissuable, so a later Reconciled can still settle the
+        // demand once its holders depart.
+        delivery
+            .topology_verdict_resolved(token, crate::delivery::VerdictWrite::Landed { reconciled });
         self.after_parent_cleared(outcome.parent_cleared);
         Ok(crate::TopologyAckOutcome::Recorded {
             account_settled: outcome.parent_cleared,

@@ -328,10 +328,12 @@ pub(crate) enum Probe {
     /// A correlated `ErrorItemNotFound`, or the item answered as no longer
     /// mail. The id is gone from the mail projection: emit `Destroyed`.
     Gone,
-    /// The item answered as mail, or the answer settled nothing (no class, a
-    /// malformed or uncorrelated reply). Keep it tracked; the next scan asks
-    /// again.
+    /// The item answered as mail. Keep it tracked.
     Kept,
+    /// The answer settled nothing (no class, a malformed or uncorrelated
+    /// reply). Keep it tracked; the next scan asks again. A cycle with an
+    /// undecided probe certifies no frontier: a deletion may be unreported.
+    Undecided,
 }
 
 /// The ids a complete full scan cannot judge off its own rows: every id the
@@ -1178,6 +1180,15 @@ async fn fetch_rebaseline_items(
         // A row with no class has no settled mail eligibility: dropping it
         // would certify a membership that omits a possibly live message.
         || page.items.iter().any(|item| item.item_class.is_empty())
+        // A mail row with no ChangeKey has no version the next scan can
+        // compare against: the continuation could absorb an update to it
+        // unreported, so it could never certify. Refusing keeps the demand
+        // owed and the repair retried, rather than installing a cursor that
+        // holds the account demand for good.
+        || page
+            .items
+            .iter()
+            .any(|item| item.is_mail() && item.change_key.is_none())
     {
         return Ok(None);
     }
@@ -1699,6 +1710,11 @@ fn public_folder_inventory(
             boundary_ids,
             degraded,
             warned_classes: unhandled.clone(),
+            // A repair's single response lists the folder at one state, every
+            // mail row keyed (`fetch_rebaseline_items`): the baseline stands
+            // for exactly what the consumer is about to hold, so the
+            // continuation may certify.
+            continuous: rebaseline && !degraded,
         };
         let cursor = match encode_cursor(scope.clone(), GraphCursorPayload::public_folder(first)) {
             Ok(cursor) => cursor,
@@ -1743,6 +1759,10 @@ enum PollOutcome {
         changes: Vec<Change>,
         warnings: Vec<Warning>,
         cursor: Box<PublicFolderCursor>,
+        /// The cycle observed every change kind through the instant sampled
+        /// before its first request (see `reduce_public_folder_poll`): end
+        /// with `SyncEvent::CaughtUp`.
+        certified: bool,
     },
 }
 
@@ -1751,10 +1771,22 @@ enum PollOutcome {
 /// a deletion reconcile was due AND fetched) are already-fetched data, so
 /// every branch of the emission/paging contract is testable without a live
 /// EWS server. `now` is the reconcile clock stamped into `last_full_scan_at`.
+///
+/// `atomic` says the scan is one exhaustive `FindItem` response
+/// (`fetch_rebaseline_items`), a membership listing at one state. Only such a
+/// cycle can certify its frontier, and only when the cursor's baseline has
+/// stood for the consumer since its repair (`PublicFolderCursor::continuous`),
+/// every listed mail row carries a ChangeKey (an update comparison against a
+/// missing key is inconclusive), and every probe decided. Then the poll
+/// covered arrivals, the scan arrivals below the watermark, updates and
+/// deletions, all through an instant before the poll's first request. A
+/// scanless cycle sees no deletion and no update, and a paged scan can tear,
+/// so neither certifies.
 fn reduce_public_folder_poll(
     mut pf: PublicFolderCursor,
     poll: &ItemWalk,
     scan: Option<&ItemWalk>,
+    atomic: bool,
     probes: &std::collections::HashMap<String, Probe>,
     now: u64,
 ) -> PollOutcome {
@@ -1771,6 +1803,7 @@ fn reduce_public_folder_poll(
     // complete incremental poll, or a range the scan cannot page through
     // would stop every arrival reaching an Outlook user.
     let scan = scan.filter(|scan| scan.complete);
+    let was_continuous = pf.continuous;
     // Judged against the cursor as it stood, before this poll moves it.
     let candidates: HashSet<String> = scan
         .map(|scan| scan_candidates(&pf, poll, scan))
@@ -1780,6 +1813,9 @@ fn reduce_public_folder_poll(
 
     let poll = admit_mail(poll.clone());
     let scan = scan.cloned().map(admit_mail);
+    let keyed_scan = scan
+        .as_ref()
+        .is_some_and(|scan| scan.items.iter().all(|item| item.change_key.is_some()));
 
     let folder = FolderId(pf.folder_id.clone());
     let mut changes: Vec<Change> = Vec::new();
@@ -1928,6 +1964,21 @@ fn reduce_public_folder_poll(
         // observations it had: the prior baseline's, or for an admission made
         // this cycle, the poll row's.
         let mut versions = item_versions(&scan.items);
+        // A listed row whose ChangeKey went unobserved keeps the key the
+        // consumer's copy was last compared against, so the next keyed scan
+        // still reports an update made meanwhile rather than seeding it.
+        let keyless: HashSet<&str> = scan
+            .items
+            .iter()
+            .filter(|item| item.change_key.is_none())
+            .map(|item| item.item_id.as_str())
+            .collect();
+        versions.extend(
+            pf.live_versions
+                .iter()
+                .filter(|(id, _)| keyless.contains(id.as_str()))
+                .cloned(),
+        );
         let mut flags = item_flags(&scan.items);
         if !retained.is_empty() {
             let keep: HashSet<&str> = retained.iter().map(String::as_str).collect();
@@ -2025,6 +2076,19 @@ fn reduce_public_folder_poll(
     }
 
     pf.boundary_ids = boundary;
+    // Continuity ends where the baseline stops standing for the consumer:
+    // a degraded baseline drops ids, and a tracked id with no recorded
+    // ChangeKey can absorb an update unreported.
+    if pf.continuous {
+        let keyed: HashSet<&str> = pf.live_versions.iter().map(|(id, _)| id.as_str()).collect();
+        pf.continuous = !pf.degraded && pf.live_ids.iter().all(|id| keyed.contains(id.as_str()));
+    }
+    let certified = atomic
+        && scan.is_some()
+        && keyed_scan
+        && was_continuous
+        && pf.continuous
+        && probes.values().all(|probe| *probe != Probe::Undecided);
 
     // (d) Warn once per folder lifetime on newly-seen unhandled classes,
     // pooling the incremental poll's and the full scan's observations.
@@ -2048,6 +2112,7 @@ fn reduce_public_folder_poll(
         changes,
         warnings,
         cursor: Box::new(pf),
+        certified,
     }
 }
 
@@ -2132,6 +2197,9 @@ pub(crate) fn public_folder_changes_stream(
             Some(watermark) => LiveRead::Since(watermark),
             None => LiveRead::Whole,
         };
+        // Sampled before the first request: everything a certified cycle
+        // observed was already true at this instant (`LiveFrontier`).
+        let frontier = bifrost_types::LiveFrontier::new(tokio::time::Instant::now());
         let poll = match fetch_live_items(&ews, &pf.folder_id, read, &pf.routing).await {
             Ok(walk) => walk,
             Err(error) => {
@@ -2150,9 +2218,28 @@ pub(crate) fn public_folder_changes_stream(
         // 2. Throttled deletion reconcile: fetch the full scan only when it
         // is due AND the incremental poll completed (a stalled poll retries
         // before spending a full scan).
+        //
+        // A folder that fits one response is first read the way a repair
+        // reads it, in one exhaustive `FindItem`: a listing at one state,
+        // which is what lets the cycle certify its frontier. Anything else
+        // (larger, a duplicate or classless row) falls back to the paged
+        // walk, which still reconciles but certifies nothing. The fallback
+        // stamps the scan as done like any scan, so a folder that shrinks
+        // into one response certifies at its next due scan, not at once:
+        // certification is a settlement proof, not a latency path.
         let now = now_unix_secs();
+        let mut atomic = false;
         let scan = if poll.complete && scan_due(&pf, now) {
-            match fetch_live_items(&ews, &pf.folder_id, LiveRead::Whole, &pf.routing).await {
+            let folder_ref = FolderId(pf.folder_id.clone());
+            let read = match fetch_rebaseline_items(&ews, &folder_ref, &pf.routing).await {
+                Ok(Some(walk)) => {
+                    atomic = true;
+                    Ok(walk)
+                }
+                Ok(None) => fetch_live_items(&ews, &pf.folder_id, LiveRead::Whole, &pf.routing).await,
+                Err(error) => Err(error),
+            };
+            match read {
                 Ok(walk) => Some(walk),
                 Err(error) => {
                     let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
@@ -2194,13 +2281,14 @@ pub(crate) fn public_folder_changes_stream(
             let headers = pf.routing.headers();
             for id in scan_candidates(&pf, &poll, scan) {
                 let verdict = match ews.item_presence(&id, &headers).await {
-                    Ok(item) if item.item_class.is_empty() || item.is_mail() => Probe::Kept,
+                    Ok(item) if item.item_class.is_empty() => Probe::Undecided,
+                    Ok(item) if item.is_mail() => Probe::Kept,
                     Ok(_) => Probe::Gone,
                     Err(EwsError::SoapFault {
                         code: crate::ews::SoapFaultCode::ErrorItemNotFound,
                         ..
                     }) => Probe::Gone,
-                    Err(EwsError::MalformedXml(_)) => Probe::Kept,
+                    Err(EwsError::MalformedXml(_)) => Probe::Undecided,
                     Err(error) => {
                         let ctx = GraphErrorContext::ews(AccountOperation::SyncChanges)
                             .with_scope(ErrorScope::Cursor(scope.clone()));
@@ -2213,7 +2301,7 @@ pub(crate) fn public_folder_changes_stream(
             }
         }
 
-        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), &probes, now) {
+        match reduce_public_folder_poll(*pf, &poll, scan.as_ref(), atomic, &probes, now) {
             PollOutcome::Retry => {
                 // An incomplete walk: no batch, no checkpoint. Retry next
                 // cycle (the folder id is stable across the moved cursor).
@@ -2225,7 +2313,7 @@ pub(crate) fn public_folder_changes_stream(
                     poll.incomplete_error(&folder.0), &scope, Some(&owner), ctx));
                 return;
             }
-            PollOutcome::Apply { changes, warnings, cursor: advanced_pf } => {
+            PollOutcome::Apply { changes, warnings, cursor: advanced_pf, certified } => {
                 // The destroy site is also the class cache's only eviction
                 // point: an id this poll just declared gone will never be
                 // hydrated again, and the cap is an admission bound, so a
@@ -2249,7 +2337,11 @@ pub(crate) fn public_folder_changes_stream(
                 };
                 let checkpoint = Checkpoint::Change(advanced.clone());
                 yield batch(changes, PageBoundary::Final, Some(advanced), tally.take());
-                yield SyncEvent::Done(Some(checkpoint));
+                yield if certified {
+                    SyncEvent::CaughtUp { checkpoint: Some(checkpoint), frontier }
+                } else {
+                    SyncEvent::Done(Some(checkpoint))
+                };
             }
         }
     })
@@ -2303,8 +2395,7 @@ mod tests {
                 <t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>
                 </t:Items></m:RootFolder>"#,
             ),
-            // The live poll, then the scan's keyset walk and its complement.
-            find_item_response(empty),
+            // The live poll, then the scan as one exhaustive response.
             find_item_response(empty),
             find_item_response(empty),
             // The scan no longer lists it, so the probe reads it on its own.
@@ -2328,12 +2419,22 @@ mod tests {
             account.rebaseline_domain(&installed).unwrap(),
         );
 
+        // The repaired continuation's first poll scans the folder in one
+        // response and every probe decides, so it certifies its frontier: the
+        // continuation certificate the account demand's children proof needs.
         let changes: Vec<_> = account.changes_stream(rebased.clone()).collect().await;
-        let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = changes.as_slice() else {
-            panic!("expected a complete live poll: {changes:?}");
+        let [
+            SyncEvent::Batch(batch),
+            SyncEvent::CaughtUp {
+                checkpoint: Some(_),
+                ..
+            },
+        ] = changes.as_slice()
+        else {
+            panic!("expected a certified live poll: {changes:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("added")]);
-        assert_eq!(script.requests().len(), 5);
+        assert_eq!(script.requests().len(), 4);
     }
 
     fn not_found_get_item() -> bifrost_net::test_support::Canned {
@@ -2372,6 +2473,11 @@ mod tests {
             find_item_response(
                 r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
             ),
+            // The one-response scan: the folder does not fit, so the paged
+            // walk runs and the cycle certifies nothing.
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="5000" IncludesLastItemInRange="false"/>"#,
+            ),
             find_item_response(&format!(
                 r#"<m:RootFolder TotalItemsInView="4" IncludesLastItemInRange="false" IndexedPagingOffset="2"><t:Items>{}</t:Items></m:RootFolder>"#,
                 rows(&["A", "B"]),
@@ -2403,7 +2509,7 @@ mod tests {
             panic!("expected a complete live poll: {events:?}");
         };
         assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("E")]);
-        assert_eq!(script.requests().len(), 6);
+        assert_eq!(script.requests().len(), 7);
         let Some(Checkpoint::Change(advanced)) = batch.checkpoint.as_ref() else {
             panic!("an applied poll checkpoints");
         };
@@ -2733,7 +2839,6 @@ mod tests {
         let (account, script) = scripted_ews_account([
             find_item_response(empty),
             find_item_response(empty),
-            find_item_response(empty),
             bifrost_net::test_support::Canned::Response {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 headers: reqwest::header::HeaderMap::new(),
@@ -2753,8 +2858,75 @@ mod tests {
         let [SyncEvent::Terminated(_)] = events.as_slice() else {
             panic!("a failed probe must terminate the poll: {events:?}");
         };
-        // The failure was the probe's, after the poll and the whole scan.
-        assert_eq!(script.requests().len(), 4);
+        // The failure was the probe's, after the poll and the one-response
+        // scan.
+        assert_eq!(script.requests().len(), 3);
+    }
+
+    /// A continuous cursor certifies only a cycle whose scan was the atomic
+    /// one-response read, fully keyed, with every probe decided. A keyless
+    /// scan row keeps its prior key (so the next keyed scan still reports an
+    /// update) without breaking continuity; degrading breaks it for good.
+    #[test]
+    fn only_an_atomic_keyed_decided_scan_of_a_continuous_cursor_certifies() {
+        let certified =
+            |pf: PublicFolderCursor, scan: &ItemWalk, atomic: bool, probes: &[(&str, Probe)]| {
+                let probes = probes
+                    .iter()
+                    .map(|(id, probe)| ((*id).to_string(), *probe))
+                    .collect();
+                let poll = walk(Vec::new(), &[], true);
+                match super::reduce_public_folder_poll(pf, &poll, Some(scan), atomic, &probes, 5) {
+                    PollOutcome::Apply {
+                        certified, cursor, ..
+                    } => (certified, *cursor),
+                    PollOutcome::Retry => panic!("a complete poll applies"),
+                }
+            };
+        let mut pf = cursor(Some("2026-01-01T00:00:00Z"), None, &["a", "b"]);
+        pf.live_versions = vec![
+            ("a".to_string(), "ck-a".to_string()),
+            ("b".to_string(), "ck-b".to_string()),
+        ];
+        pf.continuous = true;
+        let keyed = walk(vec![item("a", None, false)], &[], true);
+
+        let (yes, next) = certified(pf.clone(), &keyed, true, &[("b", Probe::Gone)]);
+        assert!(yes);
+        assert!(next.continuous);
+        assert!(!certified(pf.clone(), &keyed, false, &[("b", Probe::Gone)]).0);
+        assert!(!certified(pf.clone(), &keyed, true, &[("b", Probe::Undecided)]).0);
+        let mut broken = pf.clone();
+        broken.continuous = false;
+        assert!(!certified(broken, &keyed, true, &[("b", Probe::Gone)]).0);
+
+        let mut keyless_row = item("a", None, false);
+        keyless_row.change_key = None;
+        let keyless = walk(vec![keyless_row], &[], true);
+        let (yes, next) = certified(pf.clone(), &keyless, true, &[("b", Probe::Gone)]);
+        assert!(!yes, "an update comparison against no key is inconclusive");
+        assert!(next.continuous);
+        assert!(
+            next.live_versions
+                .contains(&("a".to_string(), "ck-a".to_string())),
+            "the prior key survives a keyless row"
+        );
+
+        let over: Vec<String> = (0..=PUBLIC_FOLDER_LIVE_IDS_CAP)
+            .map(|n| format!("m{n}"))
+            .collect();
+        let big = walk(
+            over.iter().map(|id| item(id, None, false)).collect(),
+            &[],
+            true,
+        );
+        let (yes, next) = certified(pf, &big, true, &[]);
+        assert!(!yes);
+        assert!(next.degraded);
+        assert!(
+            !next.continuous,
+            "a degraded baseline never certifies again"
+        );
     }
 
     /// The probe's verdicts drive the pure reducer: a kept id stays tracked
@@ -2785,6 +2957,7 @@ mod tests {
             pf,
             &poll,
             Some(&scan),
+            false,
             &probes,
             5,
         ));
@@ -2816,6 +2989,7 @@ mod tests {
             pf,
             &poll,
             Some(&scan),
+            false,
             &probes,
             5,
         ));
@@ -3311,6 +3485,7 @@ mod tests {
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
+            continuous: false,
         }
     }
 
@@ -3629,7 +3804,7 @@ mod tests {
             .into_iter()
             .map(|id| (id, Probe::Gone))
             .collect();
-        super::reduce_public_folder_poll(pf, poll, scan, &probes, now)
+        super::reduce_public_folder_poll(pf, poll, scan, false, &probes, now)
     }
 
     #[test]
@@ -3770,6 +3945,7 @@ mod tests {
                 changes,
                 warnings,
                 cursor,
+                ..
             } => (changes, warnings, *cursor),
             PollOutcome::Retry => panic!("complete poll must Apply"),
         }
@@ -4065,6 +4241,7 @@ mod tests {
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
+            continuous: false,
         };
         // No scan this cycle; one fresh untimestamped id pushes to cap + 1.
         let poll = walk(vec![item("fresh", None, false)], &[], true);
@@ -4105,6 +4282,7 @@ mod tests {
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
+            continuous: false,
         };
         let over_cap: Vec<EwsItem> = (0..=PUBLIC_FOLDER_LIVE_IDS_CAP)
             .map(|i| item(&format!("id{i}"), None, false))
@@ -4293,6 +4471,7 @@ mod tests {
             boundary_ids: vec!["edge".to_string()],
             degraded: false,
             warned_classes: Vec::new(),
+            continuous: false,
         };
         let poll = walk(
             vec![

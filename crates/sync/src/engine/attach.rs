@@ -1306,7 +1306,7 @@ impl SyncEngine {
             super::establish::establishment(account, &scope, lane.checkpoint.clone()).await?;
         if let Some(reason) = super::establish::rebaseline_reason(fresh, &decision) {
             writer
-                .ensure_rebaseline_demand(scope.clone(), fence, reason)
+                .ensure_rebaseline_demand(scope.clone(), fence, reason, None)
                 .await?;
         }
         match decision {
@@ -2300,7 +2300,7 @@ async fn reread_deferred(
     };
     if let Some(reason) = reason
         && let Err(error) = writer
-            .ensure_rebaseline_demand(scope.clone(), fence, reason)
+            .ensure_rebaseline_demand(scope.clone(), fence, reason, None)
             .await
     {
         return match error {

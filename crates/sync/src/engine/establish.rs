@@ -531,7 +531,13 @@ pub(in crate::engine) async fn run_establish(
         if let Some(reason) = rebaseline_reason(origin == EstablishOrigin::CreatedFresh, &decision)
         {
             writer
-                .ensure_rebaseline_demand(scope.clone(), *walk_fence, reason)
+                .ensure_rebaseline_demand(
+                    scope.clone(),
+                    *walk_fence,
+                    reason,
+                    // A reattach's staged demand is rolled back by its abort.
+                    reattach_attempt.map(|claim| claim.attempt),
+                )
                 .await?;
         }
         // The demand is durable first, so the deferred walk inherits it. A

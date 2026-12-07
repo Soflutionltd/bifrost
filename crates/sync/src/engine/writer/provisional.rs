@@ -34,7 +34,71 @@ use super::*;
 pub(super) struct ProvisionalRows {
     pub(super) rows: ProvisionalMap,
     pending_insert: Option<(CursorScope, ProvisionalRow)>,
+    /// Rebaseline demands a reattach attempt wrote while staging, in write
+    /// order, with what each replaced. See `Writer::unwind_staged_demands`.
+    pub(super) demands: HashMap<crate::engine::ReattachAttempt, Vec<StagedDemand>>,
+    /// An abort's demand rollback is applied to the live ledger but its
+    /// write was refused: the drain's flush writes the ledger even with no
+    /// purge owed, so a clean detach still makes it durable.
+    pub(super) rollback_unflushed: bool,
 }
+
+impl ProvisionalRows {
+    /// Record a demand `attempt` staged for `scope`, against the ledger as it
+    /// stood before the write (`before`).
+    pub(super) fn record_demand(
+        &mut self,
+        attempt: crate::engine::ReattachAttempt,
+        before: &crate::cursor::DebtLedger,
+        scope: &CursorScope,
+        staged: uuid::Uuid,
+    ) {
+        let target = crate::RebaselineTarget::Scope(scope.clone());
+        let prior = if let Some(demand) = before
+            .rebaseline_demands()
+            .iter()
+            .find(|demand| demand.target == target)
+        {
+            // A demand another attempt staged and has not settled is not this
+            // attempt's prior: that attempt's abort may still be queued behind
+            // this write and, seeing this id, would leave it alone. Inherit
+            // what THAT write replaced, so whichever attempt aborts last
+            // restores the state before either staged anything.
+            self.demands
+                .iter()
+                .filter(|(other, _)| **other != attempt)
+                .flat_map(|(_, staged)| staged.iter())
+                .find(|entry| entry.scope == *scope && entry.staged == demand.id)
+                .map_or_else(
+                    || StagedPrior::Demand(demand.clone()),
+                    |entry| entry.prior.clone(),
+                )
+        } else if let Some((_, namespace)) = before
+            .rebaseline_repaired()
+            .iter()
+            .find(|(repaired, _)| repaired == scope)
+        {
+            StagedPrior::Repaired(namespace.clone())
+        } else {
+            StagedPrior::Nothing
+        };
+        self.demands.entry(attempt).or_default().push(StagedDemand {
+            scope: scope.clone(),
+            staged,
+            prior,
+        });
+    }
+}
+
+/// One rebaseline demand a reattach attempt staged: the id it wrote for
+/// `scope`, and the ledger state for that scope it replaced.
+pub(super) struct StagedDemand {
+    pub(super) scope: CursorScope,
+    pub(super) staged: uuid::Uuid,
+    pub(super) prior: StagedPrior,
+}
+
+use crate::cursor::StagedRebaselinePrior as StagedPrior;
 
 pub(super) type ProvisionalMap = HashMap<CursorScope, ProvisionalRow>;
 
@@ -291,7 +355,53 @@ impl Writer {
             "failed to roll back replacement cursor after aborted reattach",
         )
         .await;
+        self.unwind_staged_demands(attempt).await;
         let _ = done.send(());
+    }
+
+    /// Roll back every rebaseline demand `attempt` wrote while staging (a
+    /// staged establishment's demand, a retargeted slot's reset), newest
+    /// first, so a scope written twice returns to its state before the
+    /// first write. A scope whose staged demand is no longer outstanding
+    /// under that id (settled, or replaced by a later reset or account
+    /// clear) is left alone: the ledger moved on without the attempt.
+    ///
+    /// Without this, a demand staged for a scope the replacement discovered
+    /// and the old discovery never listed has no binding and no installed
+    /// cursor once the attempt aborts: nothing sweeps it, and under an
+    /// incomplete discovery nothing resolves it, so it would hold the
+    /// account demand. An Outlook user whose reconnect failed expects the
+    /// account exactly as it was before the attempt.
+    ///
+    /// The rollback is applied to the live ledger first, as a sticky
+    /// accrual, then written. A refused write leaves it for the next ledger
+    /// write, and the drain's flush (`rollback_unflushed`) at a detach. A
+    /// verdict this writer never serves (detach stopped it, or a crash)
+    /// leaves the staged demands durable; that residue is not covered here.
+    async fn unwind_staged_demands(&mut self, attempt: crate::engine::ReattachAttempt) {
+        let Some(staged) = self.provisional.demands.remove(&attempt) else {
+            return;
+        };
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut changed = false;
+        for entry in staged.into_iter().rev() {
+            changed |= ledger.unstage_rebaseline_demand(&entry.scope, entry.staged, entry.prior);
+        }
+        if !changed {
+            return;
+        }
+        match persist_ledger_only(&self.account_id, &self.store, ledger).await {
+            Ok(()) => self.provisional.rollback_unflushed = false,
+            Err(error) => {
+                self.provisional.rollback_unflushed = true;
+                tracing::warn!(
+                    target: "bifrost.sync.reopen",
+                    account = ?self.account_id,
+                    error = %error,
+                    "could not write the rollback of an aborted reattach's rebaseline demands"
+                );
+            }
+        }
     }
 
     /// Delete rows a reattach verdict condemned (an abort's, or the rows a
@@ -400,6 +510,8 @@ impl Writer {
         attempt: crate::engine::ReattachAttempt,
         admitted: &HashSet<CursorScope>,
     ) {
+        // The cutover installed the replacement: its staged demands stand.
+        self.provisional.demands.remove(&attempt);
         let owned: Vec<_> = self
             .provisional
             .rows

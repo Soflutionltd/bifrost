@@ -242,7 +242,9 @@ pub enum Rebaseline {
     /// the receivers that took its Begin. The batch's entries and removals
     /// are STAGED under the attempt, not applied: a complete End applies
     /// them; an incomplete End, a cutover's Topology marker or a restart
-    /// discards them, so an abandoned attempt materializes nothing.
+    /// discards them, so an abandoned attempt materializes nothing. Only a
+    /// Topology marker of ANOTHER `discovery` abandons a stage; a reissue of
+    /// the same discovery leaves it open.
     Entries { demand: [u8; 16], attempt: [u8; 16] },
     /// Closes the attempt. Delivered only to receivers that took its Begin.
     /// A complete End carries the rebased change checkpoint and an
@@ -260,14 +262,23 @@ pub enum Rebaseline {
     /// Scope-to-namespace bindings, published in-band before any data of
     /// the attach or cutover it describes. With a `demand`, it is a
     /// destructive disposition the consumer commits at its stream position
-    /// and acknowledges with a `TopologyVerdict`; `evidence` identifies the
-    /// discovery it describes, and an acknowledgement for any evidence but
-    /// the current one settles nothing. Without one, it is a provenance
-    /// snapshot (a receiver's bootstrap): bindings only, no removal
-    /// authority.
+    /// and acknowledges with a `TopologyVerdict`. Without one, it is a
+    /// provenance snapshot (a receiver's bootstrap): bindings only, no
+    /// removal authority.
+    ///
+    /// Two identities. `discovery` names the committed discovery and changes
+    /// only at an attach or a cutover: a marker whose `discovery` differs
+    /// from the one a staged attempt began under abandons that stage, as an
+    /// incomplete End would. `issuance` names this copy of the marker and
+    /// is re-minted on every reissue of the same discovery (a holder
+    /// departed, the demand changed, a transition aborted): an
+    /// acknowledgement for any issuance but the current one settles
+    /// nothing, and a reissue does not touch an open stage. Compare
+    /// discovery ids only along one receiver's stream, in stream order.
     Topology {
         demand: Option<[u8; 16]>,
-        evidence: [u8; 16],
+        discovery: [u8; 16],
+        issuance: [u8; 16],
         topology: TopologyEvidence,
     },
 }

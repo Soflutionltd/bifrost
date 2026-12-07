@@ -1052,6 +1052,19 @@ impl std::ops::DerefMut for StagedLedger {
     }
 }
 
+/// What a scope demand staged by a reattach attempt replaced, so its abort
+/// can put it back (`DebtLedger::unstage_rebaseline_demand`).
+#[derive(Debug, Clone)]
+pub(crate) enum StagedRebaselinePrior {
+    /// No demand and no repaired child for the scope.
+    Nothing,
+    /// An outstanding demand, restored verbatim (id and binding), so an
+    /// attempt the live incarnation runs for it can still settle it.
+    Demand(RebaselineDemand),
+    /// A repaired child of the account demand, with its binding.
+    Repaired(bifrost_types::NamespaceId),
+}
+
 impl DebtLedger {
     /// Outstanding account and scope rebaselines, in ledger order.
     pub fn rebaseline_demands(&self) -> &[RebaselineDemand] {
@@ -1087,6 +1100,44 @@ impl DebtLedger {
         } else {
             self.rebaseline_demands.push(demand);
         }
+    }
+
+    /// Undo a scope demand an aborted reattach staged: if `scope`'s
+    /// outstanding demand is still `staged`, put back what it replaced (an
+    /// outstanding demand verbatim, a repaired child, or nothing). Answers
+    /// whether the ledger changed. A repaired child is only restored while an
+    /// account demand still stands to own it.
+    pub(crate) fn unstage_rebaseline_demand(
+        &mut self,
+        scope: &CursorScope,
+        staged: uuid::Uuid,
+        prior: StagedRebaselinePrior,
+    ) -> bool {
+        let target = RebaselineTarget::Scope(scope.clone());
+        let Some(at) = self
+            .rebaseline_demands
+            .iter()
+            .position(|demand| demand.target == target && demand.id == staged)
+        else {
+            return false;
+        };
+        match prior {
+            StagedRebaselinePrior::Demand(demand) => self.rebaseline_demands[at] = demand,
+            StagedRebaselinePrior::Repaired(namespace) => {
+                self.rebaseline_demands.remove(at);
+                if self
+                    .rebaseline_demands
+                    .iter()
+                    .any(|demand| demand.target == RebaselineTarget::Account)
+                {
+                    self.rebaseline_repaired.push((scope.clone(), namespace));
+                }
+            }
+            StagedRebaselinePrior::Nothing => {
+                self.rebaseline_demands.remove(at);
+            }
+        }
+        true
     }
 
     pub(crate) fn rebaseline_after_account_clear(&mut self, reason: RebaselineReason) {

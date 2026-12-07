@@ -95,16 +95,20 @@ async fn attach(
     engine
 }
 
-fn marker(event: &MultiplexerEvent) -> (Option<[u8; 16]>, [u8; 16]) {
+/// The marker's demand, discovery id and issuance id.
+fn marker(event: &MultiplexerEvent) -> (Option<[u8; 16]>, [u8; 16], [u8; 16]) {
     let SyncEvent::Batch(batch) = event.event.as_ref() else {
         panic!("expected a marker batch, got {:?}", event.event);
     };
     match batch.items.as_slice() {
         [
             Change::Rebaseline(Rebaseline::Topology {
-                demand, evidence, ..
+                demand,
+                discovery,
+                issuance,
+                ..
             }),
-        ] => (*demand, *evidence),
+        ] => (*demand, *discovery, *issuance),
         other => panic!("expected a topology marker, got {other:?}"),
     }
 }
@@ -126,7 +130,7 @@ async fn a_destructive_marker_resolves_only_authoritative_absence() {
     let engine = attach(&id, &store, vec![Arc::new(account())]).await;
     let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
     let event = first(&mut receiver);
-    let (demand, _) = marker(&event);
+    let (demand, _, _) = marker(&event);
     assert!(
         demand.is_some(),
         "an outstanding demand makes it destructive"
@@ -134,7 +138,7 @@ async fn a_destructive_marker_resolves_only_authoritative_absence() {
     let token = event.topology_token().expect("destructive token");
 
     let mut stale = token;
-    stale.evidence = [0; 16];
+    stale.issuance = [0; 16];
     assert_eq!(
         engine
             .ack_topology(&id, stale, TopologyVerdict::Reconciled)
@@ -176,8 +180,9 @@ async fn a_destructive_marker_resolves_only_authoritative_absence() {
     engine.detach(&id).await.expect("detach");
 }
 
-/// Once the only receiver holding the destructive marker departs, the next
-/// subscriber gets it again under a fresh id, and the departed receiver's
+/// Once the only receiver holding the destructive marker departs, the
+/// receiver still live gets it again under a fresh issuance id but the same
+/// discovery id (a stage it opened stays valid), and the departed receiver's
 /// token is stale.
 #[tokio::test(start_paused = true)]
 async fn a_departed_holder_gets_the_marker_reissued() {
@@ -185,20 +190,24 @@ async fn a_departed_holder_gets_the_marker_reissued() {
     let store = seeded(&id).await;
     let engine = attach(&id, &store, vec![Arc::new(account())]).await;
     let mut first_receiver = engine.account_changes_stream(&id).expect("subscribe");
-    let old = first(&mut first_receiver)
-        .topology_token()
-        .expect("destructive");
+    let old_event = first(&mut first_receiver);
+    let old = old_event.topology_token().expect("destructive");
+    let (_, old_discovery, _) = marker(&old_event);
     // A second receiver while the first holds it: a provenance snapshot.
     let mut second = engine.account_changes_stream(&id).expect("subscribe");
     assert!(first(&mut second).topology_token().is_none());
     drop(first_receiver);
     // The departure reissued it to the receiver still live.
-    let reissued = second
+    let reissued_event = second
         .try_recv()
-        .expect("reissued to the remaining receiver")
-        .topology_token()
-        .expect("destructive");
-    assert_ne!(reissued.evidence(), old.evidence());
+        .expect("reissued to the remaining receiver");
+    let reissued = reissued_event.topology_token().expect("destructive");
+    assert_ne!(reissued.issuance(), old.issuance());
+    assert_eq!(
+        marker(&reissued_event).1,
+        old_discovery,
+        "a reissue names the same discovery"
+    );
     assert_eq!(reissued.demand(), old.demand());
     assert_eq!(
         engine
@@ -226,15 +235,21 @@ async fn a_cutover_publishes_a_new_marker() {
     let store = seeded(&id).await;
     let engine = attach(&id, &store, vec![Arc::new(account()), Arc::new(account())]).await;
     let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
-    let before = first(&mut receiver).topology_token().expect("destructive");
+    let before_event = first(&mut receiver);
+    let before = before_event.topology_token().expect("destructive");
     engine.reattach(&id).await.expect("cutover");
-    let after = loop {
+    let (after, after_event) = loop {
         let event = receiver.try_recv().expect("cutover marker");
         if let Some(token) = event.topology_token() {
-            break token;
+            break (token, event);
         }
     };
-    assert_ne!(after.evidence(), before.evidence());
+    assert_ne!(after.issuance(), before.issuance());
+    assert_ne!(
+        marker(&after_event).1,
+        marker(&before_event).1,
+        "a cutover names a new discovery"
+    );
     assert_eq!(
         engine
             .ack_topology(&id, before, TopologyVerdict::Reconciled)
@@ -251,4 +266,80 @@ async fn a_cutover_publishes_a_new_marker() {
     ));
     drop(receiver);
     engine.detach(&id).await.expect("detach");
+}
+
+/// A `Reconciled` verdict followed by an `Unresolved` one on the same
+/// issuance leaves the issuance owed again: when its holder then departs,
+/// the remaining receiver gets the destructive marker reissued, and a
+/// `Reconciled` on that issuance is recorded.
+#[tokio::test(start_paused = true)]
+async fn an_unresolved_verdict_after_a_reconciled_one_reissues_on_departure() {
+    let id = AccountId("topology-reverdict".into());
+    let store = seeded(&id).await;
+    let engine = attach(&id, &store, vec![Arc::new(account())]).await;
+    let mut holder = engine.account_changes_stream(&id).expect("subscribe");
+    let token = first(&mut holder).topology_token().expect("destructive");
+    let mut other = engine.account_changes_stream(&id).expect("subscribe");
+    assert!(first(&mut other).topology_token().is_none());
+    for verdict in [TopologyVerdict::Reconciled, TopologyVerdict::Unresolved] {
+        assert!(matches!(
+            engine.ack_topology(&id, token, verdict).await.expect("ack"),
+            TopologyAckOutcome::Recorded { .. }
+        ));
+    }
+    drop(holder);
+    let reissued = loop {
+        let event = other
+            .try_recv()
+            .expect("the unresolved issuance is reissued to the live receiver");
+        if let Some(token) = event.topology_token() {
+            break token;
+        }
+    };
+    assert_ne!(reissued.issuance(), token.issuance());
+    assert!(matches!(
+        engine
+            .ack_topology(&id, reissued, TopologyVerdict::Reconciled)
+            .await
+            .expect("ack"),
+        TopologyAckOutcome::Recorded { .. }
+    ));
+    drop(other);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// Gate-level: a verdict pending its ledger write defers every reissue. A
+/// holder departing meanwhile reissues nothing and a subscriber gets the
+/// snapshot; the landed verdict then decides.
+#[test]
+fn a_pending_verdict_defers_the_reissue_until_it_resolves() {
+    use crate::delivery::VerdictWrite;
+    let (tx, _ring) = tokio::sync::broadcast::channel(16);
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::new(tx));
+    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+    delivery.install_topology(bifrost_types::TopologyEvidence::default());
+    delivery.set_topology_demand(Some(uuid::Uuid::new_v4()));
+    let mut holder = delivery.subscribe(None, Arc::clone(&coverage));
+    let token = holder
+        .try_recv()
+        .expect("marker")
+        .topology_token()
+        .expect("destructive");
+    assert!(delivery.accept_topology_ack(token).is_some());
+    drop(holder);
+    let mut late = delivery.subscribe(None, Arc::clone(&coverage));
+    assert!(
+        late.try_recv()
+            .expect("bootstrap")
+            .topology_token()
+            .is_none(),
+        "pending: the subscriber gets the snapshot"
+    );
+    delivery.topology_verdict_resolved(token, VerdictWrite::Landed { reconciled: false });
+    let reissued = late
+        .try_recv()
+        .expect("the unresolved verdict leaves the marker owed")
+        .topology_token()
+        .expect("destructive");
+    assert_ne!(reissued.issuance(), token.issuance());
 }

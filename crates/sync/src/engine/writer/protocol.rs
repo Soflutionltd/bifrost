@@ -325,13 +325,17 @@ pub(crate) enum WriterRequest {
         claim_for: Option<ReattachClaim>,
         done: oneshot::Sender<Result<crate::ChangeLaneRead, ChangeRead>>,
     },
+    /// `attempt` names the reattach staging the demand, if any: its abort
+    /// rolls the demand back (`Writer::unwind_staged_demands`).
     EnsureRebaselineDemand {
         scope: CursorScope,
         fence: crate::cursor::ScopeFence,
         reason: crate::RebaselineReason,
+        attempt: Option<crate::engine::ReattachAttempt>,
         done: oneshot::Sender<Result<(), Error>>,
     },
     PrepareSelectionResets {
+        attempt: crate::engine::ReattachAttempt,
         scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
         done: oneshot::Sender<Result<(), Error>>,
     },

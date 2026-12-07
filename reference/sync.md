@@ -6468,11 +6468,19 @@ same key's return establishes fresh and owes a new child.
 
 ### Topology markers
 
-`Change::Rebaseline(Rebaseline::Topology { demand, evidence, topology })` is
-the stream's statement of which discovery its data belongs to. The issuance
-state lives in the delivery gate under its own lock (`delivery/topology.rs`),
-so a marker, a receiver's numbering and its departure are ordered with every
-data send.
+`Change::Rebaseline(Rebaseline::Topology { demand, discovery, issuance,
+topology })` is the stream's statement of which discovery its data belongs
+to. The issuance state lives in the delivery gate under its own lock
+(`delivery/topology.rs`), so a marker, a receiver's numbering and its
+departure are ordered with every data send. The marker carries two
+identities. `discovery` is minted only when an attach or cutover installs a
+discovery. `issuance` is minted again on every reissue of that discovery.
+A consumer discards a staged rebaseline attempt only on a marker whose
+`discovery` differs from the one the stage began under; a reissue leaves the
+stage open (the engine does not abandon the attempt either). The attempt's own
+lifecycle rules (an incomplete End, a restart) are unchanged. Discovery ids
+are compared along one receiver's stream, in stream order: a projection fed
+by several receivers cannot order markers across streams by id.
 
 - **Attach** installs the discovery on the gate before the slot is published,
   binding the gate to the ledger first so the writer can reach it, and
@@ -6503,10 +6511,16 @@ data send.
   rereads its lane whenever its admitted handle is not the incarnation its
   item was read under.
 - **Reissue.** A destructive issuance is kept while a live receiver that took
-  it has not acknowledged it. When the last such receiver departs, the same
-  evidence is reissued under a fresh id at the current stream position to the
-  receivers still live (or to the next subscriber); when the writer's account
-  demand changes (a runtime schema clear), every live receiver gets it.
+  it holds it and the latest verdict recorded for it is not `Reconciled`.
+  When the last holder departs, the same discovery is reissued under a fresh
+  issuance id at the current stream position to the receivers still live (or
+  to the next subscriber); when the writer's account demand changes (a
+  runtime schema clear), every live receiver gets it. While a verdict on the
+  current issuance waits for its ledger write, no reissue is decided: a
+  departure only drops its holder and a new subscriber gets the provenance
+  snapshot. Once the write answers, the gate records the verdict and, if no
+  live receiver holds an issuance still owed, reissues it to every live
+  receiver at once.
   Marker copies take a forced advisory permit and never wait for queue space:
   a reader that has stopped reading accumulates one per issuance.
 - **Transitions.** A reattach opens a topology transition in a writer turn
@@ -6523,7 +6537,11 @@ data send.
   namespace, or to an omitted namespace of an authoritative family), and
   ignores any later edge into a scope the marker made absent until a later
   marker lists it. It answers `Reconciled` if nothing it holds is `Unknown`,
-  else `Unresolved`; a later `Reconciled` for the same issuance may follow.
+  else `Unresolved`; a later verdict for the same issuance may follow in
+  either direction. The verdict that counts is the last one the writer
+  recorded, in arrival order: an `Unresolved` after a `Reconciled` forgets
+  the reconciliation proof and makes the issuance reissuable again, so a
+  consumer retries only its latest decision, never an older one.
   The writer refuses a token of any other issuance, demand or a transition in
   progress as `TopologyAckOutcome::Stale`. Otherwise one ledger write
   activates the discovery's children, resolves every Absent child (both purge
@@ -6546,7 +6564,13 @@ A provider can use a stable scope key for a slot whose native selection
 can change. Reattach asks the replacement's local
 `Account::cursor_selection_changed` classifier before retaining such a
 cursor. A proven change makes a new scope demand durable before the
-swap. The registry cut drops the old cursor and fences the old scope
+swap. A reattach that aborts before its swap rolls back every demand it
+staged (a retargeted slot's reset, a staged establishment's demand), newest
+first, to what each replaced, unless the ledger has since moved that scope's
+demand under another id. The rollback lands on the writer's live ledger first
+and is written. A refused write is carried by the next ledger write or the
+drain's flush at detach. An abort the writer never serves (a detach or a
+crash) leaves the staged demands durable. The registry cut drops the old cursor and fences the old scope
 before publishing the topology marker. The new generation owns the
 scope restart. Attach also checks stored cursors so it can restart from
 a crash that left the previous selection's checkpoint on disk.

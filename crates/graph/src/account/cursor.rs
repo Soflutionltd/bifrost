@@ -218,6 +218,16 @@ pub(crate) struct PublicFolderCursor {
     /// -> empty; a v1 cursor re-warns once, then converges).
     #[serde(default)]
     pub(crate) warned_classes: Vec<String>,
+    /// Whether the tracked baseline has stood for everything the consumer
+    /// was told since a rebaseline repair built it from one atomic,
+    /// fully keyed listing. Only such a cursor can end a live poll with a
+    /// continuation certificate (`SyncEvent::CaughtUp`). Cleared for good,
+    /// until the next repair, by anything that lets the baseline drop an id
+    /// or a version the consumer holds: degrading over the cap, or a
+    /// tracked row whose ChangeKey went unobserved. Additive
+    /// (`serde(default)` -> `false`: an older cursor never certifies).
+    #[serde(default)]
+    pub(crate) continuous: bool,
 }
 
 /// Public-folder EWS routing context. Carried in the cursor so the
@@ -770,6 +780,7 @@ mod tests {
             boundary_ids: vec!["b".to_string()],
             degraded: false,
             warned_classes: vec!["Task".to_string()],
+            continuous: false,
         }
     }
 

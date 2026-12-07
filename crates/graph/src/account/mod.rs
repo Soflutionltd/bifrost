@@ -1853,6 +1853,7 @@ mod tests {
             boundary_ids: Vec::new(),
             degraded: false,
             warned_classes: Vec::new(),
+            continuous: false,
         };
         encode_cursor(
             CursorScope::Folder(foreign::public_folder_id(folder)),

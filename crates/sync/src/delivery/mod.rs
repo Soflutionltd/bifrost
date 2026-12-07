@@ -10,6 +10,7 @@ mod queue;
 mod topology;
 use queue::{NumberedQueues, QueueReader, QueuedPublication};
 pub use topology::TopologyToken;
+pub(crate) use topology::VerdictWrite;
 pub(crate) use topology::{TransitionGuard, next_transition_id};
 
 /// Whether an event concerns the whole attachment or one real cursor.
@@ -1504,9 +1505,19 @@ impl ChangeDelivery {
         self.guard().topology.accept(token)
     }
 
-    /// The writer committed the acknowledgement of `token`.
-    pub(crate) fn topology_acknowledged(&self, token: TopologyToken) {
-        self.guard().topology.acknowledged(token);
+    /// The writer's answer for the verdict on `token` it accepted. Any
+    /// marker the gate now owes goes to every live receiver.
+    pub(crate) fn topology_verdict_resolved(
+        &self,
+        token: TopologyToken,
+        write: topology::VerdictWrite,
+    ) {
+        let mut state = self.guard();
+        if let Some(marker) = state.topology.verdict_resolved(token, write)
+            && state.tx.is_some()
+        {
+            state.send_marker(&self.queues, &marker, None);
+        }
     }
 
     /// The discovery the stream currently describes.

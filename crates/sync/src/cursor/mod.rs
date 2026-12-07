@@ -41,6 +41,7 @@ pub use coverage::{
 pub use envelope::{
     CursorEnvelope, ENGINE_VERSION, EnvelopeKind, MIN_MIGRATABLE, decode_envelope, encode_envelope,
 };
+pub(crate) use ledger::StagedRebaselinePrior;
 pub(crate) use ledger::check_region_proof;
 pub use ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,

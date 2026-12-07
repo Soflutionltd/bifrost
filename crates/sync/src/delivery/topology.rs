@@ -19,7 +19,7 @@ use super::{EventScope, MultiplexerEvent, ReceiverSequence};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TopologyToken {
     pub(crate) demand: [u8; 16],
-    pub(crate) evidence: [u8; 16],
+    pub(crate) issuance: [u8; 16],
 }
 
 impl TopologyToken {
@@ -31,8 +31,8 @@ impl TopologyToken {
 
     /// The marker issuance this token acknowledges.
     #[must_use]
-    pub fn evidence(&self) -> [u8; 16] {
-        self.evidence
+    pub fn issuance(&self) -> [u8; 16] {
+        self.issuance
     }
 }
 
@@ -47,11 +47,11 @@ impl MultiplexerEvent {
         batch.items.iter().find_map(|item| match item {
             Change::Rebaseline(Rebaseline::Topology {
                 demand: Some(demand),
-                evidence,
+                issuance,
                 ..
             }) => Some(TopologyToken {
                 demand: *demand,
-                evidence: *evidence,
+                issuance: *issuance,
             }),
             _ => None,
         })
@@ -83,6 +83,10 @@ impl Drop for TransitionGuard {
 pub(super) struct Issuance {
     /// The committed discovery the stream describes.
     evidence: Arc<TopologyEvidence>,
+    /// The id of that discovery, minted only by `install` (attach or
+    /// cutover). A reissue keeps it, so a receiver with a staged rebaseline
+    /// attempt can tell a reissue (keep the stage) from a cutover (discard it).
+    discovery: uuid::Uuid,
     /// The id on the current issuance of that discovery. Re-minted on every
     /// reissue, so an acknowledgement of an issuance nobody can still act on
     /// settles nothing.
@@ -92,8 +96,16 @@ pub(super) struct Issuance {
     /// Receivers the destructive issuance `issued` was enqueued to that are
     /// still live.
     holders: BTreeSet<ReceiverSequence>,
-    /// `issued` was acknowledged: nothing is reissued for it.
+    /// The latest verdict the writer recorded for `issued` was `Reconciled`:
+    /// nothing is reissued for it. An `Unresolved` recorded later clears it
+    /// again, since the writer then forgets the reconciliation proof.
     acknowledged: bool,
+    /// A verdict on `issued` was accepted and its ledger write has not
+    /// answered. Meanwhile no reissue is decided: a departure only drops its
+    /// holder and a subscriber gets the snapshot, and `verdict_resolved`
+    /// decides once the verdict's fate is known. Writer turns are serial, so
+    /// at most one verdict is pending.
+    pending: Option<uuid::Uuid>,
     /// A replacement is being staged against a discovery that may replace
     /// this one: every acknowledgement is stale until the transition ends.
     transition: Option<u64>,
@@ -109,14 +121,25 @@ impl Default for Issuance {
         Self {
             installed: false,
             evidence: Arc::new(TopologyEvidence::default()),
+            discovery: uuid::Uuid::new_v4(),
             issued: uuid::Uuid::new_v4(),
             demand: None,
             holders: BTreeSet::new(),
             acknowledged: false,
+            pending: None,
             transition: None,
             ended_through: 0,
         }
     }
+}
+
+/// The fate of an accepted verdict's ledger write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerdictWrite {
+    /// The write landed; `reconciled` is the verdict it recorded.
+    Landed { reconciled: bool },
+    /// The write was refused: the verdict counts for nothing.
+    Failed,
 }
 
 /// What one marker send is.
@@ -132,7 +155,8 @@ impl Issuance {
                 .then_some(self.demand)
                 .flatten()
                 .map(|demand| *demand.as_bytes()),
-            evidence: *self.issued.as_bytes(),
+            discovery: *self.discovery.as_bytes(),
+            issuance: *self.issued.as_bytes(),
             topology: (*self.evidence).clone(),
         });
         Marker {
@@ -152,7 +176,17 @@ impl Issuance {
 
     /// Whether the destructive marker is owed to someone who does not hold it.
     fn owes_destructive(&self) -> bool {
-        self.demand.is_some() && !self.acknowledged && self.holders.is_empty()
+        self.demand.is_some()
+            && !self.acknowledged
+            && self.holders.is_empty()
+            && self.pending.is_none()
+    }
+
+    /// Mint a fresh issuance of the current discovery.
+    fn reissue(&mut self) -> Marker {
+        self.issued = uuid::Uuid::new_v4();
+        self.pending = None;
+        self.marker(true)
     }
 
     /// A committed discovery (attach or cutover): fresh ids, nobody holds it.
@@ -160,9 +194,11 @@ impl Issuance {
     pub(super) fn install(&mut self, evidence: TopologyEvidence) -> Marker {
         self.installed = true;
         self.evidence = Arc::new(evidence);
+        self.discovery = uuid::Uuid::new_v4();
         self.issued = uuid::Uuid::new_v4();
         self.holders.clear();
         self.acknowledged = false;
+        self.pending = None;
         if let Some(transition) = self.transition.take() {
             self.ended_through = self.ended_through.max(transition);
         }
@@ -177,8 +213,7 @@ impl Issuance {
             return None;
         }
         Some(if self.owes_destructive() {
-            self.issued = uuid::Uuid::new_v4();
-            self.marker(true)
+            self.reissue()
         } else {
             self.marker(false)
         })
@@ -189,10 +224,7 @@ impl Issuance {
     /// receivers still live.
     pub(super) fn departed(&mut self, seq: ReceiverSequence) -> Option<Marker> {
         let held = self.holders.remove(&seq);
-        (held && self.owes_destructive()).then(|| {
-            self.issued = uuid::Uuid::new_v4();
-            self.marker(true)
-        })
+        (held && self.owes_destructive()).then(|| self.reissue())
     }
 
     /// The writer's account demand changed. A new demand is owed to every
@@ -204,13 +236,11 @@ impl Issuance {
         self.demand = demand;
         self.holders.clear();
         self.acknowledged = false;
+        self.pending = None;
         if !self.installed {
             return None;
         }
-        demand.map(|_| {
-            self.issued = uuid::Uuid::new_v4();
-            self.marker(true)
-        })
+        demand.map(|_| self.reissue())
     }
 
     /// Record the receivers a destructive marker was enqueued to.
@@ -239,31 +269,50 @@ impl Issuance {
         self.transition = None;
         (self.demand.is_some() && !self.acknowledged).then(|| {
             self.holders.clear();
-            self.issued = uuid::Uuid::new_v4();
-            self.marker(true)
+            self.reissue()
         })
     }
 
     /// The evidence an acknowledgement of `token` settles against, or
     /// `None` when it is stale: another issuance, another demand, or a
-    /// transition in progress.
+    /// transition in progress. An accepted verdict is pending until
+    /// `verdict_resolved`.
     pub(super) fn accept(
-        &self,
+        &mut self,
         token: TopologyToken,
     ) -> Option<(uuid::Uuid, Arc<TopologyEvidence>)> {
         let demand = self.demand?;
-        (self.transition.is_none()
-            && *self.issued.as_bytes() == token.evidence
-            && *demand.as_bytes() == token.demand)
-            .then(|| (demand, Arc::clone(&self.evidence)))
+        let accepted = self.transition.is_none()
+            && *self.issued.as_bytes() == token.issuance
+            && *demand.as_bytes() == token.demand;
+        accepted.then(|| {
+            self.pending = Some(self.issued);
+            (demand, Arc::clone(&self.evidence))
+        })
     }
 
-    /// The issuance `token` names was acknowledged: no reissue for it.
-    pub(super) fn acknowledged(&mut self, token: TopologyToken) {
-        if *self.issued.as_bytes() == token.evidence {
-            self.acknowledged = true;
-            self.holders.clear();
+    /// The writer's answer for an accepted verdict on `token`. A landed one
+    /// sets `acknowledged` to that verdict (the latest recorded verdict
+    /// counts, in the writer's arrival order), so an `Unresolved` after a
+    /// `Reconciled` makes the issuance reissuable again. Then, with the
+    /// verdict settled, the destructive marker is reissued to every live
+    /// receiver if nobody live holds it: every holder may have departed
+    /// while the verdict was pending, or while it stood reconciled.
+    /// Holders are never cleared by a verdict, so a holder that departs
+    /// after an `Unresolved` still triggers the reissue.
+    pub(super) fn verdict_resolved(
+        &mut self,
+        token: TopologyToken,
+        write: VerdictWrite,
+    ) -> Option<Marker> {
+        if *self.issued.as_bytes() != token.issuance || self.pending != Some(self.issued) {
+            return None;
         }
+        self.pending = None;
+        if let VerdictWrite::Landed { reconciled } = write {
+            self.acknowledged = reconciled;
+        }
+        (self.installed && self.owes_destructive()).then(|| self.reissue())
     }
 
     pub(super) fn in_transition(&self) -> bool {

@@ -2042,6 +2042,119 @@ async fn an_acknowledged_degraded_page_persists_its_debt() {
     writer.await.expect("writer exits");
 }
 
+/// An aborted reattach puts back every rebaseline demand it staged, newest
+/// first: a staged establishment's demand followed by a selection reset of
+/// the same scope unwinds to no demand at all, and a reset that replaced a
+/// live demand restores that demand's own id. A committed attempt's demands
+/// stand.
+#[tokio::test]
+async fn an_aborted_reattach_rolls_back_its_staged_demands() {
+    let store: Arc<DynCheckpointStore> = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let (account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
+    let handle = WriterHandle::new(tx.clone());
+    let fence = || coverage.scope_fence(&email_scope());
+    let demand_of = |ledger: &crate::DebtLedger| {
+        ledger
+            .rebaseline_demands()
+            .iter()
+            .find(|demand| demand.target == crate::RebaselineTarget::Scope(email_scope()))
+            .map(|demand| demand.id)
+    };
+    let abort = |attempt| {
+        let tx = tx.clone();
+        async move {
+            let (done, wait) = oneshot::channel();
+            tx.send(WriterRequest::ReattachAbort { attempt, done })
+                .await
+                .expect("writer alive");
+            wait.await.expect("abort answered");
+        }
+    };
+
+    let staging = crate::engine::ReattachAttempt::for_test(901);
+    handle
+        .ensure_rebaseline_demand(
+            email_scope(),
+            fence(),
+            crate::RebaselineReason::MissingCheckpoint,
+            Some(staging),
+        )
+        .await
+        .expect("staged establishment demand");
+    handle
+        .prepare_selection_resets(staging, vec![(email_scope(), fence())])
+        .await
+        .expect("staged selection reset");
+    abort(staging).await;
+    let ledger = store.get_ledger(&account).await.expect("ledger");
+    assert_eq!(demand_of(&ledger), None, "both staged writes are undone");
+
+    handle
+        .ensure_rebaseline_demand(
+            email_scope(),
+            fence(),
+            crate::RebaselineReason::MissingCheckpoint,
+            None,
+        )
+        .await
+        .expect("live demand");
+    let live = demand_of(&store.get_ledger(&account).await.expect("ledger")).expect("live");
+    let replacing = crate::engine::ReattachAttempt::for_test(902);
+    handle
+        .prepare_selection_resets(replacing, vec![(email_scope(), fence())])
+        .await
+        .expect("staged selection reset");
+    abort(replacing).await;
+    let ledger = store.get_ledger(&account).await.expect("ledger");
+    assert_eq!(
+        demand_of(&ledger),
+        Some(live),
+        "the replaced demand returns"
+    );
+
+    // A dropped attempt's abort can be served after a later attempt staged
+    // over its demand: the later attempt inherits the original prior, so
+    // the last abort still restores the live demand.
+    let (dropped, later) = (
+        crate::engine::ReattachAttempt::for_test(904),
+        crate::engine::ReattachAttempt::for_test(905),
+    );
+    for attempt in [dropped, later] {
+        handle
+            .prepare_selection_resets(attempt, vec![(email_scope(), fence())])
+            .await
+            .expect("staged selection reset");
+    }
+    abort(dropped).await;
+    abort(later).await;
+    let ledger = store.get_ledger(&account).await.expect("ledger");
+    assert_eq!(
+        demand_of(&ledger),
+        Some(live),
+        "the original demand returns"
+    );
+
+    let committed = crate::engine::ReattachAttempt::for_test(903);
+    handle
+        .prepare_selection_resets(committed, vec![(email_scope(), fence())])
+        .await
+        .expect("staged selection reset");
+    tx.send(WriterRequest::ReattachCommit {
+        attempt: committed,
+        admitted: std::collections::HashSet::new(),
+    })
+    .await
+    .expect("writer alive");
+    abort(committed).await;
+    let ledger = store.get_ledger(&account).await.expect("ledger");
+    let kept = demand_of(&ledger).expect("a committed reset stands");
+    assert_ne!(kept, live);
+
+    drop(handle);
+    drop(tx);
+    writer.await.expect("writer exits");
+}
+
 /// Routine cursor invalidation must NOT drop backfill state.
 ///
 /// `delete_backfill` drops the completion marker, and that marker is the
@@ -2111,6 +2224,7 @@ async fn a_restart_reset_preserves_completed_backfill() {
             email_scope(),
             coverage.scope_fence(&email_scope()),
             crate::RebaselineReason::MissingCheckpoint,
+            None,
         )
         .await
         .expect("reuse reset demand during establishment");

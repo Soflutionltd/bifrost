@@ -197,7 +197,7 @@ pub(in crate::engine) struct ReattachGuard {
 }
 
 /// Provisional row owner, minted by replacement-account attempts only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReattachAttempt(u64);
 
 impl ReattachAttempt {
