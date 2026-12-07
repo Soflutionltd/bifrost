@@ -60,6 +60,8 @@ pub(crate) struct Submission {
     targets: Vec<bifrost_types::ObjectId>,
     submitted: HashSet<bifrost_types::ObjectId>,
     answered: HashSet<bifrost_types::ObjectId>,
+    stopped: HashSet<bifrost_types::ObjectId>,
+    taken: Arc<std::sync::Mutex<HashSet<bifrost_types::ObjectId>>>,
     retry_ids: Vec<bifrost_types::ObjectId>,
     reconcile_at: tokio::time::Instant,
     stream_termination_advice: Option<RetryAdvice>,
@@ -78,6 +80,8 @@ impl Submission {
             submitted: targets.iter().cloned().collect(),
             targets,
             answered: HashSet::new(),
+            stopped: HashSet::new(),
+            taken: Arc::default(),
             retry_ids: Vec::new(),
             reconcile_at,
             stream_termination_advice: None,
@@ -87,6 +91,30 @@ impl Submission {
             terminated: false,
         }
     }
+    pub(crate) fn track_input<T: Send + 'static>(
+        &self,
+        targets: Vec<T>,
+        stop: bifrost_types::BulkStop,
+        id: impl Fn(&T) -> &bifrost_types::ObjectId + Send + 'static,
+    ) -> bifrost_types::AccountStream<T> {
+        let taken = Arc::clone(&self.taken);
+        let mut targets = targets.into_iter();
+        Box::pin(futures::stream::poll_fn(move |_| {
+            let mut taken = taken.lock().expect("bulk handoff");
+            // Keep the stop check and recording under one lock so a final
+            // snapshot after stop includes any handoff that won the race.
+            let target = if stop.is_stopped() {
+                None
+            } else {
+                targets.next()
+            };
+            if let Some(target) = &target {
+                taken.insert(id(target).clone());
+            }
+            std::task::Poll::Ready(target)
+        }))
+    }
+
     pub(crate) fn attribute_to(
         &mut self,
         generation: crate::types::AccountGeneration,
@@ -324,9 +352,6 @@ impl Campaign {
             self.cohorts[index].finish();
             return None;
         }
-        for id in remaining.iter() {
-            self.outcomes.insert(id.clone(), MutationBucket::InFlight);
-        }
         self.cohorts[index].phase = CohortPhase::Submitted;
         Some(Submission::new(
             remaining.clone(),
@@ -536,6 +561,64 @@ impl Campaign {
         }
     }
 
+    fn accept_answer(&mut self, id: &bifrost_types::ObjectId, submission: &mut Submission) -> bool {
+        // Validate before side effects. An unrelated or repeated answer must
+        // never change the user's mutation report.
+        if !submission.submitted.contains(id) || !submission.answered.insert(id.clone()) {
+            self.fail(Error::Account(mutation_outcome_contract_failure()));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn record_stopped(
+        &mut self,
+        id: bifrost_types::ObjectId,
+        submission: &mut Submission,
+    ) -> bool {
+        if !self.accept_answer(&id, submission) {
+            return false;
+        }
+        self.record_no_dispatch(&id);
+        submission.stopped.insert(id);
+        true
+    }
+
+    fn record_no_dispatch(&mut self, id: &bifrost_types::ObjectId) {
+        if matches!(
+            self.outcomes.get(id),
+            None | Some(MutationBucket::PendingRetry)
+        ) {
+            let outcome = if self.ever_unanswered.contains(id) {
+                MutationBucket::Unresolved
+            } else {
+                MutationBucket::Unsent
+            };
+            self.outcomes.insert(id.clone(), outcome);
+        }
+    }
+
+    // The driver seals the input before calling this, so recording and
+    // classifying the final handoff snapshot cannot race another take.
+    fn account_unanswered_input(
+        &mut self,
+        submission: &Submission,
+    ) -> HashSet<bifrost_types::ObjectId> {
+        let taken = std::mem::take(&mut *submission.taken.lock().expect("bulk handoff"));
+        for id in &submission.targets {
+            if submission.answered.contains(id) {
+                continue;
+            }
+            if taken.contains(id) {
+                self.ever_unanswered.insert(id.clone());
+                self.outcomes.insert(id.clone(), MutationBucket::InFlight);
+            } else {
+                self.record_no_dispatch(id);
+            }
+        }
+        taken
+    }
+
     pub(crate) fn record_item(
         &mut self,
         item: ItemOutcome<MutationSuccess>,
@@ -548,12 +631,7 @@ impl Campaign {
             ItemOutcome::Failed(value) => &value.item,
             ItemOutcome::Uncertain(value) => &value.item,
         };
-        // Validate before side effects, conflicts, throttles or accounting.
-        // A mail user must never see an unrelated message counted, or a
-        // repeated answer overwrite a result already reported this round.
-        if !submission.submitted.contains(id) || !submission.answered.insert(id.clone()) {
-            self.first_error
-                .get_or_insert(Error::Account(mutation_outcome_contract_failure()));
+        if !self.accept_answer(id, submission) {
             return false;
         }
         // The provider contract makes `Failed` an explicit refusal of the
@@ -685,6 +763,16 @@ impl Campaign {
     ) -> Option<bifrost_types::Warning> {
         use crate::recovery::RecoveryPlan;
         submission.terminated = true;
+        let taken = self.account_unanswered_input(submission);
+        let affected: Vec<_> = submission
+            .targets
+            .iter()
+            .filter(|id| {
+                (taken.contains(*id) || submission.answered.contains(*id))
+                    && !submission.stopped.contains(*id)
+            })
+            .cloned()
+            .collect();
         let original = err.clone();
         if original.partial_commit().is_some() {
             self.partial_commit_observations
@@ -701,7 +789,7 @@ impl Campaign {
                         | bifrost_types::RetryDisposition::AfterAuthRefresh
                 ) {
                     queue_unresolved_for_retry(
-                        &submission.targets,
+                        &affected,
                         &self.outcomes,
                         &mut submission.retry_ids,
                     );
@@ -714,7 +802,7 @@ impl Campaign {
                     } else {
                         ReadbackOrigin::Protected
                     };
-                    for id in &submission.targets {
+                    for id in &affected {
                         if self.expected_versions.contains_key(id) {
                             queue_unresolved_for_retry(
                                 std::slice::from_ref(id),
@@ -734,6 +822,12 @@ impl Campaign {
                                 crate::recovery::HINTLESS_RETRY_WAIT,
                             ),
                     );
+                }
+                // Input the provider never took can be retried without read-back.
+                for id in &submission.targets {
+                    if !taken.contains(id) && !submission.answered.contains(id) {
+                        submission.retry_ids.push(id.clone());
+                    }
                 }
                 submission.stream_termination_advice = Some(advice);
             }
@@ -761,10 +855,9 @@ impl Campaign {
                     // same-round per-item blind retry answer is overridden:
                     // observe first, so a user never sees a duplicate created
                     // by replaying a write the server may already hold.
-                    // `begin_submission` resets every target to `InFlight`, so
-                    // a `PendingRetry` here is this round's per-item answer.
+                    // Only this round's per-item retry answers are promoted.
                     let mut promoted = false;
-                    for id in &submission.targets {
+                    for id in &submission.retry_ids {
                         if matches!(self.outcomes.get(id), Some(MutationBucket::PendingRetry)) {
                             self.outcomes.insert(
                                 id.clone(),
@@ -794,7 +887,7 @@ impl Campaign {
                         );
                     }
                 }
-                for id in &submission.targets {
+                for id in &affected {
                     if matches!(self.outcomes.get(id), Some(MutationBucket::InFlight))
                         || (origin == ReadbackOrigin::Protected
                             && matches!(
@@ -827,7 +920,7 @@ impl Campaign {
                     &directive,
                     original.clone(),
                 );
-                for id in &submission.targets {
+                for id in &affected {
                     if matches!(
                         self.outcomes.get(id),
                         Some(MutationBucket::InFlight | MutationBucket::PendingRetry)
@@ -852,18 +945,14 @@ impl Campaign {
         submission: Submission,
         shutting_down: bool,
     ) -> Vec<crate::ReopenRequest> {
-        // A target a round left unanswered may have landed; no later answer
-        // settles that earlier attempt.
-        self.ever_unanswered.extend(
-            submission
-                .targets
-                .iter()
-                .filter(|id| !submission.answered.contains(*id))
-                .cloned(),
-        );
-        if !submission.terminated && submission.answered.len() != submission.submitted.len() {
-            self.first_error
-                .get_or_insert(Error::Account(mutation_outcome_contract_failure()));
+        if !submission.terminated {
+            self.account_unanswered_input(&submission);
+        }
+        if !shutting_down
+            && !submission.terminated
+            && submission.answered.len() != submission.submitted.len()
+        {
+            self.fail(Error::Account(mutation_outcome_contract_failure()));
         }
         self.submit(
             index,
@@ -913,8 +1002,13 @@ impl Campaign {
         let retry_set: HashSet<_> = retry_ids.into_iter().collect();
         let mut next = Vec::new();
         for id in retry_candidates(remaining, &retry_set, &self.outcomes) {
-            self.outcomes
-                .insert(id.clone(), MutationBucket::PendingRetry);
+            if !matches!(
+                self.outcomes.get(&id),
+                Some(MutationBucket::Unsent | MutationBucket::ReadyReassert)
+            ) {
+                self.outcomes
+                    .insert(id.clone(), MutationBucket::PendingRetry);
+            }
             if retry_available(self.cohorts[index].attempt, self.max_retries)
                 && (self.retry_owners.contains(&id) || self.retry_slots > 0)
             {
@@ -1275,14 +1369,15 @@ pub(crate) enum MutationBucket {
     /// consumed, attempt budget checked and retry slot reserved. Never read
     /// back again before it is resubmitted.
     ReadyReassert,
-    /// Written for every id of a submission round immediately before the
-    /// mutation door is called; never survives the round.
+    /// Input the provider took without producing a verdict. Never survives
+    /// the round.
     InFlight,
     /// Observed unsatisfied and not (or no longer) eligible. Final, counted
     /// pending rather than terminal.
     Mismatched,
     /// A submitted write could not be observed conclusively.
     Unresolved,
+    Unsent,
     BlockedByEngine,
 }
 
@@ -1603,6 +1698,7 @@ pub(crate) fn target_outcome(
             TargetOutcome::ObservedUnsatisfied
         }
         Some(MutationBucket::Unresolved) => TargetOutcome::Unconfirmed,
+        Some(MutationBucket::Unsent) => TargetOutcome::Unsent,
         Some(MutationBucket::BlockedByEngine) if handoff != Handoff::Submitted => {
             TargetOutcome::BlockedByEngine
         }
@@ -1794,11 +1890,17 @@ mod campaign_tests {
                 false,
             );
             assert_eq!(campaign.key(index).sequence, keys[index].sequence);
-            assert!(
-                campaign
-                    .begin_submission(index, &mut remaining, &reassertion)
-                    .is_some()
+            let submission = campaign
+                .begin_submission(index, &mut remaining, &reassertion)
+                .expect("retry");
+            let stop = bifrost_types::BulkStop::default();
+            let mut input = submission.track_input(remaining.clone(), stop.clone(), |id| id);
+            assert_eq!(
+                futures::StreamExt::next(&mut input).await.as_ref(),
+                Some(id)
             );
+            stop.stop();
+            campaign.account_unanswered_input(&submission);
             // An omitted result requires read-back; a valid mismatch authorizes
             // desired-state reassertion, still under the original identity.
             campaign.submit(
@@ -2713,11 +2815,17 @@ mod partial_commit_throttle_tests {
         };
         let (mut campaign, targets) = paced_campaign();
         let mut remaining = targets.clone();
-        assert!(
-            campaign
-                .begin_submission(0, &mut remaining, &reassertion)
-                .is_some()
+        let submission = campaign
+            .begin_submission(0, &mut remaining, &reassertion)
+            .expect("submission");
+        let stop = bifrost_types::BulkStop::default();
+        let mut input = submission.track_input(remaining.clone(), stop.clone(), |id| id);
+        assert_eq!(
+            futures::StreamExt::next(&mut input).await.as_ref(),
+            targets.first()
         );
+        stop.stop();
+        campaign.account_unanswered_input(&submission);
         let floor = tokio::time::Instant::now() + Duration::from_secs(30);
         campaign.submit(
             0,

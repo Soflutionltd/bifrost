@@ -30,11 +30,10 @@ use bifrost_types::{
     FilterValidation, FlagOp, HostedAttachment, HydratedObject, HydrationProjection, Identity,
     IdentityId, IdentityPatch, Importance, InternalCause, InternalErrorKind, InventoryEvent,
     InventoryPartition, InventoryPartitioning, ItemOutcome, MembershipScope, Message,
-    MutationSuccess, MutationTarget, ObjectId, Page, PrimaryCause, Priority, Protocol,
-    ProtocolKind, QuotaInfo, RebaselineDomain, RsvpStatus, SearchRequest, SendReceipt, SendRequest,
-    ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch, SkippedScope,
-    SubscriptionHandle, SyncEvent, SyncStrategy, ThreadHydration, ThreadId, TopologyDiscovery,
-    VacationConfig,
+    MutationTarget, ObjectId, Page, PrimaryCause, Priority, Protocol, ProtocolKind, QuotaInfo,
+    RebaselineDomain, RsvpStatus, SearchRequest, SendReceipt, SendRequest, ServerFilter,
+    ServerFilterCreate, ServerFilterId, ServerFilterPatch, SkippedScope, SubscriptionHandle,
+    SyncEvent, SyncStrategy, ThreadHydration, ThreadId, TopologyDiscovery, VacationConfig,
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};

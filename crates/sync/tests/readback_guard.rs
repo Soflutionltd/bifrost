@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bifrost_sync::Control;
 use bifrost_sync::{Error, IdempotencyVendor, SyncEngine, TargetOutcome, run_readback_guard};
+use bifrost_types::mutation::bulk_mutation_outcomes;
 use bifrost_types::{
     Account, AccountCapabilities, AccountError, AccountErrorBuilder, AccountErrorKind,
     AccountFactory, AccountFuture, AccountId, AccountStream, Application, AttachmentHandle, Batch,
@@ -317,14 +318,15 @@ impl Account for FlagsAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         let Some(campaign) = &self.campaign else {
-            return Box::pin(stream::empty());
+            return bulk_mutation_outcomes(stream::empty());
         };
         if campaign.cohort_mode.load(Ordering::SeqCst) != 0 {
             let campaign = Arc::clone(campaign);
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let ids: Vec<ObjectId> = targets.collect().await;
                 let mode = campaign.cohort_mode.load(Ordering::SeqCst);
                 let previous = {
@@ -404,7 +406,7 @@ impl Account for FlagsAccount {
         campaign.submitted.notify_one();
         if campaign.gate_first_campaign.load(Ordering::SeqCst) && attempt == 0 {
             let campaign = Arc::clone(campaign);
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 campaign.release_first_campaign.notified().await;
                 let items = targets
                     .map(|id| {
@@ -426,7 +428,7 @@ impl Account for FlagsAccount {
         }
         if campaign.per_item_retry_then_done.load(Ordering::SeqCst) && attempt == 0 {
             let stamp = campaign.stamp_budget.lock().expect("stamp lock").clone();
-            return Box::pin(
+            return bulk_mutation_outcomes(
                 stream::once(async move {
                     let ids: Vec<ObjectId> = targets.collect().await;
                     let mut builder = AccountErrorBuilder::new(PrimaryCause::Server(
@@ -468,7 +470,7 @@ impl Account for FlagsAccount {
             .load(Ordering::SeqCst)
             && attempt == 0
         {
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let ids: Vec<ObjectId> = targets.collect().await;
                 let blocked = AccountErrorBuilder::new(PrimaryCause::State(
                     bifrost_types::StateCause::CursorInvalid {
@@ -495,7 +497,7 @@ impl Account for FlagsAccount {
             }));
         }
         if campaign.restart_at_submission.load(Ordering::SeqCst) == attempt + 1 {
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let items = targets
                     .map(|id| {
                         ItemOutcome::Failed(bifrost_types::BatchFailure::new(
@@ -520,7 +522,7 @@ impl Account for FlagsAccount {
         }
         if campaign.directive_flood_first.load(Ordering::SeqCst) && attempt == 0 {
             let campaign = Arc::clone(campaign);
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let ids: Vec<ObjectId> = targets.collect().await;
                 campaign.release_first_campaign.notified().await;
                 let items = ids
@@ -558,7 +560,7 @@ impl Account for FlagsAccount {
             }));
         }
         if campaign.engine_block_first.load(Ordering::SeqCst) && attempt == 0 {
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let mut ids: Vec<ObjectId> = targets.collect().await;
                 let first = ids.remove(0);
                 let error = AccountErrorBuilder::new(PrimaryCause::State(
@@ -587,14 +589,14 @@ impl Account for FlagsAccount {
             // which sweeps unresolved ids out of `remaining`, so this records
             // the width without changing what the campaign observes.
             let campaign = Arc::clone(campaign);
-            return Box::pin(stream::once(async move {
+            return bulk_mutation_outcomes(stream::once(async move {
                 let width = targets.count().await;
                 campaign.widths.lock().expect("widths lock").push(width);
                 SyncEvent::Terminated(retryable_transport())
             }));
         }
         let widths = Arc::clone(campaign);
-        Box::pin(stream::once(async move {
+        bulk_mutation_outcomes(stream::once(async move {
             let targets = {
                 let collected: Vec<ObjectId> = targets.collect().await;
                 widths
@@ -629,13 +631,14 @@ impl Account for FlagsAccount {
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         let item = ItemOutcome::Succeeded(bifrost_types::BatchSuccess::new(
             bifrost_types::ObjectId(format!("{destination:?}")),
             MutationSuccess::Applied,
         ));
-        Box::pin(stream::iter([SyncEvent::Batch(Batch {
+        bulk_mutation_outcomes(stream::iter([SyncEvent::Batch(Batch {
             items: vec![item],
             page_boundary: PageBoundary::Page,
             server_latency: std::time::Duration::ZERO,
@@ -647,7 +650,8 @@ impl Account for FlagsAccount {
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 
@@ -1182,7 +1186,12 @@ async fn bulk_move_from_defaults_to_bulk_move() {
     let destination = MembershipScope::Label(bifrost_types::LabelId("Label_42".into()));
     let source = MembershipScope::Label(bifrost_types::LabelId("Label_7".into()));
     let events: Vec<_> = acc
-        .bulk_move_from(Box::pin(stream::empty()), destination.clone(), Some(source))
+        .bulk_move_from(
+            Box::pin(stream::empty()),
+            bifrost_types::BulkStop::default(),
+            destination.clone(),
+            Some(source),
+        )
         .collect()
         .await;
     let ids = events
@@ -1193,7 +1202,9 @@ async fn bulk_move_from_defaults_to_bulk_move() {
         })
         .flatten()
         .filter_map(|item| match item {
-            ItemOutcome::Succeeded(success) => Some(success.item.0),
+            bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success)) => {
+                Some(success.item.0)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -2722,22 +2733,25 @@ impl Account for ReassertAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.submit(targets)
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(self.submit(targets))
     }
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.submit(_targets)
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(self.submit(_targets))
     }
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.submit(_targets)
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(self.submit(_targets))
     }
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
         self.inner.close()
@@ -3061,9 +3075,10 @@ impl Account for ReassertAccount {
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.submit_targets(targets, true)
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(self.submit_targets(targets, true))
     }
 }
 

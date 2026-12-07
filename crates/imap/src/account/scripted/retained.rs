@@ -519,6 +519,7 @@ async fn imap_mechanical_live_held_and_wire_ids_both_mutate() {
     let actual = account
         .bulk_set_flags(
             Box::pin(futures::stream::iter(expected.clone())),
+            bifrost_types::BulkStop::default(),
             FlagOp::Add(FlagSet::from(["\\Seen".into()])),
         )
         .flat_map(|event| match event {
@@ -527,7 +528,9 @@ async fn imap_mechanical_live_held_and_wire_ids_both_mutate() {
             other => panic!("unexpected mutation event: {other:?}"),
         })
         .map(|outcome| match outcome {
-            ItemOutcome::Succeeded(success) => success.item,
+            bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success)) => {
+                success.item
+            }
             other => panic!("both generations can be updated: {other:?}"),
         })
         .collect::<Vec<_>>()

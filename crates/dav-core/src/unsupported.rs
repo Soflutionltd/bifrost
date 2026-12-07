@@ -50,8 +50,9 @@ macro_rules! dav_unsupported_account_methods {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         match op.validate_for_account(<$dialect as $crate::collection::Dialect>::DAV.protocol()) {
             Ok(()) => $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_stream(AccountOperation::UpdateFlags),
             Err(error) => Box::pin(futures::stream::once(async move {
@@ -63,15 +64,17 @@ macro_rules! dav_unsupported_account_methods {
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_stream(AccountOperation::BulkMove)
     }
 
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         $crate::collection_account::DavCollectionAccount::<$dialect>::unsupported_stream(AccountOperation::BulkDestroy)
     }
 

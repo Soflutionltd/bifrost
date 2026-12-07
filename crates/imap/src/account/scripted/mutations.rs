@@ -634,6 +634,7 @@ async fn caller_modseq_rejects_stale_flags_while_absent_keeps_cached_guard() {
                     ),
                     expected_version: expected.map(ServerVersion::ModSeq),
                 }])),
+                bifrost_types::BulkStop::default(),
                 FlagOp::Add(bifrost_types::FlagSet::from(["$flagged".into()])),
             )
             .collect::<Vec<_>>()
@@ -643,10 +644,13 @@ async fn caller_modseq_rejects_stale_flags_while_absent_keeps_cached_guard() {
         };
         assert_eq!(batch.items.len(), 1);
         match (&batch.items[0], expected) {
-            (ItemOutcome::Failed(failure), Some(_)) => {
+            (
+                bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure)),
+                Some(_),
+            ) => {
                 assert_eq!(failure.error.kind(), &AccountErrorKind::ConcurrencyConflict);
             }
-            (ItemOutcome::Succeeded(_), None) => {}
+            (bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(_)), None) => {}
             other => panic!("unexpected result: {other:?}"),
         }
         let _server = script.await.unwrap();
@@ -700,6 +704,7 @@ async fn caller_modseq_targets_batch_by_value_and_repeats_keep_submission_order(
                 target(3, 100),
                 target(4, 50),
             ])),
+            bifrost_types::BulkStop::default(),
             FlagOp::Add(bifrost_types::FlagSet::from(["$flagged".into()])),
         )
         .collect::<Vec<_>>()
@@ -772,6 +777,7 @@ async fn caller_modseq_without_condstore_is_refused_before_the_wire() {
                 ),
                 expected_version: Some(ServerVersion::ModSeq(100)),
             }])),
+            bifrost_types::BulkStop::default(),
             FlagOp::Add(bifrost_types::FlagSet::from(["$flagged".into()])),
         )
         .collect::<Vec<_>>()
@@ -779,7 +785,7 @@ async fn caller_modseq_without_condstore_is_refused_before_the_wire() {
     let failed = events.iter().any(|event| {
         matches!(event, SyncEvent::Batch(batch) if matches!(
             batch.items.as_slice(),
-            [ItemOutcome::Failed(failure)]
+            [bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))]
                 if matches!(failure.error.kind(), AccountErrorKind::Unsupported(_))
         ))
     });

@@ -81,7 +81,7 @@ macro_rules! ending {
     };
 }
 
-type Outcome = SyncEvent<crate::ItemOutcome<crate::MutationSuccess>>;
+type Outcome = SyncEvent<crate::BulkMutationOutcome>;
 
 impl Account for Stub {
     fn protocol(&self) -> Protocol {
@@ -167,20 +167,26 @@ impl Account for Stub {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<crate::ObjectId>,
+        _stop: crate::BulkStop,
         _op: crate::FlagOp,
-    ) -> AccountStream<Outcome> {
+    ) -> crate::BulkMutationStream {
         self.ended()
     }
 
     fn bulk_move(
         &self,
         _targets: AccountStream<crate::ObjectId>,
+        _stop: crate::BulkStop,
         _destination: crate::MembershipScope,
-    ) -> AccountStream<Outcome> {
+    ) -> crate::BulkMutationStream {
         self.ended()
     }
 
-    fn bulk_destroy(&self, _targets: AccountStream<crate::ObjectId>) -> AccountStream<Outcome> {
+    fn bulk_destroy(
+        &self,
+        _targets: AccountStream<crate::ObjectId>,
+        _stop: crate::BulkStop,
+    ) -> crate::BulkMutationStream {
         self.ended()
     }
 
@@ -411,13 +417,22 @@ fn a_stream_first_polled_after_close_ends_on_one_refusal_and_never_reports_done(
 fn a_default_bodied_arc_method_is_refused_after_close() {
     let (stub, gate) = gate();
     let gate = Arc::new(gate);
+    let registered = crate::BulkStop::default();
+    let stream = Arc::clone(&gate)
+        .bulk_destroy_if_version(Box::pin(futures::stream::empty()), registered.clone());
+    assert!(registered.try_admit());
     drop(gate.close());
-    let events =
-        drain(Arc::clone(&gate).bulk_destroy_if_version(Box::pin(futures::stream::empty())));
-    let [SyncEvent::Terminated(error)] = events.as_slice() else {
-        panic!("a refused bulk mutation yields exactly one Terminated");
-    };
-    assert_closed(error, AccountOperation::BulkDestroy);
+    let late = crate::BulkStop::default();
+    let late_stream =
+        Arc::clone(&gate).bulk_destroy_if_version(Box::pin(futures::stream::empty()), late.clone());
+    for (stop, stream) in [(registered, stream), (late, late_stream)] {
+        assert!(stop.is_stopped());
+        let events = drain(stream);
+        let [SyncEvent::Terminated(error)] = events.as_slice() else {
+            panic!("a refused bulk mutation yields exactly one Terminated");
+        };
+        assert_closed(error, AccountOperation::BulkDestroy);
+    }
     assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -631,7 +646,7 @@ fn admitted_bulk_and_push_streams_keep_provider_results_after_close() {
         move || {
             Box::pin(futures::stream::once(async move {
                 held.await.expect("released");
-                SyncEvent::<crate::ItemOutcome<crate::MutationSuccess>>::Done(None)
+                SyncEvent::<crate::BulkMutationOutcome>::Done(None)
             })) as AccountStream<Outcome>
         },
     );

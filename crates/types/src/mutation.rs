@@ -4,6 +4,12 @@
 //! contract; the types here are the per-item payloads on each side
 //! plus the fingerprint shape consumers diff inventory against.
 
+mod bulk;
+
+pub use bulk::{
+    BulkAdmissionGate, BulkMutationOutcome, BulkMutationStream, BulkStop, bulk_mutation_outcomes,
+};
+
 use bytes::Bytes;
 
 use crate::blob::BlobHandle;
@@ -199,17 +205,15 @@ impl From<ObjectId> for MailMutationTarget {
 /// completion marker. Providers use this for independently guarded targets.
 pub fn versioned_mail_stream(
     targets: crate::AccountStream<MailMutationTarget>,
-    apply: impl FnMut(
-        MailMutationTarget,
-    ) -> crate::AccountStream<
-        crate::SyncEvent<crate::ItemOutcome<crate::MutationSuccess>>,
-    > + Send
-    + 'static,
-) -> crate::AccountStream<crate::SyncEvent<crate::ItemOutcome<crate::MutationSuccess>>> {
-    use futures::StreamExt;
-    let flattened = targets.flat_map(apply);
-    // `Terminated` ends a stream, so no `Done` follows it: the completion
-    // marker is emitted only when every target ran to its own completion.
+    stop: BulkStop,
+    mut apply: impl FnMut(MailMutationTarget, BulkStop) -> BulkMutationStream + Send + 'static,
+) -> BulkMutationStream {
+    use futures::{FutureExt, StreamExt};
+    let input_stop = stop.clone();
+    let flattened = targets
+        .take_until(async move { input_stop.stopped().await }.fuse())
+        .flat_map(move |target| apply(target, stop.clone()));
+    // An active inner stream keeps yielding verdicts after stop.
     let events = futures::stream::unfold(Some(Box::pin(flattened)), |state| async move {
         let mut stream = state?;
         loop {
@@ -229,11 +233,8 @@ pub fn versioned_mail_stream(
 }
 
 /// A local refusal correlated to a single bulk mail target.
-pub fn refused_mail_target(
-    id: ObjectId,
-    error: crate::AccountError,
-) -> crate::AccountStream<crate::SyncEvent<crate::ItemOutcome<crate::MutationSuccess>>> {
-    Box::pin(futures::stream::once(async move {
+pub fn refused_mail_target(id: ObjectId, error: crate::AccountError) -> BulkMutationStream {
+    bulk_mutation_outcomes(Box::pin(futures::stream::once(async move {
         crate::SyncEvent::Batch(crate::Batch {
             items: vec![crate::ItemOutcome::Failed(crate::BatchFailure::new(
                 id, error,
@@ -243,7 +244,7 @@ pub fn refused_mail_target(
             bytes_in: 0,
             checkpoint: None,
         })
-    }))
+    })))
 }
 
 /// Cross-protocol inventory diff fingerprint. The consumer compares
@@ -663,6 +664,40 @@ mod versioned_mail_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn stopped_versioned_mutation_drains_active_target_without_pulling_the_next() {
+        let first = ObjectId("first".into());
+        let second = ObjectId("second".into());
+        let targets = futures::stream::iter([first.clone(), second]).map(MailMutationTarget::from);
+        let stop = BulkStop::default();
+        let mut events = versioned_mail_stream(Box::pin(targets), stop.clone(), |target, stop| {
+            Box::pin(futures::stream::once(async move {
+                stop.stopped().await;
+                crate::SyncEvent::Batch(crate::Batch {
+                    items: vec![BulkMutationOutcome::StoppedBeforeDispatch(target.id)],
+                    page_boundary: crate::PageBoundary::Page,
+                    server_latency: std::time::Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: None,
+                })
+            }))
+        });
+        assert!(
+            events.next().now_or_never().is_none(),
+            "first inner stream is active"
+        );
+        stop.stop();
+        let events = events.collect::<Vec<_>>().now_or_never().expect("drained");
+        let [crate::SyncEvent::Batch(batch), crate::SyncEvent::Done(None)] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id == &first
+        ));
+    }
+
+    #[test]
     fn terminal_versioned_mutation_does_not_pull_the_next_target() {
         let pulled = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&pulled);
@@ -671,7 +706,7 @@ mod versioned_mail_tests {
                 count.fetch_add(1, Ordering::Relaxed);
             })
             .map(MailMutationTarget::from);
-        let events = versioned_mail_stream(Box::pin(targets), |_| {
+        let events = versioned_mail_stream(Box::pin(targets), BulkStop::default(), |_, _| {
             Box::pin(futures::stream::once(async {
                 crate::SyncEvent::Terminated(crate::AccountError::unsupported(
                     crate::AccountOperation::UpdateFlags,

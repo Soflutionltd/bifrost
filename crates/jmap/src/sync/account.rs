@@ -14,8 +14,8 @@ use bifrost_types::{
     EventRange, EventSearchRequest, FilterValidation, HostedAttachment, HydratedObject,
     HydrationProjection, Identity, IdentityId, IdentityPatch, Importance, InventoryEvent,
     InventoryPartition, InventoryPartitioning, ItemOutcome, MembershipScope, Message,
-    MutationSuccess, MutationTarget, ObjectId, ObjectType, Page, Priority, Projection, QuotaInfo,
-    RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendAs, SendReceipt, SendRequest, ServerFilter,
+    MutationTarget, ObjectId, ObjectType, Page, Priority, Projection, QuotaInfo, RsvpStatus,
+    ScopeLifecycleEvent, SearchRequest, SendAs, SendReceipt, SendRequest, ServerFilter,
     ServerFilterCreate, ServerFilterId, ServerFilterPatch, SubscriptionHandle, SyncEvent,
     SyncStrategy, ThreadHydration, ThreadId, TopologyDiscovery, VacationConfig,
 };
@@ -1030,76 +1030,94 @@ impl Account for JmapAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::set_flags(Arc::clone(&self.registry), targets, op)
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::set_flags(
+            Arc::clone(&self.registry),
+            targets,
+            op,
+        ))
     }
 
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
+        _stop: bifrost_types::BulkStop,
         op: bifrost_types::FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::versioned_stream(
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
             mutation::MutationKind::Flags(op),
-        )
+        ))
     }
 
     fn bulk_move_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         let MembershipScope::Mailbox(mailbox) = destination else {
-            return bifrost_types::mutation::versioned_mail_stream(targets, |target| {
+            return bifrost_types::mutation::versioned_mail_stream(targets, stop, |target, _| {
                 bifrost_types::mutation::refused_mail_target(
                     target.id,
                     super::error::unsupported(bifrost_types::AccountOperation::BulkMove),
                 )
             });
         };
-        mutation::versioned_stream(
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
             mutation::MutationKind::Move(crate::mailbox::MailboxId::new(mailbox.0)),
-        )
+        ))
     }
 
     fn bulk_destroy_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::versioned_stream(
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::versioned_stream(
             Arc::clone(&self.registry),
             targets,
             mutation::MutationKind::Destroy,
-        )
+        ))
     }
 
     fn bulk_move_from_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
         _source: Option<MembershipScope>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.bulk_move_if_version(targets, destination)
+    ) -> bifrost_types::BulkMutationStream {
+        self.bulk_move_if_version(targets, stop, destination)
     }
 
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::move_to(Arc::clone(&self.registry), targets, destination)
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::move_to(
+            Arc::clone(&self.registry),
+            targets,
+            destination,
+        ))
     }
 
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::destroy(Arc::clone(&self.registry), targets)
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::destroy(
+            Arc::clone(&self.registry),
+            targets,
+        ))
     }
 
     fn add_to_container(

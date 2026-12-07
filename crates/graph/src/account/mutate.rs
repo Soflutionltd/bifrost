@@ -2079,11 +2079,13 @@ mod tests {
             bifrost_types::Account::bulk_move_if_version(
                 std::sync::Arc::clone(&account),
                 target(),
+                bifrost_types::BulkStop::default(),
                 MembershipScope::Mailbox(bifrost_types::MailboxId("archive".into())),
             ),
             bifrost_types::Account::bulk_destroy_if_version(
                 std::sync::Arc::clone(&account),
                 target(),
+                bifrost_types::BulkStop::default(),
             ),
         ];
         for (stream, operation) in streams
@@ -2094,7 +2096,9 @@ mod tests {
             let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
                 panic!("{events:?}");
             };
-            let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
+            let [bifrost_types::BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))] =
+                batch.items.as_slice()
+            else {
                 panic!("{batch:?}");
             };
             assert_eq!(

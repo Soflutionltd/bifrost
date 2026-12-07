@@ -20,12 +20,11 @@ use bifrost_types::{
     EventPatch, EventRange, EventSearchRequest, FilterRuleShape, FilterValidation, FlagOp,
     HostedAttachment, HydratedObject, HydrationProjection, Identity, IdentityId, IdentityPatch,
     Importance, InventoryEntry, InventoryEvent, ItemOutcome, MembershipScope, Message,
-    MutationCapabilities, MutationConcurrency, MutationReplaySafety, MutationSuccess,
-    MutationTarget, ObjectId, Page, PageBoundary, PimMethodSupport, Priority, Projection,
-    PushCapability, QuotaInfo, QuotaSignal, RateLimitClass, RsvpStatus, ScopeLifecycleEvent,
-    SearchRequest, SendReceipt, SendRequest, ServerFilter, ServerFilterCreate, ServerFilterId,
-    ServerFilterPatch, SubscriptionHandle, SyncEvent, SyncStrategy, ThreadHydration, ThreadId,
-    VacationConfig,
+    MutationCapabilities, MutationConcurrency, MutationReplaySafety, MutationTarget, ObjectId,
+    Page, PageBoundary, PimMethodSupport, Priority, Projection, PushCapability, QuotaInfo,
+    QuotaSignal, RateLimitClass, RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt,
+    SendRequest, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
+    SubscriptionHandle, SyncEvent, SyncStrategy, ThreadHydration, ThreadId, VacationConfig,
 };
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -298,23 +297,26 @@ impl Account for StubAccount {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 

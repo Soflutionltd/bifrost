@@ -18,7 +18,7 @@ impl SyncEngine {
     /// composed account's primary protocol need not identify the selected leg.
     /// It does not override provider error identity or cursor provenance.
     ///
-    /// Mutation accounting consumes `ItemOutcome<MutationSuccess>` and
+    /// Mutation accounting consumes `BulkMutationOutcome` and
     /// classifies per-item failures via [`crate::recovery::plan_recovery`] after
     /// observing shared throttle holds:
     ///
@@ -422,6 +422,7 @@ impl SyncEngine {
                 continue;
             };
             submission.attribute_to(incarnation, Arc::clone(&slot.cursors));
+            let stop = bifrost_types::BulkStop::child_of(&slot.shutdown);
             let guarded = remaining
                 .iter()
                 .any(|id| campaign.expected_version(id).is_some());
@@ -434,49 +435,80 @@ impl SyncEngine {
                         id,
                     })
                     .collect::<Vec<_>>();
-                let target_stream = Box::pin(futures::stream::iter(targets));
+                let target_stream =
+                    submission.track_input(targets, stop.clone(), |target| &target.id);
                 let account = Arc::clone(account.as_ref());
                 match campaign.operation() {
-                    BulkPipelineOp::SetFlags(flags) => {
-                        account.bulk_set_flags_if_version(target_stream, flags.clone())
-                    }
+                    BulkPipelineOp::SetFlags(flags) => account.bulk_set_flags_if_version(
+                        target_stream,
+                        stop.clone(),
+                        flags.clone(),
+                    ),
                     BulkPipelineOp::Move {
                         destination,
                         source,
                     } => account.bulk_move_from_if_version(
                         target_stream,
+                        stop.clone(),
                         destination.clone(),
                         source.clone(),
                     ),
-                    BulkPipelineOp::Destroy => account.bulk_destroy_if_version(target_stream),
+                    BulkPipelineOp::Destroy => {
+                        account.bulk_destroy_if_version(target_stream, stop.clone())
+                    }
                 }
             } else {
-                let target_stream: AccountStream<bifrost_types::ObjectId> =
-                    Box::pin(futures::stream::iter(remaining.clone()));
+                let target_stream = submission.track_input(remaining, stop.clone(), |id| id);
                 match campaign.operation() {
                     BulkPipelineOp::SetFlags(flag_op) => {
-                        account.bulk_set_flags(target_stream, flag_op.clone())
+                        account.bulk_set_flags(target_stream, stop.clone(), flag_op.clone())
                     }
                     BulkPipelineOp::Move {
                         destination,
                         source,
-                    } => account.bulk_move_from(target_stream, destination.clone(), source.clone()),
-                    BulkPipelineOp::Destroy => account.bulk_destroy(target_stream),
+                    } => account.bulk_move_from(
+                        target_stream,
+                        stop.clone(),
+                        destination.clone(),
+                        source.clone(),
+                    ),
+                    BulkPipelineOp::Destroy => account.bulk_destroy(target_stream, stop.clone()),
                 }
             };
-            // Accounting stays in the campaign; the driver owns stream lifetime.
-            // When attachment shutdown wins, stop driving the stream rather
-            // than drain it: polling on would also feed the provider further
-            // targets, and a user removing an account expects its mutations
-            // to stop, not detach to keep advancing the campaign to collect
-            // verdicts. `ClosingAccount` lets a consumer drain a bulk stream
-            // after close; this consumer deliberately does not. Verdicts
-            // already consumed stay; unanswered handoffs report unconfirmed.
-            // Provider work already underway may still finish on the server.
+            // Trip stop before dropping the provider stream if the caller
+            // drops the campaign while a provider task owns admitted work.
+            let _stop_on_drop = stop.stop_on_drop();
+            // Release the engine's guards as soon as shutdown is observed.
+            // An account removal can then proceed while the user still gets
+            // verdicts for any work the provider already decided.
+            let mut guards = Some((activity, admission));
+            let mut drain_deadline = None;
             'submission: loop {
-                let event = tokio::select! {
-                    () = slot.shutdown.cancelled() => { campaign.fail(Error::ShuttingDown); break; },
-                    event = stream.next() => event,
+                let next_event = async {
+                    tokio::task::consume_budget().await;
+                    stream.next().await
+                };
+                let event = if let Some(deadline) = drain_deadline {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => break,
+                        event = next_event => event,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = slot.shutdown.cancelled() => {
+                            drain_deadline = Some(tokio::time::Instant::now() + self.config.detach_timeout);
+                            stop.stop();
+                            drop(guards.take());
+                            campaign.fail(Error::ShuttingDown);
+                            continue;
+                        }
+                        event = next_event => event,
+                    }
                 };
                 let Some(event) = event else {
                     break;
@@ -484,17 +516,26 @@ impl SyncEngine {
                 match event {
                     bifrost_types::SyncEvent::Batch(batch) => {
                         for item in batch.items {
-                            if !campaign.record_item(
-                                item,
-                                &mut submission,
-                                &slot.throttles,
-                                account_id,
-                            ) {
+                            let accepted = match item {
+                                bifrost_types::BulkMutationOutcome::Outcome(item) => campaign
+                                    .record_item(
+                                        item,
+                                        &mut submission,
+                                        &slot.throttles,
+                                        account_id,
+                                    ),
+                                bifrost_types::BulkMutationOutcome::StoppedBeforeDispatch(id) => {
+                                    campaign.record_stopped(id, &mut submission)
+                                }
+                                _ => continue,
+                            };
+                            if !accepted {
                                 break 'submission;
                             }
                         }
                     }
                     bifrost_types::SyncEvent::Terminated(err) => {
+                        stop.stop();
                         if let Some(warning) =
                             campaign.terminate(err, &mut submission, &slot.throttles, account_id)
                         {
@@ -521,11 +562,14 @@ impl SyncEngine {
                 }
             }
 
-            let directives =
-                campaign.finish_submission(index, submission, slot.shutdown.is_cancelled());
+            stop.stop();
             drop(stream);
-            drop(activity);
-            drop(admission);
+            drop(guards);
+            let shutting_down = slot.shutdown.is_cancelled();
+            if shutting_down {
+                campaign.fail(Error::ShuttingDown);
+            }
+            let directives = campaign.finish_submission(index, submission, shutting_down);
             if !forwarder.forward(&slot, directives) {
                 campaign.fail(Error::ShuttingDown);
                 break;
@@ -670,6 +714,232 @@ mod tests {
             outcome.error.as_deref(),
             Some(Error::ShuttingDown)
         ));
+        engine.detach(&id).await.expect("detach");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detach_drains_a_committed_move_while_provider_close_is_blocked() {
+        use crate::mutation::TargetOutcome;
+        use crate::test_common::{StubAccount, StubFactory};
+        use bifrost_types::{
+            Batch, BatchSuccess, BulkMutationOutcome, ItemOutcome, MutationSuccess,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let engine = Arc::new(
+            SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+                .build()
+                .expect("engine"),
+        );
+        let id = AccountId("bulk-drain".into());
+        let mut account = StubAccount::new(vec![]);
+        let round = Arc::new(AtomicUsize::new(0));
+        let buffered = Arc::new(Notify::new());
+        let closing = Arc::new(Notify::new());
+        let release_close = Arc::new(Notify::new());
+        account.lanes.lifecycle.close = Some(Arc::new({
+            let closing = Arc::clone(&closing);
+            let release_close = Arc::clone(&release_close);
+            move || {
+                let closing = Arc::clone(&closing);
+                let release = Arc::clone(&release_close);
+                Box::pin(async move {
+                    closing.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            }
+        }));
+        account.lanes.mutation.bulk_move = Some(Arc::new({
+            let round = Arc::clone(&round);
+            let buffered = Arc::clone(&buffered);
+            let closing = Arc::clone(&closing);
+            move |mut targets, stop| {
+                let round = round.fetch_add(1, Ordering::SeqCst);
+                let buffered = Arc::clone(&buffered);
+                let closing = Arc::clone(&closing);
+                Box::pin(async_stream::stream! {
+                    let prior = targets.next().await.expect("prior");
+                    if round == 0 {
+                        let error = bifrost_types::AccountErrorBuilder::new(
+                            bifrost_types::PrimaryCause::Server(bifrost_types::ServerCause::RateLimited {
+                                throttle: Default::default(),
+                                retry_hint: None,
+                            }),
+                        )
+                        .operation(bifrost_types::AccountOperation::BulkMove)
+                        .try_build()
+                        .expect("retryable stream termination");
+                        yield bifrost_types::SyncEvent::Terminated(error);
+                    } else {
+                        let committed = targets.next().await.expect("committed");
+                        let sibling = targets.next().await.expect("buffered sibling");
+                        assert!(stop.try_admit(), "commit while attached");
+                        buffered.notify_one();
+                        stop.stopped().await;
+                        closing.notified().await;
+                        assert!(!stop.try_admit(), "the buffered sibling cannot dispatch");
+                        assert!(targets.next().await.is_none(), "the engine fences untouched input");
+                        yield bifrost_types::SyncEvent::Batch(Batch {
+                            items: vec![
+                                BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(BatchSuccess::new(
+                                    committed,
+                                    MutationSuccess::Moved { replacement: Some(ObjectId("replacement".into())) },
+                                ))),
+                                BulkMutationOutcome::StoppedBeforeDispatch(sibling),
+                                BulkMutationOutcome::StoppedBeforeDispatch(prior),
+                            ],
+                            page_boundary: bifrost_types::PageBoundary::Page,
+                            server_latency: Duration::ZERO,
+                            bytes_in: 0,
+                            checkpoint: None,
+                        });
+                    }
+                })
+            }
+        }));
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![Arc::new(account)])),
+            )
+            .await
+            .expect("attach");
+        let campaign = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            async move {
+                let vendor = crate::mutation::IdempotencyVendor::with_run_id(
+                    bifrost_types::RunId("bulk-drain".into()),
+                    Box::new(|_| String::new()),
+                );
+                engine
+                    .bulk_move(
+                        &id,
+                        ["prior", "committed", "buffered", "untouched"]
+                            .map(|id| ObjectId(id.into()))
+                            .to_vec(),
+                        bifrost_types::MembershipScope::Mailbox(bifrost_types::MailboxId(
+                            "destination".into(),
+                        )),
+                        &vendor,
+                        bifrost_types::ProtocolKind::Imap,
+                    )
+                    .await
+            }
+        });
+        buffered.notified().await;
+        let detached_at = tokio::time::Instant::now();
+        let detach = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.detach(&id).await }
+        });
+        let report = campaign.await.expect("campaign task").expect("report");
+        assert!(!detach.is_finished(), "provider close is still blocked");
+        assert!(detached_at.elapsed() < engine.config.detach_timeout);
+        assert_eq!(round.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            report
+                .targets
+                .into_iter()
+                .map(|row| row.outcome)
+                .collect::<Vec<_>>(),
+            [
+                TargetOutcome::Unconfirmed,
+                TargetOutcome::Moved {
+                    replacement: Some(ObjectId("replacement".into()))
+                },
+                TargetOutcome::Unsent,
+                TargetOutcome::Unsent,
+            ]
+        );
+        assert!(matches!(report.error.as_deref(), Some(Error::ShuttingDown)));
+        release_close.notify_one();
+        detach.await.expect("detach task").expect("detach");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_drain_deadline_wins_over_ready_events() {
+        use crate::mutation::TargetOutcome;
+        use crate::test_common::{StubAccount, StubFactory};
+        use tokio::sync::{Notify, oneshot};
+
+        let engine = Arc::new(
+            SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+                .build()
+                .expect("engine"),
+        );
+        let id = AccountId("busy-drain".into());
+        let mut account = StubAccount::new(vec![]);
+        let (observed, took_input) = oneshot::channel();
+        let draining = Arc::new(Notify::new());
+        let stream_owner = Arc::new(());
+        let observer = Arc::downgrade(&stream_owner);
+        account.lanes.mutation.bulk_move = Some(Arc::new({
+            let observed = std::sync::Mutex::new(Some(observed));
+            let draining = Arc::clone(&draining);
+            let stream_owner = std::sync::Mutex::new(Some(stream_owner));
+            move |mut targets, stop| {
+                let observed = observed.lock().unwrap().take().expect("one stop");
+                let draining = Arc::clone(&draining);
+                let owner = stream_owner.lock().unwrap().take().expect("one stream");
+                Box::pin(async_stream::stream! {
+                    let _owner = owner;
+                    targets.next().await.expect("taken");
+                    observed.send(stop.clone()).expect("test observes input");
+                    stop.stopped().await;
+                    draining.notify_one();
+                    loop {
+                        yield bifrost_types::SyncEvent::Progress(Default::default());
+                    }
+                })
+            }
+        }));
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![Arc::new(account)])),
+            )
+            .await
+            .expect("attach");
+        let campaign = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let id = id.clone();
+            async move {
+                let vendor = crate::mutation::IdempotencyVendor::with_run_id(
+                    bifrost_types::RunId("busy-drain".into()),
+                    Box::new(|_| String::new()),
+                );
+                engine
+                    .bulk_move(
+                        &id,
+                        vec![ObjectId("taken".into()), ObjectId("untouched".into())],
+                        bifrost_types::MembershipScope::Mailbox(bifrost_types::MailboxId(
+                            "destination".into(),
+                        )),
+                        &vendor,
+                        bifrost_types::ProtocolKind::Imap,
+                    )
+                    .await
+            }
+        });
+        let stop = took_input.await.expect("provider took input");
+        engine.accounts.get(&id).expect("slot").shutdown.cancel();
+        assert!(
+            stop.is_stopped(),
+            "slot shutdown fences the producer immediately"
+        );
+        draining.notified().await;
+        assert!(!campaign.is_finished());
+        tokio::time::advance(engine.config.detach_timeout).await;
+        let report = campaign.await.expect("campaign task").expect("report");
+        assert_eq!(report.targets[0].outcome, TargetOutcome::Unconfirmed);
+        assert_eq!(report.targets[1].outcome, TargetOutcome::Unsent);
+        assert!(
+            observer.upgrade().is_none(),
+            "the provider stream was dropped"
+        );
         engine.detach(&id).await.expect("detach");
     }
 

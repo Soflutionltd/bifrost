@@ -208,6 +208,7 @@ pub use ids::{
 };
 
 // Mutation + projection + hydration types.
+pub use mutation::{BulkAdmissionGate, BulkMutationOutcome, BulkMutationStream, BulkStop};
 pub use mutation::{
     EntityVersion, Fingerprint, FlagOp, FlagOpValidationError, FlagTargetState, HydratedObject,
     HydratedObjectKind, JmapStateVersion, MailMutationTarget, Projection, ServerVersion,

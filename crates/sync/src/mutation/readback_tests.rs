@@ -7,10 +7,10 @@ use bifrost_types::{
     DraftPatch, EventCreate, EventId, EventPatch, EventRange, EventSearchRequest, FilterValidation,
     FlagOp, HostedAttachment, HydratedObject, HydratedObjectKind, HydrationProjection, Identity,
     IdentityId, IdentityPatch, Importance, InventoryEvent, ItemOutcome, MembershipScope, Message,
-    MutationSuccess, MutationTarget, ObjectId, Page, PageBoundary, PrimaryCause, Priority,
-    Projection, QuotaInfo, RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt,
-    SendRequest, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
-    SubscriptionHandle, SyncEvent, ThreadHydration, ThreadId, VacationConfig,
+    MutationTarget, ObjectId, Page, PageBoundary, PrimaryCause, Priority, Projection, QuotaInfo,
+    RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest, ServerFilter,
+    ServerFilterCreate, ServerFilterId, ServerFilterPatch, SubscriptionHandle, SyncEvent,
+    ThreadHydration, ThreadId, VacationConfig,
 };
 use bifrost_types::{AddressBook, AddressBookId};
 use bifrost_types::{Calendar, CalendarEvent};
@@ -126,21 +126,24 @@ impl Account for ScriptAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         unreachable!("unexpected account door")
     }
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         unreachable!("unexpected account door")
     }
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         unreachable!("unexpected account door")
     }
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {

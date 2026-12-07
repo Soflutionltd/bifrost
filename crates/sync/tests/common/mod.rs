@@ -429,8 +429,15 @@ pub type ScheduledSendsListHook = Arc<
         + Sync,
 >;
 
+pub type BulkMoveHook = Arc<
+    dyn Fn(AccountStream<ObjectId>, bifrost_types::BulkStop) -> bifrost_types::BulkMutationStream
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 pub struct MutationLane {
+    pub bulk_move: Option<BulkMoveHook>,
     pub get_stream: Option<GetStreamHook>,
     pub flag_target: Option<FlagTargetHook>,
 }
@@ -1543,23 +1550,25 @@ impl Account for StubAccount {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        Box::pin(stream::iter(
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(Box::pin(stream::iter(
             self.bulk_flags_script
                 .lock()
                 .unwrap()
                 .take()
                 .unwrap_or_default(),
-        ))
+        )))
     }
 
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<bifrost_types::MailMutationTarget>,
+        stop: bifrost_types::BulkStop,
         op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        bifrost_types::mutation::versioned_mail_stream(targets, move |target| {
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
             self.versioned_flags_seen
                 .lock()
                 .unwrap()
@@ -1575,22 +1584,31 @@ impl Account for StubAccount {
                     }),
                 );
             }
-            self.bulk_set_flags(Box::pin(futures::stream::iter([target.id])), op.clone())
+            self.bulk_set_flags(
+                Box::pin(futures::stream::iter([target.id])),
+                stop,
+                op.clone(),
+            )
         })
     }
 
     fn bulk_move(
         &self,
-        _targets: AccountStream<ObjectId>,
+        targets: AccountStream<ObjectId>,
+        stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        Box::pin(stream::empty())
+    ) -> bifrost_types::BulkMutationStream {
+        match &self.lanes.mutation.bulk_move {
+            Some(hook) => hook(targets, stop),
+            None => Box::pin(stream::empty()),
+        }
     }
 
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 

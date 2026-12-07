@@ -38,7 +38,7 @@ use crate::cursor::{
     ScopeLifecycleEvent,
 };
 use crate::directory::{DirectoryCard, DirectoryGroup, DirectoryGroupId, DirectoryGroupMember};
-use crate::error::{AccountError, AccountOperation, ItemOutcome, MutationSuccess};
+use crate::error::{AccountError, AccountOperation, ItemOutcome};
 use crate::events::{
     Change, IdentityGeneration, InventoryEvent, InventoryPartition, InventoryPartitioning,
     Priority, SyncEvent,
@@ -901,7 +901,8 @@ pub trait Account: Send + Sync {
     /// variant; a `FlagOp::Set(HashSet)` pins the target flag set
     /// directly.
     ///
-    /// Returns per-item `ItemOutcome<MutationSuccess>` envelopes.
+    /// Returns per-target [`BulkMutationOutcome`](crate::BulkMutationOutcome) envelopes.
+    /// Stop fences admission while allowing already-decided verdicts to drain.
     /// Every pulled item produces exactly one outcome keyed by that requested
     /// `ObjectId`. Locally-invalid
     /// items emit `Failed` rather than poisoning the stream. Early
@@ -911,8 +912,9 @@ pub trait Account: Send + Sync {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        stop: crate::BulkStop,
         op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>;
+    ) -> crate::BulkMutationStream;
 
     /// Bulk move. Targets are moved into `destination`.
     ///
@@ -926,8 +928,9 @@ pub trait Account: Send + Sync {
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
+        stop: crate::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>;
+    ) -> crate::BulkMutationStream;
 
     /// Bulk move out of a known `source` container.
     ///
@@ -955,11 +958,12 @@ pub trait Account: Send + Sync {
     fn bulk_move_from(
         &self,
         targets: AccountStream<ObjectId>,
+        stop: crate::BulkStop,
         destination: MembershipScope,
         source: Option<MembershipScope>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> crate::BulkMutationStream {
         let _ = source;
-        self.bulk_move(targets, destination)
+        self.bulk_move(targets, stop, destination)
     }
 
     /// Bulk destroy.
@@ -969,7 +973,8 @@ pub trait Account: Send + Sync {
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>;
+        stop: crate::BulkStop,
+    ) -> crate::BulkMutationStream;
 
     /// Per-target caller-version form of [`Self::bulk_set_flags`].
     /// Supplied versions must be enforced atomically or refused per target.
@@ -979,19 +984,24 @@ pub trait Account: Send + Sync {
     fn bulk_set_flags_if_version(
         self: Arc<Self>,
         targets: AccountStream<crate::MailMutationTarget>,
+        stop: crate::BulkStop,
         op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>
+    ) -> crate::BulkMutationStream
     where
         Self: 'static,
     {
-        crate::mutation::versioned_mail_stream(targets, move |target| {
+        crate::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
             if target.expected_version.is_some() {
                 return crate::mutation::refused_mail_target(
                     target.id,
                     AccountError::unsupported(AccountOperation::UpdateFlags, self.protocol()),
                 );
             }
-            self.bulk_set_flags(Box::pin(futures::stream::iter([target.id])), op.clone())
+            self.bulk_set_flags(
+                Box::pin(futures::stream::iter([target.id])),
+                stop,
+                op.clone(),
+            )
         })
     }
 
@@ -1003,12 +1013,13 @@ pub trait Account: Send + Sync {
     fn bulk_move_if_version(
         self: Arc<Self>,
         targets: AccountStream<crate::MailMutationTarget>,
+        stop: crate::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>
+    ) -> crate::BulkMutationStream
     where
         Self: 'static,
     {
-        crate::mutation::versioned_mail_stream(targets, move |target| {
+        crate::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
             if target.expected_version.is_some() {
                 return crate::mutation::refused_mail_target(
                     target.id,
@@ -1017,6 +1028,7 @@ pub trait Account: Send + Sync {
             }
             self.bulk_move(
                 Box::pin(futures::stream::iter([target.id])),
+                stop,
                 destination.clone(),
             )
         })
@@ -1030,13 +1042,14 @@ pub trait Account: Send + Sync {
     fn bulk_move_from_if_version(
         self: Arc<Self>,
         targets: AccountStream<crate::MailMutationTarget>,
+        stop: crate::BulkStop,
         destination: MembershipScope,
         source: Option<MembershipScope>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>
+    ) -> crate::BulkMutationStream
     where
         Self: 'static,
     {
-        crate::mutation::versioned_mail_stream(targets, move |target| {
+        crate::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
             if target.expected_version.is_some() {
                 return crate::mutation::refused_mail_target(
                     target.id,
@@ -1045,6 +1058,7 @@ pub trait Account: Send + Sync {
             }
             self.bulk_move_from(
                 Box::pin(futures::stream::iter([target.id])),
+                stop,
                 destination.clone(),
                 source.clone(),
             )
@@ -1059,18 +1073,19 @@ pub trait Account: Send + Sync {
     fn bulk_destroy_if_version(
         self: Arc<Self>,
         targets: AccountStream<crate::MailMutationTarget>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>
+        stop: crate::BulkStop,
+    ) -> crate::BulkMutationStream
     where
         Self: 'static,
     {
-        crate::mutation::versioned_mail_stream(targets, move |target| {
+        crate::mutation::versioned_mail_stream(targets, stop, move |target, stop| {
             if target.expected_version.is_some() {
                 return crate::mutation::refused_mail_target(
                     target.id,
                     AccountError::unsupported(AccountOperation::BulkDestroy, self.protocol()),
                 );
             }
-            self.bulk_destroy(Box::pin(futures::stream::iter([target.id])))
+            self.bulk_destroy(Box::pin(futures::stream::iter([target.id])), stop)
         })
     }
 
@@ -1864,6 +1879,9 @@ pub trait Account: Send + Sync {
     /// without completion when close wins their next poll. Synchronous accessors
     /// and cursor classification (`inventory_resume_stream`'s `Some`/`None`
     /// answer) stay live. See the `closing` module for the full statement.
+    ///
+    /// Providers also stop every registered bulk submission at close. The same
+    /// admission gate orders close and per-submission stop against dispatch.
     ///
     /// Provider contract for completion: every awaited `close` observes the
     /// completion of the provider's shutdown attempt, within that provider's

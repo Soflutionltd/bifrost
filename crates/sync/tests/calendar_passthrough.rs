@@ -153,22 +153,25 @@ impl Account for CalendarAccount {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.inner.bulk_set_flags(_targets, _op)
+    ) -> bifrost_types::BulkMutationStream {
+        self.inner.bulk_set_flags(_targets, _stop, _op)
     }
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.inner.bulk_move(_targets, _destination)
+    ) -> bifrost_types::BulkMutationStream {
+        self.inner.bulk_move(_targets, _stop, _destination)
     }
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        self.inner.bulk_destroy(_targets)
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        self.inner.bulk_destroy(_targets, _stop)
     }
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
         self.inner.close()

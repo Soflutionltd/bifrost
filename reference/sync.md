@@ -648,14 +648,16 @@ writer requests, scope re-establishment and membership discovery it awaits do
 not, so a wedged provider operation keeps that worker alive until its own
 account reaches its worker deadline.
 
-One asymmetry a CONSUMER can observe, and the reason this enumeration is a
-contract rather than a note: a bulk mutation campaign selects on the same token
-and records `Error::ShuttingDown` in its returned counters when it fires - even for an account
-whose detach is several budgets away - while in that same window the account is
-still discoverable, still hands out change receivers, and still accepts
-acknowledgements through its writer. Shutdown therefore closes the MUTATION
-surface first and the read surfaces last, per account, for as long as that
-account waits its turn.
+The attachment shutdown token trips each active submission's `BulkStop`.
+When a bulk mutation campaign observes shutdown, it records
+`Error::ShuttingDown`, releases activity and admission, and continues polling
+for up to one `detach_timeout` from observation. The deadline wins even when the provider
+stream keeps producing events. Provider close proceeds independently.
+A user removing an account keeps already-decided verdicts, including replacement
+IDs from committed moves. During root shutdown, the mutation surface stops
+admitting new work even for an account several detach budgets away. Its read
+surfaces can still be discoverable and its writer can accept acknowledgements
+while the account waits its turn.
 
 A strict publication cutoff is a separate, deliberate change, and would have to
 be named as one.
@@ -4822,6 +4824,9 @@ ids; that settled the per-target shape.
   carries the provider-reported `MutationEffect` (`effects()` iterates them).
 - `Mismatched` and a never-resubmitted `ReadyReassert` -> `ObservedUnsatisfied`.
 - `Unresolved` -> `Unconfirmed`.
+- `Unsent` represents input the provider never took or a per-target
+  `StoppedBeforeDispatch` verdict proving this attempt did not dispatch.
+  Either preserves any earlier established result or uncertainty.
 - Never-submitted targets: `BlockedByEngine` stays `BlockedByEngine`; a
   `PendingRetry` or absent bucket is `Unsent`.
 - A submitted target in `BlockedByEngine` is reported `BlockedByEngine` only
@@ -4834,8 +4839,9 @@ ids; that settled the per-target shape.
 
 `pending()` is `Unsent + ObservedUnsatisfied + Unconfirmed`: a reporting
 subtotal, not permission to replay. Retry exhaustion is a stop reason, not a
-final outcome: an exhausted retry candidate is read back and ends `Skipped`,
-`ObservedUnsatisfied` or `Unconfirmed`.
+final outcome: the campaign reads back an exhausted retry candidate that may
+have dispatched and reports `Skipped`, `ObservedUnsatisfied` or `Unconfirmed`.
+A candidate the provider never took can remain `Unsent`.
 `BulkPipelineOp` selects `SetFlags`, `Move`, or `Destroy`, which determines the
 wire method and final read-back guard. Campaign flow:
 
@@ -4899,9 +4905,10 @@ wire method and final read-back guard. Campaign flow:
    become final `Mismatched`, reported `ObservedUnsatisfied` (pending) rather
    than as a terminal failure.
 
-   Each submission writes `InFlight` over its targets before calling the
-   account, so a fresh omission cannot retain a previous round's final state.
-   Every omission then enters read-back. Retries and reassertions share the
+   Each submission tracks targets handed off through its input stream. A
+   taken target with no verdict can require read-back. A target the provider
+   never took can be retried after a retryable stream failure without
+   read-back for that attempt. Retries and reassertions share the
    cohort's attempt count and the campaign's distinct-target retry slots.
    A cohort makes at most `mutation_max_retries + 1` mutation-door calls and
    at most that many read-back `get_stream` calls. This bounds Account calls,
@@ -9185,10 +9192,12 @@ Every mutation submission round validates answers against its submitted target
 set and accepts each target once across all batches, before processing conflicts,
 effects, throttle evidence or counters. An unknown, out-of-round or duplicate ID
 stops the round and retains an `Internal(AccountContract)` campaign error; a
-normal completion or stream end with unanswered targets does the same. A provider
-termination may leave targets unanswered without inventing another contract
-failure. Valid prior answers remain counted; unanswered writes retain uncertainty
-and the existing read-back policy. Retries create a fresh answered set, since a
+normal completion or stream end with unanswered targets does the same. Provider
+termination and the shutdown drain may leave targets unanswered. The campaign
+records handoffs as the provider polls the input, so only taken targets lacking
+a verdict retain uncertainty. During shutdown an unanswered handoff is
+`Unconfirmed`. A `StoppedBeforeDispatch` verdict counts as one answer and
+bypasses refusal, retry and recovery. Retries create a fresh answered set, since a
 new submission legitimately answers the same target again. Enterprise users must
 never see unrelated messages counted or repeated answers overwrite a prior result.
 

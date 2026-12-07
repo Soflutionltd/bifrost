@@ -19,12 +19,12 @@ use bifrost_types::{
     EventSearchRequest, FilterRuleShape, FilterValidation, FlagOp, HostedAttachment,
     HydratedObject, HydrationProjection, Identity, IdentityId, IdentityPatch, Importance,
     InventoryEvent, InventoryPartition, ItemOutcome, Label, MembershipScope, Message,
-    MutationCapabilities, MutationConcurrency, MutationReplaySafety, MutationSuccess,
-    MutationTarget, ObjectId, Page, PimMethodSupport, PrimaryCause, Priority, Projection,
-    ProtocolKind, Provenance, PushCapability, QuotaInfo, QuotaSignal, RateLimitClass, RequestCause,
-    RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest, ServerFilter,
-    ServerFilterCreate, ServerFilterId, ServerFilterPatch, StarredFlagShape, SubscriptionHandle,
-    SyncEvent, ThreadHydration, ThreadId, VacationConfig,
+    MutationCapabilities, MutationConcurrency, MutationReplaySafety, MutationTarget, ObjectId,
+    Page, PimMethodSupport, PrimaryCause, Priority, Projection, ProtocolKind, Provenance,
+    PushCapability, QuotaInfo, QuotaSignal, RateLimitClass, RequestCause, RsvpStatus,
+    ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest, ServerFilter, ServerFilterCreate,
+    ServerFilterId, ServerFilterPatch, StarredFlagShape, SubscriptionHandle, SyncEvent,
+    ThreadHydration, ThreadId, VacationConfig,
 };
 use bifrost_types::{AccountConveniences, LabelShape};
 use bytes::Bytes;
@@ -209,23 +209,26 @@ impl Account for RecorderAccount {
     fn bulk_set_flags(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 
     fn bulk_move(
         &self,
         _targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         _destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 
     fn bulk_destroy(
         &self,
         _targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
         Box::pin(stream::empty())
     }
 

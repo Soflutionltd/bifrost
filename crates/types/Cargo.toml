@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 jiff = { workspace = true }
 futures = { workspace = true }
+tokio-util = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

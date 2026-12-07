@@ -317,6 +317,16 @@ fn forward(
             let mut call_args = Vec::new();
             for (arg, ty) in arg_names.iter().zip(&arg_types) {
                 match ty {
+                    Type::Path(path)
+                        if path
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "BulkStop") =>
+                    {
+                        captures.push(quote!(self.admission.bulk.register(&#arg);));
+                        call_args.push(quote!(#arg));
+                    }
                     Type::Reference(reference) => {
                         let owned = format_ident!("{arg}_owned");
                         let elem = &reference.elem;

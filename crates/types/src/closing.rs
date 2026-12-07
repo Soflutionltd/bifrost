@@ -91,6 +91,7 @@ impl<A: ?Sized> std::fmt::Debug for ClosingAccount<A> {
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
     closed: Arc<AtomicBool>,
+    pub(crate) bulk: Arc<crate::BulkAdmissionGate>,
     stop: Arc<std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
     stopped: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
 }
@@ -100,6 +101,7 @@ impl Default for Admission {
         let (stop, stopped) = futures::channel::oneshot::channel();
         Self {
             closed: Arc::new(AtomicBool::new(false)),
+            bulk: Arc::default(),
             stop: Arc::new(std::sync::Mutex::new(Some(stop))),
             stopped: stopped.shared(),
         }
@@ -109,6 +111,7 @@ impl Default for Admission {
 impl Admission {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.bulk.close();
         // Wake outside the lock: a waker may re-enter close synchronously.
         let stop = self.stop.lock().expect("admission lock").take();
         if let Some(stop) = stop {

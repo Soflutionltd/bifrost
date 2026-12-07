@@ -33,11 +33,11 @@ use bifrost_types::{
     DirectoryGroup, DirectoryGroupId, DirectoryGroupMember, DraftHandle, DraftPatch, EventCreate,
     EventId, EventPatch, EventRange, EventSearchRequest, FilterValidation, FlagOp,
     HostedAttachment, HydratedObject, HydrationProjection, Identity, IdentityId, IdentityPatch,
-    Importance, InventoryEvent, ItemOutcome, MembershipScope, Message, MutationSuccess,
-    MutationTarget, ObjectId, OpaqueChangeState, OpenedAccount, Page, Priority, Projection,
-    QuotaInfo, RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest,
-    ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch, SubscriptionHandle,
-    SyncEvent, SyncStrategy, ThreadHydration, ThreadId, VacationConfig,
+    Importance, InventoryEvent, ItemOutcome, MembershipScope, Message, MutationTarget, ObjectId,
+    OpaqueChangeState, OpenedAccount, Page, Priority, Projection, QuotaInfo, RsvpStatus,
+    ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest, ServerFilter, ServerFilterCreate,
+    ServerFilterId, ServerFilterPatch, SubscriptionHandle, SyncEvent, SyncStrategy,
+    ThreadHydration, ThreadId, VacationConfig,
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -679,30 +679,32 @@ impl Account for GoogleAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         op: FlagOp,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::bulk_set_flags_cancellable(
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_set_flags_cancellable(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             op,
             self.shutdown.clone(),
-        )
+        ))
     }
 
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         destination: MembershipScope,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::bulk_move_cancellable(
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_move_cancellable(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             destination,
             None,
             self.shutdown.clone(),
-        )
+        ))
     }
 
     // Account: Gmail is the reason `bulk_move_from` exists. `batchModify`
@@ -712,29 +714,31 @@ impl Account for GoogleAccount {
     fn bulk_move_from(
         &self,
         targets: AccountStream<ObjectId>,
+        _stop: bifrost_types::BulkStop,
         destination: MembershipScope,
         source: Option<MembershipScope>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::bulk_move_cancellable(
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_move_cancellable(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             destination,
             source,
             self.shutdown.clone(),
-        )
+        ))
     }
 
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-    ) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-        mutation::bulk_destroy_cancellable(
+        _stop: bifrost_types::BulkStop,
+    ) -> bifrost_types::BulkMutationStream {
+        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_destroy_cancellable(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             self.shutdown.clone(),
-        )
+        ))
     }
 
     fn add_to_container(

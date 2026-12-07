@@ -198,14 +198,25 @@ sample before a request and attach the opaque identity to the matching
 keep a user's restored folder online if an old refusal is delayed. Without
 an observer the provider yields `UnitFailed`.
 
-This is the gate's policy, not a promise that every consumer drains. The sync
-engine, as consumer, stops polling a bulk campaign's stream when its own detach
-shutdown fires, before `close()` is reached: it keeps the verdicts already
-consumed, reports unanswered handed-off targets `Unconfirmed` and untouched
-ones `Unsent`, and records `Error::ShuttingDown` (`reference/sync.md`). A user
-removing an account expects its mutations to stop, not the engine to keep
-advancing the campaign to collect verdicts. Provider work already underway may
-still finish on the server.
+Every bulk door takes a `BulkStop` shared by one submission. Stop fences
+admission of new units and wakes the submission. Providers use
+`BulkAdmissionGate` to register before taking work, check admission at each
+unit's dispatch boundary and stop registered submissions on close. Registration
+after close starts stopped. A write already admitted can settle, and the
+provider publishes each decided verdict as it becomes available. This lets a
+user removing an account see which changes already took effect.
+`ClosingAccount` forwards the handle and trips registered stops on close.
+
+`BulkMutationOutcome::Outcome` contains the existing success, failure and
+uncertainty lanes. `StoppedBeforeDispatch` carries the requested object ID
+when the provider took a target and can prove it never started the write.
+This outcome bypasses refusal, retries and recovery. It says nothing about
+earlier attempts for that target. The versioned adapter stops pulling outer
+targets while allowing the active inner stream to finish publishing.
+
+The sync engine trips the handle on detach, releases its guards and polls
+for verdicts for up to one `detach_timeout` independently of provider close
+(`reference/sync.md`).
 
 ## Account trait tiers
 
@@ -898,9 +909,9 @@ crates/types/src/
 `ServerVersion` for each target. The `Account` methods
 `bulk_set_flags_if_version`, `bulk_move_if_version`,
 `bulk_move_from_if_version` and `bulk_destroy_if_version` take `self: Arc<Self>`
-and a stream of these targets, plus the same operation arguments as their
-unversioned counterparts. Account bulk methods do not take an idempotency key;
-cohort correlation belongs to `bifrost-sync`. Existing methods remain.
+and a stream of these targets, plus the stop handle and operation arguments
+of their unversioned counterparts. Cohort correlation and idempotency keys
+belong to `bifrost-sync`.
 The versioned methods submit targets independently with bounded memory and
 backpressure; callers that do not need preconditions can retain bulk batching
 through the existing methods. Each pulled target gets its own outcome, local
