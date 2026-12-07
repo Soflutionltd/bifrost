@@ -208,14 +208,24 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-- **A zoneless offset start's rule is refused wherever UTC changes its
-  meaning; writing the offset as a zone would keep it.** JMAP and CalDAV
-  write a zoneless offset start in UTC and refuse a rule not proven to expand
-  alike there (`rule_survives_rekey`), so `BYDAY=MO` from Monday `00:30+01:00`
-  (a copied legacy CalDAV offset series, say) cannot be saved. Ruled: fall
-  back to a fixed-offset zone only where the UTC proof fails. In flight as a
-  chain, design and remaining links in `notes/ZONELESS-design.md` (link 1, the
-  CalDAV fixed-zone echo, landed).
+- **`reference/types.md` recurrence-key text predates the fixed-offset
+  fallback.** JMAP and CalDAV now write a zoneless offset start in UTC only
+  where the rule is proven to expand alike there, and otherwise on a
+  fixed-offset zone (`Etc/GMT-N`; CalDAV also a resource-local definition for
+  fractional offsets or clashes; JMAP refuses fractional offsets), with keys,
+  `UNTIL` and the start on one clock (reference/caldav.md, reference/jmap.md).
+  The shared recurrence-key documentation in `reference/types.md` still
+  describes the UTC-only writing and should say so. Left by the ZONELESS
+  chain, whose last link could not edit that file.
+
+- **Copying a CalDAV event with a resource-local fixed zone loses its zone
+  definition.** Read-back carries `Bifrost-Fixed-N` and the resolved instant,
+  but a fresh `EventCreate` from those fields has no source VTIMEZONE. The
+  named start bypasses fixed-zone allocation, and `push_vtimezones` can emit
+  a bare definition that cannot resolve the projected start. An explicit UTC
+  end then has no comparable start instant in the new resource. The same
+  resource's patch retains its existing zone definition. Found in the
+  ZONELESS cold review.
 
 ### Error model and published surface
 
@@ -464,18 +474,6 @@ by the yardstick, then build.
   floor (later of local backoff and the server deadline) would space
   resubmissions. (RETRY spar.)
 
-- **A reopen's RECREATE ask ignores the push registration's declared budget
-  keys.** `ask_replacement` (`crates/sync/src/engine/reattach/transaction.rs`)
-  uses the reservation-only `PushAsk::spawn`, and repair pacing
-  (`engine/recovery/pacing.rs`) reads the repaired scope's keys and the
-  account-wide hold, never `ThrottleWork::PushRegistration`. So a sibling's
-  Graph mailbox budget hold (for example a per-id `ErrorServerBusy` from
-  `translateExchangeIds`, which answers HTTP 200 and installs no transport
-  hold) does not stop a reopen from sending another EWS translation POST
-  that a consumer `subscribe_push` would be refused with `Held`. This
-  predates the declaration. The fix probably reads the registration keys at
-  the recreate boundary. (PUSHTHROTTLE spar lateral.)
-
 - **The observer lag warning tells a consumer to reconcile from a durable
   checkpoint an observer does not hold.** `ChangesReceiver` observer lag
   (`crates/sync/src/delivery/mod.rs`, the lag warning text) says "reconcile
@@ -508,7 +506,10 @@ by the yardstick, then build.
   paths that never call `push_restore_scope`. Under IMAP's IDLE budget that
   scope can take the slot a later healthy scope needed, which then polls.
   Separately, a refused or vanished intent scope, and coverage a degraded
-  restart attempt left owed, is asked again only by a reopen: a scope that returns, or a provider that stops refusing, during a
+  restart attempt left owed (including a RECREATE ask withheld by a pending
+  registration hold, which degrades on every attempt, so a short hold
+  leaves push polled until the next reopen though the hold has expired),
+  is asked again only by a reopen: a scope that returns, or a provider that stops refusing, during a
   steady attachment gets no new admission. Both need an engine-side
   admission trigger (a fresh definitive refusal as an eligibility rule, and a
   route back into admission when access returns), distinct from the deferral
@@ -564,15 +565,16 @@ by the yardstick, then build.
   capture into the operation envelope at submission); (b) a recording hook so
   a consumer tracer creates bifrost's attempt spans and exports a real child
   tree (today bifrost forwards the consumer context as a non-recording
-  intermediary); (c) a streamed response body's end (EOF, error, drop) is
-  counted by no metric, only buffered drains are; (d) no sync counter for
+  intermediary); (d) no sync counter for
   change batches published or backfill pages durably acknowledged: delivery
   has many publish doors and a page published is not a page acknowledged, so a
   correct count needs its own design; (e) IMAP and SMTP have no
   per-connection span (the socket protocols send no trace header but their
   sessions could still nest); (f) a consumer's `subscribe_push` and passthrough
   doors run in the consumer's task, so provider work they spawn nests under
-  the consumer's span, not the account's.
+  the consumer's span, not the account's. In flight as a chain: rulings
+  (including the corrected premise of (a)) and links in
+  `notes/OBSERV-design.md`; link 1, the streamed body end, landed.
 
 - **Gmail Sent view may show the server's clock, not the `Date`.** Gmail
   hydration maps `Message::date` from `internalDate`
@@ -604,13 +606,18 @@ by the yardstick, then build.
   moves can change the id, which today reaches the consumer only through
   sync. A cross-provider trait change; needs its own ruling.
 
-- **`reference/types.md` says bulk mutation streams are drained; the engine
-  drops them.** Its stream-close passage says `UpdateFlags`, `BulkMove` and
-  `BulkDestroy` streams "drain provider outcomes" on cancellation, but
-  `run_bulk_pipeline` (`crates/sync/src/engine/bulk.rs`) breaks out of its
-  `select!` on `slot.shutdown` and drops the provider stream. One of the two
-  is wrong; the Graph lane now loses only in-flight verdicts either way.
-  Found while working the Graph bulk-drop item.
+- **Detach can discard completed bulk verdicts a provider already holds.**
+  The engine stops polling a bulk stream on detach shutdown (ruled: no drain,
+  so no further targets are fed). But Gmail can hold a completed item batch
+  behind a downgrade warning for the next poll
+  (`crates/google/src/account/mutation.rs`, pending events), and IMAP can have
+  completed batches queued in its output channel
+  (`crates/imap/src/account/mutate.rs`); detach turns those into
+  `Unconfirmed`, losing e.g. a move's replacement id. A fix needs a
+  provider-side dispatch fence plus a bounded verdict-only drain coordinated
+  with provider close; cutting the engine's input stream alone cannot tell
+  buffered, preflight and dispatched work apart (JMAP route buffers, Graph EWS
+  per-item loop, IMAP multi-command groups such as expunge after `\Deleted`).
 
 - **No-UIDPLUS permanent delete can remove another client's `\Deleted`
   message: owner question.** `expunge_uids_or_fall_back`
@@ -780,19 +787,17 @@ Narrow edge cases, audits with no known defect, and design work.
   on a successor. A bounded lock wait in the push controls alone is a valid
   smaller step if it distinguishes a timeout before the lock from one after
   provider deletes began.
-- **A Graph shared route's concurrency key moves when a reopen reads a new
-  primary address.** `GraphClient::mailbox_identity`
-  (`crates/graph/src/client.rs`) resolves a `/users/{key}` route whose key
-  matches the primary address to the primary's concurrency limit, reading the
-  address slot `open` rewrites. If a reopen reads a renamed `mail` while the
-  route still names the old address, permits already held on the primary
-  semaphore stay there and the route's next request claims a separate one, so
-  one mailbox can see a fifth concurrent request; two `batch_owner` snapshots
-  of the same route either side of the reopen can also share a budget with
-  different concurrency keys, and the partitioner keeps the first claim. The
-  budget no longer moves (it is the routing key), only the claim does.
-  Pre-existing; the fix needs a decision on who owns a semaphore across a
-  reopen. (GRAPHBUDGET spar lateral.)
+- **A failed Graph reopen leaves its replacement transport attached.**
+  `GraphAccountFactory::open` (`crates/graph/src/account/mod.rs`) calls
+  `GraphClient::attach_account` before the profile read, which replaces the
+  family's shared `AccountNet` (or retags an injected one) and detaches the
+  old registration. Any open that fails after that point (a profile 500,
+  discovery failure, or the new owner-mismatch refusal) returns `Err` while
+  the still-running previous account issues requests on the replaced
+  transport, priority reset to `Normal`. Deferring the attachment (a
+  provisional transport for the profile read) until open succeeds would
+  close it; it reshapes reattach ordering for every failure path.
+  (GRAPHCONC spar lateral.)
 
 - **`record_proof` still scans within one bucket** (low, performance). Both
   halves are indexed now (`ProofIndex` for discharge, the target index for
@@ -813,13 +818,7 @@ Narrow edge cases, audits with no known defect, and design work.
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
   queue they can list). Graph still inherits the refusal: listing the
   Outbox's deferred-send messages waits on its handle being a confirmed queue
-  identity (see the Graph scheduled-send entry, owner-deferred). Two stale
-  texts remain in files owned elsewhere when this was narrowed:
-  `crates/graph/src/account/capability_contract_tests.rs` still says
-  "`scheduled_send` gates two primitives outright" (reword as google, imap,
-  caldav and carddav were: it gates only `SendRequest::scheduled`), and
-  `reference/jmap.md` still says "`SyncEngine` has no passthrough for it
-  yet".
+  identity (see the Graph scheduled-send entry, owner-deferred).
 - **bifrost-sync: a payload-level schema refusal is met only after
   establishment.** Attach preflight checks the outer cursor envelope alone
   (`engine_errors::classify_envelope`), so a provider's
