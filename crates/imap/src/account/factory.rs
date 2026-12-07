@@ -603,6 +603,7 @@ impl ImapAccountFactory {
                 dav_scopes,
                 submission,
                 discovery_skips: skipped_scopes.clone(),
+                topology_probe_skips: shared.probe_skips,
             });
             Ok((account, skipped_scopes))
         })
@@ -906,6 +907,7 @@ pub(crate) fn mailbox_owner_from_other_user_path(
 pub(crate) struct SharedDiscovery {
     pub(crate) entries: Vec<super::folder_registry::SharedFolderEntry>,
     pub(crate) skipped_scopes: Vec<SkippedScope>,
+    pub(crate) probe_skips: Vec<SkippedScope>,
     pub(crate) foreign_namespaces_advertised: bool,
     /// The NAMESPACE answer, retained by the registry so later
     /// registrations classify ownership by the rule discovery used.
@@ -980,6 +982,7 @@ pub(crate) async fn discover_shared_folders(
         return SharedDiscovery {
             entries: Vec::new(),
             skipped_scopes: Vec::new(),
+            probe_skips: Vec::new(),
             foreign_namespaces_advertised: false,
             namespaces: NamespaceKnowledge::Unknown,
         };
@@ -1002,6 +1005,7 @@ pub(crate) async fn discover_shared_folders(
                     scope: bifrost_types::ErrorScope::Account,
                     error: discover_err(err),
                 }],
+                probe_skips: Vec::new(),
                 // An unknown namespace is not evidence that no shares exist.
                 foreign_namespaces_advertised: true,
                 namespaces: NamespaceKnowledge::Unknown,
@@ -1015,6 +1019,7 @@ pub(crate) async fn discover_shared_folders(
     let mut seen: std::collections::HashMap<crate::types::MailboxName, usize> =
         std::collections::HashMap::new();
     let mut skipped_scopes = Vec::new();
+    let mut probe_skips = Vec::new();
     // Other-user and shared namespaces are both non-personal; their owner
     // derivation (per-folder principal vs one owner per root) lives in
     // `ForeignNamespace::owner_of`, reached through `classify`.
@@ -1042,20 +1047,24 @@ pub(crate) async fn discover_shared_folders(
                 );
                 // Enterprise users expect the failed share prefix to remain visible
                 // while personal mail and other shared prefixes keep syncing.
-                let scope = bifrost_types::ErrorScope::Namespace {
-                    prefix: descriptor.prefix.clone(),
-                };
-                skipped_scopes.push(SkippedScope {
-                    scope: scope.clone(),
-                    error: super::account_error_with(
-                        err,
-                        super::error::ImapErrorContext::operation(AccountOperation::Discover)
-                            .with_scope(scope),
-                    ),
-                });
+                skipped_scopes.push(namespace_skip(&descriptor.prefix, err));
                 continue;
             }
         };
+        if listed
+            .iter()
+            .any(|info| !info.name.as_str().starts_with(&descriptor.prefix))
+        {
+            // A tagged OK with rows outside the requested root does not
+            // prove the server enumerated that root. Preserve the usable
+            // rows without treating omitted folders as deleted.
+            probe_skips.push(namespace_skip(
+                &descriptor.prefix,
+                crate::Error::Provider(crate::error::ProviderFailure::Missing(
+                    "shared namespace LIST returned rows outside its prefix".into(),
+                )),
+            ));
+        }
         let selectable = |info: &MailboxInfo| {
             !info.attributes.iter().any(|attr| {
                 matches!(
@@ -1098,6 +1107,17 @@ pub(crate) async fn discover_shared_folders(
                             error = %err,
                             "MYRIGHTS batch failed; registering the prefix's folders and deferring to SELECT"
                         );
+                        use crate::connection::pipeline::PipelineError;
+                        let err = match err {
+                            PipelineError::Disconnected(err)
+                            | PipelineError::Timeout(err)
+                            | PipelineError::Driver(err) => err,
+                            PipelineError::TypeMismatch { .. } => crate::Error::Internal {
+                                kind: crate::error::InternalFailure::Invariant(err.to_string()),
+                                mid_exchange: None,
+                            },
+                        };
+                        probe_skips.push(namespace_skip(&descriptor.prefix, err));
                     }
                 }
             }
@@ -1122,6 +1142,18 @@ pub(crate) async fn discover_shared_folders(
                             error = %err,
                             "MYRIGHTS failed for shared folder; registering and deferring to SELECT"
                         );
+                        let scope =
+                            bifrost_types::ErrorScope::Cursor(super::folder_scope(&info.name));
+                        probe_skips.push(SkippedScope {
+                            error: super::account_error_with(
+                                err,
+                                super::error::ImapErrorContext::operation(
+                                    AccountOperation::Discover,
+                                )
+                                .with_scope(scope.clone()),
+                            ),
+                            scope,
+                        });
                     }
                 }
             }
@@ -1158,8 +1190,23 @@ pub(crate) async fn discover_shared_folders(
     SharedDiscovery {
         entries: out,
         skipped_scopes,
+        probe_skips,
         foreign_namespaces_advertised,
         namespaces: knowledge,
+    }
+}
+
+fn namespace_skip(prefix: &str, err: crate::Error) -> SkippedScope {
+    let scope = bifrost_types::ErrorScope::Namespace {
+        prefix: prefix.to_owned(),
+    };
+    SkippedScope {
+        error: super::account_error_with(
+            err,
+            super::error::ImapErrorContext::operation(AccountOperation::Discover)
+                .with_scope(scope.clone()),
+        ),
+        scope,
     }
 }
 

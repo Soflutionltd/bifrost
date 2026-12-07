@@ -7,7 +7,10 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 mod queue;
+mod topology;
 use queue::{NumberedQueues, QueueReader, QueuedPublication};
+pub use topology::TopologyToken;
+pub(crate) use topology::{TransitionGuard, next_transition_id};
 
 /// Whether an event concerns the whole attachment or one real cursor.
 /// An account cursor is distinct from attachment-wide engine diagnostics.
@@ -210,7 +213,13 @@ pub struct ChangeDelivery {
 /// door that sends a caller's event unadmitted refuses one. The same doors
 /// refuse a `Change::Inventory`: an entry is a walk page's observation and
 /// reaches a consumer only through `PagePublisher::publish_inventory`.
-fn carries_retirement(event: &MultiplexerEvent) -> bool {
+/// Rebaseline markers likewise require engine admission. Provider
+/// certificates are consumed by the live driver before publication.
+fn carries_engine_change(event: &MultiplexerEvent) -> bool {
+    if matches!(event.event.as_ref(), SyncEvent::CaughtUp { .. }) {
+        tracing::error!("refusing a caller-built frontier certificate");
+        return true;
+    }
     let SyncEvent::Batch(batch) = event.event.as_ref() else {
         return false;
     };
@@ -222,12 +231,13 @@ fn carries_retirement(event: &MultiplexerEvent) -> bool {
         tracing::error!("refusing a caller-built retirement");
         return true;
     }
-    if batch
-        .items
-        .iter()
-        .any(|item| matches!(item, bifrost_types::Change::Inventory(_)))
-    {
-        tracing::error!("refusing a caller-built inventory entry");
+    if batch.items.iter().any(|item| {
+        matches!(
+            item,
+            bifrost_types::Change::Inventory(_) | bifrost_types::Change::Rebaseline(_)
+        )
+    }) {
+        tracing::error!("refusing a caller-built inventory entry or rebaseline marker");
         return true;
     }
     false
@@ -612,7 +622,7 @@ impl PagePublisher {
         claim: crate::cursor::CoverageClaim,
         fence: crate::cursor::ScopeFence,
     ) -> Result<bool, crate::cursor::CoverageClaim> {
-        if carries_retirement(&event) {
+        if carries_engine_change(&event) {
             return Err(claim);
         }
         match self.publish_page_claimed(
@@ -790,6 +800,8 @@ struct SubscriberState {
     next: ReceiverSequence,
     /// Bound by the first numbered subscription; this ledger alone owns membership.
     coverage: Option<Arc<crate::cursor::PendingCoverage>>,
+    /// The Topology marker issuance, ordered with every send under this lock.
+    topology: topology::Issuance,
 }
 
 impl Default for SubscriberState {
@@ -799,11 +811,55 @@ impl Default for SubscriberState {
             numbered: Default::default(),
             next: ReceiverSequence(0),
             coverage: None,
+            topology: topology::Issuance::default(),
         }
     }
 }
 
 impl SubscriberState {
+    /// Enqueue a Topology marker to `only` (one receiver) or to every live
+    /// numbered receiver and the observer ring. Never waits: each copy takes
+    /// a forced advisory permit, so marker backlog grows by one per issuance
+    /// for a reader that has stopped reading (bounded by cutovers, departures
+    /// and demand changes). A destructive marker records who holds it.
+    fn send_marker(
+        &mut self,
+        queues: &NumberedQueues,
+        marker: &topology::Marker,
+        only: Option<ReceiverSequence>,
+    ) {
+        let targets: Vec<ReceiverSequence> = match only {
+            Some(seq) => vec![seq],
+            None => self.numbered.keys().copied().collect(),
+        };
+        let mut reached = Vec::new();
+        for seq in targets {
+            let Some(sender) = self.numbered.get(&seq) else {
+                continue;
+            };
+            let Some(permit) = queues.force_advisory() else {
+                continue;
+            };
+            if sender
+                .send(QueuedPublication::new(
+                    None,
+                    marker.event.clone(),
+                    Arc::new(permit),
+                ))
+                .is_ok()
+            {
+                reached.push(seq);
+            }
+        }
+        if only.is_none()
+            && let Some(tx) = &self.tx
+        {
+            let _ = tx.send(marker.event.clone());
+        }
+        if marker.destructive {
+            self.topology.held_by(reached);
+        }
+    }
     /// Whether this gate numbers its receivers against a ledger other than
     /// `coverage`. An unbound gate is bound to nothing and admits any ledger:
     /// it has no numbered receiver, so a send through it reads as undelivered.
@@ -929,7 +985,7 @@ impl ChangeDelivery {
             return UnackedPublication::Refused;
         }
         // Nor a retirement.
-        if carries_retirement(&event) {
+        if carries_engine_change(&event) {
             return UnackedPublication::Refused;
         }
         self.send_unacked(&self.guard(), event)
@@ -947,7 +1003,7 @@ impl ChangeDelivery {
         state.tx.is_some()
             && !state.bound_elsewhere(coverage)
             && coverage
-                .with_scope_fence(scope, fence, None, lineage, || {
+                .with_scope_fence(scope, fence, None, lineage, false, || {
                     self.send_unacked(&state, event)
                 })
                 .is_some()
@@ -1347,6 +1403,13 @@ impl ChangeDelivery {
         state.numbered.insert(seq, sender);
         state.next.admit();
         coverage.receiver_joined(seq);
+        // The receiver's first item, inside the lock that numbers it, so no
+        // data is ordered between registration and its bootstrap: the
+        // current Topology marker (destructive if no live receiver can act
+        // on an outstanding one, else the provenance snapshot).
+        if let Some(marker) = state.topology.for_subscriber() {
+            state.send_marker(&self.queues, &marker, Some(seq));
+        }
         drop(state);
         ChangesReceiver {
             inner: None,
@@ -1380,8 +1443,207 @@ impl ChangeDelivery {
         // no concurrent publish can stamp a batch against a numbering the sweep
         // has not seen.
         let retired = coverage.map_or(0, |coverage| coverage.receiver_departed(seq));
+        // The last holder of an unacknowledged destructive marker left: no
+        // receiver can act on it, so it is reissued at the current stream
+        // position to those still live.
+        if let Some(marker) = state.topology.departed(seq) {
+            state.send_marker(&self.queues, &marker, None);
+        }
         drop(state);
         retired
+    }
+
+    /// A committed discovery (attach or cutover). Every live numbered
+    /// receiver gets its marker before anything published after this call.
+    /// The caller holds whatever orders this against the incarnation's data
+    /// (the cutover's registry critical section).
+    pub(crate) fn install_topology(&self, evidence: bifrost_types::TopologyEvidence) {
+        let mut state = self.guard();
+        if state.tx.is_none() {
+            return;
+        }
+        let marker = state.topology.install(evidence);
+        state.send_marker(&self.queues, &marker, None);
+    }
+
+    /// The writer's outstanding account demand. A new demand reaches every
+    /// live receiver at once as a destructive marker.
+    pub(crate) fn set_topology_demand(&self, demand: Option<uuid::Uuid>) {
+        let mut state = self.guard();
+        if let Some(marker) = state.topology.set_demand(demand)
+            && state.tx.is_some()
+        {
+            state.send_marker(&self.queues, &marker, None);
+        }
+    }
+
+    /// Open a topology transition: every acknowledgement answers stale until
+    /// it ends. Call from a writer turn, so acknowledgements already queued
+    /// to the writer are written first.
+    pub(crate) fn begin_topology_transition(&self, transition: u64) {
+        self.guard().topology.begin_transition(transition);
+    }
+
+    /// End a transition that did not commit. A committed one ends at
+    /// [`Self::install_topology`].
+    pub(crate) fn abort_topology_transition(&self, transition: u64) {
+        let mut state = self.guard();
+        if let Some(marker) = state.topology.abort_transition(transition)
+            && state.tx.is_some()
+        {
+            state.send_marker(&self.queues, &marker, None);
+        }
+    }
+
+    /// The account demand and evidence an acknowledgement of `token`
+    /// settles against, or `None` when it is stale.
+    pub(crate) fn accept_topology_ack(
+        &self,
+        token: TopologyToken,
+    ) -> Option<(uuid::Uuid, Arc<bifrost_types::TopologyEvidence>)> {
+        self.guard().topology.accept(token)
+    }
+
+    /// The writer committed the acknowledgement of `token`.
+    pub(crate) fn topology_acknowledged(&self, token: TopologyToken) {
+        self.guard().topology.acknowledged(token);
+    }
+
+    /// The discovery the stream currently describes.
+    pub(crate) fn topology_evidence(&self) -> Arc<bifrost_types::TopologyEvidence> {
+        self.guard().topology.evidence()
+    }
+
+    /// Whether a topology transition is open (a replacement is being staged).
+    pub(crate) fn topology_in_transition(&self) -> bool {
+        self.guard().topology.in_transition()
+    }
+
+    /// Send one rebaseline unit - a Begin, or an End - to `cohort` (every
+    /// live numbered receiver when `None`), and to the observer ring when
+    /// `ring`, under the scope fence when one is given (a tokenless incomplete
+    /// End authorizes nothing and goes unfenced), inside the delivery lock.
+    /// Never waits:
+    /// each copy takes a forced advisory permit, as a Topology marker does
+    /// (one unit per attempt). `mint` runs under the delivery lock before the
+    /// fence check, and makes the event (it may mint the End's token); its
+    /// token is retired by the caller when this answers `None` or reaches
+    /// nobody. Answers the receivers the unit was enqueued to, or `None` when
+    /// delivery is closed, bound to another ledger, or the fence moved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_rebaseline_unit(
+        &self,
+        mint: impl FnOnce() -> MultiplexerEvent,
+        cohort: Option<&[ReceiverSequence]>,
+        ring: bool,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: Option<crate::cursor::ScopeFence>,
+    ) -> Option<(MultiplexerEvent, Vec<ReceiverSequence>)> {
+        let state = self.guard();
+        if state.tx.is_none() || state.bound_elsewhere(coverage) {
+            return None;
+        }
+        let event = mint();
+        let targets: Vec<ReceiverSequence> = match cohort {
+            Some(cohort) => cohort
+                .iter()
+                .copied()
+                .filter(|seq| state.numbered.contains_key(seq))
+                .collect(),
+            None => state.numbered.keys().copied().collect(),
+        };
+        let send = || {
+            let mut reached = Vec::new();
+            for seq in targets {
+                let Some(sender) = state.numbered.get(&seq) else {
+                    continue;
+                };
+                let Some(permit) = self.queues.force_advisory() else {
+                    continue;
+                };
+                if sender
+                    .send(QueuedPublication::new(
+                        None,
+                        event.clone(),
+                        Arc::new(permit),
+                    ))
+                    .is_ok()
+                {
+                    reached.push(seq);
+                }
+            }
+            if ring && let Some(tx) = &state.tx {
+                let _ = tx.send(event.clone());
+            }
+            reached
+        };
+        let sent = match fence {
+            Some(fence) => coverage.with_scope_fence(
+                scope,
+                fence,
+                None,
+                &crate::cursor::coverage::LineageClaim::Current,
+                false,
+                send,
+            ),
+            None => Some(send()),
+        };
+        sent.map(|reached| (event, reached))
+    }
+
+    /// Whether any of `cohort` is still a live numbered receiver.
+    pub(crate) fn any_live(&self, cohort: &[ReceiverSequence]) -> bool {
+        let state = self.guard();
+        cohort.iter().any(|seq| state.numbered.contains_key(seq))
+    }
+
+    /// Reserve and admit one rebaseline enumeration page: a data unit, so it
+    /// waits for space in the whole fan-out like any page, but it is enqueued
+    /// to the attempt's cohort only (ruling 13): a receiver that missed the
+    /// Begin has no stage to put a tagged sighting in.
+    pub(crate) fn admit_rebaseline_page(
+        &self,
+        reservation: DeliveryReservation,
+        event: MultiplexerEvent,
+        coverage: &crate::cursor::PendingCoverage,
+        scope: &CursorScope,
+        fence: crate::cursor::ScopeFence,
+        cohort: &[ReceiverSequence],
+    ) -> FencedSend {
+        reservation
+            .admit(|mut admission| {
+                if admission.state.bound_elsewhere(coverage) {
+                    return FencedSend::LedgerMismatch;
+                }
+                let permit = Arc::new(admission.permit.take().expect("one send per admission"));
+                let state = &admission.state;
+                coverage
+                    .with_scope_fence(
+                        scope,
+                        fence,
+                        None,
+                        &crate::cursor::coverage::LineageClaim::Current,
+                        false,
+                        || {
+                            let mut reached = false;
+                            for seq in cohort {
+                                if let Some(sender) = state.numbered.get(seq) {
+                                    reached |= sender
+                                        .send(QueuedPublication::new(
+                                            None,
+                                            event.clone(),
+                                            Arc::clone(&permit),
+                                        ))
+                                        .is_ok();
+                                }
+                            }
+                            FencedSend::Sent(reached)
+                        },
+                    )
+                    .unwrap_or(FencedSend::Refused)
+            })
+            .unwrap_or(FencedSend::Closed)
     }
 
     /// Announce, on the account's own stream, that batches were retired because
@@ -1475,7 +1737,7 @@ impl DeliveryAdmission<'_> {
         coverage: &crate::cursor::PendingCoverage,
     ) -> bool {
         // An unadmitted retirement is refused (answered as reaching nobody).
-        if carries_retirement(&event) {
+        if carries_engine_change(&event) {
             return false;
         }
         let publication = event.publication.clone();
@@ -1508,7 +1770,7 @@ impl DeliveryAdmission<'_> {
 
     pub fn publish_acknowledgeable(mut self, event: MultiplexerEvent) -> bool {
         // An unadmitted retirement is refused (answered as reaching nobody).
-        if carries_retirement(&event) {
+        if carries_engine_change(&event) {
             return false;
         }
         if event.publication.is_some() {
@@ -1525,7 +1787,7 @@ impl DeliveryAdmission<'_> {
         event: MultiplexerEvent,
         coverage: &crate::cursor::PendingCoverage,
     ) -> LedgerPublish {
-        if carries_retirement(&event) {
+        if carries_engine_change(&event) {
             return LedgerPublish::Undelivered;
         }
         if self.state.bound_elsewhere(coverage) {
@@ -1581,7 +1843,13 @@ impl DeliveryAdmission<'_> {
         // survivor, so suppressing the page would certify items never sent.
         let receipt = publication.as_ref().filter(|_| backfill);
         let issued = self.state.next;
-        let result = coverage.with_scope_fence(scope, fence, receipt, lineage, || {
+        // Non-live observations - a backfill page or marker, and a repair
+        // hint (a checkpoint-free acknowledgeable batch) - are refused across
+        // a rebaseline attempt. Live, fusion and the attempt's own pages are
+        // excluded from the attempt by the drive lease and the establishment
+        // owner instead.
+        let observed = backfill || (event.checkpoint.is_none() && publication.is_some());
+        let result = coverage.with_scope_fence(scope, fence, receipt, lineage, observed, || {
             self.send(lead, event);
             FencedSend::Sent(reached)
         });

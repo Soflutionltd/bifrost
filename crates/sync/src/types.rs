@@ -251,6 +251,9 @@ impl AccountGeneration {
 pub struct Incarnation {
     account: Arc<dyn Account>,
     generation: crate::types::AccountGeneration,
+    // Hydration requests carry object ids without a cursor scope. Revoke
+    // membership-bearing reads from this selection together on retargeting.
+    hydration: tokio_util::sync::CancellationToken,
 }
 
 impl Incarnation {
@@ -265,7 +268,30 @@ impl Incarnation {
         Self {
             account,
             generation,
+            hydration: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    pub(crate) fn replace_selection(
+        &self,
+        account: Arc<dyn Account>,
+        generation: AccountGeneration,
+        changed: bool,
+    ) -> Self {
+        if changed {
+            self.hydration.cancel();
+            Self::new(account, generation)
+        } else {
+            Self {
+                account,
+                generation,
+                hydration: self.hydration.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn hydration_fence(&self) -> tokio_util::sync::CancellationToken {
+        self.hydration.clone()
     }
 
     /// Identity to install on the next replacement connection.

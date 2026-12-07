@@ -35,7 +35,7 @@
 use std::sync::Arc;
 
 use bifrost_types::{
-    Account, AccountError, Change, ChangeCursor, Checkpoint, CursorScope, SyncEvent,
+    Account, AccountError, Change, ChangeCursor, Checkpoint, CursorScope, LiveFrontier, SyncEvent,
 };
 use futures::stream::StreamExt;
 
@@ -52,8 +52,14 @@ use super::{ChangeDelivery, EventScope, MultiplexerEvent};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ChangesEvent {
-    /// Driver saw a `Done` and exited cleanly.
+    /// Driver exited without a usable frontier.
     Done,
+    /// A provider certificate whose terminal and preceding data reached
+    /// numbered delivery. The drive recorded it in the cursor registry
+    /// (`cursor::continuation`) against the entry it installed, where the
+    /// rebaseline drive and the writer read it; the value here is for the
+    /// caller's diagnostics.
+    CaughtUp(LiveFrontier),
     /// The provider deferred the drive before opening the stream. The
     /// installed cursor remains eligible for a scheduled poll or scope wake.
     Deferred,
@@ -208,6 +214,9 @@ pub(crate) async fn drive_changes_stream_admitted(
     };
     let from_registry = registered.is_some();
     let lane_generation = registered.as_ref().and_then(|entry| entry.lane_generation);
+    // The entry this drive last installed (or leased), against which a
+    // provider certificate is recorded (`cursor::continuation`).
+    let mut installed = registered.clone();
     // The position the next publication extends, from the leased entry only.
     let mut position = leased
         .filter(|_| from_registry && lane_generation.is_some())
@@ -273,6 +282,7 @@ pub(crate) async fn drive_changes_stream_admitted(
     // drive that stops first leaves the cursor where it was, and the next
     // drive offers the page again.
     let mut unseen_changes = false;
+    let mut delivery_gap = false;
     let mut stream = account.changes_stream(cursor);
     loop {
         if let Some(admission) = &mut admission {
@@ -315,6 +325,15 @@ pub(crate) async fn drive_changes_stream_admitted(
                 continue;
             }
         };
+        // Use the ordinary terminal publication path. The certificate
+        // belongs to the driver outcome and only survives successful delivery.
+        let (event, frontier) = match event {
+            SyncEvent::CaughtUp {
+                checkpoint,
+                frontier,
+            } => (SyncEvent::Done(checkpoint), Some(frontier)),
+            event => (event, None),
+        };
         // A batch the account should never have produced. Returning a bare
         // engine error here would be a livelock: the poll loop logs it,
         // re-enters from the SAME unchanged cursor, and the account
@@ -355,10 +374,12 @@ pub(crate) async fn drive_changes_stream_admitted(
         // that did would hand the consumer a baseline observation outside any
         // walk.
         if let SyncEvent::Batch(batch) = &event
-            && batch
-                .items
-                .iter()
-                .any(|item| matches!(item, Change::MembershipGeneration(_) | Change::Inventory(_)))
+            && batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    Change::MembershipGeneration(_) | Change::Inventory(_) | Change::Rebaseline(_)
+                )
+            })
         {
             let error = crate::engine_errors::fresh_cursor_contract_error(
                 batch.checkpoint.as_ref(),
@@ -613,6 +634,7 @@ pub(crate) async fn drive_changes_stream_admitted(
             &scope,
             registry_generation,
             publish,
+            |(reached, _)| !reached && carries_changes,
         );
         let Some(published) = published else {
             return Ok(ChangesEvent::Done);
@@ -648,6 +670,7 @@ pub(crate) async fn drive_changes_stream_admitted(
             }
             return Ok(ChangesEvent::Terminated(error));
         };
+        delivery_gap |= !reached && carries_changes;
         // The installed entry is the published position; the next publication
         // of this drive extends it. An install that steps past changes no
         // numbered receiver took (on its own page, or a checkpoint-free page
@@ -675,6 +698,17 @@ pub(crate) async fn drive_changes_stream_admitted(
         } else if !reached && carries_changes {
             unseen_changes = true;
         }
+        if let Some(Checkpoint::Change(cursor)) = &checkpoint {
+            installed = Some(crate::cursor::RegisteredCursor {
+                cursor: cursor.clone(),
+                lane_generation,
+                chain: if next_position.is_some() {
+                    position
+                } else {
+                    None
+                },
+            });
+        }
         if !reached && let Some(expected) = expected {
             // No numbered receiver saw this batch - only the slot's sentinel
             // and any observers - so no consumer ack is coming for it.
@@ -695,7 +729,27 @@ pub(crate) async fn drive_changes_stream_admitted(
             return Ok(outcome);
         }
         if is_done {
-            return Ok(ChangesEvent::Done);
+            return Ok(match frontier {
+                Some(frontier) if reached && !delivery_gap => {
+                    // Recorded against the exact entry this drive installed,
+                    // under its own generation and fence: anything that moved
+                    // the entry since refuses it (`cursor::continuation`).
+                    if let Some(entry) = &installed {
+                        let tagged = matches!(&checkpoint, Some(Checkpoint::Change(_)));
+                        cursors.record_validation(
+                            &scope,
+                            registry_generation,
+                            entry,
+                            fence,
+                            &coverage,
+                            frontier,
+                            entry.chain.filter(|_| tagged).map(|chain| chain.tag),
+                        );
+                    }
+                    ChangesEvent::CaughtUp(frontier)
+                }
+                _ => ChangesEvent::Done,
+            });
         }
         // No fallthrough: a stream that ends is answered by
         // `PolledEvent::StreamEnded` at the top of the loop.

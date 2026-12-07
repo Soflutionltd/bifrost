@@ -524,6 +524,10 @@ fn obligated_ledger(label: &str, fence: AttachmentFence) -> DebtLedger {
         policy: crate::cursor::BarrierPolicy::Undecided,
         resume_from: None,
     });
+    ledger.put_rebaseline_demand(crate::RebaselineDemand::new(
+        crate::RebaselineTarget::Scope(folder("obligated")),
+        crate::RebaselineReason::RestartScope,
+    ));
     let scope = folder("obligated");
     ledger.owe_purge(&scope, PurgeLane::Change);
     ledger.owe_retirement(scope, PurgeLane::Backfill, op(fence, 3));
@@ -1898,10 +1902,12 @@ async fn clear_account(cx: &mut Cx<'_>) -> Step {
     let seeded_before = snapshot(&*store, &a, &seeded).await?;
     let b_before = snapshot(&*store, &b, &seeded).await?;
 
+    let mut replacement = ledger("first");
+    replacement.rebaseline_after_account_clear(crate::RebaselineReason::SchemaReset);
     must(
         "clear_account_checkpoints",
         store
-            .clear_account_checkpoints(&a, fa, ledger("first"))
+            .clear_account_checkpoints(&a, fa, replacement.clone())
             .await,
     )?;
     let cleared = snapshot(&*store, &a, &seeded).await?;
@@ -1911,19 +1917,20 @@ async fn clear_account(cx: &mut Cx<'_>) -> Step {
             && cleared.lineage.is_none(),
         || format!("clear_account_checkpoints left a row of the account: {cleared:?}"),
     );
-    cx.check(cleared.ledger == bytes(&ledger("first")), || {
+    cx.check(cleared.ledger == bytes(&replacement), || {
         "clear_account_checkpoints did not write the supplied ledger".into()
     });
     // Twice, with no claim between: every generation exposed so far stays
     // invalid, including one read between the clears.
+    replacement.rebaseline_after_account_clear(crate::RebaselineReason::SchemaReset);
     must(
         "clear_account_checkpoints (again)",
         store
-            .clear_account_checkpoints(&a, fa, ledger("second"))
+            .clear_account_checkpoints(&a, fa, replacement.clone())
             .await,
     )?;
     let stored = ledger_bytes(&*store, &a).await?;
-    cx.check(stored == bytes(&ledger("second")), || {
+    cx.check(stored == bytes(&replacement), || {
         "a second clear_account_checkpoints did not write its ledger".into()
     });
     let stale_tokens = [

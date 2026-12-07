@@ -23,6 +23,12 @@ pub enum Error {
     /// already been detached.
     #[error("account {0:?} is not attached to this engine")]
     AccountNotAttached(AccountId),
+    /// `SyncEngine::set_viewed_scopes` named a topology revision that is no
+    /// longer installed: a replacement committed (or the account was
+    /// detached and attached again) after the consumer read it. Read
+    /// `SyncEngine::topology` and decide the view again.
+    #[error("account {0:?} topology moved past the revision the view was decided against")]
+    StaleTopology(AccountId),
     /// `attach` was called twice for the same account id without an
     /// intervening `detach`.
     #[error("account {0:?} is already attached")]
@@ -318,6 +324,35 @@ pub enum AckOutcome {
     /// The checkpoint write committed. Its lane may have retired before the reply.
     Durable,
     Withheld(CompletionRefusal),
+    /// A complete rebaseline End was acknowledged and its scope demand
+    /// settled; `account_settled` says whether the account demand cleared in
+    /// the same write.
+    RebaselineSettled {
+        account_settled: bool,
+    },
+    /// A complete rebaseline End was accepted, but the change position its
+    /// certificate stands on is not durable yet. It settles when the
+    /// acknowledgement of that position lands; acknowledge it as usual.
+    RebaselinePending,
+    /// The End is no longer current (a reset, a superseded attempt, a
+    /// replaced continuation, or a restart since it was issued): nothing was
+    /// settled and the engine sweeps the scope again.
+    RebaselineStale,
+}
+
+/// What `SyncEngine::ack_topology` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "a stale acknowledgement settled nothing"]
+pub enum TopologyAckOutcome {
+    /// The verdict was recorded against the current discovery, the removals
+    /// it authorizes are durable, and `account_settled` says whether the
+    /// account demand cleared in the same write.
+    Recorded { account_settled: bool },
+    /// The marker is no longer current (a later discovery, a reissue, a
+    /// superseded demand, or a replacement being staged): nothing was
+    /// settled. Act on the newer marker the stream carries.
+    Stale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

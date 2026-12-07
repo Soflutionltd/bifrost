@@ -83,6 +83,7 @@ enum Accrual {
     /// `DebtLedger::admit_folded_debt`).
     Folded(Vec<DebtLedger>, i64),
     OwePurge(CursorScope, PurgeLane),
+    Rebaseline(crate::RebaselineDemand),
 }
 
 impl Accrual {
@@ -94,6 +95,7 @@ impl Accrual {
             Self::ReplayAck(report, now) => ledger.accrue().replay_ack_debt(report, *now),
             Self::Folded(reports, now) => ledger.accrue().admit_folded_debt(reports, *now),
             Self::OwePurge(scope, lane) => ledger.owe_purge(scope, *lane),
+            Self::Rebaseline(demand) => ledger.put_rebaseline_demand(demand.clone()),
         }
     }
 }
@@ -132,6 +134,10 @@ impl JournaledLedger<'_> {
 
     pub(crate) fn owe_purge(&mut self, scope: &CursorScope, lane: PurgeLane) {
         self.record(Accrual::OwePurge(scope.clone(), lane));
+    }
+
+    pub(crate) fn put_rebaseline_demand(&mut self, demand: crate::RebaselineDemand) {
+        self.record(Accrual::Rebaseline(demand));
     }
 
     /// Both lanes, as a provider deletion owes them.

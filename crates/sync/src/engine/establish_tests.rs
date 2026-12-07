@@ -55,6 +55,7 @@ async fn a_live_establishment_of_a_scope_whose_deletion_is_pending_writes_nothin
         &mut RepairPacing::default(),
         &mut fence,
         &mut PurgeEvidence::None,
+        super::WalkPolicy::Walk,
     )
     .await;
     assert!(
@@ -128,6 +129,9 @@ async fn a_reattach_confirms_a_claimed_row_only_when_it_installs_it_as_read() {
             &mut RepairPacing::default(),
             &mut fence,
             &mut PurgeEvidence::None,
+            // The deferred walk leaves the claimed row unconfirmed too; the
+            // fusion arm pins the same outcome on the walking path.
+            super::WalkPolicy::Walk,
         )
         .await;
         writer

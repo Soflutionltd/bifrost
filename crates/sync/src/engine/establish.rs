@@ -132,6 +132,30 @@ pub(in crate::engine) async fn establishment(
     }
 }
 
+/// Make a broken continuation durable before installing a Ready cursor or
+/// publishing any establishment inventory. Resume trust follows the cursor's
+/// protocol, since a composed account can serve several protocols.
+pub(super) fn rebaseline_reason(
+    fresh: bool,
+    decision: &Establishment,
+) -> Option<crate::RebaselineReason> {
+    if fresh {
+        Some(crate::RebaselineReason::MissingCheckpoint)
+    } else if let Establishment::Resume { cursor, .. } = decision {
+        inventory_resume_demand(cursor)
+    } else {
+        None
+    }
+}
+
+pub(super) fn inventory_resume_demand(cursor: &ChangeCursor) -> Option<crate::RebaselineReason> {
+    // IMAP resumes with the original MODSEQ so its live continuation still
+    // covers changes to the acknowledged prefix. Graph's nextLink alone
+    // gives no such guarantee. Require proof before trusting other providers.
+    (cursor.server_state.protocol != bifrost_types::ProtocolKind::Imap)
+        .then_some(crate::RebaselineReason::UntrustedInventoryResume)
+}
+
 /// A successful establishment.
 pub(in crate::engine) struct Established {
     /// The installed cursor is a fresh `Ready` cursor nothing has persisted:
@@ -153,6 +177,28 @@ pub(in crate::engine) struct Established {
     /// its topology - holds it until that cursor is live, so no other
     /// establishment can begin a lineage between the two. Others drop it.
     pub(in crate::engine) owner: tokio::sync::OwnedMutexGuard<()>,
+    /// [`WalkPolicy::DeferToCutover`] stopped before the walk: nothing was
+    /// installed, admitted or published, and the caller owes the scope a
+    /// walk behind the cutover's Topology marker.
+    pub(in crate::engine) deferred: bool,
+}
+
+/// Whether an establishment that needs an inventory walk runs it now.
+///
+/// A reattach stages its replacement before the cutover commits, and ruling
+/// 10 of the consumer rebaseline design puts the committed Topology marker
+/// ahead of any data of the incarnation it describes. A walk run during
+/// staging publishes numbered pages before that marker (and an abort cannot
+/// take them back), so a reattach defers every walking establishment to an
+/// attach-style worker it starts after the cutover. A `Ready` establishment
+/// publishes nothing and stays synchronous. Staged delivery (buffering the
+/// walk until the marker) was refused: a bound that cannot wait for consumer
+/// acknowledgements either buffers whole folders or stalls the walk under the
+/// reopen lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::engine) enum WalkPolicy {
+    Walk,
+    DeferToCutover,
 }
 
 /// What a `Ready` cursor's lineage allows. See `crate::cursor::lineage`.
@@ -290,6 +336,7 @@ pub(in crate::engine) async fn run_establish(
     pacing: &mut RepairPacing,
     walk_fence: &mut crate::cursor::ScopeFence,
     purge: &mut PurgeEvidence,
+    walks: WalkPolicy,
 ) -> Result<Established, Error> {
     let owned_scope = scope.clone();
     let lineage_of = move |coverage: &PendingCoverage| match coverage.lineage(&owned_scope) {
@@ -384,6 +431,23 @@ pub(in crate::engine) async fn run_establish(
         pacing.local_deadline = None;
         let decision = establishment(account, &scope, stored).await?;
         drop(admitted);
+        if let Some(reason) = rebaseline_reason(origin == EstablishOrigin::CreatedFresh, &decision)
+        {
+            writer
+                .ensure_rebaseline_demand(scope.clone(), *walk_fence, reason)
+                .await?;
+        }
+        // The demand is durable first, so the deferred walk inherits it. A
+        // still-provisional row this read claimed stays unconfirmed and the
+        // reattach commit deletes it; the deferred walk then starts fresh.
+        if walks == WalkPolicy::DeferToCutover && !matches!(decision, Establishment::Ready(_)) {
+            return Ok(Established {
+                insert_generation: None,
+                lineage: None,
+                owner,
+                deferred: true,
+            });
+        }
         let (classified_as_inventory, resume_stream, resumed) = match decision {
             Establishment::Ready(cursor) => {
                 match ready_lineage(
@@ -482,6 +546,7 @@ pub(in crate::engine) async fn run_establish(
                         .then_some(lane.generation),
                     lineage: lineage_of(&coverage),
                     owner,
+                    deferred: false,
                 });
             }
             Establishment::Resume {
@@ -544,6 +609,7 @@ pub(in crate::engine) async fn run_establish(
                 insert_generation: None,
                 lineage: lineage_of(&coverage),
                 owner,
+                deferred: false,
             }),
             crate::multiplexer::FusionOutcome::Invalidated => Err(Error::Superseded),
             // Lost delivery is unfinished establishment, not successful NoCursor.

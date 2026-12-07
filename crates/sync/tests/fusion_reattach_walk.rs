@@ -95,8 +95,13 @@ async fn drain_and_ack(
     let mut item_batches = 0;
     while let Ok(event) = tokio::time::timeout(Duration::from_secs(60), receiver.recv()).await {
         let event = event.expect("stream stays open");
+        // The topology marker is engine bookkeeping, not an announced id.
         if let SyncEvent::Batch(batch) = event.event.as_ref()
             && !batch.items.is_empty()
+            && !batch
+                .items
+                .iter()
+                .all(|item| matches!(item, bifrost_types::Change::Rebaseline(_)))
         {
             item_batches += 1;
         }

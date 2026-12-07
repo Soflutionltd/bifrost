@@ -241,6 +241,8 @@ pub(crate) struct EwsAttachmentContent {
 }
 
 pub(crate) struct FindItemsResult {
+    /// Explicit last-page evidence with every wire row accounted for.
+    pub(crate) single_response_complete: bool,
     pub(crate) items: Vec<EwsItem>,
     pub(crate) total_count: u32,
     pub(crate) includes_last: bool,
@@ -302,9 +304,24 @@ pub(crate) fn decode_replica_bytes(bytes: &[u8]) -> Vec<String> {
 
 // ── Response parsers ────────────────────────────────────────
 
-pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, EwsError> {
+#[cfg(test)]
+fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, EwsError> {
+    parse_find_folder_listing(xml).map(|(folders, _)| folders)
+}
+
+pub(super) fn parse_find_folder_listing(xml: &str) -> Result<(Vec<EwsFolder>, bool), EwsError> {
     let mut reader = Reader::from_str(xml);
     let mut folders = Vec::new();
+    let mut expected_count = None;
+    let mut root_closed = false;
+    let last_page_count = |root: &quick_xml::events::BytesStart<'_>| {
+        if attribute(root, "IncludesLastItemInRange")? == "true" {
+            Ok(attribute(root, "TotalItemsInView")?.parse::<usize>().ok())
+        } else {
+            Ok(None)
+        }
+    };
+    let mut unidentified = false;
 
     let mut in_folder = false;
     let mut in_effective_rights = false;
@@ -325,6 +342,9 @@ pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, Ew
                 let name = e.name().as_ref().to_owned();
                 let local = strip_ns(&name);
 
+                if local == "RootFolder" {
+                    expected_count = last_page_count(e)?;
+                }
                 if is_folder_tag(local) {
                     in_folder = true;
                     folder_id.clear();
@@ -348,6 +368,10 @@ pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, Ew
             Ok(Event::Empty(ref e)) => {
                 let name = e.name().as_ref().to_owned();
                 let local = strip_ns(&name);
+                if local == "RootFolder" {
+                    expected_count = last_page_count(e)?;
+                    root_closed = true;
+                }
                 if in_folder && local == "FolderId" {
                     folder_id = attribute(e, "Id")?;
                 }
@@ -359,6 +383,9 @@ pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, Ew
                 let name = e.name().as_ref().to_owned();
                 let local = strip_ns(&name);
                 let trimmed = buf.trim();
+                if local == "RootFolder" {
+                    root_closed = true;
+                }
 
                 if in_effective_rights {
                     apply_effective_right(&mut rights, &current_tag, trimmed);
@@ -388,6 +415,8 @@ pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, Ew
                             effective_rights: rights.clone(),
                             replica_list: None,
                         });
+                    } else {
+                        unidentified = true;
                     }
                     in_folder = false;
                 }
@@ -401,7 +430,9 @@ pub(crate) fn parse_find_folder_response(xml: &str) -> Result<Vec<EwsFolder>, Ew
         }
     }
 
-    Ok(folders)
+    let complete =
+        root_closed && expected_count == Some(folders.len()) && !unidentified && !in_folder;
+    Ok((folders, complete))
 }
 
 pub(crate) fn parse_get_folder_response(xml: &str) -> Result<EwsFolder, EwsError> {
@@ -537,7 +568,15 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     // classes.
     let mut items = Vec::new();
 
-    let mut total_count: u32 = 0;
+    let mut total_count = None;
+    let mut responses = 0;
+    let mut response_depth = None;
+    let mut root_depth = None;
+    let mut roots = 0;
+    let mut root_in_response = false;
+    let mut wire_rows = 0;
+    let mut supported_rows = 0;
+    let mut items_all_direct = true;
     let mut includes_last = false;
     let mut next_offset: Option<u32> = None;
     let mut unhandled_classes: Vec<String> = Vec::new();
@@ -577,8 +616,18 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 let local = strip_ns(&name);
                 depth += 1;
 
+                if local == "FindItemResponseMessage" {
+                    responses += 1;
+                    if attribute(e, "ResponseClass")? == "Success" {
+                        response_depth = Some(depth);
+                    }
+                }
                 if local == "Items" {
                     items_depth = Some(depth);
+                }
+                if items_depth == Some(depth - 1) && root_depth == Some(depth - 2) {
+                    wire_rows += 1;
+                    supported_rows += usize::from(is_item_tag(local));
                 }
                 // A direct child of `<Items>` that is not a class we
                 // collect is an unhandled item class (Task, PostItem,
@@ -618,7 +667,10 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     in_mailbox = true;
                 }
                 if local == "RootFolder" {
-                    total_count = attribute(e, "TotalItemsInView")?.parse().unwrap_or(0);
+                    roots += 1;
+                    root_in_response = response_depth == Some(depth - 1);
+                    root_depth = Some(depth);
+                    total_count = attribute(e, "TotalItemsInView")?.parse::<u32>().ok();
                     includes_last = attribute(e, "IncludesLastItemInRange")? == "true";
                     next_offset = attribute(e, "IndexedPagingOffset")?.parse().ok();
                 }
@@ -636,6 +688,10 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
             Ok(Event::Empty(ref e)) => {
                 let name = e.name().as_ref().to_owned();
                 let local = strip_ns(&name);
+                if items_depth == Some(depth) && root_depth == Some(depth - 1) {
+                    wire_rows += 1;
+                    supported_rows += usize::from(is_item_tag(local));
+                }
                 // An Empty `ItemId` is a direct child of the currently-open
                 // element (at `depth`); accept it only when that element is
                 // the item itself.
@@ -646,8 +702,13 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                 if in_item {
                     flags.empty(local, depth, item_depth);
                 }
+                if local == "FindItemResponseMessage" {
+                    responses += 1;
+                }
                 if local == "RootFolder" {
-                    total_count = attribute(e, "TotalItemsInView")?.parse().unwrap_or(0);
+                    roots += 1;
+                    root_in_response = response_depth == Some(depth);
+                    total_count = attribute(e, "TotalItemsInView")?.parse::<u32>().ok();
                     includes_last = attribute(e, "IncludesLastItemInRange")? == "true";
                     next_offset = attribute(e, "IndexedPagingOffset")?.parse().ok();
                 }
@@ -682,11 +743,22 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     flags.end(local, depth, item_depth, &buf);
                 }
 
+                if local == "FindItemResponseMessage" && response_depth == Some(depth) {
+                    response_depth = None;
+                }
+                if local == "RootFolder" && root_depth == Some(depth) {
+                    root_depth = None;
+                }
+                if local == "Items" && items_depth == Some(depth) {
+                    items_depth = None;
+                }
                 if local == "From" {
                     in_from = false;
                 }
                 if is_item_tag(local) && in_item && depth == item_depth {
                     if !item_id.is_empty() {
+                        items_all_direct &= items_depth == Some(item_depth - 1)
+                            && root_depth == Some(item_depth - 2);
                         items.push(EwsItem {
                             wire_kind: wire_kind.clone(),
                             item_id: item_id.clone(),
@@ -721,9 +793,18 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
         }
     }
 
+    let single_response_complete = responses == 1
+        && roots == 1
+        && root_in_response
+        && depth == 0
+        && includes_last
+        && total_count.and_then(|count| usize::try_from(count).ok()) == Some(wire_rows)
+        && supported_rows == items.len()
+        && items_all_direct;
     Ok(FindItemsResult {
+        single_response_complete,
         items,
-        total_count,
+        total_count: total_count.unwrap_or(0),
         includes_last,
         next_offset,
         unhandled_classes,
@@ -1300,8 +1381,17 @@ mod tests {
     </m:FindFolderResponse>
   </s:Body>
 </s:Envelope>"#;
-        let folders = parse_find_folder_response(xml).expect("parse should succeed");
+        let (folders, complete) = parse_find_folder_listing(xml).expect("parse should succeed");
         assert!(folders.is_empty());
+        assert!(complete);
+
+        let xml = xml.replace(
+            "IncludesLastItemInRange=\"true\"",
+            "IncludesLastItemInRange=\"false\"",
+        );
+        let (folders, complete) = parse_find_folder_listing(&xml).expect("parse should succeed");
+        assert!(folders.is_empty());
+        assert!(!complete);
     }
 
     #[test]

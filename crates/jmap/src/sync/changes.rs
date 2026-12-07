@@ -1,8 +1,7 @@
-use std::time::Instant;
-
 use bifrost_types::{
-    AccountStream, Batch, Change, ChangeCursor, Checkpoint, CursorScope, ObjectChange,
-    ObjectChangeKind, ObjectId, PageBoundary, PrincipalId as TypesPrincipalId, SyncEvent,
+    AccountStream, Batch, Change, ChangeCursor, Checkpoint, CursorScope, LiveFrontier,
+    ObjectChange, ObjectChangeKind, ObjectId, PageBoundary, PrincipalId as TypesPrincipalId,
+    SyncEvent,
 };
 
 use crate::core::changes::{ChangesMethod, ChangesObject, ChangesResponse};
@@ -150,7 +149,7 @@ where
         let max_changes = limits.max_objects_in_get;
         let mut walk = ChangesWalk::changes(scope.clone(), &since_state);
         loop {
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let response = mail
                 .call(M::since(since_state.clone(), max_changes))
                 .await;
@@ -171,6 +170,14 @@ where
             };
 
             let new_state = response.new_state().clone();
+            if response.old_state() != &since_state || new_state.as_str().is_empty() {
+                yield super::error::terminated_contract_violation(
+                    bifrost_types::AccountOperation::SyncChanges,
+                    Some(bifrost_types::ErrorScope::Cursor(scope.clone())),
+                    "JMAP changes returned an invalid state boundary",
+                );
+                break;
+            }
             if let Some(fault) = walk.observe_changes_page(
                 &since_state,
                 &new_state,
@@ -215,7 +222,12 @@ where
 
             since_state = new_state;
             if !response.has_more_changes() {
-                yield SyncEvent::Done(Some(Checkpoint::Change(checkpoint)));
+                // The final response certifies the server exhausted changes
+                // from sinceState, even when that state was already current.
+                yield SyncEvent::CaughtUp {
+                    checkpoint: Some(Checkpoint::Change(checkpoint)),
+                    frontier: LiveFrontier::new(started),
+                };
                 break;
             }
         }
@@ -260,7 +272,7 @@ fn checkpoint_for(scope: CursorScope, account: &str, state_string: String) -> Ch
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::email::EmailId;
     use futures::StreamExt;
@@ -433,7 +445,7 @@ mod tests {
         }
     }
 
-    fn test_session() -> crate::core::session::Session {
+    pub(in crate::sync) fn test_session() -> crate::core::session::Session {
         serde_json::from_value(serde_json::json!({
             "capabilities": {
                 "urn:ietf:params:jmap:core": {
@@ -542,23 +554,47 @@ mod tests {
                 vec![account_id.to_string()],
                 "{scope:?}: the poll must address the scope's own account"
             );
-            // One page, then a terminal Done carrying the advanced cursor.
+            // One page, then a terminal CaughtUp carrying the advanced cursor.
             assert!(
                 matches!(events.first(), Some(SyncEvent::Batch(_))),
                 "{scope:?}: expected a Batch, got {:?}",
                 events.first()
             );
             match events.last() {
-                Some(SyncEvent::Done(Some(Checkpoint::Change(cursor)))) => {
+                Some(SyncEvent::CaughtUp {
+                    checkpoint: Some(Checkpoint::Change(cursor)),
+                    ..
+                }) => {
                     assert_eq!(cursor.scope, scope, "checkpoint keeps its scope");
                     let (_, account, state_string) =
                         state::decode_cursor(cursor).expect("checkpoint decodes");
                     assert_eq!(state_string, "state-2", "checkpoint advances");
                     assert_eq!(account, account_id, "checkpoint stays bound");
                 }
-                other => panic!("{scope:?}: expected a terminal Done, got {other:?}"),
+                other => panic!("{scope:?}: expected a terminal CaughtUp, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn quiet_changes_certify_a_checkpoint_for_the_current_state() {
+        let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+        let cursor = state::cursor_for_scope(scope, "primary", "state-2").unwrap();
+        let before = tokio::time::Instant::now();
+        let (events, _) = drive("primary", cursor, None).await;
+        let [
+            SyncEvent::Batch(batch),
+            SyncEvent::CaughtUp {
+                checkpoint: Some(Checkpoint::Change(cursor)),
+                frontier,
+            },
+        ] = events.as_slice()
+        else {
+            panic!("expected empty page and checkpoint-bearing frontier, got {events:?}");
+        };
+        assert!(batch.items.is_empty());
+        assert_eq!(state::decode_cursor(cursor).unwrap().2, "state-2");
+        assert!(frontier.covered_through() >= before);
     }
 
     /// A server answering `hasMoreChanges: true` with `newState ==

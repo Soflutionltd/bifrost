@@ -531,6 +531,9 @@ async fn calendar_pages_preserve_loss_and_announce_only_degraded_pages() {
             .await
             .unwrap();
         let mut changes = engine.account_changes_stream(&id).unwrap();
+        let _topology = changes
+            .try_recv()
+            .expect("the topology marker leads the stream");
         for method in ["events_in_range", "event_search"] {
             let page = if method == "events_in_range" {
                 let mut range = EventRange::new(

@@ -46,6 +46,8 @@ pub(crate) enum ProofExtent {
     Scope,
     /// The walk installs nothing: prove only the calendar window it queried.
     QueriedWindow,
+    /// Enumerates the installed domain and offers a fresh cursor at completion.
+    Rebaseline(Option<bifrost_types::TimeWindow>),
 }
 
 pub(crate) fn inventory_stream_admitted(
@@ -107,6 +109,104 @@ pub(crate) fn resume_inventory_stream(
     ))
 }
 
+pub(super) fn rebaseline_domain(
+    cursor: &ChangeCursor,
+) -> Result<bifrost_types::RebaselineDomain, bifrost_types::AccountError> {
+    rebaseline_selection(cursor).map(|(_, _, domain)| domain)
+}
+
+fn rebaseline_selection(
+    cursor: &ChangeCursor,
+) -> Result<
+    (
+        super::scope::GraphScope,
+        GraphCursorPayload,
+        bifrost_types::RebaselineDomain,
+    ),
+    bifrost_types::AccountError,
+> {
+    use super::cursor::CursorError;
+    use super::scope::GraphScope;
+    use bifrost_types::{ObjectType, RebaselineDomain, TimeWindow};
+
+    let select = || {
+        let parsed = GraphScope::parse(&cursor.scope)?;
+        let payload = super::cursor::decode_cursor(cursor)?;
+        if !parsed.matches_payload(&payload) {
+            return Err(CursorError::ScopeMismatch);
+        }
+        if payload.inventory_in_progress() {
+            return Err(CursorError::InventoryInProgress);
+        }
+        let folder = parsed.folder().clone();
+        let domain = match parsed {
+            GraphScope::Events { .. } => {
+                // v6 minted both UTC bounds from the same instant, 455 days
+                // apart. The opaque server link need not expose either bound.
+                let end = payload
+                    .calendar_window_end()
+                    .ok_or(CursorError::Unsupported)?;
+                let start = end
+                    .checked_sub(super::scope::CALENDAR_WINDOW_SECONDS)
+                    .ok_or(CursorError::Unsupported)?;
+                jiff::Timestamp::from_second(start).map_err(|_| CursorError::Unsupported)?;
+                jiff::Timestamp::from_second(end).map_err(|_| CursorError::Unsupported)?;
+                let window =
+                    TimeWindow::new(Some(start), Some(end)).ok_or(CursorError::Unsupported)?;
+                RebaselineDomain::GraphCalendarView { folder, window }
+            }
+            GraphScope::Mail { .. } | GraphScope::PublicFolder { .. } => RebaselineDomain::Folder {
+                folder,
+                ty: ObjectType::Email,
+            },
+            GraphScope::Contacts { .. } => RebaselineDomain::Folder {
+                folder,
+                ty: ObjectType::Contact,
+            },
+        };
+        Ok((parsed, payload, domain))
+    };
+    select().map_err(|error| {
+        cursor_error_to_account_error(
+            error,
+            CursorErrorContext::new(AccountOperation::SyncInventory, cursor.scope.clone()),
+        )
+    })
+}
+
+pub(super) fn rebaseline_stream(
+    account: GraphAccount,
+    cursor: &ChangeCursor,
+) -> AccountStream<bifrost_types::InventoryEvent> {
+    use bifrost_types::{InventoryEvent, RebaselineDomain};
+
+    match rebaseline_selection(cursor) {
+        Ok((_, GraphCursorPayload::PublicFolder(pf), _)) => {
+            super::public_folder::public_folder_rebaseline_stream(
+                account,
+                cursor.scope.clone(),
+                *pf,
+            )
+        }
+        Ok((parsed, _, domain)) => {
+            let window = match domain {
+                RebaselineDomain::GraphCalendarView { window, .. } => Some(window),
+                _ => None,
+            };
+            inventory_stream_from(
+                account,
+                cursor.scope.clone(),
+                Ok(parsed),
+                None,
+                ProofExtent::Rebaseline(window),
+            )
+        }
+        Err(error) => Box::pin(futures::stream::once(async {
+            InventoryEvent::Terminated(error)
+        })),
+    }
+}
+
 fn inventory_stream_from(
     account: GraphAccount,
     scope: CursorScope,
@@ -133,6 +233,7 @@ fn inventory_stream_from(
                 return;
             }
         };
+        let rebaseline = matches!(extent, ProofExtent::Rebaseline(_));
         let start = match resume {
             // The persisted page link is re-admitted onto this scope's
             // client: it is the consumer's durable state, and following a
@@ -153,7 +254,12 @@ fn inventory_stream_from(
                     return;
                 }
             },
-            None => match parsed.delta_path(&account, jiff::Timestamp::now()) {
+            None => match match extent {
+                ProofExtent::Rebaseline(Some(window)) => parsed
+                    .calendar_delta_path(&client.api_path_prefix(), window)
+                    .map(|path| (path, Some(window))),
+                _ => parsed.delta_path(&account, jiff::Timestamp::now()),
+            } {
                 Ok((path, window)) => match client.api_url(&path) {
                     Ok(url) => Ok((url, window.and_then(bifrost_types::TimeWindow::to), window)),
                     Err(error) => {
@@ -184,7 +290,7 @@ fn inventory_stream_from(
         use futures::StreamExt;
         let mut walk = super::delta::walk(
             account, scope, parsed, client, current_url,
-            super::delta::DeltaLane::Inventory { calendar_window_end, proof },
+            super::delta::DeltaLane::Inventory { calendar_window_end, proof, rebaseline },
         );
         while let Some(event) = walk.next().await {
             match event {
@@ -197,7 +303,7 @@ fn inventory_stream_from(
                 }
                 super::delta::DeltaEvent::Done(checkpoint, coverage) => {
                     yield bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::new(
-                        Some(checkpoint), coverage, bifrost_types::PartitionEnd::Exhausted,
+                        checkpoint, coverage, bifrost_types::PartitionEnd::Exhausted,
                     ));
                 }
             }
@@ -495,6 +601,140 @@ mod tests {
 
     fn test_account() -> GraphAccount {
         GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::GraphSubscriptions)
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_calendar_walk_rebases_at_installed_bounds() {
+        use bifrost_types::{
+            Account, CoverageDomain, InventoryEvent, PageCheckpoint, PartitionEnd,
+        };
+
+        let account = test_account();
+        let client = account.mailboxes.primary();
+        client.script_rest([ScriptedRestResponse::json(
+            reqwest::StatusCode::OK,
+            json!({
+                "value": [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/repaired"
+            }),
+        )]);
+        let scope = CursorScope::FolderType {
+            folder: FolderId("calendar".into()),
+            ty: ObjectType::CalendarEvent,
+        };
+        let installed_end: jiff::Timestamp = "2026-04-01T12:00:00Z".parse().unwrap();
+        let cursor = encode_cursor(
+            scope.clone(),
+            GraphCursorPayload::new(
+                kind_for_scope(&scope).unwrap(),
+                &AdmittedUrl::for_tests("https://graph.microsoft.com/v1.0/installed"),
+                None,
+            )
+            .with_calendar_window_end_option(Some(installed_end.as_second())),
+        )
+        .unwrap();
+        let events: Vec<_> = account.rebaseline_stream(&cursor).collect().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("expected quiet rebaseline to complete: {events:?}");
+        };
+        assert!(matches!(page.checkpoint, PageCheckpoint::None));
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("calendar repair must supply a live cursor");
+        };
+        assert_eq!(
+            account.rebaseline_domain(rebased).unwrap(),
+            account.rebaseline_domain(&cursor).unwrap(),
+        );
+        assert_eq!(done.coverage.domain, CoverageDomain::full(scope));
+        assert!(done.coverage.is_complete());
+        assert_eq!(done.end, PartitionEnd::Exhausted);
+        assert_eq!(done.identity, account.cursor_identity(&cursor));
+
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 1);
+        let url = reqwest::Url::parse(&requests[0].url).unwrap();
+        assert!(
+            url.path()
+                .ends_with("/calendars/calendar/calendarView/delta")
+        );
+        let query: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["startDateTime"], "2025-01-01T12:00:00Z");
+        assert_eq!(query["endDateTime"], "2026-04-01T12:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_rest_removes_mail_added_before_repair_and_deleted_after() {
+        use bifrost_types::{
+            Account, Change, InventoryEvent, PageCheckpoint, ScopeChangeKind, SyncEvent,
+        };
+
+        let account = test_account();
+        let client = account.mailboxes.primary();
+        let installed_url = "https://graph.microsoft.com/v1.0/installed";
+        let next_url = "https://graph.microsoft.com/v1.0/next-page";
+        let repair_url = "https://graph.microsoft.com/v1.0/repaired";
+        client.script_rest([
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+                "value": [{"id": "added", "parentFolderId": "inbox"}], "@odata.nextLink": next_url
+            })),
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+                "value": [], "@odata.deltaLink": repair_url
+            })),
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+                "value": [{"id": "added", "@removed": {"reason": "deleted"}}],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/after-deletion"
+            })),
+        ]);
+        let scope = CursorScope::FolderType {
+            folder: FolderId("inbox".into()),
+            ty: ObjectType::Email,
+        };
+        let installed = encode_cursor(
+            scope.clone(),
+            GraphCursorPayload::new(
+                kind_for_scope(&scope).unwrap(),
+                &AdmittedUrl::for_tests(installed_url),
+                None,
+            ),
+        )
+        .unwrap();
+
+        let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+        let [
+            InventoryEvent::Batch(page),
+            InventoryEvent::Batch(final_page),
+            InventoryEvent::Done(done),
+        ] = repair.as_slice()
+        else {
+            panic!("expected two repair pages and completion: {repair:?}");
+        };
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id.0, "added");
+        assert_eq!(page.checkpoint, PageCheckpoint::None);
+        assert_eq!(final_page.checkpoint, PageCheckpoint::None);
+        assert_eq!(final_page.page_boundary, PageBoundary::Final);
+        assert!(done.coverage.is_complete());
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("repair must supply a live cursor");
+        };
+
+        let changes: Vec<_> = account.changes_stream(rebased.clone()).collect().await;
+        let [SyncEvent::Batch(batch), SyncEvent::CaughtUp { .. }] = changes.as_slice() else {
+            panic!("expected a complete live delta round: {changes:?}");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [Change::ScopeChange(change)] if change.id.0 == "added"
+                && change.kind == ScopeChangeKind::Removed
+                && scope.covers(&change.membership)
+        ));
+        let requests = client.take_rest_requests();
+        assert!(
+            requests[0]
+                .url
+                .contains("/mailFolders/inbox/messages/delta")
+        );
+        assert_eq!(requests[1].url, next_url);
+        assert_eq!(requests[2].url, repair_url);
     }
 
     #[test]

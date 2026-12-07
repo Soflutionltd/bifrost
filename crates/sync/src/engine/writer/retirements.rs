@@ -89,8 +89,15 @@ impl Writer {
                 );
             }
         }
+        let restart = retirement.lanes == [PurgeLane::Change];
         let mut staged = ledger.stage();
         for scope in &retirement.scopes {
+            if restart {
+                staged.put_rebaseline_demand(crate::RebaselineDemand::new(
+                    crate::RebaselineTarget::Scope(scope.clone()),
+                    crate::RebaselineReason::RestartScope,
+                ));
+            }
             for &lane in &retirement.lanes {
                 if landed {
                     staged.settle_retirement(scope, lane, op);
@@ -110,12 +117,21 @@ impl Writer {
                 // An error can be a lost reply to a durable mark. Reconcile
                 // before opening the gate or attempting any ledger replacement.
                 self.reconcile_checkpoint_write().await?;
-                if retirement.scopes.iter().all(|scope| {
-                    retirement
-                        .lanes
-                        .iter()
-                        .all(|&lane| self.store.retirement_is_durable(scope, lane, op))
-                }) {
+                // A restart needs confirmation of the demand as well as the
+                // mark. The fresh id distinguishes this write from an older
+                // demand for the same scope.
+                let demand_confirmed = !restart
+                    || self.ledger.as_ref().is_some_and(|current| {
+                        current.rebaseline_demands() == staged.rebaseline_demands()
+                    });
+                if demand_confirmed
+                    && retirement.scopes.iter().all(|scope| {
+                        retirement
+                            .lanes
+                            .iter()
+                            .all(|&lane| self.store.retirement_is_durable(scope, lane, op))
+                    })
+                {
                     Ok(())
                 } else {
                     Err(error)

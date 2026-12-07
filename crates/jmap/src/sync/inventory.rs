@@ -419,7 +419,7 @@ fn mailbox_inventory(
     })
 }
 
-fn mailbox_inventory_properties() -> Vec<MailboxProperty> {
+pub(super) fn mailbox_inventory_properties() -> Vec<MailboxProperty> {
     vec![
         MailboxProperty::Id,
         MailboxProperty::Name,
@@ -486,7 +486,7 @@ pub(crate) fn email_to_inventory(email: Email, state: &ServerVersion) -> Invento
     }
 }
 
-fn mailbox_to_inventory(mailbox: Mailbox, state: &ServerVersion) -> InventoryEntry {
+pub(super) fn mailbox_to_inventory(mailbox: Mailbox, state: &ServerVersion) -> InventoryEntry {
     let id = mailbox.id().map(ToString::to_string).unwrap_or_default();
     let memberships = mailbox
         .parent_id()

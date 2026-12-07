@@ -241,6 +241,17 @@ struct GoogleAccount {
 }
 
 impl GoogleAccount {
+    fn rebaseline_state(&self, cursor: &ChangeCursor) -> Result<GmailChangeState, AccountError> {
+        let result = if matches!(cursor.scope, CursorScope::Account) {
+            decode_gmail_state_for_profile(&cursor.server_state, &self.profile.email_address)
+        } else {
+            Err(crate::Error::unsupported(AccountOperation::SyncInventory))
+        };
+        result.map_err(|error| {
+            error::into_account_error(error, error::GmailErrorContext::inventory())
+        })
+    }
+
     async fn open(
         client: Arc<GmailClient>,
         pubsub: Option<PubSubConfig>,
@@ -495,6 +506,10 @@ impl Account for GoogleAccount {
         scopes::discover_cursor_scopes()
     }
 
+    fn discover_topology(&self) -> AccountStream<SyncEvent<bifrost_types::TopologyDiscovery>> {
+        scopes::discover_topology(&self.profile.email_address)
+    }
+
     fn discover_memberships(&self) -> AccountStream<SyncEvent<MembershipScope>> {
         self.shutdown_stream(scopes::discover_memberships(
             Arc::clone(&self.client),
@@ -537,6 +552,29 @@ impl Account for GoogleAccount {
             scope,
             self.shutdown.clone(),
         )
+    }
+
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<bifrost_types::RebaselineDomain, AccountError> {
+        self.rebaseline_state(cursor)?;
+        Ok(bifrost_types::RebaselineDomain::AccountType {
+            ty: bifrost_types::ObjectType::Email,
+            authoritative_memberships: true,
+        })
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        match self.rebaseline_state(cursor) {
+            Ok(installed) => inventory::rebaseline_stream(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                self.shutdown.clone(),
+                installed,
+            ),
+            Err(error) => Box::pin(futures::stream::iter([InventoryEvent::Terminated(error)])),
+        }
     }
 
     fn repair_inventory(
@@ -1662,6 +1700,183 @@ mod tests {
             close_done: Arc::new(tokio::sync::watch::channel(false).0),
         });
         (account, net)
+    }
+
+    #[tokio::test]
+    async fn rebaseline_topology_certifies_one_namespace_without_wire_reads() {
+        use bifrost_types::{NamespaceDisposition, TopologyDiscovery};
+
+        let script = ScriptedDispatch::new([]);
+        let (account, _) = scripted_account(&script);
+        let events = account.discover_topology().collect::<Vec<_>>().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+            panic!("expected one topology batch and completion");
+        };
+        let [
+            TopologyDiscovery::Namespace(entry),
+            TopologyDiscovery::Families {
+                authoritative,
+                complete: true,
+            },
+        ] = batch.items.as_slice()
+        else {
+            panic!("expected complete Gmail family authority");
+        };
+        assert_eq!(entry.namespace.key, "user@gmail.test");
+        assert_eq!(authoritative, std::slice::from_ref(&entry.namespace.family));
+        assert_eq!(entry.discovered, [CursorScope::Account]);
+        assert!(matches!(entry.disposition, NamespaceDisposition::Complete));
+        assert!(script.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebaseline_empty_gmail_is_complete_over_the_installed_scope() {
+        use bifrost_net::test_support::canned;
+        use bifrost_types::{CoverageDomain, PageCheckpoint, PartitionEnd};
+        use reqwest::StatusCode;
+
+        let script = ScriptedDispatch::new([
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"USER@gmail.test","historyId":"2"}"#,
+            ),
+            canned(StatusCode::OK, br#"{"labels":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@gmail.test","historyId":"3"}"#,
+            ),
+        ]);
+        let (account, _) = scripted_account(&script);
+        let cursor = cursor_from_state(account.seed_state.clone());
+        assert_eq!(
+            account.rebaseline_domain(&cursor).unwrap(),
+            bifrost_types::RebaselineDomain::AccountType {
+                ty: bifrost_types::ObjectType::Email,
+                authoritative_memberships: true,
+            },
+        );
+
+        let events = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("empty mailbox should produce a final page and completion: {events:?}");
+        };
+        assert!(page.items.is_empty());
+        assert!(matches!(page.checkpoint, PageCheckpoint::None));
+        assert_eq!(
+            done.checkpoint,
+            PageCheckpoint::Advance(bifrost_types::Checkpoint::Change(
+                super::cursor::cursor_for_history(2, "USER@gmail.test"),
+            )),
+        );
+        assert_eq!(done.end, PartitionEnd::Exhausted);
+        assert!(done.coverage.is_complete());
+        assert_eq!(
+            done.coverage.domain,
+            CoverageDomain::full(cursor.scope.clone())
+        );
+        assert_eq!(done.identity, account.cursor_identity(&cursor));
+        assert_eq!(script.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rebaseline_gmail_replays_deletion_of_a_message_added_before_the_sweep() {
+        use bifrost_net::test_support::canned;
+        use bifrost_types::{Checkpoint, ObjectChange, ObjectChangeKind};
+        use reqwest::StatusCode;
+
+        // The installed history id is 1. The message arrives at 2, is
+        // enumerated and hydrated, then is deleted before the live poll.
+        let script = ScriptedDispatch::new([
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@gmail.test","historyId":"2"}"#,
+            ),
+            canned(StatusCode::OK, br#"{"labels":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[{"id":"new"}]}"#),
+            canned(
+                StatusCode::OK,
+                br#"{"id":"new","threadId":"t","historyId":"2","labelIds":["INBOX"]}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@gmail.test","historyId":"3"}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@gmail.test","historyId":"4"}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"historyId":"4","history":[{"id":"4","messagesDeleted":[{"message":{"id":"new","threadId":"t"}}]}]}"#,
+            ),
+        ]);
+        let (account, _) = scripted_account(&script);
+        let installed = cursor_from_state(account.seed_state.clone());
+        let events = account
+            .rebaseline_stream(&installed)
+            .collect::<Vec<_>>()
+            .await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("expected a final inventory page and completion: {events:?}");
+        };
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, ObjectId("new".into()));
+        assert!(page.checkpoint.offered().is_none());
+        assert!(done.coverage.is_complete());
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("complete rebaseline must offer a change cursor");
+        };
+        assert_eq!(
+            rebased,
+            &super::cursor::cursor_for_history(2, "user@gmail.test"),
+        );
+
+        let events = account
+            .changes_stream(rebased.clone())
+            .collect::<Vec<_>>()
+            .await;
+        let [SyncEvent::Batch(batch), SyncEvent::CaughtUp { .. }] = events.as_slice() else {
+            panic!("expected a live batch and frontier: {events:?}");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [Change::ObjectChange(ObjectChange { id, kind: ObjectChangeKind::Destroyed, .. })]
+                if id.0 == "new"
+        ));
+        let requests = script.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[6].url.path(), "/history");
+        assert!(
+            requests[6]
+                .url
+                .query_pairs()
+                .any(|(key, value)| key == "startHistoryId" && value == "2")
+        );
+    }
+
+    #[tokio::test]
+    async fn rebaseline_refuses_a_rotated_google_mailbox_at_completion() {
+        use bifrost_net::test_support::canned;
+        use reqwest::StatusCode;
+
+        let script = ScriptedDispatch::new([
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@gmail.test","historyId":"2"}"#,
+            ),
+            canned(StatusCode::OK, br#"{"labels":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(
+                StatusCode::OK,
+                br#"{"emailAddress":"other@gmail.test","historyId":"3"}"#,
+            ),
+        ]);
+        let (account, _) = scripted_account(&script);
+        let cursor = cursor_from_state(account.seed_state.clone());
+        let events = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
+        assert!(matches!(events.as_slice(), [InventoryEvent::Terminated(_)]));
+        assert_eq!(script.requests().len(), 4);
     }
 
     #[tokio::test]

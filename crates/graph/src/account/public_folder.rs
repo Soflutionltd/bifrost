@@ -842,6 +842,37 @@ async fn fetch_all_items(
     }
 }
 
+/// Read the whole folder in one response so concurrent edits cannot shift
+/// rows across an offset boundary and leave Outlook with an incomplete sweep.
+async fn fetch_rebaseline_items(
+    ews: &EwsClient,
+    folder: &FolderId,
+    routing: &PublicFolderRouting,
+) -> Result<Option<ItemWalk>, EwsError> {
+    let page = ews
+        .find_items(
+            &folder.0,
+            None,
+            0,
+            PUBLIC_FOLDER_PAGE_SIZE,
+            &routing.headers(),
+        )
+        .await?;
+    let mut ids = std::collections::HashSet::new();
+    if !page.single_response_complete
+        || page.total_count > PUBLIC_FOLDER_PAGE_SIZE
+        || !page.items.iter().all(|item| ids.insert(&item.item_id))
+    {
+        return Ok(None);
+    }
+    Ok(Some(ItemWalk {
+        items: page.items,
+        unhandled_classes: page.unhandled_classes,
+        complete: true,
+        capped: false,
+    }))
+}
+
 /// A page walk whose offset stalled before the last page. Surfaced as a
 /// retryable transient (`Transport(Unsent)`) so the engine re-polls next
 /// cycle rather than checkpointing partial state - the walk advanced
@@ -886,20 +917,40 @@ fn incomplete_walk_error(folder_id: &str) -> EwsError {
 pub(crate) async fn discover_public_folder_scopes(
     account: &GraphAccount,
     scope_policy: &PublicFolderScope,
-) -> (Vec<CursorScope>, Vec<Warning>) {
+) -> (
+    Vec<CursorScope>,
+    Vec<Warning>,
+    Vec<bifrost_types::SkippedScope>,
+) {
     let mut scopes = Vec::new();
     let mut warnings = Vec::new();
     // Every early return below leaves this false: only a browse that reached
     // the end of the whole hierarchy may prove a folder absent.
     account.public_folders.set_discovery_complete(false);
-    let mut complete = true;
+    let mut skips = Vec::new();
+    let record_skip = |skips: &mut Vec<_>, scope, error| {
+        skips.push(bifrost_types::SkippedScope {
+            scope,
+            error: super::graph_error::ews_error_to_account_error(
+                error,
+                GraphErrorContext::ews(AccountOperation::DiscoverCursorScopes),
+            ),
+        });
+    };
 
     let Some(user_email) = account.user_email.clone() else {
         warnings.push(Warning::support_only(
             WarningKind::OperatorAttentionNeeded,
             "public-folder discovery skipped: no account email available".to_string(),
         ));
-        return (scopes, warnings);
+        record_skip(
+            &mut skips,
+            ErrorScope::Account,
+            EwsError::Configuration(
+                "public-folder discovery requires the account SMTP address".into(),
+            ),
+        );
+        return (scopes, warnings, skips);
     };
     // Split the domain off the right of `@`; a malformed (no-`@`) email
     // has no usable domain (the prior `rsplit('@').next()` returned the
@@ -909,7 +960,14 @@ pub(crate) async fn discover_public_folder_scopes(
             WarningKind::OperatorAttentionNeeded,
             "public-folder discovery skipped: account email has no domain".to_string(),
         ));
-        return (scopes, warnings);
+        record_skip(
+            &mut skips,
+            ErrorScope::Account,
+            EwsError::Configuration(
+                "public-folder discovery requires the account SMTP address".into(),
+            ),
+        );
+        return (scopes, warnings, skips);
     };
 
     // A missing Autodiscover hierarchy hint is a DEGRADATION, not a reason to
@@ -942,7 +1000,8 @@ pub(crate) async fn discover_public_folder_scopes(
                 WarningKind::OperatorAttentionNeeded,
                 format!("public-folder discovery skipped: internal invariant failed: {error}"),
             ));
-            return (scopes, warnings);
+            record_skip(&mut skips, ErrorScope::Account, error);
+            return (scopes, warnings, skips);
         }
     };
 
@@ -970,13 +1029,22 @@ pub(crate) async fn discover_public_folder_scopes(
                 WarningKind::OperatorAttentionNeeded,
                 "public-folder discovery truncated: hierarchy browse step cap reached".to_string(),
             ));
-            complete = false;
+            record_skip(
+                &mut skips,
+                ErrorScope::Account,
+                EwsError::LimitExceeded("public-folder hierarchy browse step cap reached".into()),
+            );
             break;
         }
 
-        let children = match ews.find_folder(&parent_id, &hierarchy_headers).await {
+        let branch = parent_container
+            .as_ref()
+            .map_or(ErrorScope::Account, |folder| {
+                ErrorScope::Cursor(CursorScope::Folder(public_folder_id(&folder.0)))
+            });
+        let (children, exhausted) = match ews.find_folder(&parent_id, &hierarchy_headers).await {
             Ok(children) => children,
-            Err(_) => {
+            Err(error) => {
                 // The root failing is fatal to the whole leg (no
                 // hierarchy at all); a sub-folder failing is skipped.
                 let msg = if parent_id == "publicfoldersroot" {
@@ -988,13 +1056,35 @@ pub(crate) async fn discover_public_folder_scopes(
                     WarningKind::OperatorAttentionNeeded,
                     msg,
                 ));
-                if parent_id == "publicfoldersroot" {
-                    return (scopes, warnings);
-                }
-                complete = false;
+                record_skip(&mut skips, branch, error);
                 continue;
             }
         };
+
+        if !exhausted {
+            record_skip(
+                &mut skips,
+                branch,
+                EwsError::MalformedXml(bifrost_types::DiagnosticText::support_only(
+                    "FindFolder did not identify a complete child listing",
+                )),
+            );
+        }
+        for folder in children
+            .iter()
+            .filter(|folder| !folder.effective_rights.read)
+        {
+            record_skip(
+                &mut skips,
+                ErrorScope::Cursor(CursorScope::Folder(public_folder_id(&folder.folder_id))),
+                EwsError::SoapFault {
+                    code: crate::ews::SoapFaultCode::ErrorAccessDenied,
+                    detail: bifrost_types::DiagnosticText::support_only(
+                        "public folder is unreadable",
+                    ),
+                },
+            );
+        }
 
         for folder in readable_folders(children) {
             // Recurse into branches before resolving routing, so a
@@ -1039,8 +1129,10 @@ pub(crate) async fn discover_public_folder_scopes(
         }
     }
 
-    account.public_folders.set_discovery_complete(complete);
-    (scopes, warnings)
+    account
+        .public_folders
+        .set_discovery_complete(skips.is_empty());
+    (scopes, warnings, skips)
 }
 
 /// Seed one discovered public folder into BOTH discovery maps and decide
@@ -1136,8 +1228,39 @@ pub(crate) fn public_folder_inventory_stream_admitted(
     scope: CursorScope,
     folder: FolderId,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
+    public_folder_inventory(account, scope, folder, None)
+}
+
+pub(super) fn public_folder_rebaseline_stream(
+    account: GraphAccount,
+    scope: CursorScope,
+    installed: PublicFolderCursor,
+) -> AccountStream<bifrost_types::InventoryEvent> {
+    public_folder_inventory(
+        account,
+        scope,
+        FolderId(installed.folder_id),
+        Some(installed.routing),
+    )
+}
+
+fn public_folder_inventory(
+    account: GraphAccount,
+    scope: CursorScope,
+    folder: FolderId,
+    installed_routing: Option<PublicFolderRouting>,
+) -> AccountStream<bifrost_types::InventoryEvent> {
     Box::pin(async_stream::stream! {
-        let Some(routing) = account.public_folders.public_folder_routing(&folder).await else {
+        use bifrost_types::{CoverageDomain, InventoryCompletion, InventoryEvent, PartitionEnd};
+
+        let rebaseline = installed_routing.is_some();
+        // Repair the same route a cold continuation would use. Discovery
+        // need not still be available when Outlook repairs a saved folder.
+        let routing = match installed_routing {
+            Some(routing) => Some(routing),
+            None => account.public_folders.public_folder_routing(&folder).await,
+        };
+        let Some(routing) = routing else {
             yield bifrost_types::InventoryEvent::Terminated(
                 account.public_folders.missing_public_collection_route_error(
                     AccountOperation::SyncInventory,
@@ -1164,8 +1287,32 @@ pub(crate) fn public_folder_inventory_stream_admitted(
             }
         };
 
-        let walk = match fetch_all_items(&ews, &folder.0, None, &routing).await {
-            Ok(walk) => walk,
+        let observed = if rebaseline {
+            fetch_rebaseline_items(&ews, &folder, &routing).await
+        } else {
+            fetch_all_items(&ews, &folder.0, None, &routing).await.map(Some)
+        };
+        let walk = match observed {
+            Ok(Some(walk)) => walk,
+            Ok(None) => {
+                let message = "Public-folder repair requires one complete FindItem response";
+                yield InventoryEvent::Warning(Warning::support_only(
+                    WarningKind::StrategyDowngraded, message,
+                ));
+                let obligation = bifrost_types::InventoryObligation::Region {
+                    key: bifrost_types::ObligationKey(b"ews:rebaseline-find-item".to_vec()),
+                    failure_label: "ews:rebaseline-find-item".into(),
+                    error: cursor_error_to_account_error(
+                        super::cursor::CursorError::Unsupported,
+                        CursorErrorContext::new(AccountOperation::SyncInventory, scope.clone()),
+                    ),
+                    recovery: bifrost_types::RegionRecovery::CheckpointBarrier { transient_replay: None },
+                };
+                yield InventoryEvent::Done(InventoryCompletion::new(
+                    None, super::inventory::coverage_of(&scope, &[obligation]), PartitionEnd::MoreBeyond,
+                ));
+                return;
+            }
             Err(error) => {
                 let ctx = GraphErrorContext::ews(AccountOperation::SyncInventory)
                     .with_scope(ErrorScope::Cursor(scope.clone()));
@@ -1194,7 +1341,6 @@ pub(crate) fn public_folder_inventory_stream_admitted(
             yield bifrost_types::InventoryEvent::Warning(warning);
         }
 
-        let items: Vec<_> = items.into_iter().filter(EwsItem::is_mail).collect();
         let watermark = advance_watermark(None, &items);
         let scan_set: Vec<String> = items.iter().map(|i| i.item_id.clone()).collect();
         let entries: Vec<InventoryEntry> = items
@@ -1202,10 +1348,10 @@ pub(crate) fn public_folder_inventory_stream_admitted(
             .map(|item| item_to_inventory_entry(item, &folder, &routing.anchor_mailbox))
             .collect();
 
-        // The first establish carries the full scanned id set as the
-        // deletion baseline (capped) but sets `last_full_scan_at = None`
-        // so the FIRST incremental does its inaugural reconcile against
-        // this snapshot. `live_ids` empty (over cap) degrades to
+        // Establishment and rebaseline seed the deletion baseline from the
+        // same items they publish. The first poll scans immediately so Outlook
+        // sees removals of items deleted after this observation. An empty
+        // `live_ids` above the cap degrades to
         // additions-only - emit the same one-warning-on-degrade the
         // changes path emits, rather than silently entering the degraded
         // mode (the documented one-warning-on-degrade contract).
@@ -1253,16 +1399,14 @@ pub(crate) fn public_folder_inventory_stream_admitted(
             entries,
             Vec::new(),
             PageBoundary::Final,
-            Some(cursor),
-            bifrost_types::InventoryCoverageReport::complete(
-                bifrost_types::CoverageDomain::full(scope.clone()),
-            ),
+            if rebaseline { None } else { Some(cursor) },
+            bifrost_types::InventoryCoverageReport::complete(CoverageDomain::full(scope.clone())),
             tally.take(),
         );
-        yield bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::complete(
-            bifrost_types::CoverageDomain::full(scope.clone()),
+        yield InventoryEvent::Done(InventoryCompletion::complete(
+            CoverageDomain::full(scope),
             Some(checkpoint),
-            bifrost_types::PartitionEnd::Exhausted,
+            PartitionEnd::Exhausted,
         ));
     })
 }
@@ -1646,6 +1790,102 @@ pub(crate) fn public_folder_changes_stream(
 mod tests {
     use super::super::cursor::GraphCursorKind;
     use super::*;
+
+    fn rebaseline_fixture(
+        responses: impl IntoIterator<Item = bifrost_net::test_support::Canned>,
+    ) -> (
+        GraphAccount,
+        ChangeCursor,
+        std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+    ) {
+        let (account, script) = scripted_ews_account(responses);
+        let installed = encode_cursor(
+            CursorScope::Folder(public_folder_id("AAMkPF=")),
+            GraphCursorPayload::public_folder(cursor(None, None, &[])),
+        )
+        .unwrap();
+        (account, installed, script)
+    }
+
+    fn find_item_response(root: &str) -> bifrost_net::test_support::Canned {
+        ews_response(format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+                    xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                    xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+                    <s:Body><m:FindItemResponse><m:ResponseMessages>
+                    <m:FindItemResponseMessage ResponseClass="Success">
+                    <m:ResponseCode>NoError</m:ResponseCode>{root}
+                    </m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse></s:Body>
+                    </s:Envelope>"#,
+        ))
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_ews_removes_mail_added_before_repair_and_deleted_after() {
+        use bifrost_types::{Account, InventoryEvent, PageCheckpoint, PartitionEnd};
+        use futures::StreamExt;
+
+        let empty = r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#;
+        let (account, installed, script) = rebaseline_fixture([
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>
+                <t:Message><t:ItemId Id="added" ChangeKey="ck"/><t:ItemClass>IPM.Note</t:ItemClass>
+                <t:DateTimeReceived>2026-01-01T00:00:00Z</t:DateTimeReceived></t:Message>
+                </t:Items></m:RootFolder>"#,
+            ),
+            find_item_response(empty),
+            find_item_response(empty),
+        ]);
+
+        let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = repair.as_slice() else {
+            panic!("expected one repair page and completion: {repair:?}");
+        };
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, emitted_id("added"));
+        assert_eq!(page.checkpoint, PageCheckpoint::None);
+        assert!(done.coverage.is_complete());
+        assert_eq!(done.end, PartitionEnd::Exhausted);
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("repair must supply a live cursor");
+        };
+        assert_eq!(
+            account.rebaseline_domain(rebased).unwrap(),
+            account.rebaseline_domain(&installed).unwrap(),
+        );
+
+        let changes: Vec<_> = account.changes_stream(rebased.clone()).collect().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = changes.as_slice() else {
+            panic!("expected a complete live poll: {changes:?}");
+        };
+        assert_eq!(destroyed_ids(&batch.items), vec![emitted_id("added")]);
+        assert_eq!(script.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_ews_requires_an_authoritative_single_response() {
+        use bifrost_types::{Account, InventoryEvent};
+        use futures::StreamExt;
+
+        for root in [
+            r#"<m:RootFolder TotalItemsInView="101" IncludesLastItemInRange="false" IndexedPagingOffset="100"/>"#,
+            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"/>"#,
+            r#"<m:RootFolder IncludesLastItemInRange="true"/>"#,
+            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items></m:RootFolder>"#,
+            r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items><t:Message/></t:Items><t:Message><t:ItemId Id="outside"/></t:Message></m:RootFolder>"#,
+        ] {
+            let (account, installed, script) = rebaseline_fixture([find_item_response(root)]);
+            let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+            let [InventoryEvent::Warning(warning), InventoryEvent::Done(done)] = repair.as_slice()
+            else {
+                panic!("expected an incomplete repair with a warning: {repair:?}");
+            };
+            assert!(matches!(warning.kind, WarningKind::StrategyDowngraded));
+            assert!(!done.coverage.is_complete());
+            assert!(done.checkpoint.offered().is_none());
+            assert_eq!(script.requests().len(), 1);
+        }
+    }
 
     #[test]
     fn public_folder_change_memberships_are_covered_by_the_poll_cursor() {
@@ -2551,20 +2791,33 @@ mod tests {
         account_with_ews_response("<Envelope/>".to_string())
     }
 
-    fn account_with_ews_response(response: String) -> super::super::GraphAccount {
-        use std::sync::Arc;
+    fn account_with_ews_response(response: String) -> GraphAccount {
+        scripted_ews_account([ews_response(response)]).0
+    }
 
-        use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
-        use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
-
-        use super::super::{GraphAccount, PushMode};
-        use crate::client::GraphClient;
-
-        let script = ScriptedDispatch::new([Canned::Response {
+    fn ews_response(response: String) -> bifrost_net::test_support::Canned {
+        bifrost_net::test_support::Canned::Response {
             status: reqwest::StatusCode::OK,
             headers: reqwest::header::HeaderMap::new(),
             body: bytes::Bytes::from(response),
-        }]);
+        }
+    }
+
+    fn scripted_ews_account(
+        responses: impl IntoIterator<Item = bifrost_net::test_support::Canned>,
+    ) -> (
+        GraphAccount,
+        std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+    ) {
+        use std::sync::Arc;
+
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_account};
+        use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
+
+        use super::super::PushMode;
+        use crate::client::GraphClient;
+
+        let script = ScriptedDispatch::new(responses);
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
         let net = scripted_account(
             &script,
@@ -2575,7 +2828,10 @@ mod tests {
         );
         let client =
             GraphClient::with_account_net(net, "https://graph.contoso.test/v1.0", token_source);
-        GraphAccount::new_for_tests(client, PushMode::EwsStreaming)
+        (
+            GraphAccount::new_for_tests(client, PushMode::EwsStreaming),
+            script,
+        )
     }
 
     // The class cache is filled at every EWS walk and read at hydration.

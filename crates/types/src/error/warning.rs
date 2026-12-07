@@ -206,6 +206,11 @@ pub enum EngineNotice {
         skipped_scopes: usize,
         failed_ids: usize,
     },
+    /// The provider cannot rebaseline this scope's installed continuation
+    /// (`Account::rebaseline_domain` refused). The scope's rebaseline demand
+    /// stays owed and the engine retries rarely; the attached error names
+    /// the refusal.
+    RebaselineUnsupported,
 }
 
 #[cfg(test)]

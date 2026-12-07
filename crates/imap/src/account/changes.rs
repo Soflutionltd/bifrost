@@ -6,6 +6,8 @@ use bifrost_types::{
     SyncStrategy, Warning, WarningKind,
 };
 
+use tokio::time::Instant;
+
 use crate::types::{FetchAttr, MailboxName, SelectedMailbox, UidSetExpr};
 
 use super::envelope::UidBaseline;
@@ -35,7 +37,7 @@ impl ChangePlan {
             } => Self::RefuseIncomplete,
             FolderCursor::QResync { .. } if qresync_enabled => Self::QResync,
             FolderCursor::QResync { .. } | FolderCursor::Condstore { .. } => Self::Condstore,
-            FolderCursor::Basic { .. } => Self::Basic,
+            FolderCursor::Basic { .. } | FolderCursor::BasicRebase { .. } => Self::Basic,
             FolderCursor::Held { .. } => Self::Held,
         }
     }
@@ -426,6 +428,7 @@ async fn run_qresync_walk(
     let flag_checks = account
         .wakes
         .take_flag_checks(&folder, expected_uidvalidity.get());
+    let before_select = Instant::now();
     let selected = match account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
@@ -493,7 +496,10 @@ async fn run_qresync_walk(
                 known_uids,
                 flag_checks,
             },
-            selected.mailbox,
+            SelectedMailboxObservation {
+                mailbox: selected.mailbox,
+                before_select,
+            },
             conn,
             tx,
             &mut previous_bytes_in,
@@ -533,7 +539,10 @@ async fn run_qresync_walk(
                 uidvalidity,
                 modseq,
                 known_uids,
-                selected: selected.mailbox,
+                selected: SelectedMailboxObservation {
+                    mailbox: selected.mailbox,
+                    before_select,
+                },
             },
             conn,
             tx,
@@ -597,11 +606,22 @@ async fn run_qresync_walk(
     };
     // Keep SELECT's MODSEQ: changes concurrent with SEARCH must still be
     // eligible for the next poll. A failed SEARCH never advances the cursor.
-    warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
+    let complete =
+        warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count())
+            .await?;
     let covered = covered_checks(&flag_checks, &fetch_change_seen, &live_set);
+    let complete = complete && covered.len() == flag_checks.uids().len();
     let next = account.cursor_from_select(&selected.mailbox, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    finish_changes(
+        walk,
+        next,
+        changes,
+        tx,
+        bytes_in,
+        complete.then_some(before_select),
+    )
+    .await?;
     flag_checks.spend_covered(|uid| covered.contains(&uid));
     Ok(())
 }
@@ -650,6 +670,7 @@ async fn run_condstore_walk(
     let flag_checks = account
         .wakes
         .take_flag_checks(&folder, cursor.uidvalidity().get());
+    let before_select = Instant::now();
     let selected = account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
@@ -672,7 +693,10 @@ async fn run_condstore_walk(
                 known_uids,
                 flag_checks,
             },
-            selected.mailbox,
+            SelectedMailboxObservation {
+                mailbox: selected.mailbox,
+                before_select,
+            },
             conn,
             tx,
             &mut previous_bytes_in,
@@ -687,7 +711,10 @@ async fn run_condstore_walk(
             uidvalidity,
             modseq,
             known_uids,
-            selected: selected.mailbox,
+            selected: SelectedMailboxObservation {
+                mailbox: selected.mailbox,
+                before_select,
+            },
         },
         conn,
         tx,
@@ -716,11 +743,16 @@ fn covered_checks(
 /// A SELECT already made and validated for an incremental run: UIDVALIDITY
 /// matched the cursor, the mailbox has persistent mod-sequences, and its
 /// HIGHESTMODSEQ did not go backwards.
+struct SelectedMailboxObservation {
+    mailbox: SelectedMailbox,
+    before_select: Instant,
+}
+
 struct SelectedBaseline {
     uidvalidity: crate::types::UidValidity,
     modseq: crate::types::ModSeq,
     known_uids: UidSet,
-    selected: crate::types::SelectedMailbox,
+    selected: SelectedMailboxObservation,
 }
 
 /// The CONDSTORE diff on a checkout that has already selected and validated
@@ -752,7 +784,11 @@ async fn run_condstore_from_selected(
         uidvalidity,
         modseq,
         known_uids,
-        selected,
+        selected:
+            SelectedMailboxObservation {
+                mailbox: selected,
+                before_select,
+            },
     } = baseline;
     let all_uids = UidSetExpr::all();
     let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_changed_since_stream(
@@ -799,7 +835,8 @@ async fn run_condstore_from_selected(
         }
     }
     let live_set = UidSet::from_numbers(search_all(&account, conn.connection()).await?);
-    warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
+    let complete =
+        warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
     for uid in diff.added {
         changes.push(added_change(&folder, uidvalidity, uid));
@@ -811,9 +848,20 @@ async fn run_condstore_from_selected(
         flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
     }
     let covered = covered_checks(&flag_checks, &updated, &live_set);
+    // A taken flag check that was neither replayed nor removed still owes
+    // an observation, so this pass can advance without certifying catch-up.
+    let complete = complete && covered.len() == flag_checks.uids().len();
     let next = account.cursor_from_select(&selected, Some(live_set))?;
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    finish_changes(
+        walk,
+        next,
+        changes,
+        tx,
+        bytes_in,
+        complete.then_some(before_select),
+    )
+    .await?;
     flag_checks.spend_covered(|uid| covered.contains(&uid));
     Ok(())
 }
@@ -849,6 +897,7 @@ async fn run_basic_walk(
     let flag_checks = account
         .wakes
         .take_flag_checks(&folder, cursor.uidvalidity().get());
+    let before_select = Instant::now();
     let selected = account
         .select_walk(&mut conn, &walk, super::SelectPurpose::Sync(&cursor))
         .await
@@ -874,7 +923,9 @@ async fn run_basic_walk(
     } else {
         UidSet::from_numbers(search_all(&account, conn.connection()).await?)
     };
-    warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count()).await?;
+    let complete =
+        warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count())
+            .await?;
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -900,6 +951,14 @@ async fn run_basic_walk(
         changes.push(change);
         flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
     }
+    if matches!(cursor, FolderCursor::BasicRebase { .. }) {
+        for uid in known_uids.iter() {
+            if live_set.contains(uid) && announced.insert(uid) {
+                changes.push(updated_change(&folder, uidvalidity, uid));
+                flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+            }
+        }
+    }
     for uid in diff.added {
         changes.push(added_change(&folder, uidvalidity, uid));
         flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
@@ -915,7 +974,15 @@ async fn run_basic_walk(
         known_uids: live_set,
     };
     let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    finish_changes(
+        walk,
+        next,
+        changes,
+        tx,
+        bytes_in,
+        complete.then_some(before_select),
+    )
+    .await?;
     flag_checks.spend();
     Ok(())
 }
@@ -955,7 +1022,7 @@ async fn run_basic_from_selected(
     account: ImapAccount,
     walk: super::FolderWalk,
     baseline: BasicBaseline,
-    selected: crate::types::SelectedMailbox,
+    selection: SelectedMailboxObservation,
     conn: super::PooledConn,
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     previous_bytes_in: &mut u64,
@@ -964,11 +1031,16 @@ async fn run_basic_from_selected(
         known_uids,
         flag_checks,
     } = baseline;
+    let SelectedMailboxObservation {
+        mailbox: selected,
+        before_select,
+    } = selection;
     let folder = walk.name.clone();
     let uidvalidity = selected_uidvalidity(&selected)?;
     let live = search_all(&account, conn.connection()).await?;
     let live_set = UidSet::from_numbers(live);
-    warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
+    let complete =
+        warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -1009,7 +1081,15 @@ async fn run_basic_from_selected(
         known_uids: live_set,
     };
     let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await?;
+    finish_changes(
+        walk,
+        next,
+        changes,
+        tx,
+        bytes_in,
+        complete.then_some(before_select),
+    )
+    .await?;
     flag_checks.spend();
     Ok(())
 }
@@ -1025,16 +1105,17 @@ async fn search_all(
 
 /// A run whose residual is empty ends on `[Page, Page]` with no `Final` batch
 /// at all - the `changes.is_empty()` guard below skips it. That is accepted,
-/// not a boundary bug: `SyncEvent::Done(checkpoint)` is the terminator of this
-/// stream, and nothing downstream may key on seeing a `Final`. Emitting an
-/// empty final batch purely to decorate the boundary would publish a page that
-/// carries nothing.
+/// the terminal checkpoint is enough. The conservative frontier is sampled
+/// before EXAMINE, whose epoch and membership the completed pass validates.
+/// MODSEQ strategies also replay through the selection watermark. The retained
+/// selection path has no sticky UIDVALIDITY baseline to certify.
 async fn finish_changes(
     walk: super::FolderWalk,
     cursor: FolderCursor,
     changes: Vec<Change>,
     tx: tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     bytes_in: u64,
+    covered_through: Option<Instant>,
 ) -> Result<(), ChangeError> {
     let checkpoint = Some(Checkpoint::Change(encode_cursor(
         folder_scope(&walk.name),
@@ -1050,7 +1131,14 @@ async fn finish_changes(
         .await
         .map_err(|_| ChangeError::ChannelDropped)?;
     }
-    tx.send(SyncEvent::Done(checkpoint))
+    let terminal = match covered_through {
+        Some(instant) => SyncEvent::CaughtUp {
+            checkpoint,
+            frontier: bifrost_types::LiveFrontier::new(instant),
+        },
+        None => SyncEvent::Done(checkpoint),
+    };
+    tx.send(terminal)
         .await
         .map_err(|_| ChangeError::ChannelDropped)?;
     // The in-memory cursor is a hint for inventory partition planning (SELECT
@@ -1465,7 +1553,7 @@ async fn run_held(
         undelivered: UidSet::from_numbers(next_undelivered),
     };
     let bytes_in = super::measured_bytes_in(connection, &mut previous_bytes_in);
-    finish_changes(walk, next, changes, tx, bytes_in).await
+    finish_changes(walk, next, changes, tx, bytes_in, None).await
 }
 
 #[derive(Clone, Copy)]
@@ -1532,9 +1620,9 @@ async fn warn_if_uid_count_mismatch<T>(
     folder: &MailboxName,
     expected: u32,
     actual: usize,
-) -> Result<(), ChangeError> {
+) -> Result<bool, ChangeError> {
     if usize::try_from(expected).ok() == Some(actual) {
-        return Ok(());
+        return Ok(true);
     }
     tx.send(SyncEvent::Warning(
         Warning::support_only(
@@ -1549,7 +1637,8 @@ async fn warn_if_uid_count_mismatch<T>(
         .with_scope(bifrost_types::ErrorScope::Cursor(folder_scope(folder))),
     ))
     .await
-    .map_err(|_| ChangeError::ChannelDropped)
+    .map_err(|_| ChangeError::ChannelDropped)?;
+    Ok(false)
 }
 
 async fn send_strategy_downgrade<T>(
@@ -1655,6 +1744,7 @@ mod tests {
             )],
             tx,
             0,
+            Some(Instant::now()),
         ));
 
         let final_page = rx.recv().await.expect("final page queued");

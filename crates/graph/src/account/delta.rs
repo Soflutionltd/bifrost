@@ -21,6 +21,7 @@ use serde_json::Value;
 pub(super) enum DeltaLane {
     Inventory {
         calendar_window_end: Option<i64>,
+        rebaseline: bool,
         /// What a clean page or `Done` of this walk proves; see `ProofExtent`.
         proof: bifrost_types::CoverageDomain,
     },
@@ -40,7 +41,7 @@ pub(super) struct DeltaPage {
 pub(super) enum DeltaEvent {
     Page(DeltaPage),
     Terminated(AccountError),
-    Done(Checkpoint, bifrost_types::InventoryCoverageReport),
+    Done(Option<Checkpoint>, bifrost_types::InventoryCoverageReport),
 }
 
 pub(super) fn walk(
@@ -67,6 +68,7 @@ pub(super) fn walk(
                 return;
             }
         };
+        let rebaseline = matches!(&lane, DeltaLane::Inventory { rebaseline: true, .. });
         let (client, tally) = client.metered();
         let mut walk = crate::paging::PageWalk::new("Graph delta");
         loop {
@@ -143,7 +145,15 @@ pub(super) fn walk(
                         etag_observations.push((object_id.0.clone(), super::EtagObservation::Invalidated));
                     }
                     match &lane {
-                        DeltaLane::Inventory { .. } => removed.push(object_id),
+                        DeltaLane::Inventory { .. } => {
+                            // Wire order decides a repeated id: the engine
+                            // publishes sightings before tombstones, so the
+                            // earlier sighting must not survive this one.
+                            if rebaseline {
+                                entries.retain(|entry: &InventoryEntry| entry.id != object_id);
+                            }
+                            removed.push(object_id);
+                        }
                         DeltaLane::Changes(_) => changes.push(Change::ScopeChange(ScopeChange {
                             id: object_id,
                             membership: parsed.membership(item.parent_folder),
@@ -162,6 +172,9 @@ pub(super) fn walk(
                         if let Some(owner) = &owner {
                             entry.memberships.push(bifrost_types::MembershipScope::Owner(owner.clone()));
                         }
+                        if rebaseline {
+                            removed.retain(|gone| gone != &entry.id);
+                        }
                         entries.push(entry);
                     }
                     DeltaLane::Changes(_) => {
@@ -177,7 +190,7 @@ pub(super) fn walk(
                     }
                 }
             }
-            if !etag_observations.is_empty() {
+            if !rebaseline && !etag_observations.is_empty() {
                 let mut cache = account.etag_index.lock();
                 // Preserve wire order: a re-added message must retain its new validator.
                 for (id, observation) in etag_observations { cache.observe(&id, observation); }
@@ -212,40 +225,47 @@ pub(super) fn walk(
                 return;
             }
             let final_page = next_link.is_none();
-            let payload = match &mut lane {
-                DeltaLane::Inventory { calendar_window_end, .. } => {
-                    if let Some(next) = &next_link {
-                        GraphCursorPayload::inventory_page(
-                            kind.clone(), page_marker(next, last_seen_id), *calendar_window_end,
-                        )
-                    } else {
-                        GraphCursorPayload::new(kind.clone(), delta_link.as_ref().expect("final delta link"), None)
-                            .with_calendar_window_end_option(*calendar_window_end)
+            // Repair sightings and retractions are staged. Only a clean
+            // terminal deltaLink can replace the installed continuation.
+            let cursor = if rebaseline && (!final_page || failure.is_some()) {
+                None
+            } else {
+                let payload = match &mut lane {
+                    DeltaLane::Inventory { calendar_window_end, .. } => {
+                        if let Some(next) = &next_link {
+                            GraphCursorPayload::inventory_page(
+                                kind.clone(), page_marker(next, last_seen_id), *calendar_window_end,
+                            )
+                        } else {
+                            GraphCursorPayload::new(kind.clone(), delta_link.as_ref().expect("final delta link"), None)
+                                .with_calendar_window_end_option(*calendar_window_end)
+                        }
+                    }
+                    DeltaLane::Changes(payload) => {
+                        if let Some(next) = &next_link {
+                            payload.set_marker(Some(page_marker(next, last_seen_id))).expect("delta marker");
+                        } else {
+                            payload.set_delta_link(delta_link.as_ref().expect("final delta link").as_str().to_string());
+                        }
+                        payload.as_ref().clone()
+                    }
+                };
+                match encode_cursor(scope.clone(), payload) {
+                    Ok(cursor) => Some(cursor),
+                    Err(error) => {
+                        yield DeltaEvent::Terminated(cursor_error_to_account_error(
+                            error, CursorErrorContext::new(operation, scope.clone()),
+                        ));
+                        return;
                     }
                 }
-                DeltaLane::Changes(payload) => {
-                    if let Some(next) = &next_link {
-                        payload.set_marker(Some(page_marker(next, last_seen_id))).expect("delta marker");
-                    } else {
-                        payload.set_delta_link(delta_link.as_ref().expect("final delta link").as_str().to_string());
-                    }
-                    payload.as_ref().clone()
-                }
             };
-            let cursor = match encode_cursor(scope.clone(), payload) {
-                Ok(cursor) => cursor,
-                Err(error) => {
-                    yield DeltaEvent::Terminated(cursor_error_to_account_error(
-                        error, CursorErrorContext::new(operation, scope.clone()),
-                    ));
-                    return;
-                }
-            };
-            let checkpoint = Checkpoint::Change(cursor.clone());
+            let checkpoint = cursor.clone().map(Checkpoint::Change);
             yield DeltaEvent::Page(DeltaPage {
                 entries, removed, changes,
                 boundary: if final_page && failure.is_none() { PageBoundary::Final } else { PageBoundary::Page },
-                cursor: Some(cursor), coverage: coverage.clone(), bytes_in: tally.take(),
+                cursor: if rebaseline { None } else { cursor },
+                coverage: coverage.clone(), bytes_in: tally.take(),
             });
             if let Some(message) = failure {
                 // Inventory retains the candidate behind PageCheckpoint::Withheld
@@ -397,7 +417,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_lanes_finish_only_after_a_final_checkpoint() {
+    async fn graph_rebaseline_resumed_delta_tail_cannot_certify_a_new_frontier() {
+        let (account, _) = account(
+            json!({"value": [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"}),
+        );
+        let cursor = encode_cursor(
+            scope(),
+            GraphCursorPayload::new(
+                kind_for_scope(&scope()).unwrap(),
+                &AdmittedUrl::for_tests("https://graph.microsoft.com/v1.0/previous"),
+                Some(page_marker(
+                    &AdmittedUrl::for_tests("https://graph.microsoft.com/v1.0/next"),
+                    None,
+                )),
+            ),
+        )
+        .unwrap();
+        let events: Vec<_> = changes_stream(account, cursor).collect().await;
+        assert!(matches!(
+            events.as_slice(),
+            [SyncEvent::Batch(_), SyncEvent::Done(Some(_))]
+        ));
+    }
+
+    /// A repair page that tombstones an id and then lists it again keeps the
+    /// later fact: the engine publishes sightings before tombstones, so both
+    /// would otherwise replay in the wrong order for that item.
+    #[tokio::test]
+    async fn graph_rebaseline_wire_order_decides_a_repeated_id() {
+        let page = json!({
+            "value": [
+                {"id": "x", "@removed": {"reason": "deleted"}},
+                {"id": "x", "changeKey": "CK2"}
+            ],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
+        });
+        let (account, _) = account(page);
+        let parsed = super::super::scope::GraphScope::parse(&scope());
+        let events: Vec<_> = super::super::inventory::inventory_stream_admitted(
+            account,
+            scope(),
+            parsed,
+            super::super::inventory::ProofExtent::Rebaseline(None),
+        )
+        .collect()
+        .await;
+        let batch = events
+            .into_iter()
+            .find_map(|event| match event {
+                InventoryEvent::Batch(batch) => Some(batch),
+                _ => None,
+            })
+            .expect("a repair page");
+        assert_eq!(batch.items.len(), 1);
+        assert!(batch.removed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_quiet_delta_certifies_only_after_a_final_checkpoint() {
         let page =
             json!({"value": [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"});
         let (inventory, _) = account(page.clone());
@@ -410,7 +487,13 @@ mod tests {
         ));
         assert!(matches!(
             changes_events.as_slice(),
-            [SyncEvent::Batch(_), SyncEvent::Done(Some(_))]
+            [
+                SyncEvent::Batch(_),
+                SyncEvent::CaughtUp {
+                    checkpoint: Some(_),
+                    ..
+                }
+            ]
         ));
     }
 }

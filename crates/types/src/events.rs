@@ -707,6 +707,22 @@ pub fn lift_complete_walk(
                 PartitionEnd::MoreBeyond
             },
         )),
+        // A live frontier certifies continuation, which cannot authorize
+        // an inventory sweep over objects this walk may never have listed.
+        SyncEvent::CaughtUp { .. } => InventoryEvent::Terminated(
+            crate::AccountErrorBuilder::new(crate::PrimaryCause::Internal(
+                crate::InternalCause::new(
+                    crate::InternalErrorKind::AccountContract,
+                    Some(crate::DiagnosticText::support_only(
+                        "live frontier on inventory stream",
+                    )),
+                ),
+            ))
+            .operation(crate::AccountOperation::SyncInventory)
+            .scope(crate::ErrorScope::Cursor(report().domain.scope))
+            .try_build()
+            .expect("valid inventory contract error"),
+        ),
     }
 }
 
@@ -735,6 +751,13 @@ pub enum SyncEvent<T> {
     Warning(Warning),
     Terminated(AccountError),
     Done(Option<Checkpoint>),
+    /// Terminal live changes event carrying a provider-certified frontier.
+    /// Reserved for `Account::changes_stream`. The checkpoint has the same
+    /// publication and acknowledgement semantics as in `Done`.
+    CaughtUp {
+        checkpoint: Option<Checkpoint>,
+        frontier: crate::LiveFrontier,
+    },
 }
 
 /// Coarse, consumer-visible progress for long streams.
@@ -850,6 +873,9 @@ pub enum Change {
     /// installed identity generation like every other edge write.
     /// `reference/sync.md` ("Inventory entries") states the full contract.
     Inventory(InventoryEntry),
+    /// Engine-issued consumer sweep markers. Providers yield neither these
+    /// markers nor inventory entries from `changes_stream`.
+    Rebaseline(crate::Rebaseline),
 }
 
 /// Inventory entry yielded by `inventory_stream`.

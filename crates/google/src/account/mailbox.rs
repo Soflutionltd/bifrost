@@ -17,6 +17,10 @@ impl MailboxAddress {
         Self(value.to_ascii_lowercase())
     }
 
+    pub(super) fn into_key(self) -> String {
+        self.0
+    }
+
     pub(super) fn matches(&self, value: &str) -> bool {
         self.0.eq_ignore_ascii_case(value)
     }

@@ -123,6 +123,7 @@ impl Writer {
                 // lane before the reply. Only current lanes may publish that
                 // commit to the boundary or advance their local evidence.
                 let mut fused_completion = None;
+                let change_row = matches!(&req.checkpoint, Checkpoint::Change(_));
                 let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
                     let confirmed =
                         coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
@@ -147,6 +148,16 @@ impl Writer {
                 } else {
                     false
                 };
+                // A rebaseline End's splice is a change publication whose
+                // receipt also names its demand: its acknowledgement is the
+                // consumer's certificate that the sweep is committed.
+                let splice_token = req.publication.1.settlement.is_some();
+                let settling = req
+                    .publication
+                    .1
+                    .settlement
+                    .filter(|_| current && change_row)
+                    .and_then(|_| self.accept_end_splice(&req.publication));
                 // Release after the registry lock, once the snapshot reflects
                 // whichever of the commit or the retirement won locally.
                 if current {
@@ -160,8 +171,27 @@ impl Writer {
                 if let Some(generation) = fused_completion {
                     self.record_fused_completion(&req.scope, generation).await;
                 }
+                // The splice's own settlement first, so its answer is the
+                // consumer's; then any other accepted End this row may have
+                // made durable.
+                let outcome = match settling {
+                    Some(demand) => match self.settle_end(demand).await {
+                        Ok(outcome) => outcome,
+                        // The row landed; the ledger write is retried
+                        // level-triggered while the End stays accepted.
+                        Err(_) => AckOutcome::RebaselinePending,
+                    },
+                    // A splice token this incarnation cannot vouch for (a
+                    // replayed receipt, a superseded attempt, a lapsed
+                    // authority) made its row durable and settles nothing.
+                    None if splice_token => AckOutcome::RebaselineStale,
+                    None => AckOutcome::Durable,
+                };
+                if change_row {
+                    self.settle_durable_ends(&req.scope).await;
+                }
                 if let Some(done) = req.complete {
-                    let _ = done.send(Ok(AckOutcome::Durable));
+                    let _ = done.send(Ok(outcome));
                 }
             }
             Err(AckFailure::Store(err)) => {

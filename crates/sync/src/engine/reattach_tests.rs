@@ -560,10 +560,10 @@ async fn repair_restart_carries_failed_scope_keys_across_replacement_close() {
     let initial = Arc::new(common::StubAccount::new(vec![]));
     let mut failed = account();
     failed.scopes = vec![SCOPE];
-    failed.establishment = |_| CursorEstablishment::EstablishViaInventory;
-    failed.inventory_hook = Some(Arc::new(|_| {
-        vec![bifrost_types::InventoryEvent::Terminated(throttle(20))]
-    }));
+    // A walk's failure no longer fails the replacement: reattach defers its
+    // inventory walks behind the cutover (`WalkPolicy`). The establishment
+    // call itself still runs in staging.
+    failed.establish_error = Some(|| throttle(20));
     let failed = Arc::new(failed);
     let factory = Arc::new(CountingQueue {
         inner: common::StubFactory::queue(vec![
@@ -624,6 +624,7 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         &mut pacing,
         &mut walk_fence,
         &mut purge,
+        crate::engine::establish::WalkPolicy::Walk,
     );
     tokio::pin!(establish);
     if exhaust {
@@ -666,6 +667,15 @@ async fn writer_boundary_case(stored_inventory: bool, exhaust: bool) {
         assert_eq!(calls(&account), 0);
         assert_eq!(account.inventory_calls.load(Ordering::SeqCst), 0);
         step(1).await;
+        let request = tokio::select! {
+            biased;
+            _ = &mut establish => panic!("establishment finished before recording the demand"),
+            request = writer_rx.recv() => request.expect("rebaseline demand"),
+        };
+        let WriterRequest::EnsureRebaselineDemand { done, .. } = request else {
+            panic!("expected a demand after the hold");
+        };
+        done.send(Ok(())).expect("confirm demand is durable");
         assert!(establish.await.is_ok());
         assert_eq!(calls(&account), usize::from(!stored_inventory));
         assert_eq!(
@@ -706,6 +716,7 @@ async fn unreadable_stored_envelope_returns_error_without_reset_request() {
         &mut pacing,
         &mut walk_fence,
         &mut purge,
+        crate::engine::establish::WalkPolicy::Walk,
     );
     tokio::pin!(establish);
 
@@ -1451,6 +1462,7 @@ async fn run_establish_judges_its_installs_against_the_fence_it_was_given() {
             &mut RepairPacing::default(),
             &mut stale,
             &mut crate::engine::establish::PurgeEvidence::None,
+            crate::engine::establish::WalkPolicy::Walk,
         )
         .await;
         assert!(matches!(result, Err(Error::Superseded)));
@@ -2040,6 +2052,7 @@ async fn an_establishment_waits_for_the_scope_owner_before_it_reads_or_walks() {
         &mut pacing,
         &mut walk_fence,
         &mut purge,
+        crate::engine::establish::WalkPolicy::Walk,
     );
     tokio::pin!(establish);
     tokio::select! {
@@ -2568,6 +2581,13 @@ async fn reattach_capacity_wait_resumes_saved_position_and_retires_stale_obligat
     let fence = fixture.slot.coverage.scope_fence(&waiting);
 
     fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    // The sibling's walk runs behind the cutover on the reattach's worker.
+    for _ in 0..200 {
+        if fixture.slot.cursors.snapshot(&sibling).is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
     assert!(fixture.slot.cursors.snapshot(&sibling).is_some());
     assert_eq!(
@@ -2668,9 +2688,14 @@ async fn viewed_scopes_wake_only_newly_viewed_live_polls() {
     checks.lock().expect("checks").clear();
 
     let set_view = |scopes: &[CursorScope]| {
+        let revision = fixture
+            .engine
+            .topology(&fixture.id)
+            .expect("topology")
+            .revision;
         fixture
             .engine
-            .set_viewed_scopes(&fixture.id, scopes)
+            .set_viewed_scopes(&fixture.id, revision, scopes)
             .expect("set view");
     };
     set_view(&[scope.clone(), scope.clone()]);
@@ -2741,12 +2766,23 @@ async fn viewed_scopes_stay_on_the_installed_account_during_reattach() {
     ])))
     .await;
     let set_view = |scopes: &[CursorScope]| {
+        let revision = fixture
+            .engine
+            .topology(&fixture.id)
+            .expect("topology")
+            .revision;
         fixture
             .engine
-            .set_viewed_scopes(&fixture.id, scopes)
+            .set_viewed_scopes(&fixture.id, revision, scopes)
             .expect("set view");
     };
     set_view(std::slice::from_ref(&scope));
+    let before = fixture.engine.topology(&fixture.id).expect("topology");
+    assert_eq!(before.discovered, vec![scope.clone()]);
+    let mut controls = fixture
+        .engine
+        .account_control_stream(&fixture.id)
+        .expect("control stream");
 
     let owner = fixture.slot.coverage.establishment_owner(&staging);
     let held = owner.acquire_preempting().await;
@@ -2783,6 +2819,38 @@ async fn viewed_scopes_stay_on_the_installed_account_during_reattach() {
             .is_empty()
     );
     assert_eq!(next_checks.load(Ordering::SeqCst), 1);
+
+    // Every committed cutover is announced, capabilities unchanged or not,
+    // and the topology already answers the announced revision.
+    let after = fixture.engine.topology(&fixture.id).expect("topology");
+    assert_ne!(after.revision, before.revision);
+    assert_eq!(after.discovered, vec![scope.clone(), staging.clone()]);
+    let announced = loop {
+        if let crate::AccountControl::Replaced(revision) =
+            controls.try_recv().expect("replacement announced")
+        {
+            break revision;
+        }
+    };
+    assert_eq!(announced, after.revision);
+    // A view decided against the replaced topology is refused and changes
+    // nothing.
+    assert!(matches!(
+        fixture.engine.set_viewed_scopes(
+            &fixture.id,
+            before.revision,
+            std::slice::from_ref(&scope)
+        ),
+        Err(Error::StaleTopology(_))
+    ));
+    assert!(
+        next.lanes
+            .lifecycle
+            .viewed_scopes
+            .lock()
+            .expect("views")
+            .is_empty()
+    );
 
     set_view(std::slice::from_ref(&scope));
     step(1).await;
@@ -2824,6 +2892,14 @@ async fn a_reattach_leaves_a_walked_cursor_to_the_consumers_acknowledgement() {
         .expect("subscribe");
 
     fixture.engine.reattach(&fixture.id).await.expect("cutover");
+    // The walk runs behind the cutover (see `WalkPolicy`), on the worker the
+    // reattach started; let it run.
+    for _ in 0..200 {
+        if fixture.slot.cursors.snapshot(&walked).is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
     assert!(fixture.slot.cursors.snapshot(&walked).is_some());
     assert!(fixture.slot.cursors.snapshot(&ready).is_some());
@@ -4559,4 +4635,88 @@ async fn the_close_waits_for_the_held_retry_when_the_ask_answers_first() {
         ctx.subscriptions.orphans().is_empty(),
         "nothing left to retry elsewhere"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reattach_resets_a_retargeted_primary_slot() {
+    for old_primary_is_share in [false, true] {
+        let old = common::cursor_for(&SCOPE, b"old primary");
+        let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let share = CursorScope::Folder(bifrost_types::FolderId("old primary share".into()));
+        let mut replacement = common::StubAccount::new(vec![SCOPE]);
+        if old_primary_is_share {
+            replacement.scopes.push(share.clone());
+        }
+        replacement.cursor_selection_changed =
+            |cursor| cursor.scope == SCOPE && cursor.server_state.bytes == b"old primary";
+        replacement.defer_establishment_hook = Some({
+            let available = Arc::clone(&available);
+            Arc::new(move |scope| scope == &SCOPE && !available.load(Ordering::SeqCst))
+        });
+        let fixture = Fixture::with_seed(
+            Arc::new(common::StubFactory::queue(vec![
+                Arc::new(common::StubAccount::new(vec![SCOPE])),
+                Arc::new(replacement),
+            ])),
+            crate::EngineConfig::default(),
+            [old.clone()],
+        )
+        .await;
+        let fence = fixture.slot.coverage.scope_fence(&SCOPE);
+        let mut hydration = fixture
+            .engine
+            .get_stream(
+                &fixture.id,
+                Box::pin(futures::stream::empty()),
+                bifrost_types::Projection::Metadata,
+            )
+            .unwrap();
+        assert_eq!(fixture.slot.cursors.snapshot(&SCOPE), Some(old.clone()));
+
+        fixture.engine.reattach(&fixture.id).await.expect("cutover");
+
+        assert!(fixture.slot.cursors.snapshot(&SCOPE).is_none());
+        assert_ne!(fixture.slot.coverage.scope_fence(&SCOPE), fence);
+        // The replacement is capacity-blocked. Its scope restart has not
+        // purged the row yet, so the demand below must come from cutover.
+        assert_eq!(
+            fixture
+                .engine
+                .checkpoints
+                .get_change_cursor(&fixture.id, &SCOPE)
+                .await
+                .unwrap(),
+            Some(old),
+        );
+        assert!(
+            matches!(hydration.next().await, Some(SyncEvent::Terminated(error))
+            if error.recovery() == &bifrost_types::RecoveryClass::Cancelled)
+        );
+        let ledger = fixture
+            .engine
+            .checkpoints
+            .get_ledger(&fixture.id)
+            .await
+            .unwrap();
+        let demands = ledger.rebaseline_demands();
+        assert!(demands.iter().any(|demand| {
+            demand.target == crate::RebaselineTarget::Scope(SCOPE)
+                && demand.reason == crate::RebaselineReason::RestartScope
+        }));
+        assert!(
+            !demands
+                .iter()
+                .any(|demand| demand.target == crate::RebaselineTarget::Account)
+        );
+        if old_primary_is_share {
+            assert!(fixture.slot.cursors.snapshot(&share).is_some());
+        }
+        available.store(true, Ordering::SeqCst);
+        step(30).await;
+        settle(|| {
+            fixture.slot.cursors.snapshot(&SCOPE) == Some(common::cursor_for(&SCOPE, b"stub-ready"))
+        })
+        .await;
+        fixture.detach_promptly().await;
+    }
 }

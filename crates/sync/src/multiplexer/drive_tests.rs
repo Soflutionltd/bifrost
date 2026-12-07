@@ -367,3 +367,31 @@ async fn a_termination_nobody_received_still_reaches_recovery() {
         "a provider termination must reach recovery: {outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn certified_frontier_requires_numbered_terminal_delivery() {
+    let mut account = StubAccount::new(vec![CursorScope::Account]);
+    let frontier = bifrost_types::LiveFrontier::new(tokio::time::Instant::now());
+    account.changes_hook = Some(Arc::new(move |cursor| {
+        vec![SyncEvent::CaughtUp {
+            checkpoint: Some(Checkpoint::Change(cursor_for(&cursor.scope, b"frontier"))),
+            frontier,
+        }]
+    }));
+    let h = Harness::new(account);
+
+    // The broadcast observer is insufficient evidence for a consumer sweep.
+    assert!(matches!(
+        h.drive().await.expect("drive"),
+        ChangesEvent::Done
+    ));
+
+    let mut numbered = h.delivery.subscribe(None, h.control.publication_ledger());
+    assert!(matches!(
+        h.drive().await.expect("drive"),
+        ChangesEvent::CaughtUp(certified) if certified == frontier
+    ));
+    let terminal = numbered.try_recv().expect("numbered terminal publication");
+    assert!(matches!(terminal.event.as_ref(), SyncEvent::Done(Some(_))));
+    assert!(terminal.ack_token().is_some());
+}

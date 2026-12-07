@@ -309,6 +309,49 @@ pub(crate) enum WriterRequest {
         claim_for: Option<ReattachClaim>,
         done: oneshot::Sender<Result<crate::ChangeLaneRead, ChangeRead>>,
     },
+    EnsureRebaselineDemand {
+        scope: CursorScope,
+        fence: crate::cursor::ScopeFence,
+        reason: crate::RebaselineReason,
+        done: oneshot::Sender<Result<(), Error>>,
+    },
+    PrepareSelectionResets {
+        scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
+        done: oneshot::Sender<Result<(), Error>>,
+    },
+    /// Open a topology transition in a writer turn, so every topology
+    /// acknowledgement already queued here is written before a reattach
+    /// stages against a discovery that may replace its evidence. The caller
+    /// mints `transition` and arms its abort before sending, so a cancelled
+    /// request cannot leave a transition nobody ends.
+    BeginTopologyTransition {
+        transition: u64,
+        done: oneshot::Sender<()>,
+    },
+    /// Make the current discovery's children durable
+    /// (`DebtLedger::activate_topology_evidence`).
+    ActivateTopology {
+        done: oneshot::Sender<Result<(), Error>>,
+    },
+    /// A consumer's verdict on a destructive Topology marker.
+    AckTopology {
+        token: crate::delivery::TopologyToken,
+        verdict: bifrost_types::TopologyVerdict,
+        done: oneshot::Sender<Result<crate::TopologyAckOutcome, Error>>,
+    },
+    /// Publish a complete rebaseline End to its cohort, in a writer turn so
+    /// its token is recorded before any acknowledgement can be served
+    /// (`Writer::deliver_rebaseline_end`).
+    DeliverRebaselineEnd {
+        end: super::rebaseline::EndRequest,
+        done: oneshot::Sender<Result<super::rebaseline::EndDelivery, Error>>,
+    },
+    /// Re-evaluate the account demand and every End awaiting durability:
+    /// level-triggered, sent whenever a continuation certificate lands and on
+    /// the rebaseline worker's ticks (`Writer::reevaluate_rebaseline`).
+    ReevaluateRebaseline {
+        done: oneshot::Sender<Result<(), Error>>,
+    },
     /// Read the authoritative ledger, including debt retained after a failed write.
     GetLedger {
         done: oneshot::Sender<Result<crate::cursor::DebtLedger, Error>>,
@@ -568,6 +611,23 @@ impl std::fmt::Debug for WriterRequest {
                 .field("attempt", attempt)
                 .field("scope", scope)
                 .finish(),
+            Self::EnsureRebaselineDemand { scope, .. } => f
+                .debug_struct("EnsureRebaselineDemand")
+                .field("scope", scope)
+                .finish(),
+            Self::PrepareSelectionResets { scopes, .. } => f
+                .debug_struct("PrepareSelectionResets")
+                .field("scopes", scopes)
+                .finish(),
+            Self::BeginTopologyTransition { .. } => {
+                f.debug_struct("BeginTopologyTransition").finish()
+            }
+            Self::ActivateTopology { .. } => f.debug_struct("ActivateTopology").finish(),
+            Self::AckTopology { token, verdict, .. } => f
+                .debug_struct("AckTopology")
+                .field("token", token)
+                .field("verdict", verdict)
+                .finish(),
             Self::GetLedger { .. } => f.debug_struct("GetLedger").finish(),
             Self::GetBackfill { scope, .. } => {
                 f.debug_struct("GetBackfill").field("scope", scope).finish()
@@ -632,6 +692,11 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("AcknowledgePublication")
                 .field("publication", publication)
                 .finish(),
+            Self::DeliverRebaselineEnd { end, .. } => f
+                .debug_struct("DeliverRebaselineEnd")
+                .field("scope", &end.scope)
+                .finish(),
+            Self::ReevaluateRebaseline { .. } => f.write_str("ReevaluateRebaseline"),
             Self::RecordDebt { generation, .. } => f
                 .debug_struct("RecordDebt")
                 .field("generation", generation)
@@ -697,12 +762,29 @@ impl WriterRequest {
             WriterRequest::ReattachInsert { done, .. }
             | WriterRequest::PersistEstablished { done, .. }
             | WriterRequest::ResetScope { done, .. }
+            | WriterRequest::EnsureRebaselineDemand { done, .. }
+            | WriterRequest::PrepareSelectionResets { done, .. }
+            | WriterRequest::ActivateTopology { done }
             | WriterRequest::RecordBarrier { done, .. }
             | WriterRequest::ResetAccountForSchemaRecovery { done } => {
                 let _ = done.send(Err(error));
             }
             WriterRequest::ApplyRepair { done, .. } => {
                 let _ = done.send(Err(error));
+            }
+            WriterRequest::AckTopology { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::DeliverRebaselineEnd { done, .. } => {
+                let _ = done.send(Err(error));
+            }
+            WriterRequest::ReevaluateRebaseline { done } => {
+                let _ = done.send(Err(error));
+            }
+            // A writer without its ledger writes no acknowledgement, so
+            // nothing needs ordering against the transition.
+            WriterRequest::BeginTopologyTransition { done, .. } => {
+                let _ = done.send(());
             }
             WriterRequest::DiscardBackfillProgress { done, .. } => {
                 let _ = done.send(Err(error));

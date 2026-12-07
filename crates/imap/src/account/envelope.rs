@@ -33,6 +33,12 @@ pub(crate) enum FolderCursor {
         uidnext: Option<crate::types::Uid>,
         known_uids: UidSet,
     },
+    /// Basic repair keeps a membership baseline and owes one full flag
+    /// invalidation, even if the process restarts before its first live poll.
+    BasicRebase {
+        uidvalidity: crate::types::UidValidity,
+        known_uids: UidSet,
+    },
     /// A baseline minted inside a retained selection of a folder whose UIDs
     /// are not sticky (`retained.rs`). Valid only while that selection lives:
     /// `generation` names it, and a changes poll redeems it there or asks for
@@ -124,6 +130,7 @@ impl FolderCursor {
             Self::QResync { uidvalidity, .. }
             | Self::Condstore { uidvalidity, .. }
             | Self::Basic { uidvalidity, .. }
+            | Self::BasicRebase { uidvalidity, .. }
             | Self::Held { uidvalidity, .. } => *uidvalidity,
         }
     }
@@ -133,6 +140,7 @@ impl FolderCursor {
             Self::QResync { baseline, .. } => baseline.uids(),
             Self::Condstore { known_uids, .. }
             | Self::Basic { known_uids, .. }
+            | Self::BasicRebase { known_uids, .. }
             | Self::Held { known_uids, .. } => known_uids,
         }
     }
@@ -293,6 +301,14 @@ fn encode_folder_cursor(cursor: &FolderCursor) -> Vec<u8> {
             push_u32(&mut out, uidnext.map(crate::types::Uid::get).unwrap_or(0));
             encode_uid_set(&mut out, known_uids);
         }
+        FolderCursor::BasicRebase {
+            uidvalidity,
+            known_uids,
+        } => {
+            out.push(6);
+            push_u32(&mut out, uidvalidity.get());
+            encode_uid_set(&mut out, known_uids);
+        }
         FolderCursor::Held {
             generation,
             uidvalidity,
@@ -439,6 +455,10 @@ fn decode_folder_cursor(bytes: &[u8]) -> Result<FolderCursor, AccountError> {
             known_uids: input.take_uid_set()?,
         }),
         4 => decode_held_cursor(&mut input),
+        6 => Ok(FolderCursor::BasicRebase {
+            uidvalidity: input.take_uidvalidity()?,
+            known_uids: input.take_uid_set()?,
+        }),
         _ => Err(schema_incompatible("unknown IMAP cursor tag")),
     }
 }

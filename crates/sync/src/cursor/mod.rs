@@ -14,6 +14,7 @@ pub mod ack_token;
 pub use ack_token::{AckKey, AckKeyring, decode_ack_token, encode_ack_token};
 pub(crate) mod chain;
 pub(crate) use chain::ChainPosition;
+pub(crate) mod continuation;
 pub mod coverage;
 pub mod envelope;
 mod establishment;
@@ -44,8 +45,8 @@ pub(crate) use ledger::check_region_proof;
 pub use ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
     EntryRevision, ErrorDigest, LedgerEntry, LineageBudget, Observation, OperatorId, ProofStatus,
-    PurgeLane, RepairBinding, RepairCandidate, ReplacementProgress, ReplacementRefusal,
-    UnixSeconds, discharge_fingerprint,
+    PurgeLane, RebaselineDemand, RebaselineReason, RebaselineTarget, RepairBinding,
+    RepairCandidate, ReplacementProgress, ReplacementRefusal, UnixSeconds, discharge_fingerprint,
 };
 pub(crate) use ledger_envelope::decode_ledger_strict;
 pub use ledger_envelope::{
@@ -111,6 +112,9 @@ struct RegistryState {
     /// cursor of its shape is registered, and an establishment raised under an
     /// earlier model can still be outstanding after a reattach.
     reach: ScopeShapes,
+    /// Live continuation certificates (`continuation`). Dropped with the
+    /// scope; a cutover replaces the whole state, so none crosses one.
+    validations: HashMap<CursorScope, continuation::Validations>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +197,8 @@ pub struct CursorRegistry {
     drive_leases: RwLock<HashMap<CursorScope, Arc<AsyncMutex<()>>>>,
     next_incarnation: AtomicU64,
     registry_generation: AtomicU64,
+    /// Woken when a continuation certificate is recorded.
+    continuation: tokio::sync::Notify,
 }
 
 pub struct ScopeDriveGuard {
@@ -426,6 +432,7 @@ impl CursorRegistry {
         let mut state = self.state.write().expect("poisoned");
         state.parked.remove(scope);
         state.retry_not_before.remove(scope);
+        state.validations.remove(scope);
         state.cursors.remove(scope);
         state.incarnations.remove(scope);
         for entry in state.membership_index.values_mut() {
@@ -567,6 +574,21 @@ impl CursorRegistry {
         replacement: &Self,
         admit: impl Fn(&CursorScope, bool) -> bool,
     ) -> Vec<CursorScope> {
+        self.replace_topology_committing(replacement, admit, |_| {})
+    }
+
+    /// [`Self::replace_topology_admitting`], running `commit` after the swap
+    /// and the drive-generation bump, still under the write lock, with the
+    /// refused scopes. A reattach swaps its account handle and publishes the
+    /// cutover's Topology marker there: a drive admitted before the bump
+    /// cannot pair the replacement account with the retired registry, and
+    /// one admitted after it cannot publish ahead of the marker.
+    pub(crate) fn replace_topology_committing(
+        &self,
+        replacement: &Self,
+        admit: impl Fn(&CursorScope, bool) -> bool,
+        commit: impl FnOnce(&[CursorScope]),
+    ) -> Vec<CursorScope> {
         let mut replacement = replacement.state.read().expect("poisoned").clone();
         let mut current = self.state.write().expect("poisoned");
         let mut refused = Vec::new();
@@ -647,6 +669,8 @@ impl CursorRegistry {
         // Terminal verdicts from either registry describe an older account.
         replacement.parked.clear();
         *current = replacement;
+        commit(&refused);
+        drop(current);
         refused
     }
 
@@ -828,38 +852,45 @@ impl CursorRegistry {
     /// be refused: `publish` answers `None` when it sent nothing, and then the
     /// output cursor is NOT installed. Installing the position of a batch no
     /// consumer was sent would skip its changes.
+    ///
+    /// `gap` answers, for the published result, whether changes reached no
+    /// numbered receiver. A gap drops the scope's continuation certificates in the same registry
+    /// critical section as the install, so no reader sees the old chain still
+    /// certified between the install and the chain restart that follows it
+    /// (`cursor::continuation`).
     pub(crate) fn publish_if_drive_generation_gated<R>(
         &self,
         cursor: Option<RegisteredCursor>,
         scope: &CursorScope,
         generation: DriveGeneration,
         publish: impl FnOnce() -> Option<R>,
+        gap: impl FnOnce(&R) -> bool,
     ) -> Option<Option<R>> {
         let mut guard = self.state.write().expect("poisoned");
         if TopologyGeneration(self.registry_generation.load(Ordering::SeqCst))
             != generation.registry
-        {
-            return None;
-        }
-        if guard
-            .scope_generations
-            .get(scope)
-            .copied()
-            .unwrap_or(ScopeDeleteGeneration(0))
-            != generation.scope
+            || guard
+                .scope_generations
+                .get(scope)
+                .copied()
+                .unwrap_or(ScopeDeleteGeneration(0))
+                != generation.scope
         {
             return None;
         }
         let result = publish();
-        if result.is_some()
-            && let Some(cursor) = cursor
-        {
-            self.put_locked(
-                &mut guard,
-                cursor.cursor,
-                cursor.lane_generation,
-                cursor.chain,
-            );
+        if let Some(published) = &result {
+            if gap(published) {
+                guard.validations.remove(scope);
+            }
+            if let Some(cursor) = cursor {
+                self.put_locked(
+                    &mut guard,
+                    cursor.cursor,
+                    cursor.lane_generation,
+                    cursor.chain,
+                );
+            }
         }
         Some(result)
     }

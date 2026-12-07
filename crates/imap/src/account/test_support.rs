@@ -834,6 +834,7 @@ pub(crate) fn scripted_account_parts_from(
         dav_scopes: Default::default(),
         submission: None,
         discovery_skips: Vec::new(),
+        topology_probe_skips: Vec::new(),
     }
 }
 

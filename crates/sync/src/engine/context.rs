@@ -13,6 +13,9 @@ pub(crate) type SlotContext = Arc<AccountSlot>;
 /// backfill, mutation) at their next iteration without re-spawning.
 /// Workers load with `current.load_full()`.
 pub(crate) struct AccountSlot {
+    /// This slot, for work a borrowed slot context must spawn as a tracked
+    /// worker (a reattach's deferred walks). Weak, so it pins nothing.
+    pub self_ref: std::sync::Weak<AccountSlot>,
     pub account_id: AccountId,
     /// The account's single durable writer, taken by detach.
     ///
@@ -43,7 +46,9 @@ pub(crate) struct AccountSlot {
     pub current: Arc<ArcSwap<crate::types::Incarnation>>,
     /// Orders view updates with each other and with the synchronous cutover.
     /// Epochs let a fresh assertion of a recreated scope wake its new poll.
-    pub viewed_scopes: std::sync::Mutex<HashMap<CursorScope, crate::cursor::LifecycleEpoch>>,
+    /// The topology the view is asserted against lives under the same lock,
+    /// so a view decided against a replaced topology is refused.
+    pub viewed_scopes: std::sync::Mutex<crate::consumer::ViewState>,
     /// The cutover seal. Detach sets it (in `DetachingAccount::begin`) and a
     /// reattach swaps `current` only while holding it unset, so every swap
     /// either lands before detach seals the slot - detach then loads and
@@ -166,6 +171,8 @@ pub(crate) enum WorkerRole {
     BandwidthFeed,
     /// Retries the teardown of orphaned push subscriptions on a timer.
     OrphanTeardownRetrier,
+    /// Runs rebaseline repair attempts and re-evaluates the account demand.
+    Rebaseline,
 }
 
 impl AccountSlot {

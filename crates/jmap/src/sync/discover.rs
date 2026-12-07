@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bifrost_types::{
-    AccountStream, Batch, CursorScope, MembershipScope, PageBoundary, ScopeLifecycle,
-    ScopeLifecycleEvent, SyncEvent,
+    AccountStream, Batch, CursorScope, MembershipScope, NamespaceDisposition, NamespaceFamily,
+    NamespaceId, PageBoundary, RebaselineNamespace, ScopeLifecycle, ScopeLifecycleEvent, SyncEvent,
+    TopologyDiscovery,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,58 @@ pub(crate) fn cursor_scopes(scopes: Vec<CursorScope>) -> AccountStream<SyncEvent
                 checkpoint: None,
             });
         }
+        yield SyncEvent::Done(None);
+    })
+}
+
+pub(crate) fn topology(
+    registry: &super::registry::Registry,
+) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+    // All roles use one family so a native account keeps its namespace when
+    // promoted or demoted. The frozen session lists even accounts with no
+    // live scope, and open-time skips preserve inaccessible shared mail.
+    let family = NamespaceFamily("jmap-account".into());
+    let namespace = |id: &str| NamespaceId {
+        family: family.clone(),
+        key: id.to_owned(),
+    };
+    let complete = |slot: &super::registry::Slot| {
+        TopologyDiscovery::Namespace(RebaselineNamespace {
+            namespace: namespace(slot.id_str()),
+            discovered: slot.scopes.iter().map(|(scope, _)| scope.clone()).collect(),
+            disposition: NamespaceDisposition::Complete,
+        })
+    };
+    let mut items = vec![complete(&registry.primary)];
+    items.extend(registry.shared().map(|(_, slot)| complete(slot)));
+    for id in &registry.topology_accounts {
+        if id == registry.primary.id() || registry.shared_slot(id.as_str()).is_some() {
+            continue;
+        }
+        let disposition = registry
+            .topology_skips
+            .get(id.as_str())
+            .map_or(NamespaceDisposition::Complete, |skip| {
+                NamespaceDisposition::Incomplete(vec![skip.clone()])
+            });
+        items.push(TopologyDiscovery::Namespace(RebaselineNamespace {
+            namespace: namespace(id.as_str()),
+            discovered: Vec::new(),
+            disposition,
+        }));
+    }
+    items.push(TopologyDiscovery::Families {
+        authoritative: vec![family],
+        complete: true,
+    });
+    Box::pin(async_stream::stream! {
+        yield SyncEvent::Batch(Batch {
+            items,
+            page_boundary: PageBoundary::Final,
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: None,
+        });
         yield SyncEvent::Done(None);
     })
 }

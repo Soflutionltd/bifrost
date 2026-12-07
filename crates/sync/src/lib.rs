@@ -49,16 +49,17 @@ pub use engine::{SyncEngine, SyncEngineBuilder};
 // Consumer controls and injected push ingress belong to the engine.
 pub use bifrost_types::Priority;
 pub use consumer::{
-    AccountControl, Control, DurableCheckpointSet, InvalidationSink, PauseReason, SinkPush,
-    WatchEvent,
+    AccountControl, AccountTopology, Control, DurableCheckpointSet, InvalidationSink, PauseReason,
+    SinkPush, TopologyRevision, WatchEvent,
 };
 
 // Engine-side error and the shared warning vocabulary. Terminal
 // account errors are surfaced through `bifrost_types::Fatal` (the
 // engine boundary newtype) via `RecoveryPlan::Terminal`.
+pub use delivery::TopologyToken;
 pub use error::{
     AckOutcome, AckRejection, AckTokenFault, AdmissionFailure, CompletionRefusal, Error,
-    EstablishFailure, LedgerFault, PushAskStall, Warning,
+    EstablishFailure, LedgerFault, PushAskStall, TopologyAckOutcome, Warning,
 };
 
 // Throttle bucket so consumers / instrumentation can observe engine
@@ -72,10 +73,10 @@ pub use cursor::{
     DebtLedger, DischargeEvidence, DynCheckpointStore, ENGINE_VERSION, EntryPolicy,
     InMemoryCheckpointStore, LEDGER_ENVELOPE_VERSION, LaneGeneration, LaneRead, LedgerEntry,
     LineageBegin, LineageBudget, LineageId, MIN_MIGRATABLE, MIN_MIGRATABLE_LEDGER, Observation,
-    OperatorId, PendingCoverage, ProofStatus, PublicationReceipt, PurgeLane, RepairBinding,
-    RepairCandidate, RetireExpect, RetirementOp, RowTag, ScopeGenerations, ScopeLineage,
-    UnixSeconds, decode_ack_token, decode_envelope, decode_ledger, encode_ack_token,
-    encode_envelope, encode_ledger,
+    OperatorId, PendingCoverage, ProofStatus, PublicationReceipt, PurgeLane, RebaselineDemand,
+    RebaselineReason, RebaselineTarget, RepairBinding, RepairCandidate, RetireExpect, RetirementOp,
+    RowTag, ScopeGenerations, ScopeLineage, UnixSeconds, decode_ack_token, decode_envelope,
+    decode_ledger, encode_ack_token, encode_envelope, encode_ledger,
 };
 
 // Inventory coverage repair.

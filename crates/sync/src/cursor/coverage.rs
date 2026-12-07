@@ -102,6 +102,21 @@ pub struct PublicationReceipt {
     /// another receipt. `None` for every other publication, and for a token
     /// decoded from a codec version older than 7.
     pub(crate) chain: Option<crate::cursor::ChainPosition>,
+    /// For a complete rebaseline End (`Change::Rebaseline(Rebaseline::End)`):
+    /// the scope demand and repair attempt its acknowledgement may settle.
+    /// The writer settles only against the issuance it recorded for this
+    /// exact token, so a receipt replayed after a restart settles nothing.
+    /// `None` for every other publication, and for a token decoded from a
+    /// codec version older than 8.
+    pub(crate) settlement: Option<EndSettlement>,
+}
+
+/// What a complete rebaseline End's acknowledgement names: the demand and the
+/// attempt, as canonical UUID bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EndSettlement {
+    pub(crate) demand: [u8; 16],
+    pub(crate) attempt: [u8; 16],
 }
 
 /// Which lineage a publication claims, checked under the coverage lock in the
@@ -143,8 +158,35 @@ impl WalkGeneration {
 }
 
 /// Exclusive publication bound, issued only under the coverage ledger lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ScopeFence(u64);
+///
+/// The second field is the scope's observation epoch at the moment the fence
+/// was READ (`PendingCoverage::scope_fence`, `backfill_walk_start`): the
+/// stamp a non-live walk carries so its publication cut can tell whether a
+/// rebaseline splice landed since it observed (`ObservationGate`). It takes
+/// no part in equality, ordering or hashing: two reads of one bound are the
+/// same fence whatever the epoch, so every reset comparison is unchanged.
+#[derive(Debug, Clone, Copy)]
+pub struct ScopeFence(u64, u64);
+
+impl PartialEq for ScopeFence {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for ScopeFence {}
+
+impl PartialOrd for ScopeFence {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScopeFence {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
 
 impl ScopeFence {
     fn excludes(self, publication: &AckToken) -> bool {
@@ -152,17 +194,36 @@ impl ScopeFence {
     }
 
     fn after_number(publication: PublicationNumber) -> Self {
-        Self(publication.0.saturating_add(1))
+        Self(publication.0.saturating_add(1), 0)
     }
 
     fn is_raised(self) -> bool {
         self.0 != 0
     }
 
+    fn observed(self, epoch: u64) -> Self {
+        Self(self.0, epoch)
+    }
+
     #[cfg(test)]
     pub(crate) const fn for_test(value: u64) -> Self {
-        Self(value)
+        Self(value, 0)
     }
+}
+
+/// One scope's observation gate (ruling 13 of the consumer rebaseline
+/// design; `reference/sync.md`, "Rebaseline sweeps"). While a rebaseline
+/// attempt is open the gate is closed to every non-live observer of the
+/// scope (partition backfill, repair hints), and its epoch moves at the
+/// attempt's Begin and again at its splice or abandonment, so an observation
+/// stamped before either is refused at its publication cut: the consumer's
+/// projection at a complete End must equal the provider's rebased baseline,
+/// and a page observed before the sweep and applied after it would make it
+/// differ with nothing left to report the difference.
+#[derive(Debug, Clone, Copy, Default)]
+struct ObservationGate {
+    epoch: u64,
+    closed: Option<[u8; 16]>,
 }
 
 /// Snapshot of a scope's undelivered-page count, issued by its coverage ledger.
@@ -841,9 +902,32 @@ struct Fences {
     /// the fences because it is one: a reset or lineage begin that raises a
     /// scope's fence clears the scope's state, and an account fence clears all.
     establishments: super::establishment::Establishments,
+    /// Rebaseline observation gates (`ObservationGate`). A reset of the scope
+    /// (or of the account) reopens its gate under a fresh epoch: the reset
+    /// itself revokes every producer and voids the attempt.
+    observations: HashMap<CursorScope, ObservationGate>,
 }
 
 impl Fences {
+    fn observation(&self, scope: &CursorScope) -> ObservationGate {
+        self.observations.get(scope).copied().unwrap_or_default()
+    }
+
+    /// Whether a non-live observation stamped `expected` may publish into
+    /// `scope`: the gate is open and no Begin, splice or abandonment moved
+    /// its epoch since the stamp.
+    fn admits_observation(&self, scope: &CursorScope, expected: ScopeFence) -> bool {
+        let gate = self.observation(scope);
+        gate.closed.is_none() && gate.epoch == expected.1
+    }
+
+    fn reset_observation(&mut self, scope: &CursorScope) {
+        if let Some(gate) = self.observations.get_mut(scope) {
+            gate.closed = None;
+            gate.epoch += 1;
+        }
+    }
+
     fn scope_fence(&self, scope: &CursorScope) -> ScopeFence {
         self.fenced
             .get(scope)
@@ -856,11 +940,16 @@ impl Fences {
         let entry = self.fenced.entry(scope.clone()).or_insert(watermark);
         *entry = (*entry).max(watermark);
         self.establishments.clear(scope);
+        self.reset_observation(scope);
     }
 
     fn raise_account(&mut self, watermark: ScopeFence) {
         self.fenced_account = watermark;
         self.establishments.clear_all();
+        let scopes: Vec<CursorScope> = self.observations.keys().cloned().collect();
+        for scope in &scopes {
+            self.reset_observation(scope);
+        }
     }
 
     fn excludes_backfill_generation(&self, scope: &CursorScope, id: &AckToken) -> bool {
@@ -889,6 +978,7 @@ impl Default for Fences {
             fenced_change: HashMap::new(),
             fenced_backfill_generations: HashMap::new(),
             establishments: super::establishment::Establishments::default(),
+            observations: HashMap::new(),
         }
     }
 }
@@ -961,7 +1051,7 @@ impl PublicationMint {
     fn burn_fence(&mut self) -> ScopeFence {
         // Cannot overflow: `allocate_segment` reserves the final segment, so no
         // issued id is `u64::MAX`.
-        ScopeFence(self.issue().0 + 1)
+        ScopeFence(self.issue().0 + 1, 0)
     }
 }
 
@@ -1189,6 +1279,16 @@ impl PendingCoverage {
     // even after departure so a second gate cannot reuse numbers in this ledger.
     // This lock never reaches back into delivery; lock order stays delivery first.
     #[must_use]
+    /// The delivery gate this ledger is bound to, while it is alive. The
+    /// writer reaches the gate's topology issuance through it.
+    pub(crate) fn bound_delivery(&self) -> Option<std::sync::Arc<crate::delivery::ChangeDelivery>> {
+        self.delivery_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
     pub(crate) fn bind_delivery(
         &self,
         delivery: &std::sync::Arc<crate::delivery::ChangeDelivery>,
@@ -1309,6 +1409,16 @@ impl PendingCoverage {
     /// what keeps the two halves of a checkpoint publication - the claim and
     /// the boundary registration - from ever existing separately.
     pub(crate) fn publish(&self, claim: CoverageClaim) -> AckToken {
+        self.publish_settling(claim, None)
+    }
+
+    /// [`Self::publish`] for a complete rebaseline End, whose receipt names
+    /// the demand and attempt its acknowledgement may settle.
+    pub(crate) fn publish_settling(
+        &self,
+        claim: CoverageClaim,
+        settlement: Option<EndSettlement>,
+    ) -> AckToken {
         let receipt = PublicationReceipt {
             account: self.account.clone(),
             replay: None,
@@ -1318,6 +1428,7 @@ impl PendingCoverage {
             lineage: None,
             issuer: Some(self.issuer),
             chain: None,
+            settlement,
         };
         let mut ledger = self.guard();
         let id = self.mint(&mut ledger, receipt);
@@ -1396,6 +1507,34 @@ impl PendingCoverage {
             lineage,
             terminal,
             chain,
+            None,
+        )
+    }
+
+    /// Register a rebaseline End's splice: a change-lane publication of the
+    /// rebased cursor at `chain`, whose receipt also names the demand and
+    /// attempt its acknowledgement settles (ruling 13 of the consumer
+    /// rebaseline design). Admitted like a live publication.
+    pub(crate) fn register_end_splice(
+        &self,
+        checkpoint: Checkpoint,
+        claim: CoverageClaim,
+        expected_fence: crate::cursor::ScopeFence,
+        lineage: &LineageClaim,
+        chain: crate::cursor::ChainPosition,
+        settlement: EndSettlement,
+    ) -> Result<AckToken, CoverageClaim> {
+        let stream = PublicationStream::of(&checkpoint);
+        self.register_stream_in(
+            checkpoint,
+            claim,
+            None,
+            Some(expected_fence),
+            stream,
+            lineage,
+            false,
+            Some(chain),
+            Some(settlement),
         )
     }
 
@@ -1410,6 +1549,7 @@ impl PendingCoverage {
         lineage: &LineageClaim,
         terminal: bool,
         chain: Option<crate::cursor::ChainPosition>,
+        settlement: Option<EndSettlement>,
     ) -> Result<AckToken, CoverageClaim> {
         let mut ledger = self.guard();
         // The fence comparison is the first step under the SAME guard as the
@@ -1422,6 +1562,14 @@ impl PendingCoverage {
                 return Err(claim);
             };
             if ledger.fences.scope_fence(scope) != expected {
+                return Err(claim);
+            }
+            // A backfill page is a non-live observation: refused while a
+            // rebaseline attempt holds the scope, or when one began or ended
+            // since the walk read its fence.
+            if matches!(stream, PublicationStream::Backfill(..))
+                && !ledger.fences.admits_observation(scope, expected)
+            {
                 return Err(claim);
             }
         }
@@ -1456,6 +1604,7 @@ impl PendingCoverage {
             lineage: admitted,
             issuer: Some(self.issuer),
             chain: chain.filter(|_| matches!(stream, PublicationStream::Change(_))),
+            settlement: settlement.filter(|_| matches!(stream, PublicationStream::Change(_))),
         };
         let mut id = self.mint(&mut ledger, receipt);
         let mut claim = claim;
@@ -1807,7 +1956,7 @@ impl PendingCoverage {
     /// Attach-time fence before any reset has revoked a producer.
     #[must_use]
     pub const fn initial_fence() -> ScopeFence {
-        ScopeFence(0)
+        ScopeFence(0, 0)
     }
 
     /// Baseline before any page has been lost.
@@ -2653,8 +2802,11 @@ impl PendingCoverage {
     pub(crate) fn backfill_walk_start(&self, scope: &CursorScope) -> (ScopeFence, ScopeFence) {
         let ledger = self.guard();
         (
-            ledger.fences.scope_fence(scope),
-            ScopeFence(ledger.mint.next),
+            ledger
+                .fences
+                .scope_fence(scope)
+                .observed(ledger.fences.observation(scope).epoch),
+            ScopeFence(ledger.mint.next, 0),
         )
     }
 
@@ -2662,7 +2814,33 @@ impl PendingCoverage {
     /// discard turn so a retry's own discard does not fence the retry, while
     /// any later discard still does.
     pub(crate) fn backfill_floor(&self) -> ScopeFence {
-        ScopeFence(self.guard().mint.next)
+        ScopeFence(self.guard().mint.next, 0)
+    }
+
+    /// Close `scope`'s observation gate for rebaseline `attempt` and move its
+    /// epoch, in the cut that publishes the attempt's Begin. Refused (false)
+    /// when another attempt holds it.
+    pub(crate) fn close_observation(&self, scope: &CursorScope, attempt: [u8; 16]) -> bool {
+        let mut ledger = self.guard();
+        let gate = ledger.fences.observations.entry(scope.clone()).or_default();
+        if gate.closed.is_some_and(|held| held != attempt) {
+            return false;
+        }
+        gate.closed = Some(attempt);
+        gate.epoch += 1;
+        true
+    }
+
+    /// Reopen `scope`'s gate under a fresh epoch, if `attempt` still holds it:
+    /// the splice of its complete End, or its abandonment.
+    pub(crate) fn reopen_observation(&self, scope: &CursorScope, attempt: [u8; 16]) {
+        let mut ledger = self.guard();
+        if let Some(gate) = ledger.fences.observations.get_mut(scope)
+            && gate.closed == Some(attempt)
+        {
+            gate.closed = None;
+            gate.epoch += 1;
+        }
     }
 
     /// Snapshot of one scope's undelivered counter. A walk compares two
@@ -2734,7 +2912,11 @@ impl PendingCoverage {
     /// account resets all move it when they revoke the producer's ownership.
     #[must_use]
     pub fn scope_fence(&self, scope: &CursorScope) -> ScopeFence {
-        self.guard().fences.scope_fence(scope)
+        let ledger = self.guard();
+        ledger
+            .fences
+            .scope_fence(scope)
+            .observed(ledger.fences.observation(scope).epoch)
     }
 
     /// Run a synchronous send while the expected producer fence still holds.
@@ -2748,10 +2930,16 @@ impl PendingCoverage {
         expected: ScopeFence,
         publication: Option<&AckToken>,
         lineage: &LineageClaim,
+        observed: bool,
         send: impl FnOnce() -> T,
     ) -> Option<T> {
         let ledger = self.guard();
         if ledger.fences.scope_fence(scope) != expected {
+            return None;
+        }
+        // A non-live observation (a backfill page or marker, a repair hint)
+        // is also refused across a rebaseline attempt (`ObservationGate`).
+        if observed && !ledger.fences.admits_observation(scope, expected) {
             return None;
         }
         // A checkpoint-free announcing page has no registration to have been
@@ -3542,6 +3730,7 @@ mod tests {
                 fence,
                 Some(&id),
                 &super::LineageClaim::Unchecked,
+                false,
                 || sent.set(true)
             ),
             None
@@ -3572,6 +3761,49 @@ mod tests {
 
     fn scope() -> CursorScope {
         CursorScope::Type(ObjectType::Email)
+    }
+
+    /// The rebaseline observation gate: a non-live observation stamped
+    /// before a Begin, or while the attempt held the gate, is refused even
+    /// after the gate reopens; one stamped after the reopen passes; a live
+    /// send is never gated; a reset reopens a gate an attempt still holds.
+    #[test]
+    fn an_observation_across_a_rebaseline_attempt_is_refused() {
+        let pending = PendingCoverage::new();
+        let scope = scope();
+        let observed = |stamp: super::ScopeFence, observed: bool| {
+            pending
+                .with_scope_fence(
+                    &scope,
+                    stamp,
+                    None,
+                    &super::LineageClaim::Unchecked,
+                    observed,
+                    || (),
+                )
+                .is_some()
+        };
+        let before = pending.scope_fence(&scope);
+        assert!(observed(before, true));
+        assert!(pending.close_observation(&scope, [1; 16]));
+        assert!(
+            !pending.close_observation(&scope, [2; 16]),
+            "one attempt at a time"
+        );
+        let during = pending.scope_fence(&scope);
+        assert!(!observed(before, true), "stamped before Begin");
+        assert!(!observed(during, true), "the gate is closed");
+        assert!(observed(before, false), "a live send is not gated");
+        pending.reopen_observation(&scope, [1; 16]);
+        assert!(!observed(before, true));
+        assert!(!observed(during, true), "stamped while closed");
+        assert!(observed(pending.scope_fence(&scope), true));
+        assert!(pending.close_observation(&scope, [3; 16]));
+        pending.raise_scope_fence(&scope);
+        assert!(
+            observed(pending.scope_fence(&scope), true),
+            "a reset reopens the gate under a fresh epoch"
+        );
     }
 
     #[test]
@@ -3615,6 +3847,7 @@ mod tests {
             PublicationStream::UnkeyedCheckpoint,
             &super::LineageClaim::Unchecked,
             false,
+            None,
             None,
         );
         let claim = result.expect_err("an unkeyed stream cannot pass a scope fence");

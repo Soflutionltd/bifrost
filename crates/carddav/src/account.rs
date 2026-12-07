@@ -9,10 +9,10 @@ use bifrost_dav_core::collection_account::{
 use bifrost_dav_core::worse_recovery;
 #[cfg(test)]
 use bifrost_dav_core::{slice_after_watermark, sorted_candidate_hrefs};
-#[cfg(test)]
-use bifrost_types::ObjectType;
 type Kernel = DavCollectionAccount<CardDavDialect>;
 use bifrost_dav_core::same_dav_url;
+#[cfg(test)]
+use bifrost_types::ObjectType;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -30,9 +30,10 @@ use bifrost_types::{
     IdentityId, IdentityPatch, Importance, InternalCause, InternalErrorKind, InventoryEvent,
     InventoryPartition, InventoryPartitioning, ItemOutcome, MembershipScope, Message,
     MutationSuccess, MutationTarget, ObjectId, Page, PrimaryCause, Priority, Protocol,
-    ProtocolKind, QuotaInfo, RsvpStatus, SearchRequest, SendReceipt, SendRequest, ServerFilter,
-    ServerFilterCreate, ServerFilterId, ServerFilterPatch, SkippedScope, SubscriptionHandle,
-    SyncEvent, SyncStrategy, ThreadHydration, ThreadId, VacationConfig,
+    ProtocolKind, QuotaInfo, RebaselineDomain, RsvpStatus, SearchRequest, SendReceipt, SendRequest,
+    ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch, SkippedScope,
+    SubscriptionHandle, SyncEvent, SyncStrategy, ThreadHydration, ThreadId, TopologyDiscovery,
+    VacationConfig,
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};
@@ -65,6 +66,7 @@ const CONTACT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 #[derive(Debug)]
 pub(crate) struct CardDavAccount {
     lifecycle: IdleLifecycle,
+    pub(crate) discovery_skips: Vec<SkippedScope>,
     client: Arc<CardDavClient>,
     capabilities: AccountCapabilities,
     addressbook_home: String,
@@ -101,6 +103,7 @@ impl CardDavAccount {
     ) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips: Vec::new(),
             client,
             capabilities: carddav_capabilities(),
             directory_gateways: Vec::new(),
@@ -120,6 +123,7 @@ impl CardDavAccount {
     pub(crate) fn for_tests_without_collections(client: Arc<CardDavClient>, home: &str) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips: Vec::new(),
             client,
             capabilities: carddav_capabilities(),
             directory_gateways: Vec::new(),
@@ -153,15 +157,29 @@ impl CardDavAccount {
         client.admit_discovered_urls(
             std::iter::once(addressbook_home.clone()).chain(discovery.gateways.iter().cloned()),
         );
-        let mut collections = if client.is_trusted_url(&addressbook_home)
+        let (mut collections, mut discovery_skips) = if client.is_trusted_url(&addressbook_home)
             && client.is_directory_url(&addressbook_home)
         {
             // An advertised directory cannot be enumerated as a personal home.
             // Keep origin refusal intact for an unadmitted/downgraded home.
-            Vec::new()
+            let refusal = client
+                .refuse_directory_access(&addressbook_home, AccountOperation::DiscoverCursorScopes)
+                .err();
+            (
+                Vec::new(),
+                Kernel::skipped_scope(&addressbook_home, refusal),
+            )
         } else {
-            client.list_addressbooks(&addressbook_home).await?
+            let discovery = client
+                .discover_addressbooks(&addressbook_home, AccountOperation::DiscoverCursorScopes)
+                .await?;
+            (
+                discovery.collections,
+                Kernel::discovery_skips(&addressbook_home, discovery.failed),
+            )
         };
+        let additional_homes = discovery.additional_homes;
+        discovery_skips.extend(Kernel::unlisted_homes(&addressbook_home, additional_homes));
         let mut gateways = discovery.gateways;
         gateways.extend(
             collections
@@ -178,12 +196,15 @@ impl CardDavAccount {
         crate::client::dedup_directory_urls(&mut gateways);
         client.initialize_directories(excluded_directories, gateways.clone());
         collections.retain(|c| !c.is_directory && !client.is_directory_url(&c.href));
-        let default_addressbook_url = default_collection_url(&collections);
-        let addressbook_urls = discovered_collection_urls(&collections);
+        let mut addressbook_urls = discovered_collection_urls(&collections);
+        Kernel::require_absolute_scopes(&mut addressbook_urls, &mut discovery_skips);
+        let default_addressbook_url =
+            Kernel::default_collection(addressbook_urls.iter().map(String::as_str));
         let mut capabilities = carddav_capabilities();
         capabilities.pim_methods.directory_search = !gateways.is_empty();
         Ok(Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips,
             client: Arc::new(client),
             capabilities,
             addressbook_home,
@@ -466,6 +487,16 @@ impl Account for CardDavAccount {
         )
     }
 
+    fn discover_topology(&self) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+        Kernel::discover_topology(
+            self.addressbook_urls
+                .iter()
+                .filter(|url| !self.client.is_directory_url(url))
+                .cloned(),
+            self.discovery_skips.clone(),
+        )
+    }
+
     fn scope_lifecycle_stream(&self) -> AccountStream<bifrost_types::ScopeLifecycleEvent> {
         self.lifecycle.stream()
     }
@@ -526,6 +557,27 @@ impl Account for CardDavAccount {
                 self.protocol(),
             ),
         }
+    }
+
+    fn rebaseline_domain(&self, cursor: &ChangeCursor) -> Result<RebaselineDomain, AccountError> {
+        Kernel::rebaseline_domain(cursor)
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        let (client, tally) = self.client.metered();
+        Kernel::rebaseline(cursor.clone(), tally, move |collection| async move {
+            let mut snapshot = Self::contact_snapshot(
+                &client,
+                CtagSource::Collection,
+                &collection,
+                AccountOperation::SyncInventory,
+            )
+            .await?;
+            // A tag sampled before the listing can describe different
+            // membership. Force the first continuation to observe hrefs.
+            snapshot.token = None;
+            Ok(snapshot)
+        })
     }
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
@@ -1236,6 +1288,7 @@ fn discovered_collection_urls(collections: &[AddressBookCollection]) -> Vec<Stri
 /// Deliberately has no access to the addressbook home, so the fallback this
 /// replaced cannot be reintroduced here without also changing the signature.
 /// The shared kernel deliberately has no home URL to substitute.
+#[cfg(test)]
 fn default_collection_url(collections: &[AddressBookCollection]) -> Option<String> {
     Kernel::default_collection(
         collections
@@ -1375,17 +1428,18 @@ fn contains(value: &str, needle: &str) -> bool {
 async fn changes_from_cursor(
     client: &CardDavClient,
     previous: &ContactSnapshot,
-) -> Result<(ContactSnapshot, Vec<Change>), AccountError> {
+) -> Result<(ContactSnapshot, Vec<Change>, bool), AccountError> {
     let token = client
         .collection_ctag(&previous.collection_url, AccountOperation::SyncChanges)
         .await?;
+    client.refuse_directory_access(&previous.collection_url, AccountOperation::SyncChanges)?;
     if previous
         .token
         .as_deref()
         .zip(token.as_deref())
         .is_some_and(|(old, new)| old == new)
     {
-        return Ok((previous.clone(), Vec::new()));
+        return Ok((previous.clone(), Vec::new(), true));
     }
     let mut current = CardDavAccount::contact_snapshot(
         client,
@@ -1394,9 +1448,9 @@ async fn changes_from_cursor(
         AccountOperation::SyncChanges,
     )
     .await?;
-    current.preserve_unobserved(previous);
+    let complete = current.preserve_unobserved(previous);
     let changes = current.changes_from(previous);
-    Ok((current, changes))
+    Ok((current, changes, complete))
 }
 
 #[cfg(test)]
@@ -1475,6 +1529,107 @@ mod tests {
 <D:getetag>\"{name}\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status>\
 </D:propstat></D:response>"
         )
+    }
+
+    #[tokio::test]
+    async fn rebaseline_reports_deletion_of_a_new_sighting() {
+        use bifrost_types::{
+            Checkpoint, CoverageDomain, CoverageOutcome, PageCheckpoint, PartitionEnd,
+        };
+
+        let book = "https://dav.example.test/books/";
+        let a = "https://dav.example.test/books/a.vcf";
+        let b = "https://dav.example.test/books/b.vcf";
+        let tag = book_multistatus(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">
+              <D:response><D:href>/books/</D:href><D:propstat><D:prop>
+                <CS:getctag>same-as-before-add</CS:getctag>
+              </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            </D:multistatus>"#
+                .to_owned(),
+        );
+        let listing = |members: &[String]| {
+            book_multistatus(format!(
+                "<D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                members.concat()
+            ))
+        };
+        let script = dav_script([
+            tag.clone(),
+            listing(&[listed_vcard("a"), listed_vcard("b")]),
+            tag,
+            listing(&[listed_vcard("a")]),
+        ]);
+        let client = Arc::new(CardDavClient::with_account_net(
+            "https://dav.example.test",
+            scripted_dav_net(&script),
+        ));
+        let account = CardDavAccount::for_tests_with_collections(
+            client,
+            "https://dav.example.test/other/",
+            vec![],
+        );
+        let scope = CursorScope::Type(ObjectType::Contact);
+        let cursor = Kernel::cursor_from_snapshot(
+            scope.clone(),
+            &ContactSnapshot {
+                collection_url: book.to_owned(),
+                token: None,
+                entries: vec![SnapshotEntry {
+                    uri: a.to_owned(),
+                    etag: Some("a".into()),
+                }],
+                failed_hrefs: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            account
+                .rebaseline_domain(&cursor)
+                .expect("installed domain"),
+            RebaselineDomain::Folder {
+                folder: bifrost_types::FolderId(book.to_owned()),
+                ty: ObjectType::Contact,
+            }
+        );
+        let repair = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = repair.as_slice() else {
+            panic!("expected repair page and completion: {repair:?}");
+        };
+        assert!(matches!(page.checkpoint, PageCheckpoint::None));
+        assert!(matches!(done.coverage.outcome, CoverageOutcome::Complete));
+        assert_eq!(done.coverage.domain, CoverageDomain::full(scope));
+        assert_eq!(done.end, PartitionEnd::Exhausted);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.id.0.as_str())
+                .collect::<Vec<_>>(),
+            [a, b]
+        );
+        let PageCheckpoint::Advance(Checkpoint::Change(rebased)) = &done.checkpoint else {
+            panic!("complete repair must hand back a change cursor");
+        };
+        let live = account
+            .changes_stream(rebased.clone())
+            .collect::<Vec<_>>()
+            .await;
+        let SyncEvent::Batch(page) = &live[0] else {
+            panic!("expected a live page: {live:?}");
+        };
+        assert!(
+            matches!(
+                page.items.as_slice(),
+                [Change::ObjectChange(change)]
+                    if change.id.0 == b && change.kind == ObjectChangeKind::Destroyed
+            ),
+            "{live:?}"
+        );
+        assert!(
+            transcripts(&script)
+                .iter()
+                .all(|request| request.url == book)
+        );
     }
 
     #[tokio::test]
@@ -1605,6 +1760,9 @@ mod tests {
               <D:response><D:href>/books/</D:href><D:propstat><D:prop>
                 <CS:getctag>42</CS:getctag>
               </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+              <D:response><D:href>/another-book/</D:href><D:propstat><D:prop>
+                <CS:getctag>unrelated</CS:getctag>
+              </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
             </D:multistatus>"#
                 .to_string(),
         );
@@ -1638,6 +1796,14 @@ mod tests {
             panic!("expected changes batch: {events:?}");
         };
         assert_eq!(batch.bytes_in, expected_bytes);
+        assert!(batch.items.is_empty());
+        assert!(matches!(
+            events.last(),
+            Some(SyncEvent::CaughtUp {
+                checkpoint: Some(bifrost_types::Checkpoint::Change(_)),
+                ..
+            })
+        ));
     }
 
     fn hydrated_vcard(name: &str) -> String {

@@ -1,4 +1,5 @@
 use bifrost_dav_core::MultistatusError;
+use bifrost_dav_core::collection::CollectionDiscovery;
 use bifrost_dav_core::{
     APPLE_CALENDAR_NAMESPACE, CALDAV_NAMESPACE, DAV_NAMESPACE, MultiStatusSink, PropSet,
     ResponseParts, XmlName, commit_if_present, normalize_etag, parse_multistatus, same_dav_url,
@@ -87,6 +88,7 @@ pub(crate) struct CalDavSyncReport {
     /// progress. The remaining changes arrive only if the client issues
     /// another sync REPORT with the returned token.
     pub(crate) truncated: bool,
+    pub(crate) incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +168,9 @@ impl CalDavSyncReport {
         self.entries.retain(|entry| {
             if same_dav_url(&entry.uri, collection_url) || same_dav_url(&entry.uri, request_url) {
                 truncated |= entry.status == Some(507);
+                self.incomplete |= entry
+                    .status
+                    .is_some_and(|status| !(200..300).contains(&status) && status != 507);
                 false
             } else {
                 true
@@ -181,6 +186,7 @@ impl CalDavSyncReport {
 /// REFUSED says nothing about the collection.
 #[derive(Default)]
 struct CalendarCollectionProps {
+    resource_type_seen: bool,
     is_calendar: bool,
     privilege_seen: bool,
     write_seen: bool,
@@ -191,6 +197,7 @@ struct CalendarCollectionProps {
 
 impl PropSet for CalendarCollectionProps {
     fn commit_from(&mut self, staged: Self) {
+        self.resource_type_seen |= staged.resource_type_seen;
         self.is_calendar |= staged.is_calendar;
         self.privilege_seen |= staged.privilege_seen;
         self.write_seen |= staged.write_seen;
@@ -241,6 +248,7 @@ fn mark_collection(name: &XmlName, stack: &[XmlName], parts: &mut ResponseParts<
 
 #[derive(Default)]
 struct CalendarCollectionSink {
+    failed: Vec<bifrost_dav_core::FailedResource>,
     collections: Vec<CalendarCollection>,
 }
 
@@ -253,6 +261,13 @@ impl MultiStatusSink for CalendarCollectionSink {
         stack: &[XmlName],
         parts: &mut ResponseParts<Self::Props>,
     ) {
+        if name.is(DAV_NAMESPACE, "resourcetype")
+            && stack
+                .last()
+                .is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
+        {
+            parts.marker_mut().resource_type_seen = true;
+        }
         if name.is(CALDAV_NAMESPACE, "calendar")
             && stack
                 .iter()
@@ -296,6 +311,12 @@ impl MultiStatusSink for CalendarCollectionSink {
 
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>) {
         let props = parts.props();
+        if let Some(failure) = parts.discovery_failure(props.resource_type_seen) {
+            self.failed.push(failure);
+        }
+        if parts.response_refused() {
+            return;
+        }
         if !props.is_calendar {
             return;
         }
@@ -312,12 +333,22 @@ impl MultiStatusSink for CalendarCollectionSink {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_calendar_collections(
     xml: &str,
 ) -> Result<Vec<CalendarCollection>, MultistatusError> {
+    Ok(parse_calendar_discovery(xml)?.collections)
+}
+
+pub(crate) fn parse_calendar_discovery(
+    xml: &str,
+) -> Result<CollectionDiscovery<CalendarCollection>, MultistatusError> {
     let mut sink = CalendarCollectionSink::default();
     parse_multistatus(xml, &mut sink)?;
-    Ok(sink.collections)
+    Ok(CollectionDiscovery {
+        collections: sink.collections,
+        failed: sink.failed,
+    })
 }
 
 #[derive(Default)]
@@ -373,7 +404,7 @@ impl MultiStatusSink for EventListingSink {
                 uri: href.to_string(),
                 etag: parts.props().etag.clone(),
             });
-        } else if let Some(failure) = parts.failed_member() {
+        } else if let Some(failure) = parts.listing_failure() {
             self.listing.failed.push(failure);
         }
     }
@@ -464,6 +495,7 @@ pub(crate) fn parse_multiget_report(xml: &str) -> Result<CalDavMultigetReport, M
 
 #[derive(Default)]
 struct SyncReportSink {
+    incomplete: bool,
     sync_token: Option<String>,
     entries: Vec<CalDavSyncEntry>,
 }
@@ -503,8 +535,13 @@ impl MultiStatusSink for SyncReportSink {
     /// deletions, which carry a response-level 404 and no propstat at all.
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>) {
         let Some(href) = parts.href() else {
+            self.incomplete = true;
             return;
         };
+        if parts.member_status_code().is_none() && parts.member_refused() {
+            self.incomplete = true;
+            return;
+        }
         self.entries.push(CalDavSyncEntry {
             uri: href.to_string(),
             etag: parts.props().etag.clone(),
@@ -523,6 +560,7 @@ pub(crate) fn parse_sync_collection_report(
         sync_token: sink.sync_token,
         entries: sink.entries,
         truncated: false,
+        incomplete: sink.incomplete,
     })
 }
 

@@ -112,6 +112,11 @@ pub(crate) fn changes_stream_admitted(
                 return;
             }
         };
+        // A completed Graph delta round returns a snapshot token for the
+        // collection. A resumed nextLink is still part of the earlier round,
+        // whose snapshot may predate this drive by an arbitrary interval.
+        let frontier = payload.advanced_through().is_none()
+            .then(|| bifrost_types::LiveFrontier::new(tokio::time::Instant::now()));
         use futures::StreamExt;
         let mut walk = super::delta::walk(
             account, scope, parsed, client, current_url,
@@ -125,7 +130,10 @@ pub(crate) fn changes_stream_admitted(
                     page.bytes_in,
                 ),
                 super::delta::DeltaEvent::Terminated(error) => yield SyncEvent::Terminated(error),
-                super::delta::DeltaEvent::Done(checkpoint, _) => yield SyncEvent::Done(Some(checkpoint)),
+                super::delta::DeltaEvent::Done(checkpoint, _) => yield match frontier {
+                    Some(frontier) => SyncEvent::CaughtUp { checkpoint, frontier },
+                    None => SyncEvent::Done(checkpoint),
+                },
             }
         }
     })
@@ -252,11 +260,13 @@ mod tests {
         .expect("cursor encodes");
 
         let events: Vec<_> = changes_stream(account, cursor).collect().await;
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, SyncEvent::Done(_)))
-        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SyncEvent::CaughtUp {
+                checkpoint: Some(_),
+                ..
+            }
+        )));
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 2);
         for request in requests {
@@ -567,7 +577,10 @@ mod tests {
         assert!(matches!(stream.next().await, Some(SyncEvent::Batch(_))));
         assert!(matches!(
             stream.next().await,
-            Some(SyncEvent::Done(Some(_)))
+            Some(SyncEvent::CaughtUp {
+                checkpoint: Some(_),
+                ..
+            })
         ));
 
         let requests = shared.take_rest_requests();

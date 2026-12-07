@@ -46,6 +46,13 @@ pub trait Dialect: Clone + Send + Sync + 'static {
     fn put_replay(condition: &PutCondition) -> ReplayPolicy;
 }
 
+/// A home listing preserves both known collections and refusals that could
+/// hide additional collections.
+pub struct CollectionDiscovery<C> {
+    pub collections: Vec<C>,
+    pub failed: Vec<FailedResource>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceEntry {
     pub uri: String,

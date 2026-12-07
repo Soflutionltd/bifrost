@@ -2005,6 +2005,12 @@ async fn a_refused_retirement_is_retried_after_the_store_recovers() {
             .is_ok(),
         "the timed retry resolved the retirement"
     );
+    let durable = store.inner.get_ledger(&account).await.expect("read ledger");
+    let [demand] = durable.rebaseline_demands() else {
+        panic!("expected the restart demand before the lane reopened");
+    };
+    assert_eq!(demand.target, crate::RebaselineTarget::Scope(scope));
+    assert_eq!(demand.reason, crate::RebaselineReason::RestartScope);
     drop(writer);
     task.await.unwrap();
 }
@@ -4749,6 +4755,12 @@ async fn ckpt_resolution_reconciles_a_fallback_mark_with_a_lost_reply() {
             .checkpoint
             .is_none()
     );
+    let durable = store.inner.get_ledger(&account).await.expect("read ledger");
+    assert!(durable.rebaseline_demands().iter().any(|demand| {
+        demand.target == crate::RebaselineTarget::Scope(scope.clone())
+            && demand.reason == crate::RebaselineReason::RestartScope
+    }));
+
     drop(writer);
     task.await.unwrap();
 }

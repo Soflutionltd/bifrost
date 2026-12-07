@@ -74,6 +74,7 @@ async fn assert_inventory_removal(fusion: bool) {
         .await
         .expect("attach");
     let mut rx = engine.account_changes_stream(&account).expect("receiver");
+    let _topology = rx.try_recv().expect("the topology marker leads the stream");
     // The consumer owns this folder's membership rows. Its transaction
     // applies the entire page and
     // saves its checkpoint together; the engine must not persist ahead.

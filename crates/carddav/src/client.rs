@@ -1,6 +1,7 @@
 use crate::dialect::CardDavDialect;
 #[cfg(test)]
 use bifrost_dav_core::DavRequest;
+use bifrost_dav_core::collection::CollectionDiscovery;
 use bifrost_dav_core::collection::{DavCollectionClient, Dialect, MultigetFetch, QUERY_HREF_PROPS};
 use std::fmt;
 
@@ -19,13 +20,13 @@ use reqwest::header::ETAG;
 use crate::CardDavConfig;
 use crate::parse::{
     AddressBookCollection, CardDavContactListing, CardDavFetchedVCard, CardDavMultigetReport,
-    extract_href_property_in_namespace, parse_addressbook_collections, parse_propfind_contacts,
-    resolve_href,
+    parse_addressbook_discovery, parse_collection_metadata, parse_propfind_contacts, resolve_href,
 };
 
 #[derive(Debug)]
 pub(crate) struct AddressBookDiscovery {
     pub(crate) home: String,
+    pub(crate) additional_homes: Vec<String>,
     pub(crate) gateways: Vec<String>,
 }
 
@@ -230,20 +231,22 @@ impl CardDavClient {
                 AccountOperation::Discover,
             )
             .await?;
-        let home = extract_href_property_in_namespace(
+        let mut homes = bifrost_dav_core::extract_href_properties_in_namespace(
             &response.text,
             CARDDAV_NAMESPACE,
             "addressbook-home-set",
         )
         .map_err(|error| parse_error(AccountOperation::Discover, error))?
-        .map(|href| resolve_href(&response.url, &href))
-        .ok_or_else(|| {
+        .into_iter()
+        .map(|href| resolve_href(&response.url, &href));
+        let home = homes.next().ok_or_else(|| {
             bifrost_dav_core::missing_field_error(
                 AccountOperation::Discover,
                 "missing addressbook-home-set",
                 DAV,
             )
         })?;
+        let additional_homes = homes.collect();
         // CARDDAV:directory-gateway is draft-daboo-carddav-directory-gateway-02,
         // not RFC 6352. There is no context-root directory fallback.
         let mut gateways = bifrost_dav_core::extract_href_properties_in_namespace(
@@ -256,22 +259,28 @@ impl CardDavClient {
         .map(|href| resolve_href(&response.url, &href))
         .collect::<Vec<_>>();
         dedup_directory_urls(&mut gateways);
-        Ok(AddressBookDiscovery { home, gateways })
+        Ok(AddressBookDiscovery {
+            home,
+            additional_homes,
+            gateways,
+        })
     }
 
     pub(crate) async fn list_addressbooks(
         &self,
         home_url: &str,
     ) -> Result<Vec<AddressBookCollection>, AccountError> {
-        self.list_addressbooks_for_operation(home_url, AccountOperation::AddressBooksList)
-            .await
+        Ok(self
+            .discover_addressbooks(home_url, AccountOperation::AddressBooksList)
+            .await?
+            .collections)
     }
 
-    pub(crate) async fn list_addressbooks_for_operation(
+    pub(crate) async fn discover_addressbooks(
         &self,
         home_url: &str,
         operation: AccountOperation,
-    ) -> Result<Vec<AddressBookCollection>, AccountError> {
+    ) -> Result<CollectionDiscovery<AddressBookCollection>, AccountError> {
         let response = self
             .dav
             .propfind_raw(
@@ -281,18 +290,24 @@ impl CardDavClient {
                 operation,
             )
             .await?;
-        let mut collections = parse_addressbook_collections(&response.text)
+        let mut discovery = parse_addressbook_discovery(&response.text)
             .map_err(|error| parse_error(operation, format!("addressbook list: {error}")))?;
-        for collection in &mut collections {
+        for collection in &mut discovery.collections {
             collection.resolve_href(&response.url);
         }
         self.directory_urls.observe(
-            collections
+            discovery
+                .collections
                 .iter()
                 .filter(|c| c.is_directory)
                 .map(|c| c.href.clone()),
         );
-        Ok(collections)
+        for failure in &mut discovery.failed {
+            if !failure.href.is_empty() {
+                failure.href = bifrost_dav_core::resolve_href(&response.url, &failure.href);
+            }
+        }
+        Ok(discovery)
     }
 
     /// Depth-0 PROPFIND for the collection `getctag` and `resourcetype`.
@@ -313,8 +328,9 @@ impl CardDavClient {
                 operation,
             )
             .await?;
-        let mut collections = parse_addressbook_collections(&response.text)
-            .map_err(|error| parse_error(operation, format!("collection metadata: {error}")))?;
+        let (mut collections, ctag) =
+            parse_collection_metadata(&response.text, addressbook_url, &response.url)
+                .map_err(|error| parse_error(operation, format!("collection metadata: {error}")))?;
         let mut directories = Vec::new();
         for collection in &mut collections {
             collection.resolve_href(&response.url);
@@ -326,8 +342,7 @@ impl CardDavClient {
         // directory guard for this selected collection without enumerating
         // every address book in its home.
         self.directory_urls.observe(directories);
-        crate::parse::parse_collection_ctag(&response.text)
-            .map_err(|error| parse_error(operation, format!("collection ctag: {error}")))
+        Ok(ctag)
     }
 
     /// Depth-1 contact PROPFIND returning both the committed entries and
@@ -1798,7 +1813,7 @@ mod tests {
     /// CalDAV assertion; keep them in step.
     #[tokio::test]
     async fn an_empty_discovery_opens_an_account_with_no_default_address_book() {
-        let script = discovery_script("/books/ada/");
+        let script = discovery_script("/books/ada/", "<D:multistatus xmlns:D=\"DAV:\"/>");
         let client =
             CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
 
@@ -1908,7 +1923,7 @@ mod tests {
         assert_eq!(transcripts(&script).len(), 2);
     }
 
-    fn discovery_script(home_href: &str) -> Arc<ScriptedDispatch> {
+    fn discovery_script(home_href: &str, listing: &str) -> Arc<ScriptedDispatch> {
         let response = |body: String| DavResponse {
             retry_after: None,
             status: StatusCode::MULTI_STATUS,
@@ -1925,8 +1940,65 @@ mod tests {
             response(format!(
                 "<C:addressbook-home-set xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><D:href>{home_href}</D:href></C:addressbook-home-set>"
             )),
-            response("<D:multistatus xmlns:D=\"DAV:\"/>".to_string()),
+            response(listing.to_owned()),
         ])
+    }
+
+    #[tokio::test]
+    async fn topology_retains_a_refused_collection_beside_a_discovered_address_book() {
+        use bifrost_types::{Account, NamespaceDisposition, SyncEvent, TopologyDiscovery};
+        use futures::StreamExt as _;
+
+        let script = discovery_script(
+            "/books/ada/",
+            r#"
+          <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+            <D:response><D:href>/books/visible/</D:href>
+              <D:propstat><D:prop><D:resourcetype><C:addressbook/></D:resourcetype></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+            </D:response>
+            <D:response><D:href>/books/hidden/</D:href>
+              <D:propstat><D:prop><D:resourcetype/></D:prop>
+                <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>
+              <D:propstat><D:prop><D:displayname>Hidden</D:displayname></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+            </D:response>
+          </D:multistatus>"#,
+        );
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = crate::account::CardDavAccount::open_with_client(client)
+            .await
+            .expect("the visible part of the lane opens");
+        let events = account.discover_topology().collect::<Vec<_>>().await;
+        let [SyncEvent::Batch(batch), SyncEvent::Done(None)] = events.as_slice() else {
+            panic!("expected topology and completion: {events:?}");
+        };
+        let [
+            TopologyDiscovery::Namespace(namespace),
+            TopologyDiscovery::Families {
+                authoritative,
+                complete: true,
+            },
+        ] = batch.items.as_slice()
+        else {
+            panic!("expected one configured lane and family coverage");
+        };
+        assert_eq!(namespace.namespace.family.0, "carddav");
+        assert_eq!(namespace.namespace.key, "configured");
+        assert_eq!(
+            authoritative.as_slice(),
+            std::slice::from_ref(&namespace.namespace.family)
+        );
+        assert_eq!(namespace.discovered.len(), 1);
+        let NamespaceDisposition::Incomplete(skips) = &namespace.disposition else {
+            panic!("the refused resource type leaves discovery incomplete");
+        };
+        assert_eq!(skips.len(), 1);
+        assert!(matches!(
+            skips[0].error.kind(),
+            bifrost_types::AccountErrorKind::Authorization(_)
+        ));
     }
 
     /// The legitimate deployment the origin allowlist must not break: the

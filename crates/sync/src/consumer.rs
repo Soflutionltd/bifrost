@@ -172,6 +172,103 @@ pub enum AccountControl {
     CapabilitiesChanged(bifrost_types::CapabilityDelta),
     Pause(PauseReason),
     Resume,
+    /// A replacement account (automatic recovery or `SyncEngine::reattach`)
+    /// committed its cutover. Published at every cutover, whether or not
+    /// capabilities changed, once `SyncEngine::topology` already answers the
+    /// carried revision. The cutover cleared the view set: a consumer that
+    /// keeps a folder open reads the topology and asserts its view again
+    /// with that revision. The channel is lossy; after a lag, read
+    /// `SyncEngine::topology` instead.
+    Replaced(TopologyRevision),
+}
+
+/// Identifies one topology snapshot of one attachment: the attachment it
+/// belongs to and the cutover that produced it. Two attachments of the same
+/// account never share a revision, so a view decided against an earlier
+/// attachment cannot be applied to a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TopologyRevision {
+    attachment: u64,
+    cutover: u64,
+}
+
+impl TopologyRevision {
+    pub(crate) fn first() -> Self {
+        static NEXT_ATTACHMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            attachment: NEXT_ATTACHMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            cutover: 0,
+        }
+    }
+
+    pub(crate) fn successor(self) -> Self {
+        Self {
+            attachment: self.attachment,
+            cutover: self.cutover + 1,
+        }
+    }
+}
+
+/// The scope topology an account's installed incarnation was attached or
+/// replaced with, as of its latest cutover.
+///
+/// It changes only at attach and at a committed replacement: a deferred
+/// scope becoming ready later is not a topology change for the view.
+/// `vanished` and `refused` are reasons to reconsider a view, never proof
+/// that a folder was deleted: a scope can be missing from one discovery and
+/// return on the next.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AccountTopology {
+    pub revision: TopologyRevision,
+    /// Scopes the installed incarnation discovered.
+    pub discovered: Vec<bifrost_types::CursorScope>,
+    /// Provider-certified namespace coverage from the same discovery.
+    pub evidence: bifrost_types::TopologyEvidence,
+    /// Scopes the previous incarnation tracked that this one did not
+    /// discover. Empty at attach.
+    pub vanished: Vec<bifrost_types::CursorScope>,
+    /// Discovered scopes retired during the replacement, whose staged cursor
+    /// was not installed. Empty at attach.
+    pub refused: Vec<bifrost_types::CursorScope>,
+    /// The open's skip lane (`SyncEngine::open_skipped_scopes`).
+    pub skipped: Vec<bifrost_types::SkippedScope>,
+}
+
+/// The engine's view state: the viewed scopes and the topology they were
+/// asserted against, under one lock so a cutover and a view update are
+/// totally ordered.
+#[derive(Debug)]
+pub(crate) struct ViewState {
+    pub(crate) scopes:
+        std::collections::HashMap<bifrost_types::CursorScope, crate::cursor::LifecycleEpoch>,
+    pub(crate) topology: AccountTopology,
+}
+
+impl ViewState {
+    pub(crate) fn attached(
+        discovered: Vec<bifrost_types::CursorScope>,
+        skipped: Vec<bifrost_types::SkippedScope>,
+        evidence: bifrost_types::TopologyEvidence,
+    ) -> Self {
+        Self {
+            scopes: std::collections::HashMap::new(),
+            topology: AccountTopology {
+                revision: TopologyRevision::first(),
+                discovered,
+                evidence,
+                vanished: Vec::new(),
+                refused: Vec::new(),
+                skipped,
+            },
+        }
+    }
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self::attached(Vec::new(), Vec::new(), Default::default())
+    }
 }
 
 /// Reason an account is paused. Bounded enum, not a free-form string

@@ -1,5 +1,10 @@
 //! One interpretation of a Graph sync collection, retained for the whole operation.
 
+const CALENDAR_PAST_DAYS: i64 = 90;
+const CALENDAR_FUTURE_DAYS: i64 = 365;
+pub(super) const CALENDAR_WINDOW_SECONDS: i64 =
+    (CALENDAR_PAST_DAYS + CALENDAR_FUTURE_DAYS) * 24 * 60 * 60;
+
 use bifrost_types::{CursorScope, FolderId, MembershipScope, ObjectId, ObjectType, ThreadId};
 
 use super::GraphAccount;
@@ -136,9 +141,7 @@ impl GraphScope {
         account: &GraphAccount,
         now: jiff::Timestamp,
     ) -> Result<(String, Option<bifrost_types::TimeWindow>), CursorError> {
-        use super::inventory::{
-            MESSAGE_SYNC_SELECT, calendar_view_timestamp, format_calendar_timestamp,
-        };
+        use super::inventory::MESSAGE_SYNC_SELECT;
         use crate::types::CONTACT_SYNC_SELECT;
         let prefix = self
             .client(account)
@@ -153,19 +156,13 @@ impl GraphScope {
                 None,
             )),
             GraphScope::Events { .. } => {
-                let start_at = calendar_view_timestamp(now, -90);
-                let end_at = calendar_view_timestamp(now, 365);
-                let start = format_calendar_timestamp(start_at);
-                let end = format_calendar_timestamp(end_at);
-                Ok((
-                    format!(
-                        "{prefix}/calendars/{encoded}/calendarView/delta?startDateTime={start}&endDateTime={end}"
-                    ),
-                    bifrost_types::TimeWindow::new(
-                        Some(start_at.as_second()),
-                        Some(end_at.as_second()),
-                    ),
-                ))
+                use super::inventory::calendar_view_timestamp;
+                let window = bifrost_types::TimeWindow::new(
+                    Some(calendar_view_timestamp(now, -CALENDAR_PAST_DAYS).as_second()),
+                    Some(calendar_view_timestamp(now, CALENDAR_FUTURE_DAYS).as_second()),
+                )
+                .ok_or(CursorError::Unsupported)?;
+                Ok((self.calendar_delta_path(&prefix, window)?, Some(window)))
             }
             GraphScope::Contacts { .. } if self.is_default_contacts() => Ok((
                 format!("{prefix}/contacts/delta?$select={CONTACT_SYNC_SELECT}&$top=250"),
@@ -179,6 +176,24 @@ impl GraphScope {
             )),
             GraphScope::PublicFolder { .. } => Err(super::cursor::CursorError::Unsupported),
         }
+    }
+
+    pub(super) fn calendar_delta_path(
+        &self,
+        prefix: &str,
+        window: bifrost_types::TimeWindow,
+    ) -> Result<String, CursorError> {
+        let format_bound = |seconds: Option<i64>| {
+            let at = jiff::Timestamp::from_second(seconds.ok_or(CursorError::Unsupported)?)
+                .map_err(|_| CursorError::Unsupported)?;
+            Ok(super::inventory::format_calendar_timestamp(at))
+        };
+        let start = format_bound(window.from())?;
+        let end = format_bound(window.to())?;
+        let calendar = bifrost_net::url::encode_path_component(self.native_id());
+        Ok(format!(
+            "{prefix}/calendars/{calendar}/calendarView/delta?startDateTime={start}&endDateTime={end}"
+        ))
     }
 
     pub(crate) fn subscription_resource(

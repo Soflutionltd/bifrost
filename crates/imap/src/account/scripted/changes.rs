@@ -358,6 +358,16 @@ async fn condstore_cursor_diffs_changedsince_flags_against_a_uid_search_snapshot
         }
         other => panic!("expected a CONDSTORE checkpoint, got {other:?}"),
     }
+    assert!(
+        matches!(
+            events.last(),
+            Some(SyncEvent::CaughtUp {
+                checkpoint: Some(_),
+                ..
+            })
+        ),
+        "{events:?}"
+    );
     let _server = script.await.unwrap();
 }
 
@@ -935,9 +945,10 @@ async fn basic_diff_refuses_a_search_answer_with_an_unmodelled_option() {
         "an incomplete membership answer must fail the run: {events:?}"
     );
     assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, SyncEvent::Batch(_) | SyncEvent::Done(_))),
+        !events.iter().any(|event| matches!(
+            event,
+            SyncEvent::Batch(_) | SyncEvent::Done(_) | SyncEvent::CaughtUp { .. }
+        )),
         "nothing may be published from an incomplete membership answer: {events:?}"
     );
     let _server = script.await.unwrap();
@@ -949,6 +960,7 @@ async fn basic_unchanged_uidnext_and_count_skip_uid_search() {
     let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
     let script = tokio::spawn(async move {
         let select = read_line(&mut server).await;
+        let observed = tokio::time::Instant::now();
         respond(
             &mut server,
             &format!(
@@ -958,7 +970,7 @@ async fn basic_unchanged_uidnext_and_count_skip_uid_search() {
             ),
         )
         .await;
-        server
+        (server, observed)
     });
     let events = collect_changes(
         account,
@@ -975,7 +987,17 @@ async fn basic_unchanged_uidnext_and_count_skip_uid_search() {
             .any(|event| matches!(event, SyncEvent::Batch(_)))
     );
     assert_eq!(done_cursor(&events).known_uids().to_uids(), vec![1, 2]);
-    let _server = script.await.unwrap();
+    let (_server, observed) = script.await.unwrap();
+    assert!(
+        matches!(
+            events.last(),
+            Some(SyncEvent::CaughtUp {
+                checkpoint: Some(bifrost_types::Checkpoint::Change(_)),
+                frontier,
+            }) if frontier.covered_through() <= observed
+        ),
+        "{events:?}"
+    );
 }
 
 /// A mailbox that answers the CONDSTORE select with `[NOMODSEQ]` downgrades to
@@ -1315,6 +1337,10 @@ async fn uid_count_disagreeing_with_exists_warns_but_still_checkpoints() {
         warnings[0].message.as_str()
     );
     assert!(matches!(done_cursor(&events), FolderCursor::Basic { .. }));
+    assert!(
+        matches!(events.last(), Some(SyncEvent::Done(Some(_)))),
+        "{events:?}"
+    );
     let _server = script.await.unwrap();
 }
 

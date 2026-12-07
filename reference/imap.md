@@ -1441,7 +1441,7 @@ Submodules:
 - `folder_registry.rs` - mailbox map plus per-folder cursor and MODSEQ caches (`record_modseq`, `modseq`, `clear_modseqs`, `clear_modseq_ranges`), keyed by `(folder, uidvalidity, uid)`, storing LIST delimiter/attributes, the A5c `shared_owner` tag, discovery's MYRIGHTS set, the SELECT observation (UID stickiness and partition ceiling) and last-seen instant, clearing on UIDVALIDITY change, delete, or rename; it also resolves account folder roles. One `Arc<FolderEntry>` is one folder incarnation: its per-concern locks stay in one entry so a delete or recreate drops every piece of state together, and a command that began on an entry records its observations on that entry (`select_walk` marks the retained entry seen, never a fresh name lookup). Folder operations resolve a `FolderWalk` once before checkout: changes, inventory, hydration, mutation, raw reads, polling, search, thread resolution, draft reads and container commands retain the entry whose owner classifies every later failure and whose SELECT observation and caches receive every effect. An entry absent at admission is never looked up again. Hydration records MODSEQs there; mutations read opportunistic UNCHANGEDSINCE guards and clear affected UIDs there, including patch and destroy partial effects. COPY/MOVE retain both endpoints before checkout and prefer a known shared source, otherwise a shared destination, when classifying permission loss. A write onto an orphaned old entry is invisible to the recreated folder, even when the server reuses UIDVALIDITY; inventory partition planning then reads only the new entry's own observations. Registry cache helpers used for test setup are test-only; unused by-name clear and seen helpers are removed. Push snapshots folder entries before reserving its dedicated session, so a target reassigned during a pending dial uses that admission snapshot too; a target absent from it stays absent for that session. Its SELECT observations, IDLE FETCH/VANISHED cache effects and SELECT/NOTIFY/IDLE failure classifications all retain that identity. Mailbox lifecycle events still update the registry itself. A decision over several listing facts reads one `listing()` snapshot.
 - `envelope.rs` - `FolderCursor` (QResync/Condstore/Basic, and Held for a retained selection) plus `encode_cursor`/`decode_cursor` over `OpaqueChangeState`, and the id and thread-handle codecs (`imap2`/`imap3`, `imapthread2`/`imapthread3`).
 - `retained.rs` - `RetainedSelections`: the held sessions of folders whose UIDs are not sticky, their leases, expiry, hierarchy barriers and slot accounting (see "Retained selections").
-- `capabilities.rs`, `inventory.rs`, `changes.rs`, `get.rs`, `blob.rs`, `mutate.rs`, `push.rs`, `close.rs`, `scopes.rs` - one file per `Account` method group. `mod.rs` holds `route_scope`/`ScopeHandler`; DAV type and qualified collection scopes dispatch by object type, while legacy bare collection folder scopes dispatch through `DavScopeIndex`. New DAV discovery uses `FolderType` qualified by Contact or CalendarEvent, so equal mailbox and collection strings remain independent and route by object type. `DavScopeIndex` retains legacy bare-folder routing only: mailbox collisions and cross-dialect collisions remain classified open-time skips, and losing legacy scopes are filtered from discovery. Push admission consults the same index: an indexed DAV collection scope is a syntactically valid mailbox name but names no mailbox, so it is refused per-item (the DAV sub-accounts have no push lane) instead of being reported as pushed and burning a push slot on a folder no worker can SELECT. `scopes.rs` holds the discovery fan-in.
+- `capabilities.rs`, `inventory.rs`, `changes.rs`, `get.rs`, `blob.rs`, `mutate.rs`, `push.rs`, `close.rs`, `scopes.rs` - one file per `Account` method group. `mod.rs` holds `route_scope`/`ScopeHandler`; DAV type and qualified collection scopes dispatch by object type, while legacy bare collection folder scopes dispatch through `DavScopeIndex`. New DAV discovery uses `FolderType` qualified by Contact or CalendarEvent, so equal mailbox and collection strings remain independent and route by object type. `DavScopeIndex` retains legacy bare-folder routing only: mailbox collisions and cross-dialect collisions remain classified open-time skips, and losing legacy scopes are filtered from discovery. Push admission consults the same index: an indexed DAV collection scope is a syntactically valid mailbox name but names no mailbox, so it is refused per-item (the DAV sub-accounts have no push lane) instead of being reported as pushed and burning a push slot on a folder no worker can SELECT. `scopes.rs` holds scope and membership fan-in, and `topology.rs` publishes namespace evidence.
 - `mail_actions.rs` - direct container-membership and keyword/read/importance mutations, composed thread move/delete actions, and their partial-commit projection over the shared mutation engine. It owns the importance keyword consumed by message hydration.
 - `message_targets.rs` - snapshot and native conversation target resolution, per-folder grouping and the UID operand admission shared by actions, drafts and hydration.
 - `compose/` - SMTP send, raw send, draft create/send/discard and Sent-copy policy. `headers.rs` owns byte-preserving envelope parsing, Bcc stripping and draft Date finalization. Header rewriting stays local to submission rather than expanding the shared MIME surface.
@@ -1483,6 +1483,34 @@ selection does (UID SEARCH ALL, then FETCH groups merged per UID; see
 "Retained selections"), on its retained selection, or on its ordinary one
 under a one-shot generation when no slot was free. Bounded requests do not
 bound baseline memory.
+
+### Consumer rebaseline
+
+The installed change cursor identifies the repair domain as one sticky
+folder under its UIDVALIDITY. A complete sweep replaces the consumer's
+membership for the whole folder, including edges from older generations.
+The provider delegates composed DAV scopes to their owning account.
+
+Repair runs the descending UID inventory on one EXAMINE and checks
+UIDVALIDITY before emitting entries. Sticky UIDs below the selection's
+UIDNEXT can only disappear. When the distinct fetched UID count equals the
+selection's EXISTS, every member at selection was fetched. A missing row
+that leaves a count gap, a missing UIDNEXT on a nonempty selection, or a
+session yield before enumeration finishes leaves the attempt incomplete.
+An entry that cannot be represented also prevents completion. Held cursors
+use selection-local identities and are refused by this wire-epoch repair.
+
+Repair pages carry no positions. A complete Done offers a change cursor
+whose known UID set contains exactly the repair sightings. QRESYNC and
+CONDSTORE retain the selection's MODSEQ so later changes to the fetched
+rows can replay. Basic repair uses cursor tag 6 for its UID baseline. Its
+first successful live poll invalidates every surviving sighting's flags
+while diffing membership, then checkpoints in the ordinary Basic shape.
+This keeps the flag refresh owed through a restart on a server without
+MODSEQ. An enterprise user expects a message seen only by repair and then
+expunged to disappear on the next live continuation. The repair stages its
+cursor for the engine splice and leaves the provider's partition-planning
+baseline to the ordinary live continuation.
 
 ### Inventory resume
 
@@ -1600,7 +1628,7 @@ the engine does not yet turn them into a retirement.
 
 ### CONDSTORE / QRESYNC strategy
 
-`FolderCursor` has three variants and `changes_stream()` dispatches diff strategy by variant:
+`changes_stream()` selects the sticky-folder diff strategy from the cursor:
 
 - `QResync { uidvalidity, modseq, known_uids, known_uids_complete }`: the QRESYNC SELECT supplies VANISHED and changed-FETCH data since the cached MODSEQ. No second `UID FETCH ... CHANGEDSINCE ... VANISHED` is issued. Because the known-UID parameter can restrict SELECT responses to the old baseline (RFC 7162 Section 3.2.5.1), a live UID count that disagrees with EXISTS triggers `UID SEARCH ALL` and a membership diff before checkpointing. A failed SEARCH cannot advance the cursor; a successful reconciliation retains SELECT's HIGHESTMODSEQ so concurrent changes remain eligible for the next poll. VANISHED ranges are subtracted from the live known set before removals are emitted, so unknown UIDs and coalesced holes produce no membership changes.
 - `Condstore { uidvalidity, modseq, known_uids }`: bounded streaming flag diff via `CHANGEDSINCE`; expunge detection via UID-list diff against `known_uids`. `CHANGEDSINCE` returns arrivals as well as updates, so a UID absent from `known_uids` is not emitted as `Updated` - the baseline diff reports it as `Added`, once. The QRESYNC path guards the same hazard through `record_fetch_change` / `fetch_change_seen`. A UID is announced `Updated` once per pass, across flushed pages: an unsolicited FETCH for a UID the CHANGEDSINCE answer also names arrives as a second row in the same stream, and every row still records its MODSEQ.
@@ -1612,9 +1640,23 @@ receiver closing before the command result the same way as inventory:
 the command future remains authoritative, so a failed or truncated
 FETCH cannot checkpoint success.
 
-The folder entry's in-memory cursor is committed only after the final change
-page and `Done` carrying its checkpoint are accepted by the stream channel.
-That cursor is a hint for later SELECTs; the engine-provided cursor remains the
+A validated sticky-folder continuation ends on `CaughtUp` with its change
+checkpoint, even when no batch was needed. Its lower bound is sampled before
+EXAMINE. QRESYNC replays from the incoming MODSEQ, and CONDSTORE drains
+CHANGEDSINCE before reconciling membership. Both retain EXAMINE's MODSEQ
+for subsequent replay. Basic certifies membership from the validated EXAMINE
+and unchanged UIDNEXT and EXISTS, or from the UID SEARCH diff. Flag coverage
+on Basic is limited to the hints and invalidations described above.
+A UID-count mismatch or an unresolved flag check on a MODSEQ strategy
+keeps the ordinary `Done` checkpoint without a frontier. Retained-selection
+polls also end on `Done`. Their identities are confined to the issuing
+selection and cannot validate a sticky-folder repair. Enterprise users
+expect a quiet folder to validate after reopening without letting an
+incomplete observation certify its continuation.
+
+The folder entry's in-memory cursor is committed after the stream channel
+accepts the terminal checkpoint and any preceding change pages. The in-memory
+cursor is a hint for later SELECTs. The engine-provided cursor remains the
 durable synchronization checkpoint.
 
 Negotiation in `factory.rs`:
@@ -2312,7 +2354,35 @@ container/search snapshots, so sync consumers also receive the omission through
 the existing open skip lane. The container retains its shared identity and rights;
 it is excluded from cursor discovery. Discovery does not issue SELECT itself.
 
-`factory::open` issues NAMESPACE after the personal LIST and enumerates each non-personal `other`/`shared` prefix via `LIST "" "<prefix>*"` (`discover_shared_folders`, prefix in the PATTERN - RFC 3501 6.3.8 leaves reference/pattern concatenation implementation-defined and a server that ignores the reference answers the reference form with the personal namespace), tagging each with its owning `PrincipalId`. Ownership is one rule, `NamespaceKnowledge::classify` (`folder_registry.rs`), over the NAMESPACE answer the registry retains for its whole life (`FolderRegistry::from_discovery`): exact INBOX is personal; otherwise the most specific advertised root the path lies under by TEXTUAL prefix decides, across personal and foreign roots alike (a foreign root wins a tie), and a path under no advertised root, or any path when NAMESPACE failed or is unsupported, is `Unknown` - never proof of a personal folder, since RFC 2342 lets a server advertise a subset. Membership is textual because an RFC 2342 prefix need not end on a hierarchy boundary (example 5.4: `~` with delimiter `/`, so `~alice/INBOX` belongs to `alice`). An other-user root carries one descriptor for all users, so the principal is read per folder (`mailbox_owner_from_other_user_path`: the segment after the exact prefix, e.g. `#user/alice/INBOX` -> `alice`); a shared root collapses to itself (`mailbox_owner_for`). Empty foreign prefixes (RFC 2342 example 5.2) are not represented: discovery has never enumerated them and they yield no meaningful owner. Discovery classifies every listed result globally rather than by the LIST that returned it, so with overlapping roots (`Shared/` and `Shared/users/`) the most specific owns a mailbox both list; a result no foreign root claims is dropped; a mailbox listed twice registers once, and an unreported MYRIGHTS probe never hides a reported one. The same classifier gives a personal-LIST entry under a foreign root its owner at open (even when that root's own LIST failed), and gives a name new to the map its owner on `replace_personal` and `apply_mailbox_event`. Under ACL, a prefix's selectable candidates are probed with one pipelined MYRIGHTS batch (`my_rights_batch`) and each parsed set rides out on its entry; a per-folder failure (tagged NO, an uncorrelated answer) leaves that folder's rights unknown, and a batch failure (its one deadline, a disconnect) leaves the whole prefix's rights unknown. Every folder is still registered and SELECT stays authoritative: an enterprise user expects the share listed rather than missing because an advisory probe timed out. Discovery no longer DROPS an unreadable candidate: the personal `LIST "" "*"` may echo the same path (RFC 2342), so dropping it left that echo behind as a bare personal entry and a read-only share presented downstream as a writable personal folder. The read decision moves one layer down to `shared_folder_is_selectable` (pure, `folder_registry.rs`): `\Noselect`/`\NonExistent` or a reported rights set without `l`+`r` clears `FolderEntry::selectable()`, which is exactly the flag `discover_cursor_scopes` filters on, so an unreadable share keeps its owner / `Shared` namespace / rights in `containers_list` and still never becomes a cursor scope. The owner rides on `FolderEntry.shared_owner` (via `FolderRegistry::from_lists`). Shared folders are ordinary `CursorScope::Folder` scopes (no new variant, no `route_typed_scope` change); discovery and inventory also emit `MembershipScope::Owner(owner)` per shared entry - explicitly, because `CursorScope::covers` never equates an owner with a folder.
+`factory::open` issues NAMESPACE after the personal LIST and enumerates each non-personal `other`/`shared` prefix via `LIST "" "<prefix>*"` (`discover_shared_folders`, prefix in the PATTERN - RFC 3501 6.3.8 leaves reference/pattern concatenation implementation-defined and a server that ignores the reference answers the reference form with the personal namespace), tagging each with its owning `PrincipalId`. Ownership is one rule, `NamespaceKnowledge::classify` (`folder_registry.rs`), over the NAMESPACE answer the registry retains for its whole life (`FolderRegistry::from_discovery`): exact INBOX is personal; otherwise the most specific advertised root the path lies under by TEXTUAL prefix decides, across personal and foreign roots alike (a foreign root wins a tie), and a path under no advertised root, or any path when NAMESPACE failed or is unsupported, is `Unknown` - never proof of a personal folder, since RFC 2342 lets a server advertise a subset. Membership is textual because an RFC 2342 prefix need not end on a hierarchy boundary (example 5.4: `~` with delimiter `/`, so `~alice/INBOX` belongs to `alice`). An other-user root carries one descriptor for all users, so the principal is read per folder (`mailbox_owner_from_other_user_path`: the segment after the exact prefix, e.g. `#user/alice/INBOX` -> `alice`); a shared root collapses to itself (`mailbox_owner_for`). Empty foreign prefixes (RFC 2342 example 5.2) are excluded from ownership classification and retained in topology as incomplete. Discovery classifies every listed result globally rather than by the LIST that returned it, so with overlapping roots (`Shared/` and `Shared/users/`) the most specific owns a mailbox both list; a result no foreign root claims is dropped; a mailbox listed twice registers once, and an unreported MYRIGHTS probe never hides a reported one. The same classifier gives a personal-LIST entry under a foreign root its owner at open (even when that root's own LIST failed), and gives a name new to the map its owner on `replace_personal` and `apply_mailbox_event`. Under ACL, a prefix's selectable candidates are probed with one pipelined MYRIGHTS batch (`my_rights_batch`) and each parsed set rides out on its entry; a per-folder failure (tagged NO, an uncorrelated answer) leaves that folder's rights unknown, and a batch failure (its one deadline, a disconnect) leaves the whole prefix's rights unknown. Every folder is still registered and SELECT stays authoritative: an enterprise user expects the share listed rather than missing because an advisory probe timed out. Discovery no longer DROPS an unreadable candidate: the personal `LIST "" "*"` may echo the same path (RFC 2342), so dropping it left that echo behind as a bare personal entry and a read-only share presented downstream as a writable personal folder. The read decision moves one layer down to `shared_folder_is_selectable` (pure, `folder_registry.rs`): `\Noselect`/`\NonExistent` or a reported rights set without `l`+`r` clears `FolderEntry::selectable()`, which is exactly the flag `discover_cursor_scopes` filters on, so an unreadable share keeps its owner / `Shared` namespace / rights in `containers_list` and still never becomes a cursor scope. The owner rides on `FolderEntry.shared_owner` (via `FolderRegistry::from_lists`). Shared folders are ordinary `CursorScope::Folder` scopes (no new variant, no `route_typed_scope` change); discovery and inventory also emit `MembershipScope::Owner(owner)` per shared entry - explicitly, because `CursorScope::covers` never equates an owner with a folder.
+
+`discover_topology` binds each selectable folder to its open-time namespace.
+The advertised families are `imap-personal`, `imap-other` and `imap-shared`.
+Their stable keys contain the decimal delimiter code point plus one
+(zero for NIL), a colon and the decoded prefix. Discovery uses the
+registry's longest-prefix rule and places exact INBOX in its personal
+namespace. The `imap-list` family carries the default and unresolved LIST
+bindings.
+
+A successful enumeration certifies that namespace, including an empty
+LIST. Failed prefix LISTs, responses outside the requested prefix, failed
+MYRIGHTS probes and explicit read denials leave the affected namespace
+incomplete with their classified skips. MYRIGHTS probe failures remain
+advisory for opening a folder. A server without NAMESPACE uses an
+account-local binding for the default LIST. A listed mailbox can bind to
+an unambiguous empty foreign prefix with the same LIST delimiter. That
+namespace remains incomplete because a separate enumeration is unavailable.
+A failed NAMESPACE or a mailbox outside the advertised roots yields an
+incomplete fallback binding. RFC 2342 permits advertising a subset of
+the namespaces, so omission of a previously recorded IMAP namespace
+leaves its scopes unresolved.
+
+Composed discovery keeps the CardDAV and CalDAV `configured` bindings and
+their independent authority. A failed configured leg or a legacy ownership
+collision reports incomplete evidence for its lane while mail remains
+available. An enterprise user expects a confirmed removal to take effect
+even when a sibling share or address book cannot be enumerated. The consumer
+uses the namespace it recorded when the folder was discovered.
 
 Two registry rules keep the shared tagging (and therefore the owner and the rights) attached to the entry:
 
@@ -2680,7 +2750,8 @@ crates/imap/src/
 |   |-- pool.rs            - per-folder connection checkout
 |   |-- push.rs            - IDLE-driven push sessions
 |   |-- sieve.rs           - account filter adapter
-|   `-- scopes.rs          - folder discovery, lifecycle stream
+|   |-- scopes.rs          - folder discovery, lifecycle stream
+|   `-- topology.rs        - namespace evidence and DAV lane composition
 |-- sieve.rs         - ManageSieve client, framing, transport, SASL and own Error
 |-- types/           - internal protocol types plus public Credentials / AuthPolicy
 `-- error.rs         - internal Error categories and transmission evidence

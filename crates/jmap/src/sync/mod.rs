@@ -38,6 +38,7 @@ use pim_disabled::calendar_ops;
 use pim_disabled::contacts;
 mod pim_route;
 mod push;
+mod rebaseline;
 mod registry;
 mod single_get;
 mod state;

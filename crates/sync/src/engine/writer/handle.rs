@@ -143,6 +143,8 @@ impl WriterHandle {
     /// A position without lane authority is withheld with its admissible debt
     /// persisted.
     pub async fn ack(&self, token: crate::cursor::AckToken) -> Result<AckOutcome, Error> {
+        // A rebaseline End's token is a change publication carrying its
+        // settlement, so it takes the checkpoint path below.
         let Some(checkpoint) = token.checkpoint().cloned() else {
             return self
                 .request(|done| WriterRequest::AcknowledgePublication {
@@ -435,6 +437,91 @@ impl WriterHandle {
             verdicts: Arc::clone(&self.verdicts),
             registry: self.registry.clone(),
         }
+    }
+
+    pub(crate) async fn ensure_rebaseline_demand(
+        &self,
+        scope: CursorScope,
+        fence: crate::cursor::ScopeFence,
+        reason: crate::RebaselineReason,
+    ) -> Result<(), Error> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::EnsureRebaselineDemand {
+                scope,
+                fence,
+                reason,
+                done,
+            })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    pub(crate) async fn prepare_selection_resets(
+        &self,
+        scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
+    ) -> Result<(), Error> {
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::PrepareSelectionResets { scopes, done })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    pub(crate) async fn begin_topology_transition(&self, transition: u64) {
+        let (done, recv) = oneshot::channel();
+        if self
+            .tx
+            .send(WriterRequest::BeginTopologyTransition { transition, done })
+            .await
+            .is_ok()
+        {
+            let _ = recv.await;
+        }
+    }
+
+    pub(crate) async fn activate_topology(&self) -> Result<(), Error> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::ActivateTopology { done })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
+    }
+
+    pub(crate) async fn deliver_rebaseline_end(
+        &self,
+        end: super::rebaseline::EndRequest,
+    ) -> Result<super::rebaseline::EndDelivery, Error> {
+        self.request(|done| WriterRequest::DeliverRebaselineEnd { end, done })
+            .await?
+    }
+
+    pub(crate) async fn reevaluate_rebaseline(&self) -> Result<(), Error> {
+        self.request(|done| WriterRequest::ReevaluateRebaseline { done })
+            .await?
+    }
+
+    pub(crate) async fn ack_topology(
+        &self,
+        token: crate::delivery::TopologyToken,
+        verdict: bifrost_types::TopologyVerdict,
+    ) -> Result<crate::TopologyAckOutcome, Error> {
+        let (done, recv) = oneshot::channel();
+        self.tx
+            .send(WriterRequest::AckTopology {
+                token,
+                verdict,
+                done,
+            })
+            .await
+            .map_err(|_| Error::ShuttingDown)?;
+        recv.await.map_err(|_| Error::ShuttingDown)?
     }
 
     /// Read authoritative debt, including reports retained after a store refusal.

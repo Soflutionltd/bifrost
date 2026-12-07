@@ -151,6 +151,145 @@ impl Writer {
         };
         let _ = done.send(result);
     }
+    pub(super) async fn ensure_rebaseline_demand(
+        &mut self,
+        scope: CursorScope,
+        fence: crate::cursor::ScopeFence,
+        reason: crate::RebaselineReason,
+    ) -> Result<(), Error> {
+        if self.coverage.scope_fence(&scope) != fence {
+            return Err(Error::Superseded);
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let target = crate::RebaselineTarget::Scope(scope);
+        if !ledger
+            .rebaseline_demands()
+            .iter()
+            .any(|demand| demand.target == target)
+        {
+            let mut staged = ledger.stage();
+            staged.put_rebaseline_demand(crate::RebaselineDemand::new(target, reason));
+            persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+            staged.commit(ledger);
+        }
+        Ok(())
+    }
+
+    /// Replace the demands for retargeted slots in one durable write. The
+    /// caller holds their establishment owners until it fences the old
+    /// selections, so an old repair cannot start with one of these new ids.
+    pub(super) async fn prepare_selection_resets(
+        &mut self,
+        scopes: Vec<(CursorScope, crate::cursor::ScopeFence)>,
+    ) -> Result<(), Error> {
+        if scopes
+            .iter()
+            .any(|(scope, fence)| self.coverage.scope_fence(scope) != *fence)
+        {
+            return Err(Error::Superseded);
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut staged = ledger.stage();
+        for (scope, _) in scopes {
+            staged.put_rebaseline_demand(crate::RebaselineDemand::new(
+                crate::RebaselineTarget::Scope(scope),
+                crate::RebaselineReason::RestartScope,
+            ));
+        }
+        persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+        staged.commit(ledger);
+        Ok(())
+    }
+
+    /// Make the current discovery's children durable: a scope demand, bound
+    /// to its namespace, for every discovered scope neither outstanding nor
+    /// repaired. A no-op without an account demand or a bound gate.
+    pub(super) async fn activate_topology(&mut self) -> Result<(), Error> {
+        let Some(delivery) = self.coverage.bound_delivery() else {
+            return Ok(());
+        };
+        let evidence = delivery.topology_evidence();
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        let mut staged = ledger.stage();
+        staged.activate_topology_evidence(&evidence);
+        if staged.rebaseline_demands() == ledger.rebaseline_demands() {
+            return Ok(());
+        }
+        persist_ledger_only(&self.account_id, &self.store, &staged).await?;
+        staged.commit(ledger);
+        Ok(())
+    }
+
+    /// A consumer's verdict on a destructive Topology marker. Refused as
+    /// stale unless it names the current issuance of the current discovery
+    /// and the outstanding account demand, with no replacement being staged
+    /// (the transition opens in a writer turn, so a write admitted here lands
+    /// before a reattach reads any lane). In ONE ledger write: the discovery's
+    /// children, the absence resolution of every child the evidence makes
+    /// Absent with both purge lanes owed for each (a returning key then
+    /// establishes fresh), and the account demand's clear when every proof
+    /// holds.
+    ///
+    /// A `Reconciled` verdict is remembered once its write lands, bound to the
+    /// demand and the installed evidence, so an End or a continuation
+    /// certificate that completes the children proof later clears the parent
+    /// in its own write (`Writer::parent_settles`).
+    pub(super) async fn ack_topology(
+        &mut self,
+        token: crate::delivery::TopologyToken,
+        verdict: bifrost_types::TopologyVerdict,
+    ) -> Result<crate::TopologyAckOutcome, Error> {
+        let Some(delivery) = self.coverage.bound_delivery() else {
+            return Ok(crate::TopologyAckOutcome::Stale);
+        };
+        let Some((demand, evidence)) = delivery.accept_topology_ack(token) else {
+            return Ok(crate::TopologyAckOutcome::Stale);
+        };
+        let store = Arc::clone(&self.store);
+        let pins = self.rebaseline_pins_snapshot();
+        let mut staged = self
+            .ledger
+            .as_ref()
+            .expect("ledger loaded before dispatch")
+            .stage();
+        staged.activate_topology_evidence(&evidence);
+        let reconciled = verdict == bifrost_types::TopologyVerdict::Reconciled;
+        // The verdict itself is not remembered yet: the parent decision below
+        // reads it only through `parent_settles`, which needs the remembered
+        // value, so it is staged here and kept only if the write lands.
+        let previous = self.swap_reconciled(reconciled.then(|| (demand, Arc::clone(&evidence))));
+        let mut outcome = staged.apply_topology_ack(demand, &evidence, verdict, |_| false);
+        let parent = self.parent_settles(&staged, &pins);
+        if let Some(parent) = parent {
+            staged.clear_account_rebaseline(parent);
+            outcome.parent_cleared = true;
+        }
+        let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
+        // Purge marks are sticky accruals on the live ledger, as a provider
+        // deletion's are: owing them for a scope with no installed cursor
+        // (an absent scope has none) is safe whether or not the settlement
+        // below lands.
+        for scope in &outcome.absent {
+            store.accrue(ledger).owe_deletion_purge(scope);
+            store.accrue(&mut staged).owe_deletion_purge(scope);
+        }
+        if let Err(error) = persist_ledger_only(&self.account_id, &self.store, &staged).await {
+            self.swap_reconciled(previous);
+            return Err(error);
+        }
+        staged.commit(ledger);
+        // An unresolved verdict leaves the issuance live: if its holder
+        // departs, the marker is reissued so a later Reconciled can still
+        // settle the demand.
+        if reconciled {
+            delivery.topology_acknowledged(token);
+        }
+        self.after_parent_cleared(outcome.parent_cleared);
+        Ok(crate::TopologyAckOutcome::Recorded {
+            account_settled: outcome.parent_cleared,
+        })
+    }
+
     pub(super) async fn get_ledger(
         &mut self,
         done: oneshot::Sender<Result<crate::cursor::DebtLedger, Error>>,

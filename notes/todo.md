@@ -66,30 +66,6 @@ Re-verify each item against the code as usual.
 Items that leak something or report success for something that did not
 happen, plus one surface gap that matters if the consumer relies on it.
 
-- **Automatic account replacement has no general consumer notification.**
-  `crates/sync/src/engine/reattach/transaction.rs` advances the account
-  generation watch for internal workers on every committed replacement.
-  `AccountControl::CapabilitiesChanged` only fires when capabilities differ.
-  A consumer that keeps a folder open through automatic recovery therefore
-  has no general cutover signal on which to reconsider its view against the
-  replacement topology. The next explicit view update still takes effect.
-  Decide separately whether to expose replacement to consumers and what
-  topology information should accompany it.
-- **A crash before an inventory establishment's `Done` is durable leaves
-  ghosts on every inventory-established provider.** The consumer commits a
-  fusion walk (IMAP folders, Graph scopes), the process dies before the
-  `Done` acknowledgement lands, and an object is deleted on the server
-  meanwhile: the next attach walks the scope again, and the new inventory
-  never names, so never removes, the object the consumer holds. Not
-  snapshot-diff specific, and attach-time adoption of saved tokens cannot
-  help (no durable row to descend from). A related coverage gap: when the
-  walk's final page was acknowledged but not its `Done`, the page's row is
-  not the live chain's depth 0 (`cursor::chain`), so a saved live token of
-  the next batches is not adoptable either. Needs an authoritative-membership
-  sweep on re-establishment (the reconciliation walk BUG-549 also asks for),
-  or a chain link for a final page whose checkpoint the provider guarantees
-  equal to its `Done` (IMAP `finish_inventory`, the DAV kernel). Filed from
-  the snapshot-diff ghost work (`crates/sync/tests/snapshot_diff_ghost.rs`).
 - **A registry replacement under an unchanged drive generation is not fenced
   per publication.** Public `Multiplexer::register_cursor` overwrites a
   scope's registry entry (`CursorRegistry::put_with_generation`) without the
@@ -242,16 +218,6 @@ by the yardstick, then build.
   knows (and decide what an unknown one gets). A bound keeping its own clock
   is not affected: it is written under the stored spelling. (CALDAVZONE
   spar.)
-- **JMAP keeps stored recurrence keys across a named-zone series move.** A
-  start that names a zone passes `refuse_rekeyed_overrides`
-  (`crates/jmap/src/sync/calendar_mapping.rs`) whatever it changes, so a
-  daily series moved from `09:00 Europe/Paris` to `10:00 America/New_York`
-  (or from `09:00` to `10:00` within Paris) keeps its stored
-  `recurrenceOverrides` / `excludedDates` keys and `until` as LocalDateTimes
-  that may now name no occurrence: a cancelled meeting comes back, a kept
-  inclusion adds one. Decide whether a kept key must follow the series (and
-  be rewritten) or the write be refused unless the recurrence is restated.
-  (JMAPRESCHED spar.)
 - **A zoneless offset start's rule is refused wherever UTC changes its
   meaning; writing the offset as a zone would keep it.** JMAP and CalDAV
   write a zoneless offset start in UTC and now refuse a rule not proven to
@@ -332,15 +298,75 @@ by the yardstick, then build.
 
 ### Engine behaviour
 
-- **An account reset carries no consumer rebaseline requirement.** Both
-  account-wide clears at attach (an unreadable cursor row, and since
-  LEDGERWEDGE an unreadable ledger row) delete every snapshot baseline and
-  saved-receipt root, so an object deleted on the server while the consumer
-  still holds it is never reported: a fresh snapshot has no reason to emit
-  the deletion. A successful attach does not certify the consumer's
-  projection was rebuilt. Needs a durable "rebaseline owed" signal that
-  survives a lost reply or a failed attach after the clear committed, and
-  covers scopes no longer discovered. (LEDGERWEDGE spar.)
+- **Rebaseline review residue (CONSUMERSIG cold review, round 3, codex
+  01a24f8e-4520-7462-a664-561b794a07ff; none fixed).**
+  (a) An EWS public folder can hold the account rebaseline demand open: its
+  live poll always ends in `SyncEvent::Done`, and only `CaughtUp` records a
+  continuation certificate, so the parent's validated-continuation proof
+  never holds for it. Needs a certified EWS live path where a read can prove
+  its frontier, and a settlement test through the account demand
+  (`public_folder.rs` live poll, `multiplexer/changes.rs` certificate record).
+  (b) A topology marker reissue (a holder departs) mints a fresh `evidence`
+  id while a sweep's Begin may still be open on a surviving receiver; the
+  marker has no separate discovery identity, so that receiver cannot tell a
+  reissue from a cutover (which requires discarding staged entries). Give
+  discovery and issuance separate identities in the marker.
+  (c) A `Reconciled` then `Unresolved` verdict on one token forgets the
+  reconciliation proof but leaves the issuance marked acknowledged, so if the
+  holders then depart a replacement gets a snapshot only. Make the gate's
+  acknowledged state follow the latest accepted verdict.
+  (d) An aborted reattach leaves a scope demand written at staging with no
+  namespace binding; the ledger now resolves such a demand under a complete
+  discovery that lists the scope nowhere, but under an incomplete discovery it
+  still holds the account demand. Rolling the staged write back with the
+  other provisional state would close it.
+
+- **Graph EWS public-folder live scans diff a torn offset-paged listing.**
+  The public-folder deletion diff (`crates/graph/src/account/public_folder.rs`)
+  compares a multi-page FindItem walk against its baseline. With mutable
+  offset paging, a deletion ahead of the cursor shifts later items so one is
+  never listed, and the diff emits `Destroyed` for a live item (pages of two
+  over A,B,C,D; A deleted and Z appended after the first page; the second
+  page at offset two returns D,Z). Destructive diffs and baseline replacement
+  need affirmative membership (one authoritative response, or an independent
+  proof). Pre-existing; surfaced by the CONSUMERSIG ruling-13 spar
+  (01a24f36-500a-7ed3-a10f-f394de100e75), which limited public-folder repair
+  to single-response listings.
+
+- **A backfill after a fresh baseline can materialize a created-and-deleted
+  object.** With no repair running, an ordinary inventory walk that lists X
+  after a change cursor R was installed, where X is created after R and
+  deleted before the first live observation, gives the consumer X while a
+  snapshot diff from R never mentions it. The general inventory/live race;
+  explicitly not closed by the rebaseline observation gate (same spar).
+
+- **Live data lost with a departing receiver is never recovered.** A live
+  batch (say a deletion of X) is enqueued to receiver R; R departs before
+  committing it; receiver S subscribes after the enqueue, never sees it, and
+  acknowledges a later position of the same chain, which commits past the
+  deletion. The departure sweep leaves ordinary live batches unjudged
+  (`PendingCoverage::receiver_departed`), so nothing records the gap. Every
+  scope has this hole; for a child repaired by a rebaseline sweep it means
+  the account demand can clear over a projection that missed the deletion.
+  Proposed: record a gap when an uncommitted live prefix loses its last
+  eligible reader, and answer it with a scope rebaseline demand (reason
+  DeliveryGap), which the CONSUMERSIG repair drive then sweeps. (CONSUMERSIG
+  link 4c spar 01a24ec1-22a3-7ce0-be08-2cea8bdd38a7, filed as out of the
+  ruled scope.)
+
+- **A provider-deleted folder holds the account rebaseline demand until the
+  next cutover.** Discovery lists folders A and B; the consumer answers
+  `Reconciled`; the provider deletes B before its sweep. The deletion removes
+  B's cursor and purges its lanes but leaves B's scope demand and the
+  installed discovery as they were, so the repair drive (which needs an
+  installed cursor) never sweeps B and the account demand keeps seeing B as
+  an unproven discovered child. It resolves at the next attach or cutover,
+  whose fresh discovery makes B absent; nothing on a healthy attachment
+  triggers one. Disappearing children are meant to resolve from fresh
+  topology evidence and never block forever (`reference/sync.md`). Proposed: a
+  provider deletion of a scope that has an outstanding child, while an
+  account demand is outstanding, requests a rediscovery. (CONSUMERSIG link 4c
+  cold review 01a24ed8-128d-7303-8688-6f67b40a93a3.)
 
 - **Receipt replay after a ledger discard can reopen operator decisions.**
   After attach discards an unreadable ledger, a saved change receipt handed to
@@ -353,58 +379,22 @@ by the yardstick, then build.
   near `u64::MAX` can panic the next walk; it should be refused before it
   merges. (LEDGERWEDGE spar.)
 
-- **An IMAP open can still wait behind a missing-UIDNEXT ceiling search, and
-  fresh capacity is not ranked.** (The one-shot UIDNOTSTICKY walk is settled
-  as a recorded limit: it spills rather than wait on its consumer, see
-  `walk_held`.) Two residues, both designed in the IMAPWALK2 spar and not
-  built:
-  - `run_inventory` (`imap/src/account/inventory.rs`) runs the `UID SEARCH`
-    series before `WalkSession` exists. A one-command `UID FETCH * (UID)`
-    probe is the better shape, but the buffered `FetchConsumer` keeps every
-    row for a `*` operand, so the probe needs its own consumer that takes the
-    ceiling and routes flag-bearing rows to selection evidence (also on a
-    refusal); a concurrent append makes the result a conservative ceiling,
-    not the exact maximum; and an empty answer certifies zero only against
-    an explicit empty-mailbox observation (SELECT's `EXISTS 0`), else fail
-    or fall back to the search.
-  - Fresh capacity (`pool.rs` `acquire_member`) is the FIFO tokio semaphore.
-    Keeping the dialing caller queued and handing its dial to the best
-    waiter inverts (a member returned to a waiter busy dialing strands in
-    its inbox; `take_handoff` removes the waiter; `reserve_fresh` retires
-    what it receives, so a dial handed to it cycles). The workable shape:
-    the pool owns pending permit acquisitions and in-flight dials, waiters
-    stay eligible for returns meanwhile, a completed dial goes to the best
-    eligible waiter, reuse and reclaim are separate requests, failed dials
-    are not retried on behalf of others. Cross-pool order (siblings, push,
-    replacement) stays FIFO unless the arbiter moves to the shared budget.
+- **The IMAP missing-UIDNEXT ceiling's ESEARCH MAX path has no test.**
+  `WalkSession::search_ceiling` (`imap/src/account/inventory.rs`) asks
+  `UID SEARCH RETURN (MAX) ALL` on an ESEARCH server and validates the answer
+  (UID-addressed, no MIN/ALL, no skipped option, COUNT consistent); only the
+  plain SEARCH fallback is pinned (`inventory_descending_bands_search_for_missing_uidnext`).
+  A scripted test should pin MAX taken, an empty answer read as zero, and a
+  contradictory answer falling back. (IMAPWALK3.)
 
-- **A retained inventory walk holds its selection's gate while it waits on
-  its consumer.** `walk_held` on a retained selection sends with a plain
-  `tx.send().await` holding its lease (a read guard on the entry's gate).
-  A hydration of an id the walk just emitted pins the entry, a hierarchy
-  removal queues the retirement writer, and the hydration's read then waits
-  behind that writer (tokio's lock is write-preferring), which waits for the
-  walk, which waits for the consumer. Releasing the lease when blocked is
-  not enough on its own: the walk must keep an independent minting pin
-  taken before the lease drops (a `Redeem(Some(generation))` lease is not
-  minting, so rotation could expire the entry between groups), and its
-  terminal publication must commit at a point serialized with
-  unpublication (reserve channel room with the gate released, then check
-  the generation is still published and usable and enqueue Final and Done
-  synchronously), else a send that resumes after an expiry publishes a dead
-  generation's cursor. Lease admission racing removal (a redeemer queued
-  behind a retirement writer for a generation already known dead) is a
-  separate fairness gap. (IMAPWALK2 spar.)
-
-- **A request's concurrency claim is held through credential waits and
-  absorbed retry sleeps.** `net/src/request.rs` takes claims once before the
-  first attempt and keeps them through token lookup and Retry-After waits up
-  to `max_absorbed_wait`, so backfill can sit on a slot without wire progress.
-  The Interactive reserve bounds the effect on opens; reacquiring per attempt
-  would remove it but reshapes the deadline, refund and attempt-evidence
-  contracts the RETRY item settled. Shared credential refresh is likewise a
-  dependency outside the admission queues: an open can wait on a refresh a
-  backfill request started. (PRIO spar.)
+- **A request parked in rate admission holds its claim through a newly
+  published hold.** Net now claims per wire attempt and checks the hold gate
+  before the claim, after the grant and at dispatch, but a request already
+  waiting in `RateLimitGovernor::acquire_as` when a sibling publishes a hold
+  on its key learns of it only when admitted or when its deadline ends,
+  holding mailbox capacity meanwhile and possibly surfacing a timeout instead
+  of the hold. Closing it needs hold publication to wake pending rate
+  admission for that key. (NETCLAIM spar.)
 
 - **A reattach during cold start walks every remaining folder serially under
   the reopen lock.** `reattach/transaction.rs` runs `run_establish` inline,
@@ -434,14 +424,6 @@ by the yardstick, then build.
   `resume_from: None` despite the acknowledged prefix (`multiplexer/fusion.rs`,
   `inventory_walk.rs`). Seed the bookkeeping from the admitted cursor, without
   granting completion proof. Costs repair work, loses nothing. (ESTAB spar.)
-
-- **Net takes a request's concurrency claim before its first hold check.**
-  `crates/net/src/request.rs` acquires the logical request's concurrency
-  permits before the attempt loop reaches the `absorb_short_holds` check, so a
-  known-held Graph `$batch` envelope can queue for mailbox capacity before it
-  refuses, or sleep a short hold while holding capacity. It never dispatches
-  into the hold. Deciding a known hold before claim acquisition, keeping the
-  late dispatch check, would close it. (GRAPHHOLD2 spar.)
 
 - **A mutation campaign can resubmit at once after a zero or elapsed hint.**
   Net floors its own waits at local backoff, but the terminal attempt does not
@@ -612,22 +594,6 @@ by the yardstick, then build.
   is wrong; the Graph lane now loses only in-flight verdicts either way.
   Found while working the Graph bulk-drop item.
 
-- **A legacy IMAP switch away from a read-write selection still loses the
-  previous mailbox's evidence.** Account SELECTs now leave the previous
-  mailbox first (`ImapConnection::deselect_before_switch`: UNSELECT, else
-  CLOSE after an EXAMINE). What remains ambiguous: a read-write selection
-  (after a mutation lane) on a server with neither UNSELECT nor
-  CONDSTORE/QRESYNC/IMAP4rev2, and a refused deselection. Replacing the
-  member (`PooledConn::replace_selected_member`) would close it but was not
-  built: it leaves the checkout empty when the replacement fails (callers
-  read `conn.connection()` after a SELECT error, `get.rs` and
-  `retained.rs`), and callers that sampled `bytes_in()` before the SELECT
-  would subtract the old connection's counter from the new one. A
-  preparation step that takes the checkout by value after the retained
-  rechecks and returns a usable checkout or an account-side acquisition
-  error is the shape. The alternative is conservative reconciliation of
-  both candidate folders (explicit flag checks under each one's epoch).
-  (IMAPWALK2 spar.)
 - **No-UIDPLUS permanent delete can remove another client's `\Deleted`
   message: owner question.** `expunge_uids_or_fall_back`
   (`account/mutate.rs`) runs `UID SEARCH DELETED` then a mailbox-wide
@@ -644,6 +610,27 @@ by the yardstick, then build.
   withdraw permanent delete there.
 
 ## 5. Low priority
+
+- **JMAP's flags-only hydration keeps an unreachable arm that returns an empty
+  flag set.** `crates/jmap/src/sync/hydrate.rs` builds its per-item kind with a
+  `_ =>` arm that returns `FlagsOnly` with an empty `FlagSet` and
+  `Unavailable` for any projection but FlagsOnly and Metadata. The
+  projection guard near the top of the function refuses every other
+  projection, so it cannot run today, but `Account::get_stream`'s contract
+  says a `FlagsOnly` success carries the whole flag state, never an empty
+  set, and a later projection that slips past the guard would be reported as
+  an object with no flags. Make the arm an explicit refusal or remove it
+  (FLAGSONLY accounting, scout L2).
+
+- **The zoneless-offset-rule entry names a CalDAV reader gap that is closed.**
+  "A zoneless offset start's rule is refused wherever UTC changes its
+  meaning" (section 4) says the CalDAV reader would have to resolve a
+  synthetic fixed-offset VTIMEZONE from the resource "which `parse_vevents`
+  does not read today". CALDAVZONE gave CalDAV one zone context per resource,
+  its own VTIMEZONE read for projection, DURATION ends, recurrence dates and
+  writes, so the parenthesis is stale; the remaining CalDAV question is only
+  whether to write the synthetic definition. Reword that sentence when the
+  entry is next touched (CALDAVZONE accounting, scout neighbours).
 
 - **An id named both as an entry and as a removal on one inventory page has
   no order.** `publish_inventory` lays entries before removals; Graph delta
@@ -883,19 +870,18 @@ Narrow edge cases, audits with no known defect, and design work.
   by such a refusal at all. Either the engine re-walks inventory after a
   mid-session schema clear, or providers get a preflight door that judges
   their payload before establishment.
-- **JMAP scheduled sends could recover an unnamed submission id from
-  `createdIds`.** Both send doors now ask for `createdIds` and read the
-  Email's entry (`submitted_email_id`, `crates/jmap/src/sync/pim/submission.rs`),
-  but a scheduled send whose submission create answered no id is still
-  `ScheduledUnidentified`, though the map's `submit0` entry could name the
-  handle the user needs to cancel or reschedule it. Same contradiction rules
-  as the Email entry. (JMAPRESCHED.)
-- **JMAP failure records could name the staged Email from `createdIds`.** A
-  send whose submission went unanswered or was refused builds its record from
-  the create answer alone (`email_leg`); when that answer named no id, the
-  map's entry could identify the Email the user may need to find in Drafts.
-  A refused submission's cleanup destroy needs its own proof this request
-  created that Email before it trusts the map. (JMAPRESCHED spar.)
+- **A JMAP refused send's Email cleanup destroys unconditionally.**
+  `discard_created_send_email` (`crates/jmap/src/sync/pim/submission.rs`)
+  destroys the Email the create answer named after a proven submission
+  refusal with no `ifInState` or recheck, so a second client that edited,
+  filed or submitted the now-visible draft in between loses that work. Guard
+  the destroy (or leave the working copy and report it). (JMAPCAL2 spar.)
+- **A CalDAV series moved to another time of day keeps EXDATE values on the
+  old time.** CalDAV refuses a clock or all-day change with kept overrides,
+  but an edit on the same zone that moves `09:00` to `10:00` passes with
+  kept EXDATE / RDATE values at `09:00`, which then name no occurrence (the
+  JMAP side now refuses any written-start move over kept keys). Unverified;
+  read from `reference/caldav.md`. (JMAPCAL2.)
 - **Lateral findings from the review of the design-hunt batch, unverified.**
   Each wants its own check and, where marked, a ruling.
   - sync: the operator-override warning moved from `user_safe` to

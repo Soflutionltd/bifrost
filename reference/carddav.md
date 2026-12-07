@@ -681,6 +681,30 @@ and NOTHING when the home holds no collections - an empty walk is an empty
 backend, and a fabricated home scope would point every cursor and inventory
 request at a 404. Scope discovery uses cached collection URLs and sends no
 request, so its `bytes_in` is zero.
+
+`discover_topology` reports one namespace in the `carddav` family with
+key `configured`, scoped to the engine account. That binding identifies the
+configured CardDAV lane across opens, independent of the resolved home URL.
+The provider declares the family authoritative because it knows its configured
+lane. An enumerated empty home is complete. Refused resource types and
+unusable collection hrefs leave the namespace incomplete. An advertised
+directory used as the home is also incomplete because personal enumeration is
+skipped. Partial discovery still lists known collection scopes under their
+absolute DAV hrefs. Additional advertised homes outside the selected
+home leave the lane incomplete.
+
+A live poll certifies a checkpoint-bearing `CaughtUp` after a fresh matching
+collection ctag or a complete href listing and diff. Refusals and empty
+listings that the live diff treats as unobserved yield no frontier. The certificate covers continuation from the installed cursor.
+Consumer rebaseline enumerates the installed cursor's collection URL, including
+for legacy type scopes. One complete listing supplies the full-scope inventory
+and the href/etag baseline for the replacement change cursor. The inventory
+page carries no checkpoint. Only complete `Done` hands back the replacement
+cursor, so the next live poll can report a deletion of an href first seen
+during repair. A member refusal terminates the repair. The replacement
+starts without a ctag so the first live poll compares hrefs even if its tag
+matches the one sampled before the repair listing.
+
 `establish_initial_cursor`
 builds a hybrid cursor from the address book URL, the collection
 `getctag` when present, and a sorted href/etag snapshot. `changes_stream`
@@ -886,8 +910,8 @@ implementations - `AddressBookProps` (`<addressbook/>`, `<directory/>`, the priv
 `getcontenttype`, `address-data`) - plus its entry constructors. Every listing
 lane runs through `bifrost_dav_core::parse_multistatus`: address-book discovery,
 the depth-1 contact PROPFIND, and the `addressbook-multiget` /
-`addressbook-query` REPORT. The depth-0 `getctag` read is
-`parse_collection_property_in_namespace(xml, CALENDAR_SERVER_NAMESPACE, "getctag")`, and the snapshot codec, diff,
+`addressbook-query` REPORT. The depth-0 `getctag` read uses the same 207 driver and accepts a tag
+from the selected collection's response. The snapshot codec, diff,
 inventory projection and watermark slicer (`slice_after_watermark`) are the
 shared ones. `CardDavDialect` supplies the `CDAVCTAG1` magic and payload version;
 `DavCollectionAccount<D>` owns cursor validation and errors. `CardDavFailedResource` and `MultigetOutcome` are now aliases of
@@ -1027,12 +1051,11 @@ path with the origin-rooted `/.well-known/<service>` and clears query and
 fragment; unusable bases return `None` so discovery can try the configured base.
 Both helpers and their existing tests live in dav-core.
 
-Factory opens deliberately return an empty skipped-scope lane after successful
-discovery: every discovered collection has an independent sync scope. This is
-also true when composed into IMAP. Enterprise users expect all discovered
-collections to sync; there is no single-collection limit to report. Discovery
-failures still fail the standalone open and are classified skips at the IMAP
-composition boundary.
+Each discovered address book has an independent sync scope. A failed standalone
+home request fails open. A multistatus home listing can open its healthy
+collections while carrying refusals in `OpenedAccount::skipped_scopes`.
+An enterprise user should still see accessible collections without losing
+previously synced data from collections the server refused to enumerate.
 
 ## Shared entity validators
 

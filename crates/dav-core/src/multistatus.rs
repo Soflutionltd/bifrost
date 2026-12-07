@@ -44,6 +44,7 @@ use crate::xml::{
 pub enum MultistatusError {
     Xml(quick_xml::Error),
     Text(String),
+    Document(&'static str),
 }
 
 impl std::fmt::Display for MultistatusError {
@@ -51,6 +52,7 @@ impl std::fmt::Display for MultistatusError {
         match self {
             Self::Xml(error) => write!(f, "XML parse error: {error}"),
             Self::Text(error) => f.write_str(error),
+            Self::Document(error) => f.write_str(error),
         }
     }
 }
@@ -59,7 +61,7 @@ impl std::error::Error for MultistatusError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Xml(error) => Some(error),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Document(_) => None,
         }
     }
 }
@@ -302,6 +304,32 @@ impl<P: PropSet> ResponseParts<P> {
         self.href.as_deref()
     }
 
+    /// A refusal at the response level applies even when a propstat looks
+    /// successful. An unreadable status is still a refusal.
+    pub fn response_refused(&self) -> bool {
+        self.response_status
+            .is_some_and(|status| !status.is_success())
+    }
+
+    /// A collection whose type could not be observed may be a sync scope.
+    pub fn discovery_failure(&self, observed_type: bool) -> Option<FailedResource> {
+        if observed_type && self.href.is_some() && !self.response_refused() {
+            return None;
+        }
+        Some(FailedResource {
+            href: self.href.clone().unwrap_or_default(),
+            status: self
+                .response_status
+                .and_then(MemberStatus::code)
+                .filter(|code| !(200..300).contains(code))
+                .or_else(|| self.worst_failed_status()),
+        })
+    }
+
+    pub fn member_refused(&self) -> bool {
+        self.response_refused() || (self.saw_failed_propstat && !self.has_success_propstat)
+    }
+
     /// The readable response-level status code, when the server sent one.
     pub fn response_status(&self) -> Option<u16> {
         self.response_status.and_then(MemberStatus::code)
@@ -374,13 +402,7 @@ impl<P: PropSet> ResponseParts<P> {
     /// is not an absent one, so the caller preserves the local copy rather than
     /// emitting a `Destroyed`.
     pub fn failed_href(&self) -> Option<&str> {
-        if self.committed.is_collection() {
-            return None;
-        }
-        let response_failed = self
-            .response_status
-            .is_some_and(|status| !status.is_success());
-        if response_failed || (self.saw_failed_propstat && !self.has_success_propstat) {
+        if !self.committed.is_collection() && self.member_refused() {
             self.href.as_deref()
         } else {
             None
@@ -403,6 +425,20 @@ impl<P: PropSet> ResponseParts<P> {
             href: self.failed_href()?.to_string(),
             status: self.member_status_code(),
         })
+    }
+
+    /// A refused collection self-response or a member without an href makes
+    /// a snapshot listing unsuitable as a live frontier.
+    pub fn listing_failure(&self) -> Option<FailedResource> {
+        if self.href.is_none() || self.member_refused() {
+            return Some(FailedResource {
+                href: self.href.clone().unwrap_or_default(),
+                status: self
+                    .member_status_code()
+                    .filter(|status| !(200..300).contains(status)),
+            });
+        }
+        None
     }
 
     /// The href and body of a multiget response that yielded usable data.
@@ -509,6 +545,7 @@ pub fn parse_multistatus<S: MultiStatusSink>(
     let mut parts: ResponseParts<S::Props> = ResponseParts::default();
     let mut stack: Vec<XmlName> = Vec::new();
     let mut text = String::new();
+    let mut saw_root = false;
 
     loop {
         let (resolved, event) = reader
@@ -521,6 +558,18 @@ pub fn parse_multistatus<S: MultiStatusSink>(
             Event::End(element) => Some(resolved_xml_name(resolved, element.name().as_ref())),
             _ => None,
         };
+        if stack.is_empty() && matches!(event, Event::Start(_) | Event::Empty(_)) {
+            if saw_root
+                || !name
+                    .as_ref()
+                    .is_some_and(|name| name.is(DAV_NAMESPACE, "multistatus"))
+            {
+                return Err(MultistatusError::Document(
+                    "expected a DAV multistatus document",
+                ));
+            }
+            saw_root = true;
+        }
         match event {
             Event::Start(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
@@ -538,6 +587,11 @@ pub fn parse_multistatus<S: MultiStatusSink>(
             }
             Event::Empty(_) => {
                 let name = name.as_ref().expect("element event has a resolved name");
+                if name.is(DAV_NAMESPACE, "response") && !parts.in_response() {
+                    parts.begin_response();
+                    parts.end_response();
+                    sink.finish_response(&parts);
+                }
                 if parts.in_response() {
                     // `<status/>` is the driver's element in either position,
                     // and an empty one never reaches the `End` arm that reads
@@ -618,6 +672,11 @@ pub fn parse_multistatus<S: MultiStatusSink>(
         }
     }
 
+    if !saw_root || !stack.is_empty() {
+        return Err(MultistatusError::Document(
+            "incomplete DAV multistatus document",
+        ));
+    }
     Ok(())
 }
 

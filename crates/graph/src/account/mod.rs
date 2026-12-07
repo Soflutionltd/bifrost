@@ -130,6 +130,7 @@ pub(crate) struct GraphAccount {
     /// The account's primary SMTP, captured at open from the Graph
     /// profile. Seeds the `GetUserSettings` Autodiscover lookups.
     pub(crate) user_email: Option<String>,
+    pub(crate) shared_namespace_authoritative: bool,
     /// The primary mailbox's recursive folder listing as it was read at
     /// `open`, handed to the first cursor-scope discovery instead of
     /// making it walk the hierarchy a second time.
@@ -222,6 +223,7 @@ impl GraphAccount {
             public_folders: public_folders::PublicFolders::new(public_folders),
             user_email,
             open_folder_seed: Arc::default(),
+            shared_namespace_authoritative: true,
         }
     }
 
@@ -505,9 +507,11 @@ impl AccountFactory for GraphAccountFactory {
             // found" and the account still opens with its configured
             // mailboxes, rather than failing the whole open.
             let mut skipped_scopes: Vec<SkippedScope> = Vec::new();
+            account.shared_namespace_authoritative = !delegate_discovery;
             if delegate_discovery && let Some(email) = user_email.as_deref() {
                 match account.discover_shared_mailboxes(email).await {
                     Ok(discovered) => {
+                        account.shared_namespace_authoritative = true;
                         // Route the empty-discovery case through the same
                         // helper as a non-empty one, so config-supplied
                         // entries always get the empty-drop / dedup
@@ -534,6 +538,19 @@ impl AccountFactory for GraphAccountFactory {
                         });
                     }
                 }
+            }
+            if delegate_discovery && user_email.is_none() {
+                skipped_scopes.push(SkippedScope {
+                    scope: bifrost_types::ErrorScope::Account,
+                    error: graph_error::into_account_error(
+                        crate::error::GraphError::Configuration {
+                            message: "delegate discovery requires a primary SMTP address".into(),
+                        },
+                        graph_error::GraphErrorContext::graph(
+                            bifrost_types::AccountOperation::Discover,
+                        ),
+                    ),
+                });
             }
             let folders = client.list_mail_folders_recursive().await.map_err(|e| {
                 super::account::graph_error::into_account_error(
@@ -657,6 +674,10 @@ impl Account for GraphAccount {
         sync_event_stream(scopes::discover_cursor_scope_events(self.clone()))
     }
 
+    fn discover_topology(&self) -> AccountStream<SyncEvent<bifrost_types::TopologyDiscovery>> {
+        sync_event_stream(scopes::discover_topology_events(self.clone()))
+    }
+
     fn discover_memberships(&self) -> AccountStream<SyncEvent<MembershipScope>> {
         sync_event_stream(scopes::discover_membership_events(self.clone()))
     }
@@ -705,6 +726,17 @@ impl Account for GraphAccount {
 
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent> {
         self.inventory_walk(scope, inventory::ProofExtent::Scope)
+    }
+
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<bifrost_types::RebaselineDomain, AccountError> {
+        inventory::rebaseline_domain(cursor)
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        inventory::rebaseline_stream(self.clone(), cursor)
     }
 
     // The backfill door. Same walk as `inventory_stream`, but the engine's

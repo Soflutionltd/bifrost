@@ -395,6 +395,10 @@ async fn validate_and_seed(
         ),
     ];
     let mut registry = Registry::new(primary);
+    registry.topology_accounts = session.accounts().cloned().collect();
+    registry
+        .topology_accounts
+        .sort_by(|a, b| a.as_str().cmp(b.as_str()));
     let lifecycle_mailbox_state = mailbox_state.clone();
 
     // Foreign (shared/delegate) accounts: the session lists every
@@ -459,6 +463,7 @@ async fn validate_and_seed(
                 // and report the omission. Reopen re-reads the
                 // session, so a restored grant or a recovered
                 // server brings the share back.
+                registry.topology_skips.insert(foreign_id, skip.clone());
                 skipped_scopes.push(skip);
             }
         }
@@ -4351,6 +4356,67 @@ mod tests {
                 .get(&qualified)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn topology_preserves_a_failed_share_without_withholding_primary_authority() {
+        use bifrost_types::{
+            NamespaceDisposition, ScopePresence, SyncEvent, TopologyDiscovery, TopologyEvidence,
+        };
+
+        let client = scripted_client([
+            open_reply("primary", "p"),
+            method_error("shared", "forbidden"),
+        ]);
+        let primary = client.primary_account::<capability::Mail>().unwrap();
+        let seeded = validate_and_seed(&client, &primary).await.unwrap();
+        let mut topology = super::super::discover::topology(&seeded.registry);
+        let Some(SyncEvent::Batch(batch)) = topology.next().await else {
+            panic!("expected topology evidence");
+        };
+        let mut evidence = TopologyEvidence::default();
+        for item in batch.items {
+            match item {
+                TopologyDiscovery::Namespace(namespace) => evidence.namespaces.push(namespace),
+                TopologyDiscovery::Families {
+                    authoritative,
+                    complete,
+                } => {
+                    evidence.authoritative_families = authoritative;
+                    evidence.families_complete = complete;
+                }
+                _ => panic!("unexpected JMAP topology evidence"),
+            }
+        }
+        let primary = &evidence.namespaces[0];
+        let shared = &evidence.namespaces[1];
+        assert_eq!(primary.namespace.key, "primary");
+        assert_eq!(shared.namespace.key, "shared");
+        assert!(matches!(
+            primary.disposition,
+            NamespaceDisposition::Complete
+        ));
+        assert!(
+            matches!(&shared.disposition, NamespaceDisposition::Incomplete(skips)
+            if skips.len() == 1 && skips[0].scope == seeded.skipped_scopes[0].scope)
+        );
+        let email = CursorScope::Type(ObjectType::Email);
+        let share_scope = CursorScope::Folder(foreign::encode_foreign_account("shared"));
+        assert_eq!(
+            evidence.presence(&email, &primary.namespace),
+            ScopePresence::Present
+        );
+        assert_eq!(
+            evidence.presence(&share_scope, &shared.namespace),
+            ScopePresence::Unknown
+        );
+        assert!(evidence.families_complete);
+        assert_eq!(
+            evidence.authoritative_families,
+            vec![primary.namespace.family.clone()]
+        );
+        assert!(!evidence.discovery_complete());
+        assert!(matches!(topology.next().await, Some(SyncEvent::Done(None))));
     }
 
     #[tokio::test]

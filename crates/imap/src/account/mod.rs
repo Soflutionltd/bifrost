@@ -66,6 +66,7 @@ mod submission;
 mod targets;
 #[cfg(test)]
 mod test_support;
+mod topology;
 mod wakes;
 
 // pub: consumers register this factory with bifrost-sync without naming ImapAccount.
@@ -460,6 +461,8 @@ pub(crate) struct ImapAccountInner {
     /// Persistent enumeration gaps; open and container snapshots expose the
     /// same classified failures so missing shares never look like deletions.
     pub(crate) discovery_skips: Vec<bifrost_types::SkippedScope>,
+    /// Advisory MYRIGHTS failures and LIST coverage gaps that withhold topology authority.
+    pub(crate) topology_probe_skips: Vec<bifrost_types::SkippedScope>,
 }
 
 pub(crate) struct ImapAccountParts {
@@ -476,6 +479,7 @@ pub(crate) struct ImapAccountParts {
     pub(crate) dav_scopes: DavScopeIndex,
     pub(crate) submission: Option<Arc<SubmissionTransport>>,
     pub(crate) discovery_skips: Vec<bifrost_types::SkippedScope>,
+    pub(crate) topology_probe_skips: Vec<bifrost_types::SkippedScope>,
 }
 
 impl ImapAccount {
@@ -547,6 +551,7 @@ impl ImapAccount {
                 dav_scopes: parts.dav_scopes,
                 submission: parts.submission,
                 discovery_skips: parts.discovery_skips,
+                topology_probe_skips: parts.topology_probe_skips,
             }),
         }
     }
@@ -1046,6 +1051,10 @@ impl Account for ImapAccount {
     }
 
     // Account: discovers engine cursor scopes from the folder registry; direct users call LIST.
+    fn discover_topology(&self) -> AccountStream<SyncEvent<bifrost_types::TopologyDiscovery>> {
+        topology::discover(self.clone())
+    }
+
     fn discover_cursor_scopes(&self) -> AccountStream<SyncEvent<CursorScope>> {
         scopes::discover_cursor_scopes(self.clone())
     }
@@ -1070,6 +1079,17 @@ impl Account for ImapAccount {
     }
 
     // Account: emits engine inventory batches; direct users compose UID SEARCH/FETCH.
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<bifrost_types::RebaselineDomain, AccountError> {
+        inventory::rebaseline_domain(self, cursor)
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        inventory::rebaseline_stream(self.clone(), cursor)
+    }
+
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent> {
         inventory::inventory_stream(self.clone(), scope)
     }

@@ -321,6 +321,34 @@ pub trait Account: Send + Sync {
     #[admission(DiscoverCursorScopes)]
     fn discover_cursor_scopes(&self) -> AccountStream<SyncEvent<CursorScope>>;
 
+    /// Discover cursor scopes with explicit namespace dispositions. The
+    /// fallback keeps legacy discovery order and certifies no absence.
+    #[admission(DiscoverCursorScopes)]
+    fn discover_topology(&self) -> AccountStream<SyncEvent<crate::TopologyDiscovery>> {
+        use futures::StreamExt as _;
+
+        Box::pin(self.discover_cursor_scopes().map(|event| {
+            match event {
+                SyncEvent::Batch(batch) => SyncEvent::Batch(crate::Batch {
+                    items: batch
+                        .items
+                        .into_iter()
+                        .map(crate::TopologyDiscovery::Unclassified)
+                        .collect(),
+                    page_boundary: batch.page_boundary,
+                    server_latency: batch.server_latency,
+                    bytes_in: batch.bytes_in,
+                    checkpoint: batch.checkpoint,
+                }),
+                SyncEvent::Progress(progress) => SyncEvent::Progress(progress),
+                SyncEvent::Warning(warning) => SyncEvent::Warning(warning),
+                SyncEvent::Terminated(error) => SyncEvent::Terminated(error),
+                SyncEvent::Done(checkpoint) => SyncEvent::Done(checkpoint),
+                SyncEvent::CaughtUp { checkpoint, .. } => SyncEvent::Done(checkpoint),
+            }
+        }))
+    }
+
     /// Membership-scope discovery: what containers can the consumer
     /// ask about (folder trees, labels, mailboxes, queries)? Bounded.
     #[admission(DiscoverMemberships)]
@@ -351,6 +379,50 @@ pub trait Account: Send + Sync {
     /// in its checkpoint.
     #[admission(SyncInventory)]
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent>;
+
+    /// Whether this cursor still addresses the native selection behind its
+    /// scope key. This is a pure classifier. Return true only on a proven
+    /// selection change. Cursor decoding faults keep their usual recovery.
+    #[admission(exempt)]
+    fn cursor_selection_changed(&self, _cursor: &ChangeCursor) -> bool {
+        false
+    }
+
+    /// Describe the exact domain of the installed cursor before opening an
+    /// authoritative consumer rebaseline walk. This is a local cursor
+    /// classification with no provider I/O. A provider that cannot recover
+    /// the exact domain from this cursor must refuse.
+    #[admission(exempt)]
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<crate::RebaselineDomain, AccountError> {
+        Err(AccountError::unsupported(
+            AccountOperation::SyncInventory,
+            cursor.server_state.protocol.into(),
+        ))
+    }
+
+    /// Enumerate the domain described by `rebaseline_domain` for this same
+    /// installed cursor, and rebase it. Pages carry no checkpoint. A complete
+    /// `Done` carries `Checkpoint::Change(R)`: a cursor for the same scope
+    /// and domain that the engine installs in place of the old one, and
+    /// that must satisfy sighting closure - the walk's entries minus its
+    /// removals EQUAL the domain's membership at R, with each entry's content
+    /// current at R or replayed by the continuation from R, so a sighting
+    /// later deleted is reported by that continuation. A listing whose
+    /// completeness at one state cannot be proven (torn offset paging, a
+    /// change feed that cannot bridge to R) reports degraded coverage or no
+    /// checkpoint, and the demand stays owed. The engine holds the scope's
+    /// live drive lease for the whole walk. Contract in `reference/sync.md`,
+    /// "Rebaseline sweeps".
+    #[admission(SyncInventory)]
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        unsupported_inventory_stream(
+            AccountOperation::SyncInventory,
+            cursor.server_state.protocol.into(),
+        )
+    }
 
     /// Resume an in-progress inventory cursor that was consumer-acknowledged
     /// at a page boundary. `None` means this protocol has no resumable
@@ -598,7 +670,9 @@ pub trait Account: Send + Sync {
     fn set_viewed_scopes(&self, _scopes: &[CursorScope]) {}
 
     /// Post-cursor diff. Yields `Change` (the sum of `ObjectChange`
-    /// and `ScopeChange`).
+    /// and `ScopeChange`). A provider that can prove coverage to a live
+    /// frontier may end with `SyncEvent::CaughtUp`. Plain `Done` carries
+    /// no such proof.
     ///
     /// **The stream must tolerate being dropped while a poll is pending, and
     /// the account must remain usable afterwards.** This is not only a teardown

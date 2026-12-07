@@ -131,6 +131,7 @@ mod maintenance;
 mod orphan_teardown;
 mod passthrough;
 mod reattach;
+mod rebaseline;
 mod recovery;
 pub(crate) mod supervisor;
 mod teardown;
@@ -142,12 +143,16 @@ use supervisor::{ReopenRequest, ReopenSender, Stamp, SupervisorRequest};
 #[cfg(test)]
 mod parking_tests;
 #[cfg(test)]
+mod rebaseline_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topology_tests;
 
 // Re-imported at the parent so every sibling module reaches them through
 // its own `use super::*`, exactly as they reached each other while this
 // was one file.
-use attach::{discover_scopes_from, link_discovered_memberships, wait_for_real_subscriber};
+use attach::{discover_topology_from, link_discovered_memberships, wait_for_real_subscriber};
 use backfill::{BackfillWiring, run_backfill_orchestrator};
 use backfill_bound::BackfillBound;
 use context::{AccountSlot, SlotContext, WorkerTask};
@@ -1088,18 +1093,30 @@ impl SyncEngine {
     /// capacity checks. The call records interest synchronously and needs no
     /// Tokio runtime.
     ///
-    /// After account replacement, assert the view again against its topology.
-    /// A folder name alone cannot establish continuity across replacement.
+    /// `revision` is the topology the view was decided against
+    /// ([`Self::topology`]). A replacement clears the view and publishes
+    /// `AccountControl::Replaced`; a view naming an older revision, or one of
+    /// an earlier attachment, is refused with [`Error::StaleTopology`] and
+    /// changes nothing, because a folder name alone cannot establish
+    /// continuity across replacement. An Outlook user whose folder stays open
+    /// through a reconnect expects it to keep refreshing, so the consumer
+    /// re-asserts the view on `Replaced`; a stale handler must not pin a
+    /// reused scope id to a different folder.
     pub fn set_viewed_scopes(
         &self,
         account_id: &AccountId,
+        revision: crate::TopologyRevision,
         scopes: &[CursorScope],
     ) -> Result<(), Error> {
         let slot = self.slot(account_id)?;
-        let mut viewed = slot
+        let mut state = slot
             .viewed_scopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.topology.revision != revision {
+            return Err(Error::StaleTopology(account_id.clone()));
+        }
+        let viewed = &mut state.scopes;
         let current = slot.current.load_full();
         let mut next = HashMap::with_capacity(scopes.len());
         let mut wakes = Vec::new();
@@ -1118,6 +1135,18 @@ impl SyncEngine {
             wake.enqueue(&slot.scope_tokens, scope);
         }
         Ok(())
+    }
+
+    /// The scope topology of the installed incarnation as of its latest
+    /// attach or replacement cutover, with the revision
+    /// [`Self::set_viewed_scopes`] takes.
+    pub fn topology(&self, account_id: &AccountId) -> Result<crate::AccountTopology, Error> {
+        let slot = self.slot(account_id)?;
+        let state = slot
+            .viewed_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(state.topology.clone())
     }
 
     /// Acknowledge a publication after committing its items to the consumer store.
@@ -1139,6 +1168,30 @@ impl SyncEngine {
     ) -> Result<crate::AckOutcome, Error> {
         let tx = self.slot(account_id)?.writer();
         tx.ack(token).await
+    }
+
+    /// Acknowledge a destructive Topology marker (`Change::Rebaseline(
+    /// Rebaseline::Topology { demand: Some(_), .. })`) once the consumer has
+    /// committed, at the marker's stream position, every removal its
+    /// evidence authorizes, with `TopologyVerdict::Reconciled` if it holds no
+    /// scope the evidence leaves `Unknown`, else `Unresolved`. The token is
+    /// [`crate::delivery::MultiplexerEvent::topology_token`]. One logical projection per
+    /// account: an acknowledgement from any receiver answers for all.
+    ///
+    /// A token for an issuance that is no longer current settles nothing and
+    /// answers [`crate::TopologyAckOutcome::Stale`]; the stream carries the
+    /// current marker. A later `Reconciled` for the same issuance may follow
+    /// an `Unresolved`.
+    pub async fn ack_topology(
+        &self,
+        account_id: &AccountId,
+        token: crate::TopologyToken,
+        verdict: bifrost_types::TopologyVerdict,
+    ) -> Result<crate::TopologyAckOutcome, Error> {
+        self.slot(account_id)?
+            .writer()
+            .ack_topology(token, verdict)
+            .await
     }
 
     /// Read the attached writer's change cursor and its lane generation
@@ -1201,6 +1254,17 @@ impl SyncEngine {
         self.debt_support_consented(account_id)
             .await
             .map(crate::cursor::DebtLedger::without_support_text)
+    }
+
+    /// List outstanding consumer rebaseline obligations for this account.
+    /// Detached accounts expose their last durable ledger.
+    pub async fn rebaseline_demands(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<crate::RebaselineDemand>, Error> {
+        self.debt_support_consented(account_id)
+            .await
+            .map(|ledger| ledger.rebaseline_demands().to_vec())
     }
 
     /// Full historical debt diagnostics, including support-only free text.

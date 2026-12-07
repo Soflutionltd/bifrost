@@ -381,7 +381,7 @@ impl SyncEngine {
         // is discarded, not refused: refusing failed every attach of the
         // account forever, and an enterprise user whose mailbox stops syncing
         // over bookkeeping they never see expects it to resync instead. The
-        // discard is the account-wide clear with an EMPTY ledger: rows kept
+        // discard is the account-wide clear with a rebaseline-only ledger: rows kept
         // without their ledger would resume past debt nobody remembers, keep
         // completion markers that suppress the re-walk, and keep rows a
         // forgotten purge mark condemned, so sync restarts from empty
@@ -389,8 +389,8 @@ impl SyncEngine {
         // stay missing), operator waivers and blocks, discharge audits and
         // retry budgets. A saved receipt handed to `attach_resuming` can bring
         // an old observation back as fresh debt, without the operator
-        // decision that may have closed it. Nothing here reconciles the
-        // consumer's existing projection. A downgrade takes the same path; no
+        // decision that may have closed it. The account demand survives the
+        // clear so the consumer projection can be reconciled. A downgrade takes the same path; no
         // compatibility is owed across builds. Any other ledger read error is
         // the store's and fails the attach with nothing touched.
         let pending_coverage = match writer::restore_proof_order(
@@ -409,8 +409,10 @@ impl SyncEngine {
                 // An error here is an unconfirmed outcome (the clear may have
                 // landed with its reply lost); the next attach reads whichever
                 // state committed.
+                let mut ledger = crate::DebtLedger::default();
+                ledger.rebaseline_after_account_clear(crate::RebaselineReason::UnreadableLedger);
                 fenced
-                    .clear_account_checkpoints(&account_id, crate::cursor::DebtLedger::default())
+                    .clear_account_checkpoints(&account_id, ledger)
                     .await?;
                 tracing::error!(
                     target: "bifrost.sync.attach",
@@ -469,7 +471,7 @@ impl SyncEngine {
         // defer those walks until the slot can be subscribed to, so
         // consumers observe cold-start data the same way they observe
         // live changes.
-        let scopes = self.discover_scopes(opened.as_ref()).await?;
+        let (scopes, evidence) = discover_topology_from(opened.as_ref()).await?;
         // Discovery is the account's cursor model, including scopes deferred
         // to inventory that hold no cursor yet; lifecycle mapping reads it.
         cursors.note_discovered(&scopes);
@@ -915,10 +917,36 @@ impl SyncEngine {
         // object's inventory copy.
         let live_supersedes = Arc::new(LiveSupersedes::new());
 
+        // The attach's Topology marker, installed before the slot is
+        // published, so every numbered receiver's first item is it (ruling 10
+        // of the consumer rebaseline design). Binding the gate to the ledger
+        // here lets the writer reach the issuance before anyone subscribes.
+        // The account demand is read after establishment, which can clear the
+        // account and write a new one.
+        let _ = delivery.claim_ledger(&pending_coverage);
+        let account_demand = writer
+            .get_ledger()
+            .await?
+            .rebaseline_demands()
+            .iter()
+            .find(|demand| demand.target == crate::RebaselineTarget::Account)
+            .map(|demand| demand.id);
+        delivery.set_topology_demand(account_demand);
+        delivery.install_topology(evidence.clone());
+        writer.activate_topology().await?;
+
         // The slot-wide handle bundle every spawned worker below shares.
         // Cheap to clone; see `SlotContext`.
-        let ctx = Arc::new(AccountSlot {
-            viewed_scopes: Default::default(),
+        let ctx = Arc::new_cyclic(|self_ref| AccountSlot {
+            self_ref: std::sync::Weak::clone(self_ref),
+            viewed_scopes: std::sync::Mutex::new(crate::consumer::ViewState::attached(
+                scopes.clone(),
+                open_skips
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                evidence,
+            )),
             cutover_sealed: Default::default(),
             bandwidth_budget: bandwidth_budget.clone(),
             factory: Arc::clone(&factory),
@@ -1026,6 +1054,7 @@ impl SyncEngine {
                             inventory_ctx,
                             deferred_inventory_scopes,
                             recorded,
+                            false,
                         )
                         .await;
                     },
@@ -1040,6 +1069,16 @@ impl SyncEngine {
                 &account_span,
                 crate::engine::context::WorkerRole::ReopenListener,
                 super::supervisor::run(Arc::clone(&ctx), reopen_rx),
+            )),
+        );
+
+        let rebaseline_ctx = Arc::clone(&ctx);
+        spawn(
+            crate::engine::context::WorkerRole::Rebaseline,
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::Rebaseline,
+                super::rebaseline::run(rebaseline_ctx),
             )),
         );
 
@@ -1088,10 +1127,6 @@ impl SyncEngine {
 
     // ---------- internal helpers ----------
 
-    async fn discover_scopes(&self, account: &dyn Account) -> Result<Vec<CursorScope>, Error> {
-        discover_scopes_from(account).await
-    }
-
     /// Attach preflights every durable row before this shared decision, since
     /// one unreadable row requires an account-wide reset before any scope starts.
     /// Inventory is deferred until subscription so cold-start mail is delivered.
@@ -1104,8 +1139,37 @@ impl SyncEngine {
         cursors: Arc<CursorRegistry>,
         fence: crate::cursor::ScopeFence,
     ) -> Result<Established, Error> {
+        let mut fence = fence;
+        // A crash immediately after a slot cutover can leave the previous
+        // native selection's row durable. Reject it before any live drive.
+        if lane
+            .checkpoint
+            .as_ref()
+            .is_some_and(|cursor| account.cursor_selection_changed(cursor))
+        {
+            let epoch = cursors.lifecycle_epoch(&scope);
+            match super::establish::retire_for_classified_restart(control, writer, &scope).await {
+                Ok(()) => {}
+                Err(Error::ShuttingDown) => return Err(Error::ShuttingDown),
+                Err(_) => return Ok(Established::PurgeBlocked(epoch)),
+            }
+            fence = control.publication_ledger().scope_fence(&scope);
+            lane = writer
+                .get_change_cursor_classified(scope.clone(), None)
+                .await
+                .map_err(|read| match read {
+                    ChangeRead::PurgeBlocked(error) | ChangeRead::Failed(error) => error,
+                })?;
+        }
         let fresh = lane.checkpoint.is_none();
-        match super::establish::establishment(account, &scope, lane.checkpoint.clone()).await? {
+        let decision =
+            super::establish::establishment(account, &scope, lane.checkpoint.clone()).await?;
+        if let Some(reason) = super::establish::rebaseline_reason(fresh, &decision) {
+            writer
+                .ensure_rebaseline_demand(scope.clone(), fence, reason)
+                .await?;
+        }
+        match decision {
             super::establish::Establishment::Ready(cursor) => {
                 // Nothing publishes yet, so no establishment owner is needed:
                 // the lineage judgement runs before any producer exists.
@@ -1117,7 +1181,6 @@ impl SyncEngine {
                 // Producers start only after attach, and each reads the scope
                 // fence when it starts, so the fence a bootstrap begin moves
                 // needs no carrying here.
-                let mut fence = fence;
                 match super::establish::ready_lineage(
                     account, writer, &scope, &cursor, origin, &mut fence, &mut lane,
                 )
@@ -1234,19 +1297,64 @@ impl SyncEngine {
     }
 }
 
-pub(super) async fn discover_scopes_from(account: &dyn Account) -> Result<Vec<CursorScope>, Error> {
-    let mut out = Vec::new();
-    let mut stream = account.discover_cursor_scopes();
+pub(super) async fn discover_topology_from(
+    account: &dyn Account,
+) -> Result<(Vec<CursorScope>, bifrost_types::TopologyEvidence), Error> {
+    use bifrost_types::{TopologyDiscovery, TopologyEvidence};
+
+    let mut scopes = Vec::new();
+    let mut evidence = TopologyEvidence::default();
+    let mut finished = false;
+    let mut has_unclassified = false;
+    let mut stream = account.discover_topology();
     while let Some(event) = stream.next().await {
         match event {
-            SyncEvent::Batch(batch) => out.extend(batch.items),
-            SyncEvent::Done(_) => break,
+            SyncEvent::Batch(batch) => {
+                for item in batch.items {
+                    match item {
+                        TopologyDiscovery::Namespace(namespace) => {
+                            scopes.extend(namespace.discovered.iter().cloned());
+                            evidence.namespaces.push(namespace);
+                        }
+                        TopologyDiscovery::Unclassified(scope) => {
+                            has_unclassified = true;
+                            scopes.push(scope);
+                        }
+                        TopologyDiscovery::Families {
+                            authoritative,
+                            complete,
+                        } => {
+                            evidence.authoritative_families = authoritative;
+                            evidence.families_complete = complete;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SyncEvent::Done(_) => {
+                finished = true;
+                break;
+            }
             SyncEvent::Terminated(err) => return Err(Error::Account(err)),
-            SyncEvent::Progress(_) | SyncEvent::Warning(_) => {}
             _ => {}
         }
     }
-    Ok(out)
+    // A truncated listing can omit namespaces, and unclassified scopes can
+    // hide bindings. Keep the positive scope list for establishment in both
+    // cases, but remove any authority to infer a historical scope's absence.
+    if !finished || has_unclassified {
+        evidence.authoritative_families.clear();
+        evidence.families_complete = false;
+        for namespace in &mut evidence.namespaces {
+            if matches!(
+                namespace.disposition,
+                bifrost_types::NamespaceDisposition::Complete
+            ) {
+                namespace.disposition = bifrost_types::NamespaceDisposition::Incomplete(Vec::new());
+            }
+        }
+    }
+    Ok((scopes, evidence))
 }
 
 /// One deferred establishment waiting in, or walking for, the worker.
@@ -1280,7 +1388,7 @@ struct QueuedEstablishment {
 
 /// What one walk attempt hands back to the dispatcher.
 enum Step {
-    Requeue(QueuedEstablishment),
+    Requeue(Box<QueuedEstablishment>),
     Finished,
 }
 
@@ -1306,6 +1414,7 @@ pub(super) async fn run_deferred_inventory_establishment(
     ctx: SlotContext,
     scopes: Vec<DeferredInventory>,
     recorded: crate::types::AccountGeneration,
+    reread: bool,
 ) {
     use futures::stream::FuturesUnordered;
     let now = tokio::time::Instant::now();
@@ -1319,7 +1428,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             provenance: recorded,
             rank,
             failures: 0,
-            reread: false,
+            reread,
         })
         .collect();
     // Membership refreshes after an establishment are account-wide walks of
@@ -1351,6 +1460,7 @@ pub(super) async fn run_deferred_inventory_establishment(
                 .viewed_scopes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scopes
                 .clone();
             let Some(index) = queue
                 .iter()
@@ -1381,7 +1491,7 @@ pub(super) async fn run_deferred_inventory_establishment(
             () = ctx.shutdown.cancelled(), if running.is_empty() => return,
             Some(step) = running.next(), if !running.is_empty() => {
                 if let Step::Requeue(item) = step {
-                    queue.push(item);
+                    queue.push(*item);
                 }
             }
             () = async {
@@ -1412,6 +1522,35 @@ fn establishment_cap(ctx: &SlotContext) -> usize {
         .as_ref()
         .establishment_concurrency()
         .map_or(engine, |provider| provider.get().min(engine))
+}
+
+/// Start a deferred-inventory worker for a reattach's walking
+/// establishments, owned by the incarnation the cutover installed. Each item
+/// rereads its lane under its owner before it walks. Tracked with the slot's
+/// workers so detach aborts it; a worker started after detach took the list
+/// ends at its shutdown arms.
+pub(super) fn spawn_deferred_walks(
+    slot: &SlotContext,
+    walks: Vec<DeferredInventory>,
+    installed: crate::types::AccountGeneration,
+) {
+    let ctx = Arc::clone(slot);
+    let join = tokio::spawn(crate::telemetry::worker(
+        &slot.span,
+        crate::engine::context::WorkerRole::DeferredInventory,
+        async move {
+            run_deferred_inventory_establishment(ctx, walks, installed, true).await;
+        },
+    ));
+    let abort = join.abort_handle();
+    slot.workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(crate::engine::context::WorkerTask {
+            role: crate::engine::context::WorkerRole::DeferredInventory,
+            join,
+            abort,
+        });
 }
 
 /// One attempt at one deferred establishment.
@@ -1445,7 +1584,7 @@ async fn walk_deferred_item(
                    provenance: crate::types::AccountGeneration,
                    failures: u32,
                    reread: bool| {
-        Step::Requeue(QueuedEstablishment {
+        Step::Requeue(Box::new(QueuedEstablishment {
             inventory,
             until,
             parked,
@@ -1453,7 +1592,7 @@ async fn walk_deferred_item(
             rank,
             failures,
             reread,
-        })
+        }))
     };
     // Subscription is not permanent: the last reader may leave during a
     // walk or between scopes. Keep undelivered work here until a reader
@@ -1537,7 +1676,9 @@ async fn walk_deferred_item(
             // durable row as it stands now, read under the owner.
             if reread {
                 let current = account.load_full();
-                match reread_deferred(current.as_ref().as_ref(), &ctx, &scope).await {
+                match reread_deferred(current.as_ref().as_ref(), &ctx, &scope, inventory.fence)
+                    .await
+                {
                     Reread::Walk(lane_generations, kind) => {
                         inventory.lane_generations = lane_generations;
                         inventory.kind = kind;
@@ -1641,6 +1782,23 @@ async fn walk_deferred_item(
                 || parked_generation.is_some_and(|generation| generation != walked_generation)
             {
                 return Step::Finished;
+            }
+            // Admitted against a replacement the item's lane read predates:
+            // its cached kind (a fresh start, a resume position, a provisional
+            // row the cutover's commit may have condemned) belongs to the
+            // retired incarnation. Read the lane again under the owner, as the
+            // replacement's own worker does, before walking anything.
+            if walked_generation != provenance {
+                drop(admitted);
+                drop(owner_guard);
+                return requeue(
+                    inventory,
+                    tokio::time::Instant::now(),
+                    parked_generation,
+                    walked_generation,
+                    failures,
+                    true,
+                );
             }
             // The pre-walk fence check again, now that every wait above - a
             // pause, a throttle, admission - is behind us. A reset can commit
@@ -1923,7 +2081,12 @@ enum Reread {
 
 /// Re-read the scope's change row for a retry, held under its establishment
 /// owner, and decide how the next attempt starts from it.
-async fn reread_deferred(account: &dyn Account, ctx: &SlotContext, scope: &CursorScope) -> Reread {
+async fn reread_deferred(
+    account: &dyn Account,
+    ctx: &SlotContext,
+    scope: &CursorScope,
+    fence: crate::cursor::ScopeFence,
+) -> Reread {
     let writer = ctx.writer();
     let lane = match writer
         .get_change_cursor_classified(scope.clone(), None)
@@ -1935,18 +2098,32 @@ async fn reread_deferred(account: &dyn Account, ctx: &SlotContext, scope: &Curso
         Err(ChangeRead::Failed(_)) => return Reread::Failed,
     };
     let generations = lane.generations();
-    match lane.checkpoint {
-        None => Reread::Walk(generations, DeferredKind::Start(scope.clone())),
+    let (kind, reason) = match lane.checkpoint {
+        None => (
+            DeferredKind::Start(scope.clone()),
+            Some(crate::RebaselineReason::MissingCheckpoint),
+        ),
         Some(cursor) => {
             let resumable = account.is_inventory_cursor(&cursor)
                 || account.inventory_resume_stream(cursor.clone()).is_some();
-            if resumable {
-                Reread::Walk(generations, DeferredKind::Resume(cursor))
-            } else {
-                Reread::Listener
+            if !resumable {
+                return Reread::Listener;
             }
+            let reason = super::establish::inventory_resume_demand(&cursor);
+            (DeferredKind::Resume(cursor), reason)
         }
+    };
+    if let Some(reason) = reason
+        && let Err(error) = writer
+            .ensure_rebaseline_demand(scope.clone(), fence, reason)
+            .await
+    {
+        return match error {
+            Error::Superseded => Reread::Invalidated,
+            _ => Reread::Failed,
+        };
     }
+    Reread::Walk(generations, kind)
 }
 
 /// Park until a NUMBERED subscriber - one that can acknowledge - is present
@@ -2244,10 +2421,11 @@ mod tests {
         account.resume_inventory_classifier = Some(false);
         let cursors = Arc::new(CursorRegistry::new());
 
-        let (writer_tx, _writer_rx) = mpsc::channel(1);
+        let (writer_tx, mut writer_rx) = mpsc::channel(1);
         let writer = WriterHandle::new(writer_tx);
-        let established = SyncEngine::establish_one(
-            &crate::delivery::tests::lag_test_control(),
+        let control = crate::delivery::tests::lag_test_control();
+        let establish = SyncEngine::establish_one(
+            &control,
             &writer,
             &account,
             scope.clone(),
@@ -2259,9 +2437,20 @@ mod tests {
             },
             Arc::clone(&cursors),
             crate::cursor::PendingCoverage::initial_fence(),
-        )
-        .await
-        .expect("stored cursor is deferred for the resume guard");
+        );
+        tokio::pin!(establish);
+        let request = tokio::select! {
+            request = writer_rx.recv() => request.expect("demand before deferred publication"),
+            _ = &mut establish => panic!("establishment returned before recording the demand"),
+        };
+        let writer::WriterRequest::EnsureRebaselineDemand { reason, done, .. } = request else {
+            panic!("expected a demand");
+        };
+        assert_eq!(reason, crate::RebaselineReason::UntrustedInventoryResume);
+        done.send(Ok(())).expect("establishment awaits persistence");
+        let established = establish
+            .await
+            .expect("stored cursor is deferred for the resume guard");
 
         let Established::Scope(InitialScope::DeferredInventory(DeferredInventory {
             kind: DeferredKind::Resume(resumed),

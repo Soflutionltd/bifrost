@@ -22,7 +22,9 @@ use crate::types::GmailLabel;
 use crate::types::{GmailHeader, GmailMessage, GmailProfile};
 
 use super::blobs;
-use super::cursor::{absence_proven_by_cursor_bridge, cursor_for_history};
+use super::cursor::{
+    GmailChangeState, absence_proven_by_cursor_bridge, cursor_for_history, validate_gmail_profile,
+};
 use super::error;
 use super::flags;
 use super::scopes::{ScopeCache, labels_for_flags};
@@ -188,6 +190,31 @@ pub(crate) fn inventory_stream_cancellable(
         )]));
     }
 
+    walk_inventory(client, cache, scope, shutdown, None)
+}
+
+pub(super) fn rebaseline_stream(
+    client: Arc<GmailClient>,
+    cache: ScopeCache,
+    shutdown: CancellationToken,
+    installed: GmailChangeState,
+) -> AccountStream<bifrost_types::InventoryEvent> {
+    walk_inventory(
+        client,
+        cache,
+        CursorScope::Account,
+        shutdown,
+        Some(installed),
+    )
+}
+
+fn walk_inventory(
+    client: Arc<GmailClient>,
+    cache: ScopeCache,
+    scope: CursorScope,
+    shutdown: CancellationToken,
+    installed: Option<GmailChangeState>,
+) -> AccountStream<bifrost_types::InventoryEvent> {
     Box::pin(async_stream::stream! {
         if shutdown.is_cancelled() {
             return;
@@ -211,6 +238,11 @@ pub(crate) fn inventory_stream_cancellable(
         // replays a few rows instead, which is idempotent for the engine.
         let prelude = async {
             let profile = client.get_profile().await?;
+            if let Some(installed) = &installed {
+                // A token rotated to another mailbox must not authorize a
+                // consumer sweep of the mailbox the user already synced.
+                validate_gmail_profile(installed, &profile.email_address)?;
+            }
             let checkpoint = inventory_checkpoint(&profile)?;
             let labels = labels_for_flags(&client, &cache).await?;
             Ok::<_, crate::Error>((checkpoint, Arc::new(labels)))
@@ -364,6 +396,24 @@ pub(crate) fn inventory_stream_cancellable(
             }
 
             if final_page {
+                if let Some(installed) = &installed {
+                    // Check the owning mailbox again before authorizing
+                    // completion, in case credentials changed mid-walk.
+                    let profile = tokio::select! {
+                        () = shutdown.cancelled() => return,
+                        result = client.get_profile() => result,
+                    };
+                    let verified = profile.and_then(|profile| {
+                        validate_gmail_profile(installed, &profile.email_address)
+                    });
+                    if let Err(error) = verified {
+                        yield bifrost_types::InventoryEvent::Terminated(error::into_account_error(
+                            error,
+                            error::GmailErrorContext::inventory(),
+                        ));
+                        return;
+                    }
+                }
                 let coverage = coverage_of(&scope, &obligations);
                 yield bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
                     removed: Vec::new(),
@@ -371,11 +421,21 @@ pub(crate) fn inventory_stream_cancellable(
                     page_boundary: PageBoundary::Final,
                     server_latency: started.elapsed(),
                     bytes_in: tally.take(),
-                    checkpoint: bifrost_types::PageCheckpoint::new(checkpoint.clone(), &coverage),
+                    checkpoint: bifrost_types::PageCheckpoint::new(
+                        if installed.is_none() { checkpoint.clone() } else { None },
+                        &coverage,
+                    ),
                     coverage: coverage.clone(),
                     identity: None,
                 });
-                // The listing ran dry: this is a whole-scope walk at its end.
+                // Offer the rebaseline cursor only at completion. Replaying
+                // from the pre-list history id lets users see a deletion of
+                // mail the sweep saw, even if it vanished before the next poll.
+                let checkpoint = if installed.is_none() || coverage.is_complete() {
+                    checkpoint
+                } else {
+                    None
+                };
                 yield bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::new(
                     checkpoint,
                     coverage,

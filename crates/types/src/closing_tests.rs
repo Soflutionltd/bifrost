@@ -506,6 +506,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
         [
             "capabilities",
             "cursor_identity",
+            "cursor_selection_changed",
             "defer_changes",
             "defer_establishment",
             "describe_cursor",
@@ -518,6 +519,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "push_lanes",
             "push_restore_scope",
             "push_withdraw_scope",
+            "rebaseline_domain",
             "scope_wakes",
             "set_bandwidth_cap",
             "set_priority",

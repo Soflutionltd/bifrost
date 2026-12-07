@@ -326,11 +326,23 @@ impl Writer {
         // `DebtLedger::forget_cleared_rows`).
         let mut staged = ledger.stage();
         staged.forget_cleared_rows();
+        staged.rebaseline_after_account_clear(crate::RebaselineReason::SchemaReset);
         let cleared = store
             .clear_account_checkpoints(&account_id, (*staged).clone())
             .await;
         if cleared.is_ok() {
             staged.commit(ledger);
+            // The new account demand reaches every live receiver as a
+            // destructive marker of the current discovery.
+            if let Some(delivery) = coverage.bound_delivery() {
+                delivery.set_topology_demand(
+                    ledger
+                        .rebaseline_demands()
+                        .iter()
+                        .find(|demand| demand.target == crate::RebaselineTarget::Account)
+                        .map(|demand| demand.id),
+                );
+            }
         }
         // The clear deletes every lineage, or may have: nothing the writer
         // remembers about one is authoritative now. Both copies are dropped,
@@ -428,7 +440,12 @@ impl Writer {
         // the lane purges the row instead of resuming it. A disable owes
         // nothing (see `ScopeReset::Disable`).
         if kind == ScopeReset::Restart {
-            store.accrue(ledger).owe_purge(&scope, PurgeLane::Change);
+            let mut accrual = store.accrue(ledger);
+            accrual.owe_purge(&scope, PurgeLane::Change);
+            accrual.put_rebaseline_demand(crate::RebaselineDemand::new(
+                crate::RebaselineTarget::Scope(scope.clone()),
+                crate::RebaselineReason::RestartScope,
+            ));
         }
         // A restart or deletion owes the scope's change-lane mark on its own
         // account, so a provisional row there is no longer born-only: flagged

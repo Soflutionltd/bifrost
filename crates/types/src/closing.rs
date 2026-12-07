@@ -134,6 +134,8 @@ impl Exempt for bool {}
 impl Exempt for Option<std::num::NonZeroUsize> {}
 impl Exempt for Vec<crate::ThrottleKey> {}
 impl Exempt for crate::cursor::CursorDescriptor {}
+// Rebaseline domain classification only inspects the installed cursor.
+impl Exempt for Result<crate::RebaselineDomain, AccountError> {}
 impl Exempt for crate::events::InventoryPartitioning {}
 impl Exempt for crate::FlagTargetState {}
 impl Exempt for Vec<crate::PushLaneSpec> {}
@@ -182,7 +184,10 @@ pub(crate) trait Refusal {
 
 impl<T> Refusal for SyncEvent<T> {
     fn is_terminal(&self) -> bool {
-        matches!(self, Self::Done(_) | Self::Terminated(_))
+        matches!(
+            self,
+            Self::Done(_) | Self::CaughtUp { .. } | Self::Terminated(_)
+        )
     }
 
     fn drain_after_close(operation: AccountOperation) -> bool {

@@ -92,6 +92,9 @@ async fn a_clean_forwarded_page_emits_no_warning() {
     let mut events = engine
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
+    let _topology = events
+        .try_recv()
+        .expect("the topology marker leads the stream");
 
     let page = engine
         .contacts_list(&account_id, None, None)

@@ -208,6 +208,13 @@ follows:
 | provider hooks for thread operations and autocomplete | 4 |
 | close | 1 |
 
+`Account::cursor_selection_changed` classifies a stored cursor against
+the current native selection without I/O. Providers return true only
+when a scope key still exists but names a different native selection.
+The engine fences and re-establishes that scope and records a consumer
+rebaseline demand. Cursor decoding errors keep their ordinary recovery
+classification. JMAP uses this hook for its primary Type slots.
+
 Push, contacts and directory, calendar, filters, and settings are genuinely
 independent optional lanes. They are already separated at the behavioral
 boundary by `AccountCapabilities`, structured `Unsupported` results, and

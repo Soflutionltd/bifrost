@@ -17,6 +17,7 @@ mod ledger_ops;
 mod lineage;
 mod protocol;
 mod provisional;
+pub(crate) mod rebaseline;
 mod repair;
 mod reset;
 mod retirements;
@@ -115,7 +116,9 @@ pub(crate) async fn ack_writer(
         completed_backfills: HashMap::new(),
         backfill_permits: BackfillPermits::default(),
         latched_purges: HashSet::new(),
+        latched_restarts: HashSet::new(),
         lineages: HashMap::new(),
+        rebaseline: rebaseline::RebaselineState::default(),
     };
     // A posted verdict (see `Verdicts`) is served when the channel has
     // nothing ready, and whatever is left once it closes, so a verdict whose
@@ -449,6 +452,11 @@ struct Writer {
     /// load or reconciliation, one entry per lane still owed. See
     /// `DebtLedger::purges_owed`.
     latched_purges: HashSet<(CursorScope, PurgeLane)>,
+    latched_restarts: HashSet<CursorScope>,
+    /// In-memory rebaseline settlement state of this incarnation: the
+    /// remembered projection verdict, repaired-child anchors and the End
+    /// issuances still settleable (`rebaseline`).
+    rebaseline: rebaseline::RebaselineState,
     /// Durable scope lineages this writer has read or begun, mirrored into
     /// `coverage`. A scope absent here is not known: the next question about
     /// it reads the store. See `crate::cursor::lineage`.
@@ -497,6 +505,14 @@ impl Writer {
                 row.reset_condemned = true;
             }
         }
+        for scope in self.latched_restarts.drain() {
+            self.store
+                .accrue(ledger)
+                .put_rebaseline_demand(crate::RebaselineDemand::new(
+                    crate::RebaselineTarget::Scope(scope),
+                    crate::RebaselineReason::RestartScope,
+                ));
+        }
         if self.pending_debt.is_empty() {
             return;
         }
@@ -509,6 +525,14 @@ impl Writer {
     }
 
     async fn refuse_without_ledger(&mut self, request: WriterRequest, error: Error) {
+        if let WriterRequest::ResetScope {
+            scope,
+            kind: ScopeReset::Restart,
+            ..
+        } = &request
+        {
+            self.latched_restarts.insert(scope.clone());
+        }
         if let WriterRequest::Ack(req) = request {
             // A valid ack releases its boundary even when the ledger cannot
             // be used. Validate before retiring: a sibling token owns no part
@@ -655,6 +679,12 @@ impl Writer {
             WriterRequest::AcknowledgePublication { publication, done } => {
                 self.acknowledge_publication(publication, done).await;
             }
+            WriterRequest::DeliverRebaselineEnd { end, done } => {
+                let _ = done.send(self.deliver_rebaseline_end(end).await);
+            }
+            WriterRequest::ReevaluateRebaseline { done } => {
+                let _ = done.send(self.reevaluate_rebaseline().await);
+            }
             WriterRequest::RecordDebt {
                 report,
                 generation,
@@ -678,6 +708,33 @@ impl Writer {
             } => {
                 self.reattach_confirm(attempt, &scope);
                 let _ = done.send(());
+            }
+            WriterRequest::EnsureRebaselineDemand {
+                scope,
+                fence,
+                reason,
+                done,
+            } => {
+                let _ = done.send(self.ensure_rebaseline_demand(scope, fence, reason).await);
+            }
+            WriterRequest::PrepareSelectionResets { scopes, done } => {
+                let _ = done.send(self.prepare_selection_resets(scopes).await);
+            }
+            WriterRequest::BeginTopologyTransition { transition, done } => {
+                if let Some(delivery) = self.coverage.bound_delivery() {
+                    delivery.begin_topology_transition(transition);
+                }
+                let _ = done.send(());
+            }
+            WriterRequest::ActivateTopology { done } => {
+                let _ = done.send(self.activate_topology().await);
+            }
+            WriterRequest::AckTopology {
+                token,
+                verdict,
+                done,
+            } => {
+                let _ = done.send(self.ack_topology(token, verdict).await);
             }
             WriterRequest::GetLedger { done } => self.get_ledger(done).await,
             WriterRequest::GetBackfill { scope, done } => self.get_backfill(scope, done).await,

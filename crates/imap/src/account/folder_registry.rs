@@ -412,7 +412,7 @@ pub(crate) struct SharedFolderEntry {
 }
 
 /// One namespace root the server advertised in its NAMESPACE answer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NamespaceRoot {
     pub(crate) prefix: String,
     pub(crate) delimiter: Option<char>,
@@ -451,8 +451,8 @@ impl ForeignNamespace {
 /// `Known` describes the ADVERTISED surface only: RFC 2342 lets a server
 /// expose a subset of its namespaces, so a path matching no advertised root
 /// is `Ownership::Unknown`, never proof of a personal folder. Empty foreign
-/// prefixes (RFC 2342 example 5.2) are not represented: discovery has never
-/// enumerated them and they yield no meaningful owner.
+/// prefixes carry topology evidence only, since we cannot enumerate them
+/// separately or derive an owner from them.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum NamespaceKnowledge {
     /// NAMESPACE unsupported or failed.
@@ -487,7 +487,6 @@ impl NamespaceKnowledge {
             .iter()
             .map(|d| (d, true))
             .chain(response.shared.iter().map(|d| (d, false)))
-            .filter(|(d, _)| !d.prefix.is_empty())
             .map(|(d, other_user)| ForeignNamespace {
                 root: root(d),
                 other_user,
@@ -499,6 +498,46 @@ impl NamespaceKnowledge {
         }
     }
 
+    pub(super) fn personal_root(&self, name: &str) -> Option<&NamespaceRoot> {
+        let Self::Known { personal, .. } = self else {
+            return None;
+        };
+        if name.eq_ignore_ascii_case("INBOX") {
+            return personal
+                .iter()
+                .find(|root| {
+                    root.delimiter
+                        .and_then(|delimiter| root.prefix.strip_suffix(delimiter))
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("INBOX"))
+                })
+                .or_else(|| personal.iter().find(|root| root.prefix.is_empty()))
+                .or(match personal.as_slice() {
+                    [root] => Some(root),
+                    _ => None,
+                });
+        }
+        personal
+            .iter()
+            .filter(|root| name.starts_with(root.prefix.as_str()))
+            .max_by_key(|root| root.prefix.len())
+    }
+
+    pub(super) fn foreign_root(&self, name: &str) -> Option<&ForeignNamespace> {
+        let Self::Known { foreign, .. } = self else {
+            return None;
+        };
+        if name.eq_ignore_ascii_case("INBOX") {
+            return None;
+        }
+        let best = foreign
+            .iter()
+            .filter(|ns| !ns.root.prefix.is_empty() && name.starts_with(ns.root.prefix.as_str()))
+            .max_by_key(|ns| ns.root.prefix.len())?;
+        self.personal_root(name)
+            .is_none_or(|root| best.root.prefix.len() >= root.prefix.len())
+            .then_some(best)
+    }
+
     /// Classify `name` by the most specific advertised root it lies under,
     /// by textual prefix (RFC 2342 prefixes need not end on a hierarchy
     /// boundary). Specificity runs across personal and foreign roots alike,
@@ -508,27 +547,15 @@ impl NamespaceKnowledge {
         if name.eq_ignore_ascii_case("INBOX") {
             return Ownership::Personal;
         }
-        let Self::Known { personal, foreign } = self else {
-            return Ownership::Unknown;
-        };
-        let best_personal = personal
-            .iter()
-            .filter(|root| name.starts_with(root.prefix.as_str()))
-            .map(|root| root.prefix.len())
-            .max();
-        let best_foreign = foreign
-            .iter()
-            .filter(|ns| name.starts_with(ns.root.prefix.as_str()))
-            .max_by_key(|ns| ns.root.prefix.len());
-        match (best_foreign, best_personal) {
-            (Some(ns), personal) if personal.is_none_or(|len| ns.root.prefix.len() >= len) => {
-                Ownership::Foreign {
-                    owner: ns.owner_of(name),
-                    prefix: ns.root.prefix.clone(),
-                }
+        if let Some(ns) = self.foreign_root(name) {
+            Ownership::Foreign {
+                owner: ns.owner_of(name),
+                prefix: ns.root.prefix.clone(),
             }
-            (_, Some(_)) => Ownership::Personal,
-            (_, None) => Ownership::Unknown,
+        } else if self.personal_root(name).is_some() {
+            Ownership::Personal
+        } else {
+            Ownership::Unknown
         }
     }
 }
@@ -818,6 +845,10 @@ impl FolderRegistry {
         registry.replace_all(personal);
         registry.ingest_shared(shared);
         registry
+    }
+
+    pub(super) fn namespaces(&self) -> &NamespaceKnowledge {
+        &self.namespaces
     }
 
     /// The owner a newly registered entry at `name` starts with, when no

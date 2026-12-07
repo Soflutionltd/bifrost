@@ -1071,6 +1071,26 @@ stream each reject any other scope with a
 recovery mapping resolves an `Unsupported` kind to the terminal
 `Unsupported` `RecoveryClass`.
 
+Topology discovery declares the single Gmail namespace and its family
+complete from the opened profile. The namespace key is the provider's mailbox
+address in its ASCII-case-insensitive comparison form. It contains
+`CursorScope::Account` even for an empty mailbox. Labels are membership edges
+inside that scope, and People and Calendar operations are outside this
+history cursor.
+
+Consumer rebaseline classifies a validated Gmail account cursor as all email
+objects and their authoritative label memberships. It uses the same full
+inventory walk, including Spam and Trash. It checks the live profile against
+the installed cursor before listing and again before the final page. Users
+expect rotating credentials to another mailbox to stop a sweep before it can
+authorize removals. Pages and completion use the full account coverage domain
+and the cursor's lack of a separate identity generation. Each complete
+`Done`, including for an empty mailbox, carries the change cursor built
+from the history ID sampled before listing. The engine can install that
+cursor at complete End, and the next live poll can replay a deletion of mail
+that the sweep enumerated and that disappeared before the poll. Rebaseline
+pages carry no cursor.
+
 `inventory_stream` samples `users.getProfile` before the first list
 page, then walks `users.messages.list` in pages of 500 ids and
 hydrates each page through `users.messages.get` with the `metadata`
@@ -1277,14 +1297,16 @@ token-source identity binding upstream to lean on. It comes out when that
 binding exists, not before; do not re-file it as free savings.
 
 With the identity confirmed, the stream pages `users.history.list` from
-`startHistoryId`. Intermediate pages emit `checkpoint: None`, because Gmail's
-opaque page token is not represented in the cursor. Each response `historyId`
-is the mailbox's current position when that page is requested, not a marker for
-how far the response snapshot has been consumed. The walk therefore retains the
-first page's `historyId` and uses that value for the final
-`Checkpoint::Change`. Records arriving while later pages are fetched may replay
-on the next walk, but cannot fall below a checkpoint the walk did not earn. The
-stream then terminates with `SyncEvent::Done(None)`.
+`startHistoryId`. All data batches emit `checkpoint: None`. After the last
+page, even on a quiet mailbox, `SyncEvent::CaughtUp` carries the change
+checkpoint and a frontier. The checkpoint uses the first response's
+`historyId`, the mailbox's current history record observed by that request.
+The frontier uses the monotonic time just before that request, and is
+certified only after the history walk drains. Later requests can observe newer
+history IDs while draining older pages. Keeping the first boundary preserves
+replay of those concurrent changes. A response with a history ID preceding
+`startHistoryId` terminates the walk as a provider contract violation.
+[Google Gmail history API](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list)
 
 History entries map to `Change` variants in
 `changes_from_history`:
@@ -1333,12 +1355,10 @@ The production paging sites are:
   checkpoint, so partial enumeration can never claim full or degraded coverage.
 - Gmail `changes_stream` traverses `users.history.list` with repeated-token
   detection and a 10,000-page budget (`MAX_HISTORY_PAGES`). It cannot resume
-  mid-walk, and only its final batch checkpoints, using the first page's history
-  boundary as described above - so a refusal must terminate rather than truncate,
-  or the walk would emit a checkpoint for ground it never read. Both guards
-  therefore produce `SyncEvent::Terminated`, carrying the classification
-  above, and discard the page in hand; the next walk restarts from the same
-  unchanged `startHistoryId`.
+  mid-walk, and only its terminal `CaughtUp` checkpoints, using the first
+  page's history boundary as described above. Each guard discards the page
+  in hand and emits `SyncEvent::Terminated` with the classification above.
+  The next walk starts from the same `startHistoryId`.
 - People `address_books_list` traverses `contactGroups.list` with repeated-token
   detection and a 10,000-page budget. It returns `Err` on refusal, never the
   accumulated prefix as a complete address-book list.

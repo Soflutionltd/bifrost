@@ -700,11 +700,11 @@ async fn revalidate_discovery(
         () = reopen_ctx.shutdown.cancelled() => return,
         read = tokio::time::timeout(
             reopen_ctx.close_wait,
-            super::attach::discover_scopes_from(incarnation.as_ref().as_ref()),
+            super::attach::discover_topology_from(incarnation.as_ref().as_ref()),
         ) => read,
     };
     let discovered: HashSet<CursorScope> = match read {
-        Ok(Ok(scopes)) => scopes.into_iter().collect(),
+        Ok(Ok((scopes, _))) => scopes.into_iter().collect(),
         failed => {
             tracing::warn!(
                 target: "bifrost.sync.changes",

@@ -207,7 +207,11 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
    This open-time lane is the only skip lane the engine STORES. For the
    page-level lanes see "Page loss lanes" below.
 3. Read `capabilities()` (snapshotted on the slot).
-4. `discover_cursor_scopes()` -> for each, `establish_initial_cursor(scope)`:
+4. `discover_topology()` yields the ordered cursor scopes and provider
+   namespace evidence. The default adapts `discover_cursor_scopes()` without
+   certifying absence. Attach and replacement retain the discovery evidence
+   on `AccountTopology`; an incomplete stream or unclassified scopes
+   withhold absence authority. For each scope, `establish_initial_cursor(scope)`:
    - `Ready(cursor)`: persist, start `changes_stream` immediately.
    - `EstablishViaInventory`: defer to backfill; the inventory
      pass's terminal `Done` carries the cursor.
@@ -1164,7 +1168,9 @@ durable when the consumer acknowledges the walk's terminal page, as on attach
 and scoped recovery. Writing it at the cutover let a process exit before that
 acknowledgement leave a stored cursor the next attach adopted as `Ready`, past
 a baseline the consumer never committed - an enterprise user would silently
-miss the unacknowledged part of the folder. Pinned by
+miss the unacknowledged part of the folder. The walk itself runs after the
+cutover (see "Topology markers"), so its scope is cursorless when reattach
+returns. Pinned by
 `a_reattach_leaves_a_walked_cursor_to_the_consumers_acknowledgement`.
 
 A provider deletion or a quarantine retires a scope without the reopen lock a
@@ -2164,6 +2170,25 @@ the numbered queues, checkpoints and walks intact.
   during replacement staging go to the installed provider. After cutover
   the consumer asserts the view again against the replacement topology,
   since a reused scope id alone cannot prove folder continuity.
+- **Topology and replacement notice.** `SyncEngine::topology` returns the
+  installed incarnation's `AccountTopology` (discovered scopes, scopes the
+  previous incarnation tracked that this one did not discover, scopes
+  refused at cutover, the open's skip lane) under a `TopologyRevision` that
+  names the attachment and the cutover. It moves only at attach and at a
+  committed cutover, inside the same view-lock critical section that clears
+  the view; deferred scopes becoming ready later do not move it.
+  `set_viewed_scopes` takes the revision the view was decided against and
+  refuses any other with `Error::StaleTopology`, changing nothing, so a
+  delayed handler cannot pin a reused scope id of one replacement (or of an
+  earlier attachment) onto the next. Every committed cutover, automatic
+  recovery included and whether or not capabilities changed, publishes
+  `AccountControl::Replaced(revision)` after the snapshot is readable. The
+  channel is lossy by design: the notice is a prompt to re-assert the view,
+  which the consumer can redo at any time from `topology()`. Settled by the
+  yardstick: an Outlook user whose folder stays open through a reconnect
+  expects it to keep refreshing, not to go quiet until they click it again.
+  `vanished` and `refused` are reasons to reconsider a view, never proof of
+  deletion.
 - **Local capacity deferral** from `Account::defer_changes` ends an admitted
   poll or push drive before it opens the changes stream. The drive releases
   its activity, scheduler admission and cursor lease. The installed cursor
@@ -3988,13 +4013,13 @@ clear stays establishment-only. A walk whose own in-loop reset committed
 resumes its row and inherits nothing. The reader park replaces whatever older
 obligation is pending for the scope. Pinned by
 `an_undelivered_establishment_waits_for_a_reader_without_spending_retries`.
-Reattach stages it like a capacity miss: a replacement walk that reaches no
-reader does not fail the attempt (which would spend the account restart budget
-and could pause the account). Holding the scope's establishment owner, the
-reattach carries a cursor the old deferred-attach worker installed meanwhile,
-or stages a reader wait, published after the cutover under the installed
-generation if the scope is still cursorless at its epoch; an abort drops it.
-Pinned by `a_reattach_stages_a_walk_that_reached_no_reader`.
+A reattach runs no walk at all: it defers every walking establishment behind
+the cutover's Topology marker ("Topology markers"), and the deferred-inventory
+worker it starts after the commit waits for a reader before it walks, so a
+missing reader neither fails the attempt (which would spend the account
+restart budget and could pause the account) nor spends a walk. A restaged
+reader wait remains for a walk whose purge failed or a scope another path
+left cursorless. Pinned by `a_reattach_stages_a_walk_that_reached_no_reader`.
 
 **A schema clear takes the parked obligations it serves.** On the path that
 actually clears, `handle_schema_incompatible` takes every `DeferredScopeRepairs`
@@ -6024,8 +6049,9 @@ writing a false truncated prefix and silently corrupting the envelope.
 
 An unreadable row is classified where it is found. Attach pre-reads every
 discovered scope before establishing any. An unreadable envelope or failed
-outer validation clears every checkpoint row of that account with the existing
-ledger, including undiscovered scopes, then establishes every scope fresh.
+outer validation clears every checkpoint row of that account, including
+undiscovered scopes, and atomically records an account rebaseline demand
+alongside the existing coverage debt. Every scope then establishes fresh.
 Corruption and downgrade conservatively take the same path because this signal
 cannot prove the provenance of retained ids. A per-scope reset is refused for
 the same reason: an unreadable row carries no evidence of its blast radius, and
@@ -6033,14 +6059,15 @@ with no compatibility owed across builds a full re-sync is an accepted cost.
 
 Before the cursor pre-read, attach loads the ledger. A row the store read but
 cannot decode (`Error::LedgerUnreadable`: `TooOld`, `TooNew` or `Corrupt`) is
-discarded: attach clears every checkpoint row of the account with an EMPTY
-ledger and the account syncs from empty checkpoints. Refusing it failed every
-attach of the account forever. Open debt, operator waivers and blocks,
+discarded: attach clears every checkpoint row of the account with a ledger
+containing only the account rebaseline demand. Sync starts from empty
+checkpoints. Refusing it failed every attach of the account forever. Open debt, operator waivers and blocks,
 discharge audits and retry budgets are lost (logged at error level); a saved
 receipt handed to `attach_resuming` can bring an old observation back as fresh
-debt without the operator decision that may have closed it; the consumer's
-existing projection is not reconciled. A downgrade takes the same path. Any
-other ledger load error, or a failed clear, fails attach and closes the opened
+debt without the operator decision that may have closed it. The rebaseline
+demand tracks the consumer projection owed after the clear. A downgrade takes
+the same path. Any other ledger load error, or a failed clear, fails attach
+and closes the opened
 account; ordinary store errors propagate.
 `run_establish` also translates an unreadable row into a typed
 `AccountError` with `Engine(SchemaIncompatible)`. Live per-scope recovery routes
@@ -6290,17 +6317,237 @@ these entries. Only a successful replay of the same or a later op for that
 lane discharges them. The direct backfill writer replays owed ops before
 accepting a write, then returns `Superseded` so the caller reads fresh
 authority. A replay that already landed leaves the replacement's progress
-intact. The versions between, and any later one, are
-listed beside `LEDGER_ENVELOPE_VERSION` in `cursor/ledger_envelope.rs`; the
-readable window runs from `MIN_MIGRATABLE_LEDGER` through
+intact. Version 25 adds a counted rebaseline demand table before optional reasons.
+Each demand has a random identity, an account or scope target, a reason, and
+for a child of the account demand the `NamespaceId` its discovery bound the
+scope to. A counted table of repaired children (scope and binding) follows the
+demands. A repeated identity or target, or a repaired child that is also an
+outstanding demand, is corrupt. Versions 3 through 24 decode with
+no demands. The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
+in `cursor/ledger_envelope.rs`. The readable window runs from
+`MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
 attached to non-Unsupported kinds are rejected. Live telemetry and every support
 export tier also carry the optional structured reason.
 
-`DebtLedger::from_parts` is the only door into the private maps that is not
-`ingest`, and it is crate-private for the reason the fields are: no protocol
-crate may construct ledger state. A consumer restores a ledger by decoding bytes
-this engine wrote, never by asserting one.
+`DebtLedger::from_parts` and the demand-table insertion used by the codec
+are crate-private. A consumer restores ledger state by decoding the bytes
+the engine wrote.
+
+## Consumer rebaseline demands
+
+`SyncEngine::rebaseline_demands` reads the obligations for an attached or
+detached account. The writer records a scope demand before it installs a
+fresh Ready cursor or publishes establishment inventory from an absent row
+or an untrusted resume row. IMAP resumes from the original MODSEQ, which
+covers changes to the acknowledged prefix. Graph's nextLink gives no such
+guarantee. An outstanding scope demand keeps its identity through
+establishment retries and reattach. A scope restart records a fresh identity
+in the ledger write that handles the retirement. An account clear replaces
+the previous demands with a fresh account demand in the same store operation
+that clears checkpoints. Consumers can keep items across a short interruption
+and need a way to reconcile items that vanished or arrived while sync had no
+trusted continuation.
+
+The account demand settles on three separate proofs, all for the current
+discovery evidence (`cursor/ledger/rebaseline.rs`). Discovery: the provider's
+positive per-namespace evidence (`TopologyEvidence::discovery_complete`);
+nothing is certified absent by stream exhaustion or by comparing scope lists.
+Projection: the consumer's `TopologyVerdict` on that evidence's Topology
+marker, because after a clear only the consumer knows which scopes it holds.
+Children: a scope demand for every discovered scope, each repaired under a
+continuation the current incarnation validated, or resolved as absent. A
+repaired child is kept in the ledger beside the demands; a reset of its scope
+reopens it with its binding. An absent child (`TopologyEvidence::presence`:
+listed under no namespace, and its recorded namespace complete or omitted from
+an authoritative family) leaves both lists and owes both purge lanes, so the
+same key's return establishes fresh and owes a new child.
+
+### Topology markers
+
+`Change::Rebaseline(Rebaseline::Topology { demand, evidence, topology })` is
+the stream's statement of which discovery its data belongs to. The issuance
+state lives in the delivery gate under its own lock (`delivery/topology.rs`),
+so a marker, a receiver's numbering and its departure are ordered with every
+data send.
+
+- **Attach** installs the discovery on the gate before the slot is published,
+  binding the gate to the ledger first so the writer can reach it, and
+  activates its children durably. Every numbered receiver's first item,
+  enqueued inside the lock that numbers it, is the current marker:
+  destructive (with the account demand) if a demand is outstanding,
+  unacknowledged, and no live receiver holds it; otherwise a provenance
+  snapshot with no demand. A gate no attach installed issues no marker.
+- **Cutover** swaps the account handle, bumps the drive generation, raises the
+  scope fence of every scope the retiring incarnation may still produce for
+  that the new discovery does not list, and enqueues the marker to every live
+  receiver, in one critical section under the registry write lock
+  (`CursorRegistry::replace_topology_committing`, registry then delivery). A
+  send for an omitted scope that loses the delivery lock to the marker sees
+  the raised fence and is refused, so nothing the retiring incarnation
+  produces for a scope the marker may remove follows it; a new drive needs the
+  bumped generation and publishes after it. Old data for a scope the new
+  discovery still lists may follow the marker: a scope key is server identity
+  and the binding is per scope, so the observation is true of the scope under
+  its new binding.
+- **Reattach defers walking establishments** (`WalkPolicy::DeferToCutover`):
+  a staged inventory walk would publish numbered pages ahead of the marker,
+  and an abort could not take them back. The decision and its rebaseline
+  demand are made in staging; the walk runs on a deferred-inventory worker
+  the reattach starts after its commit, each item rereading its lane under
+  its owner. A walked scope is cursorless when reattach returns, and a walk's
+  failure is the worker's retry, not a failed replacement. The attach worker
+  rereads its lane whenever its admitted handle is not the incarnation its
+  item was read under.
+- **Reissue.** A destructive issuance is kept while a live receiver that took
+  it has not acknowledged it. When the last such receiver departs, the same
+  evidence is reissued under a fresh id at the current stream position to the
+  receivers still live (or to the next subscriber); when the writer's account
+  demand changes (a runtime schema clear), every live receiver gets it.
+  Marker copies take a forced advisory permit and never wait for queue space:
+  a reader that has stopped reading accumulates one per issuance.
+- **Transitions.** A reattach opens a topology transition in a writer turn
+  right after discovery: an acknowledgement already queued to the writer lands
+  before staging reads any lane, and every later one answers stale until the
+  cutover installs the new discovery or the attempt ends. The transition id is
+  minted and its abort armed before the request is sent, so a cancelled
+  attempt cannot leave one open; an aborted transition reissues an
+  unacknowledged destructive marker under a fresh id.
+- **`SyncEngine::ack_topology(account, token, verdict)`**, with
+  `MultiplexerEvent::topology_token`. The consumer first commits, at the
+  marker's stream position, every removal the evidence authorizes
+  (`TopologyEvidence::presence` is `Absent` for a scope bound to a complete
+  namespace, or to an omitted namespace of an authoritative family), and
+  ignores any later edge into a scope the marker made absent until a later
+  marker lists it. It answers `Reconciled` if nothing it holds is `Unknown`,
+  else `Unresolved`; a later `Reconciled` for the same issuance may follow.
+  The writer refuses a token of any other issuance, demand or a transition in
+  progress as `TopologyAckOutcome::Stale`. Otherwise one ledger write
+  activates the discovery's children, resolves every Absent child (both purge
+  lanes owed), and clears the account demand when all three proofs hold. One
+  logical projection per account: any receiver's acknowledgement answers for
+  all.
+
+### Rebaseline sweeps
+
+The repair drive (`engine/rebaseline.rs`, one worker per attachment) settles
+scope demands. An attempt REBASES: the provider's complete enumeration ends
+with a rebased cursor R whose baseline equals the enumeration (sighting
+closure, `Account::rebaseline_stream`), and the End installs R. A sweep
+certified by a later poll of the old cursor would keep a sighting deleted
+before that poll forever: the old baseline never held it, so the old
+continuation never reports it (IMAP and DAV snapshot diffs, CalDAV tombstone
+suppression, JMAP's created-and-destroyed omission).
+
+A provider can use a stable scope key for a slot whose native selection
+can change. Reattach asks the replacement's local
+`Account::cursor_selection_changed` classifier before retaining such a
+cursor. A proven change makes a new scope demand durable before the
+swap. The registry cut drops the old cursor and fences the old scope
+before publishing the topology marker. The new generation owns the
+scope restart. Attach also checks stored cursors so it can restart from
+a crash that left the previous selection's checkpoint on disk.
+Hydration issued under the retired selection receives a cancellation
+because these reads can carry memberships attributed to the previous
+primary. New hydration still routes by the object id through the
+replacement, including when the old primary is now a share.
+
+- **Exclusion.** The attempt holds the scope's establishment owner and drive
+  lease (taken before scheduler admission) and its activity guard from before
+  Begin through the End or abandonment: no poll, push, fusion or
+  establishment publishes in the scope meanwhile. A pause, stop or
+  `checkpoint_now` abandons it.
+- **Observation gate** (`ObservationGate` in `cursor/coverage.rs`). Begin
+  closes the scope's gate and moves its epoch; the End or abandonment reopens
+  it under a fresh epoch; a reset reopens it. A backfill page or marker and a
+  repair hint carry the epoch of the fence their walk read, and are refused
+  while the gate is closed or once the epoch moved: nothing observed before
+  the splice is applied after it.
+- **Cohort and staging.** Begin goes to every live numbered receiver (the
+  cohort); tagged pages and the End go to the cohort only. The consumer
+  stages tagged entries and removals and applies them only at a complete End.
+- **Splice** (`CursorRegistry::splice_rebaseline`, in a writer turn). Under
+  the lease, in one registry cut: the key, the leased entry, the domain of
+  both the installed cursor and R are rechecked; the End carries R as its
+  checkpoint at the entry's next chain position, with a token that is that
+  change publication plus the settlement; R is installed only if a cohort
+  member took it; the scope's certificates are dropped. Acknowledging the
+  End writes row R and settles the demand in the same acknowledgement.
+
+- **Continuation certificates** (`cursor/continuation.rs`). A live drive
+  (poll or push) whose provider ends with `SyncEvent::CaughtUp`, whose
+  terminal reached a numbered receiver with no delivery gap in that drive,
+  records the certificate against the exact entry it installed, under its
+  drive generation and the fence it published under. The record's key is the
+  registry generation, scope fence, scope incarnation, lane generation and
+  chain epoch; a cutover, reset, reinstall, chain restart or splice makes it
+  stale. Certificates prove the account demand's children only.
+- **Delivery: the attempt.** Per scope demand whose scope has an installed
+  entry with a lane generation and a chain, while a numbered receiver is
+  live. The planner samples the continuation key (and with it the fence)
+  before loading the account handle and requires it unchanged after: the
+  cutover swaps the handle and bumps the generation in one critical section,
+  so a handle and a key of different incarnations are never paired. The
+  committed topology is the registry under that generation. The handle's
+  `rebaseline_domain` classifies the installed cursor; a refusal publishes
+  `EngineNotice::RebaselineUnsupported` once per demand and retries rarely,
+  the demand kept. `Rebaseline::Begin` goes to every live numbered receiver
+  and the observer ring with a forced advisory permit; the numbered receivers
+  it reached are the attempt's cohort. The provider's `rebaseline_stream`
+  pages follow as checkpoint-free batches led by `Rebaseline::Entries {
+  demand, attempt }`, through ordinary reservations, enqueued to the cohort
+  only. Begin and every page are published in the registry cut that rechecks
+  the key and the domain (`CursorRegistry::with_continuation`, registry then
+  delivery then coverage), so a view change voids the attempt rather than
+  letting it speak for a view it did not walk. Complete means every page and
+  the completion report `Complete`, the completion's domain the full scope,
+  `Exhausted`, the selection identity the installed cursor's, no inventory
+  warning, and a rebased `Checkpoint::Change` taken without crossing a
+  barrier.
+- **The End** is the writer's splice (above), to the cohort members still
+  live, carrying the rebased checkpoint and a change-publication `AckToken`
+  whose receipt also names the demand and attempt (codec version 8).
+  Observers and receivers that missed Begin get no complete End.
+  An attempt that cannot complete sends a tokenless incomplete End to its
+  cohort and backs off (2 s doubling to 5 min) under a fresh attempt id. While
+  a delivered End's cohort is live, no new attempt starts for that demand.
+  One settleable End per scope demand: a newer one retires the older token.
+- **Settlement through `SyncEngine::ack`.** The End's acknowledgement settles
+  only against the issuance this incarnation recorded for that exact token,
+  while the demand id is still outstanding and the key and domain still hold;
+  otherwise `AckOutcome::RebaselineStale` (a replayed receipt after a restart
+  always is, and the scope is swept again; its row R is still made durable).
+  Durability: the acknowledgement first writes row R through the ordinary
+  change acknowledgement; the stored row must be on the End's chain at or
+  deeper than its position, else `RebaselinePending`, retried
+  level-triggered (a failed ledger write too). Settling is one ledger write: the
+  scope demand, the child's anchor (pinned in memory), and the account demand
+  if every proof now holds. A cutover's Topology marker abandons every open
+  attempt.
+- **The account demand is re-evaluated** at a topology acknowledgement, an End
+  settlement, and on every certificate and worker tick while it is
+  outstanding (`ReevaluateRebaseline`, level-triggered). It clears only with
+  no topology transition open, a `Reconciled` verdict remembered (after its
+  write landed) for this demand and the installed evidence, complete
+  discovery, and every discovered child repaired on a continuation whose
+  current certificate carries the anchor its sweep was pinned to. A repaired
+  child with no pin in this incarnation (repaired before a restart) or whose
+  installed anchor moved is reopened once, reason `UnprovenContinuation`, and
+  swept again.
+
+Consumer contract. Between a Begin and its End nothing else publishes data
+into the domain (the lease and the gate exclude it). The attempt's tagged
+entries and removals are staged under the attempt, not applied. At a
+complete End, apply the stage, delete the domain's edges the stage does not
+hold, commit with the End's checkpoint, then acknowledge the End's token. An
+incomplete End, a Topology marker from a cutover, or a restart discards the
+stage. A hydration result never creates an object or edge, and one for a
+domain object from a request issued before an applied complete End is
+discarded and re-requested.
+
+Not guaranteed here: live data a receiver was sent and lost by departing
+before committing, with a later receiver acknowledging past it. That is the
+general live delivery gap every scope has, not a rebaseline property.
 
 ## Checkpoint store
 
@@ -6618,8 +6865,8 @@ coverage discharges debt only when generation and domain comparison allow it;
 an incomparable re-walk can leave debt open and completion blocked. An unreadable
 ledger, including nested barrier checkpoints, fails every reader rather than
 becoming empty; the one exception is attach's bootstrap read, which clears the
-account with an empty ledger over it, so the implementation must replace the
-stored ledger without decoding it.
+account and writes a ledger containing only the account rebaseline demand.
+The implementation replaces the stored ledger without decoding it.
 A scope restart retires the change lane so the next establishment starts
 fresh. Provider deletion retires both lanes. A backfill discard retires
 the backfill lane, including any completion row. Ordinary restart and disable

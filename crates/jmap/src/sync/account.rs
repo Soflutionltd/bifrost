@@ -13,10 +13,10 @@ use bifrost_types::{
     EventRange, EventSearchRequest, FilterValidation, HostedAttachment, HydratedObject,
     HydrationProjection, Identity, IdentityId, IdentityPatch, Importance, InventoryEvent,
     InventoryPartition, InventoryPartitioning, ItemOutcome, MembershipScope, Message,
-    MutationSuccess, MutationTarget, ObjectId, Page, Priority, Projection, QuotaInfo, RsvpStatus,
-    ScopeLifecycleEvent, SearchRequest, SendAs, SendReceipt, SendRequest, ServerFilter,
+    MutationSuccess, MutationTarget, ObjectId, ObjectType, Page, Priority, Projection, QuotaInfo,
+    RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendAs, SendReceipt, SendRequest, ServerFilter,
     ServerFilterCreate, ServerFilterId, ServerFilterPatch, SubscriptionHandle, SyncEvent,
-    SyncStrategy, ThreadHydration, ThreadId, VacationConfig,
+    SyncStrategy, ThreadHydration, ThreadId, TopologyDiscovery, VacationConfig,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -600,6 +600,10 @@ impl Account for JmapAccount {
         discover::cursor_scopes(self.cursor_scopes())
     }
 
+    fn discover_topology(&self) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+        discover::topology(&self.registry)
+    }
+
     fn discover_memberships(&self) -> AccountStream<SyncEvent<MembershipScope>> {
         discover::memberships(
             self.registry.primary.mail.clone(),
@@ -645,6 +649,59 @@ impl Account for JmapAccount {
             inventory::stream(mail.mail, mail.limits, scope, owner)
                 .map(bifrost_types::lift_complete_walk(domain)),
         )
+    }
+
+    fn cursor_selection_changed(&self, cursor: &ChangeCursor) -> bool {
+        matches!(
+            state::decode_cursor(cursor),
+            Ok((state::JmapScopeRepr::Email | state::JmapScopeRepr::Mailbox, account, _))
+                if account != self.registry.primary.mail.id_str()
+        )
+    }
+
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<bifrost_types::RebaselineDomain, AccountError> {
+        let unsupported =
+            || AccountError::unsupported(AccountOperation::SyncInventory, self.protocol());
+        let (scope, account, _) = state::decode_cursor(cursor)
+            .map_err(|error| super::error::change_cursor_error(error, cursor.scope.clone()))?;
+        if !self.registry.seeded(&cursor.scope)
+            || account != self.slot_for_scope(&cursor.scope).mail.id_str()
+        {
+            return Err(unsupported());
+        }
+        let ty = match scope {
+            state::JmapScopeRepr::Email => ObjectType::Email,
+            state::JmapScopeRepr::Mailbox => ObjectType::Mailbox,
+            state::JmapScopeRepr::Folder { mailbox_id, .. } if mailbox_id.is_empty() => {
+                ObjectType::Email
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(bifrost_types::RebaselineDomain::JmapAccountType {
+            account: bifrost_types::PrincipalId(account),
+            ty,
+            authoritative_memberships: true,
+        })
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        match self.rebaseline_domain(cursor) {
+            Ok(bifrost_types::RebaselineDomain::JmapAccountType { ty, .. }) => {
+                super::rebaseline::stream(
+                    self.slot_for_scope(&cursor.scope).clone(),
+                    cursor.scope.clone(),
+                    ty,
+                    self.owner_of_scope(&cursor.scope).is_some(),
+                )
+            }
+            Ok(_) => unreachable!("JMAP only returns its account/type domain"),
+            Err(error) => Box::pin(futures::stream::once(async {
+                InventoryEvent::Terminated(error)
+            })),
+        }
     }
 
     fn inventory_partitioning(&self, scope: &CursorScope) -> InventoryPartitioning {

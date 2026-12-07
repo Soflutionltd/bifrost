@@ -691,6 +691,7 @@ async fn re_establish_scope_inner(
             &mut pacing,
             &mut walk_fence,
             &mut purge,
+            crate::engine::establish::WalkPolicy::Walk,
         )
         .await;
         match purge {

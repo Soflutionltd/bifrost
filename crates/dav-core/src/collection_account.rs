@@ -23,10 +23,11 @@ pub struct CollectionSnapshot {
 }
 
 impl CollectionSnapshot {
-    pub fn preserve_unobserved(&mut self, previous: &Self) {
+    pub fn preserve_unobserved(&mut self, previous: &Self) -> bool {
         let observation =
             preserve_unobserved_entries(&previous.entries, &mut self.entries, &self.failed_hrefs);
         self.token = observation.advance_token(previous.token.clone(), self.token.take());
+        observation.complete
     }
 
     pub fn changes_from(&self, previous: &Self) -> Vec<Change> {
@@ -320,6 +321,61 @@ impl<D: Dialect> DavCollectionAccount<D> {
         )
     }
 
+    pub fn rebaseline_domain(cursor: &ChangeCursor) -> Result<RebaselineDomain, AccountError> {
+        let installed = Self::decode_snapshot(cursor)?;
+        Ok(RebaselineDomain::Folder {
+            folder: FolderId(installed.collection_url),
+            ty: D::OBJECT_TYPE,
+        })
+    }
+
+    /// The dialect must return one complete listing with any continuation
+    /// token justified by that observation, or fail the walk.
+    pub fn rebaseline<F, Fut>(
+        cursor: ChangeCursor,
+        tally: DavByteTally,
+        snapshot: F,
+    ) -> AccountStream<InventoryEvent>
+    where
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<CollectionSnapshot, AccountError>> + Send + 'static,
+    {
+        let domain = CoverageDomain::full(cursor.scope.clone());
+        Box::pin(
+            stream::once(async move {
+                let result = async {
+                    let installed = Self::decode_snapshot(&cursor)?;
+                    let started = Instant::now();
+                    let snapshot = snapshot(installed.collection_url).await?;
+                    let items = snapshot.entries.iter().map(inventory_entry::<D>).collect();
+                    // The live diff must start with the exact hrefs published
+                    // by this repair, including additions missing from the
+                    // installed baseline that can disappear before polling.
+                    let rebased = Self::cursor_from_snapshot(cursor.scope.clone(), &snapshot);
+                    Ok::<_, AccountError>(vec![
+                        SyncEvent::Batch(Batch {
+                            items,
+                            page_boundary: PageBoundary::Final,
+                            server_latency: started.elapsed(),
+                            bytes_in: tally.take(),
+                            checkpoint: None,
+                        }),
+                        SyncEvent::Done(Some(Checkpoint::Change(rebased))),
+                    ])
+                }
+                .await;
+                result.unwrap_or_else(|error| {
+                    vec![SyncEvent::Terminated(Self::sync_error(
+                        error,
+                        &cursor.scope,
+                    ))]
+                })
+            })
+            .flat_map(stream::iter)
+            .map(lift_complete_walk(domain)),
+        )
+    }
+
     pub fn changes<F, Fut>(
         cursor: ChangeCursor,
         tally: DavByteTally,
@@ -327,7 +383,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
     ) -> AccountStream<SyncEvent<Change>>
     where
         F: FnOnce(CollectionSnapshot) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(CollectionSnapshot, Vec<Change>), AccountError>>
+        Fut: Future<Output = Result<(CollectionSnapshot, Vec<Change>, bool), AccountError>>
             + Send
             + 'static,
     {
@@ -336,7 +392,10 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 let result = async {
                     let previous = Self::decode_snapshot(&cursor)?;
                     let started = Instant::now();
-                    let (current, items) = changes(previous).await?;
+                    // A dialect certifies the observation before this lower
+                    // bound can become a live frontier.
+                    let observed_after = tokio::time::Instant::now();
+                    let (current, items, complete) = changes(previous).await?;
                     let checkpoint = Self::cursor_from_snapshot(cursor.scope.clone(), &current);
                     Ok::<_, AccountError>(vec![
                         SyncEvent::Batch(Batch {
@@ -346,7 +405,14 @@ impl<D: Dialect> DavCollectionAccount<D> {
                             bytes_in: tally.take(),
                             checkpoint: Some(Checkpoint::Change(checkpoint.clone())),
                         }),
-                        SyncEvent::Done(Some(Checkpoint::Change(checkpoint))),
+                        if complete {
+                            SyncEvent::CaughtUp {
+                                checkpoint: Some(Checkpoint::Change(checkpoint)),
+                                frontier: LiveFrontier::new(observed_after),
+                            }
+                        } else {
+                            SyncEvent::Done(Some(Checkpoint::Change(checkpoint)))
+                        },
                     ])
                 }
                 .await;
@@ -781,13 +847,109 @@ impl<D: Dialect> DavCollectionAccount<D> {
     pub fn discover_scopes(
         hrefs: impl IntoIterator<Item = String>,
     ) -> AccountStream<SyncEvent<CursorScope>> {
-        let items = hrefs
+        Self::discovery_stream(Self::collection_scopes(hrefs))
+    }
+
+    pub fn discovery_skips(home: &str, failures: Vec<crate::FailedResource>) -> Vec<SkippedScope> {
+        let operation = AccountOperation::DiscoverCursorScopes;
+        failures
+            .into_iter()
+            .map(|failure| SkippedScope {
+                scope: if failure.href.is_empty() {
+                    ErrorScope::Account
+                } else {
+                    D::skipped_scope(&failure.href)
+                },
+                error: match failure
+                    .status
+                    .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                {
+                    Some(status) => crate::status_error(
+                        None,
+                        operation,
+                        status,
+                        format!(
+                            "collection discovery at {}",
+                            crate::url::diagnostic_origin(home)
+                        ),
+                        D::DAV,
+                    ),
+                    None => Self::parse_error(
+                        operation,
+                        "collection discovery omitted usable resource properties",
+                    ),
+                },
+            })
+            .collect()
+    }
+
+    pub fn unlisted_homes(
+        selected: &str,
+        others: Vec<String>,
+    ) -> impl Iterator<Item = SkippedScope> {
+        // The account routes home-level operations through one home. A second
+        // home may still hold the user's missing collections.
+        others
+            .into_iter()
+            .filter(move |home| !same_dav_url(selected, home))
+            .map(|home| SkippedScope {
+                scope: D::skipped_scope(&home),
+                error: crate::unsupported_error(AccountOperation::DiscoverCursorScopes, D::DAV),
+            })
+    }
+
+    pub fn require_absolute_scopes(hrefs: &mut Vec<String>, skips: &mut Vec<SkippedScope>) {
+        hrefs.retain(|href| {
+            if crate::DavHref::parse(href).is_ok() {
+                return true;
+            }
+            skips.push(SkippedScope {
+                scope: ErrorScope::Account,
+                error: Self::parse_error(
+                    AccountOperation::DiscoverCursorScopes,
+                    "collection href could not be resolved to an absolute HTTP URL",
+                ),
+            });
+            false
+        });
+    }
+
+    pub fn discover_topology(
+        hrefs: impl IntoIterator<Item = String>,
+        skips: Vec<SkippedScope>,
+    ) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+        let family = NamespaceFamily(D::DAV.field().into());
+        Self::discovery_stream(vec![
+            TopologyDiscovery::Namespace(RebaselineNamespace {
+                namespace: NamespaceId {
+                    family: family.clone(),
+                    key: "configured".into(),
+                },
+                discovered: Self::collection_scopes(hrefs),
+                disposition: if skips.is_empty() {
+                    NamespaceDisposition::Complete
+                } else {
+                    NamespaceDisposition::Incomplete(skips)
+                },
+            }),
+            TopologyDiscovery::Families {
+                authoritative: vec![family],
+                complete: true,
+            },
+        ])
+    }
+
+    fn collection_scopes(hrefs: impl IntoIterator<Item = String>) -> Vec<CursorScope> {
+        hrefs
             .into_iter()
             .map(|url| CursorScope::FolderType {
                 folder: FolderId(url),
                 ty: D::OBJECT_TYPE,
             })
-            .collect();
+            .collect()
+    }
+
+    fn discovery_stream<T: Send + 'static>(items: Vec<T>) -> AccountStream<SyncEvent<T>> {
         Box::pin(stream::iter([
             SyncEvent::Batch(Batch {
                 items,

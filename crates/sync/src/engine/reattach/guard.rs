@@ -177,6 +177,11 @@ pub(in crate::engine) struct ReattachGuard {
     close_owed: Option<Arc<dyn Account>>,
     pub(super) rollback_owed: bool,
     pub(super) commit_owed: bool,
+    /// Starts the walks the cutover deferred. Armed once the swap is visible
+    /// and taken by the normal path after the commit; a reattach dropped in
+    /// between starts them from `Drop`, or a scope that needs an inventory
+    /// walk would stay cursorless with nothing to resume it.
+    pub(super) deferred_start: Option<Box<dyn FnOnce() + Send>>,
     /// The established scopes whose staged cursor the cutover installed, set
     /// in the same synchronous step as the swap. The commit promotes only
     /// these of the attempt's rows and deletes the rest, on a drop as on the
@@ -225,6 +230,7 @@ impl ReattachGuard {
             live: Vec::new(),
             rollback_owed: false,
             commit_owed: false,
+            deferred_start: None,
             admitted: HashSet::new(),
             delete_wait: ctx.close_wait,
             asks: Vec::new(),
@@ -405,6 +411,9 @@ impl Drop for ReattachGuard {
                 std::mem::take(&mut self.admitted),
                 &self.runtime,
             );
+        }
+        if let Some(start) = self.deferred_start.take() {
+            start();
         }
         self.retire_detached(None);
     }

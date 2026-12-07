@@ -11,14 +11,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bifrost_types::{
-    AccountStream, Batch, Change, Checkpoint, LabelId, MembershipScope, ObjectChange,
-    ObjectChangeKind, ObjectId, PageBoundary, ScopeChange, ScopeChangeKind, SyncEvent,
+    AccountOperation, AccountStream, Batch, Change, Checkpoint, CursorScope, LabelId, LiveFrontier,
+    MembershipScope, ObjectChange, ObjectChangeKind, ObjectId, PageBoundary, ScopeChange,
+    ScopeChangeKind, SyncEvent,
 };
 use futures::stream;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::GmailClient;
-use crate::error::{Error, PageRefusal};
+use crate::error::{Error, PageRefusal, ProviderFault};
 use crate::types::{GmailHistoryItem, GmailMessage, GmailProfile};
 
 #[cfg(test)]
@@ -37,7 +38,7 @@ use super::error as account_error;
 /// not a paging policy: it must never fire for a real account.
 ///
 /// Refusal must TERMINATE, never truncate. `changes_stream` checkpoints
-/// only on its final page, so stopping early and reporting a normal
+/// only after its final page, so stopping early and reporting a normal
 /// completion would tell the engine the walk covered ground it never read;
 /// a `SyncEvent::Terminated` costs a redone walk and claims nothing.
 const MAX_HISTORY_PAGES: usize = 10_000;
@@ -70,7 +71,7 @@ pub(crate) fn changes_stream_cancellable(
         profile,
         phase: ChangePhase::Probe(cursor),
         page_token: None,
-        walk_history_id: None,
+        walk_boundary: None,
         seen_page_tokens: HashSet::new(),
         pages_walked: 0,
         shutdown,
@@ -88,13 +89,29 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
         // exclusive; a walking stream cannot lack its start history id.
         let start_history_id = match std::mem::replace(&mut state.phase, ChangePhase::Ended) {
             ChangePhase::Ended => return None,
-            ChangePhase::Done => return Some((SyncEvent::Done(None), state)),
+            ChangePhase::CaughtUp {
+                checkpoint,
+                frontier,
+            } => {
+                return Some((
+                    SyncEvent::CaughtUp {
+                        checkpoint: Some(checkpoint),
+                        frontier,
+                    },
+                    state,
+                ));
+            }
             ChangePhase::Walking(start) => start,
             ChangePhase::Probe(cursor) => {
-                let decoded = match decode_gmail_state_for_profile(
-                    &cursor.server_state,
-                    &state.profile.email_address,
-                ) {
+                let decoded = if matches!(cursor.scope, CursorScope::Account) {
+                    decode_gmail_state_for_profile(
+                        &cursor.server_state,
+                        &state.profile.email_address,
+                    )
+                } else {
+                    Err(Error::unsupported(AccountOperation::SyncChanges))
+                };
+                let decoded = match decoded {
                     Ok(decoded) => decoded,
                     Err(error) => {
                         state.phase = ChangePhase::Ended;
@@ -139,6 +156,7 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
         };
         state.phase = ChangePhase::Walking(start_history_id);
 
+        let requested_at = tokio::time::Instant::now();
         let history = tokio::select! {
             () = state.shutdown.cancelled() => return None,
             result = state.client.get_history(start_history_id, state.page_token.as_deref()) => result,
@@ -166,17 +184,35 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                     );
                     return Some((SyncEvent::Terminated(account_error), state));
                 }
+                if history_id < start_history_id.0 {
+                    state.phase = ChangePhase::Ended;
+                    let error = account_error::into_account_error(
+                        Error::provider_response(
+                            ProviderFault::ContractViolation,
+                            "Gmail historyId precedes startHistoryId",
+                        ),
+                        account_error::GmailErrorContext::changes(),
+                    );
+                    return Some((SyncEvent::Terminated(error), state));
+                }
                 let items = changes_from_history(&response.history);
                 let is_final = response.next_page_token.is_none();
-                let walk_history_id = *state.walk_history_id.get_or_insert(history_id);
-                let checkpoint = checkpoint_for_history_page(
-                    is_final,
-                    walk_history_id,
-                    &state.profile.email_address,
-                );
+                // The first live history response identifies the mailbox
+                // boundary observed by that request. Draining its entire
+                // walk certifies that boundary, even for an empty response.
+                // Later pages may observe newer ids, but cannot certify them.
+                let (boundary_id, boundary_request) = *state
+                    .walk_boundary
+                    .get_or_insert((history_id, requested_at));
                 state.page_token = response.next_page_token;
                 if is_final {
-                    state.phase = ChangePhase::Done;
+                    state.phase = ChangePhase::CaughtUp {
+                        checkpoint: Checkpoint::Change(cursor_for_history(
+                            boundary_id,
+                            &state.profile.email_address,
+                        )),
+                        frontier: LiveFrontier::new(boundary_request),
+                    };
                 }
                 Some((
                     SyncEvent::Batch(Batch {
@@ -188,7 +224,7 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                         },
                         server_latency: started.elapsed(),
                         bytes_in,
-                        checkpoint,
+                        checkpoint: None,
                     }),
                     state,
                 ))
@@ -228,43 +264,13 @@ fn walk_refusal(
     }
 }
 
-/// Only the final page of a history walk may advance the durable cursor.
-///
-/// State the promise precisely, because the weaker reading looks like a bug
-/// and is not: this checkpoint means "every history record at or below this id
-/// has been delivered at least once". It does NOT mean "caught up at this id".
-/// Retaining the FIRST page's `historyId` across the walk is what makes the
-/// weaker claim true, and the weaker claim is the one that is safe - it can
-/// replay, and replay is what the engine is built to absorb.
-///
-/// `response.history_id` is the mailbox's current history record at the
-/// time each page is requested, not a per-page resume marker. Records can
-/// arrive while a multi-page response snapshot is being drained, so the
-/// final checkpoint uses the value observed on the first page. That can
-/// replay concurrent records on the next walk, but cannot skip them.
-/// `GmailChangeState` carries no page token to record how far into the walk
-/// we are. Checkpointing an intermediate page would
-/// therefore tell the engine "durably at 400" while pages two and three
-/// are still unread; a restart or a `pause()` landing on that batch
-/// resumes from 400 and those changes are gone for good, because Gmail
-/// cannot re-serve them.
-///
-/// If mid-walk resumability is ever wanted, it needs a schema bump:
-/// `GMAIL_SCHEMA_VERSION` to 2, a `page_token` on `GmailChangeState`, and
-/// `ChangeCursor::advanced_through` populated from it - the shape
-/// `crates/graph` already uses.
-fn checkpoint_for_history_page(
-    is_final: bool,
-    history_id: u64,
-    profile_email: &str,
-) -> Option<Checkpoint> {
-    is_final.then(|| Checkpoint::Change(cursor_for_history(history_id, profile_email)))
-}
-
 enum ChangePhase {
     Probe(bifrost_types::ChangeCursor),
     Walking(crate::types::HistoryId),
-    Done,
+    CaughtUp {
+        checkpoint: Checkpoint,
+        frontier: LiveFrontier,
+    },
     Ended,
 }
 
@@ -274,7 +280,7 @@ struct ChangeState {
     profile: GmailProfile,
     phase: ChangePhase,
     page_token: Option<String>,
-    walk_history_id: Option<u64>,
+    walk_boundary: Option<(u64, tokio::time::Instant)>,
     seen_page_tokens: HashSet<String>,
     pages_walked: usize,
     shutdown: CancellationToken,
@@ -344,18 +350,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn only_the_final_history_page_advances_the_durable_cursor() {
-        assert!(
-            checkpoint_for_history_page(false, 400, "person@example.com").is_none(),
-            "Gmail page tokens are not represented in the cursor, so an intermediate page cannot be resumed",
-        );
-        assert!(matches!(
-            checkpoint_for_history_page(true, 400, "person@example.com"),
-            Some(Checkpoint::Change(_))
-        ));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn change_cancellation_stops_an_inflight_request_without_an_extra_call() {
         let script = ScriptedDispatch::new(vec![Canned::Pending, Canned::Pending]);
@@ -395,7 +389,7 @@ mod tests {
         assert_eq!(script.requests().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn multi_page_walk_checkpoints_the_first_pages_history_boundary() {
         let client = scripted_client(vec![
             ok_json(json!({ "emailAddress": "person@example.com", "historyId": "100" })),
@@ -414,20 +408,31 @@ mod tests {
             history_id: crate::types::HistoryId(100),
         };
 
-        let events = changes_stream(
+        let mut events = changes_stream(
             client,
             profile,
             cursor_for_history(100, "person@example.com"),
-        )
-        .collect::<Vec<_>>()
-        .await;
+        );
+        let first_request = tokio::time::Instant::now();
+        let Some(SyncEvent::Batch(first_page)) = events.next().await else {
+            panic!("first history response must be a batch");
+        };
+        assert!(first_page.checkpoint.is_none());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
 
-        let SyncEvent::Batch(final_page) = &events[1] else {
+        let Some(SyncEvent::Batch(final_page)) = events.next().await else {
             panic!("second history response must be a batch");
         };
-        let Some(Checkpoint::Change(cursor)) = &final_page.checkpoint else {
-            panic!("final history page must carry a change checkpoint");
+        assert!(final_page.checkpoint.is_none());
+        let Some(SyncEvent::CaughtUp {
+            checkpoint: Some(Checkpoint::Change(cursor)),
+            frontier,
+        }) = events.next().await
+        else {
+            panic!("completed history walk must certify the change checkpoint");
         };
+        assert_eq!(frontier.covered_through(), first_request);
+        assert!(events.next().await.is_none());
         let state = decode_gmail_state(&cursor.server_state).expect("checkpoint decodes");
         assert_eq!(state.history_id, 200);
     }
@@ -485,7 +490,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, SyncEvent::Done(_))),
+                .any(|event| matches!(event, SyncEvent::Done(_) | SyncEvent::CaughtUp { .. })),
             "a refused walk must not report completion",
         );
     }
@@ -635,7 +640,14 @@ mod tests {
             panic!("case-only profile drift must not terminate changes");
         };
         assert!(matches!(batch.page_boundary, PageBoundary::Final));
-        assert!(matches!(events[1], SyncEvent::Done(None)));
+        assert!(batch.items.is_empty());
+        assert!(matches!(
+            &events[1],
+            SyncEvent::CaughtUp {
+                checkpoint: Some(Checkpoint::Change(cursor)),
+                ..
+            } if decode_gmail_state(&cursor.server_state).unwrap().history_id == 101
+        ));
     }
 
     fn object_changes(changes: &[Change]) -> Vec<(String, ObjectChangeKind)> {

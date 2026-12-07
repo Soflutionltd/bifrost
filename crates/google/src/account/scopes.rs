@@ -122,6 +122,43 @@ pub(crate) fn discover_cursor_scopes() -> AccountStream<SyncEvent<CursorScope>> 
     ]))
 }
 
+pub(super) fn discover_topology(
+    profile_email: &str,
+) -> AccountStream<SyncEvent<bifrost_types::TopologyDiscovery>> {
+    use bifrost_types::{
+        NamespaceDisposition, NamespaceFamily, NamespaceId, RebaselineNamespace, TopologyDiscovery,
+    };
+
+    // An opened Gmail profile has exactly one history scope. Labels are
+    // memberships within it, even when labels.list is empty or unavailable.
+    let family = NamespaceFamily("gmail".into());
+    let namespace = NamespaceId {
+        family: family.clone(),
+        key: super::mailbox::MailboxAddress::from_provider_value(profile_email).into_key(),
+    };
+    let batch = Batch {
+        items: vec![
+            TopologyDiscovery::Namespace(RebaselineNamespace {
+                namespace,
+                discovered: vec![CursorScope::Account],
+                disposition: NamespaceDisposition::Complete,
+            }),
+            TopologyDiscovery::Families {
+                authoritative: vec![family],
+                complete: true,
+            },
+        ],
+        page_boundary: PageBoundary::Final,
+        server_latency: Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: None,
+    };
+    Box::pin(stream::iter([
+        SyncEvent::Batch(batch),
+        SyncEvent::Done(None),
+    ]))
+}
+
 pub(crate) fn discover_memberships(
     client: Arc<GmailClient>,
     cache: ScopeCache,

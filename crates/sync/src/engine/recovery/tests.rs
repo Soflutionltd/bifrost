@@ -603,14 +603,17 @@ async fn a_reattach_stages_a_walk_that_reached_no_reader() {
         .reattach(&harness.id)
         .await
         .expect("an unread walk does not fail the replacement");
-    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
+    // The walk is deferred behind the cutover and its worker waits for a
+    // reader before it walks at all.
+    turns().await;
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 0);
     assert!(harness.slot.cursors.snapshot(&scope).is_none());
     let _consumer = harness
         .engine
         .account_changes_stream(&harness.id)
         .expect("subscribe");
     turns().await;
-    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(next.inventory_calls.load(Ordering::SeqCst), 1);
     assert!(harness.slot.cursors.snapshot(&scope).is_some());
     harness.engine.detach(&harness.id).await.expect("detach");
 }

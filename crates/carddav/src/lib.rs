@@ -96,12 +96,10 @@ impl AccountFactory for CardDavAccountFactory {
         let net = self.net.clone();
         Box::pin(async move {
             let account = account::CardDavAccount::open(account_id, config, net).await?;
-            // Every discovered address book has its own cursor scope. Enterprise
-            // users expect all collections to sync, so a successful open has
-            // no collection-limit gaps to report.
+            let skipped_scopes = account.discovery_skips.clone();
             Ok(OpenedAccount {
                 account: bifrost_types::ClosingAccount::wrap(Arc::new(account) as Arc<dyn Account>),
-                skipped_scopes: Vec::new(),
+                skipped_scopes,
             })
         })
     }

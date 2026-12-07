@@ -939,6 +939,18 @@ async fn handle_drive_outcome(
         other => other,
     };
     match outcome {
+        Ok(ChangesEvent::CaughtUp(frontier)) => {
+            tracing::trace!(
+                target: "bifrost.sync.changes",
+                scope = ?scope,
+                covered_through = ?frontier.covered_through(),
+                "live continuation certified"
+            );
+            DriveRecovery {
+                advanced,
+                exit: None,
+            }
+        }
         Ok(ChangesEvent::Done) => DriveRecovery {
             advanced,
             exit: None,

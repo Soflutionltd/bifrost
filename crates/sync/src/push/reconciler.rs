@@ -394,7 +394,10 @@ impl Reconciler {
                 }
             };
             match outcome {
-                ChangesEvent::Done | ChangesEvent::Deferred | ChangesEvent::Stopped => {}
+                ChangesEvent::Done
+                | ChangesEvent::CaughtUp(_)
+                | ChangesEvent::Deferred
+                | ChangesEvent::Stopped => {}
                 ChangesEvent::Paused => {
                     work.restore(scope);
                     return Ok(());

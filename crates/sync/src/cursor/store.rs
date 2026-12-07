@@ -292,12 +292,11 @@ pub trait CheckpointStore: Send + Sync {
     ///
     /// Atomic, like `apply_transition`: either every row is gone and the
     /// ledger is written, or nothing changed. Rows of other accounts are
-    /// untouched. The ledger passed in is the account's existing ledger with
-    /// retired debt folded in, never an empty one: a reset proves no coverage.
-    /// The one exception is attach meeting [`Error::LedgerUnreadable`]: there
-    /// is no existing ledger to keep, so it writes an empty one over the
-    /// unreadable row. The implementation must therefore replace the stored
-    /// ledger without decoding it first.
+    /// untouched. The supplied ledger records an account rebaseline demand
+    /// and preserves existing coverage debt, including debt from retired
+    /// publications. When attach meets [`Error::LedgerUnreadable`], it supplies
+    /// a ledger containing only the account demand. The implementation must
+    /// replace the stored ledger without decoding it first.
     ///
     /// What an implementation needs: one transaction spanning the account's
     /// change cursors, its backfill rows and its ledger, plus a way to address

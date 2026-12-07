@@ -58,6 +58,7 @@ const EVENT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 #[derive(Debug)]
 pub(crate) struct CalDavAccount {
     lifecycle: IdleLifecycle,
+    pub(crate) discovery_skips: Vec<SkippedScope>,
     client: Arc<CalDavClient>,
     capabilities: AccountCapabilities,
     calendar_home: String,
@@ -91,6 +92,7 @@ impl CalDavAccount {
     pub(crate) fn for_tests_without_collections(client: Arc<CalDavClient>, home: &str) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips: Vec::new(),
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
             calendar_home: home.to_string(),
@@ -109,6 +111,7 @@ impl CalDavAccount {
     ) -> Self {
         Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips: Vec::new(),
             client,
             capabilities: crate::capabilities::caldav_capabilities(false),
             calendar_home: default_calendar_url.to_string(),
@@ -155,11 +158,20 @@ impl CalDavAccount {
         let event_rsvp =
             scheduling_available(rsvp_email.as_deref(), schedule_outbox_url.as_deref());
         let calendar_home = discovery.calendar_home;
-        let collections = client.list_calendars(&calendar_home).await?;
-        let default_calendar_url = default_collection_url(&collections);
-        let calendar_urls = discovered_collection_urls(&collections);
+        let additional_homes = discovery.additional_homes;
+        let discovery = client
+            .discover_calendars(&calendar_home, AccountOperation::DiscoverCursorScopes)
+            .await?;
+        let collections = discovery.collections;
+        let mut discovery_skips = Kernel::discovery_skips(&calendar_home, discovery.failed);
+        discovery_skips.extend(Kernel::unlisted_homes(&calendar_home, additional_homes));
+        let mut calendar_urls = discovered_collection_urls(&collections);
+        Kernel::require_absolute_scopes(&mut calendar_urls, &mut discovery_skips);
+        let default_calendar_url =
+            Kernel::default_collection(calendar_urls.iter().map(String::as_str));
         Ok(Self {
             lifecycle: IdleLifecycle::default(),
+            discovery_skips,
             client: Arc::new(client),
             capabilities: caldav_capabilities(event_rsvp),
             calendar_home,
@@ -378,6 +390,13 @@ impl Account for CalDavAccount {
         Kernel::discover_scopes(self.calendar_urls.iter().cloned())
     }
 
+    fn discover_topology(&self) -> AccountStream<SyncEvent<TopologyDiscovery>> {
+        Kernel::discover_topology(
+            self.calendar_urls.iter().cloned(),
+            self.discovery_skips.clone(),
+        )
+    }
+
     fn scope_lifecycle_stream(&self) -> AccountStream<ScopeLifecycleEvent> {
         self.lifecycle.stream()
     }
@@ -426,6 +445,32 @@ impl Account for CalDavAccount {
                 self.protocol(),
             ),
         }
+    }
+
+    fn rebaseline_domain(&self, cursor: &ChangeCursor) -> Result<RebaselineDomain, AccountError> {
+        Kernel::rebaseline_domain(cursor)
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        let (client, tally) = self.client.metered();
+        Kernel::rebaseline(cursor.clone(), tally, move |collection| async move {
+            let operation = AccountOperation::SyncInventory;
+            let token = client.collection_sync_token(&collection, operation).await?;
+            let listing = client.list_event_hrefs_for_rebaseline(&collection).await?;
+            // A resource can be absent at the sampled token, appear in the
+            // listing, then disappear before polling. A delta from that
+            // token need not report its deletion. Bracket the listing to
+            // establish that the sampled token describes its membership.
+            if token.is_some()
+                && client.collection_sync_token(&collection, operation).await? != token
+            {
+                return Err(Kernel::parse_error(
+                    operation,
+                    "calendar sync token changed during the repair listing",
+                ));
+            }
+            Kernel::snapshot_from_listing(&collection, token, listing, operation)
+        })
     }
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
@@ -1347,6 +1392,7 @@ fn discovered_collection_urls(collections: &[crate::parse::CalendarCollection]) 
 /// Deliberately has no access to the calendar home, so the fallback this
 /// replaced cannot be reintroduced here without also changing the signature.
 /// The shared kernel deliberately has no home URL to substitute.
+#[cfg(test)]
 fn default_collection_url(collections: &[crate::parse::CalendarCollection]) -> Option<String> {
     Kernel::default_collection(
         collections
@@ -1370,7 +1416,7 @@ fn default_collection_url(collections: &[crate::parse::CalendarCollection]) -> O
 async fn changes_from_cursor(
     client: &CalDavClient,
     previous: &EventSnapshot,
-) -> Result<(EventSnapshot, Vec<Change>), AccountError> {
+) -> Result<(EventSnapshot, Vec<Change>, bool), AccountError> {
     if let Some(sync_token) = previous.token.as_deref() {
         let mut current = previous.clone();
         current.failed_hrefs.clear();
@@ -1388,6 +1434,9 @@ async fn changes_from_cursor(
             let truncated = report.truncated;
             let next_token = report.sync_token;
             changes.extend(apply_sync_report(&mut current, report.entries));
+            if report.incomplete {
+                break;
+            }
             let Some(next_token) = next_token else {
                 tracing::warn!(
                     target: "bifrost_caldav::sync",
@@ -1404,7 +1453,7 @@ async fn changes_from_cursor(
                 break;
             }
             if !truncated {
-                break;
+                return Ok((current, changes, true));
             }
             // Forward progress or stop. A server that repeats the token it was
             // given while still claiming truncation would otherwise spin this
@@ -1419,7 +1468,7 @@ async fn changes_from_cursor(
             }
             token = next_token;
         }
-        return Ok((current, changes));
+        return Ok((current, changes, false));
     }
     let mut current = CalDavAccount::event_snapshot(
         client,
@@ -1427,9 +1476,9 @@ async fn changes_from_cursor(
         AccountOperation::SyncChanges,
     )
     .await?;
-    current.preserve_unobserved(previous);
+    let complete = current.preserve_unobserved(previous);
     let changes = current.changes_from(previous);
-    Ok((current, changes))
+    Ok((current, changes, complete))
 }
 
 fn apply_sync_report(
@@ -3661,7 +3710,7 @@ mod tests {
         let mut previous = event_snapshot_with(&["https://dav.example.test/cal/a.ics"]);
         previous.collection_url = "https://dav.example.test/cal/".to_string();
         previous.token = Some("old".to_string());
-        let (current, changes) = changes_from_cursor(&client, &previous)
+        let (current, changes, _) = changes_from_cursor(&client, &previous)
             .await
             .expect("partial report");
         assert!(changes.is_empty());
@@ -3849,6 +3898,128 @@ mod tests {
         assert_eq!(requests[0].headers["Depth"], "0");
     }
 
+    fn repair_sync_token(value: &str) -> DavResponse {
+        cal_multistatus(wrap(&[format!(
+            "<D:response><D:href>/cal/</D:href><D:propstat><D:prop>\
+<D:sync-token>{value}</D:sync-token></D:prop><D:status>HTTP/1.1 200 OK</D:status>\
+</D:propstat></D:response>"
+        )]))
+    }
+
+    #[tokio::test]
+    async fn rebaseline_reports_deletion_of_a_new_sighting() {
+        let calendar = "https://dav.example.test/cal/";
+        let a = "https://dav.example.test/cal/a.ics";
+        let b = "https://dav.example.test/cal/b.ics";
+        for with_token in [false, true] {
+            let token = if with_token {
+                repair_sync_token("repair")
+            } else {
+                home_listing()
+            };
+            let mut responses = vec![
+                token.clone(),
+                cal_multistatus(wrap(&[queried("a"), queried("b")])),
+                token,
+            ];
+            if with_token {
+                responses.push(cal_multistatus(wrap(&[
+                    "<D:response><D:href>/cal/b.ics</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response><D:sync-token>after-delete</D:sync-token>".to_owned()
+                ])));
+            } else {
+                responses.push(cal_multistatus(wrap(&[queried("a")])));
+            }
+            let script = dav_script(responses);
+            let client = Arc::new(CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = CalDavAccount::for_tests(client, "https://dav.example.test/other/");
+            let scope = CursorScope::Type(ObjectType::CalendarEvent);
+            let mut installed = event_snapshot_with(&[a]);
+            installed.entries[0].etag = Some("a".into());
+            installed.collection_url = calendar.to_owned();
+            installed.token = with_token.then(|| "installed".to_owned());
+            let cursor = Kernel::cursor_from_snapshot(scope.clone(), &installed);
+
+            assert_eq!(
+                account
+                    .rebaseline_domain(&cursor)
+                    .expect("installed domain"),
+                RebaselineDomain::Folder {
+                    folder: FolderId(calendar.to_owned()),
+                    ty: ObjectType::CalendarEvent,
+                }
+            );
+            let repair = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
+            let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = repair.as_slice()
+            else {
+                panic!("expected repair page and completion: {repair:?}");
+            };
+            assert!(matches!(page.checkpoint, PageCheckpoint::None));
+            assert!(matches!(done.coverage.outcome, CoverageOutcome::Complete));
+            assert_eq!(done.coverage.domain, CoverageDomain::full(scope));
+            assert_eq!(done.end, PartitionEnd::Exhausted);
+            assert_eq!(
+                page.items
+                    .iter()
+                    .map(|item| item.id.0.as_str())
+                    .collect::<Vec<_>>(),
+                [a, b]
+            );
+            let PageCheckpoint::Advance(Checkpoint::Change(rebased)) = &done.checkpoint else {
+                panic!("complete repair must hand back a change cursor");
+            };
+            let live = account
+                .changes_stream(rebased.clone())
+                .collect::<Vec<_>>()
+                .await;
+            let SyncEvent::Batch(page) = &live[0] else {
+                panic!("expected a live page: {live:?}");
+            };
+            assert!(
+                matches!(
+                    page.items.as_slice(),
+                    [Change::ObjectChange(change)]
+                        if change.id.0 == b && change.kind == ObjectChangeKind::Destroyed
+                ),
+                "{live:?}"
+            );
+            let requests = transcripts(&script);
+            assert!(requests.iter().all(|request| request.url == calendar));
+            if with_token {
+                assert!(
+                    requests[3]
+                        .body
+                        .contains("<D:sync-token>repair</D:sync-token>")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rebaseline_terminates_when_the_token_moves_during_listing() {
+        let calendar = "https://dav.example.test/cal/";
+        let script = dav_script([
+            repair_sync_token("before-add"),
+            cal_multistatus(wrap(&[queried("b")])),
+            repair_sync_token("after-add"),
+        ]);
+        let client = Arc::new(CalDavClient::with_account_net(
+            "https://dav.example.test",
+            scripted_dav_net(&script),
+        ));
+        let account = CalDavAccount::for_tests(client, calendar);
+        let installed = EventSnapshot {
+            collection_url: calendar.to_owned(),
+            ..EventSnapshot::default()
+        };
+        let cursor = Kernel::cursor_from_snapshot(folder_scope(), &installed);
+        let repair = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
+        assert!(matches!(repair.as_slice(), [InventoryEvent::Terminated(_)]));
+        assert_eq!(transcripts(&script).len(), 3);
+    }
+
     #[tokio::test]
     async fn inventory_refuses_partial_member_coverage() {
         let script = dav_script([
@@ -3893,6 +4064,26 @@ mod tests {
             panic!("expected inventory batch: {events:?}");
         };
         assert_eq!(batch.bytes_in, token_bytes + refusal_bytes + listing_bytes);
+    }
+
+    #[tokio::test]
+    async fn truncated_report_with_no_forward_progress_has_no_frontier() {
+        let script = dav_script([cal_multistatus(wrap(&[
+            "<D:response><D:href>/cal/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response><D:sync-token>same</D:sync-token>".into(),
+        ]))]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        let cursor = Kernel::cursor_from_snapshot(
+            folder_scope(),
+            &EventSnapshot {
+                collection_url: "https://dav.example.test/cal/".into(),
+                token: Some("same".into()),
+                ..EventSnapshot::default()
+            },
+        );
+        let events = account.changes_stream(cursor).collect::<Vec<_>>().await;
+        assert!(matches!(events.last(), Some(SyncEvent::Done(Some(_)))));
     }
 
     #[test]
@@ -4037,7 +4228,7 @@ mod tests {
             failed_hrefs: Vec::new(),
         };
 
-        let (current, changes) = changes_from_cursor(&client, &previous)
+        let (current, changes, _) = changes_from_cursor(&client, &previous)
             .await
             .expect("the scripted drain succeeds");
 
@@ -4107,6 +4298,13 @@ mod tests {
             panic!("expected changes batch: {events:?}");
         };
         assert_eq!(batch.bytes_in, expected_bytes);
+        assert!(matches!(
+            events.last(),
+            Some(SyncEvent::CaughtUp {
+                checkpoint: Some(Checkpoint::Change(_)),
+                ..
+            })
+        ));
     }
 
     /// A consumer restating the calendar it read back, in the encoding it read

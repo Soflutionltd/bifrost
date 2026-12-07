@@ -2053,7 +2053,7 @@ async fn an_acknowledged_degraded_page_persists_its_debt() {
 async fn a_restart_reset_preserves_completed_backfill() {
     let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
     let store: Arc<DynCheckpointStore> = Arc::clone(&inner) as Arc<DynCheckpointStore>;
-    let (account, _coverage, tx, writer) = writer_harness_over(store);
+    let (account, coverage, tx, writer) = writer_harness_over(store);
 
     let bifrost_types::Checkpoint::Backfill(marker) =
         backfill_checkpoint_at(bifrost_types::Partition(b"done".to_vec()), 99)
@@ -2095,6 +2095,38 @@ async fn a_restart_reset_preserves_completed_backfill() {
         "a restart must PRESERVE backfill completion; only deletion and schema recovery drop it"
     );
 
+    let durable_demand = async {
+        let ledger = inner.get_ledger(&account).await.expect("read ledger");
+        let [demand] = ledger.rebaseline_demands() else {
+            panic!("expected a durable scope demand");
+        };
+        assert_eq!(demand.target, crate::RebaselineTarget::Scope(email_scope()));
+        assert_eq!(demand.reason, crate::RebaselineReason::RestartScope);
+        demand.id
+    };
+    let first = durable_demand.await;
+    let handle = WriterHandle::new(tx.clone());
+    handle
+        .ensure_rebaseline_demand(
+            email_scope(),
+            coverage.scope_fence(&email_scope()),
+            crate::RebaselineReason::MissingCheckpoint,
+        )
+        .await
+        .expect("reuse reset demand during establishment");
+    let current = handle.get_ledger().await.expect("read reused demand");
+    assert_eq!(current.rebaseline_demands()[0].id, first);
+    handle
+        .reset_scope_for_restart(email_scope())
+        .await
+        .expect("second restart");
+    let durable = inner
+        .get_ledger(&account)
+        .await
+        .expect("read after restart");
+    assert_ne!(durable.rebaseline_demands()[0].id, first);
+    drop(handle);
+
     drop(tx);
     writer.await.expect("writer exits");
 }
@@ -2105,7 +2137,7 @@ async fn a_restart_reset_preserves_completed_backfill() {
 ///
 /// Account-wide: the contact scope is never registered by anything in the
 /// harness, and its marker must go too. The ledger, seeded BEFORE the harness
-/// loads it, must survive byte for byte - old target ids, unresolved proof,
+/// loads it, must survive alongside the new demand - old target ids, unresolved proof,
 /// operator decisions and attempt history alike: a reset proves no coverage.
 ///
 /// Ablations: clear only the email scope's backfill in the writer arm (the
@@ -2131,7 +2163,7 @@ async fn an_account_schema_reset_deletes_every_scope_and_its_completion_markers(
         2,
     );
     ledger.block(&bifrost_types::ObligationKey(b"old-blocked".to_vec()));
-    let bytes = crate::cursor::encode_ledger(&ledger);
+    let mut expected = ledger.clone();
     let fence = inner
         .claim_attachment(&account)
         .await
@@ -2183,9 +2215,16 @@ async fn an_account_schema_reset_deletes_every_scope_and_its_completion_markers(
                 .is_none()
         );
     }
+    let durable = inner.get_ledger(&account).await.expect("ledger");
+    let [demand] = durable.rebaseline_demands() else {
+        panic!("expected one account demand");
+    };
+    assert_eq!(demand.target, crate::RebaselineTarget::Account);
+    assert_eq!(demand.reason, crate::RebaselineReason::SchemaReset);
+    expected.put_rebaseline_demand(demand.clone());
     assert_eq!(
-        crate::cursor::encode_ledger(&inner.get_ledger(&account).await.expect("ledger")),
-        bytes
+        crate::encode_ledger(&durable),
+        crate::encode_ledger(&expected)
     );
     drop(tx);
     writer.await.expect("writer");

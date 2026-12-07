@@ -155,6 +155,9 @@ async fn a_terminal_session_failure_is_broadcast_once_and_parks_the_lane() {
     );
     let (engine, id) = attach(&stub).await;
     let mut events = engine.account_changes_stream(&id).unwrap();
+    let _topology = events
+        .try_recv()
+        .expect("the topology marker leads the stream");
     go.notify_one();
     settle().await;
     let health = engine.push_health(&id).unwrap();
@@ -273,6 +276,9 @@ async fn an_incomplete_registration_pass_backs_off_without_a_disconnect_warning(
     );
     let (engine, id) = attach(&stub).await;
     let mut events = engine.account_changes_stream(&id).unwrap();
+    let _topology = events
+        .try_recv()
+        .expect("the topology marker leads the stream");
     finish.notify_one();
     settle().await;
     assert!(engine.push_health(&id).unwrap().borrow().any_down());

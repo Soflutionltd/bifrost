@@ -175,6 +175,12 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
                     stripped_batch_items = Some(b.items.len());
                 }
             }
+            // The stub cannot rebaseline the scope demand a fresh attach owes.
+            SyncEvent::Warning(warning)
+                if warning.kind
+                    == bifrost_types::WarningKind::Engine(
+                        bifrost_types::EngineNotice::RebaselineUnsupported,
+                    ) => {}
             SyncEvent::Warning(warning) => break warning.clone(),
             other => panic!("unexpected event on the cold-start stream: {other:?}"),
         }

@@ -61,13 +61,13 @@ async fn attach_heals_an_undecodable_cursor_instead_of_failing() {
 
 /// One unreadable row clears every durable row of the account at attach: the
 /// readable sibling's cursor and completion marker, and the rows of a scope
-/// discovery never names. The ledger survives byte for byte, old object id
-/// included; `HealFactory`'s idle changes stream means no accepted coverage can
+/// discovery never names. The old coverage debt survives alongside the new
+/// demands. `HealFactory`'s idle changes stream means no accepted coverage can
 /// discharge it during the assertion.
 ///
 /// Ablations: restore the per-scope `delete_change_cursor` heal (no clear, the
 /// sibling resumes its stored cursor and is not established); pass
-/// `DebtLedger::default()` from attach to the clear (the ledger bytes differ).
+/// `DebtLedger::default()` from attach to the clear (old debt disappears).
 #[tokio::test]
 async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
     let account_id = AccountId("schema-heal-sibling".to_owned());
@@ -113,7 +113,6 @@ async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
         }],
     );
     ledger.ingest_debt_only(&report, walk_generation(1), 1);
-    let ledger_bytes = bifrost_sync::cursor::encode_ledger(&ledger);
     store
         .put_ledger(&account_id, fence, ledger)
         .await
@@ -157,9 +156,31 @@ async fn one_undecodable_scope_clears_every_row_of_the_account_at_attach() {
             .expect("read")
             .is_none()
     );
+    let durable = store.get_ledger(&account_id).await.expect("ledger");
+    let old = durable
+        .entry(&bifrost_types::ObligationKey(b"old-id".to_vec()))
+        .expect("old debt survives");
+    assert!(old.is_open());
+    assert_eq!(old.generation, walk_generation(1));
+    assert_eq!(durable.entries().count(), 1);
+    let [account_demand, poisoned_demand, healthy_demand] = durable.rebaseline_demands() else {
+        panic!("expected demands for the clear and both fresh scopes");
+    };
     assert_eq!(
-        bifrost_sync::cursor::encode_ledger(&store.get_ledger(&account_id).await.expect("ledger")),
-        ledger_bytes
+        account_demand.target,
+        bifrost_sync::RebaselineTarget::Account
+    );
+    assert_eq!(
+        account_demand.reason,
+        bifrost_sync::RebaselineReason::SchemaReset
+    );
+    assert_eq!(
+        poisoned_demand.target,
+        bifrost_sync::RebaselineTarget::Scope(poisoned.clone())
+    );
+    assert_eq!(
+        healthy_demand.target,
+        bifrost_sync::RebaselineTarget::Scope(healthy.clone())
     );
     // Both scopes establish fresh, including the formerly readable sibling.
     assert_eq!(
@@ -325,13 +346,29 @@ async fn an_unreadable_ledger_row_is_discarded_and_the_account_resyncs() {
             .unwrap_or_else(|error| panic!("{label}: an unreadable ledger fails attach: {error}"));
 
         assert_eq!(store.clears.load(Ordering::SeqCst), 1, "{label}");
-        assert!(
-            store
-                .get_ledger(&account_id)
-                .await
-                .expect("the replacement ledger reads")
-                .is_empty(),
-            "{label}: the row is replaced by an empty ledger"
+        let ledger = store
+            .get_ledger(&account_id)
+            .await
+            .expect("replacement ledger");
+        assert_eq!(ledger.entries().count(), 0);
+        let demands = engine
+            .rebaseline_demands(&account_id)
+            .await
+            .expect("read demands");
+        assert_eq!(demands, ledger.rebaseline_demands());
+        assert_eq!(demands.len(), 2);
+        assert_eq!(demands[0].target, bifrost_sync::RebaselineTarget::Account);
+        assert_eq!(
+            demands[0].reason,
+            bifrost_sync::RebaselineReason::UnreadableLedger
+        );
+        assert_eq!(
+            demands[1].target,
+            bifrost_sync::RebaselineTarget::Scope(scope.clone())
+        );
+        assert_eq!(
+            demands[1].reason,
+            bifrost_sync::RebaselineReason::MissingCheckpoint
         );
         assert!(
             store

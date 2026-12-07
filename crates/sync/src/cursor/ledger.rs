@@ -36,6 +36,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod rebaseline;
+
 use bifrost_types::{
     AccountError, CoverageCoordinate, CoverageDomain, CursorScope, InventoryCoverageReport,
     InventoryObligation, InventoryRepairTarget, ObligationKey,
@@ -854,6 +856,56 @@ pub struct BarrierIncident {
     pub resume_from: Option<bifrost_types::Checkpoint>,
 }
 
+/// A durable obligation to reconcile the consumer's previous baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RebaselineDemand {
+    /// Identity of this reset or establishment obligation.
+    pub id: uuid::Uuid,
+    pub target: RebaselineTarget,
+    pub reason: RebaselineReason,
+    /// For a scope demand that is a child of the account demand: the
+    /// namespace the evidence that created it bound the scope to. Recorded
+    /// so a later discovery can resolve an absent child without
+    /// reclassifying a historical scope (`TopologyEvidence::presence`).
+    pub namespace: Option<bifrost_types::NamespaceId>,
+}
+
+/// Account-wide discovery or one scope's installed view.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RebaselineTarget {
+    Account,
+    Scope(CursorScope),
+}
+
+/// Why the engine could no longer trust continuation of the consumer baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RebaselineReason {
+    UnreadableLedger,
+    SchemaReset,
+    RestartScope,
+    MissingCheckpoint,
+    UntrustedInventoryResume,
+    /// A repaired child of an outstanding account demand whose continuation
+    /// can no longer be shown to descend from the one its sweep was settled
+    /// on: its chain restarted (changes reached no receiver), or it was
+    /// repaired before a restart and this incarnation holds no anchor for it.
+    UnprovenContinuation,
+}
+
+impl RebaselineDemand {
+    pub(crate) fn new(target: RebaselineTarget, reason: RebaselineReason) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            target,
+            reason,
+            namespace: None,
+        }
+    }
+}
+
 /// Per-account accumulated debt.
 ///
 /// Ordered map so enumeration is deterministic - operator output and test
@@ -922,6 +974,12 @@ pub struct DebtLedger {
     // Separate from bare marks so clears and lineage begins cannot discharge
     // an ingress retirement whose store operation still needs to land.
     retirements_owed: [Vec<(CursorScope, crate::RetirementOp)>; 2],
+    rebaseline_demands: Vec<RebaselineDemand>,
+    /// Children of the outstanding account demand repaired under a trusted
+    /// continuation, with their namespace binding. Distinct from removal: a
+    /// child resolved as absent is in neither list. Any write that reopens a
+    /// scope's baseline drops it here; the account clear empties it.
+    rebaseline_repaired: Vec<(CursorScope, bifrost_types::NamespaceId)>,
 }
 
 /// One lane of an owed purge (a provider deletion owes both, a restart the
@@ -995,6 +1053,49 @@ impl std::ops::DerefMut for StagedLedger {
 }
 
 impl DebtLedger {
+    /// Outstanding account and scope rebaselines, in ledger order.
+    pub fn rebaseline_demands(&self) -> &[RebaselineDemand] {
+        &self.rebaseline_demands
+    }
+
+    pub(crate) fn put_rebaseline_demand(&mut self, mut demand: RebaselineDemand) {
+        if let RebaselineTarget::Scope(scope) = &demand.target {
+            // A reopened baseline is no longer repaired. It keeps its parent
+            // binding so a later absence can still resolve it.
+            if let Some(at) = self
+                .rebaseline_repaired
+                .iter()
+                .position(|(repaired, _)| repaired == scope)
+            {
+                let (_, namespace) = self.rebaseline_repaired.remove(at);
+                demand.namespace.get_or_insert(namespace);
+            }
+            if demand.namespace.is_none() {
+                demand.namespace = self
+                    .rebaseline_demands
+                    .iter()
+                    .find(|current| current.target == demand.target)
+                    .and_then(|current| current.namespace.clone());
+            }
+        }
+        if let Some(current) = self
+            .rebaseline_demands
+            .iter_mut()
+            .find(|current| current.target == demand.target)
+        {
+            *current = demand;
+        } else {
+            self.rebaseline_demands.push(demand);
+        }
+    }
+
+    pub(crate) fn rebaseline_after_account_clear(&mut self, reason: RebaselineReason) {
+        // The new account baseline supersedes every old scope's view.
+        self.rebaseline_demands.clear();
+        self.rebaseline_repaired.clear();
+        self.put_rebaseline_demand(RebaselineDemand::new(RebaselineTarget::Account, reason));
+    }
+
     pub(crate) fn accrue(&mut self) -> AccruingLedger<'_> {
         AccruingLedger(self)
     }
@@ -1092,6 +1193,8 @@ impl DebtLedger {
             backfill_purges_owed,
             change_purges_owed,
             retirements_owed: Default::default(),
+            rebaseline_demands: Vec::new(),
+            rebaseline_repaired: Vec::new(),
         }
     }
 
@@ -1320,6 +1423,8 @@ impl DebtLedger {
             && self.backfill_purges_owed.is_empty()
             && self.change_purges_owed.is_empty()
             && self.retirements_owed.iter().all(Vec::is_empty)
+            && self.rebaseline_demands.is_empty()
+            && self.rebaseline_repaired.is_empty()
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {

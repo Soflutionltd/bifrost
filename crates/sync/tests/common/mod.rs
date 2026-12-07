@@ -464,6 +464,7 @@ pub struct StubAccount {
     /// How `establish_initial_cursor` answers. Default: `Ready` with a fresh
     /// envelope-valid cursor.
     pub establishment: fn(&CursorScope) -> CursorEstablishment,
+    pub cursor_selection_changed: fn(&ChangeCursor) -> bool,
     /// Answer for `inventory_partitioning(scope)`.
     pub partitioning: InventoryPartitioning,
     /// Hook for `inventory_partition_stream`. Default: empty stream.
@@ -630,10 +631,49 @@ pub struct StubAccount {
     /// `establish_failures`. Lets a test act between an establishment attempt
     /// and its retry.
     pub establish_failed: Arc<tokio::sync::Notify>,
+    /// When set, every `establish_initial_cursor` call (after any
+    /// `establish_failures`) fails with this error. Default `None`.
+    pub establish_error: Option<fn() -> AccountError>,
+    /// When set, `discover_topology` answers this namespace evidence instead
+    /// of adapting `scopes` as unclassified. Default `None`.
+    pub topology: Option<Vec<bifrost_types::TopologyDiscovery>>,
     /// Answers `cursor_identity`. Default `None`: a provider without identity
     /// generations.
     pub cursor_identity: Option<fn(&ChangeCursor) -> Option<bifrost_types::IdentityGeneration>>,
+    /// When set, the account rebaselines: `rebaseline_domain` answers the
+    /// cursor scope's folder domain and `rebaseline_stream` yields this.
+    /// Default `None`: both answer Unsupported.
+    pub rebaseline_hook: Option<RebaselineHook>,
+    /// How many rebaseline enumerations were opened.
+    pub rebaseline_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// While the watched value is false, `rebaseline_stream` yields nothing;
+    /// it releases its items once the value turns true. Level-triggered, so a
+    /// stream opened after the release does not park. Default `None`.
+    pub rebaseline_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The same hold in front of `inventory_partition_stream`, so a backfill
+    /// page can be made to arrive after a point the test chooses.
+    pub partition_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// A hold AFTER the rebaseline items: the stream yields them, then waits
+    /// for the value to turn true before it ends.
+    pub rebaseline_tail_hold: Option<tokio::sync::watch::Receiver<bool>>,
 }
+
+/// A stream that waits for `hold` to turn true before yielding `items`.
+fn held<T: Send + 'static>(
+    hold: Option<tokio::sync::watch::Receiver<bool>>,
+    items: Vec<T>,
+) -> AccountStream<T> {
+    let Some(mut hold) = hold else {
+        return Box::pin(stream::iter(items));
+    };
+    let wait = stream::once(async move {
+        let _ = hold.wait_for(|open| *open).await;
+    })
+    .filter_map(|()| async move { None::<T> });
+    Box::pin(wait.chain(stream::iter(items)))
+}
+
+pub type RebaselineHook = Arc<dyn Fn(&ChangeCursor) -> Vec<InventoryEvent> + Send + Sync>;
 
 /// Observes the LIFETIME of a stalled provider stream, not just its effects.
 ///
@@ -767,6 +807,7 @@ impl StubAccount {
             caps: caps(),
             scopes,
             establishment: |scope| CursorEstablishment::Ready(cursor_for(scope, b"stub-ready")),
+            cursor_selection_changed: |_| false,
             partitioning: InventoryPartitioning::Full,
             versioned_flags_error: None,
             bulk_flags_script: Mutex::new(None),
@@ -815,8 +856,15 @@ impl StubAccount {
             push_unsubscribe_park: Mutex::new(None),
             capabilities_panic: std::sync::atomic::AtomicBool::new(false),
             establish_failures: std::sync::atomic::AtomicUsize::new(0),
+            establish_error: None,
+            topology: None,
             establish_failed: Arc::new(tokio::sync::Notify::new()),
             cursor_identity: None,
+            rebaseline_hook: None,
+            rebaseline_hold: None,
+            partition_hold: None,
+            rebaseline_tail_hold: None,
+            rebaseline_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -878,6 +926,10 @@ impl Account for StubAccount {
         bifrost_types::flag_target_state(observed, op)
     }
 
+    fn cursor_selection_changed(&self, cursor: &ChangeCursor) -> bool {
+        (self.cursor_selection_changed)(cursor)
+    }
+
     fn protocol(&self) -> bifrost_types::Protocol {
         self.protocol
     }
@@ -937,6 +989,41 @@ impl Account for StubAccount {
             SyncEvent::Done(None),
         ];
         Box::pin(stream::iter(items))
+    }
+
+    fn discover_topology(&self) -> AccountStream<SyncEvent<bifrost_types::TopologyDiscovery>> {
+        let Some(topology) = &self.topology else {
+            use futures::StreamExt as _;
+            return Box::pin(self.discover_cursor_scopes().map(|event| {
+                match event {
+                    SyncEvent::Batch(batch) => SyncEvent::Batch(Batch {
+                        items: batch
+                            .items
+                            .into_iter()
+                            .map(bifrost_types::TopologyDiscovery::Unclassified)
+                            .collect(),
+                        page_boundary: batch.page_boundary,
+                        server_latency: batch.server_latency,
+                        bytes_in: batch.bytes_in,
+                        checkpoint: batch.checkpoint,
+                    }),
+                    SyncEvent::Terminated(error) => SyncEvent::Terminated(error),
+                    _ => SyncEvent::Done(None),
+                }
+            }));
+        };
+        self.discover_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(stream::iter(vec![
+            SyncEvent::Batch(Batch {
+                items: topology.clone(),
+                page_boundary: bifrost_types::PageBoundary::Final,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: None,
+            }),
+            SyncEvent::Done(None),
+        ]))
     }
 
     fn discover_memberships(&self) -> AccountStream<SyncEvent<MembershipScope>> {
@@ -1067,6 +1154,9 @@ impl Account for StubAccount {
             self.establish_failed.notify_one();
             return Box::pin(async { Err(push_teardown_refused()) });
         }
+        if let Some(error) = self.establish_error {
+            return Box::pin(async move { Err(error()) });
+        }
         let establishment = (self.establishment)(&scope);
         Box::pin(async move { Ok(establishment) })
     }
@@ -1108,7 +1198,7 @@ impl Account for StubAccount {
                 .filter_map(|()| async move { None::<InventoryEvent> });
             return Box::pin(stream::iter(items).chain(tail));
         }
-        Box::pin(stream::iter(items))
+        held(self.partition_hold.clone(), items)
     }
 
     fn get_stream(
@@ -1158,6 +1248,45 @@ impl Account for StubAccount {
         self.defer_changes_hook
             .as_ref()
             .is_some_and(|hook| hook(cursor))
+    }
+
+    fn rebaseline_domain(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<bifrost_types::RebaselineDomain, AccountError> {
+        match (&self.rebaseline_hook, &cursor.scope) {
+            (Some(_), CursorScope::Folder(folder)) => Ok(bifrost_types::RebaselineDomain::Folder {
+                folder: folder.clone(),
+                ty: bifrost_types::ObjectType::Email,
+            }),
+            (Some(_), _) => Ok(bifrost_types::RebaselineDomain::AccountType {
+                ty: bifrost_types::ObjectType::Email,
+                authoritative_memberships: false,
+            }),
+            (None, _) => Err(AccountError::unsupported(
+                bifrost_types::AccountOperation::SyncInventory,
+                self.protocol,
+            )),
+        }
+    }
+
+    fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
+        self.rebaseline_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let items = self
+            .rebaseline_hook
+            .as_ref()
+            .map(|hook| hook(cursor))
+            .unwrap_or_default();
+        let stream = held(self.rebaseline_hold.clone(), items);
+        let Some(mut tail) = self.rebaseline_tail_hold.clone() else {
+            return stream;
+        };
+        let wait = stream::once(async move {
+            let _ = tail.wait_for(|open| *open).await;
+        })
+        .filter_map(|()| async move { None::<InventoryEvent> });
+        Box::pin(stream.chain(wait))
     }
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {

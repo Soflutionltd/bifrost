@@ -1,8 +1,8 @@
 use bifrost_types::FlagSet;
 use bifrost_types::{
-    AccountError, AccountFuture, AccountStream, Checkpoint, CursorEstablishment, CursorScope,
-    DiagnosticText, Fingerprint, InventoryEntry, PageBoundary, ServerVersion, SyncEvent,
-    SyncStrategy, Warning, WarningKind,
+    AccountError, AccountFuture, AccountOperation, AccountStream, ChangeCursor, Checkpoint,
+    CursorEstablishment, CursorScope, DiagnosticText, Fingerprint, InventoryEntry, InventoryEvent,
+    PageBoundary, RebaselineDomain, ServerVersion, SyncEvent, SyncStrategy, Warning, WarningKind,
 };
 use futures::StreamExt as _;
 
@@ -66,6 +66,53 @@ pub(crate) fn inventory_stream(
     inventory_walk(account, scope, bifrost_types::InventoryPartition::Full)
 }
 
+pub(super) fn rebaseline_domain(
+    account: &ImapAccount,
+    cursor: &ChangeCursor,
+) -> Result<RebaselineDomain, AccountError> {
+    match route_scope(account, &cursor.scope, AccountOperation::SyncInventory)? {
+        ScopeHandler::Delegate(sub) => sub.rebaseline_domain(cursor),
+        ScopeHandler::Folder(folder) => {
+            let uidvalidity = repair_epoch(cursor)?;
+            Ok(RebaselineDomain::ImapFolder {
+                folder: bifrost_types::FolderId(folder.account_id()),
+                generation: super::envelope::selection_identity(None, uidvalidity),
+            })
+        }
+    }
+}
+
+pub(super) fn rebaseline_stream(
+    account: ImapAccount,
+    cursor: &ChangeCursor,
+) -> AccountStream<InventoryEvent> {
+    let error = match route_scope(&account, &cursor.scope, AccountOperation::SyncInventory) {
+        Ok(ScopeHandler::Delegate(sub)) => return sub.rebaseline_stream(cursor),
+        Ok(ScopeHandler::Folder(_)) => match repair_epoch(cursor) {
+            Ok(uidvalidity) => {
+                return inventory_walk_from(
+                    account,
+                    cursor.scope.clone(),
+                    bifrost_types::InventoryPartition::Full,
+                    None,
+                    Some(uidvalidity),
+                );
+            }
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    Box::pin(futures::stream::iter([InventoryEvent::Terminated(error)]))
+}
+
+fn repair_epoch(cursor: &ChangeCursor) -> Result<crate::types::UidValidity, AccountError> {
+    let cursor = super::decode_cursor(cursor)?;
+    if cursor.held_generation().is_some() {
+        return Err(super::error::unsupported(AccountOperation::SyncInventory));
+    }
+    Ok(cursor.uidvalidity())
+}
+
 /// Resume a full inventory walk at its acknowledged band
 /// (`envelope::InventoryProgress`). `None` when `cursor` holds no position
 /// this account can resume; a delegated scope asks its sub-account.
@@ -93,6 +140,7 @@ pub(crate) fn resume_inventory_stream(
                         scope,
                         bifrost_types::InventoryPartition::Full,
                         Some(progress),
+                        None,
                     )
                 })
                 .flatten(),
@@ -107,7 +155,7 @@ fn inventory_walk(
     scope: CursorScope,
     partition: bifrost_types::InventoryPartition,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
-    inventory_walk_from(account, scope, partition, None)
+    inventory_walk_from(account, scope, partition, None, None)
 }
 
 fn inventory_walk_from(
@@ -115,6 +163,7 @@ fn inventory_walk_from(
     scope: CursorScope,
     partition: bifrost_types::InventoryPartition,
     resume: Option<super::envelope::InventoryProgress>,
+    repair_epoch: Option<crate::types::UidValidity>,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     // Route first: a typed scope owned by a sub-account delegates the
     // whole inventory stream rather than checking out an IMAP folder.
@@ -177,6 +226,7 @@ fn inventory_walk_from(
             &task_identity,
             window,
             resume,
+            repair_epoch,
         )
         .await
         {
@@ -234,6 +284,10 @@ fn inventory_walk_from(
                 walk.extend(ledger.drain());
                 completion.coverage =
                     bifrost_types::InventoryCoverageReport::from_obligations(domain.clone(), &walk);
+                if repair_epoch.is_some() && !completion.coverage.is_complete() {
+                    completion.checkpoint =
+                        bifrost_types::PageCheckpoint::new(None, &completion.coverage);
+                }
                 completion.identity = identity.get().cloned();
             }
             _ => {}
@@ -394,6 +448,10 @@ enum InventoryError {
     ChannelDropped,
 }
 
+fn unproven_repair(detail: &'static str) -> InventoryError {
+    crate::Error::Provider(crate::error::ProviderFailure::Missing(detail.into())).into()
+}
+
 impl From<crate::Error> for InventoryError {
     fn from(value: crate::Error) -> Self {
         Self::Imap(value)
@@ -487,6 +545,7 @@ struct WalkSession {
     uidvalidity: crate::types::UidValidity,
     attrs: Vec<FetchAttr>,
     include_modseq: bool,
+    repairing: bool,
 }
 
 impl WalkSession {
@@ -521,6 +580,11 @@ impl WalkSession {
         window: bool,
     ) -> Result<(), InventoryError> {
         if self.conn.is_none() {
+            if self.repairing {
+                return Err(unproven_repair(
+                    "IMAP repair released its selection before enumeration finished",
+                ));
+            }
             let opened = account
                 .open_walk(
                     walk,
@@ -702,8 +766,11 @@ async fn run_inventory(
     identity: &std::sync::OnceLock<bifrost_types::IdentityGeneration>,
     window: Option<bifrost_types::UidWindow>,
     resume: Option<super::envelope::InventoryProgress>,
+    repair_epoch: Option<crate::types::UidValidity>,
 ) -> Result<(), InventoryError> {
-    if let Some(reason) = qresync_warning.take() {
+    if repair_epoch.is_none()
+        && let Some(reason) = qresync_warning.take()
+    {
         tx.send(SyncEvent::Warning(
             Warning::support_only(WarningKind::StrategyDowngraded, reason)
                 .with_strategy_downgrade(bifrost_types::StrategyDowngrade::QResyncToCondstore)
@@ -745,7 +812,9 @@ async fn run_inventory(
     // The checkout's own failures (dialing, authenticating a fresh session)
     // are account-level, never the share's: only the SELECT gets the
     // shared-folder mapping.
-    let intent = if window.is_none() {
+    let repairing = repair_epoch.is_some();
+    let mint_full = window.is_none() && !repairing;
+    let intent = if mint_full {
         super::Intent::Mint
     } else {
         super::Intent::Redeem(None)
@@ -758,7 +827,7 @@ async fn run_inventory(
         .open_checkout(&walk, super::SelectPurpose::Read, checkout)
         .await
         .map_err(select_error)?;
-    let opened = if window.is_none() {
+    let opened = if mint_full {
         super::retain_discovered(&account, &walk, super::SelectPurpose::Read, opened)
             .await
             .map_err(select_error)?
@@ -772,7 +841,7 @@ async fn run_inventory(
     // later selection redeems; the folder then re-walks each poll, as it did
     // before retention existed. A partition window keeps its wire epoch and
     // is refused below on such a selection.
-    let minting = if window.is_none() {
+    let minting = if mint_full {
         opened.minting_generation()
     } else {
         opened.held
@@ -785,6 +854,18 @@ async fn run_inventory(
         ..
     } = opened;
     let uidvalidity = super::selected_uidvalidity(&selected.mailbox)?;
+    if let Some(expected) = repair_epoch {
+        if expected != uidvalidity || selected.mailbox.uid_not_sticky || retained.is_some() {
+            return Err(InventoryError::Account(
+                super::error::uidvalidity_changed_error(AccountOperation::SyncInventory, &folder),
+            ));
+        }
+        if selected.mailbox.exists != 0 && selected.mailbox.uid_next.is_none() {
+            return Err(unproven_repair(
+                "IMAP repair could not bound the selected UIDs without UIDNEXT",
+            ));
+        }
+    }
     let _ = identity.set(super::envelope::selection_identity(minting, uidvalidity));
     if let Some(window) = window
         && (window.uid_validity() != uidvalidity.get() || selected.mailbox.uid_not_sticky)
@@ -923,15 +1004,16 @@ async fn run_inventory(
         None if window.is_none() => Some(account.cursor_from_select(&selected.mailbox, None)?),
         None => None,
     };
-    let resumable = base.as_ref().is_some_and(|base| {
-        matches!(
-            base,
-            super::FolderCursor::QResync {
-                baseline: super::envelope::UidBaseline::Complete(_),
-                ..
-            } | super::FolderCursor::Condstore { .. }
-        )
-    });
+    let resumable = !repairing
+        && base.as_ref().is_some_and(|base| {
+            matches!(
+                base,
+                super::FolderCursor::QResync {
+                    baseline: super::envelope::UidBaseline::Complete(_),
+                    ..
+                } | super::FolderCursor::Condstore { .. }
+            )
+        });
     if resumable {
         obligations.hold();
     }
@@ -939,6 +1021,8 @@ async fn run_inventory(
         Some(progress.next_ceiling)
     } else if let Some(window) = window {
         Some(u32::try_from(window.to() - 1).expect("UID window endpoint fits UID"))
+    } else if repairing && selected.mailbox.exists == 0 {
+        Some(0)
     } else {
         selected.mailbox.uid_next.map(|next| next.get() - 1)
     };
@@ -957,6 +1041,7 @@ async fn run_inventory(
         uidvalidity,
         attrs,
         include_modseq,
+        repairing,
     };
     let mut ceiling = match known_ceiling {
         Some(ceiling) => ceiling,
@@ -1136,12 +1221,46 @@ async fn run_inventory(
         return Ok(());
     }
     let known_uids = UidSet::from_numbers(known);
+    // Sticky UIDs below SELECT's UIDNEXT can only disappear. Matching
+    // EXISTS proves that every UID from the selection was represented by
+    // the walk. Any expunge after its row remains in R for live replay.
+    if repairing && usize::try_from(selected.mailbox.exists).ok() != Some(known_uids.uid_count()) {
+        return Err(unproven_repair(
+            "IMAP repair did not enumerate every UID present at selection",
+        ));
+    }
     let cursor = match &base {
         Some(base) => with_known(base, known_uids),
         None => account.cursor_from_select(&selected.mailbox, Some(known_uids))?,
     };
     let bytes_in = session.bytes_in();
-    finish_inventory(&walk, cursor, batch_items, &tx, bytes_in).await?;
+    if repairing {
+        let cursor = match cursor {
+            // Basic has no durable flag history to replay changes made
+            // during enumeration. The first live poll invalidates the flags
+            // of every surviving sighting before advancing to a Basic cursor.
+            super::FolderCursor::Basic {
+                uidvalidity,
+                known_uids,
+                ..
+            } => super::FolderCursor::BasicRebase {
+                uidvalidity,
+                known_uids,
+            },
+            cursor => cursor,
+        };
+        if !batch_items.is_empty() {
+            tx.send(batch(batch_items, PageBoundary::Final, None, bytes_in))
+                .await
+                .map_err(|_| ChannelDropped)?;
+        }
+        let checkpoint = Some(Checkpoint::Change(encode_cursor(scope, &cursor)));
+        tx.send(SyncEvent::Done(checkpoint))
+            .await
+            .map_err(|_| ChannelDropped)?;
+    } else {
+        finish_inventory(&walk, cursor, batch_items, &tx, bytes_in).await?;
+    }
     Ok(())
 }
 
@@ -1173,6 +1292,10 @@ fn with_known(base: &super::FolderCursor, known: UidSet) -> super::FolderCursor 
         } => super::FolderCursor::Basic {
             uidvalidity: *uidvalidity,
             uidnext: *uidnext,
+            known_uids: known,
+        },
+        super::FolderCursor::BasicRebase { uidvalidity, .. } => super::FolderCursor::BasicRebase {
+            uidvalidity: *uidvalidity,
             known_uids: known,
         },
         held @ super::FolderCursor::Held { .. } => held.clone(),

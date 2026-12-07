@@ -16,8 +16,8 @@ use super::{
     EwsAttachmentContent, EwsClient, EwsError, EwsFolder, EwsHeaders, EwsItem, FindItemsResult,
 };
 use super::{
-    parse_find_folder_response, parse_find_items_response, parse_get_attachment_response,
-    parse_get_folder_response, parse_get_item_response,
+    parse_find_items_response, parse_get_attachment_response, parse_get_folder_response,
+    parse_get_item_response,
 };
 
 fn parse_single_get_item(xml: &str, item_id: &str) -> Result<EwsItem, EwsError> {
@@ -42,17 +42,18 @@ fn parse_single_get_item(xml: &str, item_id: &str) -> Result<EwsItem, EwsError> 
 
 impl EwsClient {
     /// Browse child folders under a parent. Pass `"publicfoldersroot"`
-    /// for the top of the public-folder hierarchy.
+    /// for the top of the public-folder hierarchy. The boolean certifies
+    /// that the response covered the entire child listing.
     pub(crate) async fn find_folder(
         &self,
         parent_folder_id: &str,
         headers: &EwsHeaders,
-    ) -> Result<Vec<EwsFolder>, EwsError> {
+    ) -> Result<(Vec<EwsFolder>, bool), EwsError> {
         let body = find_folder_body(parent_folder_id);
         let xml = self
             .execute(&body, headers, bifrost_net::ReplayPolicy::Idempotent)
             .await?;
-        parse_find_folder_response(&xml)
+        super::parse::parse_find_folder_listing(&xml)
     }
 
     /// Fetch detailed info for one folder, including `PR_REPLICA_LIST`

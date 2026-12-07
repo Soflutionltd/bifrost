@@ -305,11 +305,23 @@ pub(in crate::engine) async fn reattach_phased(
         // No time bound: how long a healthy discovery takes is the provider's,
         // and a provider that never answers still holds the reopen listener
         // while the slot stays attached.
-        let discovered = tokio::select! {
+        let (discovered, evidence) = tokio::select! {
             biased;
             () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
-            discovered = discover_scopes_from(next.as_ref()) => discovered?,
+            discovered = discover_topology_from(next.as_ref()) => discovered?,
         };
+        // From here every topology acknowledgement is stale until this
+        // attempt commits (the cutover installs the new discovery) or ends
+        // (the guard reissues the old one). Opened in a writer turn, so an
+        // acknowledgement already queued is written before staging reads any
+        // lane: an absence it settles cannot condemn a row this discovery
+        // establishes. Armed before the send, so a cancelled send ends it.
+        let transition = crate::delivery::next_transition_id();
+        let _transition = crate::delivery::TransitionGuard {
+            delivery: Arc::clone(&ctx.delivery),
+            id: transition,
+        };
+        ctx.writer.begin_topology_transition(transition).await;
         let staged = Arc::new(CursorRegistry::new());
         // The replacement's discovery is the account model from the cutover
         // on, including scopes left without a cursor below.
@@ -331,6 +343,13 @@ pub(in crate::engine) async fn reattach_phased(
         // this reattach then installs. Nothing this attempt awaits while
         // holding them waits on an establishment owner.
         let mut held_owners = Vec::new();
+        // Walking establishments deferred behind the cutover marker, with the
+        // epoch and fence they were decided under.
+        let mut deferred_walks: Vec<(
+            CursorScope,
+            crate::cursor::LifecycleEpoch,
+            crate::cursor::ScopeFence,
+        )> = Vec::new();
         // Each scope once: discovery is provider output and may repeat one,
         // and a second establishment of a scope whose owner this attempt
         // already holds would wait on itself under the reopen lock.
@@ -347,6 +366,7 @@ pub(in crate::engine) async fn reattach_phased(
         // staged cursor only while its lifecycle epoch is the one read before
         // its establishment began.
         let mut carried: HashSet<CursorScope> = HashSet::new();
+        let mut carried_with_owner = HashSet::new();
         let mut established_at: HashMap<CursorScope, crate::cursor::LifecycleEpoch> =
             HashMap::new();
 
@@ -460,6 +480,7 @@ pub(in crate::engine) async fn reattach_phased(
                     pacing,
                     &mut walk_fence,
                     &mut purge,
+                    crate::engine::establish::WalkPolicy::DeferToCutover,
                 )
                 .await;
                 if !matches!(result, Err(Error::Superseded))
@@ -514,6 +535,7 @@ pub(in crate::engine) async fn reattach_phased(
                     // the owner was free: carry its cursor through the swap.
                     staged.put_registered(existing);
                     carried.insert(scope.clone());
+                    carried_with_owner.insert(scope.clone());
                     held_owners.push(owner);
                 } else {
                     staged_waits.push((scope.clone(), epoch, owner, StagedWait::Reader));
@@ -521,6 +543,16 @@ pub(in crate::engine) async fn reattach_phased(
                 continue;
             }
             match (reattach_scope_step(&result), result) {
+                (_, Ok(established)) if established.deferred => {
+                    // A walking establishment runs behind the cutover's
+                    // Topology marker (see `WalkPolicy`). The owner is held
+                    // to the cutover so the old attach worker cannot walk
+                    // the scope against the replacement meanwhile; the
+                    // worker spawned after the commit rereads the lane under
+                    // its own owner.
+                    deferred_walks.push((scope.clone(), epoch, walk_fence));
+                    held_owners.push(established.owner);
+                }
                 (_, Ok(established)) => {
                     established_at.insert(scope.clone(), epoch);
                     // Only a fresh `Ready` cursor is written here. A cursor a
@@ -561,6 +593,34 @@ pub(in crate::engine) async fn reattach_phased(
                 (_, Err(error)) => return Err(error),
             }
         }
+
+        // Slot keys can survive a native selection change. Hold the old
+        // establishment owner while replacing its demand so an old repair
+        // cannot use the new demand before its publication fence is raised.
+        let mut selection_resets = HashMap::new();
+        let mut selection_owners = Vec::new();
+        let mut reset_fences = Vec::new();
+        for scope in &visited {
+            if !staged
+                .snapshot(scope)
+                .is_some_and(|cursor| next.cursor_selection_changed(&cursor))
+            {
+                continue;
+            }
+            if carried.contains(scope) && !carried_with_owner.contains(scope) {
+                let owner = ctx.coverage.establishment_owner(scope);
+                selection_owners.push(tokio::select! {
+                    biased;
+                    () = ctx.shutdown.cancelled() => return Err(Error::ShuttingDown),
+                    owner = owner.acquire_preempting() => owner,
+                });
+            }
+            let fence = ctx.coverage.scope_fence(scope);
+            let epoch = ctx.cursors.lifecycle_epoch(scope);
+            reset_fences.push((scope.clone(), fence));
+            selection_resets.insert(scope.clone(), epoch);
+        }
+        ctx.writer.prepare_selection_resets(reset_fences).await?;
 
         pacing.observed = false;
         pacing.failed_keys.clear();
@@ -1125,36 +1185,71 @@ pub(in crate::engine) async fn reattach_phased(
                 None
             } else {
                 let installed_generation = ctx.current.load().generation().successor();
-                let previous = ctx.current.swap(Arc::new(crate::types::Incarnation::new(
-                    Arc::clone(&next),
-                    installed_generation,
-                )));
-                // No await between the swap and this: from here a drop must close the
-                // OLD account (the replacement is live) and promote the provisional
-                // rows instead of rolling them back.
-                guard.swapped(Arc::clone(previous.account()));
-                drop(sealed);
+                // Every scope the retiring incarnation may still produce for
+                // that this discovery does not list: its old discovery, its
+                // registered cursors (`vanished`). Read before the registry
+                // write lock below, which `all_scopes` would need.
+                let omitted: HashSet<CursorScope> = viewed
+                    .topology
+                    .discovered
+                    .iter()
+                    .chain(&vanished)
+                    .filter(|scope| !discovered_set.contains(*scope))
+                    .cloned()
+                    .collect();
                 // The established scopes whose staged cursor wins the swap: kept,
                 // and not displaced by a live cursor the swap overlays. Only their
                 // rows are promoted by the commit; every other row this attempt
                 // owns (a refused scope's, or one it claimed and then installed
                 // nothing for) is deleted there.
                 let admitted = std::cell::RefCell::new(HashSet::new());
-                let refused =
-                    ctx.cursors
-                        .replace_topology_admitting(&staged, |scope, live_has_cursor| {
-                            if carried.contains(scope) {
-                                live_has_cursor
-                            } else if let Some(epoch) = established_at.get(scope) {
-                                let keep = ctx.cursors.lifecycle_epoch(scope) == *epoch;
-                                if keep && !live_has_cursor {
-                                    admitted.borrow_mut().insert(scope.clone());
-                                }
-                                keep
-                            } else {
-                                true
+                let mut previous = None;
+                // The account swap, the drive-generation bump, the fence
+                // raise of every omitted or retargeted scope and the Topology
+                // marker form one critical section under the registry write lock (registry
+                // then delivery, the live path's order). A drive cannot pair
+                // the replacement with the retired registry; a send of an
+                // omitted scope that loses the delivery lock to the marker
+                // sees the raised fence and is refused, so nothing the retiring
+                // incarnation produces for those scopes can follow the
+                // marker; a new drive needs the bumped generation and so
+                // publishes after the marker.
+                let refused = ctx.cursors.replace_topology_committing(
+                    &staged,
+                    |scope, live_has_cursor| {
+                        if selection_resets.contains_key(scope) {
+                            false
+                        } else if carried.contains(scope) {
+                            live_has_cursor
+                        } else if let Some(epoch) = established_at.get(scope) {
+                            let keep = ctx.cursors.lifecycle_epoch(scope) == *epoch;
+                            if keep && !live_has_cursor {
+                                admitted.borrow_mut().insert(scope.clone());
                             }
-                        });
+                            keep
+                        } else {
+                            true
+                        }
+                    },
+                    |_| {
+                        let successor = ctx.current.load().replace_selection(
+                            Arc::clone(&next),
+                            installed_generation,
+                            !selection_resets.is_empty(),
+                        );
+                        previous = Some(ctx.current.swap(Arc::new(successor)));
+                        for scope in omitted.iter().chain(selection_resets.keys()) {
+                            ctx.control.raise_scope_fence(scope);
+                        }
+                        ctx.delivery.install_topology(evidence.clone());
+                    },
+                );
+                let previous = previous.expect("the commit hook runs once");
+                // No await between the swap and this: from here a drop must close the
+                // OLD account (the replacement is live) and promote the provisional
+                // rows instead of rolling them back.
+                guard.swapped(Arc::clone(previous.account()));
+                drop(sealed);
                 // In the swap's own synchronous step: a drop from here on commits
                 // with this set.
                 guard.admitted = admitted.into_inner();
@@ -1167,6 +1262,10 @@ pub(in crate::engine) async fn reattach_phased(
                         None
                     }
                 });
+                let refused: Vec<_> = refused
+                    .into_iter()
+                    .filter(|scope| !selection_resets.contains_key(scope))
+                    .collect();
                 for scope in &refused {
                     tracing::info!(
                         target: "bifrost.sync.reopen",
@@ -1177,19 +1276,44 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 // A reopened mailbox name can name a different folder. Let the
                 // consumer assert interest after seeing the replacement topology.
-                viewed.clear();
-                Some((installed_generation, previous))
+                // The topology snapshot moves in the same critical section, so
+                // a view decided against the old one is refused from here on.
+                viewed.scopes.clear();
+                let revision = viewed.topology.revision.successor();
+                viewed.topology = crate::AccountTopology {
+                    revision,
+                    discovered: discovered.clone(),
+                    evidence,
+                    vanished: vanished.clone(),
+                    refused: refused.clone(),
+                    skipped: next_skips.clone(),
+                };
+                Some((installed_generation, previous, revision))
             }
         };
         // Detach sealed the slot first: it owns the installed account's close,
         // and this attempt unwinds as an abort, its guard closing the
         // replacement. The rollback of its provisional rows is a writer
         // request, so it is best-effort once detach has stopped the writer.
-        let Some((installed_generation, previous)) = cutover else {
+        let Some((installed_generation, previous, revision)) = cutover else {
             unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(Error::ShuttingDown);
         };
+        // The restart belongs to the installed generation, even if the
+        // caller drops reattach before its asynchronous cleanup finishes.
+        for (scope, epoch) in selection_resets {
+            if ctx.cursors.lifecycle_epoch(&scope) == epoch {
+                ctx.deferred_repairs.park_until_run(
+                    scope,
+                    epoch,
+                    installed_generation,
+                    crate::engine::recovery::ScopeRepair::Restart,
+                    ctx.slot,
+                );
+            }
+        }
+        drop(selection_owners);
         {
             let mut capabilities = match ctx.capabilities.write() {
                 Ok(guard) => guard,
@@ -1271,6 +1395,14 @@ pub(in crate::engine) async fn reattach_phased(
         }
         let retiring_generation = previous.generation();
         ctx.account_generation_tx.send_replace(installed_generation);
+        // Every committed replacement, not only one whose capabilities moved:
+        // the cutover cleared the view, and a user keeping a folder open
+        // through a reconnect expects it to keep refreshing, which needs the
+        // consumer to assert the view again against this topology. The
+        // snapshot was installed under the view lock above, so `topology()`
+        // already answers this revision.
+        ctx.control
+            .publish_control(AccountControl::Replaced(revision));
         if degraded {
             let warning = bifrost_types::Warning::user_safe(
                 bifrost_types::WarningKind::Engine(bifrost_types::EngineNotice::PushDegraded {
@@ -1349,7 +1481,59 @@ pub(in crate::engine) async fn reattach_phased(
         // Only the scopes the cutover installed (`guard.admitted`) are
         // promoted; the commit deletes every other row this attempt owns, so
         // it never promotes a cursor of a deleted or quarantined scope.
+        if !deferred_walks.is_empty()
+            && let Some(slot) = ctx.slot.self_ref.upgrade()
+        {
+            let fallback: Vec<_> = deferred_walks
+                .iter()
+                .cloned()
+                .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
+                    lane_generations: crate::ScopeGenerations::default(),
+                    kind: crate::engine::DeferredKind::Start(scope),
+                    fence,
+                    epoch,
+                })
+                .collect();
+            guard.deferred_start = Some(Box::new(move || {
+                crate::engine::attach::spawn_deferred_walks(&slot, fallback, installed_generation);
+            }));
+        }
         commit_reattach_inserts(ctx, &mut guard).await;
+        // The committed discovery's children, durable. Best effort: a
+        // topology acknowledgement activates the same evidence first in its
+        // own write, so a lost activation delays nothing it settles.
+        if let Err(error) = ctx.writer.activate_topology().await {
+            tracing::warn!(
+                target: "bifrost.sync.reopen",
+                account = ?&ctx.account_id,
+                error = %error,
+                "could not record the replacement discovery's rebaseline children"
+            );
+        }
+
+        // The walks deferred behind the marker, now that the commit has
+        // ordered every provisional verdict this attempt owed: each item
+        // rereads its lane under its owner before walking. A scope retired
+        // since its staging, or installed by another path, is skipped.
+        guard.deferred_start = None;
+        let walks: Vec<_> = deferred_walks
+            .into_iter()
+            .filter(|(scope, epoch, _)| {
+                ctx.cursors.lifecycle_epoch(scope) == *epoch
+                    && ctx.cursors.snapshot(scope).is_none()
+            })
+            .map(|(scope, epoch, fence)| crate::engine::DeferredInventory {
+                lane_generations: crate::ScopeGenerations::default(),
+                kind: crate::engine::DeferredKind::Start(scope),
+                fence,
+                epoch,
+            })
+            .collect();
+        if !walks.is_empty()
+            && let Some(slot) = ctx.slot.self_ref.upgrade()
+        {
+            crate::engine::attach::spawn_deferred_walks(&slot, walks, installed_generation);
+        }
 
         // Delete vanished-scope rows only now that the cutover is committed.
         // Nothing after this point can abort the swap, so no compensation is

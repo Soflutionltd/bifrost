@@ -34,6 +34,8 @@
 //! - `(lineage key, attempts u32, exhausted u8)` rows, the per-lineage retry
 //!   budgets (since version 3).
 //!
+//! Version 25 adds a counted rebaseline-demand table before optional reasons.
+//!
 //! Version 24 adds two counted retirement tables after the bare purge
 //! tables, backfill first. Each row is a length-prefixed scope, a u64
 //! attachment epoch and a u64 sequence. Earlier versions owe no retirement
@@ -116,6 +118,7 @@ use super::ledger::{
     BarrierIncident, BarrierPolicy, DebtLedger, DischargeAudit, DischargeEvidence, EntryPolicy,
     ErrorDigest, LedgerEntry, LineageBudget, Observation, OperatorId, ProofStatus, UnixSeconds,
 };
+use super::ledger::{RebaselineDemand, RebaselineReason, RebaselineTarget};
 use crate::error::{Error, LedgerFault};
 use bifrost_types::wire::ledger::{
     decode_diagnostics, decode_domain, decode_error_kind, decode_error_scope, decode_operation,
@@ -145,7 +148,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // move to record 2, keyed by entry and observation position.
 // Version 23 adds the IdentityListingTooLarge unsupported-reason tag (19).
 // Version 24 adds the per-lane retirement op tables before optional reasons.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 24;
+// Version 25 adds rebaseline demands before optional reasons.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 25;
+const REBASELINE_DEMANDS_VERSION: u32 = 25;
 const RETIREMENT_OPS_VERSION: u32 = 24;
 /// First ledger version whose reason table may carry tag 19.
 const IDENTITY_LISTING_REASON_VERSION: u32 = 23;
@@ -302,6 +307,39 @@ fn encode_ledger_layout(
                 out.extend_from_slice(&op.epoch().to_le_bytes());
                 out.extend_from_slice(&op.sequence().to_le_bytes());
             }
+        }
+        let demands = ledger.rebaseline_demands();
+        write_count(&mut out, demands.len(), "rebaseline demands");
+        for demand in demands {
+            out.extend_from_slice(demand.id.as_bytes());
+            match &demand.target {
+                RebaselineTarget::Account => out.push(0),
+                RebaselineTarget::Scope(scope) => {
+                    out.push(1);
+                    write_bytes(&mut out, &encode_scope(scope));
+                }
+            }
+            out.push(match demand.reason {
+                RebaselineReason::UnreadableLedger => 0,
+                RebaselineReason::SchemaReset => 1,
+                RebaselineReason::RestartScope => 2,
+                RebaselineReason::MissingCheckpoint => 3,
+                RebaselineReason::UntrustedInventoryResume => 4,
+                RebaselineReason::UnprovenContinuation => 5,
+            });
+            match &demand.namespace {
+                None => out.push(0),
+                Some(namespace) => {
+                    out.push(1);
+                    write_namespace(&mut out, namespace);
+                }
+            }
+        }
+        let repaired = ledger.rebaseline_repaired();
+        write_count(&mut out, repaired.len(), "repaired rebaseline children");
+        for (scope, namespace) in repaired {
+            write_bytes(&mut out, &encode_scope(scope));
+            write_namespace(&mut out, namespace);
         }
     }
     // Optional v15 extension, keyed by record identity so historical digest
@@ -536,6 +574,70 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
         }
     }
 
+    let mut demands = Vec::new();
+    let mut repaired = Vec::new();
+    if version >= REBASELINE_DEMANDS_VERSION {
+        let count = reader.u32()?;
+        let mut ids = std::collections::HashSet::new();
+        let mut targets = std::collections::HashSet::new();
+        for _ in 0..count {
+            let id = uuid::Uuid::from_bytes(reader.array()?);
+            let target = match reader.u8()? {
+                0 => RebaselineTarget::Account,
+                1 => RebaselineTarget::Scope(decode_scope(&reader.bytes()?)?),
+                _ => {
+                    return Err(Error::Other(
+                        "ledger envelope: unknown rebaseline target".into(),
+                    ));
+                }
+            };
+            let reason = match reader.u8()? {
+                0 => RebaselineReason::UnreadableLedger,
+                1 => RebaselineReason::SchemaReset,
+                2 => RebaselineReason::RestartScope,
+                3 => RebaselineReason::MissingCheckpoint,
+                4 => RebaselineReason::UntrustedInventoryResume,
+                5 => RebaselineReason::UnprovenContinuation,
+                _ => {
+                    return Err(Error::Other(
+                        "ledger envelope: unknown rebaseline reason".into(),
+                    ));
+                }
+            };
+            let namespace = match reader.u8()? {
+                0 => None,
+                1 => Some(read_namespace(&mut reader)?),
+                _ => {
+                    return Err(Error::Other(
+                        "ledger envelope: unknown rebaseline binding".into(),
+                    ));
+                }
+            };
+            if !ids.insert(id) || !targets.insert(target.clone()) {
+                return Err(duplicate("rebaseline demand"));
+            }
+            demands.push(RebaselineDemand {
+                id,
+                target,
+                reason,
+                namespace,
+            });
+        }
+        let count = reader.u32()?;
+        for _ in 0..count {
+            let scope = decode_scope(&reader.bytes()?)?;
+            let namespace = read_namespace(&mut reader)?;
+            if repaired
+                .iter()
+                .any(|(seen, _): &(bifrost_types::CursorScope, _)| *seen == scope)
+                || targets.contains(&RebaselineTarget::Scope(scope.clone()))
+            {
+                return Err(duplicate("repaired rebaseline child"));
+            }
+            repaired.push((scope, namespace));
+        }
+    }
+
     if version >= 15 && !reader.is_finished() {
         let count = reader.u32()?;
         // The reason extension first appeared in v15. Its encoder omits an
@@ -614,6 +716,10 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
     for (scope, lane, op) in retirements {
         ledger.owe_retirement(scope, lane, op);
     }
+    for demand in demands {
+        ledger.put_rebaseline_demand(demand);
+    }
+    ledger.restore_rebaseline_repaired(repaired);
     ledger
         .validate_lineages()
         .map_err(|reason| Error::Other(format!("ledger envelope: {reason}")))?;
@@ -1137,6 +1243,22 @@ fn unknown_tag(what: &str, tag: u8) -> Error {
     Error::Other(format!("ledger envelope: unknown {what} tag {tag}"))
 }
 
+fn write_namespace(out: &mut Vec<u8>, namespace: &bifrost_types::NamespaceId) {
+    write_bytes(out, namespace.family.0.as_bytes());
+    write_bytes(out, namespace.key.as_bytes());
+}
+
+fn read_namespace(reader: &mut Reader<'_>) -> Result<bifrost_types::NamespaceId, Error> {
+    let text = |bytes: Vec<u8>| {
+        String::from_utf8(bytes)
+            .map_err(|_| Error::Other("ledger envelope: namespace is not UTF-8".into()))
+    };
+    Ok(bifrost_types::NamespaceId {
+        family: bifrost_types::NamespaceFamily(text(reader.bytes()?)?),
+        key: text(reader.bytes()?)?,
+    })
+}
+
 fn write_count(out: &mut Vec<u8>, count: usize, what: &str) {
     let count = u32::try_from(count)
         .unwrap_or_else(|_| panic!("ledger envelope: {what} exceed the u32 count limit"));
@@ -1168,6 +1290,54 @@ mod tests {
         assert!(restored.is_empty());
         assert_eq!(restored.entries().count(), 0);
         assert_eq!(restored.barriers().count(), 0);
+    }
+
+    #[test]
+    fn rebaseline_demands_round_trip_and_old_ledgers_owe_none() {
+        use super::{RebaselineDemand, RebaselineReason, RebaselineTarget};
+
+        let mut ledger = DebtLedger::new();
+        let mut v24 = encode_ledger(&ledger);
+        v24[4..8].copy_from_slice(&24u32.to_le_bytes());
+        // The demand count and the repaired-children count.
+        v24.truncate(v24.len() - 8);
+        assert!(decode_ledger(&v24).unwrap().rebaseline_demands().is_empty());
+
+        ledger.rebaseline_after_account_clear(RebaselineReason::SchemaReset);
+        ledger.put_rebaseline_demand(RebaselineDemand::new(
+            RebaselineTarget::Scope(CursorScope::Account),
+            RebaselineReason::MissingCheckpoint,
+        ));
+        let namespace = |key: &str| bifrost_types::NamespaceId {
+            family: bifrost_types::NamespaceFamily("primary".into()),
+            key: key.into(),
+        };
+        let folder = |id: &str| CursorScope::Folder(bifrost_types::FolderId(id.into()));
+        ledger.activate_topology_evidence(&bifrost_types::TopologyEvidence {
+            namespaces: vec![bifrost_types::RebaselineNamespace {
+                namespace: namespace("me"),
+                discovered: vec![folder("inbox"), folder("sent")],
+                disposition: bifrost_types::NamespaceDisposition::Complete,
+            }],
+            authoritative_families: Vec::new(),
+            families_complete: false,
+        });
+        let sent = ledger
+            .rebaseline_demands()
+            .iter()
+            .find(|demand| demand.target == RebaselineTarget::Scope(folder("sent")))
+            .expect("sent child")
+            .id;
+        assert!(ledger.settle_scope_rebaseline(sent));
+        let bytes = encode_ledger(&ledger);
+        let restored = decode_ledger(&bytes).expect("decode demands");
+        assert_eq!(restored.rebaseline_demands(), ledger.rebaseline_demands());
+        assert_eq!(
+            restored.rebaseline_repaired(),
+            &[(folder("sent"), namespace("me"))]
+        );
+        assert!(!restored.is_empty());
+        assert_eq!(encode_ledger(&restored), bytes);
     }
 
     #[test]

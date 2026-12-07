@@ -843,3 +843,141 @@ async fn inventory_full_nonsticky_walk_fetches_all_uids_in_one_selection() {
     assert_eq!(completion.identity, account.cursor_identity(cursor));
     assert!(account.folders.get(&folder).unwrap().cursor().is_some());
 }
+
+/// UID 2 arrives after S0, is staged by repair, and disappears before live
+/// polling. Only a continuation based on R can remove the staged sighting.
+#[tokio::test]
+async fn rebaseline_replays_deletion_of_new_sighting() {
+    use bifrost_types::{Checkpoint, PageCheckpoint};
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(&mut server, &format!(
+            "{SELECT_PREAMBLE}* 2 EXISTS\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 3] next\r\n{} OK selected\r\n",
+            tag_of(&select),
+        )).await;
+        let fetch = read_line(&mut server).await;
+        assert!(fetch.contains("UID FETCH 1:2 "), "{fetch}");
+        respond(&mut server, &format!(
+            "* 1 FETCH (UID 1 FLAGS ())\r\n* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n{} OK fetched\r\n",
+            tag_of(&fetch),
+        )).await;
+
+        // The live selection, issued only after repair Done, sees the
+        // expunge. UIDNEXT stays at 3 because UIDs cannot be reused.
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(&mut server, &format!(
+            "{SELECT_PREAMBLE}* 1 EXISTS\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 3] next\r\n{} OK selected\r\n",
+            tag_of(&select),
+        )).await;
+        let search = read_line(&mut server).await;
+        assert!(search.contains("UID SEARCH ALL"), "{search}");
+        respond(
+            &mut server,
+            &format!("* SEARCH 1\r\n{} OK found\r\n", tag_of(&search)),
+        )
+        .await;
+        server
+    });
+
+    let installed = cursor_for(&crate::account::FolderCursor::Basic {
+        uidvalidity: nz(5),
+        uidnext: crate::types::Uid::new(2),
+        known_uids: crate::account::UidSet::from_numbers([1]),
+    });
+    let domain = account.rebaseline_domain(&installed).unwrap();
+    assert_eq!(
+        domain,
+        bifrost_types::RebaselineDomain::ImapFolder {
+            folder: bifrost_types::FolderId(inbox().account_id()),
+            generation: epoch_five(),
+        }
+    );
+    let events = account
+        .rebaseline_stream(&installed)
+        .collect::<Vec<_>>()
+        .await;
+    let seen = crate::account::encode_object_id(&inbox(), nz(5), nz(2));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            InventoryEvent::Batch(page) if page.items.iter().any(|entry| entry.id == seen)
+        )),
+        "{events:?}"
+    );
+    for event in &events {
+        if let InventoryEvent::Batch(page) = event {
+            assert_eq!(page.checkpoint, PageCheckpoint::None);
+            assert_eq!(page.identity, Some(epoch_five()));
+        }
+    }
+    let Some(InventoryEvent::Done(done)) = events.last() else {
+        panic!("repair did not finish: {events:?}");
+    };
+    assert_eq!(done.identity, Some(epoch_five()));
+    let PageCheckpoint::Advance(Checkpoint::Change(rebased)) = &done.checkpoint else {
+        panic!("repair did not offer a change cursor: {done:?}");
+    };
+    assert_eq!(account.rebaseline_domain(rebased).unwrap(), domain);
+
+    let events = collect_changes(account, rebased.clone()).await;
+    let survivor = crate::account::encode_object_id(&inbox(), nz(5), nz(1));
+    let labels = change_labels(&events);
+    assert!(labels.contains(&(seen.0, "removed")), "{events:?}");
+    assert!(labels.contains(&(survivor.0, "updated")), "{events:?}");
+    assert!(matches!(
+        events.last(),
+        Some(
+            bifrost_types::SyncEvent::Done(Some(_))
+                | bifrost_types::SyncEvent::CaughtUp {
+                    checkpoint: Some(_),
+                    ..
+                }
+        )
+    ));
+    let _server = script.await.unwrap();
+}
+/// A member expunged before its FETCH can no longer be accounted for at
+/// SELECT, so this walk cannot certify a complete repair.
+#[tokio::test]
+async fn rebaseline_refuses_torn_membership() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE"), "{select}");
+        respond(&mut server, &format!(
+            "{SELECT_PREAMBLE}* 2 EXISTS\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 3] next\r\n{} OK selected\r\n",
+            tag_of(&select),
+        )).await;
+        let fetch = read_line(&mut server).await;
+        assert!(fetch.contains("UID FETCH 1:2 "), "{fetch}");
+        respond(
+            &mut server,
+            &format!(
+                "* 1 FETCH (UID 1 FLAGS ())\r\n{} OK fetched\r\n",
+                tag_of(&fetch),
+            ),
+        )
+        .await;
+        server
+    });
+    let installed = cursor_for(&crate::account::FolderCursor::Basic {
+        uidvalidity: nz(5),
+        uidnext: crate::types::Uid::new(2),
+        known_uids: crate::account::UidSet::from_numbers([1]),
+    });
+    let events = account
+        .rebaseline_stream(&installed)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.as_slice(), [InventoryEvent::Terminated(_)]),
+        "{events:?}"
+    );
+    let _server = script.await.unwrap();
+}

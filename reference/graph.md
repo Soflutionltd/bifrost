@@ -101,6 +101,53 @@ routing, and its native folder must match the tagged scope. Consumers must
 retire persisted bare public scope keys and re-establish the tagged scopes
 through discovery. Bare public cursors cannot resume under the old scope.
 
+## Consumer rebaseline
+
+Topology discovery binds the primary mailbox and its REST calendar and contact
+collections to a single account-local namespace. Each configured or discovered
+shared mailbox has its own namespace keyed by the ASCII-folded owner used by
+Graph routing. Scope IDs still use the stored owner spelling. A failed shared
+listing leaves that owner's namespace incomplete with the classified skip.
+A failed primary collection listing leaves the primary namespace incomplete
+while returning the scopes that were read. An Outlook user can continue syncing
+accessible mailboxes while keeping projections for inaccessible folders.
+
+The shared family is authoritative when configuration supplies the whole set,
+or when enabled delegate Autodiscover succeeds and its result is merged with
+configuration. Failed or skipped Autodiscover leaves omitted owners unresolved.
+An enabled EWS public-folder hierarchy has its own namespace and requires
+explicit FindFolder exhaustion for each visited branch. Missing or truncated
+branch evidence and unreadable folders leave the hierarchy incomplete.
+
+REST rebaseline enumerates the installed collection with the same projection
+as inventory. For a calendarView cursor, v6 stores the original end and the
+start is exactly 455 UTC days earlier. The repair uses both original bounds,
+so an Outlook user's view keeps the events in the window their live cursor
+still follows. The repair reports exhausted full-scope coverage for that
+installed view and returns the fresh walk's terminal deltaLink as its change
+checkpoint in Done. Repair pages carry sightings and retractions without
+checkpoints. The next live round starts at that deltaLink and can report
+deletions of items first seen by the repair. Graph's absolute collection IDs
+require no separate inventory identity generation.
+
+A clean REST delta round started from a deltaLink emits checkpoint-bearing
+`CaughtUp` after reaching its final deltaLink, including for an empty round.
+The lower bound is sampled before the new round's first request and applies
+to the provider state represented by the completed snapshot. A walk resumed
+from nextLink finishes the earlier round with an ordinary checkpoint. This
+keeps a resumed snapshot from certifying a later repair. [Microsoft Graph delta queries](https://learn.microsoft.com/en-us/graph/delta-query-overview)
+
+EWS public-folder rebaseline repairs the tagged folder's mail edges using the
+installed cursor's routing. One unrestricted FindItem response, requested
+with the usual 100-row page bound, must explicitly exhaust the folder and
+account for its wire rows. That response supplies both
+the repair entries and the new cursor's watermark and deletion baseline.
+The first live poll reconciles against that baseline immediately, so Outlook
+can remove an item deleted after the repair saw it. Offset-based reads can
+shift between requests. A paged or otherwise unproven response produces a
+warning and degraded completion without a cursor, leaving the repair demand
+owed. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+
 ## Module layout
 
 `crates/graph/src/account/`:

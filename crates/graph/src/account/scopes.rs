@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use bifrost_types::{
     AccessErrorKind, AccountError, AccountErrorKind, AccountOperation, Batch, Checkpoint,
-    CursorScope, FolderId, MembershipScope, ObjectType, PageBoundary, ScopeLifecycle, SyncEvent,
-    Warning,
+    CursorScope, ErrorScope, FolderId, MembershipScope, NamespaceDisposition, NamespaceFamily,
+    NamespaceId, ObjectType, PageBoundary, PrincipalId, RebaselineNamespace, ScopeLifecycle,
+    SkippedScope, SyncEvent, TopologyDiscovery, Warning,
 };
 
 use super::GraphAccount;
@@ -63,6 +64,81 @@ pub(crate) async fn discover_cursor_scope_events(
     }
 }
 
+pub(crate) async fn discover_topology_events(
+    account: GraphAccount,
+) -> Vec<SyncEvent<TopologyDiscovery>> {
+    let (metered, tally) = account.metered();
+    let (scopes, warnings, evidence) = match discover(&metered, Discovery::Topology).await {
+        Ok(discovered) => discovered,
+        Err(error) => return vec![SyncEvent::Terminated(error)],
+    };
+    account.cursor_index.write().await.replace(scopes);
+    let mut events: Vec<_> = warnings.into_iter().map(SyncEvent::Warning).collect();
+    events.push(batch(evidence, Some(PageBoundary::Final), tally.take()));
+    events.push(SyncEvent::Done(None));
+    events
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Legacy,
+    Topology,
+}
+
+const PRIMARY: &str = "graph-primary";
+const SHARED: &str = "graph-shared";
+const PUBLIC: &str = "graph-public";
+
+fn namespace(
+    family: &str,
+    key: String,
+    discovered: Vec<CursorScope>,
+    skips: Vec<SkippedScope>,
+) -> TopologyDiscovery {
+    TopologyDiscovery::Namespace(RebaselineNamespace {
+        namespace: NamespaceId {
+            family: NamespaceFamily(family.into()),
+            key,
+        },
+        discovered,
+        disposition: if skips.is_empty() {
+            NamespaceDisposition::Complete
+        } else {
+            NamespaceDisposition::Incomplete(skips)
+        },
+    })
+}
+
+fn record_skip(warnings: &mut Vec<Warning>, skips: &mut Vec<SkippedScope>, skip: SkippedScope) {
+    warnings.push(Warning::skipped(
+        Some(skip.scope.clone()),
+        skip.error.clone(),
+    ));
+    skips.push(skip);
+}
+
+fn admit_discovered_scopes(
+    scopes: &mut Vec<CursorScope>,
+    warnings: &mut Vec<Warning>,
+    skips: &mut Vec<SkippedScope>,
+    scope: ErrorScope,
+) {
+    let returned = scopes.len();
+    scopes.retain(|scope| {
+        super::scope::GraphScope::parse(scope).is_ok_and(|parsed| !parsed.native_id().is_empty())
+    });
+    if scopes.len() != returned {
+        let error = super::graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::ContractViolation,
+            AccountOperation::DiscoverCursorScopes,
+            Some(scope.clone()),
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Acknowledged),
+            "Graph listing returned a collection with no usable id",
+        );
+        record_skip(warnings, skips, SkippedScope { scope, error });
+    }
+}
+
 pub(crate) async fn discover_membership_events(
     account: GraphAccount,
 ) -> Vec<SyncEvent<MembershipScope>> {
@@ -102,40 +178,55 @@ pub(crate) fn batch<T>(
 async fn discover_cursor_scopes_inner(
     account: &GraphAccount,
 ) -> Result<(Vec<CursorScope>, Vec<Warning>), AccountError> {
-    // Primary mailbox: a list failure here is account-fatal (the whole
-    // account cannot be discovered), so propagate it.
-    //
-    // `open` already walked this hierarchy to seed `folder_tree` and left
-    // the listing in `open_folder_seed`. Consume it rather than repeating
-    // the walk: the engine calls discovery moments after open, so the
-    // second walk answered identically and re-seeded the tree with the
-    // same data. The slot is one-shot, so a discovery re-run - the pass
-    // that exists to notice folders created since open - lists for real.
+    let (scopes, warnings, _) = discover(account, Discovery::Legacy).await?;
+    Ok((scopes, warnings))
+}
+
+async fn discover(
+    account: &GraphAccount,
+    discovery: Discovery,
+) -> Result<(Vec<CursorScope>, Vec<Warning>, Vec<TopologyDiscovery>), AccountError> {
+    // The first discovery can reuse open's complete hierarchy. A later
+    // discovery walks again, retaining the routing tree on a skipped read.
+    let mut warnings = Vec::new();
+    let mut primary_skips = Vec::new();
     let seeded = account.open_folder_seed.write().await.take();
-    let (mail_folders, from_seed) = match seeded {
-        Some(folders) => (folders, true),
-        None => {
-            let folders = account
-                .mailboxes
-                .primary()
-                .list_mail_folders_recursive()
-                .await
-                .map_err(|error| {
-                    into_account_error(
+    let mut mail_folders = match seeded {
+        Some(folders) => folders,
+        None => match account
+            .mailboxes
+            .primary()
+            .list_mail_folders_recursive()
+            .await
+        {
+            Ok(folders) => {
+                account.folder_tree.write().await.replace_mail_folders(
+                    folders
+                        .iter()
+                        .map(|folder| (folder.id.clone(), folder.parent_folder_id.clone())),
+                );
+                folders
+            }
+            Err(error) => {
+                let error = into_account_error(
+                    error,
+                    GraphErrorContext::graph(AccountOperation::DiscoverCursorScopes),
+                );
+                if discovery == Discovery::Legacy {
+                    return Err(error);
+                }
+                record_skip(
+                    &mut warnings,
+                    &mut primary_skips,
+                    SkippedScope {
+                        scope: ErrorScope::Account,
                         error,
-                        GraphErrorContext::graph(AccountOperation::DiscoverCursorScopes),
-                    )
-                })?;
-            (folders, false)
-        }
+                    },
+                );
+                Vec::new()
+            }
+        },
     };
-    if !from_seed {
-        account.folder_tree.write().await.replace_mail_folders(
-            mail_folders
-                .iter()
-                .map(|folder| (folder.id.clone(), folder.parent_folder_id.clone())),
-        );
-    }
 
     // The order is the establishment preference the engine follows on cold
     // start (`Account::discover_cursor_scopes`): an Outlook user expects
@@ -143,9 +234,8 @@ async fn discover_cursor_scopes_inner(
     // Inbox's id is only known by asking; the answer reorders ids already
     // listed and nothing else, and a lookup that fails or stalls leaves the
     // listing order, since a ranking must never hold discovery up.
-    let inbox = primary_inbox_id(account).await;
-    let mut mail_folders = mail_folders;
-    if let Some(inbox) = inbox
+    if (discovery == Discovery::Legacy || !mail_folders.is_empty())
+        && let Some(inbox) = primary_inbox_id(account).await
         && let Some(position) = mail_folders.iter().position(|folder| folder.id == inbox)
     {
         let folder = mail_folders.remove(position);
@@ -164,39 +254,57 @@ async fn discover_cursor_scopes_inner(
     // longer accessible - skip it with a scoped Warning rather than
     // failing the whole discovery (the primary and other shared
     // mailboxes still sync).
-    let mut warnings = Vec::new();
+    let mut shared_namespaces = Vec::new();
+    let mut shared_scopes = Vec::new();
     for (mailbox, client) in account.mailboxes.shared() {
-        match client.list_mail_folders_recursive().await {
-            Ok(folders) => {
-                for folder in folders {
-                    scopes.push(CursorScope::FolderType {
-                        folder: encode_foreign(mailbox, &folder.id),
-                        ty: ObjectType::Email,
-                    });
-                }
-            }
+        let mut skips = Vec::new();
+        let mut discovered: Vec<_> = match client.list_mail_folders_recursive().await {
+            Ok(folders) => folders
+                .into_iter()
+                .map(|folder| CursorScope::FolderType {
+                    folder: encode_foreign(mailbox, &folder.id),
+                    ty: ObjectType::Email,
+                })
+                .collect(),
             Err(error) => {
-                let account_error = into_account_error(
+                let error = into_account_error(
                     error,
                     GraphErrorContext::graph(AccountOperation::DiscoverCursorScopes),
                 );
-                if matches!(
-                    account_error.kind(),
-                    AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
-                ) {
-                    warnings.push(Warning::skipped(
-                        Some(bifrost_types::ErrorScope::Owner {
-                            id: bifrost_types::PrincipalId(mailbox.clone()),
-                        }),
-                        account_error,
-                    ));
-                } else {
-                    return Err(account_error);
-                }
+                check_discovery_skip(discovery, &error)?;
+                record_skip(
+                    &mut warnings,
+                    &mut skips,
+                    SkippedScope {
+                        scope: ErrorScope::Owner {
+                            id: PrincipalId(mailbox.clone()),
+                        },
+                        error,
+                    },
+                );
+                Vec::new()
             }
+        };
+        if discovery == Discovery::Topology {
+            admit_discovered_scopes(
+                &mut discovered,
+                &mut warnings,
+                &mut skips,
+                ErrorScope::Owner {
+                    id: PrincipalId(mailbox.clone()),
+                },
+            );
         }
+        shared_scopes.extend(discovered.iter().cloned());
+        shared_namespaces.push(namespace(
+            SHARED,
+            mailbox.to_ascii_lowercase(),
+            discovered,
+            skips,
+        ));
     }
 
+    let primary_mail_count = scopes.len();
     // Primary calendars and contact books. An Outlook user expects calendars
     // and contacts to sync like mail, so each REST collection becomes a
     // typed scope the engine drives through the calendarView and contact
@@ -205,10 +313,9 @@ async fn discover_cursor_scopes_inner(
     // books are typed read-only doors, so the REST-only listers are used. A
     // token without Calendars.Read or Contacts.Read is a permanent state,
     // not an outage: that type is skipped with a warning and mail still
-    // syncs, matching the shared-mailbox rule above. Any other listing
-    // failure fails discovery like the primary mail listing does, because a
-    // discovery that silently dropped every calendar would read as the
-    // calendars being gone.
+    // syncs. Topology makes any failed listing an explicit coverage gap in
+    // primary, so an Outlook user does not lose folders while a collection
+    // is inaccessible.
     //
     // `/calendars` also returns calendars other users shared into this
     // mailbox (`isSharedWithMe`). Their reads would work, but `/events`
@@ -225,14 +332,34 @@ async fn discover_cursor_scopes_inner(
                     ty: ObjectType::CalendarEvent,
                 }),
         ),
-        Err(error) => warnings.push(skip_if_denied(error)?),
+        Err(error) => {
+            check_discovery_skip(discovery, &error)?;
+            record_skip(
+                &mut warnings,
+                &mut primary_skips,
+                SkippedScope {
+                    scope: ErrorScope::Account,
+                    error,
+                },
+            );
+        }
     }
     match super::contacts::primary_address_books(account).await {
         Ok(books) => scopes.extend(books.into_iter().map(|book| CursorScope::FolderType {
             folder: FolderId(book.native_id),
             ty: ObjectType::Contact,
         })),
-        Err(error) => warnings.push(skip_if_denied(error)?),
+        Err(error) => {
+            check_discovery_skip(discovery, &error)?;
+            record_skip(
+                &mut warnings,
+                &mut primary_skips,
+                SkippedScope {
+                    scope: ErrorScope::Account,
+                    error,
+                },
+            );
+        }
     }
 
     // Public folders (opt-in via `with_public_folders`): browse the
@@ -243,14 +370,46 @@ async fn discover_cursor_scopes_inner(
     // discovered above are unaffected.
     // Discovery seeds the whole readable hierarchy either way; only the
     // allowlisted folders come back as scopes.
+    if discovery == Discovery::Topology {
+        admit_discovered_scopes(
+            &mut scopes,
+            &mut warnings,
+            &mut primary_skips,
+            ErrorScope::Account,
+        );
+    }
+    let mut evidence = vec![namespace(
+        PRIMARY,
+        "primary".into(),
+        scopes.clone(),
+        primary_skips,
+    )];
+    evidence.extend(shared_namespaces);
+    if discovery == Discovery::Legacy {
+        scopes.splice(primary_mail_count..primary_mail_count, shared_scopes);
+    } else {
+        scopes.extend(shared_scopes);
+    }
     if let Some(policy) = account.public_folders.policy() {
-        let (pf_scopes, pf_warnings) =
+        let (pf_scopes, pf_warnings, skips) =
             super::public_folder::discover_public_folder_scopes(account, policy).await;
-        scopes.extend(pf_scopes);
+        scopes.extend(pf_scopes.iter().cloned());
         warnings.extend(pf_warnings);
+        evidence.push(namespace(PUBLIC, "hierarchy".into(), pf_scopes, skips));
     }
 
-    Ok((scopes, warnings))
+    let mut authoritative = vec![
+        NamespaceFamily(PRIMARY.into()),
+        NamespaceFamily(PUBLIC.into()),
+    ];
+    if account.shared_namespace_authoritative {
+        authoritative.push(NamespaceFamily(SHARED.into()));
+    }
+    evidence.push(TopologyDiscovery::Families {
+        authoritative,
+        complete: account.shared_namespace_authoritative,
+    });
+    Ok((scopes, warnings, evidence))
 }
 
 /// How long discovery waits for the primary Inbox's id before keeping the
@@ -275,16 +434,18 @@ async fn primary_inbox_id(account: &GraphAccount) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A collection listing's permission denial becomes a skip warning; anything
-/// else stays discovery-fatal.
-fn skip_if_denied(error: AccountError) -> Result<Warning, AccountError> {
-    if matches!(
-        error.kind(),
-        AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
-    ) {
-        Ok(Warning::skipped(None, error))
+// Topology can keep successful siblings while explicitly retaining the
+// skipped namespace. The legacy listing has no such absence evidence.
+fn check_discovery_skip(discovery: Discovery, error: &AccountError) -> Result<(), AccountError> {
+    if discovery == Discovery::Topology
+        || matches!(
+            error.kind(),
+            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
+        )
+    {
+        Ok(())
     } else {
-        Err(error)
+        Err(error.clone())
     }
 }
 
@@ -615,6 +776,94 @@ mod tests {
         ]);
         seed_inbox(&account).await;
         assert!(discover_cursor_scopes_inner(&account).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn graph_rebaseline_topology_keeps_denied_and_empty_shared_owners_distinct() {
+        use bifrost_types::{Account, ScopePresence, TopologyEvidence};
+        use futures::StreamExt;
+
+        let response = |status, value| crate::client::ScriptedRestResponse::json(status, value);
+        let empty = || response(reqwest::StatusCode::OK, serde_json::json!({"value": []}));
+        let primary = GraphClient::new("primary");
+        primary.script_rest([
+            response(reqwest::StatusCode::OK, serde_json::json!({"id": "inbox"})),
+            empty(),
+            empty(),
+        ]);
+        let mut account = seeded_account(&primary);
+        seed_inbox(&account).await;
+        let denied = GraphClient::new("denied").for_shared_mailbox("Denied@contoso.com");
+        denied.script_rest([response(
+            reqwest::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": {"code": "ErrorAccessDenied", "message": "denied"}
+            }),
+        )]);
+        let healthy = GraphClient::new("healthy").for_shared_mailbox("empty@contoso.com");
+        healthy.script_rest([empty()]);
+        account.mailboxes.set_shared_clients(HashMap::from([
+            ("Denied@contoso.com".into(), denied),
+            ("empty@contoso.com".into(), healthy),
+        ]));
+        account.shared_namespace_authoritative = false;
+        let events: Vec<_> = account.discover_topology().collect().await;
+        let [
+            SyncEvent::Warning(_),
+            SyncEvent::Batch(batch),
+            SyncEvent::Done(None),
+        ] = events.as_slice()
+        else {
+            panic!("expected partial topology: {events:?}");
+        };
+        let mut evidence = TopologyEvidence::default();
+        for item in &batch.items {
+            match item {
+                TopologyDiscovery::Namespace(namespace) => {
+                    evidence.namespaces.push(namespace.clone());
+                }
+                TopologyDiscovery::Families {
+                    authoritative,
+                    complete,
+                } => {
+                    evidence.authoritative_families.clone_from(authoritative);
+                    evidence.families_complete = *complete;
+                }
+                _ => panic!("expected classified discovery"),
+            }
+        }
+        assert_eq!(evidence.namespaces.len(), 3);
+        let shared_namespace = |key: &str| NamespaceId {
+            family: NamespaceFamily(SHARED.into()),
+            key: key.into(),
+        };
+        let omitted_scope = CursorScope::FolderType {
+            folder: FolderId("old".into()),
+            ty: ObjectType::Email,
+        };
+        assert_eq!(
+            evidence.presence(&omitted_scope, &shared_namespace("empty@contoso.com")),
+            ScopePresence::Absent
+        );
+        assert_eq!(
+            evidence.presence(&omitted_scope, &shared_namespace("denied@contoso.com")),
+            ScopePresence::Unknown
+        );
+        assert_eq!(
+            evidence.presence(&omitted_scope, &shared_namespace("unprobed@contoso.com")),
+            ScopePresence::Unknown
+        );
+        let denied = evidence
+            .namespaces
+            .iter()
+            .find(|entry| entry.namespace == shared_namespace("denied@contoso.com"))
+            .unwrap();
+        assert!(
+            matches!(&denied.disposition, NamespaceDisposition::Incomplete(skips)
+            if matches!(skips.as_slice(), [SkippedScope { scope: ErrorScope::Owner { id }, .. }]
+                if id.0 == "Denied@contoso.com"))
+        );
+        assert!(!evidence.families_complete);
     }
 
     /// Each foreign folder contributes an owner tag the engine's covering

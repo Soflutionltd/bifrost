@@ -1217,7 +1217,35 @@ NOTHING when the calendar home holds no collections - the collection walk
 already returns the home itself when the home is a calendar, so an empty walk
 is an empty backend and fabricating a home scope would point every cursor and
 inventory request at a 404. Discovery uses cached collection URLs and sends no
-request, so its `bytes_in` is zero. `establish_initial_cursor` reads the
+request, so its `bytes_in` is zero.
+
+`discover_topology` reports one namespace in the `caldav` family with
+key `configured`, scoped to the engine account. That binding identifies the
+configured CalDAV lane across opens, independent of the resolved home URL.
+The provider declares the family authoritative because it knows its configured
+lane. An enumerated empty home is complete. Refused resource types and
+unusable collection hrefs leave the namespace incomplete while still listing
+known collection scopes under their absolute DAV hrefs. Additional advertised homes outside the selected
+home leave the lane incomplete.
+
+A live poll certifies a checkpoint-bearing `CaughtUp` after a successful,
+untruncated sync REPORT with a usable token, including a quiet response.
+Tokenless polling certifies a complete href listing. Refusals, missing
+tokens in a sync REPORT, and an unfinished truncation drain yield no
+frontier. The certificate covers continuation from the installed cursor.
+Consumer rebaseline enumerates the installed cursor's collection URL, including
+for legacy type scopes. One complete listing supplies the full-scope inventory
+and the href/etag baseline for the replacement change cursor. The inventory
+page carries no checkpoint. Only complete `Done` hands back the replacement
+cursor, so the next live poll can report a deletion of an href first seen
+during repair. A member refusal terminates the repair. CalDAV requires a
+VEVENT-filtered listing. When the collection provides a sync token, reads
+before and after the listing must agree so continuation from the earlier
+token covers all repair sightings. A refused filter or moving token
+terminates the attempt. Without a token, the replacement starts in snapshot
+diff mode.
+
+`establish_initial_cursor` reads the
 collection `sync-token` with a depth-0 PROPFIND and builds a hybrid cursor from
 that token and a sorted href/etag snapshot. Inventory and tokenless polling use
 the same collection-scoped read; they do not rediscover the token from a home
@@ -1948,12 +1976,11 @@ path with the origin-rooted `/.well-known/<service>` and clears query and
 fragment; unusable bases return `None` so discovery can try the configured base.
 Both helpers and their existing tests live in dav-core.
 
-Factory opens deliberately return an empty skipped-scope lane after successful
-discovery: every discovered collection has an independent sync scope. This is
-also true when composed into IMAP. Enterprise users expect all discovered
-collections to sync; there is no single-collection limit to report. Discovery
-failures still fail the standalone open and are classified skips at the IMAP
-composition boundary.
+Each discovered calendar has an independent sync scope. A failed standalone
+home request fails open. A multistatus home listing can open its healthy
+collections while carrying refusals in `OpenedAccount::skipped_scopes`.
+An enterprise user should still see accessible collections without losing
+previously synced data from collections the server refused to enumerate.
 
 ## Shared entity validators
 

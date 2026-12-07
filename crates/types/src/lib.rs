@@ -49,6 +49,7 @@ pub use push::{
     PushSessionEnd, PushSessionEvent, SessionStop, SessionStopper, effective_push_lanes,
     push_lane_contract_error,
 };
+pub mod rebaseline;
 pub mod repair;
 pub mod search;
 pub mod settings;
@@ -172,6 +173,11 @@ pub use events::{
     MembershipGeneration, ObjectChange, ObjectChangeKind, PageBoundary, PageCheckpoint, Partition,
     PartitionEnd, Priority, Progress, PushSource, ScopeChange, ScopeChangeKind, SyncEvent,
     lift_complete_walk,
+};
+
+pub use rebaseline::{
+    LiveFrontier, NamespaceDisposition, NamespaceFamily, NamespaceId, Rebaseline, RebaselineDomain,
+    RebaselineNamespace, ScopePresence, TopologyDiscovery, TopologyEvidence, TopologyVerdict,
 };
 
 // Provider-native repair of coverage debt.

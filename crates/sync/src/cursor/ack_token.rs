@@ -28,6 +28,8 @@ use crate::{AckTokenFault, Error};
 // (`cursor::chain`), which lets a saved token handed to a later attach make its
 // position durable when it descends from the stored row. Earlier versions
 // decode with none and are never adopted that way.
+// Version 8 appends the settlement a complete rebaseline End's receipt names
+// (demand and attempt). Earlier versions decode with none.
 const PREFIX: &[u8] = b"bifrost-ack";
 const V2: u8 = 2;
 const V3: u8 = 3;
@@ -35,6 +37,7 @@ const V4: u8 = 4;
 const V5: u8 = 5;
 const V6: u8 = 6;
 const V7: u8 = 7;
+const V8: u8 = 8;
 
 /// One application-owned 32-byte token secret and the id tokens name it by.
 #[derive(Clone)]
@@ -128,7 +131,7 @@ impl AckKeyring {
 pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
     let key = keys.current();
     let mut out = PREFIX.to_vec();
-    out.push(V7);
+    out.push(V8);
     out.push(key.id);
     encode_body(&mut out, token);
     match token.1.lineage {
@@ -167,6 +170,14 @@ pub fn encode_ack_token(token: &AckToken, keys: &AckKeyring) -> Vec<u8> {
                     out.extend_from_slice(&root.sequence.to_le_bytes());
                 }
             }
+        }
+    }
+    match token.1.settlement {
+        None => out.push(0),
+        Some(settlement) => {
+            out.push(1);
+            out.extend_from_slice(&settlement.demand);
+            out.extend_from_slice(&settlement.attempt);
         }
     }
     let tag = authenticate(&key.secret, &out);
@@ -248,7 +259,7 @@ pub fn decode_ack_token(bytes: &[u8], keys: &AckKeyring) -> Result<AckToken, Err
     }
     let version = reader.byte()?;
     match version {
-        V3 | V4 | V5 | V6 | V7 => {
+        V3 | V4 | V5 | V6 | V7 | V8 => {
             let key_id = reader.byte()?;
             let key = keys
                 .key(key_id)
@@ -369,6 +380,18 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
     } else {
         None
     };
+    let settlement = if version >= V8 {
+        match reader.byte()? {
+            0 => None,
+            1 => Some(crate::cursor::coverage::EndSettlement {
+                demand: reader.take(16)?.try_into().map_err(|_| invalid())?,
+                attempt: reader.take(16)?.try_into().map_err(|_| invalid())?,
+            }),
+            _ => return Err(invalid()),
+        }
+    } else {
+        None
+    };
     if !reader.0.is_empty() {
         return Err(invalid());
     }
@@ -387,6 +410,7 @@ fn decode_body(mut reader: Reader<'_>, version: u8) -> Result<AckToken, Error> {
             lineage,
             issuer,
             chain,
+            settlement,
         }),
     ))
 }
@@ -749,6 +773,26 @@ mod tests {
             decode_ack_token(&encode_ack_token(&forged, &KEY), &KEY),
             Err(Error::AckToken(AckTokenFault::Corrupt))
         ));
+    }
+
+    #[test]
+    fn an_end_settlement_survives_encoding() {
+        let issuing = PendingCoverage::new();
+        let settlement = crate::cursor::coverage::EndSettlement {
+            demand: [3; 16],
+            attempt: [4; 16],
+        };
+        let token = issuing.publish_settling(
+            CoverageClaim {
+                lane_generation: None,
+                reports: Vec::new(),
+                generation: issuing.next_generation(),
+            },
+            Some(settlement),
+        );
+        let restored = decode_ack_token(&encode_ack_token(&token, &KEY), &KEY).expect("restore");
+        assert_eq!(restored.1.settlement, Some(settlement));
+        assert_eq!(restored, token);
     }
 
     #[test]

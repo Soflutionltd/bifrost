@@ -99,7 +99,11 @@ async fn a_viewed_scope_establishes_first() {
         .await
         .expect("attach");
     engine
-        .set_viewed_scopes(&id, &[folder("projects")])
+        .set_viewed_scopes(
+            &id,
+            engine.topology(&id).expect("topology").revision,
+            &[folder("projects")],
+        )
         .expect("view");
     let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
     let reader = tokio::spawn(async move { while receiver.recv().await.is_ok() {} });

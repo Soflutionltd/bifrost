@@ -69,6 +69,27 @@ impl SyncEngine {
         result.map_err(Error::Account)
     }
 
+    async fn direct_hydration<T: Send + 'static>(
+        &self,
+        account_id: &AccountId,
+        operation: bifrost_types::AccountOperation,
+        call: impl FnOnce(&dyn Account) -> AccountFuture<Result<T, AccountError>>,
+    ) -> Result<T, Error> {
+        self.direct_call(account_id, |account| {
+            let fence = account.hydration_fence();
+            let protocol = account.protocol();
+            let result = call(account.as_ref().as_ref());
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = fence.cancelled() => Err(AccountError::account_closed(operation, protocol)),
+                    result = result => result,
+                }
+            })
+        })
+        .await
+    }
+
     fn direct_stream<T: Send + 'static>(
         &self,
         account_id: &AccountId,
@@ -207,7 +228,26 @@ impl SyncEngine {
     ) -> Result<AccountStream<SyncEvent<ItemOutcome<bifrost_types::HydratedObject>>>, Error> {
         self.direct_stream(
             account_id,
-            |account| account.get_stream(ids, projection),
+            |account| {
+                let fence = account.hydration_fence();
+                let protocol = account.protocol();
+                let stream = account.get_stream(ids, projection);
+                Box::pin(futures::stream::unfold(
+                    Some((stream, fence)),
+                    move |state| async move {
+                        let (mut stream, fence) = state?;
+                        tokio::select! {
+                            biased;
+                            () = fence.cancelled() => Some((SyncEvent::Terminated(
+                                AccountError::account_closed(
+                                    bifrost_types::AccountOperation::Hydrate, protocol,
+                                ),
+                            ), None)),
+                            event = stream.next() => event.map(|event| (event, Some((stream, fence)))),
+                        }
+                    },
+                ))
+            },
             |item| match item {
                 ItemOutcome::Failed(failure) => Some(&failure.error),
                 ItemOutcome::Uncertain(failure) => Some(&failure.error),
@@ -229,9 +269,11 @@ impl SyncEngine {
         message: bifrost_types::ObjectId,
         projection: bifrost_types::HydrationProjection,
     ) -> Result<bifrost_types::Message, Error> {
-        self.direct_call(account_id, |account| {
-            account.message_hydrate(message, projection)
-        })
+        self.direct_hydration(
+            account_id,
+            bifrost_types::AccountOperation::HydrateMessage,
+            |account| account.message_hydrate(message, projection),
+        )
         .await
     }
 
@@ -245,8 +287,12 @@ impl SyncEngine {
         account_id: &AccountId,
         thread: bifrost_types::ThreadId,
     ) -> Result<bifrost_types::ThreadHydration, Error> {
-        self.direct_call(account_id, |account| account.thread_hydrate(thread))
-            .await
+        self.direct_hydration(
+            account_id,
+            bifrost_types::AccountOperation::HydrateThread,
+            |account| account.thread_hydrate(thread),
+        )
+        .await
     }
 
     /// Open a message's assembled RFC822 octets for streaming download.

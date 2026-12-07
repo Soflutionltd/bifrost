@@ -876,7 +876,10 @@ pub(super) async fn collect_changes(
             .await
             .expect("changes stream must make progress");
         let Some(event) = next else { break };
-        let terminal = matches!(event, SyncEvent::Done(_) | SyncEvent::Terminated(_));
+        let terminal = matches!(
+            event,
+            SyncEvent::Done(_) | SyncEvent::CaughtUp { .. } | SyncEvent::Terminated(_)
+        );
         events.push(event);
         if terminal {
             break;
@@ -928,8 +931,9 @@ pub(super) fn warnings_of(events: &[SyncEvent<Change>]) -> Vec<&Warning> {
 /// The cursor carried by the terminal `Done`, decoded back to a `FolderCursor`.
 pub(super) fn done_cursor(events: &[SyncEvent<Change>]) -> FolderCursor {
     let last = events.last().expect("stream emits a terminal event");
-    let SyncEvent::Done(checkpoint) = last else {
-        panic!("expected Done, got {last:?}");
+    let checkpoint = match last {
+        SyncEvent::Done(checkpoint) | SyncEvent::CaughtUp { checkpoint, .. } => checkpoint,
+        _ => panic!("expected a terminal checkpoint, got {last:?}"),
     };
     let Some(Checkpoint::Change(cursor)) = checkpoint else {
         panic!("changes must checkpoint a change cursor");
@@ -1005,7 +1009,7 @@ pub(super) async fn qresync_delivery_transcript(expunge: bool, search_fails: boo
     if search_fails {
         assert!(matches!(events.last(), Some(SyncEvent::Terminated(_))));
         assert!(!events.iter().any(|event| match event {
-            SyncEvent::Done(_) => true,
+            SyncEvent::Done(_) | SyncEvent::CaughtUp { .. } => true,
             SyncEvent::Batch(batch) => batch.checkpoint.is_some(),
             _ => false,
         }));
@@ -1042,6 +1046,16 @@ pub(super) async fn qresync_delivery_transcript(expunge: bool, search_fails: boo
         };
         assert_eq!(change_labels(&events), expected);
         assert!(warnings_of(&events).is_empty());
+        assert!(
+            matches!(
+                events.last(),
+                Some(SyncEvent::CaughtUp {
+                    checkpoint: Some(_),
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
         match done_cursor(&events) {
             FolderCursor::QResync {
                 modseq,

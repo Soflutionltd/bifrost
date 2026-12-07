@@ -1,4 +1,6 @@
 use bifrost_dav_core::MultistatusError;
+use bifrost_dav_core::collection::CollectionDiscovery;
+#[cfg(test)]
 pub(crate) use bifrost_dav_core::extract_href_property_in_namespace;
 pub(crate) use bifrost_dav_core::resolve_href;
 use bifrost_dav_core::{
@@ -61,6 +63,7 @@ impl AddressBookCollection {
 /// REFUSED says nothing about the collection.
 #[derive(Default)]
 struct AddressBookProps {
+    resource_type_seen: bool,
     is_addressbook: bool,
     is_directory: bool,
     privilege_seen: bool,
@@ -71,6 +74,7 @@ struct AddressBookProps {
 
 impl PropSet for AddressBookProps {
     fn commit_from(&mut self, staged: Self) {
+        self.resource_type_seen |= staged.resource_type_seen;
         self.is_addressbook |= staged.is_addressbook;
         self.is_directory |= staged.is_directory;
         self.privilege_seen |= staged.privilege_seen;
@@ -120,11 +124,14 @@ fn mark_collection(name: &XmlName, stack: &[XmlName], parts: &mut ResponseParts<
 }
 
 #[derive(Default)]
-struct AddressBookSink {
+struct AddressBookSink<'a> {
+    selected: Option<(&'a str, &'a str)>,
+    selected_ctag: Option<String>,
+    failed: Vec<bifrost_dav_core::FailedResource>,
     collections: Vec<AddressBookCollection>,
 }
 
-impl MultiStatusSink for AddressBookSink {
+impl MultiStatusSink for AddressBookSink<'_> {
     type Props = AddressBookProps;
 
     fn element(
@@ -133,6 +140,13 @@ impl MultiStatusSink for AddressBookSink {
         stack: &[XmlName],
         parts: &mut ResponseParts<Self::Props>,
     ) {
+        if name.is(DAV_NAMESPACE, "resourcetype")
+            && stack
+                .last()
+                .is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
+        {
+            parts.marker_mut().resource_type_seen = true;
+        }
         // The `resourcetype` ancestor guard is not decoration: without it an
         // `<addressbook/>` named anywhere else in the prop bag - inside
         // `<D:owner>`, or in a server extension element - reads as the
@@ -187,12 +201,29 @@ impl MultiStatusSink for AddressBookSink {
 
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>) {
         let props = parts.props();
-        if !props.is_addressbook && !props.is_directory {
+        if let Some(failure) = parts.discovery_failure(props.resource_type_seen) {
+            self.failed.push(failure);
+        }
+        if parts.response_refused() {
             return;
         }
         let Some(href) = parts.href() else {
             return;
         };
+        // A short-circuit needs the selected collection's own validator.
+        if let Some((requested, effective)) = self.selected
+            && let Some(ctag) = &props.ctag
+        {
+            let resolved = resolve_href(effective, href);
+            if bifrost_dav_core::same_dav_url(&resolved, requested)
+                || bifrost_dav_core::same_dav_url(&resolved, effective)
+            {
+                self.selected_ctag = Some(ctag.clone());
+            }
+        }
+        if !props.is_addressbook && !props.is_directory {
+            return;
+        }
         self.collections.push(AddressBookCollection {
             href: href.to_string(),
             display_name: props.display_name.clone(),
@@ -203,12 +234,22 @@ impl MultiStatusSink for AddressBookSink {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_addressbook_collections(
     xml: &str,
 ) -> Result<Vec<AddressBookCollection>, MultistatusError> {
+    Ok(parse_addressbook_discovery(xml)?.collections)
+}
+
+pub(crate) fn parse_addressbook_discovery(
+    xml: &str,
+) -> Result<CollectionDiscovery<AddressBookCollection>, MultistatusError> {
     let mut sink = AddressBookSink::default();
     parse_multistatus(xml, &mut sink)?;
-    Ok(sink.collections)
+    Ok(CollectionDiscovery {
+        collections: sink.collections,
+        failed: sink.failed,
+    })
 }
 
 #[derive(Default)]
@@ -252,7 +293,7 @@ impl MultiStatusSink for ContactListingSink {
                 uri: href.to_string(),
                 etag: parts.props().etag.clone(),
             });
-        } else if let Some(failure) = parts.failed_member() {
+        } else if let Some(failure) = parts.listing_failure() {
             self.listing.failed.push(failure);
         }
     }
@@ -361,17 +402,27 @@ pub(crate) fn parse_directory_report(
 /// the short-circuit, or a server emitting an old ctag in a failed block would
 /// suppress a real change; the shared reader commits only from a successful
 /// propstat, exactly as the depth-1 parser does.
-pub(crate) fn parse_collection_ctag(xml: &str) -> Result<Option<String>, MultistatusError> {
-    bifrost_dav_core::parse_collection_property_in_namespace(
-        xml,
-        CALENDAR_SERVER_NAMESPACE,
-        "getctag",
-    )
+pub(crate) fn parse_collection_metadata(
+    xml: &str,
+    requested: &str,
+    effective: &str,
+) -> Result<(Vec<AddressBookCollection>, Option<String>), MultistatusError> {
+    let mut sink = AddressBookSink {
+        selected: Some((requested, effective)),
+        ..AddressBookSink::default()
+    };
+    parse_multistatus(xml, &mut sink)?;
+    Ok((sink.collections, sink.selected_ctag))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_collection_ctag(xml: &str) -> Result<Option<String>, MultistatusError> {
+        let url = "https://dav.example.test/contacts/personal/";
+        Ok(parse_collection_metadata(xml, url, url)?.1)
+    }
 
     #[test]
     fn directory_truncation_accepts_protocol_less_507_status() {
@@ -1013,7 +1064,7 @@ END:VCARD]]></C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:pr
         assert!(report.items[0].data.contains("FN:Ada"));
 
         let ctag = parse_collection_ctag(
-            r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/"><D:response><D:propstat><D:prop><CS:getctag><![CDATA[tag-2]]></CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/"><D:response><D:href>/contacts/personal/</D:href><D:propstat><D:prop><CS:getctag><![CDATA[tag-2]]></CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,
         )
         .expect("valid ctag");
         assert_eq!(ctag.as_deref(), Some("tag-2"));

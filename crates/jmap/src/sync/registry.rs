@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bifrost_types::{
-    AccountError, AccountOperation, CursorScope, MembershipScope, OpaqueChangeState,
+    AccountError, AccountOperation, CursorScope, MembershipScope, OpaqueChangeState, SkippedScope,
 };
 
 use crate::account::Account;
@@ -300,6 +300,8 @@ pub(crate) struct Registry {
     /// account, a personal account that is no longer primary). Sync
     /// discovery reads only the seeded ones.
     accounts: BTreeMap<AccountKey, Slot>,
+    pub(crate) topology_accounts: Vec<AccountId>,
+    pub(crate) topology_skips: BTreeMap<String, SkippedScope>,
     pub(crate) families: Families,
     pub(crate) shared_contacts: PimShares<capability::Contacts>,
     pub(crate) shared_calendars: PimShares<capability::Calendars>,
@@ -310,6 +312,8 @@ impl Registry {
         Self {
             primary,
             accounts: BTreeMap::new(),
+            topology_accounts: Vec::new(),
+            topology_skips: BTreeMap::new(),
             families: Families::default(),
             shared_contacts: PimShares::default(),
             shared_calendars: PimShares::default(),

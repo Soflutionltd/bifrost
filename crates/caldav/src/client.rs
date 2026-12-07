@@ -1,6 +1,7 @@
 use crate::dialect::CalDavDialect;
 #[cfg(test)]
 use crate::parse::CalDavMultigetReport;
+use bifrost_dav_core::collection::CollectionDiscovery;
 use bifrost_dav_core::collection::{DavCollectionClient, Dialect, MultigetFetch, QUERY_HREF_PROPS};
 #[cfg(test)]
 use bifrost_types::{AccountErrorKind, Cause, SyncStateErrorKind};
@@ -22,7 +23,7 @@ use reqwest::{Method, StatusCode};
 use crate::CalDavConfig;
 use crate::parse::{
     CalDavFetchedEvent, CalDavSyncReport, CalendarCollection, extract_href_properties_in_namespace,
-    extract_href_property_in_namespace, parse_calendar_collections, parse_propfind_events,
+    extract_href_property_in_namespace, parse_calendar_discovery, parse_propfind_events,
     parse_sync_collection_report, resolve_href,
 };
 
@@ -44,6 +45,7 @@ pub(crate) struct CalDavClient {
 #[derive(Debug)]
 pub(crate) struct CalDavDiscovery {
     pub(crate) calendar_home: String,
+    pub(crate) additional_homes: Vec<String>,
     pub(crate) calendar_user_email: Option<String>,
     pub(crate) schedule_outbox_url: Option<String>,
 }
@@ -148,17 +150,19 @@ impl CalDavClient {
             .await?;
         let body = response.text;
         let base = response.url;
-        let calendar_home =
-            extract_href_property_in_namespace(&body, CALDAV_NAMESPACE, "calendar-home-set")
+        let mut homes =
+            extract_href_properties_in_namespace(&body, CALDAV_NAMESPACE, "calendar-home-set")
                 .map_err(|error| parse_error(AccountOperation::Discover, error))?
-                .map(|href| resolve_href(&base, &href))
-                .ok_or_else(|| {
-                    bifrost_dav_core::missing_field_error(
-                        AccountOperation::Discover,
-                        "missing calendar-home-set",
-                        DAV,
-                    )
-                })?;
+                .into_iter()
+                .map(|href| resolve_href(&base, &href));
+        let calendar_home = homes.next().ok_or_else(|| {
+            bifrost_dav_core::missing_field_error(
+                AccountOperation::Discover,
+                "missing calendar-home-set",
+                DAV,
+            )
+        })?;
+        let additional_homes = homes.collect();
         let hrefs = extract_href_properties_in_namespace(
             &body,
             CALDAV_NAMESPACE,
@@ -172,6 +176,7 @@ impl CalDavClient {
                 .map(|href| href.map(|href| resolve_href(&base, &href)))?;
         Ok(CalDavDiscovery {
             calendar_home,
+            additional_homes,
             calendar_user_email,
             schedule_outbox_url,
         })
@@ -181,15 +186,17 @@ impl CalDavClient {
         &self,
         home_url: &str,
     ) -> Result<Vec<CalendarCollection>, AccountError> {
-        self.list_calendars_for_operation(home_url, AccountOperation::CalendarsList)
-            .await
+        Ok(self
+            .discover_calendars(home_url, AccountOperation::CalendarsList)
+            .await?
+            .collections)
     }
 
-    pub(crate) async fn list_calendars_for_operation(
+    pub(crate) async fn discover_calendars(
         &self,
         home_url: &str,
         operation: AccountOperation,
-    ) -> Result<Vec<CalendarCollection>, AccountError> {
+    ) -> Result<CollectionDiscovery<CalendarCollection>, AccountError> {
         let response = self
             .dav
             .propfind_raw(
@@ -199,12 +206,17 @@ impl CalDavClient {
                 operation,
             )
             .await?;
-        let mut collections = parse_calendar_collections(&response.text)
+        let mut discovery = parse_calendar_discovery(&response.text)
             .map_err(|error| parse_error(operation, format!("calendar list: {error}")))?;
-        for collection in &mut collections {
+        for collection in &mut discovery.collections {
             collection.resolve_href(&response.url);
         }
-        Ok(collections)
+        for failure in &mut discovery.failed {
+            if !failure.href.is_empty() {
+                failure.href = bifrost_dav_core::resolve_href(&response.url, &failure.href);
+            }
+        }
+        Ok(discovery)
     }
 
     /// Depth-1 event PROPFIND returning both the committed entries and
@@ -264,6 +276,24 @@ impl CalDavClient {
             Ok(None) => self.list_events_listing(calendar_url, operation).await,
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) async fn list_event_hrefs_for_rebaseline(
+        &self,
+        calendar_url: &str,
+    ) -> Result<crate::parse::CalDavEventListing, AccountError> {
+        let operation = AccountOperation::SyncInventory;
+        let body = calendar_query_body(None, None);
+        // An unfiltered listing can include tasks and journals, so it
+        // cannot certify the membership of a calendar-event repair.
+        self.href_query_leg(calendar_url, &body, operation)
+            .await?
+            .ok_or_else(|| {
+                parse_error(
+                    operation,
+                    "calendar refused the event filter for repair".to_owned(),
+                )
+            })
     }
 
     /// Cheap depth-0 PROPFIND used by snapshot polling to refresh the
