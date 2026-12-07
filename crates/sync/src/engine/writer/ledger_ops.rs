@@ -175,16 +175,28 @@ impl Writer {
         reason: crate::RebaselineReason,
         attempt: Option<crate::engine::ReattachAttempt>,
     ) -> Result<(), Error> {
-        if self.coverage.scope_fence(&scope) != fence {
+        let sighting = reason == crate::RebaselineReason::InventorySighting;
+        if self.coverage.scope_fence(&scope) != fence
+            || (sighting && !self.coverage.observation_is_current(&scope, fence))
+        {
             return Err(Error::Superseded);
         }
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
         let target = crate::RebaselineTarget::Scope(scope.clone());
-        if !ledger
+        let existing = ledger
             .rebaseline_demands()
             .iter()
-            .any(|demand| demand.target == target)
+            .find(|demand| demand.target == target);
+        // A backfill sighting can arrive after the previous End was sent.
+        // That End cannot settle newly exposed inventory. A staged demand
+        // could be undone by an abort, so it cannot authorize a sighting.
+        if sighting
+            && existing
+                .is_some_and(|demand| !self.coverage.staged_demand_sweepable(ledger, demand.id))
         {
+            return Err(Error::Superseded);
+        }
+        if existing.is_none_or(|demand| sighting && self.rebaseline.has_issued_end(demand.id)) {
             let demand = crate::RebaselineDemand::new(target, reason);
             let mut staged = ledger.stage();
             if let Some(attempt) = attempt {

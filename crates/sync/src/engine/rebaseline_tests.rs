@@ -746,22 +746,21 @@ async fn a_repaired_child_whose_cursor_loses_continuity_is_swept_again() {
             account_settled: false
         }
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-    loop {
-        let owed = demands(&store, &id).await;
-        if owed.contains(&RebaselineTarget::Scope(inbox())) {
-            assert!(
-                owed.contains(&RebaselineTarget::Account),
-                "the account demand stays owed while its child is swept again"
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a repaired child that lost continuity is reopened"
-        );
-        consume_for(&engine, &id, &mut receiver, Duration::from_secs(5)).await;
-    }
+    // The loss can now wake repair immediately. Observe the second End
+    // before acknowledging it so a fast sweep cannot hide the owed child.
+    let (_, began) = tokio::time::timeout(
+        Duration::from_secs(600),
+        until_complete_end(&engine, &id, &mut receiver, true),
+    )
+    .await
+    .expect("a repaired child that lost continuity is swept again");
+    assert!(began);
+    let owed = demands(&store, &id).await;
+    assert!(
+        owed.contains(&RebaselineTarget::Account)
+            && owed.contains(&RebaselineTarget::Scope(inbox())),
+        "the account demand stays owed while its child is swept again"
+    );
     let reason = store
         .get_ledger(&id)
         .await
@@ -810,11 +809,10 @@ async fn a_rebased_cursor_that_lost_continuity_ends_incomplete() {
 }
 
 /// The account demand's clear is decided on the registry cut its proof was
-/// read at (`Writer::parent_settles`). A loss installed after a cleared
-/// parent re-raises nothing: the settled demand stays settled, the same as
-/// a loss arriving while the clearing write was in flight.
+/// read at (`Writer::parent_settles`). A later loss gets a fresh scope
+/// repair while the account demand stays settled.
 #[tokio::test(start_paused = true)]
-async fn a_loss_after_the_parent_cleared_leaves_it_settled() {
+async fn sync_policy_a_loss_after_the_parent_cleared_repairs_only_the_scope() {
     let id = AccountId("rebaseline-loss-after-clear".into());
     let store = seeded(&id).await;
     let degrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -855,11 +853,77 @@ async fn a_loss_after_the_parent_cleared_leaves_it_settled() {
         consume_for(&engine, &id, &mut receiver, Duration::from_secs(5)).await;
     }
     degrade.store(true, std::sync::atomic::Ordering::SeqCst);
-    consume_for(&engine, &id, &mut receiver, Duration::from_secs(120)).await;
-    assert!(
-        demands(&store, &id).await.is_empty(),
-        "a settled account demand is not resurrected by a later loss"
+    let (_, began) = tokio::time::timeout(
+        Duration::from_secs(600),
+        until_complete_end(&engine, &id, &mut receiver, true),
+    )
+    .await
+    .expect("the post-clear loss schedules a repair");
+    assert!(began, "the folder gets a new sweep");
+    assert_eq!(
+        demands(&store, &id).await,
+        [RebaselineTarget::Scope(inbox())],
+        "a later loss is a folder repair while the account stays settled"
     );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// The live feed is a snapshot diff from an empty baseline. The object
+/// exists only at the inventory observation, so no live batch destroys it.
+#[tokio::test(start_paused = true)]
+async fn sync_policy_a_backfill_only_sighting_is_removed_by_a_scope_sweep() {
+    let id = AccountId("backfill-only-sighting".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    store
+        .put_change_cursor(&id, fence, common::cursor_for(&inbox(), b"baseline"))
+        .await
+        .expect("seed baseline");
+    let mut stub = account(false);
+    stub.partition_hook = Some(Arc::new(|scope, _| {
+        vec![
+            page_of(scope, "vanished", bifrost_types::PageBoundary::Final),
+            InventoryEvent::Done(bifrost_types::InventoryCompletion::complete(
+                bifrost_types::CoverageDomain::full(scope.clone()),
+                None,
+                bifrost_types::PartitionEnd::Exhausted,
+            )),
+        ]
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let mut holding_sighting = false;
+    tokio::time::timeout(Duration::from_secs(600), async {
+        loop {
+            let event = receiver.recv().await.expect("stream open");
+            if lists(&event, "vanished") == (true, false) {
+                holding_sighting = true;
+                let ledger = store.get_ledger(&id).await.expect("ledger");
+                assert!(matches!(
+                    ledger.rebaseline_demands(),
+                    [demand] if demand.target == RebaselineTarget::Scope(inbox())
+                        && demand.reason == RebaselineReason::InventorySighting
+                ));
+            }
+            if end_of(&event) == Some(true) {
+                assert!(holding_sighting, "the sweep follows the backfill sighting");
+                // A complete End commits absence for the sighting the sweep
+                // never listed, even though the live diff emitted no removal.
+                let token = event.ack_token().cloned().expect("End token");
+                assert!(matches!(
+                    engine.ack(&id, token).await.expect("ack"),
+                    AckOutcome::RebaselineSettled { .. }
+                ));
+                break;
+            }
+            if let Some(token) = event.ack_token().cloned() {
+                let _ = engine.ack(&id, token).await.expect("ack");
+            }
+        }
+    })
+    .await
+    .expect("a sweep covers the backfill-only sighting");
     drop(receiver);
     engine.detach(&id).await.expect("detach");
 }

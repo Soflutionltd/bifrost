@@ -392,3 +392,166 @@ async fn releasing_a_barrier_retries_deferred_fusion() {
     );
     engine.detach(&id).await.expect("detach");
 }
+
+#[tokio::test(start_paused = true)]
+async fn sync_policy_an_empty_partition_proves_its_barrier_extent() {
+    retry_barrier_with_clean_inventory(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_policy_a_fresh_complete_walk_supersedes_a_reminted_barrier_region() {
+    retry_barrier_with_clean_inventory(true).await;
+}
+
+async fn retry_barrier_with_clean_inventory(reminted: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let id = AccountId("retry-region".into());
+    let scope = CursorScope::Account;
+    let key = ObligationKey(b"blocked-page".to_vec());
+    let clean = Arc::new(AtomicBool::new(false));
+    let mut stub = common::StubAccount::new(vec![scope.clone()]);
+    stub.partitioning = if reminted {
+        InventoryPartitioning::PageCount {
+            total: Some(1),
+            page_size: Some(1),
+        }
+    } else {
+        InventoryPartitioning::UidRange {
+            uid_validity: 7,
+            max_uid: Some(1),
+        }
+    };
+    let replay_clean = Arc::clone(&clean);
+    stub.partition_hook = Some(Arc::new(move |scope, partition| {
+        let domain = CoverageDomain::for_partition(scope.clone(), partition);
+        if replay_clean.load(Ordering::SeqCst) {
+            let mut events = Vec::new();
+            if reminted {
+                events.push(batch(
+                    vec![entry("survivor")],
+                    InventoryCoverageReport::complete(domain.clone()),
+                ));
+            }
+            events.push(InventoryEvent::Done(InventoryCompletion::complete(
+                domain,
+                None,
+                PartitionEnd::Exhausted,
+            )));
+            return events;
+        }
+        let mut report = barrier_report(scope);
+        report.domain = if reminted {
+            domain.with_snapshot(bifrost_types::SnapshotIdentity(Some(b"retired".to_vec())))
+        } else {
+            domain
+        };
+        vec![InventoryEvent::Done(InventoryCompletion::new(
+            None,
+            report,
+            PartitionEnd::Exhausted,
+        ))]
+    }));
+    let stub = Arc::new(stub);
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(&stub)])),
+        )
+        .await
+        .expect("attach");
+    let mut events = engine.account_changes_stream(&id).expect("stream");
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.expect("stream open");
+            if matches!(event.event.as_ref(), SyncEvent::Warning(warning)
+                if warning.message.value.contains("cannot represent"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("recorded barrier warning");
+    assert_eq!(
+        store
+            .get_ledger(&id)
+            .await
+            .expect("ledger")
+            .barriers()
+            .count(),
+        1
+    );
+
+    assert!(
+        engine
+            .block_obligation(&id, key.clone())
+            .await
+            .expect("block")
+    );
+    clean.store(true, Ordering::SeqCst);
+    assert!(engine.release_barrier(&id, key).await.expect("release"));
+    let token = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let event = events.recv().await.expect("stream open");
+            if let Some(Checkpoint::Backfill(checkpoint)) = &event.checkpoint {
+                let partition = if reminted {
+                    InventoryPartition::Full
+                } else {
+                    InventoryPartition::Uid(
+                        bifrost_types::UidWindow::new(7, 1, 2).expect("UID window"),
+                    )
+                };
+                assert_eq!(checkpoint.partition, partition.durable_key());
+                break event.ack_token().cloned().expect("proof token");
+            }
+        }
+    })
+    .await
+    .expect("clean retry publishes proof");
+    assert_eq!(
+        store
+            .get_ledger(&id)
+            .await
+            .expect("ledger")
+            .barriers()
+            .count(),
+        1,
+        "an unacknowledged observation does not clear a barrier"
+    );
+    assert_eq!(
+        engine.ack(&id, token).await.expect("ack"),
+        bifrost_sync::AckOutcome::Durable
+    );
+    assert_eq!(
+        store
+            .get_ledger(&id)
+            .await
+            .expect("ledger")
+            .barriers()
+            .count(),
+        0
+    );
+    let sentinel = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let event = events.recv().await.expect("stream open");
+            if matches!(&event.checkpoint, Some(Checkpoint::Backfill(checkpoint))
+                if checkpoint.partition.0 == b"complete:v2")
+            {
+                break event.ack_token().cloned().expect("sentinel token");
+            }
+        }
+    })
+    .await
+    .expect("completion sentinel");
+    assert_eq!(
+        engine.ack(&id, sentinel).await.expect("ack"),
+        bifrost_sync::AckOutcome::Durable
+    );
+    engine.detach(&id).await.expect("detach");
+}

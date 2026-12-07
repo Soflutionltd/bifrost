@@ -97,6 +97,12 @@ pub(crate) enum GapStage {
     Hold,
 }
 
+impl RebaselineState {
+    pub(super) fn has_issued_end(&self, demand: uuid::Uuid) -> bool {
+        self.issued.contains_key(&demand)
+    }
+}
+
 impl Writer {
     /// How `scope`'s pending live delivery gap rides the next write.
     ///
@@ -125,7 +131,12 @@ impl Writer {
         {
             None => fresh(),
             Some(owed) if !self.coverage.staged_demand_sweepable(ledger, owed.id) => GapStage::Hold,
-            Some(owed) if self.rebaseline.issued.contains_key(&owed.id) => fresh(),
+            Some(owed)
+                if owed.reason == crate::RebaselineReason::InventorySighting
+                    || self.rebaseline.issued.contains_key(&owed.id) =>
+            {
+                fresh()
+            }
             Some(_) => GapStage::Covered(revision),
         }
     }
@@ -514,13 +525,6 @@ impl Writer {
             self.retire_issuance(demand);
         }
         let ledger = self.ledger.as_ref().expect("ledger loaded before dispatch");
-        if !ledger
-            .rebaseline_demands()
-            .iter()
-            .any(|demand| demand.target == crate::RebaselineTarget::Account)
-        {
-            return Ok(());
-        }
         let mut staged = ledger.stage();
         // A repaired child whose continuation cannot be shown to descend from
         // the one its sweep settled on is swept again: one repaired before a
@@ -552,6 +556,23 @@ impl Writer {
                     crate::RebaselineTarget::Scope(scope.clone()),
                     crate::RebaselineReason::UnprovenContinuation,
                 ));
+            }
+        }
+        // A continuity loss owes a folder repair even after the account
+        // sweep has cleared. Outlook users expect deletions to disappear
+        // regardless of when the parent ledger write returned.
+        if let Some(registry) = &self.registry {
+            for scope in registry.scopes_with_lost_continuity() {
+                let target = crate::RebaselineTarget::Scope(scope);
+                if !staged.rebaseline_demands().iter().any(|demand| {
+                    demand.target == target
+                        && demand.reason != crate::RebaselineReason::InventorySighting
+                }) {
+                    staged.put_rebaseline_demand(crate::RebaselineDemand::new(
+                        target,
+                        crate::RebaselineReason::UnprovenContinuation,
+                    ));
+                }
             }
         }
         let parent = self.parent_settles(&staged, &pins, &[]);

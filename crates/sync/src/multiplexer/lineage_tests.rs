@@ -1140,8 +1140,8 @@ async fn a_drive_of_a_cursor_outside_the_registry_mints_nothing() {
     assert_eq!(registry.snapshot(&scope()), Some(cursor(b"G9")));
 }
 
-/// An empty backfill partition publishes no page, so nothing admits its
-/// generation but the completion itself. One that selected another
+/// An empty backfill partition inherits the proof carrier's generation from
+/// the completion itself. One that selected another
 /// generation proves nothing about the scope's current lineage: it fails with
 /// no progress instead of letting the walk conclude.
 #[tokio::test]

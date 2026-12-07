@@ -1189,6 +1189,7 @@ pub struct PendingCoverage {
     /// writer to make it durable at once. A wake only; the gap set is the
     /// authority. See [`PendingCoverage::delivery_gap_raised`].
     gap_raised: tokio::sync::Notify,
+    active_backfill: Mutex<Option<(CursorScope, tokio::time::Instant)>>,
 }
 
 /// A publication proven minted by one specific ledger
@@ -1289,6 +1290,19 @@ impl LossLedger {
 
 static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
 
+const BACKFILL_SIGHTING_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The orchestrator runs one scope walk at a time. Release its own
+/// sighting demand when the walk finishes, parks, or is cancelled.
+pub(crate) struct ActiveBackfill<'a>(&'a PendingCoverage);
+
+impl Drop for ActiveBackfill<'_> {
+    fn drop(&mut self) {
+        *self.0.active_backfill.lock().expect("poisoned") = None;
+        self.0.gap_raised.notify_one();
+    }
+}
+
 impl PendingCoverage {
     /// How far a ledger's instance segment is shifted inside a publication id.
     /// The low bits are the per-instance counter; the high bits identify the
@@ -1328,6 +1342,7 @@ impl Default for PendingCoverage {
             owners: Mutex::new(HashMap::new()),
             disturbances: tokio::sync::watch::Sender::new(0),
             gap_raised: tokio::sync::Notify::new(),
+            active_backfill: Mutex::new(None),
         }
     }
 }
@@ -1369,6 +1384,26 @@ impl PendingCoverage {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn active_backfill(&self, scope: &CursorScope) -> ActiveBackfill<'_> {
+        self.note_backfill_sighting(scope);
+        ActiveBackfill(self)
+    }
+
+    pub(crate) fn note_backfill_sighting(&self, scope: &CursorScope) {
+        let mut active = self.active_backfill.lock().expect("poisoned");
+        *active = Some((scope.clone(), tokio::time::Instant::now()));
+    }
+
+    pub(crate) fn backfill_has_recent_progress(&self, scope: &CursorScope) -> bool {
+        self.active_backfill
+            .lock()
+            .expect("poisoned")
+            .as_ref()
+            .is_some_and(|(walking, last)| {
+                walking == scope && last.elapsed() < BACKFILL_SIGHTING_IDLE
+            })
     }
 
     // Membership numbers are local to one delivery gate. Keep its weak identity
@@ -3553,6 +3588,11 @@ impl PendingCoverage {
             .fences
             .scope_fence(scope)
             .observed(ledger.fences.observation(scope).epoch)
+    }
+
+    pub(crate) fn observation_is_current(&self, scope: &CursorScope, fence: ScopeFence) -> bool {
+        let ledger = self.guard();
+        ledger.fences.scope_fence(scope) == fence && ledger.fences.admits_observation(scope, fence)
     }
 
     /// Run a synchronous send while the expected producer fence still holds.

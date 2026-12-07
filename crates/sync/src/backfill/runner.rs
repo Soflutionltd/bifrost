@@ -344,7 +344,12 @@ impl BackfillRunner {
         let partition_key = partition_key(&partition);
         // What the walk asked for, so its completion's proof can be held to it.
         let requested = bifrost_types::CoverageDomain::for_partition(scope.clone(), &partition);
-        let mut stream = account.inventory_partition_stream(scope.clone(), partition);
+        let mut stream = match &publisher.backfill_sighting_repair {
+            Some(crate::delivery::BackfillSightingRepair::InstalledView(cursor)) => {
+                account.rebaseline_stream(cursor)
+            }
+            _ => account.inventory_partition_stream(scope.clone(), partition),
+        };
         let mut seen_total: u64 = 0;
         let mut kept_total: u64 = 0;
         let mut scope_walk = ScopeWalkStep::RequestNextPartition;
@@ -470,6 +475,7 @@ impl BackfillRunner {
                     if verdict == PageVerdict::Stop {
                         let reservation =
                             reserve_page(publisher, &scope, walk_fence, &mut admission).await?;
+                        arm_sighting_repair(publisher, &mint, !kept.is_empty()).await?;
                         match publisher.publish_inventory(
                             reservation,
                             &scope,
@@ -575,8 +581,7 @@ impl BackfillRunner {
                         return Err(Error::Account(error));
                     }
                     // A completion's `end` decides whether the scope's walk can
-                    // conclude, and an EMPTY partition publishes no page whose
-                    // admission would have checked its generation. Hold the
+                    // conclude, and an empty partition may carry its proof. Hold the
                     // completion's own stamp to the scope's lineage here: a
                     // walk that selected another generation proves nothing
                     // about the current one, and must not leave a completion
@@ -625,11 +630,29 @@ impl BackfillRunner {
                         scope_walk = ScopeWalkStep::StopScopeWalk;
                         break;
                     }
-                    // The last data page carries the completion's report, the
-                    // one report that describes everything this walk covered:
-                    // its acknowledgement is the walk's proof. A partition
-                    // with no data page proves nothing, as before. A report
-                    // wider than the request rides it debt-only.
+                    // An empty but verified extent can clear a barrier too:
+                    // users expect an emptied folder to finish syncing.
+                    // Send a terminal proof carrier through the same ack path
+                    // as a data page, preserving selection and delivery fences.
+                    if held.is_none()
+                        && completion.coverage.is_complete()
+                        && extent == super::extent::TerminalExtent::Proves
+                    {
+                        held = Some(HeldPage {
+                            batch: bifrost_types::InventoryBatch {
+                                items: Vec::new(),
+                                removed: Vec::new(),
+                                page_boundary: bifrost_types::PageBoundary::Final,
+                                server_latency: std::time::Duration::ZERO,
+                                bytes_in: 0,
+                                checkpoint: bifrost_types::PageCheckpoint::None,
+                                coverage: completion.coverage.clone(),
+                                identity: completion.identity.clone(),
+                            },
+                            seen_total,
+                        });
+                    }
+                    // Wider completions ride the last data page debt-only.
                     if let Some(page) = held.take() {
                         let claim = if extent == super::extent::TerminalExtent::Proves {
                             PageClaim::Terminal(&completion.coverage)
@@ -810,6 +833,14 @@ impl HeldPage {
             };
         let (kept, kept_removed) =
             filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        if let Err(error) = arm_sighting_repair(publisher, mint, !kept.is_empty()).await {
+            record_refused_debt(
+                publisher,
+                claim.coverage_claim(&self.batch.coverage, mint.generation),
+            )
+            .await;
+            return Err(error);
+        }
         // Only the page carrying the completion's report was the partition's
         // last: it alone closes the window for a positional resume (see
         // `WindowMark`). The barrier and failure paths publish debt-only, and
@@ -858,6 +889,30 @@ impl HeldPage {
         }
         Ok(())
     }
+}
+
+/// A snapshot diff can omit an item created and deleted since its baseline.
+/// Persist the obligation before exposing that sighting. A sweep starting
+/// before the send changes the observation fence, so the page is refused
+/// even after End. Outlook users expect the deletion to remove the sighting.
+async fn arm_sighting_repair(
+    publisher: &crate::delivery::PagePublisher,
+    mint: &PageMint,
+    has_entries: bool,
+) -> Result<(), Error> {
+    if publisher.backfill_sighting_repair.is_some() && has_entries {
+        publisher.coverage.note_backfill_sighting(&mint.scope);
+        publisher
+            .writer
+            .ensure_rebaseline_demand(
+                mint.scope.clone(),
+                mint.walk_fence,
+                crate::RebaselineReason::InventorySighting,
+                None,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 async fn record_refused_debt(

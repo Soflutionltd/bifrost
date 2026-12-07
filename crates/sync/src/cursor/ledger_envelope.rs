@@ -158,7 +158,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // writable from version 23 and decodes from there.
 // Version 29 adds the namespace-bound topology listing history.
 // Version 30 adds a counted table of scopes armed for live exposure.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 30;
+// Version 31 adds the InventorySighting rebaseline reason tag (7).
+pub const LEDGER_ENVELOPE_VERSION: u32 = 31;
+const INVENTORY_SIGHTING_VERSION: u32 = 31;
 const LIVE_EXPOSURE_VERSION: u32 = 30;
 const TOPOLOGY_LISTED_VERSION: u32 = 29;
 /// First ledger version whose rebaseline demands may carry reason tag 6.
@@ -427,6 +429,7 @@ fn write_rebaseline_demand(out: &mut Vec<u8>, demand: &RebaselineDemand) {
         RebaselineReason::UntrustedInventoryResume => 4,
         RebaselineReason::UnprovenContinuation => 5,
         RebaselineReason::DeliveryGap => 6,
+        RebaselineReason::InventorySighting => 7,
     });
     match &demand.namespace {
         None => out.push(0),
@@ -459,6 +462,7 @@ fn read_rebaseline_demand(
         4 => RebaselineReason::UntrustedInventoryResume,
         5 => RebaselineReason::UnprovenContinuation,
         6 if version >= DELIVERY_GAP_REASON_VERSION => RebaselineReason::DeliveryGap,
+        7 if version >= INVENTORY_SIGHTING_VERSION => RebaselineReason::InventorySighting,
         _ => {
             return Err(Error::Other(
                 "ledger envelope: unknown rebaseline reason".into(),

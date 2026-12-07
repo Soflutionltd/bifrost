@@ -171,6 +171,37 @@ impl BackfillPlan {
     }
 }
 
+/// A reminted region has no meaningful numeric overlap with its successor.
+/// Ask for a fresh whole-scope inventory when the regular partition plan
+/// cannot prove the old identity. A complete acknowledgement then proves
+/// that even the old region was either seen again or is gone, as a user
+/// expects after a mailbox is recreated. A partial walk proves nothing
+/// outside its reported extent.
+pub(crate) fn needs_whole_scope_retry(
+    ledger: &crate::cursor::DebtLedger,
+    scope: &CursorScope,
+    partitioning: &InventoryPartitioning,
+) -> bool {
+    use bifrost_types::CoverageCoordinate;
+
+    ledger.barriers().any(|barrier| {
+        barrier.domain.scope == *scope
+            && matches!(barrier.policy, crate::cursor::BarrierPolicy::Undecided)
+            && match &barrier.domain.coordinate {
+                CoverageCoordinate::UidRange(window) => !matches!(
+                    partitioning,
+                    InventoryPartitioning::UidRange { uid_validity, max_uid: Some(max_uid) }
+                        if *uid_validity == window.uid_validity()
+                            && u64::from(*max_uid) + 1 >= window.to()
+                ),
+                CoverageCoordinate::PageRange(_) | CoverageCoordinate::ProviderRegion { .. } => {
+                    true
+                }
+                _ => false,
+            }
+    })
+}
+
 pub(crate) fn backfill_plan_for(
     partitioning: InventoryPartitioning,
     scope: &CursorScope,

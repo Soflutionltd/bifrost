@@ -25,7 +25,7 @@ pub mod lineage;
 pub(crate) mod retirements;
 pub mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -67,6 +67,7 @@ pub use store::{
 #[derive(Debug, Default, Clone)]
 struct RegistryState {
     cursors: HashMap<CursorScope, RegisteredCursor>,
+    lost_continuity: HashSet<CursorScope>,
     membership_index: HashMap<MembershipScope, Vec<CursorScope>>,
     incarnations: HashMap<CursorScope, ScopeIncarnation>,
     /// Per-scope publication fence, advanced by deletion and public replacement.
@@ -114,14 +115,11 @@ pub(crate) struct RegisteredCursor {
     /// and a saved acknowledgement of one never becomes durable after a
     /// restart.
     pub(crate) chain: Option<ChainPosition>,
-    /// The verdict of `Account::cursor_continuity_lost` for `cursor`, made
-    /// by the account that admitted it (the drive that published it, the
-    /// establishment or attach that installed it). Part of the entry, so it
-    /// travels wherever the entry does: a cutover's overlay of the live
-    /// cursor, a rechain, a lease snapshot, and every whole-entry equality
-    /// check. An entry carrying it refuses continuation certificates
-    /// (`cursor::continuation`) and reopens its repaired child while an
-    /// account rebaseline is owed.
+    /// The provider classified this baseline as having lost continuity.
+    /// Live advances retain the loss until a fresh baseline replaces it.
+    /// The verdict travels through cutover, rechain and lease snapshots and
+    /// participates in whole-entry comparisons. It prevents continuation
+    /// certification and requests an authoritative scope repair.
     pub(crate) continuity_lost: bool,
 }
 
@@ -445,6 +443,14 @@ impl CursorRegistry {
                 .drive_cancels
                 .insert(cursor.scope.clone(), CancellationToken::new());
         }
+        if entry.continuity_lost {
+            guard.validations.remove(&cursor.scope);
+            if guard.lost_continuity.insert(cursor.scope.clone()) {
+                self.continuation.notify_waiters();
+            }
+        } else {
+            guard.lost_continuity.remove(&cursor.scope);
+        }
         guard.cursors.insert(cursor.scope.clone(), entry);
     }
 
@@ -547,6 +553,7 @@ impl CursorRegistry {
         state.retry_not_before.remove(scope);
         state.validations.remove(scope);
         state.cursors.remove(scope);
+        state.lost_continuity.remove(scope);
         state.incarnations.remove(scope);
         for entry in state.membership_index.values_mut() {
             entry.retain(|s| s != scope);
@@ -692,6 +699,25 @@ impl CursorRegistry {
     pub fn all_scopes(&self) -> Vec<CursorScope> {
         let guard = self.state.read().expect("poisoned");
         guard.cursors.keys().cloned().collect()
+    }
+
+    pub(crate) fn has_lost_continuity(&self) -> bool {
+        !self
+            .state
+            .read()
+            .expect("poisoned")
+            .lost_continuity
+            .is_empty()
+    }
+
+    pub(crate) fn scopes_with_lost_continuity(&self) -> Vec<CursorScope> {
+        self.state
+            .read()
+            .expect("poisoned")
+            .lost_continuity
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Enumerate scope identities together with the incarnation assigned
@@ -847,8 +873,17 @@ impl CursorRegistry {
             .collect();
         // Terminal verdicts from either registry describe an older account.
         replacement.parked.clear();
+        replacement.lost_continuity = replacement
+            .cursors
+            .iter()
+            .filter(|(_, entry)| entry.continuity_lost)
+            .map(|(scope, _)| scope.clone())
+            .collect();
         *current = replacement;
         commit(&refused);
+        if !current.lost_continuity.is_empty() {
+            self.continuation.notify_waiters();
+        }
         drop(current);
         refused
     }
@@ -1064,7 +1099,7 @@ impl CursorRegistry {
     /// (`cursor::continuation`).
     pub(crate) fn publish_if_drive_generation_gated<R>(
         &self,
-        cursor: Option<RegisteredCursor>,
+        mut cursor: Option<RegisteredCursor>,
         scope: &CursorScope,
         generation: DriveGeneration,
         publish: impl FnOnce() -> Option<R>,
@@ -1076,10 +1111,17 @@ impl CursorRegistry {
         }
         let result = publish();
         if let Some(published) = &result {
-            // An install whose cursor lost continuity drops the scope's
-            // certificates in the same cut: no reader sees the scope still
-            // certified on an entry that can no longer carry a proof.
-            if gap(published) || cursor.as_ref().is_some_and(|entry| entry.continuity_lost) {
+            // A later poll can recover the ability to track new changes,
+            // but it cannot prove what the consumer missed during the loss.
+            // Keep the loss on this live continuation until a fresh baseline
+            // replaces it, even while the writer is busy clearing the parent.
+            if let Some(next) = &mut cursor {
+                next.continuity_lost |= guard
+                    .cursors
+                    .get(scope)
+                    .is_some_and(|prior| prior.continuity_lost);
+            }
+            if gap(published) {
                 guard.validations.remove(scope);
             }
             if let Some(cursor) = cursor {

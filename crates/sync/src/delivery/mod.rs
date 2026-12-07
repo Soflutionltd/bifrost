@@ -260,10 +260,17 @@ fn carries_engine_change(event: &MultiplexerEvent) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum BackfillSightingRepair {
+    Scope,
+    InstalledView(bifrost_types::ChangeCursor),
+}
+
 /// Required safety services for an inventory walk. The writer channel can be
 /// served by an in-process test double; omission never selects weaker safety.
 #[derive(Debug, Clone)]
 pub struct PagePublisher {
+    pub(crate) backfill_sighting_repair: Option<BackfillSightingRepair>,
     pub(crate) lane_generation: Option<crate::LaneGeneration>,
     pub(crate) delivery: Arc<ChangeDelivery>,
     pub(crate) control: crate::control::SyncControl,
@@ -520,6 +527,7 @@ impl PagePublisher {
             coverage,
             writer: writer.into(),
             lane_generation: None,
+            backfill_sighting_repair: None,
             shutdown,
         }
     }

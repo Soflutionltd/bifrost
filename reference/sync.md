@@ -6961,13 +6961,13 @@ before the optional reasons. Older rows start with an empty listing history.
 Version 30 adds the counted live exposure scope table after the topology
 listings and before the optional reasons. Versions through 29 start with no
 armed scopes. Duplicate exposure scopes are rejected.
+Version 31 adds the inventory sighting reason to scope rebaseline demands.
 The codec lists the versions beside `LEDGER_ENVELOPE_VERSION`
 in `cursor/ledger_envelope.rs`. The readable window runs from
 `MIN_MIGRATABLE_LEDGER` through
 `LEDGER_ENVELOPE_VERSION`. Unknown tags, duplicate reason records, missing referenced records and reasons
 attached to non-Unsupported kinds are rejected. Live telemetry and every support
 export tier also carry the optional structured reason.
-Version 31 adds the inventory sighting reason to scope rebaseline demands.
 
 `DebtLedger::from_parts` and the demand-table insertion used by the codec
 are crate-private. A consumer restores ledger state by decoding the bytes

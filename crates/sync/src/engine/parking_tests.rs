@@ -115,6 +115,9 @@ impl Harness {
         tokio::spawn(async move {
             while let Some(request) = writer_rx.recv().await {
                 match request {
+                    WriterRequest::GetLedger { done } => {
+                        let _ = done.send(Ok(crate::cursor::DebtLedger::new()));
+                    }
                     WriterRequest::GetBackfill { done, .. } => {
                         let _ = done.send(Ok(crate::LaneRead {
                             checkpoint: None,

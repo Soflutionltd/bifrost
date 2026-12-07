@@ -888,10 +888,8 @@ pub enum RebaselineReason {
     RestartScope,
     MissingCheckpoint,
     UntrustedInventoryResume,
-    /// A repaired child of an outstanding account demand whose continuation
-    /// can no longer be shown to descend from the one its sweep was settled
-    /// on: its chain restarted (changes reached no receiver), or it was
-    /// repaired before a restart and this incarnation holds no anchor for it.
+    /// An installed baseline lost continuity, or a repaired child of an
+    /// account demand can no longer prove descent from its settled sweep.
     UnprovenContinuation,
     /// Live change data of the scope was lost before any consumer committed
     /// it: the last receiver that could hold it departed, or it was sent
@@ -900,6 +898,8 @@ pub enum RebaselineReason {
     DeliveryGap,
 }
 
+    /// Ordinary backfill may expose objects absent from the live baseline.
+    InventorySighting,
 impl RebaselineDemand {
     pub(crate) fn new(target: RebaselineTarget, reason: RebaselineReason) -> Self {
         Self {

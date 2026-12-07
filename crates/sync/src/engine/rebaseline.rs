@@ -177,9 +177,9 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
         // first). Read after the wake is armed, so a gap raised in between
         // still wakes the loop.
         let gaps = slot.coverage.has_delivery_gaps();
-        // Before the ledger read, so a gap's fresh demand is swept in this
-        // pass rather than after the next tick.
-        if gaps
+        // Recheck gaps and cursor continuity before reading the durable
+        // demands so a newly owed folder repair can start this pass.
+        if (gaps || slot.cursors.has_lost_continuity())
             && matches!(
                 writer.reevaluate_rebaseline().await,
                 Err(Error::ShuttingDown)
@@ -195,16 +195,16 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                 continue;
             }
         };
-        let demands: Vec<(CursorScope, uuid::Uuid)> = ledger
+        let demands: Vec<_> = ledger
             .rebaseline_demands()
             .iter()
             .filter_map(|demand| match &demand.target {
-                crate::RebaselineTarget::Scope(scope) => Some((scope.clone(), demand.id)),
+                crate::RebaselineTarget::Scope(scope) => Some((scope, demand)),
                 _ => None,
             })
             // A reattach's staged demand waits for its cutover: the writer
             // refuses its End before it, so do not spend an enumeration.
-            .filter(|(_, id)| slot.coverage.staged_demand_sweepable(&ledger, *id))
+            .filter(|(_, demand)| slot.coverage.staged_demand_sweepable(&ledger, demand.id))
             .collect();
         let parent = ledger
             .rebaseline_demands()
@@ -220,10 +220,19 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
         {
             return;
         }
-        scopes.retain(|scope, _| demands.iter().any(|(owed, _)| owed == scope));
+        scopes.retain(|scope, _| demands.iter().any(|(owed, _)| *owed == scope));
         let now = tokio::time::Instant::now();
         let receivers = slot.delivery.has_numbered_subscriber();
-        for (scope, demand) in &demands {
+        for (scope, owed) in demands {
+            // A sighting sweep would invalidate the walk's unsent pages.
+            // Let a progressing walk finish. If it stalls or parks, the
+            // user still gets a repair for the pages it already exposed.
+            if owed.reason == crate::RebaselineReason::InventorySighting
+                && slot.coverage.backfill_has_recent_progress(scope)
+            {
+                continue;
+            }
+            let demand = owed.id;
             if in_flight.values().any(|running| running == scope) || !receivers {
                 continue;
             }
@@ -235,7 +244,7 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
             // A missing or moving view should cost progressively less work.
             // An Outlook user expects a restored folder to catch up as soon
             // as the engine sees its new cursor or a new repair demand.
-            if state.waiting_for_readiness(*demand, continuation, now)
+            if state.waiting_for_readiness(demand, continuation, now)
                 || state.not_before.is_some_and(|at| at > now)
             {
                 continue;
@@ -253,15 +262,14 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                         current == held.key
                             && (held.domain_of)(&entry.cursor).as_ref() == Some(&held.domain)
                     });
-                if held.demand == *demand && current && slot.delivery.any_live(&held.cohort) {
+                if held.demand == demand && current && slot.delivery.any_live(&held.cohort) {
                     continue;
                 }
                 state.held = None;
             }
-            let warn = state.warned != Some(*demand);
+            let warn = state.warned != Some(demand);
             let attempt_slot = Arc::clone(slot);
             let task_scope = scope.clone();
-            let demand = *demand;
             let handle = running.spawn(async move {
                 let outcome = attempt(&attempt_slot, &task_scope, demand, warn).await;
                 (task_scope, demand, continuation, outcome)

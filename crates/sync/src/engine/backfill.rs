@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::backfill::marker::{MarkerOutcome, emit_backfill_complete};
-use crate::backfill::plan::{ScopeResume, backfill_plan_for};
+use crate::backfill::plan::{ScopeResume, backfill_plan_for, needs_whole_scope_retry};
 use crate::backfill::scan::{BackfillScan, ParkedWalk};
 
 #[cfg(test)]
@@ -197,8 +197,8 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // Planning and writer barrier reads do no wire work. They
                 // need no scheduler budget; partition admission below owns the
                 // start gate and rechecks this original walk fence after waits.
-                let barrier_blocked = match scope_barrier_blocked(&writer_tx, scope.clone()).await {
-                    Ok(blocked) => blocked,
+                let ledger = match writer_tx.get_ledger().await {
+                    Ok(ledger) => ledger,
                     Err(error) => {
                         // Unknown debt still stops the walk, but must not tell
                         // the operator to waive a barrier nobody has observed.
@@ -207,7 +207,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         continue;
                     }
                 };
-                if barrier_blocked {
+                if ledger.scope_has_blocked_barrier(&scope) {
                     tracing::debug!(
                         target: "bifrost.sync.backfill",
                         account = ?account_id,
@@ -239,8 +239,14 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // walk below is shared, which is what keeps the two shapes
                 // from drifting apart on barrier handling, completion-marker
                 // withholding, or registry bookkeeping.
+                let partitioning = acc.inventory_partitioning(&scope);
+                let whole_scope_retry = needs_whole_scope_retry(&ledger, &scope, &partitioning);
                 let plan = backfill_plan_for(
-                    acc.inventory_partitioning(&scope),
+                    if whole_scope_retry {
+                        bifrost_types::InventoryPartitioning::Full
+                    } else {
+                        partitioning
+                    },
                     &scope,
                     config,
                     jiff::Timestamp::now(),
@@ -324,7 +330,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         continue;
                     }
                 };
-                let resume = if restart_whole {
+                if restart_whole {
                     tracing::debug!(
                         target: "bifrost.sync.backfill",
                         account = ?account_id,
@@ -332,6 +338,8 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         "a previous attempt on this incarnation lost pages; restarting the \
                          walk from its beginning rather than resuming past them"
                     );
+                }
+                let resume = if restart_whole || whole_scope_retry {
                     plan.walk_from_scratch()
                 } else {
                     plan.resume(selected.checkpoint.as_ref())
@@ -366,6 +374,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 )
             };
 
+            let _walking = coverage.active_backfill(&scope);
             while let Some(partition) = pending_partition.take().or_else(|| driver.next_partition())
             {
                 if shutdown.is_cancelled() {
@@ -768,13 +777,28 @@ async fn run_backfill_partition_at_boundary(
             );
             return Some(Err(Error::Superseded));
         }
-        let publisher = crate::delivery::PagePublisher::new(
+        let mut publisher = crate::delivery::PagePublisher::new(
             Arc::clone(delivery),
             control.admitted_by(&activity),
             writer_tx.clone(),
             shutdown.clone(),
         )
         .with_lane_generation(lane_generation);
+        // Providers with an authoritative repair can reconcile sightings
+        // that the installed live cursor never knew about.
+        if let Some(cursor) = cursors.snapshot(&scope)
+            && let Ok(domain) = current.as_ref().as_ref().rebaseline_domain(&cursor)
+        {
+            // An ordinary calendarView backfill would select a newer time
+            // window. Its sightings outside the installed view could escape
+            // both its continuation and its repair, so walk the installed view.
+            publisher.backfill_sighting_repair = Some(match domain {
+                bifrost_types::RebaselineDomain::GraphCalendarView { .. } => {
+                    crate::delivery::BackfillSightingRepair::InstalledView(cursor)
+                }
+                _ => crate::delivery::BackfillSightingRepair::Scope,
+            });
+        }
         // Admitted as backfill: its provider calls run as backfill in net
         // admission as well, behind anything a user opens meanwhile.
         let span = tracing::info_span!(
