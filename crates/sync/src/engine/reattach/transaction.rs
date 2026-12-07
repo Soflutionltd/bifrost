@@ -268,6 +268,8 @@ pub(in crate::engine) async fn reattach_watching(
 /// terms at exhaustion, rather than as an establishment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::engine) enum AbortPhase {
+    /// Reading the replacement's topology or memberships failed.
+    Discovery,
     /// The previous account's push teardown blocked the swap: a provider
     /// refusal of a live handle's delete, or deletes the close budget left
     /// unanswered.
@@ -330,17 +332,15 @@ pub(in crate::engine) async fn reattach_phased(
             discovered = tokio::time::timeout(
                 ctx.reopen_step_wait,
                 discover_topology_from(next.as_ref()),
-            ) => match discovered {
-                Ok(discovered) => discovered?,
-                Err(_) => {
-                    return Err(Error::Account(crate::engine_errors::reopen_step_timeout(
-                        bifrost_types::AccountOperation::Discover,
-                        bifrost_types::ErrorScope::Account,
-                        "the replacement's topology discovery did not answer within the reopen step budget",
-                    )));
-                }
-            },
-        };
+            ) => discovered.unwrap_or_else(|_| {
+                Err(Error::Account(crate::engine_errors::reopen_step_timeout(
+                    bifrost_types::AccountOperation::Discover,
+                    bifrost_types::ErrorScope::Account,
+                    "the replacement's topology discovery did not answer within the reopen step budget",
+                )))
+            }),
+        }
+        .inspect_err(|_| *phase = Some(AbortPhase::Discovery))?;
         // From here every topology acknowledgement is stale until this
         // attempt commits (the cutover installs the new discovery) or ends
         // (the guard reissues the old one). Opened in a writer turn, so an
@@ -732,6 +732,7 @@ pub(in crate::engine) async fn reattach_phased(
             })),
         };
         if let Some(Err(error)) = linked {
+            *phase = Some(AbortPhase::Discovery);
             rollback_reattach_inserts(ctx, &mut guard).await;
             return Err(error);
         }
@@ -2357,11 +2358,10 @@ async fn restart_account_attempts(
                             watched,
                         });
                     }
-                    // A push step blocked the swap. The attempt is spent, any
-                    // hold an answered refusal recorded on the way is kept,
-                    // and an exhaustion names the push step rather than an
-                    // establishment: what an operator must look at is the
-                    // provider's push service, not the mailbox walk.
+                    // Keep any pacing hold and report exhaustion against the
+                    // step that blocked the swap. An enterprise operator needs
+                    // to know whether to investigate the replacement's folder
+                    // and membership listing or the provider's push service.
                     Err(ReattachFailure {
                         error,
                         phase: Some(phase),
@@ -2372,7 +2372,7 @@ async fn restart_account_attempts(
                             attempt,
                             phase = ?phase,
                             error = %error,
-                            "RestartAccount: a push step blocked the replacement"
+                            "RestartAccount: a reattach step blocked the replacement"
                         );
                         let exhaustion = RestartExhaustion::of(phase);
                         last_error = Some(match error {
@@ -2594,6 +2594,10 @@ impl RestartExhaustion {
 
     const fn of(phase: AbortPhase) -> Self {
         match phase {
+            AbortPhase::Discovery => Self {
+                operation: bifrost_types::AccountOperation::Discover,
+                reason: bifrost_types::OperatorOverrideReason::AccountDiscoveryRetryBudgetExhausted,
+            },
             AbortPhase::OldPushTeardown => Self {
                 operation: bifrost_types::AccountOperation::PushUnsubscribe,
                 reason: bifrost_types::OperatorOverrideReason::PushTeardownRetryBudgetExhausted,

@@ -8137,13 +8137,18 @@ attention because no automatic action remains. That attention names the step
 that kept failing. A failed or timed-out `AccountFactory::open` exhausts as
 `Discover` with `AccountOpenRetryBudgetExhausted`, so the operator can
 investigate the account connection. After open, reattach returns its failed
-step with its error. An attempt aborted by the old account's push teardown
-(a refused or unanswered delete of a live handle) exhausts as `PushUnsubscribe` with
+step with its error. Failed topology discovery or membership reads exhaust as
+`Discover` with `AccountDiscoveryRetryBudgetExhausted`, directing the operator
+to the provider's folder and membership listings. An attempt aborted by the
+old account's push teardown (a refused or unanswered delete of a live
+handle) exhausts as `PushUnsubscribe` with
 `OperatorOverrideReason::PushTeardownRetryBudgetExhausted`, one aborted by the
 RECREATE ask (a fault or no answer; a held ask slot degrades instead) as `PushSubscribe` with
 `PushRecreateRetryBudgetExhausted`, and every other failure as
 `EstablishCursor` with `EstablishRetryBudgetExhausted`. Pinned by
-`account_restart_exhaustion_names_failed_open` and
+`account_restart_exhaustion_names_failed_open`,
+`account_restart_exhaustion_names_failed_topology_discovery`,
+`account_restart_exhaustion_names_failed_membership_read` and
 `a_restart_exhausted_on_an_old_push_teardown_refusal_names_the_teardown`. The
 tail then pauses with
 `PauseReason::RetryBudgetExhausted`. Before it publishes anything it takes the

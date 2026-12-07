@@ -500,6 +500,65 @@ async fn account_restart_exhaustion_names_failed_open() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn account_restart_exhaustion_names_failed_topology_discovery() {
+    assert_account_discovery_exhaustion(|| {
+        let replacement = account();
+        replacement.discover_fail.store(true, Ordering::SeqCst);
+        replacement
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_restart_exhaustion_names_failed_membership_read() {
+    assert_account_discovery_exhaustion(|| {
+        let mut replacement = account();
+        *replacement
+            .memberships_error
+            .get_mut()
+            .expect("membership error") = Some(common::close_refused());
+        replacement
+    })
+    .await;
+}
+
+async fn assert_account_discovery_exhaustion(replacement: impl Fn() -> common::StubAccount) {
+    let replacements: Vec<_> = (0..3).map(|_| Arc::new(replacement())).collect();
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(
+        std::iter::once(Arc::new(account()))
+            .chain(replacements.iter().cloned())
+            .collect(),
+    )))
+    .await;
+    let writer = fixture.writer();
+    let ctx = fixture.ctx(&writer);
+    let mut changes = ctx.delivery.observe();
+
+    assert!(restart_account(&ctx).await.is_none());
+    for replacement in replacements {
+        assert_eq!(replacement.discover_calls.load(Ordering::SeqCst), 1);
+    }
+
+    let event = changes.try_recv().expect("account exhaustion event");
+    assert_eq!(event.scope, EventScope::Account);
+    let SyncEvent::Terminated(error) = event.event.as_ref() else {
+        panic!("exhaustion publishes a termination")
+    };
+    assert_eq!(
+        error.operation(),
+        Some(bifrost_types::AccountOperation::Discover)
+    );
+    assert_eq!(
+        error.recovery(),
+        &bifrost_types::RecoveryClass::Engine(
+            bifrost_types::EngineDirective::OperatorOverrideRequired {
+                reason: bifrost_types::OperatorOverrideReason::AccountDiscoveryRetryBudgetExhausted,
+            }
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn repair_replacement_uses_its_own_declared_keys() {
     let initial = Arc::new(common::StubAccount::new(vec![]));
     let mut replacement = account();
