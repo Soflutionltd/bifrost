@@ -237,6 +237,8 @@ trait EmailFormat {
     fn format(&self, out: &mut Vec<u8>);
 }
 
+const RESENT_BCC: &str = "Resent-Bcc";
+
 /// A builder for messages
 #[derive(Debug, Clone)]
 // pub: users build validated messages through this builder.
@@ -454,6 +456,7 @@ impl MessageBuilder {
     /// envelope value, it becomes necessary to keep the `Bcc` header.
     ///
     /// Calling this method overrides the default behavior.
+    /// Resent-Bcc is always removed from built messages.
     pub fn keep_bcc(mut self) -> Self {
         self.drop_bcc = false;
         self
@@ -465,8 +468,12 @@ impl MessageBuilder {
             return Err(EmailError::InvalidInput(invalid));
         }
         check_root_entity_owner(&self.headers, &body)?;
+        // A sender expects resent blind recipients to stay private too.
+        // keep_bcc opts in to keeping the ordinary Bcc field only.
+        self.headers.remove_raw(RESENT_BCC);
         match &mut body {
             MessageBody::Mime(part) => {
+                part.root_headers_mut().remove_raw(RESENT_BCC);
                 // The root part's fields share the message header block, so
                 // a MIME-Version there would be a second declaration; the
                 // message owns it.
@@ -661,6 +668,7 @@ impl Message {
     /// caller has already separated routing from headers, and address edits
     /// are allowed, subject to the builder's Bcc policy. Adding a Bcc
     /// field requires opting in with [`MessageBuilder::keep_bcc`].
+    /// Adding a Resent-Bcc field is always refused.
     ///
     /// The MIME metadata must keep describing the body: for a raw body the
     /// Content-Transfer-Encoding keeps meaning the encoding the bytes were
@@ -687,6 +695,11 @@ impl Message {
         validate_originators(&candidate)?;
         // A sender expects blind recipients to stay private when editing
         // headers, including when routing was supplied separately.
+        if candidate.get_raw(RESENT_BCC).is_some() {
+            return Err(EmailError::InvalidInput(
+                "adding a Resent-Bcc header after build would expose blind recipients".into(),
+            ));
+        }
         if self.drop_bcc && candidate.get_raw(&header::Bcc::name()).is_some() {
             return Err(EmailError::InvalidInput(
                 "adding a Bcc header after build requires MessageBuilder::keep_bcc".into(),
@@ -1069,6 +1082,49 @@ mod test {
             .to("bob@example.org".parse().unwrap())
             .body(String::from("hi"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn resent_bcc_stays_private_in_built_messages() {
+        fn resent_bcc() -> header::HeaderValue {
+            header::HeaderValue::new(
+                header::HeaderName::new_from_ascii_str("rEsEnT-bCc"),
+                String::from("hidden@example.org"),
+            )
+        }
+
+        let builder = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .to("bob@example.org".parse().unwrap());
+        let mut message = builder
+            .keep_bcc()
+            .raw_header(resent_bcc())
+            .body(String::from("hi"))
+            .unwrap();
+        assert_eq!(message.envelope().to().len(), 1);
+        assert!(
+            !String::from_utf8(message.formatted())
+                .unwrap()
+                .contains("hidden@example.org")
+        );
+        assert!(
+            message
+                .edit_headers(|h| h.insert_raw(resent_bcc()))
+                .is_err()
+        );
+
+        let mut part = MultiPart::mixed().singlepart(SinglePart::plain(String::from("hi")));
+        part.edit_headers(|h| h.insert_raw(resent_bcc())).unwrap();
+        let message = Message::builder()
+            .from("me@example.org".parse().unwrap())
+            .to("bob@example.org".parse().unwrap())
+            .multipart(part)
+            .unwrap();
+        assert!(
+            !String::from_utf8(message.formatted())
+                .unwrap()
+                .contains("hidden@example.org")
+        );
     }
 
     #[test]

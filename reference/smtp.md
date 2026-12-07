@@ -1134,6 +1134,10 @@ move into the message headers before originator validation, envelope
 derivation and Bcc removal. A field set in both places fails locally so an
 enterprise sender sees one unambiguous address list per role. Root Bcc
 follows the message's usual default removal and explicit `keep_bcc` policy.
+The builder always removes `Resent-Bcc` from the message and root MIME
+headers, and `Message::edit_headers` refuses to add it. A sender expects
+resent blind recipients to stay private even when they opt in to retaining
+ordinary `Bcc`. Header-derived routing uses the original address fields.
 Nested part headers stay on their parts.
 
 `Message::edit_headers` also keeps the originator rule the build step
