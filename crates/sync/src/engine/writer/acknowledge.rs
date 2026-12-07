@@ -864,8 +864,9 @@ pub(super) async fn persist_ack_request(
     // has already put the claim's DEBT into the live ledger; only the staged
     // candidate holds proof, and it is dropped here.
     //
-    // An acknowledgement proves only that the acknowledging consumer committed
-    // this publication. When another consumer was handed an earlier page of the
+    // An acknowledgement names a position, and the consumer certifies the
+    // shared store holds the prefix through it; it cannot prove what another
+    // receiver did with a page it was handed. When another consumer was handed an earlier page of the
     // walk and left without persisting it (the departure sweep records that
     // loss), or the page was evicted from the ledger untracked, the consumer
     // acknowledging now may be one that joined behind the lost page. Its row

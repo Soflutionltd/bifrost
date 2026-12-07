@@ -1150,6 +1150,22 @@ impl SyncEngine {
     }
 
     /// Acknowledge a publication after committing its items to the consumer store.
+    ///
+    /// Acknowledging a token certifies that the account's shared consumer
+    /// store durably reflects every data-bearing publication through and
+    /// including the one that supplied the token, applied in numbered-stream
+    /// order: additions, updates, removals, and the earlier pages that carried
+    /// no checkpoint. A walk's `Done` token certifies the walk's preceding
+    /// pages even when `Done` itself carries no rows. Committing several
+    /// publications and acknowledging only the last checkpoint is supported;
+    /// earlier pages need no acknowledgement of their own. The engine keeps no
+    /// record of which checkpoint-free pages a consumer committed, so it
+    /// cannot refuse an acknowledgement across a gap the consumer left: a
+    /// consumer missing any part of that prefix must not acknowledge past it.
+    /// Settlement is lane-specific: a token does not settle a sibling lane's
+    /// checkpoint. Observer events are for observation only and certify
+    /// nothing.
+    ///
     /// Persist the token with that transaction using `encode_ack_token` when
     /// acknowledgement may need to replay after a writer restart.
     /// A checkpoint token from a prior attachment of the current lineage writes

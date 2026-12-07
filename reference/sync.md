@@ -2191,6 +2191,25 @@ read and acknowledge the same feed, and a repeated acknowledgement uses the
 shared publication watermark. Each acknowledgement certifies the whole prefix
 in that durable state.
 
+That certificate is the consumer's, and the engine does not check it. An
+acknowledgement asserts that the shared consumer store durably reflects every
+data-bearing publication through and including the acknowledged one, applied in
+numbered-stream order, checkpoint-free inventory pages included; a walk's
+`Done` certifies the walk's earlier pages even when it carries no rows. The
+engine registers no checkpoint-free page, so it has no record from which to
+refuse a later acknowledgement until earlier pages are committed. Ruled
+2026-12-07: an acknowledgement covers the pages before it, and coarse
+acknowledgement (commit N publications, acknowledge the last checkpoint) stays
+supported. The alternative, refusing a later acknowledgement until every
+earlier page is acknowledged, would make every page acknowledgeable and remove
+coarse acknowledgement. What settled it: a user expects mail that synced to be
+there after a restart, and the store that holds it is the consumer's; a
+consumer that acknowledges past a gap in its own store is outside the contract,
+as one that acknowledges before committing is. The engine-side gaps it can see
+(a page that reached no numbered receiver, a departing receiver) are its own to
+handle; see the establishment window below and the delivery-gap chain break in
+the live drive. The `SyncEngine::ack` doc carries the same text for consumers.
+
 `account_changes_observer` uses the same receive API over a best-effort
 broadcast ring. Overflow yields an account-scoped `ChangeStreamLagged` warning
 with the skipped count, followed by retained events. Observer overflow leaves

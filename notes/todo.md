@@ -657,13 +657,6 @@ by the yardstick, then build.
   (reference/imap.md, Submission); supporting resend means routing from the
   newest resent block only. `Resent-Bcc` is already stripped from the wire
   copy. Found by the spar on the Bcc-stripping entry.
-- **Coalesced acks can make an incomplete baseline durable.** A consumer that
-  acknowledges a later change page without committing a walk's earlier pages
-  can leave the store holding a cursor past rows it never committed, so the
-  next attach adopts that baseline as complete. This affects every walk, not
-  only reattach. Needs a ruling on whether an ack covers the pages before it,
-  or whether the engine must refuse a later ack until the earlier pages are
-  committed.
 - **A parked, unclassified restart condemnation is forgotten at detach.**
   A classified restart now retires the change lane durably at ingress
   (`invalidate_scope` under a retirement op), so only a `Restart` parked
