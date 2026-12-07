@@ -185,7 +185,7 @@ async fn a_structured_reply_carries_its_threading_on_every_door() {
     let threaded = |patch: &mut DraftPatch| {
         patch.in_reply_to = Some(Some("<parent@example.org>".into()));
         patch.references = Some(vec![
-            "<root@example.org>".into(),
+            "root@example.org".into(),
             "<parent@example.org>".into(),
         ]);
     };
@@ -201,7 +201,7 @@ async fn a_structured_reply_carries_its_threading_on_every_door() {
     .unwrap();
     let mut request = bifrost_types::SendRequest::default();
     request.in_reply_to = Some("<parent@example.org>".into());
-    request.references = vec!["<root@example.org>".into(), "<parent@example.org>".into()];
+    request.references = vec!["root@example.org".into(), "<parent@example.org>".into()];
     send_message(account.clone(), request).await.unwrap();
 
     let expected = vec![

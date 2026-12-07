@@ -358,14 +358,11 @@ pub(super) const REFERENCES_PROPERTY_ID: &str = "String 0x1039";
 /// message expects the answer to join that conversation, and silently
 /// dropping the headers is the one wrong outcome.
 ///
-/// Values go out verbatim (References joined by one space, order kept). A
-/// blank In-Reply-To or one holding a control character (CR and LF included)
-/// is refused before any write, since Exchange would render it raw. A
-/// References entry is held to the rule every provider's References writer
-/// shares (`bifrost_types::message_id`): no whitespace, no control character,
-/// an id inside any brackets, since the joined value is split on whitespace
-/// by every reader. No message-id grammar is imposed beyond that. A clear emits nothing here; `draft_update` deletes
-/// the property after its PATCH, since an empty value would still be a value.
+/// In-Reply-To goes out verbatim after rejecting blank values and control
+/// characters. References uses the shared entry rule and writes each id in
+/// exactly one angle-bracket pair so a bare id survives header read-back.
+/// A clear emits nothing here; `draft_update` deletes the property after its
+/// PATCH.
 fn threading_properties(
     patch: &DraftPatch,
     operation: AccountOperation,
@@ -386,7 +383,11 @@ fn threading_properties(
                 fault,
             ));
         }
-        let value = references.join(" ");
+        let value = references
+            .iter()
+            .map(|entry| format!("<{}>", bifrost_types::message_id::reference_id(entry)))
+            .collect::<Vec<_>>()
+            .join(" ");
         properties.push(json!({ "id": REFERENCES_PROPERTY_ID, "value": value }));
     }
     Ok(properties)

@@ -2995,13 +2995,13 @@ Reply threading rides the same JSON doors: draft create, draft update and
 renders into those headers (`String 0x1042` PidTagInReplyToId, `String 0x1039`
 PidTagInternetReferences, per MS-OXCMAIL), because Graph refuses standard
 headers in `internetMessageHeaders` and `createReply` needs a parent Graph id
-the request does not carry. Values go out verbatim, References joined by one
-space; a blank In-Reply-To or one holding a control character is refused
-before any write, and a References entry is held to the entry rule every
-provider's References writer shares (`bifrost_types::message_id`: no
-whitespace, no control character, an id inside any brackets), refused as
-`InvalidArgument` field `references`, since `["a b"]` and `["a", "b"]` would
-otherwise join identically and read back as two ids. A send's create carries them in the same POST as its lookup token, so a
+the request does not carry. In-Reply-To goes out verbatim after rejecting blank
+values and control characters. Graph validates each References entry with
+`bifrost_types::message_id` before writing. An invalid entry returns
+`InvalidArgument` for the `references` field. Each accepted id is written in
+exactly one angle-bracket pair, joined by single spaces in caller order, so
+bare ids survive header read-back and replies retain their threading.
+A send's create carries both properties in the same POST as its lookup token, so a
 resumed draft is already threaded. A `draft_update` clear PATCHes first, then
 DELETEs the property; a 404 there is already clear only once a GET shows the
 draft still exists. A DELETE failing after the PATCH carries a partial-commit
@@ -3652,9 +3652,43 @@ the engine then records ALONE.
 - **Batch admission.** Each subrequest carries its owning client, resolved
   from the same object routing as its URL. The outer POST merges owners by
   final concurrency key and adds one weighted claim per merged group,
-  `min(subrequest_count, 4)`. Three primary plus two shared subrequests claim
-  3 and 2; six for one mailbox claim 4. Aliases are merged before capping,
-  so no batch invokes the limiter's exclusive oversized-claim path.
+  `min(subrequest_count, MAILBOX_CONCURRENCY)` (4). Three primary plus two
+  shared subrequests claim 3 and 2; six for one mailbox claim 4. Aliases are
+  merged before capping.
+- **Batch width.** Every front end that chunks a `$batch` takes its envelope
+  width from `account::batch::width`: the caller's ceiling (at most 20) for
+  `WorkClass::Interactive` work, and at most `BACKGROUND_WIDTH` (3) ids for
+  every other class. A full-width claim of 4 from non-Interactive work would
+  take net's exclusive oversized-claim path (it runs only on an idle limit and
+  holds all four units), so an Outlook user opening a message while backfill
+  runs would wait for the whole background exchange. Claiming 3 while issuing
+  more legs would overcommit the mailbox, since the server runs every leg
+  against the same four, so the envelope narrows rather than the claim.
+  Three ids are at most three per owner whatever the owner mix. The cost is
+  more POSTs for background work. Hydration narrows before its REST/EWS split,
+  so public-folder (EWS) groups in a background chunk narrow too.
+  `batch::submit` debug-asserts the per-owner bound for non-Interactive work.
+- **Mailbox holds.** A 429 with a `Retry-After` on one mailbox is that
+  mailbox's wait for every request to it, so Graph publishes it as a
+  bifrost-net shared hold keyed by the mailbox's throttle budget string,
+  whoever retries: the `execute_wire` error observer records it for an
+  Outlook request (including a 429 net then absorbs), and `batch::submit`
+  records each accepted per-item 429 on the mailbox that owned the leg,
+  correlated by the same first-answer rule as the outcome lanes and with
+  owners snapshotted before dispatch. A hintless 429 publishes nothing. Every
+  Outlook request and every single-mailbox batch gates on its mailbox's hold
+  with `absorb_short_holds`: a hold within `max_absorbed_wait` is slept, so a
+  user opening a message during a sibling's brief throttle sees a delay rather
+  than an error, and a longer one refuses with `LocalHold` before dispatch,
+  stamped with that mailbox's budget (operation-only engine pacing, see
+  `reference/net.md`). A hold recorded while a request already waits in
+  rate admission or token lookup refuses rather than sleeps. A batch mixing
+  mailboxes is not gated, since withholding it would fail healthy mailboxes'
+  legs with the held one's: it contributes holds without honouring them. A
+  batch's outer 429 has no mailbox attribution and publishes nothing.
+  Downloads (`download_stream`) neither honour nor publish holds, and the
+  observer runs after net's diagnostic body drain, so a sibling can dispatch
+  while a 429's body is still arriving.
 - **Ungated streams and Exchange surfaces.** Downloads add no Outlook claim:
   a streamed body holds its permit until drained or dropped, and Graph has
   no admission deadline, so gating risks an indefinite local stall where a
