@@ -714,6 +714,12 @@ pub(in crate::engine) async fn reattach_phased(
         // is the provider's fault, absent when the ask never answered.
         let mut degraded = false;
         let mut degraded_error: Option<AccountError> = None;
+        // What a committed attempt re-asks between reopens, and when: the
+        // owed coverage no earlier than the hold the RECREATE ask met (or a
+        // backoff when it met none), and a RETRY ask a hold withheld or
+        // refused at that hold's end. See `super::readmit`.
+        let mut owed_not_before: Option<tokio::time::Instant> = None;
+        let mut retry_held: Option<(Vec<CursorScope>, tokio::time::Instant)> = None;
         if next_has_push {
             let (recreate, retry) = push_asks(
                 &previous_subscriptions,
@@ -762,14 +768,50 @@ pub(in crate::engine) async fn reattach_phased(
                 }
                 asked.clone_from(&recreate);
                 match ask_replacement(ctx, &mut guard, &next, &recreate).await {
-                    AskOutcome::Answered(Ok(())) => {}
-                    AskOutcome::Answered(Err(error))
+                    AskOutcome::Answered(Ok(()), _) => {}
+                    AskOutcome::Answered(Err(error), Some(hold))
+                        if hold > tokio::time::Instant::now()
+                            && error.kind() != &bifrost_types::AccountErrorKind::AccountClosed =>
+                    {
+                        // A refusal that names a server wait (a throttled
+                        // registration, a budget, a `Retry-After`, a
+                        // synthesized throttle hold included) degrades on
+                        // EVERY attempt, like an ask a pending hold withheld
+                        // (`Held`, below): it is the same evidence learned one
+                        // call later, and says nothing about the replacement.
+                        // Aborting would hand the wait to repair pacing, whose
+                        // allowance a long push hold exhausts, pausing an
+                        // account whose mail could sync: an enterprise user
+                        // expects mail to keep arriving while live updates
+                        // wait. A push-only hold therefore never counts against
+                        // the account repair allowance. Not recorded into
+                        // pacing either (`record_holds` sets the repair-local
+                        // deadline a later teardown abort would inherit): the
+                        // ask task already wrote the hold into the throttle
+                        // bucket, where account-wide and shared-budget keys
+                        // still pace the work that spends them. The coverage
+                        // is re-asked once the hold ends (`super::readmit`).
+                        // `AccountClosed` still aborts: the replacement itself
+                        // is unusable.
+                        tracing::warn!(
+                            target: "bifrost.sync.reopen",
+                            account = ?&ctx.account_id,
+                            error = %error,
+                            "push request for previous coverage was refused with a server wait \
+                             during reopen; continuing without it, re-asked once the wait ends"
+                        );
+                        newly_owed.clone_from(&recreate);
+                        owed_not_before = Some(hold);
+                        degraded = true;
+                        degraded_error = Some(error);
+                    }
+                    AskOutcome::Answered(Err(error), _)
                         if on_recreate_fault == RecreateFault::Degrade
                             && error.kind() != &bifrost_types::AccountErrorKind::AccountClosed =>
                     {
-                        // Throttle evidence only, as for the RETRY ask below:
-                        // this attempt goes on to commit.
-                        pacing.record_holds(ctx, &error);
+                        // Nothing for repair pacing: the ask task wrote the
+                        // throttle evidence into the bucket, and this attempt
+                        // goes on to commit.
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
@@ -779,15 +821,22 @@ pub(in crate::engine) async fn reattach_phased(
                              and owed to the next reopen"
                         );
                         newly_owed.clone_from(&recreate);
+                        owed_not_before = Some(super::readmit::backoff_deadline());
                         degraded = true;
                         degraded_error = Some(error);
                     }
-                    AskOutcome::Answered(Err(error)) => {
+                    AskOutcome::Answered(Err(error), hold) => {
                         // An exhaustion on it names the push restore, not an
                         // establishment; a terminal fault (a closed
                         // replacement) is still reported as authored.
                         *phase = Some(AbortPhase::PushRecreate);
-                        pacing.observe(ctx, &error);
+                        // The returned error is observed, but its timing is
+                        // the deadline the ask task anchored and wrote into
+                        // the bucket, never the hint resolved again here: a
+                        // relative hint resolved late would charge an already
+                        // elapsed push wait to the repair allowance afresh.
+                        pacing.observed = true;
+                        pacing.local_deadline = pacing.local_deadline.max(hold);
                         unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing)
                             .await;
                         return Err(Error::Account(error));
@@ -834,9 +883,8 @@ pub(in crate::engine) async fn reattach_phased(
                         // spend the restart budget and repair allowance on a
                         // push-only budget. An enterprise user expects mail to
                         // keep arriving through a reconnect while live updates
-                        // wait. Expiry alone does not restore push: the scopes
-                        // are owed to the next reopen, or to a consumer
-                        // `subscribe_push` after the hold.
+                        // wait. The owed scopes are asked again once the hold
+                        // ends (`super::readmit`).
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
@@ -846,6 +894,12 @@ pub(in crate::engine) async fn reattach_phased(
                              polled and owed to the next reopen"
                         );
                         newly_owed.clone_from(&recreate);
+                        owed_not_before = Some(match stall {
+                            crate::PushAskStall::Held { wait } => {
+                                tokio::time::Instant::now() + wait
+                            }
+                            _ => super::readmit::backoff_deadline(),
+                        });
                         degraded = true;
                     }
                     AskOutcome::Stalled(stall) => {
@@ -875,6 +929,15 @@ pub(in crate::engine) async fn reattach_phased(
             // choice (prior coverage leads, and distinct throttle keys say
             // nothing about provider subscription capacity), not evidence
             // that RETRY was itself held.
+            // Skipped behind a degraded RECREATE, the RETRY scopes are
+            // re-admitted after the owed coverage, never dropped: an earlier
+            // generation's re-admission of them retires with this cutover.
+            if !retry.is_empty() && degraded {
+                retry_held = Some((
+                    retry.clone(),
+                    owed_not_before.unwrap_or_else(super::readmit::backoff_deadline),
+                ));
+            }
             if !retry.is_empty() && !degraded {
                 if ctx.shutdown.is_cancelled() {
                     unwind_replacement_subscriptions(ctx, next.as_ref(), &mut guard, pacing).await;
@@ -889,6 +952,18 @@ pub(in crate::engine) async fn reattach_phased(
                         return Err(Error::ShuttingDown);
                     }
                     AskOutcome::Stalled(stall) => {
+                        // A committed attempt re-asks: at a pending hold's
+                        // end, else after a backoff. A busy slot included: it
+                        // may be an earlier generation's re-admission ask,
+                        // whose task this cutover retires, so nothing else
+                        // would carry these scopes until the next reopen.
+                        let not_before = match stall {
+                            crate::PushAskStall::Held { wait } => {
+                                tokio::time::Instant::now() + wait
+                            }
+                            _ => super::readmit::backoff_deadline(),
+                        };
+                        retry_held = Some((retry.clone(), not_before));
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
@@ -898,11 +973,17 @@ pub(in crate::engine) async fn reattach_phased(
                              reopen"
                         );
                     }
-                    AskOutcome::Answered(Ok(())) => {}
-                    AskOutcome::Answered(Err(error)) => {
-                        // Throttle evidence only: `observe` would mark the
-                        // attempt's own returned error as already recorded.
-                        pacing.record_holds(ctx, &error);
+                    AskOutcome::Answered(Ok(()), _) => {}
+                    AskOutcome::Answered(Err(error), hold) => {
+                        // Not recorded into repair pacing: the ask task wrote
+                        // its holds into the throttle bucket, and a push-only
+                        // hold must not become the repair-local deadline a
+                        // later abort of this attempt would wait. A refusal
+                        // naming a server wait is re-asked once it ends.
+                        if let Some(hold) = hold.filter(|hold| *hold > tokio::time::Instant::now())
+                        {
+                            retry_held = Some((retry.clone(), hold));
+                        }
                         tracing::warn!(
                             target: "bifrost.sync.reopen",
                             account = ?&ctx.account_id,
@@ -1488,6 +1569,19 @@ pub(in crate::engine) async fn reattach_phased(
             {
                 Ok(()) => {
                     drop(guard.disarm());
+                    // Armed here, as the registry accepts the debt and before
+                    // any await of the cutover tail, so a public reattach
+                    // future dropped after the commit cannot strand it.
+                    let mut batches = Vec::new();
+                    if !newly_owed.is_empty()
+                        && let Some(not_before) = owed_not_before
+                    {
+                        batches.push(super::readmit::Batch::owed(not_before));
+                    }
+                    if let Some((scopes, not_before)) = retry_held.take() {
+                        batches.push(super::readmit::Batch::retry(scopes, not_before));
+                    }
+                    super::readmit::arm(ctx.slot, installed_generation, batches);
                     0
                 }
                 Err(refused) => {
@@ -1804,7 +1898,9 @@ fn push_asks(
 /// How a reattach's bounded wait on one replacement push ask ended.
 enum AskOutcome {
     /// The ask answered in time; a handle it returned is already the guard's.
-    Answered(Result<(), AccountError>),
+    /// The deadline is the latest hold a refusal recorded, anchored when the
+    /// ask task observed it.
+    Answered(Result<(), AccountError>, Option<tokio::time::Instant>),
     /// No answer to use: the ask did not answer within the close budget (or
     /// the wait ended on detach) and stays with the guard, its provider call
     /// panicked, or it never started behind an earlier ask.
@@ -1861,16 +1957,20 @@ async fn ask_replacement(
     match waited {
         super::ask::Waited::Answered(answer) => {
             drop(guard.asks.pop());
+            let hold = answer.hold();
             let result = answer.take();
-            AskOutcome::Answered(result.map(|result| {
-                if let Some(handle) = result.handle().cloned() {
-                    guard.adopt(RegisteredSubscription {
-                        handle,
-                        scopes: accepted_push_scopes(&result),
-                        state: crate::push::subscription::SubscriptionState::Live,
-                    });
-                }
-            }))
+            AskOutcome::Answered(
+                result.map(|result| {
+                    if let Some(handle) = result.handle().cloned() {
+                        guard.adopt(RegisteredSubscription {
+                            handle,
+                            scopes: accepted_push_scopes(&result),
+                            state: crate::push::subscription::SubscriptionState::Live,
+                        });
+                    }
+                }),
+                hold,
+            )
         }
         super::ask::Waited::Unanswered => AskOutcome::Stalled(crate::PushAskStall::TimedOut),
         super::ask::Waited::Lost => {
@@ -1886,8 +1986,10 @@ async fn ask_replacement(
 /// teardown failure included - the account is paused with
 /// `PauseReason::RetryBudgetExhausted`. The final attempt runs under
 /// `RecreateFault::Degrade`, so a push fault on its recreate ask does not by
-/// itself fail it: it commits with push polled. A pacing wait that exhausts
-/// its allowance, or any other abort, can still pause. Its final error preserves terminal
+/// itself fail it: it commits with push polled. A push refusal naming a server
+/// wait degrades on every attempt and never reaches pacing; a pacing wait that
+/// exhausts its allowance on other holds, or any other abort, can still pause.
+/// Its final error preserves terminal
 /// and existing operator-attention classifications; retry, reconcile, and
 /// other engine-action classifications become operator attention because no
 /// automatic action remains.

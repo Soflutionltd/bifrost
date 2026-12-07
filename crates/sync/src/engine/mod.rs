@@ -60,7 +60,7 @@ use crate::cursor::PendingCoverage;
 #[cfg(test)]
 use crate::cursor::store::CheckpointTransition;
 use crate::cursor::store::DynCheckpointStore;
-use crate::delivery::{ChangeDelivery, EventScope, MultiplexerEvent};
+use crate::delivery::{ChangeDelivery, EventScope};
 use crate::error::Error;
 use crate::multiplexer::{Multiplexer, MultiplexerHandle};
 use crate::push::{InvalidationSinkInner, RegisteredSubscription, SubscriptionRegistry};
@@ -418,6 +418,9 @@ struct DetachingAccount {
     timeout: Duration,
     /// Delete the server-side push subscriptions before closing.
     teardown_push: bool,
+    /// The push ingress whose sink route `detach` retired before removing
+    /// the slot; closed by `begin` once the reconciler is told to stop.
+    retired_ingress: Option<Arc<crate::push::PushIngress>>,
 }
 
 impl DetachingAccount {
@@ -449,6 +452,11 @@ impl DetachingAccount {
         // workers park on the shutdown token rather than the boundary
         // watch, so waiting first would always run to detach_timeout.
         slot.shutdown.cancel();
+        // The ingress the retired sink route fed: closed only now, so its
+        // wake reaches a reconciler that already sees the stop.
+        if let Some(ingress) = &self.retired_ingress {
+            ingress.close();
+        }
         // And pulse the capacity wake, so a producer parked on the backfill
         // bound leaves through its shutdown arm at once. The cancel alone is
         // enough - the wait selects on the token - but a cold start parked at the
@@ -1715,12 +1723,21 @@ impl SyncEngine {
             if guard.contains(account_id) || !self.accounts.contains_key(account_id) {
                 return Err(Error::AccountNotAttached(account_id.clone()));
             }
+            // Consumer push admission ends BEFORE the slot leaves the map:
+            // an account no longer listed as attached must not answer a push
+            // `Accepted` for an invalidation its stopping reconciler never
+            // acts on, or queue a directive its listener never reads. The
+            // reservation held here means the route is this attachment's,
+            // never a successor's. Its ingress is closed by `begin`, after
+            // the reconciler has been told to stop.
+            let retired_ingress = self.sink.retire_route(account_id);
             let Some((_, slot)) = self.accounts.remove(account_id) else {
                 return Err(Error::AccountNotAttached(account_id.clone()));
             };
             guard.insert(account_id.clone());
-            slot
+            (slot, retired_ingress)
         };
+        let (slot, retired_ingress) = slot;
         // No await between claiming the reservation and spawning its owner:
         // even a caller dropped before the task's first poll cannot strand it.
         let timeout = self.config.detach_timeout;
@@ -1742,6 +1759,7 @@ impl SyncEngine {
             slot,
             timeout,
             teardown_push: departure.tears_down_push(),
+            retired_ingress,
         };
         teardown.begin();
         let lifecycle = Arc::clone(&self.lifecycle_inflight);
@@ -2005,9 +2023,7 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
         // Subscribing and numbering share the publication cut. A new queue
         // starts empty, so its number identifies the first send it can receive.
-        let receiver = slot
-            .delivery
-            .subscribe(Some(slot.control.clone()), Arc::clone(&slot.coverage));
+        let receiver = slot.delivery.subscribe(slot.control.clone());
         // Wake any deferred-inventory workers parked on the Notify so
         // they observe the new subscriber without hot-polling.
         slot.subscriber_notify.notify_waiters();
@@ -2298,7 +2314,11 @@ impl SyncEngine {
             // answer the caller needs is that the account is gone. The late
             // subscription is deleted all the same, and a teardown departure
             // counts it while it is unsettled.
-            reattach::ask::Waited::Unanswered if slot.shutdown.is_cancelled() => {
+            // An ask that ended unanswered because detach sealed the registry
+            // before it reached the provider is the same news.
+            reattach::ask::Waited::Unanswered | reattach::ask::Waited::Lost
+                if slot.shutdown.is_cancelled() =>
+            {
                 call_span.record("wait_outcome", "detached");
                 return Err(Error::AccountNotAttached(account_id.clone()));
             }

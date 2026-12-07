@@ -150,6 +150,51 @@ fn retry_delay_uses_fallback_without_hint() {
     );
 }
 
+/// A zero or elapsed hint waits the caller's floor, never less, and a longer
+/// hint still wins. Ablation: return `hint.min_delay(now)` verbatim in
+/// `floored` and the zero and elapsed cases read `Duration::ZERO`.
+#[test]
+fn a_zero_or_elapsed_hint_never_shortens_the_floor() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let floor = Duration::from_secs(1);
+    let retry = |hint| {
+        RetryAdvice::new(
+            RetryDisposition::SameRequest,
+            Some(hint),
+            RetryReason::Transport,
+            None,
+        )
+    };
+    for hint in [
+        RetryHint::After(Duration::ZERO),
+        RetryHint::After(Duration::from_millis(200)),
+        RetryHint::At(SystemTime::UNIX_EPOCH + Duration::from_secs(50)),
+    ] {
+        assert_eq!(retry_delay(&retry(hint), now, floor), floor, "{hint:?}");
+    }
+    assert_eq!(
+        retry_delay(&retry(RetryHint::After(Duration::from_secs(9))), now, floor),
+        Duration::from_secs(9)
+    );
+    let RecoveryClass::Reconcile(advice) = build_reconcile().recovery().clone() else {
+        panic!("reconcile");
+    };
+    let mut advice = advice;
+    advice.retry_hint = Some(RetryHint::After(Duration::ZERO));
+    assert_eq!(reconcile_delay(&advice, now, floor), floor);
+}
+
+/// A failed drive paces its scope for at least the hintless floor, hint or
+/// not, so the other producer cannot re-drive it hot. Ablation: return `None`
+/// for a hintless failure (the old rule) and the first assertion fails.
+#[tokio::test(start_paused = true)]
+async fn a_failed_drive_paces_its_scope_for_at_least_the_floor() {
+    let start = tokio::time::Instant::now();
+    let deadline = scope_retry_deadline(&build_retry()).expect("a retryable failure paces");
+    assert_eq!(deadline, start + HINTLESS_RETRY_WAIT);
+    assert!(scope_retry_deadline(&build_terminal()).is_none());
+}
+
 #[test]
 fn engine_directive_target_scope_reaches_sync_with_account_scope() {
     let scope = CursorScope::Account;

@@ -105,15 +105,24 @@ pub(crate) fn observe_failure_throttles(
 
 /// Resolve the effective sleep an engine path should observe before
 /// retrying. `now` is the caller's notion of the current wall clock;
-/// `fallback` is the duration used when the advice carries no hint.
+/// `fallback` is the caller's local floor.
+///
+/// A server hint can lengthen the floor, never shorten it: a zero or elapsed
+/// hint (`Retry-After: 0`, or a deadline that passed while the response was
+/// handled) waits the floor like no hint at all. Net does not sleep after its
+/// terminal attempt, so honouring such a hint verbatim retried hot; an
+/// enterprise user expects a failing folder or push lane paced, not hammered,
+/// while a real server wait still wins whenever it is longer.
 #[must_use]
 pub(crate) fn retry_delay(advice: &RetryAdvice, now: SystemTime, fallback: Duration) -> Duration {
-    advice
-        .retry_hint
-        .map_or(fallback, |hint| hint.min_delay(now))
+    floored(advice.retry_hint, now, fallback)
 }
 
-/// The reconcile counterpart of [`retry_delay`]. A throttle that lands
+fn floored(hint: Option<bifrost_types::RetryHint>, now: SystemTime, floor: Duration) -> Duration {
+    hint.map_or(floor, |hint| hint.min_delay(now).max(floor))
+}
+
+/// The reconcile counterpart of [`retry_delay`], floored the same way. A throttle that lands
 /// mid-flight on a non-idempotent operation classifies as
 /// `Reconcile(ThrottledMidFlight)` rather than `Retry`, and it carries
 /// the provider's retry hint; honoring it keeps the read-back probe
@@ -124,13 +133,12 @@ pub(crate) fn reconcile_delay(
     now: SystemTime,
     fallback: Duration,
 ) -> Duration {
-    advice
-        .retry_hint
-        .map_or(fallback, |hint| hint.min_delay(now))
+    floored(advice.retry_hint, now, fallback)
 }
 
-/// The moment a failed scope drive may next reach the wire, when the
-/// failure's advice carries a server hint that has not yet elapsed.
+/// The moment a failed scope drive may next reach the wire: the later of the
+/// server hint's deadline and [`HINTLESS_RETRY_WAIT`] from now, for a
+/// retryable or reconcilable failure.
 ///
 /// This is the scope's own pacing, recorded on the cursor registry by the
 /// drive that observed it (see `CursorRegistry::pace_scope_for_drive`).
@@ -138,18 +146,26 @@ pub(crate) fn reconcile_delay(
 /// an `Unavailable` or plain server error carries no throttle scope, so the
 /// shared throttle bucket records nothing for it. Without this, a fresh
 /// push hint or the other producer could drive the scope again a second
-/// later, before the server asked. A hintless failure paces nothing here;
-/// the lane's own fallback wait still applies.
+/// later, before the server asked.
+///
+/// The floor applies with no hint, or a zero or elapsed one, too: the poll
+/// loop's own fallback sleep runs after it released the scope lease, so the
+/// push reconciler could otherwise take the lease and re-drive the failing
+/// scope on the next invalidation, hot, for as long as pushes arrived. It is
+/// scope-local, never a shared provider throttle, so healthy siblings keep
+/// driving.
 #[must_use]
 pub(crate) fn scope_retry_deadline(error: &AccountError) -> Option<tokio::time::Instant> {
     let hint = match error.recovery() {
         RecoveryClass::Retry(advice) => advice.retry_hint,
         RecoveryClass::Reconcile(advice) => advice.retry_hint,
-        _ => None,
-    }?;
+        _ => return None,
+    };
     let now = tokio::time::Instant::now();
-    let deadline = hint.deadline(SystemTime::now(), now);
-    (deadline > now).then_some(deadline)
+    let floor = now + HINTLESS_RETRY_WAIT;
+    Some(hint.map_or(floor, |hint| {
+        hint.deadline(SystemTime::now(), now).max(floor)
+    }))
 }
 
 #[cfg(test)]

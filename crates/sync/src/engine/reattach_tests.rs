@@ -1789,6 +1789,7 @@ async fn detach_records_teardown_holds_then_fences_the_retained_slot() {
         ack_writer: None,
         timeout: fixture.engine.config.detach_timeout,
         teardown_push: false,
+        retired_ingress: None,
     };
     teardown.begin();
     assert!(fixture.slot.shutdown.is_cancelled());
@@ -4462,6 +4463,89 @@ async fn a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold
     assert_eq!(
         fixture.slot.subscriptions.debt(),
         crate::push::subscription::PushDebt::default()
+    );
+
+    // Once the hold ends the owed coverage is asked again, with no reopen.
+    // Ablation: not arming `readmit` at the commit leaves it owed and unsent.
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(
+        replacement.push_log.subscribed().is_empty(),
+        "not before the hold"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    settle(|| fixture.slot.subscriptions.owed().is_empty()).await;
+    assert_eq!(replacement.push_log.subscribed().len(), 1);
+    assert!(
+        fixture
+            .slot
+            .subscriptions
+            .snapshot()
+            .iter()
+            .any(|row| row.scopes == vec![SCOPE]),
+        "the re-admitted handle is registered"
+    );
+}
+
+/// A RECREATE ask refused with a server wait longer than the whole repair
+/// allowance degrades even on a public reattach's only attempt, instead of
+/// failing the reopen into repair pacing, and the coverage is asked again
+/// when the wait ends.
+///
+/// Ablations: dropping the hold arm in `reattach_phased` fails the reattach
+/// with the provider's error; not arming `readmit` leaves the scope owed.
+#[tokio::test(start_paused = true)]
+async fn a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_after_it() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut replacement = push_capable("replacement");
+    replacement.lanes.push.push_subscribe = Some(Arc::new(
+        move |scopes: &[CursorScope]| -> AccountFuture<_> {
+            let call = counted.fetch_add(1, Ordering::SeqCst);
+            let scopes = scopes.to_vec();
+            Box::pin(async move {
+                if call == 0 {
+                    Err(throttle(600))
+                } else {
+                    Ok(bifrost_types::PushSubscription::all_succeeded(
+                        bifrost_types::SubscriptionHandle("readmitted".into()),
+                        &scopes,
+                    )
+                    .expect("covers every scope"))
+                }
+            })
+        },
+    ));
+    let fixture = Fixture::new(Arc::new(common::StubFactory::queue(vec![
+        Arc::new(push_capable("old")),
+        Arc::new(replacement),
+    ])))
+    .await;
+    assert!(fixture.slot.subscriptions.record(
+        &[SCOPE],
+        Some(bifrost_types::SubscriptionHandle("old".into())),
+        vec![SCOPE]
+    ));
+
+    fixture
+        .engine
+        .reattach(&fixture.id)
+        .await
+        .expect("a push-only hold does not fail the reopen");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.slot.subscriptions.owed(), vec![SCOPE]);
+
+    tokio::time::sleep(Duration::from_secs(590)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "not before the hold ends");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    settle(|| fixture.slot.subscriptions.owed().is_empty()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        fixture
+            .slot
+            .subscriptions
+            .snapshot()
+            .iter()
+            .any(|row| row.handle.0 == "readmitted")
     );
 }
 

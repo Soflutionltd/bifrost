@@ -216,9 +216,15 @@ impl PushAsk {
         let ask_span = span.clone();
         tokio::spawn(
             TraceContext::scope_optional(trace, async move {
-                // Relinquished before the provider was entered: nothing was sent
-                // anywhere, so nothing is owed. Releases the unit and the slot.
-                if tx.is_closed() {
+                // Relinquished before the provider was entered, or the registry
+                // sealed by a detach since the caller checked it: nothing was
+                // sent anywhere, so nothing is owed. Releases the unit and the
+                // slot. Checked here, at the last moment before the provider
+                // call, because detach seals without the reopen lock its
+                // caller holds; a subscription created after the account
+                // departed would be only cleanup racing its close. The caller
+                // sees the ask end with no answer.
+                if tx.is_closed() || ctx.registry.is_sealed() {
                     ask_span.record("outcome", "withdrawn");
                     return;
                 }
@@ -354,6 +360,19 @@ pub(in crate::engine) struct Answer {
 }
 
 impl Answer {
+    /// The latest hold the provider's refusal recorded, anchored once when
+    /// the ask task observed it, operation-local holds included. Read this
+    /// rather than resolving the error's hints again: a relative hint
+    /// resolved late would turn an expired hold into a fresh one.
+    pub(in crate::engine) fn hold(&self) -> Option<tokio::time::Instant> {
+        self.hold
+    }
+
+    /// Whether the provider refused the ask (an `Err` result).
+    pub(in crate::engine) fn is_refusal(&self) -> bool {
+        matches!(self.result, Some(Err(_)))
+    }
+
     /// Take the result. A handle in it now carries one unit of the registry's
     /// pending push debt that the caller owns and must settle: adopt it into
     /// a reattach guard, or settle it once the registry recorded the handle.

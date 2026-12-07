@@ -348,6 +348,57 @@ impl SubscriptionRegistry {
         true
     }
 
+    /// Record an engine re-admission ask that answered: register `handle`,
+    /// when the provider issued one, with its `accepted` scopes, and settle
+    /// exactly the owed scopes `settled` names, accepted or refused, as a
+    /// reopen's answered recreate ask does in [`replace`](Self::replace): a
+    /// refused one returns to ordinary intent for the next reopen's best-effort
+    /// ask. Writes no intent: the engine re-asks only what the consumer
+    /// already wants. Refuses, writing nothing, once detach sealed the
+    /// registry.
+    #[must_use]
+    pub(crate) fn record_readmitted(
+        &self,
+        handle: Option<SubscriptionHandle>,
+        accepted: Vec<CursorScope>,
+        settled: &[CursorScope],
+    ) -> bool {
+        let mut inner = self.lock();
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        inner
+            .owed
+            .retain(|scope| !settled.contains(scope) && !accepted.contains(scope));
+        if let Some(handle) = handle {
+            inner.rows.push(RegisteredSubscription {
+                handle,
+                scopes: accepted,
+                state: SubscriptionState::Live,
+            });
+        }
+        true
+    }
+
+    /// Intent scopes with no live provider coverage: no `desired` row that
+    /// still holds a handle names them. A row torn down by an aborted reopen
+    /// (`TornDownAwaitingRecreate`) is desire, not coverage.
+    #[must_use]
+    pub(crate) fn uncovered_intent(&self) -> Vec<CursorScope> {
+        let inner = self.lock();
+        inner
+            .intent
+            .iter()
+            .filter(|scope| {
+                !inner
+                    .rows
+                    .iter()
+                    .any(|row| row.desired() && !row.torn_down() && row.scopes.contains(scope))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The consumer's push intent, in first-request order.
     #[must_use]
     pub(crate) fn intent(&self) -> Vec<CursorScope> {
@@ -454,6 +505,11 @@ impl SubscriptionRegistry {
         )
         .await;
         self.debt()
+    }
+
+    /// Whether detach has sealed this registry.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.shutdown.is_cancelled()
     }
 
     /// Resolves once detach has sealed this registry.

@@ -83,7 +83,13 @@ detach takes and drops `SlotRegistrations` before releasing the lifecycle
 reservation. Old slot Arcs can outlive detach without later unregistering a
 fresh attachment's sink, budget, backfill projection, throttles or meter.
 This preserves the user's expectation that detaching one attachment cannot
-silently disable the account they attach next.
+silently disable the account they attach next. The sink's route alone is
+retired earlier, under the lifecycle reservation and before the slot leaves the
+account map (`InvalidationSinkInner::retire_route`): a consumer push to an
+account whose detach has begun answers `NotAttached`, never `Accepted` for an
+invalidation its stopping reconciler would not act on. Its ingress is closed in
+`DetachingAccount::begin`, after the stop and shutdown signals. Pinned by
+`a_detach_in_progress_admits_no_push`.
 
 The slot's throttle handle shares engine deadlines but carries this attachment's
 separate retirement token as its recording fence. Worker shutdown at the start
@@ -599,7 +605,9 @@ consumer did not receive, so a discarded item is re-read by the next drive.
 successful establishment (`link_discovered_memberships`) does not select on
 cancellation while reading `discover_memberships`, so a wedged provider stream
 there keeps the worker alive until teardown aborts it at the deadline. The
-detach teardown tests use exactly that as their straggler. The push reconciler shares the registry's scope lifetime and drive tokens.
+detach teardown tests use exactly that as their straggler.
+
+The push reconciler shares the registry's scope lifetime and drive tokens.
 Deletion or cursor replacement releases its lease even when the provider is
 stalled.
 
@@ -3005,10 +3013,16 @@ requests while delivery is full.
 multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
 and `with_capacities` build the channel inside the gate, so no raw sender
 exists outside it; a caller that needs the ring kept open holds an `observe`
-receiver. The older `new` and `with_numbered_capacity` still take the sender
-from the caller, so through them this holds only because the caller keeps no
-clone to send on: attach keeps only the channel's sentinel receiver. They
-remain until their last callers move to the owning constructors. Status
+receiver. They are the only public constructors (a raw-sender `new` survives
+as a crate-private, test-only door for the push unit tests not yet migrated),
+and attach passes `changes_capacity` to both capacities and keeps its sentinel
+from `observe`. A numbered receiver comes from `subscribe(control)`, which takes
+its coverage ledger from the control's own publication ledger, so a departure
+always wakes the control whose ledger it sweeps; there is no control-less
+numbered subscription, whose departure could leave a `pause` or
+`checkpoint_now` waiter asleep. The receiver holds the control weak, so an
+idle receiver kept after every other owner is gone does not hold the
+control's watches open. Status
 publishers use `publish_warning`, `publish_terminated` or `publish_unacked`; the last refuses data events, including checkpoint-free pages. Observers subscribe through `observe`.
 
 `PagePublisher` supplies each inventory walk with required delivery, control,
@@ -3054,8 +3068,14 @@ registration; abandoning on an observer's lag voided every in-flight walk on
 the account because a UI reader was slow. Its reads free no capacity
 (`note_receipt` is keyed on the numbering, pinned by
 `an_unnumbered_receivers_read_frees_no_capacity`), and it may be held unpolled
-for ever at no cost. Acknowledging from an observer is a contract violation:
-the engine judged the page delivered to nobody. The two are separate methods
+for ever at no cost. An observer cannot acknowledge: every copy written to the
+ring has its `AckToken` stripped (`SubscriberState::broadcast`, the one ring
+write), keeping its checkpoint as inert progress. A token there would let an
+observer that lost an announcement lead to overflow resolve a retired,
+unreached publication through the writer's receipt fallback and persist the
+checkpoint (ruling 2026-12-07; only numbered delivery hands out receipts).
+Pinned by `only_the_numbered_copy_of_a_fenced_send_carries_a_token` and
+`an_unreachable_page_is_retired_and_records_the_walk_loss`. The two are separate methods
 rather than a flag on one, because the roles differ and a flag would let a call
 site flip one into the other. Pinned by
 `an_observer_counts_for_neither_the_gate_nor_the_delivery` and
@@ -3993,13 +4013,56 @@ registry settles owed coverage at each committed cutover: an owed scope that
 reopen did not ask (not discovered, or no push) carries in order, an asked one
 is settled by any `Ok` answer and returns to ordinary intent, and a scope an
 installed `desired` row accepted, or a later `subscribe_push` accepted, is
-never owed; `take` clears it with intent. A pacing wait that exhausts its
-allowance, or any other abort on that attempt, can still pause. The public
-`SyncEngine::reattach` is one attempt and aborts on a push fault. Pinned by
-`a_persistent_recreate_fault_degrades_the_final_restart_attempt`. It then asks, best
-effort, for the rest of the intent: an `Err` there is recorded as throttle
-evidence and logged, never fails the reopen, and the scopes stay polled and
-are asked again on the next reopen. Graph returns a handle-less `Ok` when
+never owed; `take` clears it with intent. Any other abort on that attempt can
+still pause. The public `SyncEngine::reattach` is one attempt and aborts on a
+hintless push fault. Pinned by
+`a_persistent_recreate_fault_degrades_the_final_restart_attempt`.
+
+A RECREATE refusal that names a pending server wait (the deadline the ask task
+anchored when it observed the refusal, operation-local and synthesized throttle
+holds included) degrades on EVERY attempt, the public reattach included, unless
+it is `AccountClosed`. It is the evidence a `Held` admission refusal (below)
+carries, learned one call later. Aborting handed the wait to repair pacing,
+whose allowance a long push hold exhausted, pausing `RetryBudgetExhausted` an
+account whose mail could sync. Ruling: a push-only hold never counts against
+the account repair allowance. No push refusal is re-recorded into repair
+pacing: an aborting RECREATE fault paces the next attempt by the deadline the
+ask task anchored, never by its hint resolved again, and the ask task already
+wrote its holds into the throttle bucket, where
+account-wide and shared-budget keys still pace the work that spends them. An
+old-side teardown DELETE refusal still feeds pacing. Pinned by
+`a_recreate_refused_with_a_long_hold_commits_degraded_and_is_re_asked_after_it`.
+
+The reopen then asks, best effort, for the rest of the intent: an `Err` there
+is logged, never fails the reopen, and the scopes stay polled and are asked
+again on the next reopen, or once its hold ends when it named one.
+
+Push re-admission (`engine/reattach/readmit.rs`). A reopen that commits with
+coverage owed, or with its RETRY ask stalled (withheld, busy, unanswered),
+refused with a hold, or skipped behind a degraded RECREATE, arms one task bound to the generation it installed, as
+the registry accepts the install. A busy RETRY is included because the ask
+holding the slot may be an earlier generation's re-admission, whose task this
+cutover retires. It asks again no earlier than the hold (a 30 s backoff when
+none was named), through the same admission as every engine ask. An ask it
+stopped waiting for is waited out, off the lock, before the next round, so a
+late refusal's operation-local hold is honoured too. Every engine ask checks
+the registry seal at the last moment before the provider call, since detach
+seals without the reopen lock its caller holds. Each round runs under the reopen lock with a sync activity
+held, rechecks detach and the installed generation there, and re-reads its
+scopes under the lock: the owed coverage, or the held RETRY scopes still in
+intent and uncovered, limited to scopes with a cursor that is not parked. Owed
+coverage goes first and alone. An answer registers its handle and settles the
+owed scopes asked, accepted or refused, as a reopen's answered RECREATE does;
+it writes no intent. `Held` waits the remainder; a busy slot, an unanswered ask
+or a retryable fault backs off (30 s doubling to 30 min, never earlier than a
+hold the answer named; an operation-local hold on a reopen ask's late answer,
+which nobody waited on, does not reach it); a
+terminal fault leaves that batch's scopes to the next reopen and moves to the
+next batch; a directive, a newer generation or detach ends the task. An enterprise
+user whose live updates paused behind a server's "not now" expects them back
+once the wait is over, without a reconnect. Not re-admitted between reopens: a
+scope cursorless when the task runs, a scope refused with no hold, and a scope
+that returns to discovery during a steady attachment. Graph returns a handle-less `Ok` when
 standing per-scope refusals leave nothing subscribed. A whole-request fault
 can return `Err`. Scopes that previously had no push must not cost the
 account its reopen.
@@ -4088,9 +4151,8 @@ What a stalled ask does to its caller:
   for the server's wait; aborting so repair pacing waits it would stop mail
   recovery and spend the restart budget and repair allowance on a push-only
   budget. An enterprise user expects mail to keep arriving through a
-  reconnect while live updates wait. Expiry alone does not restore push: the
-  scopes stay owed to the next reopen, or to a consumer `subscribe_push` once
-  the hold is over. Pinned by
+  reconnect while live updates wait. Push re-admission asks for the owed
+  scopes once the hold is over (above). Pinned by
   `a_reopen_does_not_send_its_recreate_ask_into_a_registration_budget_hold`.
 - The RETRY ask is skipped and the reopen goes on, as for a fault, and so is
   a RETRY ask withheld by a hold on its own declared keys. RETRY is skipped
@@ -6439,8 +6501,9 @@ Before the cursor pre-read, attach loads the ledger. A row the store read but
 cannot decode (`Error::LedgerUnreadable`: `TooOld`, `TooNew` or `Corrupt`) is
 discarded: attach clears every checkpoint row of the account with a ledger
 containing only the account rebaseline demand. Sync starts from empty
-checkpoints. Refusing it failed every attach of the account forever. Open debt, operator waivers and blocks,
-discharge audits and retry budgets are lost (logged at error level). A prior
+checkpoints. Refusing it failed every attach of the account forever. Open debt,
+operator waivers and blocks, discharge audits and retry budgets are lost
+(logged at error level). A prior
 attachment's change receipt acknowledged afterwards (through `attach_resuming`,
 which adopts nothing from the cleared rows, or `SyncEngine::ack`) on a
 lineage-free scope still imports its debt as `Automatic` and unresolved: the
@@ -7873,7 +7936,8 @@ scope-local `Held`: the poll loop sleeps it out, the push reconciler defers the
 scope and its timer and readiness scan include it, so a fresh push hint a second
 later re-defers rather than driving before the server asked. Scope deletion
 drops the pace; a topology replacement that retains the scope keeps it. A
-hintless failure paces nothing here, and each lane's own fallback wait applies.
+retryable or reconcilable failure with no hint, or a zero or elapsed one, paces
+the scope for `HINTLESS_RETRY_WAIT`, so neither producer re-drives it hot.
 
 Keys reach the work they hold two ways. A key LIFTED from a
 `ThrottleScope` (see below) is the account's own `Account` key or one of its
@@ -8020,8 +8084,14 @@ run_object_readback path, plus a returned stream-level termination) funnel throu
 `recovery::observe_failure_throttles` (observation only), which record every
 primary, sibling and cleanup leg via `ThrottleBucket::observe`, and the local sleep those arms
 observe comes from `recovery::retry_delay` /
-`recovery::reconcile_delay`, which honor the carried `RetryHint` and
-otherwise fall back to one second. An error that stamps throttle budgets
+`recovery::reconcile_delay`, which wait the carried `RetryHint` when it is
+longer than the caller's floor (one second here) and the floor otherwise: a
+zero or elapsed hint never shortens it, since net does not sleep after its
+terminal attempt and an enterprise user expects a failing folder paced, not
+hammered. A failed drive also paces its own scope for at least that floor
+(`recovery::scope_retry_deadline`, recorded under the drive lease), so the
+other producer cannot re-drive it hot on the next push while the poll loop
+sleeps; the pace is scope-local, never a shared throttle. An error that stamps throttle budgets
 (`AccountError::throttle_budgets`) is recorded on exactly those
 `ThrottleKey::Budget` keys and nothing is lifted from its `ThrottleScope`:
 recording the account key as well would pause every sibling mailbox the
@@ -8454,7 +8524,7 @@ no in-engine caller - teardown pulses the slot's
 `PendingCoverage::wake_capacity` directly, having the coverage and no gate - and
 is kept as published surface rather than removed, the same standing as
 `SyncControl::record_checkpoint`. `ChangeDelivery` is public from `delivery`
-(`with_ring_capacity`, `with_capacities`, `new`, `with_numbered_capacity`, `reserve`, `observe`, `publish_backfill`,
+(`with_ring_capacity`, `with_capacities`, `reserve`, `observe`, `publish_backfill`,
 `subscribe`, `min_live`).
 `PendingCoverage` is the sole name for the publication ledger; the `Publications`
 alias is removed. Its guarded state separates `Claims` (pending claims,
@@ -9070,7 +9140,7 @@ exclusive retry, terminal or restart action. Reconciler account holds use
 `GenerationHold` with named generation and deadline fields.
 
 Push lane retry and reconcile delays explicitly use `recovery::HINTLESS_RETRY_WAIT`
-when advice carries no hint. The lane takes the maximum of this delay and its
+as their floor, with no hint or with a zero or elapsed one. The lane takes the maximum of this delay and its
 consecutive-failure reconnect backoff, rather than sleeping twice. Users expect
 a disconnected transport to retry with pacing even without a provider hint.
 

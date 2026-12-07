@@ -116,6 +116,20 @@ impl InvalidationSinkInner {
             registered.target.ingress.close();
         }
     }
+    /// Stop admitting pushes for `account` without closing its ingress, and
+    /// hand the ingress back for the caller to close once its reader has been
+    /// told to stop. Detach calls this under its lifecycle reservation BEFORE
+    /// the slot leaves the account map, so an account no longer listed as
+    /// attached admits no consumer push: a call that already routed may still
+    /// answer `Accepted`, one arriving after this answers `NotAttached`. Closing
+    /// the ingress here instead would wake the reconciler for a final sweep
+    /// before detach has stopped it. `DashMap::remove` waits for a routing call
+    /// holding the entry, so none is mid-route when this returns.
+    pub(crate) fn retire_route(&self, account: &AccountId) -> Option<Arc<PushIngress>> {
+        self.targets
+            .remove(account)
+            .map(|(_, registered)| registered.target.ingress)
+    }
     /// Number of distinct-hint coarsenings into a full reconcile. No
     /// reconciliation obligation is lost by a coarsening.
     #[must_use]
