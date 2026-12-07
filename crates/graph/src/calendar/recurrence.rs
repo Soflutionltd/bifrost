@@ -96,6 +96,16 @@ fn shortest_month(month: u32) -> Option<u32> {
     }
 }
 
+/// The most days `month` (1 to 12) has in any year.
+fn longest_month(month: u32) -> Option<u32> {
+    match month {
+        2 => Some(29),
+        4 | 6 | 9 | 11 => Some(30),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        _ => None,
+    }
+}
+
 /// The RFC 5545 spelling of Graph's absolute `dayOfMonth`.
 ///
 /// Exchange places an absolute day a month lacks on that month's last day
@@ -478,7 +488,45 @@ pub(crate) fn rrule_echoes(requested: &str, stored: &GraphRecurrence) -> bool {
         return false;
     };
     match (parts(requested), parts(&projected)) {
-        (Some(requested), Some(projected)) => requested == projected,
+        (Some(mut requested), Some(projected)) => {
+            // A lone `BYMONTHDAY=-1` is the last day of every month, which
+            // `graph_recurrence_rule` writes as Graph's longest day of the
+            // month. It is matched against the stored pattern rather than
+            // rewritten into one spelling, since a stored day past the month's
+            // length (April 31st) is the same series under Exchange's clamp.
+            if requested.get("BYMONTHDAY").map(String::as_str) == Some("-1")
+                && !requested.contains_key("BYSETPOS")
+                && stored_is_month_end(stored)
+            {
+                requested.remove("BYMONTHDAY");
+                for key in ["BYMONTHDAY", "BYSETPOS"] {
+                    if let Some(value) = projected.get(key) {
+                        requested.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            requested == projected
+        }
+        _ => false,
+    }
+}
+
+/// Whether Graph's stored absolute pattern falls on the last day of every
+/// month it visits: monthly day 31, or a yearly day at least as long as its
+/// month ever is.
+fn stored_is_month_end(stored: &GraphRecurrence) -> bool {
+    let Some(pattern) = stored.pattern.as_ref() else {
+        return false;
+    };
+    let Some(day) = pattern.day_of_month.filter(|day| (1..=31).contains(day)) else {
+        return false;
+    };
+    match pattern.kind.as_deref() {
+        Some("absoluteMonthly") => day == 31,
+        Some("absoluteYearly") => pattern
+            .month
+            .and_then(longest_month)
+            .is_some_and(|longest| day >= longest),
         _ => false,
     }
 }
@@ -979,11 +1027,35 @@ pub(crate) fn graph_recurrence_rule(rrule: &str) -> Result<GraphRecurrenceRule, 
     let count = parsed.count();
     let until = parsed.until().map(project_until).transpose()?;
     let month = rrule_single_number(&parsed, "BYMONTH")?;
-    let month_end = month_end_day(&parsed);
-    let day_of_month = match month_end {
+    let mut month_end = month_end_day(&parsed);
+    let mut day_of_month = match month_end {
         Some(day) => Some(day),
         None => rrule_single_number(&parsed, "BYMONTHDAY")?,
     };
+    // A lone `BYMONTHDAY=-1` is the last day of every month the rule visits,
+    // which is Graph's longest day of that month: Exchange places it on
+    // `min(day, month length)`, the month's last day, in every month (31
+    // monthly, February 29th yearly lands on the 28th in a common year). A
+    // "last day of the month" picker is a common way to write it, and an
+    // Outlook user who picks that expects the series saved, not refused.
+    // With BYSETPOS or BYDAY it is not this shape and stays refused below.
+    // YEARLY without BYMONTH is refused by the yearly arm as for any day.
+    if day_of_month == Some(-1)
+        && parsed.value("BYSETPOS").is_none()
+        && parsed.value("BYDAY").is_none()
+    {
+        let longest = match frequency.as_str() {
+            "YEARLY" => month
+                .and_then(|month| u32::try_from(month).ok())
+                .and_then(longest_month)
+                .and_then(|day| i32::try_from(day).ok()),
+            _ => Some(31),
+        };
+        if let Some(longest) = longest {
+            month_end = Some(longest);
+            day_of_month = Some(longest);
+        }
+    }
     if day_of_month.is_some_and(|day| day < 0) {
         return Err(unexpressible(
             "Graph recurrence cannot count BYMONTHDAY from the end of the month",
@@ -1435,6 +1507,101 @@ mod tests {
             &stored
         ));
         assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=31", &stored));
+    }
+
+    /// A lone `BYMONTHDAY=-1` is Graph's longest day of the month, written
+    /// without the short-month refusal, and echoes every stored pattern that
+    /// lands on each month's last day.
+    #[test]
+    fn last_day_of_month_is_graphs_longest_day() {
+        for (rule, start, month, day) in [
+            ("FREQ=MONTHLY;BYMONTHDAY=-1", "2026-02-28", None, 31),
+            (
+                "FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=-1;COUNT=6",
+                "2026-04-30",
+                None,
+                31,
+            ),
+            (
+                "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1",
+                "2026-02-28",
+                Some(2),
+                29,
+            ),
+            (
+                "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=-1",
+                "2026-04-30",
+                Some(4),
+                30,
+            ),
+            (
+                "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=-1",
+                "2026-01-31",
+                Some(1),
+                31,
+            ),
+        ] {
+            let written = graph_recurrence_from_rrule(rule, start).expect(rule);
+            let pattern = written.pattern.as_ref().expect("pattern");
+            assert_eq!(
+                (
+                    pattern.month,
+                    pattern.day_of_month,
+                    pattern.index.as_deref()
+                ),
+                (month, Some(day), None),
+                "{rule}"
+            );
+        }
+        // A start that is not a month end is not selected by the rule.
+        assert!(matches!(
+            graph_recurrence_from_rrule("FREQ=MONTHLY;BYMONTHDAY=-1", "2026-01-30"),
+            Err(RecurrenceRefusal::Unsupported(_))
+        ));
+        for rule in [
+            "FREQ=MONTHLY;BYMONTHDAY=-2",
+            "FREQ=MONTHLY;BYMONTHDAY=-1;BYSETPOS=-1",
+            "FREQ=MONTHLY;BYMONTHDAY=-1;BYDAY=FR",
+            "FREQ=YEARLY;BYMONTHDAY=-1",
+        ] {
+            assert!(
+                matches!(
+                    graph_recurrence_from_rrule(rule, "2026-01-31"),
+                    Err(RecurrenceRefusal::Unsupported(_))
+                ),
+                "{rule}"
+            );
+        }
+        assert!(rrule_echoes(
+            "FREQ=MONTHLY;BYMONTHDAY=-1",
+            &absolute("absoluteMonthly", None, 31)
+        ));
+        assert!(rrule_echoes(
+            "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=-1",
+            &absolute("absoluteYearly", Some(1), 31)
+        ));
+        // April 31st is April 30th under Exchange's clamp.
+        for day in [30, 31] {
+            assert!(rrule_echoes(
+                "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=-1",
+                &absolute("absoluteYearly", Some(4), day)
+            ));
+        }
+        for stored in [
+            absolute("absoluteMonthly", None, 30),
+            absolute("absoluteYearly", Some(2), 28),
+            absolute("absoluteYearly", Some(4), 29),
+        ] {
+            assert!(!rrule_echoes("FREQ=MONTHLY;BYMONTHDAY=-1", &stored));
+            assert!(!rrule_echoes(
+                "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1",
+                &stored
+            ));
+        }
+        assert!(!rrule_echoes(
+            "FREQ=MONTHLY;BYMONTHDAY=-1;BYSETPOS=-1",
+            &absolute("absoluteMonthly", None, 31)
+        ));
     }
 
     /// A caller's start the pattern cannot select would be written with that

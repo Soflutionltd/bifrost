@@ -569,14 +569,16 @@ Calendar/contact primitives live in `calendar.rs` and `contacts.rs`. Graph
 calendar `color` is a provider token (not projected); reads request `Prefer:
 outlook.timezone="UTC"`. Inbound, Graph's daily/weekly/monthly/yearly
 patterns map to an RRULE and an unrecognised inbound pattern shape is omitted;
-a weekly pattern with an interval above one also carries `WKST` from
+an absolute day 29 to 31 that some month of the pattern lacks is read as
+`BYMONTHDAY=28,..,N;BYSETPOS=-1`, since Exchange places it on such a month's
+last day where a plain RFC 5545 `BYMONTHDAY=N` would skip the month; a weekly pattern with an interval above one also carries `WKST` from
 `firstDayOfWeek` (Graph's default Sunday when absent, RFC 5545's Monday
 implied when it is Monday). Outbound recurrence is REFUSED, never degraded,
 on both create and patch, because a dropped rule writes a one-off and a
 dropped part writes a different series than the one asked for. An RRULE that
 is valid RFC 5545 but that Graph's `patternedRecurrence` (or this mapping)
 cannot express is `Unsupported`: sub-daily frequencies, a `BYMONTHDAY` counted
-from the month end, several ordinal `BYDAY` values, a `BYSETPOS` outside 1 to 4
+from the month end other than a lone `-1`, several ordinal `BYDAY` values, a `BYSETPOS` outside 1 to 4
 or -1, a part Graph would ignore for the chosen pattern type (`BYDAY` on an
 absolute pattern, `BYMONTH` on anything but yearly, `BYSETPOS` on an absolute
 pattern), and the RRULE parts with no Graph field at all. A value that is not
@@ -591,8 +593,14 @@ February 29th every year), whether the day is explicit or taken from the
 start, is `Unsupported`: RFC 5545 skips a date the month does not have, while
 Graph moves the occurrence to the month's last day, so writing it would add
 occurrences. Only the months the series actually visits within its `COUNT` or
-`UNTIL` count, so the 31st every sixth month from July is written as is. Equivalent shapes are
-rewritten rather than refused: `DAILY` with `BYDAY` at interval 1, and every
+`UNTIL` count, so the 31st every sixth month from July is written as is. The
+month-end forms are not refused, because they mean Graph's placement: the
+clamp form `BYMONTHDAY=28,..,N;BYSETPOS=-1` is written as day N, and a lone
+`BYMONTHDAY=-1` (no `BYSETPOS`, no `BYDAY`) as the longest day of the month,
+31 monthly and the named month's longest yearly (February 29th, which Exchange
+places on the 28th in a common year); an Outlook user who picks "last day of
+the month" expects it saved. Equivalent shapes are rewritten rather than
+refused: `DAILY` with `BYDAY` at interval 1, and every
 such weekday of each month or year, become weekly patterns; a lone ordinal
 weekday (`2MO`, `-1FR`) becomes a relative pattern's index; values RFC 5545
 takes from `DTSTART` (the weekday, the day of month, the month) come from the
@@ -603,7 +611,8 @@ local start date. A recurrence patch with no `start` on an event that already
 recurs is one of two things, decided on the rule text. When its RRULE equals
 the rule a consumer reads for the stored series (parts in any order, `BYDAY`
 as a set, numbers by value, `INTERVAL=1` and `WKST=MO` as the defaults they
-are, no part named twice), it is an echo: the PATCH leaves `recurrence` out and
+are, no part named twice, and a lone `BYMONTHDAY=-1` as any stored absolute
+day that lands on the last day of every month it visits), it is an echo: the PATCH leaves `recurrence` out and
 Graph keeps the series as it holds it, range start and interval phase included,
 so an Outlook user editing a series' title never has its schedule rewritten or
 refused. Any other rule replaces the series and is anchored on the fetched
