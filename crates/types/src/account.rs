@@ -419,16 +419,22 @@ pub trait Account: Send + Sync {
     /// Enumerate the domain described by `rebaseline_domain` for this same
     /// installed cursor, and rebase it. Pages carry no checkpoint. A complete
     /// `Done` carries `Checkpoint::Change(R)`: a cursor for the same scope
-    /// and domain that the engine installs in place of the old one, and
-    /// that must satisfy sighting closure - the walk's entries minus its
-    /// removals EQUAL the domain's membership at R, with each entry's content
-    /// current at R or replayed by the continuation from R, so a sighting
-    /// later deleted is reported by that continuation. A listing whose
-    /// completeness at one state cannot be proven (torn offset paging, a
-    /// change feed that cannot bridge to R) reports degraded coverage or no
-    /// checkpoint, and the demand stays owed. The engine holds the scope's
-    /// live drive lease for the whole walk. Contract in `reference/sync.md`,
-    /// "Rebaseline sweeps".
+    /// and domain that the engine installs in place of the old one.
+    ///
+    /// R must close over the walk's entries minus its removals. A listing
+    /// at one provider state can supply that state's membership, with any
+    /// stale content replayed by the continuation from R. A paged read can
+    /// instead use the walk's sightings as R's baseline if it covers items
+    /// that stay in the domain throughout the walk and the first poll from
+    /// R starts reconciliation of membership and content. Reconciliation
+    /// must admit members absent from the baseline, retract sightings that
+    /// have since left the domain, and refresh stale observations. An
+    /// incomplete poll must preserve outstanding reconciliation for retry.
+    /// If neither form of sighting closure can be proven, report degraded
+    /// coverage or omit the checkpoint so the demand stays owed.
+    ///
+    /// The engine holds the scope's live drive lease for the whole walk.
+    /// See "Rebaseline sweeps" in `reference/sync.md`.
     #[admission(SyncInventory)]
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
         unsupported_inventory_stream(

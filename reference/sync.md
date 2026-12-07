@@ -7200,6 +7200,17 @@ before that poll forever: the old baseline never held it, so the old
 continuation never reports it (IMAP and DAV snapshot diffs, CalDAV tombstone
 suppression, JMAP's created-and-destroyed omission).
 
+The provider can list membership at one state and replay stale content from
+R. It can also use a paged read that covers items that stay in the domain
+throughout the walk, with the staged sightings (minus removals) as R's
+baseline. The first poll from R starts reconciliation against the domain.
+Reconciliation reports missed members even below a listing watermark,
+retracts sightings that have left the domain, and refreshes stale content.
+Incomplete polls preserve outstanding reconciliation for retry. This lets an
+Outlook user repair a public folder that spans multiple EWS responses.
+A walk that cannot prove coverage with either form must report degraded
+coverage or omit the checkpoint, leaving the repair demand owed.
+
 Ordinary backfill on a scope with authoritative repair persists a scope
 demand before exposing inventory entries. An item created after the live
 baseline and deleted before the first live observation can be absent from

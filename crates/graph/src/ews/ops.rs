@@ -123,7 +123,7 @@ impl EwsClient {
         Ok(item)
     }
 
-    /// Point-read one item's identity and class, nothing else: the
+    /// Point-read one item's identity, class and parent folder for the
     /// public-folder deletion probe. A paged `FindItem` scan can omit a live
     /// row when the folder shifts between pages, so an id the scan did not
     /// list is judged here before anything is destroyed. Same correlation and
@@ -321,7 +321,7 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
     let escaped_id = xml_escape(item_id);
     if shape == super::EwsItemShape::FlagsOnly {
         return format!(
-            r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/><t:FieldURI FieldURI="message:IsRead"/><t:FieldURI FieldURI="item:Flag"/><t:FieldURI FieldURI="item:Categories"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds></m:GetItem>"#
+            r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/><t:FieldURI FieldURI="item:ParentFolderId"/><t:FieldURI FieldURI="message:IsRead"/><t:FieldURI FieldURI="item:Flag"/><t:FieldURI FieldURI="item:Categories"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds></m:GetItem>"#
         );
     }
     let message_properties = match shape {
@@ -357,7 +357,7 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
 fn item_presence_body(item_id: &str) -> String {
     let escaped_id = xml_escape(item_id);
     format!(
-        r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds></m:GetItem>"#
+        r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/><t:FieldURI FieldURI="item:ParentFolderId"/></t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="{escaped_id}"/></m:ItemIds></m:GetItem>"#
     )
 }
 

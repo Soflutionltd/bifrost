@@ -1407,6 +1407,7 @@ mod tests {
 
     fn ews_item() -> crate::ews::EwsItem {
         crate::ews::EwsItem {
+            parent_folder_id: None,
             wire_kind: "Message".to_string(),
             item_id: "AAMkItem=".to_string(),
             change_key: Some("CK1".to_string()),

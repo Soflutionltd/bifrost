@@ -371,11 +371,27 @@ fn observed_flags(item: &EwsItem) -> Option<u64> {
     Some(item_flags_hash(item))
 }
 
-/// Judge one tracked id a complete scan did not settle. First a class-only
-/// point read, valid for every item type, so an item that turned into a
-/// contact or task is never refused over a property. A mail answer is then
-/// read again with the flag shape, whose `message:IsRead` is valid only for
-/// mail: the scan did not list this item, so the probe is the cycle's only
+/// Whether a point read places the item in this folder's mail projection.
+fn probe_membership(item: &EwsItem, folder_id: &str) -> Option<bool> {
+    let parent = item.parent_folder_id.as_deref();
+    // Outlook removes the old folder's entry on a move, even when EWS
+    // preserves the item id. A missing parent cannot confirm mail membership.
+    if parent.is_some_and(|parent| parent != folder_id) {
+        return Some(false);
+    }
+    if item.item_class.is_empty() {
+        return None;
+    }
+    if !item.is_mail() {
+        return Some(false);
+    }
+    parent.map(|_| true)
+}
+
+/// Judge one tracked id a complete scan did not settle. First read its class
+/// and parent using properties valid for every item type. Read mail still
+/// in the folder again with the flag shape, whose `message:IsRead` is valid
+/// only for mail. The scan missed this item, so the probe is the cycle's only
 /// observation of it, and keeping it on presence alone would let the cycle
 /// certify over an update made before the frontier. The second answer is
 /// judged the same way as the first; a property refusal there means the
@@ -384,6 +400,7 @@ fn observed_flags(item: &EwsItem) -> Option<u64> {
 async fn probe_item(
     ews: &EwsClient,
     id: &str,
+    folder_id: &str,
     headers: &crate::ews::EwsHeaders,
 ) -> Result<(Probe, Option<EwsItem>), EwsError> {
     use crate::ews::SoapFaultCode;
@@ -396,19 +413,20 @@ async fn probe_item(
         Err(EwsError::MalformedXml(_)) => return Ok((Probe::Undecided, None)),
         Err(error) => return Err(error),
     };
-    if presence.item_class.is_empty() {
-        return Ok((Probe::Undecided, None));
-    }
-    if !presence.is_mail() {
-        return Ok((Probe::Gone, None));
+    match probe_membership(&presence, folder_id) {
+        Some(true) => {}
+        Some(false) => return Ok((Probe::Gone, None)),
+        None => return Ok((Probe::Undecided, None)),
     }
     match ews
         .get_item(id, crate::ews::EwsItemShape::FlagsOnly, headers)
         .await
     {
-        Ok(item) if item.item_class.is_empty() => Ok((Probe::Undecided, None)),
-        Ok(item) if item.is_mail() => Ok((Probe::Kept(ProbeObservation::of(&item)), Some(item))),
-        Ok(_) => Ok((Probe::Gone, None)),
+        Ok(item) => match probe_membership(&item, folder_id) {
+            Some(true) => Ok((Probe::Kept(ProbeObservation::of(&item)), Some(item))),
+            Some(false) => Ok((Probe::Gone, None)),
+            None => Ok((Probe::Undecided, None)),
+        },
         Err(EwsError::SoapFault {
             code: SoapFaultCode::ErrorItemNotFound,
             ..
@@ -1693,7 +1711,11 @@ fn public_folder_inventory(
         // can build a class-conditional `GetItem` for an id whose class no
         // amount of parsing the id could recover.
         account.public_folders.record_public_item_classes(&folder, &walk.items).await;
-        if let Some(warning) = unhandled_classes_warning(&folder.0, &unhandled) {
+        // The repair walks the mail projection. Outlook users expect it to
+        // complete even if the folder also holds contacts or tasks. Record
+        // those classes in the cursor without sending an inventory warning,
+        // which the engine treats as incomplete coverage.
+        if !rebaseline && let Some(warning) = unhandled_classes_warning(&folder.0, &unhandled) {
             yield bifrost_types::InventoryEvent::Warning(warning);
         }
 
@@ -1742,9 +1764,8 @@ fn public_folder_inventory(
             return;
         }
         let boundary_ids = boundary_ids_at(watermark.as_deref(), &items);
-        // Seed the warned-class set with whatever this establish walk
-        // already warned about, so the first changes poll does not
-        // re-warn the same classes.
+        // Carry the known non-mail classes forward so the next poll does not
+        // warn about rows this walk already classified.
         let first = PublicFolderCursor {
             folder_id: folder.0.clone(),
             routing: routing.clone(),
@@ -2395,7 +2416,7 @@ pub(crate) fn public_folder_changes_stream(
             let headers = pf.routing.headers();
             let mut kept_items = Vec::new();
             for id in scan_candidates(&pf, &poll, scan) {
-                let verdict = match probe_item(&ews, &id, &headers).await {
+                let verdict = match probe_item(&ews, &id, &pf.folder_id, &headers).await {
                     Ok((verdict, kept)) => {
                         kept_items.extend(kept);
                         verdict
@@ -2554,23 +2575,68 @@ mod tests {
         assert_eq!(script.requests().len(), 6);
     }
 
+    #[tokio::test]
+    async fn graph_rebaseline_ews_mixed_classes_complete_the_mail_repair() {
+        use bifrost_types::{Account, InventoryEvent, PartitionEnd};
+        use futures::StreamExt;
+
+        let (account, installed, _) = rebaseline_fixture([
+            find_item_response(&format!(
+                r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>{}</t:Items></m:RootFolder>"#,
+                rows(&["mail"]),
+            )),
+            find_item_response(
+                r#"<m:RootFolder TotalItemsInView="1" IncludesLastItemInRange="true"><t:Items>
+                <t:Contact><t:ItemId Id="contact"/><t:ItemClass>IPM.Contact</t:ItemClass>
+                <t:DateTimeCreated>2026-01-01T00:00:00Z</t:DateTimeCreated></t:Contact>
+                </t:Items></m:RootFolder>"#,
+            ),
+        ]);
+
+        let events: Vec<_> = account.rebaseline_stream(&installed).collect().await;
+        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("the engine requires a warning-free repair: {events:?}");
+        };
+        assert!(page.coverage.is_complete());
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, emitted_id("mail"));
+        assert!(done.coverage.is_complete());
+        assert_eq!(done.end, PartitionEnd::Exhausted);
+        let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
+            panic!("repair must supply a live cursor");
+        };
+        let GraphCursorPayload::PublicFolder(pf) = decode_cursor(rebased).unwrap() else {
+            panic!("public-folder cursor");
+        };
+        assert_eq!(pf.live_ids, ["mail"]);
+        assert_eq!(pf.warned_classes, ["IPM.Contact"]);
+    }
+
     fn not_found_get_item() -> bifrost_net::test_support::Canned {
         ews_response(
             r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#.to_string(),
         )
     }
 
-    fn present_get_item(id: &str, class: &str) -> bifrost_net::test_support::Canned {
+    const SAME_PARENT: &str = r#"<t:ParentFolderId Id="AAMkPF="/>"#;
+    const OTHER_PARENT: &str = r#"<t:ParentFolderId Id="other"></t:ParentFolderId>"#;
+
+    fn present_get_item(id: &str, class: &str, parent: &str) -> bifrost_net::test_support::Canned {
         ews_response(format!(
-            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="ck-{id}"/><t:ItemClass>{class}</t:ItemClass></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="ck-{id}"/>{parent}<t:ItemClass>{class}</t:ItemClass></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
         ))
     }
 
     /// The probe's flag read-back of a mail item: key, read bit, no flag or
     /// categories (both read as empty).
-    fn flags_get_item(id: &str, key: &str, is_read: bool) -> bifrost_net::test_support::Canned {
+    fn flags_get_item(
+        id: &str,
+        key: &str,
+        is_read: bool,
+        parent: &str,
+    ) -> bifrost_net::test_support::Canned {
         ews_response(format!(
-            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="{key}"/><t:ItemClass>IPM.Note</t:ItemClass><t:IsRead>{is_read}</t:IsRead></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{id}" ChangeKey="{key}"/>{parent}<t:ItemClass>IPM.Note</t:ItemClass><t:IsRead>{is_read}</t:IsRead></t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#
         ))
     }
 
@@ -2621,8 +2687,8 @@ mod tests {
         use futures::StreamExt;
 
         let (account, script, installed) = kept_fixture([
-            present_get_item("K", "IPM.Note"),
-            flags_get_item("K", "ck-new", false),
+            present_get_item("K", "IPM.Note", SAME_PARENT),
+            flags_get_item("K", "ck-new", false, SAME_PARENT),
         ]);
         let events: Vec<_> = account.changes_stream(installed).collect().await;
         let [
@@ -2647,6 +2713,52 @@ mod tests {
         assert_eq!(change.kind, ObjectChangeKind::Updated);
     }
 
+    #[tokio::test]
+    async fn public_folder_probe_retracts_an_item_that_moved_with_its_id() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        for (presence_parent, flags_parent, requests) in [
+            (OTHER_PARENT, SAME_PARENT, 4),
+            (SAME_PARENT, OTHER_PARENT, 5),
+        ] {
+            let (account, script, installed) = kept_fixture([
+                present_get_item("K", "IPM.Note", presence_parent),
+                flags_get_item("K", "ck-new", false, flags_parent),
+            ]);
+            let events: Vec<_> = account.changes_stream(installed).collect().await;
+            let [SyncEvent::Batch(batch), SyncEvent::CaughtUp { .. }] = events.as_slice() else {
+                panic!("expected a certified departure: {events:?}");
+            };
+            assert_eq!(destroyed_ids(&batch.items), [emitted_id("K")]);
+            assert_eq!(script.requests().len(), requests);
+            for index in 3..requests {
+                assert!(request_body(&script, index).contains("item:ParentFolderId"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_folder_probe_cannot_certify_mail_without_parent_evidence() {
+        use bifrost_types::Account;
+        use futures::StreamExt;
+
+        for (presence_parent, flags_parent, requests) in
+            [("", SAME_PARENT, 4), (SAME_PARENT, "", 5)]
+        {
+            let (account, script, installed) = kept_fixture([
+                present_get_item("K", "IPM.Note", presence_parent),
+                flags_get_item("K", "ck-new", false, flags_parent),
+            ]);
+            let events: Vec<_> = account.changes_stream(installed).collect().await;
+            let [SyncEvent::Batch(batch), SyncEvent::Done(Some(_))] = events.as_slice() else {
+                panic!("expected an uncertified poll: {events:?}");
+            };
+            assert!(batch.items.is_empty());
+            assert_eq!(script.requests().len(), requests);
+        }
+    }
+
     /// The read-back of an item that changed class after the presence read is
     /// refused over `message:IsRead`. That settles nothing: no destroy, no
     /// termination, and no certificate.
@@ -2656,7 +2768,7 @@ mod tests {
         use futures::StreamExt;
 
         let (account, _script, installed) = kept_fixture([
-            present_get_item("K", "IPM.Note"),
+            present_get_item("K", "IPM.Note", SAME_PARENT),
             get_item_error("ErrorInvalidPropertyRequest"),
         ]);
         let events: Vec<_> = account.changes_stream(installed).collect().await;
@@ -2702,10 +2814,10 @@ mod tests {
             find_item_response(
                 r#"<m:RootFolder TotalItemsInView="0" IncludesLastItemInRange="true"/>"#,
             ),
-            present_get_item("C", "IPM.Note"),
+            present_get_item("C", "IPM.Note", SAME_PARENT),
             // The flag read-back answers without a read bit: C stays with the
             // observation it had.
-            present_get_item("C", "IPM.Note"),
+            present_get_item("C", "IPM.Note", SAME_PARENT),
             not_found_get_item(),
         ]);
         let mut pf = cursor(
@@ -3964,6 +4076,7 @@ mod tests {
 
     fn item(id: &str, received: Option<&str>, is_read: bool) -> EwsItem {
         EwsItem {
+            parent_folder_id: None,
             wire_kind: "Message".to_string(),
             item_id: id.to_string(),
             change_key: Some(format!("ck-{id}")),

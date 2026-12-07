@@ -51,6 +51,7 @@ pub(crate) struct EwsItem {
     pub(crate) wire_kind: String,
     pub(crate) item_id: String,
     pub(crate) change_key: Option<String>,
+    pub(crate) parent_folder_id: Option<String>,
     pub(crate) subject: Option<String>,
     pub(crate) sender_email: Option<String>,
     pub(crate) sender_name: Option<String>,
@@ -798,6 +799,7 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                             wire_kind: wire_kind.clone(),
                             item_id: item_id.clone(),
                             change_key: change_key.clone(),
+                            parent_folder_id: None,
                             subject: subject.clone(),
                             sender_email: sender_email.clone(),
                             sender_name: sender_name.clone(),
@@ -870,6 +872,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut wire_kind = String::new();
     let mut item_id = String::new();
     let mut change_key: Option<String> = None;
+    let mut parent_folder_id = None;
     let mut subject: Option<String> = None;
     let mut sender_email: Option<String> = None;
     let mut sender_name: Option<String> = None;
@@ -973,6 +976,16 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                     item_id = attribute(e, "Id")?;
                     change_key = Some(attribute(e, "ChangeKey")?).filter(|s| !s.is_empty());
                 }
+                if in_item
+                    && !in_attachments
+                    && local == "ParentFolderId"
+                    && depth == item_depth + 1
+                    && parent_folder_id.replace(attribute(e, "Id")?).is_some()
+                {
+                    return Err(malformed(
+                        "GetItem item carried more than one ParentFolderId",
+                    ));
+                }
             }
             Ok(Event::Empty(ref e)) => {
                 let name = e.name().as_ref().to_owned();
@@ -991,6 +1004,16 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                     item_ids_seen += 1;
                     item_id = attribute(e, "Id")?;
                     change_key = Some(attribute(e, "ChangeKey")?).filter(|s| !s.is_empty());
+                }
+                if in_item
+                    && !in_attachments
+                    && local == "ParentFolderId"
+                    && depth == item_depth
+                    && parent_folder_id.replace(attribute(e, "Id")?).is_some()
+                {
+                    return Err(malformed(
+                        "GetItem item carried more than one ParentFolderId",
+                    ));
                 }
                 if in_item && !in_attachments {
                     flags.empty(local, depth, item_depth);
@@ -1105,6 +1128,7 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
         wire_kind,
         item_id,
         change_key,
+        parent_folder_id: parent_folder_id.filter(|id| !id.is_empty()),
         subject,
         sender_email,
         sender_name,

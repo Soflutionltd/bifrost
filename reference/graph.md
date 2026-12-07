@@ -169,7 +169,11 @@ to guard against a round trip a public folder practically never sees. A walk
 that lists a row it cannot settle (no item class, rows of one id that
 disagree on mail-ness) or a mail row without a ChangeKey produces a warning
 and degraded completion without a cursor, leaving the repair demand owed, as
-does a walk over the baseline cap; a walk that cannot reach its last page
+does a walk over the baseline cap. Known non-mail classes stay outside the
+mail projection and are recorded in the rebased cursor. Repair keeps those
+observations out of the inventory warning lane, where the engine treats a
+warning as incomplete coverage. An Outlook user can repair the mail view of
+a folder that also holds contacts or tasks. A walk that cannot reach its last page
 ends as the crate's limit, including a folder holding 1,000 or more rows of
 one segment stamped within one second of each other (see "Public-folder
 cursor"). A page that does not account for its rows fails as a malformed
@@ -177,9 +181,8 @@ reply. Unverified
 server assumptions this rests on, untested against live Exchange: every item
 carries a `DateTimeCreated`; neither sort time of a row changes, and a row
 does not gain or lose its `DateTimeReceived`, while it stays in the folder;
-an ascending sort with a `>=` restriction on either field is consistent
-across queries within the one-second step-back; and a cross-folder move
-gives the item a new id. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
+and an ascending sort with a `>=` restriction on either field is consistent
+across queries within the one-second step-back. [EWS public-folder access](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/public-folder-access-with-ews-in-exchange)
 
 An EWS public-folder live poll ends in `CaughtUp` only when it observed every
 change kind through an instant sampled before its first request: the
@@ -191,10 +194,14 @@ passed it is the same accepted round trip as the repair's), every row the
 scan left unresolved is a tracked id a probe judged (an unresolved untracked
 row may be a live arrival the scan dropped), every listed mail row carried a ChangeKey and complete flags (a
 read bit, a known flag status and readable categories, the
-`ews_complete_flags` rule), and every deletion probe decided. A tracked item the scan did not list is point-read twice: a
-class-only read that is valid for any item type, then, if the answer is mail,
-a flag read-back. An item that is still mail counts as decided only when
-that read-back carried a ChangeKey and complete flags: the same evidence a
+`ews_complete_flags` rule), and every deletion probe decided. A tracked
+item the scan did not list is point-read for its class and `ParentFolderId`.
+If it is mail in the same folder, a flag read-back also checks its parent
+in case it moved between reads. A different parent proves departure even
+if the move preserved the item id, so the old folder's entry disappears
+from Outlook's view. Missing parent evidence for mail leaves the probe
+undecided. Mail still in the folder counts as decided only when the flag
+read-back carries a ChangeKey and complete flags, the same evidence a
 listed row gives. The probe compares them against the baseline and emits
 `Updated` on a difference. The ChangeKey alone is not enough, because EWS is
 not proven to move it on per-user read state in a public folder. A kept item
