@@ -111,6 +111,28 @@ pub(crate) fn route_for_id(id: &ObjectId, registry: &super::registry::Registry) 
     }
 }
 
+/// The projections JMAP hydration serves. `Projection` is non-exhaustive,
+/// so a match on it needs a fallback arm, and a fallback that mints a
+/// result would report an object with no flags, which `get_stream`'s
+/// contract forbids (a `FlagsOnly` success carries the whole flag state).
+/// Converting once at the stream's door refuses every other projection
+/// there, and every match below is exhaustive with no fallback to reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JmapProjection {
+    FlagsOnly,
+    Metadata,
+}
+
+impl JmapProjection {
+    fn from_requested(projection: Projection) -> Option<Self> {
+        match projection {
+            Projection::FlagsOnly => Some(Self::FlagsOnly),
+            Projection::Metadata => Some(Self::Metadata),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn stream(
     foreign_mail: Arc<super::registry::Registry>,
     mut ids: AccountStream<ObjectId>,
@@ -120,15 +142,15 @@ pub(crate) fn stream(
     let limits = mail.limits;
 
     Box::pin(async_stream::stream! {
-        if !matches!(projection, Projection::FlagsOnly | Projection::Metadata) {
+        let Some(projection) = JmapProjection::from_requested(projection) else {
             yield super::error::terminated_unsupported(
                 bifrost_types::AccountOperation::Hydrate,
                 None,
                 bifrost_types::UnsupportedReason::Projection,
-                "JMAP raw-MIME hydration projections need a MIME assembly path outside this wave",
+                "JMAP hydration supports only the flags-only and metadata projections",
             );
             return;
-        }
+        };
 
         let limit = limits.max_objects_in_get.get();
         // One buffer per routing target: ids for the primary account and
@@ -207,7 +229,7 @@ pub(crate) fn stream(
 async fn fetch_route(
     foreign_mail: &super::registry::Registry,
     route: &HydrationRoute,
-    projection: Projection,
+    projection: JmapProjection,
     batch: &mut Vec<ObjectId>,
 ) -> crate::Result<Option<Batch<ItemOutcome<HydratedObject>>>> {
     let handle = match route {
@@ -264,7 +286,7 @@ pub(crate) fn wire_object_id<'a>(id: &'a ObjectId, account: &str) -> &'a str {
 /// native id the server echoed back.
 async fn fetch_batch(
     mail: &MailAccount,
-    projection: Projection,
+    projection: JmapProjection,
     batch: &mut Vec<ObjectId>,
 ) -> crate::Result<Option<Batch<ItemOutcome<HydratedObject>>>> {
     let account = mail.id_str().to_owned();
@@ -347,7 +369,7 @@ fn reconcile_hydration(
     requested: &[ObjectId],
     list: Vec<crate::email::Email>,
     not_found: &[EmailId],
-    projection: Projection,
+    projection: JmapProjection,
     state: &bifrost_types::ServerVersion,
     (account, shared): (&str, bool),
     answer_context: crate::core::answer::AnswerContext,
@@ -414,7 +436,7 @@ fn reconcile_hydration(
                 continue;
             }
         };
-        if matches!(projection, Projection::FlagsOnly) && !email.has_keywords() {
+        if projection == JmapProjection::FlagsOnly && !email.has_keywords() {
             items.push(ItemOutcome::Failed(bifrost_types::BatchFailure::new(
                 id.clone(),
                 super::error::missing_property(
@@ -434,7 +456,7 @@ fn reconcile_hydration(
             // the state is the same `StateAt` the Metadata arm stamps: an
             // `ifInState` precondition for exactly these keywords. An empty
             // state, which the write door refuses, is reported `Unavailable`.
-            Projection::FlagsOnly => HydratedObjectKind::FlagsOnly {
+            JmapProjection::FlagsOnly => HydratedObjectKind::FlagsOnly {
                 flags: email
                     .keywords()
                     .into_iter()
@@ -449,7 +471,7 @@ fn reconcile_hydration(
                     _ => bifrost_types::ServerVersion::Unavailable,
                 },
             },
-            Projection::Metadata => {
+            JmapProjection::Metadata => {
                 let mut entry = email_to_inventory(email, state);
                 // A hydrated entry is qualified exactly as the inventory
                 // walk mints one, with the routed account. This is the
@@ -463,10 +485,6 @@ fn reconcile_hydration(
                 super::inventory::qualify_ids(&mut entry, account);
                 HydratedObjectKind::Metadata(entry)
             }
-            _ => HydratedObjectKind::FlagsOnly {
-                flags: bifrost_types::FlagSet::new(),
-                version: bifrost_types::ServerVersion::Unavailable,
-            },
         };
         let item_id = id.clone();
         let hydrated = HydratedObject {
@@ -480,11 +498,10 @@ fn reconcile_hydration(
     items
 }
 
-fn properties_for_projection(projection: Projection) -> Vec<Property> {
+fn properties_for_projection(projection: JmapProjection) -> Vec<Property> {
     match projection {
-        Projection::FlagsOnly => vec![Property::Id, Property::Keywords, Property::MailboxIds],
-        Projection::Metadata => inventory_properties(),
-        _ => vec![Property::Id],
+        JmapProjection::FlagsOnly => vec![Property::Id, Property::Keywords, Property::MailboxIds],
+        JmapProjection::Metadata => inventory_properties(),
     }
 }
 
@@ -505,7 +522,7 @@ mod tests {
                 email("m2"),
             ],
             &[],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -604,7 +621,7 @@ mod tests {
             let batch = fetch_route(
                 &registry,
                 &route,
-                Projection::Metadata,
+                JmapProjection::Metadata,
                 &mut vec![ObjectId(id)],
             )
             .await
@@ -687,7 +704,7 @@ mod tests {
         let out = fetch_route(
             &registry,
             &HydrationRoute::Departed,
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &mut batch,
         )
         .await
@@ -712,12 +729,12 @@ mod tests {
         // set instead of failing. `Metadata` must ask for exactly the
         // inventory property set, or a hydrated entry and the inventory
         // entry it replaces would carry different fingerprints.
-        let flags_only = properties_for_projection(Projection::FlagsOnly);
+        let flags_only = properties_for_projection(JmapProjection::FlagsOnly);
         assert!(flags_only.contains(&Property::Keywords));
         assert!(flags_only.contains(&Property::Id));
 
         assert_eq!(
-            properties_for_projection(Projection::Metadata),
+            properties_for_projection(JmapProjection::Metadata),
             inventory_properties()
         );
     }
@@ -836,7 +853,7 @@ mod tests {
             &requested,
             vec![email("m1")],
             &[EmailId::new("m2")],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -901,7 +918,7 @@ mod tests {
             &requested,
             vec![email("m1")],
             &[],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -927,7 +944,7 @@ mod tests {
             &requested,
             vec![email("m1"), email("m1")],
             &[],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -959,7 +976,7 @@ mod tests {
             &requested,
             vec![email("M1")],
             &[],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "acct-9",
                 bifrost_types::ObjectType::Email,
@@ -1003,7 +1020,7 @@ mod tests {
             &requested,
             vec![answered],
             &[],
-            Projection::Metadata,
+            JmapProjection::Metadata,
             &bifrost_types::ServerVersion::jmap_state(
                 "acct-9",
                 bifrost_types::ObjectType::Email,
@@ -1077,7 +1094,7 @@ mod tests {
             &bare,
             vec![answered],
             &[],
-            Projection::Metadata,
+            JmapProjection::Metadata,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -1117,7 +1134,7 @@ mod tests {
             &requested,
             vec![email("M1")],
             &[],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,
@@ -1160,7 +1177,7 @@ mod tests {
             // A `notFound` naming an id that was never requested is
             // discarded on the same grounds.
             &[EmailId::new("also-a-stranger")],
-            Projection::FlagsOnly,
+            JmapProjection::FlagsOnly,
             &bifrost_types::ServerVersion::jmap_state(
                 "primary",
                 bifrost_types::ObjectType::Email,

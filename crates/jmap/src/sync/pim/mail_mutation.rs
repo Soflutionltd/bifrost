@@ -698,37 +698,6 @@ pub(super) fn cross_account_container(
     ))
 }
 
-pub(super) async fn destroy_emails(
-    mail: &MailAccount,
-    ids: impl IntoIterator<Item = EmailId> + Clone + Send + 'static,
-    op: AccountOperation,
-) -> Result<(), AccountError> {
-    let ids_vec = ids.into_iter().collect::<Vec<_>>();
-    if ids_vec.is_empty() {
-        return Ok(());
-    }
-    let ids_for_set = ids_vec.clone();
-    let mut response = send_email_set(mail, op, move || {
-        EmailSet::new().destroy(ids_for_set.clone())
-    })
-    .await?;
-    for id in &ids_vec {
-        // The error names the consumer's id, qualified with the account the
-        // destroy went to, so it correlates with the handle the caller holds.
-        match crate::sync::mail_set::classify_set_response(
-            response.destroyed(id),
-            ObjectId(mail.public_id(id.as_str())),
-            op,
-        ) {
-            bifrost_types::ItemOutcome::Succeeded(_) => {}
-            bifrost_types::ItemOutcome::Failed(failure) => return Err(failure.error),
-            // Not produced today; never report an uncertain destroy as done.
-            bifrost_types::ItemOutcome::Uncertain(uncertain) => return Err(uncertain.error),
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn send_email_set<F>(
     mail: &MailAccount,
     op: AccountOperation,

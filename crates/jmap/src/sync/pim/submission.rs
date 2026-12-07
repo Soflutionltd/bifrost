@@ -2,7 +2,6 @@
 
 use super::body::{address_from_jmap, address_to_jmap, build_email_create_from_send};
 use super::containers::{missing_role_mailbox, role_mailboxes};
-use super::mail_mutation::destroy_emails;
 use super::settings::{
     AuthorRule, IdentityListing, SendingIdentity, covering_identity, resolve_compose_identity,
     resolve_fixed_author_identity, sending_identities,
@@ -202,7 +201,11 @@ fn named_submission(
 /// nothing about the submission and is raised to `Uncertain`; such a leaf is
 /// built from a received response and carries no `Unsent` evidence. `email`
 /// is the Email this call created, recorded as a committed `Created` step;
-/// `cleanup` is the destroy compensation, which only a proven refusal runs.
+/// `cleanup` is how the guarded destroy a proven refusal attempts ended
+/// (`discard_created_send_email`): a destroy that ran is the step's
+/// compensation, and a working copy the cleanup kept is a support-only note
+/// with no compensation. A copy kept because another submission names it
+/// blocks replay: that submission may already be sending this message.
 ///
 /// An Email named only by `createdIds` (`EmailLeg::Listed`) is recorded
 /// like an identified create but never compensated.
@@ -223,7 +226,7 @@ fn failed_submission(
     error: AccountError,
     rejected: bool,
     leg: EmailLeg,
-    cleanup: Option<CompensationOutcome>,
+    cleanup: Option<SendCleanup>,
 ) -> AccountError {
     let note = |error: AccountError, what: &str, cause: &crate::Error| {
         error
@@ -262,6 +265,14 @@ fn failed_submission(
         ),
         _ => error,
     };
+    let error = match &cleanup {
+        Some(SendCleanup::Kept { reason, .. }) => error
+            .into_builder()
+            .text(bifrost_types::DiagnosticText::support_only(*reason))
+            .try_build()
+            .expect("a diagnostic note keeps a valid send error"),
+        _ => error,
+    };
     let application = if rejected {
         Application::from_leaf(&error)
     } else {
@@ -280,9 +291,15 @@ fn failed_submission(
     match leg {
         EmailLeg::Created(email) => {
             let targets = email_targets(Some(&email));
-            let create =
-                record.committed(StepEffect::Created, targets.clone(), StepReplay::Repeatable);
-            if let Some(outcome) = cleanup {
+            let replay = match &cleanup {
+                Some(SendCleanup::Kept {
+                    submitted_elsewhere: true,
+                    ..
+                }) => StepReplay::Blocking,
+                _ => StepReplay::Repeatable,
+            };
+            let create = record.committed(StepEffect::Created, targets.clone(), replay);
+            if let Some(SendCleanup::Ran(outcome)) = cleanup {
                 record.compensation(StepEffect::Deleted, targets, vec![create], outcome);
             }
         }
@@ -970,7 +987,8 @@ pub(crate) fn send_message(
     let email_states = mail.email_states.clone();
 
     Box::pin(async move {
-        let mail = mail
+        let submission_account = mail;
+        let mail = submission_account
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::Send))?;
 
@@ -1164,6 +1182,12 @@ pub(crate) fn send_message(
             let new_state = state_cache::set_transition(result.old_state(), result.new_state());
             (result, new_state)
         });
+        // The state right after this request's own create: the only state
+        // that proves nobody touched the Email since it was made.
+        let created_state = email_result
+            .as_ref()
+            .ok()
+            .and_then(|(result, _)| result.new_state().cloned());
 
         if let Ok((_, transition)) = email_result.as_ref() {
             email_states.observe_set(transition.clone()).await;
@@ -1178,9 +1202,15 @@ pub(crate) fn send_message(
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
                 let cleanup = match (&leg, rejected) {
-                    (EmailLeg::Created(email), true) => {
-                        Some(discard_created_send_email(&mail, email).await)
-                    }
+                    (EmailLeg::Created(email), true) => Some(
+                        discard_created_send_email(
+                            &mail,
+                            &submission_account,
+                            email,
+                            created_state.as_ref(),
+                        )
+                        .await,
+                    ),
                     _ => None,
                 };
                 return Err(failed_submission(
@@ -1309,7 +1339,8 @@ pub(crate) fn send_raw_message(
     let email_states = mail.email_states.clone();
 
     Box::pin(async move {
-        let mail = mail
+        let submission_account = mail;
+        let mail = submission_account
             .view::<crate::core::capability::Mail>()
             .map_err(to_acct_err(AccountOperation::Send))?;
 
@@ -1444,6 +1475,12 @@ pub(crate) fn send_raw_message(
                 state_cache::set_transition(result.old_state(), Some(result.new_state()));
             (result, imported_state)
         });
+        // The state right after this request's own import (see the
+        // create path).
+        let created_state = email_result
+            .as_ref()
+            .ok()
+            .map(|(result, _)| result.new_state().clone());
 
         if let Ok((_, transition)) = email_result.as_ref() {
             email_states.observe_set(transition.clone()).await;
@@ -1458,9 +1495,15 @@ pub(crate) fn send_raw_message(
                 // The Email is destroyed only on a proven refusal, and only
                 // when this call created it.
                 let cleanup = match (&leg, rejected) {
-                    (EmailLeg::Created(email), true) => {
-                        Some(discard_created_send_email(&mail, email).await)
-                    }
+                    (EmailLeg::Created(email), true) => Some(
+                        discard_created_send_email(
+                            &mail,
+                            &submission_account,
+                            email,
+                            created_state.as_ref(),
+                        )
+                        .await,
+                    ),
                     _ => None,
                 };
                 return Err(failed_submission(
@@ -1524,27 +1567,206 @@ pub(crate) fn send_raw_message(
     })
 }
 
-/// Destroy the Email a refused send created, and report how that cleanup
-/// ended. The outcome comes from `CompensationOutcome::from_error`, with one
-/// stated override: a decoded response missing the `destroyed(id)` result
-/// (mapped to `Protocol(PartialResponse)`, which `from_error` would call
-/// `Failed` for its acknowledged evidence) is `Unconfirmed` - the destroy may
-/// have applied.
-async fn discard_created_send_email(mail: &MailAccount, email_id: &EmailId) -> CompensationOutcome {
-    match destroy_emails(mail, [email_id.clone()], AccountOperation::Send).await {
-        Ok(()) => CompensationOutcome::Succeeded,
-        Err(error)
-            if matches!(
-                error.kind(),
-                bifrost_types::AccountErrorKind::Protocol(
-                    bifrost_types::ProtocolErrorKind::PartialResponse
-                )
-            ) =>
-        {
-            CompensationOutcome::Unconfirmed(error)
+/// How a refused send's cleanup of its own Email ended.
+#[derive(Debug)]
+enum SendCleanup {
+    /// The guarded destroy was sent; this is its compensation outcome.
+    Ran(CompensationOutcome),
+    /// The working copy was left where it is, for `reason` (support-only
+    /// text). `submitted_elsewhere`: an EmailSubmission names the Email, so
+    /// another client may already be sending this message.
+    Kept {
+        reason: &'static str,
+        submitted_elsewhere: bool,
+    },
+}
+
+/// Guarded destroys a refused send's cleanup tries before keeping the copy.
+const CLEANUP_ATTEMPTS: usize = 3;
+/// `Email/changes` pages one cleanup recheck reads before giving up.
+const CLEANUP_CHANGE_PAGES: usize = 8;
+
+/// Remove the Email a refused send created, unless anyone else has acted on
+/// it since. Once the refusal is answered the Email is a visible draft, and
+/// an Outlook user expects a refused send to leave no stray copy but never
+/// to lose what another device or a delegate did with it in between: an
+/// edit, a move to another folder, a flag, a submission of their own.
+///
+/// So the destroy is guarded by `ifInState` set to the Email state the
+/// send's own create (or import) answered with, the state that proves the
+/// Email untouched since it was made. A `stateMismatch` is provably not
+/// applied, and is rechecked with `Email/changes` from the guard: the Email
+/// named in `updated` or `destroyed` (or, contradicting its creation, in
+/// `created`) is kept; untouched, the destroy is retried guarded by the
+/// walk's `newState`. Before every attempt an `EmailSubmission/query` asks
+/// whether a submission names the Email (`ifInState` covers Email state
+/// only, and a submission need not move it); one that does keeps the copy
+/// and blocks replay. Any read that cannot establish safety (no usable
+/// state, a failed or inconsistent changes walk, a failed query, attempts
+/// exhausted) keeps the copy, because the destroy provably did not apply.
+/// A submission created between the query and the destroy without moving
+/// Email state is not seen, the limit `draft_discard` documents too.
+///
+/// A destroy that ran keeps its mapping: `CompensationOutcome::from_error`,
+/// with a decoded response missing the `destroyed(id)` result (mapped to
+/// `Protocol(PartialResponse)`) `Unconfirmed`, as the destroy may have
+/// applied. A destroy answered `notFound` keeps nothing: the Email is
+/// already gone, but this call did not remove it.
+async fn discard_created_send_email(
+    mail: &MailAccount,
+    submission: &SubmissionAccount,
+    email_id: &EmailId,
+    created_state: Option<&crate::core::id::ObjectState<Email>>,
+) -> SendCleanup {
+    const OP: AccountOperation = AccountOperation::Send;
+    let kept = |reason| SendCleanup::Kept {
+        reason,
+        submitted_elsewhere: false,
+    };
+    let Some(mut guard) = created_state
+        .filter(|state| !state.as_str().is_empty())
+        .cloned()
+    else {
+        return kept(
+            "the send's Email answer carried no state to guard the cleanup, so the message's working copy was kept",
+        );
+    };
+    for _ in 0..CLEANUP_ATTEMPTS {
+        match super::draft_update::email_submitted(submission, email_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return SendCleanup::Kept {
+                    reason: "an EmailSubmission names the message's Email, so it was kept and may be sending",
+                    submitted_elsewhere: true,
+                };
+            }
+            Err(_) => {
+                return kept(
+                    "the submission check before the cleanup failed, so the message's working copy was kept",
+                );
+            }
         }
-        Err(error) => CompensationOutcome::from_error(error),
+        let target = email_id.clone();
+        let destroyed = crate::sync::mail_set::execute(
+            mail,
+            crate::sync::mail_set::Guard::Exact(&guard),
+            || Ok(EmailSet::new().destroy([target.clone()])),
+        )
+        .await;
+        let mut response = match destroyed {
+            Ok(response) => response,
+            Err(error) if crate::sync::error::is_state_mismatch(&error) => {
+                match changed_since(mail, guard, email_id).await {
+                    Recheck::Untouched(next) => {
+                        guard = next;
+                        continue;
+                    }
+                    Recheck::Touched => {
+                        // The change may be a rival send filing (or, with
+                        // `onSuccessDestroyEmail`, removing) this Email: ask
+                        // again, so a rival submission still blocks replay.
+                        let submitted_elsewhere = matches!(
+                            super::draft_update::email_submitted(submission, email_id).await,
+                            Ok(true)
+                        );
+                        return SendCleanup::Kept {
+                            reason: if submitted_elsewhere {
+                                "another client submitted the message's Email after the refusal, so it was kept and may be sending"
+                            } else {
+                                "another client changed the message's Email after the refusal, so it was kept"
+                            },
+                            submitted_elsewhere,
+                        };
+                    }
+                    Recheck::Unknown => {
+                        return kept(
+                            "the Email changed and the cleanup could not read what changed, so the message's working copy was kept",
+                        );
+                    }
+                }
+            }
+            Err(error) => return SendCleanup::Ran(destroy_outcome(to_acct_err(OP)(error))),
+        };
+        let answer = response.destroyed(email_id);
+        if let Err(crate::Error::Set(set_error)) = &answer
+            && matches!(
+                set_error.error_type(),
+                crate::core::set::SetErrorType::NotFound
+            )
+        {
+            return kept("the message's Email was already gone when the cleanup ran");
+        }
+        return match crate::sync::mail_set::classify_set_response(
+            answer,
+            bifrost_types::ObjectId(mail.public_id(email_id.as_str())),
+            OP,
+        ) {
+            bifrost_types::ItemOutcome::Succeeded(_) => {
+                SendCleanup::Ran(CompensationOutcome::Succeeded)
+            }
+            bifrost_types::ItemOutcome::Failed(failure) => {
+                SendCleanup::Ran(destroy_outcome(failure.error))
+            }
+            bifrost_types::ItemOutcome::Uncertain(uncertain) => {
+                SendCleanup::Ran(CompensationOutcome::Unconfirmed(uncertain.error))
+            }
+        };
     }
+    kept("the Email kept changing under the cleanup, so the message's working copy was kept")
+}
+
+fn destroy_outcome(error: AccountError) -> CompensationOutcome {
+    if matches!(
+        error.kind(),
+        bifrost_types::AccountErrorKind::Protocol(
+            bifrost_types::ProtocolErrorKind::PartialResponse
+        )
+    ) {
+        CompensationOutcome::Unconfirmed(error)
+    } else {
+        CompensationOutcome::from_error(error)
+    }
+}
+
+/// What `Email/changes` from a refused cleanup guard says about the Email.
+enum Recheck {
+    /// Not named by any change; the destroy may be retried under this state.
+    Untouched(crate::core::id::ObjectState<Email>),
+    /// Named as updated, destroyed or created since the guard.
+    Touched,
+    /// The walk failed, did not correlate with its `sinceState`, gave no
+    /// usable `newState`, or did not finish within its page bound.
+    Unknown,
+}
+
+async fn changed_since(
+    mail: &MailAccount,
+    mut since: crate::core::id::ObjectState<Email>,
+    email_id: &EmailId,
+) -> Recheck {
+    for _ in 0..CLEANUP_CHANGE_PAGES {
+        let Ok(changes) = mail
+            .call(crate::email::EmailChanges::new(since.clone()))
+            .await
+        else {
+            return Recheck::Unknown;
+        };
+        if changes.old_state() != &since || changes.new_state().as_str().is_empty() {
+            return Recheck::Unknown;
+        }
+        if [changes.created(), changes.updated(), changes.destroyed()]
+            .iter()
+            .any(|ids| ids.contains(email_id))
+        {
+            return Recheck::Touched;
+        }
+        let more = changes.has_more_changes();
+        since = changes.into_new_state();
+        if !more {
+            return Recheck::Untouched(since);
+        }
+    }
+    Recheck::Unknown
 }
 
 pub(crate) fn draft_send(

@@ -259,7 +259,19 @@ pub(super) async fn email_submitted(
                 .limit(1),
         )
         .await?;
-    Ok(!found.ids().is_empty())
+    if !found.ids().is_empty() {
+        return Ok(true);
+    }
+    // An empty page proves no match only when it is the first page and the
+    // server allowed it a row (RFC 8620 s5.5 lets it lower `limit`, even to
+    // zero). Anything else proves nothing, and every caller is about to
+    // write on the strength of "not submitted", so it fails closed.
+    if found.position() != 0 || found.limit() == Some(0) {
+        return Err(crate::Error::MissingResponseField(
+            "an EmailSubmission/query page that can prove no submission names the Email",
+        ));
+    }
+    Ok(false)
 }
 
 /// One fresh Message-ID per call, kept across re-reads, under the domain of

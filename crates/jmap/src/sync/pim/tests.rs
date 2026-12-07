@@ -3197,6 +3197,20 @@ struct SendTransport {
     submission_seen: Arc<std::sync::atomic::AtomicBool>,
     submission_reply: Option<&'static str>,
     cleanup_reply: Option<&'static str>,
+    /// Guarded cleanup destroys still to be answered `stateMismatch`, as if
+    /// another writer moved the Email state after the refused send.
+    cleanup_mismatches: Arc<std::sync::atomic::AtomicUsize>,
+    /// The `Email/changes` list (`updated` or `destroyed`) naming the
+    /// created Email; `None` reports only an unrelated Email updated.
+    cleanup_touched: Option<&'static str>,
+    /// The writer behind a cleanup mismatch is a rival send: from then on
+    /// the eligibility query finds its submission.
+    cleanup_rival: bool,
+    /// `Email/changes` from the create state answers a first page with
+    /// `hasMoreChanges` that names only an unrelated Email.
+    cleanup_paged: bool,
+    /// The `limit` an `EmailSubmission/query` answer reports, if any.
+    submission_query_limit: Option<usize>,
     fail_submission: bool,
     fail_cancel: bool,
     /// Answer a submission update with neither `updated` nor `notUpdated`.
@@ -3269,6 +3283,11 @@ impl SendTransport {
             submission_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             submission_reply: None,
             cleanup_reply: None,
+            cleanup_mismatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cleanup_touched: None,
+            cleanup_rival: false,
+            cleanup_paged: false,
+            submission_query_limit: None,
             fail_submission,
             fail_cancel,
             omit_cancel: false,
@@ -3395,6 +3414,48 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
                 continue;
             }
+            if method == "Email/set"
+                && args["destroy"].is_array()
+                && !args["ifInState"].is_null()
+                && self
+                    .cleanup_mismatches
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |left| left.checked_sub(1),
+                    )
+                    .is_ok()
+            {
+                if self.cleanup_rival {
+                    self.rival_sent
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                responses.push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
+                continue;
+            }
+            if method == "Email/changes" {
+                let first_page = self.cleanup_paged
+                    && matches!(
+                        args["sinceState"].as_str(),
+                        Some("email-created-state" | "email-imported-state")
+                    );
+                let mut result = serde_json::json!({
+                    "accountId": account_id,
+                    "oldState": args["sinceState"],
+                    "newState": if first_page { "email-page-state" } else { "email-changed-state" },
+                    "hasMoreChanges": first_page,
+                    "created": [],
+                    "updated": ["unrelated-email"],
+                    "destroyed": []
+                });
+                if let Some(list) = self.cleanup_touched
+                    && !first_page
+                {
+                    result[list] = serde_json::json!(["email-created"]);
+                }
+                responses.push(serde_json::json!(["Email/changes", result, call_id]));
+                continue;
+            }
             if let Some(race) = &self.race
                 && method == "EmailSubmission/set"
                 && args["update"].is_object()
@@ -3463,17 +3524,23 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     ],
                     "notFound": []
                 }),
-                "EmailSubmission/query" => serde_json::json!({
-                    "accountId": account_id,
-                    "queryState": "submission-query",
-                    "canCalculateChanges": false,
-                    "position": 0,
-                    "ids": if self.rival_sent.load(std::sync::atomic::Ordering::Relaxed) {
-                        vec!["rival-submission"]
-                    } else {
-                        self.submission_query_ids.clone()
+                "EmailSubmission/query" => {
+                    let mut result = serde_json::json!({
+                        "accountId": account_id,
+                        "queryState": "submission-query",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "ids": if self.rival_sent.load(std::sync::atomic::Ordering::Relaxed) {
+                            vec!["rival-submission"]
+                        } else {
+                            self.submission_query_ids.clone()
+                        }
+                    });
+                    if let Some(limit) = self.submission_query_limit {
+                        result["limit"] = serde_json::json!(limit);
                     }
-                }),
+                    result
+                }
                 "EmailSubmission/get" => {
                     let (list, not_found) = self.submission_get.clone().unwrap_or_else(|| {
                         (
@@ -3551,6 +3618,8 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         }
                         if self.cleanup_reply == Some("missing") {
                             serde_json::json!({"accountId":account_id,"oldState":"before","newState":"after"})
+                        } else if self.cleanup_reply == Some("notfound") {
+                            serde_json::json!({"accountId":account_id,"oldState":args["ifInState"],"newState":args["ifInState"],"notDestroyed":{"email-created":{"type":"notFound"}}})
                         } else if self.cleanup_reply == Some("refused") {
                             serde_json::json!({"accountId":account_id,"oldState":"before","newState":"after","notDestroyed":{"email-created":{"type":"forbidden"}}})
                         } else {
@@ -5507,7 +5576,7 @@ async fn failed_send_message_submission_best_effort_destroys_created_email() {
     assert_eq!(sets.len(), 2, "create, followed by best-effort destroy");
     assert!(sets[0]["create"].is_object());
     assert_eq!(sets[1]["destroy"], serde_json::json!(["email-created"]));
-    assert!(sets[1].get("ifInState").is_none());
+    assert_eq!(sets[1]["ifInState"], "email-created-state");
     let submissions = transport.calls("EmailSubmission/set");
     assert_eq!(submissions.len(), 1);
     assert!(
@@ -6275,7 +6344,7 @@ async fn failed_raw_send_submission_best_effort_destroys_imported_email() {
     let destroys = transport.calls("Email/set");
     assert_eq!(destroys.len(), 1, "the imported email is destroyed");
     assert_eq!(destroys[0]["destroy"], serde_json::json!(["email-created"]));
-    assert!(destroys[0].get("ifInState").is_none());
+    assert_eq!(destroys[0]["ifInState"], "email-imported-state");
     let submissions = transport.calls("EmailSubmission/set");
     assert_eq!(submissions.len(), 1);
     assert!(
@@ -7534,6 +7603,134 @@ async fn partial_commit_refused_submission_cleanup_unconfirmed_keeps_refusal() {
         error.partial_commit().unwrap().compensations()[0].outcome(),
         CompensationOutcome::Unconfirmed(_)
     ));
+}
+/// A send whose submission is refused (`notCreated`) after its Email was
+/// created with an id, the one case the cleanup runs.
+async fn refused_send(transport: &SendTransport) -> AccountError {
+    send_message(
+        (crate::sync::registry::Slot::from_test(send_account(transport.clone()), send_state_map()))
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        0,
+        None,
+        basic_send_request(),
+    )
+    .await
+    .unwrap_err()
+}
+fn cleanup_destroys(transport: &SendTransport) -> Vec<serde_json::Value> {
+    transport
+        .calls("Email/set")
+        .into_iter()
+        .filter(|call| call.get("destroy").is_some())
+        .collect()
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_is_guarded_by_its_own_create_state() {
+    let transport = SendTransport::new(true, false, false, false);
+    let error = refused_send(&transport).await;
+    let destroys = cleanup_destroys(&transport);
+    assert_eq!(destroys.len(), 1);
+    assert_eq!(destroys[0]["ifInState"], "email-created-state");
+    assert!(matches!(
+        error.partial_commit().unwrap().compensations()[0].outcome(),
+        CompensationOutcome::Succeeded
+    ));
+    // The submission check ran before the destroy.
+    let sequence = transport.method_sequence();
+    let query = sequence
+        .iter()
+        .position(|method| method == "EmailSubmission/query")
+        .expect("submission check");
+    assert!(query < sequence.len() - 1);
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_keeps_an_email_another_client_changed() {
+    // Paged: the target is named only on the walk's second page.
+    for (touched, paged) in [("updated", false), ("destroyed", false), ("updated", true)] {
+        let mut transport = SendTransport::new(true, false, false, false);
+        transport
+            .cleanup_mismatches
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        transport.cleanup_touched = Some(touched);
+        transport.cleanup_paged = paged;
+        let error = refused_send(&transport).await;
+        assert_eq!(cleanup_destroys(&transport).len(), 1, "{touched} {paged}");
+        let record = error.partial_commit().unwrap();
+        assert!(record.compensations().is_empty(), "{touched}");
+        assert_eq!(record.steps()[0].effect(), Some(StepEffect::Created));
+        assert_eq!(record.steps()[0].replay(), StepReplay::Repeatable);
+    }
+}
+#[tokio::test]
+async fn a_rival_send_after_the_first_check_still_blocks_replay() {
+    // The rival lands between the first submission check and the guarded
+    // destroy, either filing the Email (a change the walk names) or
+    // without moving Email state the walk can attribute to it.
+    for touched in [Some("updated"), None] {
+        let mut transport = SendTransport::new(true, false, false, false);
+        transport
+            .cleanup_mismatches
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        transport.cleanup_touched = touched;
+        transport.cleanup_rival = true;
+        let error = refused_send(&transport).await;
+        assert_eq!(cleanup_destroys(&transport).len(), 1, "{touched:?}");
+        let record = error.partial_commit().unwrap();
+        assert!(record.compensations().is_empty(), "{touched:?}");
+        assert_eq!(
+            record.steps()[0].replay(),
+            StepReplay::Blocking,
+            "{touched:?}"
+        );
+    }
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_retries_past_unrelated_changes() {
+    let transport = SendTransport::new(true, false, false, false);
+    transport
+        .cleanup_mismatches
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let error = refused_send(&transport).await;
+    let destroys = cleanup_destroys(&transport);
+    assert_eq!(destroys.len(), 2);
+    assert_eq!(destroys[1]["ifInState"], "email-changed-state");
+    assert_eq!(
+        transport.calls("Email/changes")[0]["sinceState"],
+        "email-created-state"
+    );
+    assert!(matches!(
+        error.partial_commit().unwrap().compensations()[0].outcome(),
+        CompensationOutcome::Succeeded
+    ));
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_keeps_an_email_another_submission_names() {
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.submission_query_ids = vec!["rival-submission"];
+    let error = refused_send(&transport).await;
+    assert!(cleanup_destroys(&transport).is_empty());
+    let record = error.partial_commit().unwrap();
+    assert!(record.compensations().is_empty());
+    // That submission may be sending this message: no automatic replay.
+    assert_eq!(record.steps()[0].replay(), StepReplay::Blocking);
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_keeps_the_email_when_the_check_proves_nothing() {
+    // A zero-row page cannot show that no submission names the Email.
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.submission_query_limit = Some(0);
+    let error = refused_send(&transport).await;
+    assert!(cleanup_destroys(&transport).is_empty());
+    assert!(error.partial_commit().unwrap().compensations().is_empty());
+}
+#[tokio::test]
+async fn a_refused_sends_cleanup_records_nothing_for_an_email_already_gone() {
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.cleanup_reply = Some("notfound");
+    let error = refused_send(&transport).await;
+    assert_eq!(cleanup_destroys(&transport).len(), 1);
+    assert!(error.partial_commit().unwrap().compensations().is_empty());
 }
 #[tokio::test]
 async fn partial_commit_draft_send_missing_submission_result_requires_a_check() {
