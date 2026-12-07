@@ -2127,14 +2127,27 @@ mod tests {
             crate::cursor::WalkGeneration::for_test(1),
             100,
         );
-        let mut bytes = encode_ledger(&ledger);
-        // The lineage section precedes the empty purge table's 4-byte count:
-        // one row of a 4-byte key length, the 4-byte key, 4 bytes of attempts
-        // and the flag byte, after its count.
-        bytes.truncate(bytes.len() - (4 + 4 + 4 + 4 + 1 + 4));
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(decode_ledger(&bytes), Err(Error::Other(_))));
+        decode_ledger(&encode_ledger(&ledger)).expect("the complete row decodes");
+
+        // Let the encoder frame every table so new trailing sections cannot
+        // turn the missing budget into an unrelated framing error.
+        let without_budget = DebtLedger::from_parts(
+            ledger
+                .entries()
+                .map(|entry| (entry.key.clone(), entry.clone()))
+                .collect(),
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let result = decode_ledger(&encode_ledger(&without_budget));
+        assert!(
+            matches!(&result, Err(Error::Other(reason)) if reason == "ledger envelope: an entry's lineage has no budget row"),
+            "expected missing lineage budget, got {result:?}"
+        );
     }
 
     /// The audit is the whole point of compaction, so it must cross the durable
