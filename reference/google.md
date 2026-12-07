@@ -380,9 +380,11 @@ batch, and the `batchDelete` permission fallback's refused primary call is pure
 error-path traffic.
 
 This matters because one batch is routinely many requests: an inventory batch
-covers a `users.messages.list` page plus up to 32 concurrent
-hydration futures, whose requests share the Gmail data bound, and a mutation batch covers `batchModify` plus any
-label refresh and per-id TRASH fallback. The two remaining zero-valued sites are
+covers a `users.messages.list` page plus up to 32 concurrent hydration
+futures, whose requests share the Gmail data bound. A mutation verdict batch
+includes traffic since the previous verdict, which can include label refresh,
+404 responses or a refused permanent delete before the TRASH fallback.
+The two remaining zero-valued sites are
 genuinely synthetic - `discover_cursor_scopes` returns a constant, and a
 `discover_memberships` cache hit performs no request - and say so at the call
 site. Blob batches keep their own exact transferred size and do not use the
@@ -1616,31 +1618,26 @@ share a single `mutation_stream` driver:
     body was acknowledged becomes `Uncertain` with the failure attached, since
     part of the requested patch already landed. A retry-class error terminates
     the stream; fully resolved ids and ids with an acknowledged partial patch keep
-    their lanes in a non-final page ahead of `Terminated`. A sub-batch with no
-    acknowledged effect remains unreported unless its request was ambiguous in
-    flight, so the engine can re-issue it.
+    their lanes. Each request's final verdicts are emitted before the next
+    request, downgrade warning, or termination. A retry-class failure leaves
+    targets with no acknowledged or ambiguous effect available for retry.
 
-Shutdown of a mutation stream follows the TRANSMISSION EVIDENCE, not the loop
-that caught it. Before dispatch, cancellation ends the stream silently: no byte
-has crossed the side-effect boundary for the batch in hand, so nothing is owed.
-Once `batchModify` / `batchDelete` has been dispatched, dropping the future
-would lose writes Gmail may already have applied, and reporting them `Failed`
-would assert they did not land. For label patches, the driver preserves already
-resolved outcomes, reports ids with an acknowledged partial patch or an
-unanswered request as `Uncertain`, and leaves untouched ids unreported. For
-`batchDelete`, if that request itself is still unanswered, every dispatched id
-is `Uncertain`. The accounted items are emitted on a `PageBoundary::Page` batch
-(never `Final` - the operation did not complete), followed by
-`SyncEvent::Terminated` carrying
-`Transport(Network)` with a secondary
-`AttemptCause(TransmissionState::InFlight)`. That is the same rule
-`bifrost-imap` applies to an `InFlight` drop, and it is what routes a
-non-idempotent mutation to reconciliation rather than to a blind retry. The
-select is `biased` toward the request so an answer that has already arrived is
-classified normally even when the token fires in the same poll, and the
-driver's pending-event slot is drained BEFORE the shutdown check so the
-terminator parked behind accounted lanes cannot be swallowed by the token
-that produced it.
+Each bulk submission registers its stop with the account. Close stops the
+registered submissions synchronously. A stop ends input collection and fences
+every Gmail request in the submission, including label refresh, bisection,
+additional label bodies, and the TRASH fallback. The shared transport checks
+admission after capacity, holds and credentials are ready, on every wire
+attempt. An Outlook user detaching an account expects already decided results
+to remain visible and queued work to stop.
+
+Pulled targets that can still be kept off the wire report
+`StoppedBeforeDispatch`. A partial label write remains `Uncertain`. The
+request is polled first when stop races a ready response, so a completed
+answer is retained. An interrupted request already admitted at the wire
+boundary reports `Uncertain` with `InFlight` evidence, followed by
+`Terminated`. A clean stop ends the stream after accounting for buffered
+targets. Stopped and uncertain verdicts are published on non-final pages.
+
   - `Destroy` -> `users.messages.batchDelete`. On a parsed 403 Gmail reason of
     `forbidden` or `insufficientPermissions` it falls
     back to a label patch that moves the messages into `TRASH`,
@@ -1662,9 +1659,8 @@ that produced it.
     now succeeds instead fulfils the original request.
 
     Before dispatching the fallback, the driver sets its actual effect in the
-    shared progress ledger. Each successful trash sub-batch is recorded there as
-    `Downgraded` immediately, so normal completion, terminal failure and shutdown
-    all observe the same outcome. Failed and uncertain ids keep their lanes.
+    per-id progress ledger. Each resolved trash sub-batch is published as it
+    finishes. Failed and uncertain ids keep their lanes.
     `the_destroy_trash_fallback_downgrades_only_what_it_trashed` pins that lane
     preservation. `cancelled_trash_fallback_preserves_downgraded_sub_batch`
     cancels with one trash sub-batch acknowledged and another pending, asserting
@@ -1692,8 +1688,8 @@ Result classification:
 - Unsupported flags do not prevent representable flags in the same operation
   from reaching Gmail. Successfully modified ids produce a
   `MutationSuccess::Downgraded { actual: FlagsPartiallyApplied { unsupported } }`
-  outcome, preceded by a `WarningKind::StrategyDowngraded` warning. This replaces
-  the earlier deliberate all-or-nothing policy.
+  outcome. The driver emits `WarningKind::StrategyDowngraded` after the
+  decided batches.
 - An operation with NO representable half sends no request and changes nothing,
   so it takes no success lane at all: every id gets `ItemOutcome::Failed` with
   `Unsupported(UpdateFlags)` -> `RecoveryClass::Unsupported`, alongside the same
@@ -2350,14 +2346,11 @@ response rather than a positional three-tuple.
 
 ## Stream phases and watch registry boundary
 
-Changes, hydration and mutation use separate phase enums rather than boolean
-completion pairs. The change probe owns its cursor, and walking owns a validated
-start history id, so a profile-checked walk without that id is unconstructable.
-Hydration owns a deferred termination in its phase. Mutation pending output owns
-its continuation, preserving warning-before-batch ordering and delivery of
-uncertain outcomes followed by termination even after shutdown. Input exhaustion
-still emits exactly one Done; termination never adds Done. The obsolete test
-constructing a walking stream without its start id was removed with that state.
+Changes and hydration use separate phase enums. The change probe owns its
+cursor, and walking owns a validated start history id. Hydration owns a deferred
+termination in its phase. The mutation stream yields verdicts before polling
+the next request or yielding a warning or termination. Normal input exhaustion
+emits exactly one Done.
 
 Watch coordination is process-wide by design, not pending a Net-scoped store.
 Hold and concurrency registries are per-Net because they model local policy,

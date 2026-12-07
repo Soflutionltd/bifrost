@@ -450,7 +450,7 @@ pub(crate) fn skipped_outcomes(ids: &[ObjectId]) -> Vec<ItemOutcome<MutationSucc
 /// treating it as one silently downgrades a permanent delete into a move
 /// to Trash that is then reported as applied.
 ///
-/// The 403 can reach us in several shapes. `post_empty_json` converts a
+/// The 403 can reach us in several shapes. `post_no_content` converts a
 /// terminal HTTP error into `Error::Response` itself, but a 403 that
 /// surfaces from bifrost-net's retry loop retains its net error (with or
 /// without observation metadata): a plain

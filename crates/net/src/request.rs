@@ -294,6 +294,7 @@ pub struct RequestBuilder {
 }
 
 type ErrorObserver = Arc<dyn Fn(&FinalResponse) + Send + Sync>;
+type DispatchGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 type RedirectGuard = Arc<dyn Fn(&reqwest::Url, &reqwest::Url) -> bool + Send + Sync>;
 
 /// Backing state for the builder. Kept private so the request
@@ -364,6 +365,7 @@ struct RequestBuilderInner {
     error_observer: Option<ErrorObserver>,
     error_status_observer: Option<ErrorObserver>,
     redirect_guard: Option<RedirectGuard>,
+    dispatch_guard: Option<DispatchGuard>,
     hop_policy: Option<Arc<dyn crate::HopPolicy>>,
     /// The request URL is itself a credential: every error this request
     /// returns passes through [`Error::redact_request_text`].
@@ -417,6 +419,15 @@ impl RequestBuilder {
         guard: impl Fn(&reqwest::Url, &reqwest::Url) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.inner.redirect_guard = Some(Arc::new(guard));
+        self
+    }
+
+    /// Admit each wire attempt after transport capacity and credentials are ready.
+    /// Returning false ends the request with `Error::Cancelled`, retaining
+    /// prior attempt evidence. The guard runs on retries and redirects too.
+    #[must_use]
+    pub fn dispatch_guard(mut self, guard: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.inner.dispatch_guard = Some(Arc::new(guard));
         self
     }
 
@@ -563,6 +574,7 @@ impl RequestBuilder {
                 error_observer: None,
                 error_status_observer: None,
                 redirect_guard: None,
+                dispatch_guard: None,
                 hop_policy: None,
                 credential_url: false,
                 session_policy: false,
@@ -1382,6 +1394,7 @@ async fn exchange(
         error_observer,
         error_status_observer,
         redirect_guard,
+        dispatch_guard,
         hop_policy,
         // Applied by `send` and `send_streaming` around this function.
         credential_url: _,
@@ -1840,6 +1853,10 @@ async fn exchange(
                     }
                     Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
                 }
+            }
+
+            if dispatch_guard.as_ref().is_some_and(|admit| !admit()) {
+                return Err(Error::Cancelled);
             }
 
             // Numbered only now, so a bounce before dispatch never counts as

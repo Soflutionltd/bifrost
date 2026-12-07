@@ -148,6 +148,11 @@ fresh wire request: governor debit + outbound metering + body send
 (`send_streaming`) share `send_streaming_inner`; the buffered path
 drains the body through the same metering reader.
 
+A provider can install a `RequestBuilder::dispatch_guard` on an exchange.
+The guard runs after capacity and credentials are ready for each wire attempt,
+including retries and redirects. A refusal ends the exchange with cancellation
+and preserves prior attempt evidence.
+
 URL text is parsed at request construction; a malformed URL is a deferred
 `InvalidRequest` raised before admission or credential lookup. `AccountNet::request`
 also accepts an owned `reqwest::Url`. Exchange hops, redirect steps and redirect

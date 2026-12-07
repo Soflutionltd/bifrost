@@ -2,26 +2,23 @@
 //!
 //! The driver translates the operation once per stream, posts batches
 //! against `users.messages.batchModify` / `batchDelete`, and emits
-//! per-id `ItemOutcome<MutationSuccess>` lanes for transmitted batches.
+//! per-id verdicts as requests resolve them.
 //! Errors funnel through `account_error::into_account_error`; the driver
 //! never reaches for `RecoveryClass` directly.
-//!
-//! The trait signature is `AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>>`.
-//! Per-batch outcomes use the `MutationApply` internal enum before being
-//! lifted into `SyncEvent` at the stream boundary.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bifrost_types::{
     AccountError, AccountOperation, AccountStream, Batch, BatchFailure, BatchSuccess,
-    BatchUncertain, ContainerId, FlagOp, ItemOutcome, LabelId, MembershipScope, MutationEffect,
-    MutationSuccess, ObjectId, PageBoundary, SyncEvent, Warning, WarningKind,
+    BatchUncertain, BulkAdmissionGate, BulkMutationOutcome, BulkMutationStream, BulkStop,
+    ContainerId, FlagOp, ItemOutcome, LabelId, MembershipScope, MutationEffect, MutationSuccess,
+    ObjectId, PageBoundary, SyncEvent, Warning, WarningKind,
 };
-use futures::{StreamExt, stream};
+use futures::StreamExt;
 use serde::Serialize;
-use tokio_util::sync::CancellationToken;
 
 use crate::client::GmailClient;
 use crate::error::Error as GmailError;
@@ -45,55 +42,38 @@ use super::scopes::{ScopeCache, labels_for_flags, refresh_scope_snapshot};
 /// delete fanout.
 const MAX_404_BISECTION_REQUESTS: usize = 128;
 
-#[cfg(test)]
-pub(crate) fn bulk_set_flags(
+pub(crate) fn bulk_set_flags_with_stop(
     client: Arc<GmailClient>,
     cache: ScopeCache,
     targets: AccountStream<ObjectId>,
     op: FlagOp,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bulk_set_flags_cancellable(client, cache, targets, op, CancellationToken::new())
-}
-
-pub(crate) fn bulk_set_flags_cancellable(
-    client: Arc<GmailClient>,
-    cache: ScopeCache,
-    targets: AccountStream<ObjectId>,
-    op: FlagOp,
-    shutdown: CancellationToken,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    stop: BulkStop,
+    gate: Arc<BulkAdmissionGate>,
+) -> BulkMutationStream {
     if let Err(error) = op.validate_for_account(bifrost_types::Protocol::Gmail) {
-        return Box::pin(stream::once(async move { SyncEvent::Terminated(error) }));
+        return Box::pin(futures::stream::once(async move {
+            SyncEvent::Terminated(error)
+        }));
     }
-    mutation_stream(client, cache, targets, MutationKind::SetFlags(op), shutdown)
-}
-
-#[cfg(test)]
-pub(crate) fn bulk_move(
-    client: Arc<GmailClient>,
-    cache: ScopeCache,
-    targets: AccountStream<ObjectId>,
-    destination: MembershipScope,
-    source: Option<MembershipScope>,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bulk_move_cancellable(
+    mutation_stream(
         client,
         cache,
         targets,
-        destination,
-        source,
-        CancellationToken::new(),
+        MutationKind::SetFlags(op),
+        stop,
+        gate,
     )
 }
 
-pub(crate) fn bulk_move_cancellable(
+pub(crate) fn bulk_move_with_stop(
     client: Arc<GmailClient>,
     cache: ScopeCache,
     targets: AccountStream<ObjectId>,
     destination: MembershipScope,
     source: Option<MembershipScope>,
-    shutdown: CancellationToken,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
+    stop: BulkStop,
+    gate: Arc<BulkAdmissionGate>,
+) -> BulkMutationStream {
     mutation_stream(
         client,
         cache,
@@ -102,284 +82,198 @@ pub(crate) fn bulk_move_cancellable(
             destination,
             source,
         },
-        shutdown,
+        stop,
+        gate,
     )
 }
 
-#[cfg(test)]
-pub(crate) fn bulk_destroy(
+pub(crate) fn bulk_destroy_with_stop(
     client: Arc<GmailClient>,
     cache: ScopeCache,
     targets: AccountStream<ObjectId>,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    bulk_destroy_cancellable(client, cache, targets, CancellationToken::new())
-}
-
-pub(crate) fn bulk_destroy_cancellable(
-    client: Arc<GmailClient>,
-    cache: ScopeCache,
-    targets: AccountStream<ObjectId>,
-    shutdown: CancellationToken,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    mutation_stream(client, cache, targets, MutationKind::Destroy, shutdown)
+    stop: BulkStop,
+    gate: Arc<BulkAdmissionGate>,
+) -> BulkMutationStream {
+    mutation_stream(client, cache, targets, MutationKind::Destroy, stop, gate)
 }
 
 fn mutation_stream(
     client: Arc<GmailClient>,
     cache: ScopeCache,
-    targets: AccountStream<ObjectId>,
+    mut targets: AccountStream<ObjectId>,
     kind: MutationKind,
-    shutdown: CancellationToken,
-) -> AccountStream<SyncEvent<ItemOutcome<MutationSuccess>>> {
-    // One batch here is one `batchModify` / `batchDelete` call plus any
-    // label refresh and any per-id TRASH fallback the driver had to
-    // fall back on, so the accumulator is what makes those fallback
-    // requests visible rather than free.
+    stop: BulkStop,
+    gate: Arc<BulkAdmissionGate>,
+) -> BulkMutationStream {
+    gate.register(&stop);
+    let operation = kind.operation();
     let (client, tally) = client.metered();
-    let client = Arc::new(client);
-    let state = MutationState {
-        client,
-        tally,
-        cache,
-        targets,
-        kind,
-        patch: None,
-        pending_target: None,
-        phase: MutationPhase::Reading,
-        shutdown,
-    };
-
-    Box::pin(stream::unfold(state, |mut state| async move {
-        // The pending event is drained BEFORE the shutdown check.
-        // Cancellation of a dispatched batch parks a `Terminated` here
-        // behind the uncertain lanes; testing the token first would
-        // swallow it and turn the very evidence this stream owes the
-        // engine back into a silent disappearance.
-        match std::mem::replace(&mut state.phase, MutationPhase::Ended) {
-            MutationPhase::Pending { event, next } => {
-                state.phase = match next {
-                    MutationResume::Reading => MutationPhase::Reading,
-                    MutationResume::Done => MutationPhase::Done,
-                    MutationResume::Ended => MutationPhase::Ended,
-                };
-                return Some((event, state));
+    let dispatched = Arc::new(AtomicBool::new(false));
+    let client = Arc::new(client.with_dispatch_guard({
+        let stop = stop.clone();
+        let dispatched = Arc::clone(&dispatched);
+        move || {
+            if !gate.try_admit(&stop) {
+                // Close may be between fencing the registry and waking
+                // this submission. Treat the refusal as a stop immediately.
+                stop.stop();
+                return false;
             }
-            MutationPhase::Ended => return None,
-            phase => state.phase = phase,
+            dispatched.store(true, Ordering::Relaxed);
+            true
         }
-        if state.shutdown.is_cancelled() {
-            return None;
-        }
-        if matches!(state.phase, MutationPhase::Done) {
-            state.phase = MutationPhase::Ended;
-            return Some((SyncEvent::Done(None), state));
-        }
-
-        if state.patch.is_none() {
-            match &state.kind {
-                MutationKind::SetFlags(op) => {
-                    let labels_result = tokio::select! {
-                        () = state.shutdown.cancelled() => return None,
-                        result = labels_for_flags(&state.client, &state.cache) => result,
-                    };
-                    let labels = match labels_result {
-                        Ok(labels) => labels,
-                        Err(error) => {
-                            state.phase = MutationPhase::Ended;
-                            let account_error = account_error::into_account_error(
-                                error,
-                                GmailErrorContext::mutation(AccountOperation::UpdateFlags),
-                            );
-                            return Some((SyncEvent::Terminated(account_error), state));
-                        }
-                    };
-                    let mut patch = translate_flag_op(op, &labels);
-                    if has_unresolved_label_id(&patch, &labels) {
-                        let refreshed = tokio::select! {
-                            () = state.shutdown.cancelled() => return None,
-                            result = refresh_scope_snapshot(&state.client, &state.cache) => result,
-                        };
-                        let labels = match refreshed {
-                            Ok(snapshot) => snapshot.labels,
-                            Err(error) => {
-                                state.phase = MutationPhase::Ended;
-                                let account_error = account_error::into_account_error(
-                                    error,
-                                    GmailErrorContext::mutation(AccountOperation::UpdateFlags),
-                                );
-                                return Some((SyncEvent::Terminated(account_error), state));
-                            }
-                        };
-                        patch = translate_flag_op(op, &labels);
-                    }
-                    state.patch = Some(Ok(patch));
-                }
-                MutationKind::Move {
-                    destination,
-                    source,
-                } => {
-                    state.patch = Some(move_patch(destination, source.as_ref()));
-                }
-                MutationKind::Destroy => {}
-            }
-        }
-
-        let mut ids = Vec::new();
-        if let Some(id) = state.pending_target.take() {
-            ids.push(id);
-        }
-        let mut targets_exhausted = false;
-        while ids.len() < GMAIL_BATCH_MODIFY_LIMIT {
-            let next = tokio::select! {
-                () = state.shutdown.cancelled() => return None,
-                next = state.targets.next() => next,
-            };
-            match next {
-                Some(id) => ids.push(id),
-                None => {
-                    targets_exhausted = true;
-                    break;
-                }
-            }
-        }
-        if !targets_exhausted && ids.len() == GMAIL_BATCH_MODIFY_LIMIT {
-            let next = tokio::select! {
-                () = state.shutdown.cancelled() => return None,
-                next = state.targets.next() => next,
-            };
-            match next {
-                Some(id) => state.pending_target = Some(id),
-                None => targets_exhausted = true,
-            }
-        }
-        if ids.is_empty() {
-            state.phase = MutationPhase::Ended;
-            return Some((SyncEvent::Done(None), state));
-        }
-
-        let operation = state.kind.operation();
-        let started = Instant::now();
-        // Last preemption point that costs nothing: no byte has crossed
-        // the side-effect boundary for this batch yet, so ending here
-        // reports nothing and loses nothing.
-        if state.shutdown.is_cancelled() {
-            return None;
-        }
-        let body_count = match &state.kind {
-            MutationKind::SetFlags(_) | MutationKind::Move { .. } => {
-                let patch = state
-                    .patch
-                    .clone()
-                    .unwrap_or_else(|| Ok(LabelPatch::default()));
-                patch
-                    .as_ref()
-                    .map_or(0, |patch| batch_modify_bodies(&ids, patch).len())
-            }
-            MutationKind::Destroy => 1,
-        };
-        let mutation_progress = Arc::new(Mutex::new(MutationProgress::new(&ids, body_count)));
-        let progress_for_operation = Arc::clone(&mutation_progress);
-        let operation_future = async {
-            match &state.kind {
-                MutationKind::Destroy => {
-                    apply_destroy(&state.client, &ids, Arc::clone(&progress_for_operation)).await
-                }
-                MutationKind::SetFlags(_) | MutationKind::Move { .. } => {
-                    let patch = state
-                        .patch
-                        .clone()
-                        .unwrap_or_else(|| Ok(LabelPatch::default()));
-                    apply_label_patch_tracked(
-                        &state.client,
-                        &ids,
-                        patch,
-                        operation,
-                        Arc::clone(&progress_for_operation),
-                    )
-                    .await
-                }
-            }
-        };
-        let event = tokio::select! {
-            // Biased so a request that has already answered is
-            // classified normally even when the token fires in the same
-            // poll; cancellation must never discard a completed answer.
+    }));
+    Box::pin(async_stream::stream! {
+        let patch = tokio::select! {
             biased;
-            event = operation_future => event,
-            () = state.shutdown.cancelled() => {
-                // Preserve completed outcomes, then mark only ids with a
-                // partial write or an unanswered request as uncertain.
-                // Unattempted ids have no lane yet and remain for the
-                // engine to re-issue after this stream terminates.
-                let error = account_error::shutdown_inflight_error(operation);
-                let accounted = mutation_progress
-                    .lock()
-                    .expect("mutation progress lock poisoned")
-                    .outcomes_before_stop(&error);
-                MutationApply::Terminate {
-                    accounted,
-                    error,
+            () = stop.stopped() => return,
+            patch = prepare_patch(&client, &cache, &kind) => patch,
+        };
+        let patch = match patch {
+            Ok(patch) => patch,
+            Err(error) => {
+                if !stop.is_stopped() {
+                    yield SyncEvent::Terminated(error);
                 }
+                return;
             }
         };
-
-        match event {
-            MutationApply::Batch { items, warning } => {
-                if targets_exhausted {
-                    state.phase = MutationPhase::Done;
-                }
-                let batch = SyncEvent::Batch(Batch {
-                    items,
-                    page_boundary: if targets_exhausted {
-                        PageBoundary::Final
-                    } else {
-                        PageBoundary::Page
-                    },
-                    server_latency: started.elapsed(),
-                    bytes_in: state.tally.take(),
-                    checkpoint: None,
-                });
-                if let Some(warning) = warning {
-                    state.phase = MutationPhase::Pending {
-                        event: batch,
-                        next: if targets_exhausted {
-                            MutationResume::Done
-                        } else {
-                            MutationResume::Reading
-                        },
-                    };
-                    Some((SyncEvent::Warning(warning), state))
-                } else {
-                    Some((batch, state))
-                }
-            }
-            MutationApply::Terminate { accounted, error } => {
-                state.phase = MutationPhase::Ended;
-                if accounted.is_empty() {
-                    return Some((terminate_event(error), state));
-                }
-                // Ids the bisection already resolved get their lane
-                // before the stream ends. The boundary is `Page`, never
-                // `Final`: the operation did not complete, and claiming
-                // a final page would tell the engine the remaining
-                // targets were considered.
-                state.phase = MutationPhase::Pending {
-                    event: terminate_event(error),
-                    next: MutationResume::Ended,
+        let mut lookahead = None;
+        loop {
+            let mut ids: Vec<_> = lookahead.take().into_iter().collect();
+            let exhausted = loop {
+                let next = tokio::select! {
+                    biased;
+                    () = stop.stopped() => break false,
+                    next = targets.next() => next,
                 };
-                Some((
-                    SyncEvent::Batch(Batch {
-                        items: accounted,
-                        page_boundary: PageBoundary::Page,
-                        server_latency: started.elapsed(),
-                        bytes_in: state.tally.take(),
-                        checkpoint: None,
-                    }),
-                    state,
-                ))
+                match next {
+                    Some(id) if ids.len() < GMAIL_BATCH_MODIFY_LIMIT => ids.push(id),
+                    Some(id) => {
+                        lookahead = Some(id);
+                        break false;
+                    }
+                    None => break true,
+                }
+            };
+            let publication = Publication {
+                started: Instant::now(),
+                tally: &tally,
+            };
+            if stop.is_stopped() {
+                ids.extend(lookahead.take());
+                if !ids.is_empty() {
+                    yield publication.batch(stopped_outcomes(ids), false);
+                }
+                return;
+            }
+            if ids.is_empty() {
+                yield SyncEvent::Done(None);
+                return;
+            }
+
+            let events = batch_events(
+                MutationRequest { client: &client, stop: &stop, dispatched: &dispatched },
+                &ids,
+                patch.clone(),
+                operation,
+                publication,
+                exhausted,
+            );
+            futures::pin_mut!(events);
+            while let Some(event) = events.next().await {
+                if matches!(event, SyncEvent::Terminated(_)) {
+                    // The lookahead also belongs to this submission. It never
+                    // entered the failed request, so a stop can still account for it.
+                    if stop.is_stopped() && let Some(id) = lookahead.take() {
+                        yield stopped_batch(id);
+                    }
+                    yield event;
+                    return;
+                }
+                yield event;
+            }
+            if stop.is_stopped() {
+                if let Some(id) = lookahead.take() {
+                    yield stopped_batch(id);
+                }
+                return;
+            }
+            if exhausted {
+                yield SyncEvent::Done(None);
+                return;
             }
         }
-    }))
+    })
+}
+
+async fn prepare_patch(
+    client: &Arc<GmailClient>,
+    cache: &ScopeCache,
+    kind: &MutationKind,
+) -> Result<Option<Result<LabelPatch, MoveRefusal>>, AccountError> {
+    match kind {
+        MutationKind::SetFlags(op) => {
+            let context = || GmailErrorContext::mutation(AccountOperation::UpdateFlags);
+            let labels = labels_for_flags(client, cache)
+                .await
+                .map_err(|error| account_error::into_account_error(error, context()))?;
+            let mut patch = translate_flag_op(op, &labels);
+            if has_unresolved_label_id(&patch, &labels) {
+                let snapshot = refresh_scope_snapshot(client, cache)
+                    .await
+                    .map_err(|error| account_error::into_account_error(error, context()))?;
+                patch = translate_flag_op(op, &snapshot.labels);
+            }
+            Ok(Some(Ok(patch)))
+        }
+        MutationKind::Move {
+            destination,
+            source,
+        } => Ok(Some(move_patch(destination, source.as_ref()))),
+        MutationKind::Destroy => Ok(None),
+    }
+}
+
+struct Publication<'a> {
+    started: Instant,
+    tally: &'a crate::client::ByteTally,
+}
+
+impl Publication<'_> {
+    fn batch(
+        &self,
+        items: Vec<BulkMutationOutcome>,
+        final_page: bool,
+    ) -> SyncEvent<BulkMutationOutcome> {
+        SyncEvent::Batch(Batch {
+            items,
+            page_boundary: if final_page {
+                PageBoundary::Final
+            } else {
+                PageBoundary::Page
+            },
+            server_latency: self.started.elapsed(),
+            bytes_in: self.tally.take(),
+            checkpoint: None,
+        })
+    }
+}
+
+fn stopped_outcomes(ids: impl IntoIterator<Item = ObjectId>) -> Vec<BulkMutationOutcome> {
+    ids.into_iter()
+        .map(BulkMutationOutcome::StoppedBeforeDispatch)
+        .collect()
+}
+
+fn stopped_batch(id: ObjectId) -> SyncEvent<BulkMutationOutcome> {
+    SyncEvent::Batch(Batch {
+        items: stopped_outcomes([id]),
+        page_boundary: PageBoundary::Page,
+        server_latency: std::time::Duration::ZERO,
+        bytes_in: 0,
+        checkpoint: None,
+    })
 }
 
 /// Whether translation left a well-formed `$gmail-label:<id>:<name>` flag
@@ -414,61 +308,13 @@ impl MutationKind {
     }
 }
 
-// Pending output owns its continuation. In particular, cancellation evidence
-// must be delivered before consulting shutdown again.
-enum MutationPhase {
-    Reading,
-    Done,
-    Ended,
-    Pending {
-        event: SyncEvent<ItemOutcome<MutationSuccess>>,
-        next: MutationResume,
-    },
-}
-
-enum MutationResume {
-    Reading,
-    Done,
-    Ended,
-}
-
-struct MutationState {
-    client: Arc<GmailClient>,
-    tally: crate::client::ByteTally,
-    cache: ScopeCache,
-    targets: AccountStream<ObjectId>,
-    kind: MutationKind,
-    patch: Option<Result<LabelPatch, MoveRefusal>>,
-    pending_target: Option<ObjectId>,
-    phase: MutationPhase,
-    shutdown: CancellationToken,
-}
-
-enum MutationApply {
-    Batch {
-        items: Vec<ItemOutcome<MutationSuccess>>,
-        warning: Option<Warning>,
-    },
-    /// The stream must end. `accounted` carries the outcomes of ids the
-    /// driver has resolved or partially applied before the terminal error
-    /// arrived. These ids are emitted as one batch ahead of `Terminated`;
-    /// ids with no acknowledged effect and no ambiguous request stay
-    /// unreported so the engine can re-issue them.
-    Terminate {
-        accounted: Vec<ItemOutcome<MutationSuccess>>,
-        error: AccountError,
-    },
-}
-
-/// Evidence for one mutation batch across its requests.
-///
-/// A label body may be sent several times while its ids are bisected after a
-/// 404, so each id counts a body at most once. Finished outcomes are retained
-/// if a later request terminates or shutdown drops the operation future.
+/// Evidence across label bodies and 404 subdivisions. A published id stays
+/// resolved so stopping a later request cannot publish it a second time.
 struct MutationProgress {
     ids: Vec<ObjectId>,
     positions: HashMap<String, Vec<usize>>,
     body_count: usize,
+    remaining: usize,
     completed_effect: Option<MutationEffect>,
     states: Vec<MutationIdProgress>,
 }
@@ -480,6 +326,7 @@ enum MutationIdProgress {
         in_flight: bool,
     },
     Finished(ItemOutcome<MutationSuccess>),
+    Published,
 }
 
 impl MutationProgress {
@@ -492,6 +339,7 @@ impl MutationProgress {
             ids: ids.to_vec(),
             positions,
             body_count,
+            remaining: ids.len(),
             completed_effect: None,
             states: ids
                 .iter()
@@ -547,7 +395,7 @@ impl MutationProgress {
                         }
                         *acknowledged_bodies == self.body_count
                     }
-                    MutationIdProgress::Finished(_) => false,
+                    MutationIdProgress::Finished(_) | MutationIdProgress::Published => false,
                 };
                 if complete {
                     let output = if let Some(actual) = &self.completed_effect {
@@ -608,31 +456,46 @@ impl MutationProgress {
         }
     }
 
-    fn completed_outcomes(&self) -> Vec<ItemOutcome<MutationSuccess>> {
-        self.states
-            .iter()
-            .filter_map(|state| match state {
-                MutationIdProgress::Finished(outcome) => Some(outcome.clone()),
-                MutationIdProgress::Active { .. } => None,
+    fn take_completed(&mut self) -> Vec<BulkMutationOutcome> {
+        let outcomes: Vec<_> = self
+            .states
+            .iter_mut()
+            .filter_map(|state| {
+                if !matches!(state, MutationIdProgress::Finished(_)) {
+                    return None;
+                }
+                let MutationIdProgress::Finished(outcome) =
+                    std::mem::replace(state, MutationIdProgress::Published)
+                else {
+                    unreachable!("finished outcome");
+                };
+                Some(BulkMutationOutcome::Outcome(outcome))
             })
-            .collect()
+            .collect();
+        self.remaining -= outcomes.len();
+        outcomes
     }
 
-    fn outcomes_before_stop(&self, error: &AccountError) -> Vec<ItemOutcome<MutationSuccess>> {
+    fn outcomes_before_stop(
+        &self,
+        error: &AccountError,
+        stopped: bool,
+    ) -> Vec<BulkMutationOutcome> {
         self.ids
             .iter()
             .zip(&self.states)
             .filter_map(|(id, state)| match state {
-                MutationIdProgress::Finished(outcome) => Some(outcome.clone()),
+                MutationIdProgress::Finished(outcome) => {
+                    Some(BulkMutationOutcome::Outcome(outcome.clone()))
+                }
                 MutationIdProgress::Active {
                     acknowledged_bodies,
                     ..
                 } if *acknowledged_bodies > 0 => {
                     // The per-id ledger knows about earlier accepted bodies;
                     // the failing request's error alone cannot describe them.
-                    Some(ItemOutcome::Uncertain(BatchUncertain::new(
-                        id.clone(),
-                        error.clone(),
+                    Some(BulkMutationOutcome::Outcome(ItemOutcome::Uncertain(
+                        BatchUncertain::new(id.clone(), error.clone()),
                     )))
                 }
                 MutationIdProgress::Active {
@@ -640,7 +503,7 @@ impl MutationProgress {
                 } => {
                     let outcome = ItemOutcome::from_submission_error(id.clone(), error.clone());
                     match outcome {
-                        ItemOutcome::Uncertain(_) => Some(outcome),
+                        ItemOutcome::Uncertain(_) => Some(BulkMutationOutcome::Outcome(outcome)),
                         // A known refusal leaves these ids for re-issue after
                         // termination, just as an unattempted request does.
                         ItemOutcome::Failed(_) => None,
@@ -649,19 +512,25 @@ impl MutationProgress {
                         }
                     }
                 }
-                MutationIdProgress::Active { .. } => None,
+                MutationIdProgress::Active { .. } if stopped => {
+                    Some(BulkMutationOutcome::StoppedBeforeDispatch(id.clone()))
+                }
+                MutationIdProgress::Active { .. } | MutationIdProgress::Published => None,
             })
             .collect()
     }
 }
 
-async fn apply_label_patch_tracked(
-    client: &GmailClient,
+struct LocalVerdicts {
+    items: Vec<ItemOutcome<MutationSuccess>>,
+    warning: Option<Warning>,
+}
+
+fn label_patch(
     ids: &[ObjectId],
     patch: Result<LabelPatch, MoveRefusal>,
     operation: AccountOperation,
-    progress: Arc<Mutex<MutationProgress>>,
-) -> MutationApply {
+) -> Result<LabelPatch, LocalVerdicts> {
     // Scope errors and future operations are request refusals, not flag tokens.
     let patch = match patch {
         Ok(patch) if !patch.unsupported_operation => patch,
@@ -675,18 +544,18 @@ async fn apply_label_patch_tracked(
                 GmailError::invalid_request(operation, detail),
                 GmailErrorContext::mutation(operation),
             );
-            return MutationApply::Batch {
+            return Err(LocalVerdicts {
                 items: failed_outcomes(ids, &error),
                 warning: None,
-            };
+            });
         }
     };
     if patch.add_label_ids.is_empty() && patch.remove_label_ids.is_empty() {
         if patch.unsupported_flags.is_empty() {
-            return MutationApply::Batch {
+            return Err(LocalVerdicts {
                 items: skipped_outcomes(ids),
                 warning: None,
-            };
+            });
         }
         // Nothing Gmail can express, so no request goes out and nothing
         // changes. This is NOT a success of any flavour: `Skipped` claims
@@ -707,59 +576,12 @@ async fn apply_label_patch_tracked(
             ),
             GmailErrorContext::mutation(operation),
         );
-        return MutationApply::Batch {
+        return Err(LocalVerdicts {
             items: failed_outcomes(ids, &error),
             warning: Some(unsupported_flags_warning(&patch.unsupported_flags)),
-        };
+        });
     }
-    let mut live_ids = ids.to_vec();
-    let mut bisection_budget = NotFoundBisectionBudget::new(MAX_404_BISECTION_REQUESTS);
-    for (body_index, body) in batch_modify_bodies(ids, &patch).into_iter().enumerate() {
-        if live_ids.is_empty() {
-            break;
-        }
-        match apply_label_patch_body(
-            client,
-            &live_ids,
-            &body,
-            LabelPatchBodyContext {
-                operation,
-                unsupported: &patch.unsupported_flags,
-                body_index,
-                progress: &progress,
-                bisection_budget: &mut bisection_budget,
-            },
-        )
-        .await
-        {
-            Ok(next_live_ids) => live_ids = next_live_ids,
-            Err(error) => {
-                let accounted = progress
-                    .lock()
-                    .expect("mutation progress lock poisoned")
-                    .outcomes_before_stop(&error);
-                return MutationApply::Terminate { accounted, error };
-            }
-        }
-    }
-    MutationApply::Batch {
-        items: progress
-            .lock()
-            .expect("mutation progress lock poisoned")
-            .completed_outcomes(),
-        warning: (!patch.unsupported_flags.is_empty())
-            .then(|| unsupported_flags_warning(&patch.unsupported_flags)),
-    }
-}
-
-/// Apply one label body, bisecting its ids on 404 and returning only the ids
-/// that succeeded so the caller can carry them into the next label body.
-struct LabelPatchBodyContext<'a> {
-    operation: AccountOperation,
-    unsupported: &'a [String],
-    body_index: usize,
-    progress: &'a Arc<Mutex<MutationProgress>>,
-    bisection_budget: &'a mut NotFoundBisectionBudget,
+    Ok(patch)
 }
 
 /// Shared by the label bodies of one input batch. Calls before any 404 are
@@ -814,79 +636,221 @@ fn bisection_budget_error(operation: AccountOperation, limit: usize) -> AccountE
     )
 }
 
-async fn apply_label_patch_body(
-    client: &GmailClient,
-    ids: &[ObjectId],
-    template: &BatchModifyRequest,
-    context: LabelPatchBodyContext<'_>,
-) -> Result<Vec<ObjectId>, AccountError> {
-    let LabelPatchBodyContext {
-        operation,
-        unsupported,
-        body_index,
-        progress,
-        bisection_budget,
-    } = context;
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut pending = vec![ids.to_vec()];
-    let mut live_ids = Vec::new();
-    while let Some(part) = pending.pop() {
-        let body = BatchModifyRequest {
-            ids: part.iter().map(|id| id.0.clone()).collect(),
-            add_label_ids: template.add_label_ids.clone(),
-            remove_label_ids: template.remove_label_ids.clone(),
-        };
-        if !bisection_budget.before_request() {
-            return Err(bisection_budget_error(operation, bisection_budget.limit));
+enum BatchEnd {
+    Stopped,
+    Failed(AccountError),
+}
+
+impl BatchEnd {
+    fn evidence(&self, operation: AccountOperation) -> AccountError {
+        match self {
+            Self::Stopped => {
+                AccountError::account_closed(operation, bifrost_types::Protocol::Gmail)
+            }
+            Self::Failed(error) => error.clone(),
         }
-        progress
-            .lock()
-            .expect("mutation progress lock poisoned")
-            .begin(&part);
-        match post_empty_json(
-            client,
-            "/messages/batchModify",
-            &body,
-            bifrost_net::ReplayPolicy::Idempotent,
-        )
-        .await
-        {
-            Ok(()) => {
-                progress
-                    .lock()
-                    .expect("mutation progress lock poisoned")
-                    .acknowledge(&part, body_index, unsupported);
-                live_ids.extend(part);
-            }
-            Err(error) if is_not_found(&error) && part.len() > 1 => {
-                progress
-                    .lock()
-                    .expect("mutation progress lock poisoned")
-                    .end_request(&part);
-                if !bisection_budget.start_after_not_found() {
-                    return Err(bisection_budget_error(operation, bisection_budget.limit));
+    }
+}
+
+enum RequestResult {
+    Answer(crate::Result<()>),
+    Stopped { dispatched: bool },
+}
+
+struct MutationRequest<'a> {
+    client: &'a GmailClient,
+    stop: &'a BulkStop,
+    dispatched: &'a AtomicBool,
+}
+
+impl MutationRequest<'_> {
+    async fn post(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        replay: bifrost_net::ReplayPolicy,
+    ) -> RequestResult {
+        self.dispatched.store(false, Ordering::Relaxed);
+        tokio::select! {
+            // A ready answer wins. Net checks admission after its waits,
+            // including on retries, so this poll cannot admit work past stop.
+            biased;
+            result = self.client.post_no_content(path, body, replay) => {
+                if result.is_err() && self.stop.is_stopped()
+                    && !self.dispatched.load(Ordering::Relaxed)
+                {
+                    RequestResult::Stopped { dispatched: false }
+                } else {
+                    RequestResult::Answer(result)
                 }
-                let midpoint = part.len() / 2;
-                pending.push(part[midpoint..].to_vec());
-                pending.push(part[..midpoint].to_vec());
             }
-            Err(error) => {
-                let not_found = is_not_found(&error);
-                match mutation_error(&part, error, GmailErrorContext::mutation(operation)) {
-                    Ok(outcomes) => {
-                        let mut progress =
-                            progress.lock().expect("mutation progress lock poisoned");
-                        progress.end_request(&part);
-                        progress.finish_failures(outcomes, not_found);
+            () = self.stop.stopped() => RequestResult::Stopped {
+                dispatched: self.dispatched.load(Ordering::Relaxed),
+            },
+        }
+    }
+}
+
+fn batch_events<'a>(
+    request: MutationRequest<'a>,
+    ids: &'a [ObjectId],
+    patch: Option<Result<LabelPatch, MoveRefusal>>,
+    operation: AccountOperation,
+    mut publication: Publication<'a>,
+    exhausted: bool,
+) -> impl futures::Stream<Item = SyncEvent<BulkMutationOutcome>> + Send + 'a {
+    async_stream::stream! {
+        let stop = request.stop;
+        let mut primary_refusal = None;
+        let patch = match patch {
+            Some(patch) => patch,
+            None => {
+                let body = BatchDeleteRequest {
+                    ids: ids.iter().map(|id| id.0.clone()).collect(),
+                };
+                let mut progress = MutationProgress::new(ids, 1);
+                let result = request.post("/messages/batchDelete", &body, bifrost_net::ReplayPolicy::Never).await;
+                match result {
+                    RequestResult::Answer(Err(error)) if is_batch_delete_scope_failure(&error) => {
+                        primary_refusal = Some(account_error::into_account_error(
+                            error, GmailErrorContext::mutation(operation),
+                        ));
+                        Ok(flags::move_placement_patch(LABEL_TRASH, None))
                     }
-                    Err(error) => return Err(error),
+                    result => {
+                        match record_response(result, ids, &mut progress, operation, 0, &[]) {
+                            Ok(()) => yield publication.batch(progress.take_completed(), exhausted),
+                            Err(end) => {
+                                let items = progress.outcomes_before_stop(&end.evidence(operation), stop.is_stopped());
+                                if !items.is_empty() {
+                                    yield publication.batch(items, false);
+                                }
+                                if let BatchEnd::Failed(error) = end {
+                                    yield SyncEvent::Terminated(error);
+                                }
+                            }
+                        }
+                        return;
+                    }
                 }
             }
+        };
+        let patch = match label_patch(ids, patch, operation) {
+            Ok(patch) => patch,
+            Err(LocalVerdicts { items, warning }) => {
+                yield publication.batch(items.into_iter().map(BulkMutationOutcome::Outcome).collect(), exhausted);
+                if let Some(warning) = warning {
+                    yield SyncEvent::Warning(warning);
+                }
+                return;
+            }
+        };
+        let bodies = batch_modify_bodies(ids, &patch);
+        let mut progress = MutationProgress::new(ids, bodies.len());
+        if primary_refusal.is_some() {
+            progress.completed_effect = Some(MutationEffect::MovedToContainer(
+                ContainerId(LABEL_TRASH.to_string()),
+            ));
+        }
+        let mut live_ids = ids.to_vec();
+        let mut budget = NotFoundBisectionBudget::new(MAX_404_BISECTION_REQUESTS);
+        let result = 'patch: {
+            for (body_index, template) in bodies.into_iter().enumerate() {
+                if live_ids.is_empty() {
+                    break;
+                }
+                let mut pending = vec![std::mem::take(&mut live_ids)];
+                while let Some(part) = pending.pop() {
+                    if stop.is_stopped() {
+                        break 'patch Err(BatchEnd::Stopped);
+                    }
+                    if !budget.before_request() {
+                        break 'patch Err(BatchEnd::Failed(bisection_budget_error(operation, budget.limit)));
+                    }
+                    let body = BatchModifyRequest {
+                        ids: part.iter().map(|id| id.0.clone()).collect(),
+                        add_label_ids: template.add_label_ids.clone(),
+                        remove_label_ids: template.remove_label_ids.clone(),
+                    };
+                    let result = request.post("/messages/batchModify", &body, bifrost_net::ReplayPolicy::Idempotent).await;
+                    if let RequestResult::Answer(Err(error)) = &result
+                        && is_not_found(error) && part.len() > 1
+                    {
+                        if !budget.start_after_not_found() {
+                            break 'patch Err(BatchEnd::Failed(bisection_budget_error(operation, budget.limit)));
+                        }
+                        let midpoint = part.len() / 2;
+                        pending.push(part[midpoint..].to_vec());
+                        pending.push(part[..midpoint].to_vec());
+                        continue;
+                    }
+                    if matches!(result, RequestResult::Answer(Ok(()))) {
+                        live_ids.extend(part.iter().cloned());
+                    }
+                    if let Err(error) = record_response(
+                        result, &part, &mut progress, operation, body_index, &patch.unsupported_flags,
+                    ) {
+                        break 'patch Err(error);
+                    }
+
+                    // Yield before polling another request. A later stop or
+                    // failure cannot hide a verdict this response settled.
+                    let items = progress.take_completed();
+                    if !items.is_empty() {
+                        yield publication.batch(items, exhausted && progress.remaining == 0);
+                        publication.started = Instant::now();
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(end) = result {
+            let items = progress.outcomes_before_stop(&end.evidence(operation), stop.is_stopped());
+            if !items.is_empty() {
+                yield publication.batch(items, false);
+            }
+            if let BatchEnd::Failed(error) = end {
+                let error = match primary_refusal {
+                    Some(primary) => merge_delete_fallback_error(error, &primary),
+                    None => error,
+                };
+                yield SyncEvent::Terminated(error);
+            }
+        } else if !patch.unsupported_flags.is_empty() {
+            yield SyncEvent::Warning(unsupported_flags_warning(&patch.unsupported_flags));
         }
     }
-    Ok(live_ids)
+}
+
+fn record_response(
+    result: RequestResult,
+    part: &[ObjectId],
+    progress: &mut MutationProgress,
+    operation: AccountOperation,
+    body_index: usize,
+    unsupported: &[String],
+) -> Result<(), BatchEnd> {
+    match result {
+        RequestResult::Answer(Ok(())) => progress.acknowledge(part, body_index, unsupported),
+        RequestResult::Answer(Err(error)) => {
+            // The error class carries the request's transmission evidence.
+            // Track the affected ids until it has been classified.
+            progress.begin(part);
+            let not_found = is_not_found(&error);
+            let outcomes = mutation_error(part, error, GmailErrorContext::mutation(operation))
+                .map_err(BatchEnd::Failed)?;
+            progress.end_request(part);
+            progress.finish_failures(outcomes, not_found);
+        }
+        RequestResult::Stopped { dispatched: true } => {
+            progress.begin(part);
+            return Err(BatchEnd::Failed(account_error::shutdown_inflight_error(
+                operation,
+            )));
+        }
+        RequestResult::Stopped { dispatched: false } => return Err(BatchEnd::Stopped),
+    }
+    Ok(())
 }
 
 /// Lower one `LabelPatch` onto the `batchModify` request bodies that carry
@@ -975,115 +939,6 @@ fn unsupported_flags_warning(unsupported: &[String]) -> Warning {
     )
 }
 
-async fn apply_destroy(
-    client: &GmailClient,
-    ids: &[ObjectId],
-    progress: Arc<Mutex<MutationProgress>>,
-) -> MutationApply {
-    let body = BatchDeleteRequest {
-        ids: ids.iter().map(|id| id.0.clone()).collect(),
-    };
-    progress
-        .lock()
-        .expect("mutation progress lock poisoned")
-        .begin(ids);
-    match post_empty_json(
-        client,
-        "/messages/batchDelete",
-        &body,
-        bifrost_net::ReplayPolicy::Never,
-    )
-    .await
-    {
-        Ok(()) => {
-            progress
-                .lock()
-                .expect("mutation progress lock poisoned")
-                .acknowledge(ids, 0, &[]);
-            MutationApply::Batch {
-                items: progress
-                    .lock()
-                    .expect("mutation progress lock poisoned")
-                    .completed_outcomes(),
-                warning: None,
-            }
-        }
-        Err(error) if is_batch_delete_scope_failure(&error) => {
-            progress
-                .lock()
-                .expect("mutation progress lock poisoned")
-                .end_request(ids);
-            // Translate the primary failure once and consume
-            // it. The original `Error` is not used after this point;
-            // the fallback diagnostic attaches the primary's outermost
-            // cause via `merge_delete_fallback_error`.
-            let primary = account_error::into_account_error(
-                error,
-                GmailErrorContext::mutation(AccountOperation::BulkDestroy),
-            );
-            // The fallback is a move into TRASH, so it goes through the
-            // same relocation rule as every other move rather than
-            // hand-rolling a patch that would leave SPAM attached.
-            // Record the actual effect when each sub-batch is acknowledged.
-            // Shutdown reads this ledger without waiting for this future to return.
-            progress
-                .lock()
-                .expect("mutation progress lock poisoned")
-                .completed_effect = Some(MutationEffect::MovedToContainer(ContainerId(
-                LABEL_TRASH.to_string(),
-            )));
-            let fallback = flags::move_placement_patch(LABEL_TRASH, None);
-            match apply_label_patch_tracked(
-                client,
-                ids,
-                Ok(fallback),
-                AccountOperation::BulkDestroy,
-                Arc::clone(&progress),
-            )
-            .await
-            {
-                MutationApply::Batch { items, warning } => MutationApply::Batch { items, warning },
-                MutationApply::Terminate {
-                    accounted,
-                    error: fallback_error,
-                } => MutationApply::Terminate {
-                    accounted,
-                    error: merge_delete_fallback_error(fallback_error, &primary),
-                },
-            }
-        }
-        Err(error) => {
-            let not_found = is_not_found(&error);
-            match mutation_error(
-                ids,
-                error,
-                GmailErrorContext::mutation(AccountOperation::BulkDestroy),
-            ) {
-                Ok(outcomes) => {
-                    let mut progress = progress.lock().expect("mutation progress lock poisoned");
-                    progress.end_request(ids);
-                    progress.finish_failures(outcomes, not_found);
-                    MutationApply::Batch {
-                        items: progress.completed_outcomes(),
-                        warning: None,
-                    }
-                }
-                Err(error) => {
-                    let accounted = progress
-                        .lock()
-                        .expect("mutation progress lock poisoned")
-                        .outcomes_before_stop(&error);
-                    MutationApply::Terminate { accounted, error }
-                }
-            }
-        }
-    }
-}
-
-fn terminate_event(error: AccountError) -> SyncEvent<ItemOutcome<MutationSuccess>> {
-    SyncEvent::Terminated(error)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoveRefusal {
     Destination,
@@ -1143,18 +998,6 @@ struct BatchDeleteRequest {
     ids: Vec<String>,
 }
 
-async fn post_empty_json<B: Serialize>(
-    client: &GmailClient,
-    path: &str,
-    body: &B,
-    replay: bifrost_net::ReplayPolicy,
-) -> crate::Result<()> {
-    // Gmail messages endpoints accept no documented client-mintable
-    // replay token. Correlation stays in the engine; uncertain writes
-    // are reconciled through read-back.
-    client.post_no_content(path, body, replay).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,6 +1009,96 @@ mod tests {
     use bytes::Bytes;
     use reqwest::StatusCode;
     use std::time::Instant;
+
+    use futures::stream;
+
+    type ItemEvent = SyncEvent<ItemOutcome<MutationSuccess>>;
+
+    fn item_events(events: BulkMutationStream) -> AccountStream<ItemEvent> {
+        Box::pin(events.map(|event| {
+            match event {
+                SyncEvent::Batch(batch) => SyncEvent::Batch(Batch {
+                    items: batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let BulkMutationOutcome::Outcome(outcome) = item else {
+                                panic!("expected a regular item outcome, got {item:?}");
+                            };
+                            outcome
+                        })
+                        .collect(),
+                    page_boundary: batch.page_boundary,
+                    server_latency: batch.server_latency,
+                    bytes_in: batch.bytes_in,
+                    checkpoint: batch.checkpoint,
+                }),
+                SyncEvent::Warning(warning) => SyncEvent::Warning(warning),
+                SyncEvent::Terminated(error) => SyncEvent::Terminated(error),
+                SyncEvent::Done(checkpoint) => SyncEvent::Done(checkpoint),
+                other => panic!("unexpected mutation event: {other:?}"),
+            }
+        }))
+    }
+
+    fn bulk_set_flags(
+        client: Arc<GmailClient>,
+        cache: ScopeCache,
+        targets: AccountStream<ObjectId>,
+        op: FlagOp,
+    ) -> AccountStream<ItemEvent> {
+        item_events(bulk_set_flags_with_stop(
+            client,
+            cache,
+            targets,
+            op,
+            BulkStop::default(),
+            Arc::default(),
+        ))
+    }
+
+    fn bulk_move(
+        client: Arc<GmailClient>,
+        cache: ScopeCache,
+        targets: AccountStream<ObjectId>,
+        destination: MembershipScope,
+        source: Option<MembershipScope>,
+    ) -> AccountStream<ItemEvent> {
+        item_events(bulk_move_with_stop(
+            client,
+            cache,
+            targets,
+            destination,
+            source,
+            BulkStop::default(),
+            Arc::default(),
+        ))
+    }
+
+    fn bulk_destroy(
+        client: Arc<GmailClient>,
+        cache: ScopeCache,
+        targets: AccountStream<ObjectId>,
+    ) -> AccountStream<ItemEvent> {
+        item_events(bulk_destroy_with_stop(
+            client,
+            cache,
+            targets,
+            BulkStop::default(),
+            Arc::default(),
+        ))
+    }
+
+    fn batch_items(events: &[ItemEvent]) -> Vec<ItemOutcome<MutationSuccess>> {
+        events
+            .iter()
+            .flat_map(|event| match event {
+                SyncEvent::Batch(batch) => batch.items.as_slice(),
+                _ => &[],
+            })
+            .cloned()
+            .collect()
+    }
 
     fn canned(status: StatusCode) -> Canned {
         Canned::Response {
@@ -1198,10 +1131,11 @@ mod tests {
             bifrost_types::Cause::Attempt(attempt)
                 if attempt.transmission_state == bifrost_types::TransmissionState::InFlight
         )));
-        let outcomes = progress.outcomes_before_stop(&error);
+        let outcomes = progress.outcomes_before_stop(&error, true);
         assert!(
-            matches!(outcomes.as_slice(), [ItemOutcome::Uncertain(entry)]
-            if entry.item.0 == "sent")
+            matches!(outcomes.as_slice(), [BulkMutationOutcome::Outcome(ItemOutcome::Uncertain(entry)),
+                BulkMutationOutcome::StoppedBeforeDispatch(id)]
+            if entry.item.0 == "sent" && id.0 == "pending")
         );
     }
 
@@ -1211,8 +1145,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mutation_cancelled_mid_flight_reports_uncertain_for_every_dispatched_id() {
         let (client, script) = scripted_client(vec![Canned::Pending, Canned::Pending]);
-        let shutdown = CancellationToken::new();
-        let mut events = bulk_destroy_cancellable(
+        let shutdown = BulkStop::default();
+        let mut events = item_events(bulk_destroy_with_stop(
             client,
             fresh_cache(Vec::new()),
             Box::pin(stream::iter([
@@ -1220,7 +1154,8 @@ mod tests {
                 ObjectId("m2".to_string()),
             ])),
             shutdown.clone(),
-        );
+            Arc::default(),
+        ));
         let started = tokio::time::Instant::now();
         let collected = tokio::spawn(async move {
             let mut out = Vec::new();
@@ -1232,7 +1167,7 @@ mod tests {
         while script.requests().is_empty() {
             tokio::task::yield_now().await;
         }
-        shutdown.cancel();
+        shutdown.stop();
         let events = tokio::time::timeout(std::time::Duration::from_secs(1), collected)
             .await
             .expect("cancellation must beat the one-second deadline")
@@ -1283,8 +1218,8 @@ mod tests {
             canned(StatusCode::NOT_FOUND),
             Canned::Pending,
         ]);
-        let shutdown = CancellationToken::new();
-        let mut events = bulk_move_cancellable(
+        let shutdown = BulkStop::default();
+        let mut events = item_events(bulk_move_with_stop(
             client,
             fresh_cache(Vec::new()),
             Box::pin(stream::iter(
@@ -1293,7 +1228,8 @@ mod tests {
             label("INBOX"),
             None,
             shutdown.clone(),
-        );
+            Arc::default(),
+        ));
         let collected = tokio::spawn(async move {
             let mut out = Vec::new();
             while let Some(event) = events.next().await {
@@ -1304,19 +1240,23 @@ mod tests {
         while script.requests().len() < 5 {
             tokio::task::yield_now().await;
         }
-        shutdown.cancel();
+        shutdown.stop();
         let events = tokio::time::timeout(std::time::Duration::from_secs(1), collected)
             .await
             .expect("cancellation must end the in-flight sub-batch")
             .expect("mutation task joins");
 
-        assert_eq!(events.len(), 2, "expected an accounted page and terminator");
+        assert_eq!(
+            events.len(),
+            4,
+            "expected three verdict batches and a terminator"
+        );
         let SyncEvent::Batch(batch) = &events[0] else {
             panic!("the bisection outcomes must precede termination");
         };
         assert_eq!(batch.page_boundary, PageBoundary::Page);
         assert!(matches!(
-            batch.items.as_slice(),
+            batch_items(&events).as_slice(),
             [
                 ItemOutcome::Succeeded(first),
                 ItemOutcome::Succeeded(second),
@@ -1327,7 +1267,7 @@ mod tests {
                 && missing.item.0 == "c"
                 && in_flight.item.0 == "d"
         ));
-        let ItemOutcome::Uncertain(in_flight) = &batch.items[3] else {
+        let ItemOutcome::Uncertain(in_flight) = &batch_items(&events)[3] else {
             unreachable!()
         };
         assert!(in_flight.error.chain().iter().any(|cause| matches!(
@@ -1335,7 +1275,7 @@ mod tests {
             bifrost_types::Cause::Attempt(attempt)
                 if attempt.transmission_state == bifrost_types::TransmissionState::InFlight
         )));
-        assert!(matches!(&events[1], SyncEvent::Terminated(_)));
+        assert!(matches!(&events[3], SyncEvent::Terminated(_)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1353,33 +1293,38 @@ mod tests {
             canned(StatusCode::NO_CONTENT),
             Canned::Pending,
         ]);
-        let shutdown = CancellationToken::new();
-        let events = bulk_destroy_cancellable(
+        let shutdown = BulkStop::default();
+        let events = item_events(bulk_destroy_with_stop(
             client,
             fresh_cache(Vec::new()),
             Box::pin(stream::iter(
                 ["trashed", "pending"].map(|id| ObjectId(id.to_string())),
             )),
             shutdown.clone(),
-        );
+            Arc::default(),
+        ));
         let collected = tokio::spawn(collect_events(events));
         while script.requests().len() < 4 {
             tokio::task::yield_now().await;
         }
-        shutdown.cancel();
+        shutdown.stop();
         let events = tokio::time::timeout(std::time::Duration::from_secs(1), collected)
             .await
             .expect("shutdown must end the pending trash sub-batch")
             .expect("mutation task joins");
 
         assert_eq!(script.requests().len(), 4);
-        assert_eq!(events.len(), 2, "expected an accounted page and terminator");
+        assert_eq!(
+            events.len(),
+            3,
+            "expected two verdict batches and a terminator"
+        );
         let SyncEvent::Batch(batch) = &events[0] else {
             panic!("trash outcomes must precede termination");
         };
         assert_eq!(batch.page_boundary, PageBoundary::Page);
         assert!(matches!(
-            batch.items.as_slice(),
+            batch_items(&events).as_slice(),
             [ItemOutcome::Succeeded(trashed), ItemOutcome::Uncertain(pending)]
                 if trashed.item.0 == "trashed"
                     && trashed.output == MutationSuccess::Downgraded {
@@ -1387,7 +1332,7 @@ mod tests {
                     }
                     && pending.item.0 == "pending"
         ));
-        let ItemOutcome::Uncertain(pending) = &batch.items[1] else {
+        let ItemOutcome::Uncertain(pending) = &batch_items(&events)[1] else {
             unreachable!()
         };
         assert!(pending.error.chain().iter().any(|cause| matches!(
@@ -1395,7 +1340,7 @@ mod tests {
             bifrost_types::Cause::Attempt(attempt)
                 if attempt.transmission_state == bifrost_types::TransmissionState::InFlight
         )));
-        assert!(matches!(&events[1], SyncEvent::Terminated(_)));
+        assert!(matches!(&events[2], SyncEvent::Terminated(_)));
     }
 
     /// The mirror case: cancellation BEFORE any byte crosses the
@@ -1403,16 +1348,103 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mutation_cancelled_before_dispatch_reports_nothing() {
         let (client, script) = scripted_client(vec![Canned::Pending]);
-        let shutdown = CancellationToken::new();
-        shutdown.cancel();
-        let mut events = bulk_destroy_cancellable(
+        let shutdown = BulkStop::default();
+        shutdown.stop();
+        let mut events = item_events(bulk_destroy_with_stop(
             client,
             fresh_cache(Vec::new()),
             Box::pin(stream::iter([ObjectId("m1".to_string())])),
             shutdown,
-        );
+            Arc::default(),
+        ));
         assert!(events.next().await.is_none());
         assert!(script.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bulk_stop_publishes_a_committed_part_before_close_fences_the_next_request() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                br#"{"emailAddress":"user@example.test","historyId":"1"}"#,
+            ),
+            canned(StatusCode::NOT_FOUND),
+            canned(StatusCode::NO_CONTENT),
+            canned(StatusCode::NO_CONTENT),
+        ]);
+        use bifrost_types::Account;
+
+        let account = super::super::GoogleAccount::open(client, None)
+            .await
+            .expect("open account");
+        let mut events = account.bulk_move(
+            Box::pin(stream::iter(
+                ["committed", "buffered"].map(|id| ObjectId(id.into())),
+            )),
+            BulkStop::default(),
+            label("INBOX"),
+        );
+
+        let Some(SyncEvent::Batch(batch)) = events.next().await else {
+            panic!("expected the verdict of the first successful request");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success))]
+                if success.item.0 == "committed"
+        ));
+        assert_eq!(batch.page_boundary, PageBoundary::Page);
+        assert_eq!(script.requests().len(), 3);
+
+        let _close = account.close();
+        let Some(SyncEvent::Batch(batch)) = events.next().await else {
+            panic!("expected the stopped sibling");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id.0 == "buffered"
+        ));
+        assert!(events.next().await.is_none());
+        assert_eq!(script.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn bulk_stop_wins_when_a_queued_write_gains_transport_capacity() {
+        let limit = crate::transport::GMAIL_DATA_CONCURRENCY;
+        let mut steps: Vec<_> = (0..limit).map(|_| Canned::Pending).collect();
+        steps.push(canned(StatusCode::NO_CONTENT));
+        let (client, script) = scripted_client(steps);
+        let mut held = Vec::new();
+        for _ in 0..limit {
+            let mut request = Box::pin(client.get::<serde_json::Value>("/profile"));
+            assert!(futures::poll!(&mut request).is_pending());
+            held.push(request);
+        }
+        assert_eq!(script.requests().len(), limit);
+        let stop = BulkStop::default();
+        let mut events = bulk_destroy_with_stop(
+            Arc::clone(&client),
+            fresh_cache(Vec::new()),
+            Box::pin(stream::iter([ObjectId("queued".into())])),
+            stop.clone(),
+            Arc::default(),
+        );
+        assert!(futures::poll!(events.next()).is_pending());
+        assert_eq!(script.requests().len(), limit);
+
+        // Both branches are ready on the next poll. The HTTP dispatch
+        // guard must reject the write even though the request is polled first.
+        drop(held.pop());
+        stop.stop();
+        let Some(SyncEvent::Batch(batch)) = events.next().await else {
+            panic!("expected a stopped verdict for the queued target");
+        };
+        assert!(matches!(
+            batch.items.as_slice(),
+            [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id.0 == "queued"
+        ));
+        assert!(events.next().await.is_none());
+        assert_eq!(script.requests().len(), limit);
     }
 
     fn scripted_client(steps: Vec<Canned>) -> (Arc<GmailClient>, Arc<ScriptedDispatch>) {
@@ -1478,18 +1510,16 @@ mod tests {
         ))
         .await;
 
-        let SyncEvent::Batch(batch) = &events[0] else {
-            panic!("mutation must produce an accounted batch");
-        };
-        assert_eq!(batch.items.len(), 3);
+        let items = batch_items(&events);
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            items.as_slice(),
+            [ItemOutcome::Succeeded(first), ItemOutcome::Failed(missing), ItemOutcome::Succeeded(last)]
+                if first.item.0 == "live-1" && missing.item.0 == "absent" && last.item.0 == "live-2"
+                    && matches!(missing.error.kind(), bifrost_types::AccountErrorKind::NotFound(_))
+        ));
         assert!(
-            matches!(&batch.items[0], ItemOutcome::Succeeded(success) if success.item.0 == "live-1")
-        );
-        assert!(
-            matches!(&batch.items[1], ItemOutcome::Failed(failure) if failure.item.0 == "absent" && matches!(failure.error.kind(), bifrost_types::AccountErrorKind::NotFound(_)))
-        );
-        assert!(
-            matches!(&batch.items[2], ItemOutcome::Succeeded(success) if success.item.0 == "live-2")
+            matches!(&events[2], SyncEvent::Batch(batch) if batch.page_boundary == PageBoundary::Final)
         );
         let requests = script.requests();
         assert_eq!(requests.len(), 5);
@@ -1504,37 +1534,22 @@ mod tests {
 
     #[tokio::test]
     async fn not_found_bisection_stops_at_its_request_budget() {
-        let ids = vec![
-            ObjectId("absent".to_string()),
-            ObjectId("unresolved".to_string()),
-        ];
-        let (client, script) = scripted_client(vec![
-            canned(StatusCode::NOT_FOUND),
-            canned(StatusCode::NOT_FOUND),
-        ]);
-        let progress = Arc::new(Mutex::new(MutationProgress::new(&ids, 1)));
-        let mut budget = NotFoundBisectionBudget::new(2);
-        let template = BatchModifyRequest {
-            ids: Vec::new(),
-            add_label_ids: vec!["INBOX".to_string()],
-            remove_label_ids: Vec::new(),
+        let (client, script) = scripted_client(
+            (0..MAX_404_BISECTION_REQUESTS)
+                .map(|_| canned(StatusCode::NOT_FOUND))
+                .collect(),
+        );
+        let events = collect_events(bulk_move(
+            client,
+            fresh_cache(Vec::new()),
+            Box::pin(stream::iter((0..256).map(|i| ObjectId(i.to_string())))),
+            label("INBOX"),
+            None,
+        ))
+        .await;
+        let Some(SyncEvent::Terminated(error)) = events.last() else {
+            panic!("the request following the cap must terminate");
         };
-
-        let error = apply_label_patch_body(
-            client.as_ref(),
-            &ids,
-            &template,
-            LabelPatchBodyContext {
-                operation: AccountOperation::BulkMove,
-                unsupported: &[],
-                body_index: 0,
-                progress: &progress,
-                bisection_budget: &mut budget,
-            },
-        )
-        .await
-        .expect_err("the third request exceeds the injected two-request budget");
-
         assert!(matches!(
             error.kind(),
             bifrost_types::AccountErrorKind::Internal(
@@ -1546,16 +1561,16 @@ mod tests {
             bifrost_types::Cause::Attempt(attempt)
                 if attempt.transmission_state == bifrost_types::TransmissionState::Acknowledged
         )));
-        assert_eq!(script.requests().len(), 2, "no request follows the cap");
-
-        let accounted = progress
-            .lock()
-            .expect("mutation progress lock poisoned")
-            .outcomes_before_stop(&error);
-        assert!(matches!(
-            accounted.as_slice(),
-            [ItemOutcome::Failed(failure)] if failure.item.0 == "absent"
-        ));
+        assert_eq!(script.requests().len(), MAX_404_BISECTION_REQUESTS);
+        let items = batch_items(&events);
+        assert!(
+            matches!(items.first(), Some(ItemOutcome::Failed(failure)) if failure.item.0 == "0")
+        );
+        assert!(
+            items
+                .iter()
+                .all(|outcome| matches!(outcome, ItemOutcome::Failed(_)))
+        );
     }
 
     #[tokio::test]
@@ -1748,19 +1763,11 @@ mod tests {
         ))
         .await;
 
-        let SyncEvent::Batch(batch) = &events[0] else {
-            panic!("chunked exact-set must produce an accounted batch");
-        };
         assert!(matches!(
-            batch.items.as_slice(),
-            [
-                ItemOutcome::Succeeded(first),
-                ItemOutcome::Failed(missing),
-                ItemOutcome::Succeeded(last),
-            ] if first.item.0 == "live-1"
-                && missing.item.0 == "absent"
-                && matches!(missing.error.kind(), bifrost_types::AccountErrorKind::NotFound(_))
-                && last.item.0 == "live-2"
+            batch_items(&events).as_slice(),
+            [ItemOutcome::Failed(missing), ItemOutcome::Succeeded(first), ItemOutcome::Succeeded(last)]
+                if first.item.0 == "live-1" && missing.item.0 == "absent" && last.item.0 == "live-2"
+                    && matches!(missing.error.kind(), bifrost_types::AccountErrorKind::NotFound(_))
         ));
 
         let requests = script.requests();
@@ -1839,10 +1846,10 @@ mod tests {
         // achieved, so both flags surface as unsupported and the id gets
         // the partial-application lane rather than a plain success.
         assert!(
-            matches!(&events[0], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
+            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
         );
-        let SyncEvent::Batch(batch) = &events[1] else {
-            panic!("warning must be followed by the accounted mutation batch");
+        let SyncEvent::Batch(batch) = &events[0] else {
+            panic!("the mutation batch must precede its warning");
         };
         let [ItemOutcome::Succeeded(success)] = batch.items.as_slice() else {
             panic!("the representable half of the set was applied");
@@ -1889,9 +1896,9 @@ mod tests {
             "no representable label means nothing to send"
         );
         assert!(
-            matches!(&events[0], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
+            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
         );
-        let SyncEvent::Batch(batch) = &events[1] else {
+        let SyncEvent::Batch(batch) = &events[0] else {
             panic!("every id must still land in a lane");
         };
         let [ItemOutcome::Failed(failure)] = batch.items.as_slice() else {
@@ -1973,10 +1980,10 @@ mod tests {
         .await;
 
         assert!(
-            matches!(&events[0], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
+            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
         );
-        let SyncEvent::Batch(batch) = &events[1] else {
-            panic!("warning must be followed by the accounted mutation batch");
+        let SyncEvent::Batch(batch) = &events[0] else {
+            panic!("the mutation batch must precede its warning");
         };
         assert!(
             matches!(batch.items.as_slice(), [ItemOutcome::Succeeded(success)] if matches!(&success.output, MutationSuccess::Downgraded { actual: MutationEffect::FlagsPartiallyApplied { unsupported } } if unsupported == &["$Junk".to_string()]))
@@ -2094,10 +2101,10 @@ mod tests {
             ))],
             false,
         );
-        let downgraded = progress.completed_outcomes();
+        let downgraded = progress.take_completed();
 
         match &downgraded[0] {
-            ItemOutcome::Succeeded(success) => assert_eq!(
+            BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(success)) => assert_eq!(
                 success.output,
                 MutationSuccess::Downgraded {
                     actual: MutationEffect::MovedToContainer(ContainerId("TRASH".to_string())),
@@ -2107,7 +2114,10 @@ mod tests {
             other => panic!("expected a succeeded outcome, got {other:?}"),
         }
         assert!(
-            matches!(&downgraded[1], ItemOutcome::Failed(_)),
+            matches!(
+                &downgraded[1],
+                BulkMutationOutcome::Outcome(ItemOutcome::Failed(_))
+            ),
             "an id whose trash patch failed was not downgraded, it was not mutated"
         );
     }

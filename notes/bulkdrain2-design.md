@@ -172,6 +172,21 @@ held batch delivered; Graph and JMAP stub transport: no request after stop).
   decided verdicts at the boundaries specified above. No open design decision
   was handed back by link 1.
 
+### Link 3 implementation
+
+- Gmail registers bulk submissions against account close and fences every
+  wire attempt through net's dispatch guard after transport admission.
+  Label refresh, label bodies, bisection subdivisions and the TRASH fallback
+  use the same fence. Buffered targets with no write evidence report
+  `StoppedBeforeDispatch`.
+- The stream publishes each request's final verdicts before any further
+  request, warning or terminator. Partial label writes and interrupted
+  admitted requests retain uncertainty. A ready response wins a simultaneous
+  stop, preserving the existing Gmail close behavior for unanswered writes.
+- Hermetic coverage checks close between bisection requests, stop racing a
+  queued write's transport grant, and verdicts preceding downgrade warnings.
+  The Google reference records the contract. No open decision was handed back.
+
 ### Link 4 implementation
 
 - Graph registers every active bulk submission with its own close gate.

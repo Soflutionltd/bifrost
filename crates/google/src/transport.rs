@@ -69,6 +69,8 @@ pub(crate) const GOOGLE_API_BURST: u32 = 100;
 const PEOPLE_API_QUOTA_PER_SECOND: f64 = 1.5;
 const PEOPLE_API_BURST: u32 = 30;
 
+type DispatchGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct GmailApi {
     inner: Arc<ClientInner>,
@@ -79,6 +81,7 @@ pub(crate) struct GmailApi {
     /// is one `Arc` bump over the same connection state, so installing
     /// accounting never forks the client's configuration.
     tally: Option<ByteTally>,
+    dispatch_guard: Option<DispatchGuard>,
     quota_project: Option<bifrost_types::ThrottleBudget>,
     wall_clock: Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>,
 }
@@ -153,6 +156,7 @@ impl GmailApi {
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
         Self {
             tally: None,
+            dispatch_guard: None,
             quota_project: None,
             wall_clock: Arc::new(std::time::SystemTime::now),
             inner: Arc::new(ClientInner {
@@ -209,6 +213,7 @@ impl GmailApi {
     ) -> Self {
         Self {
             tally: None,
+            dispatch_guard: None,
             quota_project: None,
             wall_clock: Arc::new(std::time::SystemTime::now),
             inner: Arc::new(ClientInner {
@@ -232,6 +237,7 @@ impl GmailApi {
     pub(crate) fn with_people_base(&self, people_base: impl Into<String>) -> Self {
         Self {
             tally: None,
+            dispatch_guard: None,
             quota_project: self.quota_project.clone(),
             wall_clock: Arc::clone(&self.wall_clock),
             inner: Arc::new(ClientInner {
@@ -253,6 +259,7 @@ impl GmailApi {
     pub(crate) fn with_calendar_base(&self, calendar_base: impl Into<String>) -> Self {
         Self {
             tally: None,
+            dispatch_guard: None,
             quota_project: self.quota_project.clone(),
             wall_clock: Arc::clone(&self.wall_clock),
             inner: Arc::new(ClientInner {
@@ -310,6 +317,7 @@ impl GmailApi {
         );
         Self {
             tally: None,
+            dispatch_guard: None,
             quota_project: self.quota_project.clone(),
             wall_clock: Arc::clone(&self.wall_clock),
             inner: Arc::new(ClientInner {
@@ -645,6 +653,9 @@ impl GmailApi {
             .redirect_guard(move |_, target| {
                 redirect_client.surface_for_url(target.as_str()) == surface
             });
+        if let Some(guard) = self.dispatch_guard.clone() {
+            builder = builder.dispatch_guard(move || guard());
+        }
         let project = self
             .quota_project
             .as_ref()
@@ -700,6 +711,14 @@ impl GmailApi {
         })
     }
 
+    pub(crate) fn with_dispatch_guard(
+        mut self,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.dispatch_guard = Some(Arc::new(guard));
+        self
+    }
+
     /// A handle over the same client that reports every buffered
     /// response's inbound bytes into a fresh accumulator.
     ///
@@ -712,6 +731,7 @@ impl GmailApi {
             Self {
                 inner: Arc::clone(&self.inner),
                 tally: Some(tally.clone()),
+                dispatch_guard: self.dispatch_guard.clone(),
                 quota_project: self.quota_project.clone(),
                 wall_clock: Arc::clone(&self.wall_clock),
             },

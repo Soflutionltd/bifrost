@@ -235,6 +235,7 @@ struct GoogleAccount {
     scope_cache: ScopeCache,
     lifecycle_baseline: scopes::LifecycleBaseline,
     shutdown: CancellationToken,
+    bulk_gate: Arc<bifrost_types::BulkAdmissionGate>,
     closed: AtomicBool,
     /// Flipped by the first close's `DetachOnDrop`, so a later `close()`
     /// waits for the first one's teardown instead of answering `Ok` while
@@ -286,6 +287,7 @@ impl GoogleAccount {
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
             lifecycle_baseline: Default::default(),
             shutdown,
+            bulk_gate: Arc::default(),
             closed: AtomicBool::new(false),
             close_done: Arc::new(tokio::sync::watch::channel(false).0),
         }))
@@ -440,6 +442,7 @@ impl Drop for DetachOnDrop {
 
 impl Drop for GoogleAccount {
     fn drop(&mut self) {
+        self.bulk_gate.close();
         self.shutdown.cancel();
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.client.detach_account();
@@ -679,32 +682,34 @@ impl Account for GoogleAccount {
     fn bulk_set_flags(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         op: FlagOp,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_set_flags_cancellable(
+        mutation::bulk_set_flags_with_stop(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             op,
-            self.shutdown.clone(),
-        ))
+            stop,
+            Arc::clone(&self.bulk_gate),
+        )
     }
 
     fn bulk_move(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_move_cancellable(
+        mutation::bulk_move_with_stop(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             destination,
             None,
-            self.shutdown.clone(),
-        ))
+            stop,
+            Arc::clone(&self.bulk_gate),
+        )
     }
 
     // Account: Gmail is the reason `bulk_move_from` exists. `batchModify`
@@ -714,31 +719,33 @@ impl Account for GoogleAccount {
     fn bulk_move_from(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
         destination: MembershipScope,
         source: Option<MembershipScope>,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_move_cancellable(
+        mutation::bulk_move_with_stop(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
             destination,
             source,
-            self.shutdown.clone(),
-        ))
+            stop,
+            Arc::clone(&self.bulk_gate),
+        )
     }
 
     fn bulk_destroy(
         &self,
         targets: AccountStream<ObjectId>,
-        _stop: bifrost_types::BulkStop,
+        stop: bifrost_types::BulkStop,
     ) -> bifrost_types::BulkMutationStream {
-        bifrost_types::mutation::bulk_mutation_outcomes(mutation::bulk_destroy_cancellable(
+        mutation::bulk_destroy_with_stop(
             Arc::clone(&self.client),
             Arc::clone(&self.scope_cache),
             targets,
-            self.shutdown.clone(),
-        ))
+            stop,
+            Arc::clone(&self.bulk_gate),
+        )
     }
 
     fn add_to_container(
@@ -1445,6 +1452,7 @@ impl Account for GoogleAccount {
     }
 
     fn close(&self) -> AccountFuture<Result<(), AccountError>> {
+        self.bulk_gate.close();
         if self.closed.swap(true, Ordering::AcqRel) {
             // A later close waits on the first close's teardown: it returns
             // once that teardown completed, or its owner dropped the future
@@ -1738,6 +1746,7 @@ mod tests {
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
             lifecycle_baseline: Default::default(),
             shutdown,
+            bulk_gate: Arc::default(),
             closed: AtomicBool::new(false),
             close_done: Arc::new(tokio::sync::watch::channel(false).0),
         });
