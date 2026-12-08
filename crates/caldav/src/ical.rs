@@ -1570,26 +1570,39 @@ pub(crate) fn patch_event(current: &CalendarEvent, patch: &EventPatch) -> EventC
     }
 }
 
+pub(crate) fn rsvp_attendee(
+    current: &CalendarEvent,
+    addresses: &[CalendarAddress],
+) -> Result<usize, &'static str> {
+    let mut matching = current
+        .attendees
+        .iter()
+        .enumerate()
+        .filter(|(_, attendee)| {
+            addresses
+                .iter()
+                .any(|address| same_cal_address(address, &attendee.address))
+        });
+    let (index, _) = matching.next().ok_or("authenticated attendee not found")?;
+    // An Outlook user expects to answer only for the invited identity. Two
+    // invited aliases (or duplicate rows) leave that identity ambiguous.
+    if matching.next().is_some() {
+        return Err("authenticated attendee is ambiguous");
+    }
+    Ok(index)
+}
+
 pub(crate) fn rsvp_patch(
     current: &CalendarEvent,
     status: RsvpStatus,
-    self_email: &str,
-) -> Result<EventPatch, &'static str> {
+    attendee_index: usize,
+) -> EventPatch {
     let mut attendees = current.attendees.clone();
-    let attendee = attendees
-        .iter_mut()
-        .find(|attendee| {
-            attendee
-                .address
-                .email()
-                .is_some_and(|email| email.eq_ignore_ascii_case(self_email))
-        })
-        .ok_or("authenticated attendee not found")?;
-    attendee.status = status;
-    Ok(EventPatch {
+    attendees[attendee_index].status = status;
+    EventPatch {
         attendees: Some(attendees),
         ..EventPatch::default()
-    })
+    }
 }
 
 /// Why an iTIP reply could not be built.
@@ -1634,32 +1647,11 @@ fn reply_sequence(current: &CalendarEvent) -> Option<String> {
 pub(crate) fn rsvp_reply_ical(
     current: &CalendarEvent,
     status: RsvpStatus,
-    self_email: &str,
+    attendee_index: usize,
+    organizer: &EventOrganizer,
 ) -> Result<String, ReplyError> {
-    let mut attendee = current
-        .attendees
-        .iter()
-        .find(|attendee| {
-            attendee
-                .address
-                .email()
-                .is_some_and(|email| email.eq_ignore_ascii_case(self_email))
-        })
-        .cloned()
-        .ok_or(ReplyError::Missing("authenticated attendee not found"))?;
+    let mut attendee = current.attendees[attendee_index].clone();
     attendee.status = status;
-    let organizer = current
-        .organizer
-        .as_ref()
-        .ok_or(ReplyError::Missing("event organizer not found"))?;
-    // The outbox routes a reply to a mailbox only. An Outlook user answering
-    // an organizer named by another URI is told the reply cannot be sent,
-    // before anything is posted, rather than having it routed elsewhere.
-    if organizer.address.email().is_none() {
-        return Err(ReplyError::Missing(
-            "event organizer has no scheduling mailbox",
-        ));
-    }
     let uid = current
         .uid
         .as_deref()
@@ -3212,10 +3204,79 @@ fn organizer_to_line(organizer: &EventOrganizer) -> Result<String, WriteError> {
 /// or any other well-formed URI (`urn:uuid:`, `sip:`, ...) kept as written so
 /// an Outlook user sees, keeps and can remove that attendee. A value that is
 /// neither projects nothing, and an attendee edit keeps its line untouched.
-fn cal_address(value: &str) -> Option<CalendarAddress> {
-    match mailto(value) {
-        Some(email) => (!email.is_empty()).then_some(CalendarAddress::Email(email)),
-        None => bifrost_types::is_scheduling_uri(value).then(|| CalendarAddress::Uri(value.into())),
+pub(crate) fn cal_address(value: &str) -> Option<CalendarAddress> {
+    let (scheme, target) = value.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("mailto") {
+        return bifrost_types::is_scheduling_uri(value).then(|| CalendarAddress::Uri(value.into()));
+    }
+
+    // Split URI delimiters before decoding, so an escaped '?' or ',' stays
+    // part of the mailbox. A recipient list cannot identify a single guest.
+    let mailbox = target
+        .split_once('?')
+        .map_or(target, |(mailbox, _)| mailbox);
+    if target.contains('#')
+        || mailbox.contains(',')
+        || mailbox.split('%').skip(1).any(|tail| {
+            !tail
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    let email = percent_encoding::percent_decode_str(mailbox)
+        .decode_utf8()
+        .ok()?;
+    bifrost_mime::parse_addr_spec(&email)?;
+    Some(CalendarAddress::Email(email.into_owned()))
+}
+
+pub(crate) fn same_cal_address(a: &CalendarAddress, b: &CalendarAddress) -> bool {
+    match (a, b) {
+        (CalendarAddress::Email(a), CalendarAddress::Email(b)) => {
+            // Local parts can be case-sensitive. The invited mailbox must
+            // belong to this principal before the user can answer for it.
+            bifrost_mime::parse_addr_spec(a)
+                .zip(bifrost_mime::parse_addr_spec(b))
+                .is_some_and(|(a, b)| a.same_mailbox(&b))
+        }
+        (CalendarAddress::Uri(a), CalendarAddress::Uri(b)) => a
+            .split_once(':')
+            .zip(b.split_once(':'))
+            .is_some_and(|((a_scheme, a_rest), (b_scheme, b_rest))| {
+                a_scheme.eq_ignore_ascii_case(b_scheme) && a_rest == b_rest
+            }),
+        _ => false,
+    }
+}
+
+// RFC 6068 section 2 permits these characters literally in one mailbox URI.
+const MAILTO_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'+')
+    .remove(b'@');
+
+pub(crate) fn calendar_address_uri(address: &CalendarAddress) -> Option<String> {
+    match address {
+        CalendarAddress::Email(email) if bifrost_mime::parse_addr_spec(email).is_some() => {
+            Some(format!(
+                "mailto:{}",
+                percent_encoding::utf8_percent_encode(email, MAILTO_ENCODE)
+            ))
+        }
+        CalendarAddress::Uri(uri) if bifrost_types::is_scheduling_uri(uri) => Some(uri.clone()),
+        _ => None,
     }
 }
 
@@ -3224,28 +3285,12 @@ fn push_cal_address(
     field: &'static str,
     address: &CalendarAddress,
 ) -> Result<(), WriteError> {
-    match address {
-        CalendarAddress::Email(email) => {
-            line.push_str(":mailto:");
-            line.push_str(plain_value(field, email)?);
-        }
-        CalendarAddress::Uri(uri) => {
-            if !bifrost_types::is_scheduling_uri(uri) {
-                return Err(WriteError {
-                    field,
-                    reason: "is not a scheduling URI",
-                });
-            }
-            line.push(':');
-            line.push_str(uri);
-        }
-        _ => {
-            return Err(WriteError {
-                field,
-                reason: "has no iCalendar form",
-            });
-        }
-    }
+    let uri = calendar_address_uri(address).ok_or(WriteError {
+        field,
+        reason: "is not a scheduling address",
+    })?;
+    line.push(':');
+    line.push_str(&uri);
     Ok(())
 }
 
@@ -3375,14 +3420,6 @@ fn rsvp_status(value: Option<&str>) -> RsvpStatus {
         "NEEDS-ACTION" => RsvpStatus::NeedsAction,
         _ => RsvpStatus::Unknown,
     }
-}
-
-fn mailto(value: &str) -> Option<String> {
-    value
-        .get(.."mailto:".len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
-        .and_then(|_| value.get("mailto:".len()..))
-        .map(ToString::to_string)
 }
 
 fn push_optional(
@@ -7319,8 +7356,12 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:one@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:two@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
 
-        let patch = rsvp_patch(&current, RsvpStatus::Accepted, "two@example.test")
-            .expect("matching attendee");
+        let index = rsvp_attendee(
+            &current,
+            &[CalendarAddress::Email("two@example.test".into())],
+        )
+        .expect("matching attendee");
+        let patch = rsvp_patch(&current, RsvpStatus::Accepted, index);
         let attendees = patch.attendees.expect("attendee patch");
 
         assert_eq!(attendees[0].status, RsvpStatus::NeedsAction);
@@ -7347,8 +7388,12 @@ mod tests {
                  {other}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             ),
         );
-        let patch = rsvp_patch(&current, RsvpStatus::Accepted, "ada@example.test")
-            .expect("matching attendee");
+        let index = rsvp_attendee(
+            &current,
+            &[CalendarAddress::Email("ada@example.test".into())],
+        )
+        .expect("matching attendee");
+        let patch = rsvp_patch(&current, RsvpStatus::Accepted, index);
         let body = patch_to_ical(&current, &patch).expect("write RSVP");
         assert!(body.contains(other), "{body}");
         let unfolded = body.replace("\r\n ", "");
@@ -7389,10 +7434,63 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:one@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
 
-        let error = rsvp_patch(&current, RsvpStatus::Accepted, "two@example.test")
-            .expect_err("missing attendee should fail");
+        let error = rsvp_attendee(
+            &current,
+            &[CalendarAddress::Email("two@example.test".into())],
+        )
+        .expect_err("missing attendee should fail");
 
         assert_eq!(error, "authenticated attendee not found");
+    }
+
+    #[test]
+    fn rsvp_attendee_rejects_two_invited_identities() {
+        let current = parse_event(
+            "/cal/one.ics".into(),
+            CalendarId("/cal/".into()),
+            None,
+            concat!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n",
+                "ATTENDEE:mailto:ada%3Fwest@example.test\r\n",
+                "ATTENDEE:urn:uuid:ada\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ),
+        );
+        let addresses = [
+            CalendarAddress::Email("ada?west@EXAMPLE.TEST".into()),
+            CalendarAddress::Uri("urn:uuid:ada".into()),
+        ];
+        assert_eq!(rsvp_attendee(&current, &addresses[..1]), Ok(0));
+        assert_eq!(rsvp_attendee(&current, &addresses[1..]), Ok(1));
+        assert!(rsvp_attendee(&current, &addresses).is_err());
+    }
+
+    #[test]
+    fn rsvp_mailto_codec_distinguishes_uri_delimiters_from_mailbox_data() {
+        for (uri, mailbox, encoded) in [
+            (
+                "MAILTO:Ops%3fWest%25@example.test?subject=Planning",
+                "Ops?West%@example.test",
+                "mailto:Ops%3FWest%25@example.test",
+            ),
+            (
+                "mailto:%22a%2Cb%22@example.test",
+                "\"a,b\"@example.test",
+                "mailto:%22a%2Cb%22@example.test",
+            ),
+        ] {
+            let address = cal_address(uri).expect("single scheduling mailbox");
+            assert_eq!(address, CalendarAddress::Email(mailbox.into()));
+            assert_eq!(calendar_address_uri(&address).as_deref(), Some(encoded));
+        }
+        for invalid in [
+            "mailto:a@example.test,b@example.test",
+            "mailto:a%ZZ@example.test",
+            "mailto:a%0A@example.test",
+            "mailto:a@example.test#fragment",
+            "mailto:?to=a@example.test",
+        ] {
+            assert_eq!(cal_address(invalid), None, "{invalid}");
+        }
     }
 
     #[test]
@@ -7404,8 +7502,13 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nORGANIZER;CN=Owner:mailto:owner@example.test\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\nATTENDEE;CN=Ada;PARTSTAT=NEEDS-ACTION:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
 
-        let body = rsvp_reply_ical(&current, RsvpStatus::Accepted, "ada@example.test")
-            .expect("itip reply");
+        let body = rsvp_reply_ical(
+            &current,
+            RsvpStatus::Accepted,
+            0,
+            current.organizer.as_ref().unwrap(),
+        )
+        .expect("itip reply");
         let unfolded = LineReader::from_slice(body.as_bytes())
             .map(|line| line.expect("the reply is UTF-8").as_str().to_string())
             .collect::<Vec<_>>()
@@ -7432,8 +7535,13 @@ mod tests {
             None,
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nORGANIZER:mailto:owner@example.test\r\nDTSTART;TZID=Europe/Oslo:20260602T120000\r\nDURATION:PT1H\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        let body = rsvp_reply_ical(&current, RsvpStatus::Accepted, "ada@example.test")
-            .expect("itip reply");
+        let body = rsvp_reply_ical(
+            &current,
+            RsvpStatus::Accepted,
+            0,
+            current.organizer.as_ref().unwrap(),
+        )
+        .expect("itip reply");
         for absent in ["DTSTART", "DTEND", "DURATION", "TZID"] {
             assert!(!body.contains(absent), "{body}");
         }
@@ -7448,8 +7556,13 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSEQUENCE:12\r\nORGANIZER:mailto:owner@example.test\r\nDTSTART:20260602T120000Z\r\nATTENDEE:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
 
-        let body = rsvp_reply_ical(&current, RsvpStatus::Accepted, "ada@example.test")
-            .expect("itip reply");
+        let body = rsvp_reply_ical(
+            &current,
+            RsvpStatus::Accepted,
+            0,
+            current.organizer.as_ref().unwrap(),
+        )
+        .expect("itip reply");
         let unfolded = LineReader::from_slice(body.as_bytes())
             .map(|line| line.expect("the reply is UTF-8").as_str().to_string())
             .collect::<Vec<_>>()
@@ -7467,8 +7580,13 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nSEQUENCE:0\r\nORGANIZER:mailto:owner@example.test\r\nDTSTART:20260602T120000Z\r\nATTENDEE:mailto:ada@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         );
 
-        let body = rsvp_reply_ical(&current, RsvpStatus::Accepted, "ada@example.test")
-            .expect("itip reply");
+        let body = rsvp_reply_ical(
+            &current,
+            RsvpStatus::Accepted,
+            0,
+            current.organizer.as_ref().unwrap(),
+        )
+        .expect("itip reply");
 
         assert!(!body.contains("SEQUENCE:"));
     }

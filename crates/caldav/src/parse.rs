@@ -2,12 +2,147 @@ use bifrost_dav_core::MultistatusError;
 use bifrost_dav_core::collection::CollectionDiscovery;
 use bifrost_dav_core::{
     APPLE_CALENDAR_NAMESPACE, CALDAV_NAMESPACE, DAV_NAMESPACE, MultiStatusSink, PropSet,
-    ResponseParts, XmlName, commit_if_present, normalize_etag, parse_multistatus, same_dav_url,
-    trimmed,
+    ResponseParts, XmlName, commit_if_present, normalize_etag, parse_multistatus, push_text,
+    same_dav_url, trimmed,
 };
 pub(crate) use bifrost_dav_core::{
     extract_href_properties_in_namespace, extract_href_property_in_namespace,
 };
+
+use bifrost_types::CalendarAddress;
+use quick_xml::{NsReader, events::Event, name::ResolveResult};
+
+use crate::ical::{cal_address, same_cal_address};
+
+pub(crate) enum ScheduleReplyStatus {
+    Submitted,
+    TemporarilyUnavailable,
+    Refused(String),
+}
+
+#[derive(PartialEq, Eq)]
+enum ScheduleElement {
+    Root,
+    Response,
+    Recipient,
+    Href,
+    Status,
+    Other,
+}
+
+/// Read only the direct, namespaced fields of the organizer's response.
+/// A missing or duplicate result leaves submission unconfirmed.
+pub(crate) fn schedule_reply_status(
+    body: &str,
+    organizer: &CalendarAddress,
+) -> Option<ScheduleReplyStatus> {
+    use ScheduleElement::{Href, Other, Recipient, Response, Root, Status};
+
+    let mut reader = NsReader::from_str(body);
+    reader.config_mut().expand_empty_elements = true;
+    let mut path = Vec::new();
+    let mut saw_root = false;
+    let mut href = None;
+    let mut status = None;
+    let mut outcome = None;
+    loop {
+        let (namespace, event) = reader.read_resolved_event().ok()?;
+        match event {
+            Event::Start(start) => {
+                let ResolveResult::Bound(namespace) = namespace else {
+                    if matches!(path.last(), None | Some(Href | Status)) {
+                        return None;
+                    }
+                    path.push(Other);
+                    continue;
+                };
+                let local = start.local_name();
+                let element = match (path.as_slice(), namespace.as_ref(), local.as_ref()) {
+                    ([], ns, "schedule-response") if ns == CALDAV_NAMESPACE && !saw_root => {
+                        saw_root = true;
+                        Root
+                    }
+                    ([], _, _) => return None,
+                    ([Root], ns, "response") if ns == CALDAV_NAMESPACE => Response,
+                    ([Root, Response], ns, "recipient") if ns == CALDAV_NAMESPACE => Recipient,
+                    ([Root, Response, Recipient], ns, "href") if ns == DAV_NAMESPACE => {
+                        if href.is_some() {
+                            return None;
+                        }
+                        href = Some(String::new());
+                        Href
+                    }
+                    ([Root, Response], ns, "request-status") if ns == CALDAV_NAMESPACE => {
+                        if status.is_some() {
+                            return None;
+                        }
+                        status = Some(String::new());
+                        Status
+                    }
+                    (_, _, _) if matches!(path.last(), Some(Href | Status)) => return None,
+                    _ => Other,
+                };
+                path.push(element);
+            }
+            Event::End(_) => {
+                if path.pop()? == Response {
+                    if href
+                        .take()
+                        .and_then(|value| cal_address(value.trim()))
+                        .is_some_and(|address| same_cal_address(&address, organizer))
+                    {
+                        if outcome.is_some() {
+                            return None;
+                        }
+                        outcome = Some(parse_schedule_status(status.take()?.trim())?);
+                    }
+                    status = None;
+                }
+            }
+            Event::Eof => return if path.is_empty() { outcome } else { None },
+            Event::DocType(_) => return None,
+            event => {
+                let target = match path.last() {
+                    Some(Href) => href.as_mut(),
+                    Some(Status) => status.as_mut(),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    match event {
+                        Event::Text(value) => target.push_str(value.as_ref()),
+                        Event::CData(value) => target.push_str(value.as_ref()),
+                        Event::GeneralRef(reference) => {
+                            push_text(target, &format!("&{};", reference.as_ref())).ok()?;
+                        }
+                        _ => {}
+                    }
+                } else if let Event::Text(value) = event
+                    && path.is_empty()
+                    && !value.as_ref().trim().is_empty()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn parse_schedule_status(value: &str) -> Option<ScheduleReplyStatus> {
+    let (code, _) = value.split_once(';')?;
+    let mut parts = code.split('.');
+    let class = parts.next()?;
+    let mut details = parts.peekable();
+    details.peek()?;
+    if !details.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())) {
+        return None;
+    }
+    match (class, code) {
+        ("2", _) | (_, "1.1" | "1.2") => Some(ScheduleReplyStatus::Submitted),
+        (_, "5.1") => Some(ScheduleReplyStatus::TemporarilyUnavailable),
+        ("3" | "4" | "5", _) => Some(ScheduleReplyStatus::Refused(code.to_owned())),
+        _ => None,
+    }
+}
 
 /// Rebase a response href against its request URI, the one funnel every href
 /// this crate reads goes through.

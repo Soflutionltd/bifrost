@@ -351,12 +351,16 @@ properties (organizer included) and non-VEVENT components such as VTIMEZONE
 stay. A `visibility` resolving to `Default` strips CLASS, as create writes
 none. Override VEVENTs survive scalar patches.
 
-ORGANIZER and ATTENDEE values project as the shared `CalendarAddress`: a
-`mailto:` value is `Email`, any other value passing `is_scheduling_uri`
-(`urn:uuid:`, `sip:`, ...) is `Uri` and is written back verbatim, so an
-Outlook user sees, keeps and can remove such an attendee. An ATTENDEE whose
-value is neither never reaches the projected list, so an attendee patch (an
-RSVP included) keeps its line untouched.
+ORGANIZER and ATTENDEE values project as the shared `CalendarAddress`.
+A single-mailbox `mailto:` becomes `Email` after percent-decoding the
+recipient, excluding URI header fields. Writers percent-encode mailbox
+characters reserved by RFC 6068 section 2. This preserves the destination
+when an Outlook user copies an invitation or answers an organizer whose
+mailbox contains a literal URI delimiter.
+
+Other addresses that pass `is_scheduling_uri` become `Uri` and retain their
+spelling. An ATTENDEE with an unprojectable address, including a
+`mailto:` recipient list, keeps its source line through attendee patches.
 
 An attendee patch matches stored rows by scheduling address, using stored
 order for repeated addresses. Kept rows stay in place, and the patch updates
@@ -561,8 +565,9 @@ the same splice. The iTIP `METHOD:REPLY` it posts carries `PRODID`, `UID`, any
 nonzero `SEQUENCE`, `DTSTAMP`, `ORGANIZER` and the answering `ATTENDEE`, and
 no `DTSTART`, `DTEND` or `DURATION`: RFC 5546 section 3.2.3 makes them optional
 and any included must match the request, so the reply needs no VTIMEZONE.
-The answering attendee is found by mailbox only, and an organizer whose
-address is a non-mailbox URI is refused `Unsupported` before anything is
-posted: this client's discovery keeps only a `mailto:` user address and its
-outbox POST names `mailto:` originator and recipient. RFC 6638 allows other
-calendar-user addresses, so this is a client limit, not a protocol one.
+The reply and local patch use the same attendee row. Mailbox matching keeps
+local-part case and folds domain case. URI matching folds scheme case and
+compares the remaining spelling. The reply writer accepts a mailbox or URI
+for both the attendee and organizer. The outbox uses the same address
+encoding and refuses a raw comma in `Recipient` because that header is a
+list. Fragments are outside the routing headers' absolute-URI grammar.

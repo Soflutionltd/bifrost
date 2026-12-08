@@ -34,7 +34,7 @@ use crate::client::{
 };
 use crate::ical::{
     EventProjectionError, PatchError, ReplyError, WriteError, create_to_ical, event_from_ical,
-    events_from_ical, new_uid, patch_to_ical, refuse_partial_recurrence, rsvp_patch,
+    events_from_ical, new_uid, patch_to_ical, refuse_partial_recurrence, rsvp_attendee, rsvp_patch,
     rsvp_reply_ical, split_event_id,
 };
 use crate::parse::CalendarCollection;
@@ -82,7 +82,7 @@ pub(crate) struct CalDavAccount {
     /// default-collection policy.
     pub(crate) default_calendar_url: Option<String>,
     pub(crate) calendar_urls: Vec<String>,
-    rsvp_email: Option<String>,
+    rsvp_addresses: Vec<CalendarAddress>,
     schedule_outbox_url: Option<String>,
 }
 
@@ -113,7 +113,7 @@ impl CalDavAccount {
             page_owner: TEST_PAGE_OWNER.to_string(),
             default_calendar_url: None,
             calendar_urls: Vec::new(),
-            rsvp_email: None,
+            rsvp_addresses: Vec::new(),
             schedule_outbox_url: None,
         }
     }
@@ -140,7 +140,7 @@ impl CalDavAccount {
             page_owner: TEST_PAGE_OWNER.to_string(),
             default_calendar_url: Some(default_calendar_url.to_string()),
             calendar_urls,
-            rsvp_email: None,
+            rsvp_addresses: Vec::new(),
             schedule_outbox_url: None,
         }
     }
@@ -165,7 +165,12 @@ impl CalDavAccount {
         configured_rsvp_email: Option<String>,
     ) -> Result<Self, AccountError> {
         let discovery = client.discover_account().await?;
-        let rsvp_email = configured_rsvp_email.or(discovery.calendar_user_email);
+        let mut rsvp_addresses = discovery.calendar_user_addresses;
+        // The server's address set identifies the authenticated calendar user.
+        // A Basic login mailbox is a fallback for servers that omit the set.
+        if rsvp_addresses.is_empty() {
+            rsvp_addresses.extend(configured_rsvp_email.map(CalendarAddress::Email));
+        }
         let schedule_outbox_url = discovery.schedule_outbox_url;
         client.admit_discovered_urls(
             std::iter::once(discovery.calendar_home.clone())
@@ -176,8 +181,10 @@ impl CalDavAccount {
         // without them, so advertising the method on a scheduling-less
         // RFC 4791 store would only move the failure from the
         // capability gate to the wire.
-        let event_rsvp =
-            scheduling_available(rsvp_email.as_deref(), schedule_outbox_url.as_deref());
+        let event_rsvp = scheduling_available(
+            rsvp_addresses.first().map(CalendarAddress::as_str),
+            schedule_outbox_url.as_deref(),
+        );
         let calendar_home = discovery.calendar_home;
         let page_owner = discovery.principal;
         let additional_homes = discovery.additional_homes;
@@ -204,7 +211,7 @@ impl CalDavAccount {
             page_owner,
             default_calendar_url,
             calendar_urls,
-            rsvp_email,
+            rsvp_addresses,
             schedule_outbox_url,
         })
     }
@@ -929,18 +936,18 @@ impl Account for CalDavAccount {
     ) -> AccountFuture<Result<(), AccountError>> {
         let client = Arc::clone(&self.client);
         let default_calendar_url = self.default_calendar_url.clone();
-        let rsvp_email = self.rsvp_email.clone();
+        let rsvp_addresses = self.rsvp_addresses.clone();
         let schedule_outbox_url = self.schedule_outbox_url.clone();
         Box::pin(async move {
             reject_recurrence_instance_id(&event, AccountOperation::EventRsvp)?;
             // Use the capability predicate here too: a present but blank value
             // cannot identify an attendee or a scheduling destination.
-            if !scheduling_available(rsvp_email.as_deref(), schedule_outbox_url.as_deref()) {
+            if !scheduling_available(
+                rsvp_addresses.first().map(CalendarAddress::as_str),
+                schedule_outbox_url.as_deref(),
+            ) {
                 return Err(unsupported_error(AccountOperation::EventRsvp));
             }
-            let Some(rsvp_email) = rsvp_email else {
-                return Err(unsupported_error(AccountOperation::EventRsvp));
-            };
             let Some(schedule_outbox_url) = schedule_outbox_url else {
                 return Err(unsupported_error(AccountOperation::EventRsvp));
             };
@@ -952,23 +959,26 @@ impl Account for CalDavAccount {
                 AccountOperation::EventRsvp,
             )
             .await?;
-            let reply =
-                rsvp_reply_ical(&current, status, &rsvp_email).map_err(|error| match error {
-                    ReplyError::Missing(_) => unsupported_error(AccountOperation::EventRsvp),
-                    ReplyError::Write(error) => write_error(AccountOperation::EventRsvp, error),
-                })?;
-            // Defensive on the success path: `rsvp_reply_ical` above
-            // already fails when the event names no organizer, so this
-            // guard cannot fire after it succeeded. Kept anyway - the
-            // alternative is an `expect` that panics if that coupling
-            // ever loosens, and an error is the better failure mode.
-            let organizer_email = current
+            let attendee_index = rsvp_attendee(&current, &rsvp_addresses)
+                .map_err(|_| unsupported_error(AccountOperation::EventRsvp))?;
+            let organizer = current
                 .organizer
                 .as_ref()
-                .and_then(|organizer| organizer.address.email().map(ToString::to_string))
                 .ok_or_else(|| unsupported_error(AccountOperation::EventRsvp))?;
+            let reply =
+                rsvp_reply_ical(&current, status, attendee_index, organizer).map_err(|error| {
+                    match error {
+                        ReplyError::Missing(_) => unsupported_error(AccountOperation::EventRsvp),
+                        ReplyError::Write(error) => write_error(AccountOperation::EventRsvp, error),
+                    }
+                })?;
             client
-                .post_schedule_reply(&schedule_outbox_url, &rsvp_email, &organizer_email, reply)
+                .post_schedule_reply(
+                    &schedule_outbox_url,
+                    &current.attendees[attendee_index].address,
+                    &organizer.address,
+                    reply,
+                )
                 .await
                 .map_err(|error| {
                     error
@@ -981,13 +991,7 @@ impl Account for CalDavAccount {
             // been told. Every failure from here on carries the committed
             // reply: a local encoding failure as an effectless leg, a failed
             // PUT as the update leg.
-            let patch = rsvp_patch(&current, status, &rsvp_email).map_err(|_| {
-                rsvp_error(
-                    unsupported_error(AccountOperation::EventRsvp),
-                    &event,
-                    false,
-                )
-            })?;
+            let patch = rsvp_patch(&current, status, attendee_index);
             let body = patch_to_ical(&current, &patch).map_err(|error| {
                 rsvp_error(
                     patch_error(AccountOperation::EventRsvp, error),
@@ -1121,8 +1125,10 @@ impl Account for CalDavAccount {
 
 fn rsvp_email_from_config(config: &CalDavConfig) -> Option<String> {
     match &config.credentials {
-        CalDavCredentials::Password { username, .. } if username.contains('@') => {
-            Some(username.to_ascii_lowercase())
+        CalDavCredentials::Password { username, .. }
+            if bifrost_mime::parse_addr_spec(username).is_some() =>
+        {
+            Some(username.clone())
         }
         _ => None,
     }
@@ -2028,7 +2034,7 @@ mod tests {
         let client = CalDavClient::with_account_net(base, scripted_dav_net(&script));
         let mut account =
             CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
-        account.rsvp_email = Some("me@example.test".to_owned());
+        account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".to_owned())];
         account.schedule_outbox_url = Some("https://dav.example.test/outbox/".to_owned());
 
         let result = account
@@ -2049,6 +2055,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rsvp_outbox_uses_the_invited_addresses_and_organizer_outcome() {
+        let base = "https://dav.example.test";
+        let url = "https://dav.example.test/cal/event.ics";
+        for (organizer, recipient, code, updates) in [
+            (
+                "mailto:ops%3fwest@example.test",
+                "MAILTO:ops%3fwest@example.test",
+                "3.8",
+                false,
+            ),
+            (
+                "mailto:ops%3fwest@example.test",
+                "MAILTO:ops%3fwest@example.test",
+                "5.1",
+                false,
+            ),
+            (
+                "mailto:ops%3fwest@example.test",
+                "urn:uuid:other",
+                "2.0",
+                false,
+            ),
+            (
+                "mailto:ops%3fwest@example.test",
+                "MAILTO:ops%3fwest@example.test",
+                "1.0",
+                false,
+            ),
+            (
+                "https://dav.example.test/principals/organizer",
+                "https://dav.example.test/principals/organizer",
+                "2.0",
+                true,
+            ),
+        ] {
+            let reply_result = format!(
+                r#"<C:schedule-response xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">
+                <C:response><C:recipient><D:href>urn:uuid:someone-else</D:href></C:recipient>
+                    <C:request-status>2.0;Success</C:request-status></C:response>
+                <C:response><C:recipient><D:href>{recipient}</D:href></C:recipient>
+                    <C:request-status>{code};Result</C:request-status></C:response>
+                </C:schedule-response>"#,
+            );
+            let response = |status, body: &str| DavResponse {
+                retry_after: None,
+                status,
+                headers: HeaderMap::new(),
+                body: body.to_owned(),
+                url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+            };
+            let script = dav_script([
+                response(
+                    StatusCode::OK,
+                    &format!(
+                        concat!(
+                            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n",
+                            "UID:reply-test\r\nDTSTART:20260601T120000Z\r\n",
+                            "ORGANIZER:{}\r\n",
+                            "ATTENDEE;PARTSTAT=NEEDS-ACTION:urn:uuid:me\r\n",
+                            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@example.test\r\n",
+                            "END:VEVENT\r\nEND:VCALENDAR\r\n",
+                        ),
+                        organizer,
+                    ),
+                ),
+                response(StatusCode::OK, &reply_result),
+                response(StatusCode::NO_CONTENT, ""),
+            ]);
+            let client = CalDavClient::with_account_net(base, scripted_dav_net(&script));
+            let mut account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            account.rsvp_addresses = vec![
+                CalendarAddress::Email("me@example.test".into()),
+                CalendarAddress::Uri("urn:uuid:me".into()),
+            ];
+            account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+
+            let result = account
+                .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
+                .await;
+            let requests = transcripts(&script);
+            assert_eq!(requests.len(), if updates { 3 } else { 2 }, "{code}");
+            assert_eq!(requests[1].method, reqwest::Method::POST);
+            assert_eq!(requests[1].headers["Originator"], "urn:uuid:me");
+            let expected_recipient = if updates {
+                organizer
+            } else {
+                "mailto:ops%3Fwest@example.test"
+            };
+            assert_eq!(requests[1].headers["Recipient"], expected_recipient);
+            let reply = requests[1].body.replace("\r\n ", "");
+            assert!(reply.contains(&format!("ORGANIZER:{expected_recipient}")));
+            assert!(reply.contains("PARTSTAT=ACCEPTED:urn:uuid:me"));
+            assert!(!reply.contains("guest@example.test"));
+            if updates {
+                result.expect("successful organizer delivery");
+                assert_eq!(requests[2].method, reqwest::Method::PUT);
+                assert!(requests[2].body.contains("PARTSTAT=ACCEPTED:urn:uuid:me"));
+                assert!(
+                    requests[2]
+                        .body
+                        .contains("PARTSTAT=NEEDS-ACTION:mailto:guest@example.test")
+                );
+            } else {
+                let error = result.expect_err("the organizer has no successful result");
+                assert!(error.partial_commit().is_none());
+                assert_eq!(error.scope().and_then(ErrorScope::object_id), Some(url));
+                if code == "3.8" {
+                    assert_eq!(error.recovery(), &RecoveryClass::ProviderRefused);
+                } else if code == "5.1" {
+                    assert!(matches!(error.recovery(), RecoveryClass::Retry(_)));
+                } else {
+                    assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn blank_scheduling_values_refuse_rsvp_before_io() {
         for (address, outbox) in [
             ("  ", "https://dav.example.test/outbox/"),
@@ -2060,10 +2185,10 @@ mod tests {
             );
             let mut account =
                 CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
-            account.rsvp_email = Some(address.to_string());
+            account.rsvp_addresses = vec![CalendarAddress::Email(address.to_string())];
             account.schedule_outbox_url = Some(outbox.to_string());
             let available = scheduling_available(
-                account.rsvp_email.as_deref(),
+                account.rsvp_addresses.first().map(CalendarAddress::as_str),
                 account.schedule_outbox_url.as_deref(),
             );
             account.capabilities = caldav_capabilities(available);

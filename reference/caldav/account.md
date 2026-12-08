@@ -195,25 +195,28 @@ body that is replaced.
 
 ### Scheduling replies
 
-`event_rsvp` identifies the user by an email-like Basic username or the first
-case-insensitive `mailto:` in the principal's `calendar-user-address-set`
-(every href is examined). With a `schedule-outbox-URL`, it posts an iTIP
-`METHOD:REPLY` ([icalendar.md](icalendar.md#replies)) to the outbox with the
-`Originator` (the user's address) and `Recipient` (the organizer's),
-each normalized to a `mailto:` URI, then rewrites the local resource through
-the splice. Without an identifiable attendee, organizer or outbox it returns
-`Unsupported`.
+`event_rsvp` selects the one invited attendee whose address matches the
+principal's `calendar-user-address-set`. An email-like Basic username
+supplies the address when discovery yields no usable identities. The
+method posts an iTIP `METHOD:REPLY` with the selected attendee's address as
+`Originator` and the organizer's address as `Recipient`. See
+[Replies](icalendar.md#replies) for address matching and serialization.
+If zero or several rows match, the method returns `Unsupported`. An Outlook
+user expects to answer for the identity the organizer invited.
 
-`pim_methods.event_rsvp` is discovery-derived: the capability and the method
-gate both use `scheduling_available`, which requires a non-blank outbox URL
-and a calendar-user address (discovered or configured). A plain RFC 4791
-store advertises `false`, so a consumer's gate refuses before an iTIP POST
-fails on the wire.
+`pim_methods.event_rsvp` requires a usable calendar-user address and a
+non-blank `schedule-outbox-URL`. A plain RFC 4791 store advertises `false`.
+The method checks the same prerequisites before fetching the event.
 
-The POST and the PUT are separate server operations. At the HTTP status
-layer, the PUT requires a 200, 201 or 204 from the outbox POST. A 202 or other inconclusive success
-status requires reconciliation scoped to the event. The user expects the
-organizer to have been told before the local event shows their answer.
+The outbox POST and the local PUT are separate operations. The PUT requires
+HTTP 200, 201 or 204 from the outbox. When a schedule-response body is
+present, the organizer's entry must report successful submission. See
+draft-desruisseaux-caldav-sched-04 section 6.1.4. A recipient refusal stops
+the RSVP before the PUT. A temporary delivery failure (5.1) permits retry.
+A missing, ambiguous, pending or unreadable result requires reconciliation
+scoped to the event, as does an inconclusive HTTP status such as 202. The
+user expects the organizer to have been told before the local event shows
+their answer.
 
 Every failure after a confirmed POST records a committed `Blocking` `Submitted` effect
 scoped to the event; the PUT primary is `Repeatable` `Updated`, and local

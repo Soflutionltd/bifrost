@@ -19,12 +19,14 @@ workspace = true
 [dependencies]
 base64 = { workspace = true }
 bifrost-dav-core = { path = "../dav-core" }
+bifrost-mime = { path = "../mime" }
 bifrost-net = { path = "../net" }
 bifrost-types = { path = "../types" }
 bytes = { workspace = true }
 caldata = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }
+percent-encoding = { workspace = true }
 quick-xml = "0.42.0"
 reqwest = { workspace = true, features = ["native-tls"] }
 tracing = { workspace = true }

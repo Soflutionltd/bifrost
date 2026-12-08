@@ -4,7 +4,7 @@ use crate::parse::CalDavMultigetReport;
 use bifrost_dav_core::collection::CollectionDiscovery;
 use bifrost_dav_core::collection::{DavCollectionClient, Dialect, MultigetFetch, QUERY_HREF_PROPS};
 #[cfg(test)]
-use bifrost_types::{AccountErrorKind, Cause, SyncStateErrorKind};
+use bifrost_types::{AccountErrorKind, SyncStateErrorKind};
 use std::fmt;
 
 pub(crate) use bifrost_dav_core::PutCondition;
@@ -14,17 +14,20 @@ use bifrost_net::AccountId;
 #[cfg(test)]
 use bifrost_net::AccountNet;
 use bifrost_types::{
-    AccountError, AccountErrorBuilder, AccountOperation, CursorScope, DiagnosticText, ErrorScope,
-    FolderId, ObjectType, PrimaryCause, Protocol, StateCause,
+    AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, CalendarAddress, Cause,
+    CursorScope, DiagnosticText, ErrorScope, FolderId, ObjectType, PrimaryCause, Protocol,
+    RequestCause, ServerCause, StateCause, TransmissionState,
 };
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Method, StatusCode};
 
 use crate::CalDavConfig;
+use crate::ical::{cal_address, calendar_address_uri};
 use crate::parse::{
-    CalDavFetchedEvent, CalDavSyncReport, CalendarCollection, extract_href_properties_in_namespace,
-    extract_href_property_in_namespace, parse_calendar_discovery, parse_propfind_events,
-    parse_sync_collection_report, resolve_href,
+    CalDavFetchedEvent, CalDavSyncReport, CalendarCollection, ScheduleReplyStatus,
+    extract_href_properties_in_namespace, extract_href_property_in_namespace,
+    parse_calendar_discovery, parse_propfind_events, parse_sync_collection_report, resolve_href,
+    schedule_reply_status,
 };
 
 /// This crate's dialect binding for the shared DAV layer.
@@ -48,7 +51,7 @@ pub(crate) struct CalDavDiscovery {
     pub(crate) principal: String,
     pub(crate) calendar_home: String,
     pub(crate) additional_homes: Vec<String>,
-    pub(crate) calendar_user_email: Option<String>,
+    pub(crate) calendar_user_addresses: Vec<CalendarAddress>,
     pub(crate) schedule_outbox_url: Option<String>,
 }
 
@@ -171,7 +174,7 @@ impl CalDavClient {
             "calendar-user-address-set",
         )
         .map_err(|error| parse_error(AccountOperation::Discover, error))?;
-        let calendar_user_email = hrefs.iter().find_map(|href| mailto_email(href));
+        let calendar_user_addresses = hrefs.iter().filter_map(|href| cal_address(href)).collect();
         let schedule_outbox_url =
             extract_href_property_in_namespace(&body, CALDAV_NAMESPACE, "schedule-outbox-URL")
                 .map_err(|error| parse_error(AccountOperation::Discover, error))
@@ -180,7 +183,7 @@ impl CalDavClient {
             principal: self.resolve_url(principal),
             calendar_home,
             additional_homes,
-            calendar_user_email,
+            calendar_user_addresses,
             schedule_outbox_url,
         })
     }
@@ -499,51 +502,77 @@ impl CalDavClient {
     pub(crate) async fn post_schedule_reply(
         &self,
         outbox_url: &str,
-        originator: &str,
-        recipient: &str,
+        originator: &CalendarAddress,
+        recipient: &CalendarAddress,
         body: String,
     ) -> Result<(), AccountError> {
-        // Explicit scheduling outbox POSTs route iTIP via the `Originator` (the
-        // replying calendar user) and `Recipient` (the organizer) headers;
-        // servers reject the POST without them.
-        //
-        // Both go through `DavRequest::header` with the raw address rather than
-        // a pre-validated `HeaderValue`, so an address the HTTP grammar cannot
-        // carry - a non-ASCII calendar-user address, most plausibly - is
-        // RECORDED on the request and refused by `dispatch_once` as
-        // `Request(Malformed)` before any I/O. Filtering with `if let Ok(..)`
-        // instead put the POST on the wire with NO routing headers, and the
-        // server's inevitable 400 reached the consumer as `ProviderRefused`:
-        // a local caller error dressed up as a remote refusal, and the exact
-        // silently-dropped-header defect the record exists to prevent.
+        let operation = AccountOperation::EventRsvp;
+        // The explicit outbox POST routes the same identities as the iTIP
+        // reply. Recipient is an HTTP list, so a raw comma cannot be sent as
+        // part of a single destination without changing its URI spelling.
+        let originator = calendar_address_uri(originator)
+            .filter(|uri| !uri.contains('#'))
+            .ok_or_else(|| local_error(operation, "invalid CalDAV scheduling originator"))?;
+        let recipient_uri = calendar_address_uri(recipient)
+            .filter(|uri| !uri.contains([',', '#']))
+            .ok_or_else(|| local_error(operation, "invalid CalDAV scheduling recipient"))?;
         let request = self
             .dav
             .request(Method::POST, outbox_url)
             .replay(bifrost_net::ReplayPolicy::Never)
             .header(CONTENT_TYPE, "text/calendar; charset=utf-8")
-            .header("Originator", schedule_address(originator).as_str())
-            .header("Recipient", schedule_address(recipient).as_str())
+            .header("Originator", originator.as_str())
+            .header("Recipient", recipient_uri.as_str())
             .body(body);
-        let operation = AccountOperation::EventRsvp;
         let response = self.dav.send_raw_request(request, operation).await?;
         match response.status {
-            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
-            status if status.is_success() => {
-                // The user expects the organizer to have been told before
-                // the local copy shows an answer. Preserve the acknowledgement
-                // and reconcile before editing the event or sending again.
-                Err(bifrost_dav_core::response_read_error(
-                    operation,
-                    format!(
-                        "CalDAV scheduling POST answered {status} without confirming completion"
-                    ),
-                    DAV,
-                )
-                .into_builder()
-                .idempotency_override(false)
-                .try_build()
-                .expect("valid unconfirmed scheduling reply classification"))
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                // Some outboxes confirm with HTTP alone. When there is a
+                // body, the user expects the organizer's own outcome to
+                // decide whether the local event can record the answer.
+                if response.body.trim().is_empty() {
+                    return Ok(());
+                }
+                match schedule_reply_status(&response.body, recipient) {
+                    Some(ScheduleReplyStatus::Submitted) => Ok(()),
+                    Some(ScheduleReplyStatus::TemporarilyUnavailable) => {
+                        // A 5.1 explicitly confirms failed delivery. A user
+                        // expects to be able to retry this temporary failure.
+                        Err(AccountErrorBuilder::new(PrimaryCause::Server(
+                            ServerCause::Unavailable {
+                                retry_hint: response.retry_after,
+                            },
+                        ))
+                        .push_cause(Cause::Attempt(AttemptCause::new(
+                            TransmissionState::Acknowledged,
+                        )))
+                        .protocol(Protocol::CalDav)
+                        .operation(operation)
+                        .try_build()
+                        .expect("valid temporary scheduling failure"))
+                    }
+                    Some(ScheduleReplyStatus::Refused(code)) => Err(AccountErrorBuilder::new(
+                        PrimaryCause::Request(RequestCause::PreconditionFailed {
+                            detail: DiagnosticText::support_only(format!(
+                                "CalDAV scheduling recipient refused the reply ({code})"
+                            )),
+                        }),
+                    )
+                    .push_cause(Cause::Attempt(AttemptCause::new(
+                        TransmissionState::Acknowledged,
+                    )))
+                    .protocol(Protocol::CalDav)
+                    .operation(operation)
+                    .try_build()
+                    .expect("valid scheduling refusal")),
+                    None => Err(unconfirmed_reply(
+                        "CalDAV scheduling response did not confirm the recipient's outcome".into(),
+                    )),
+                }
             }
+            status if status.is_success() => Err(unconfirmed_reply(format!(
+                "CalDAV scheduling POST answered {status} without confirming completion"
+            ))),
             status => Err(status_error(
                 response.retry_after,
                 operation,
@@ -554,22 +583,12 @@ impl CalDavClient {
     }
 }
 
-fn mailto_email(href: &str) -> Option<String> {
-    href.get(.."mailto:".len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
-        .and_then(|_| href.get("mailto:".len()..))
-        .filter(|email| email.contains('@'))
-        .map(str::to_ascii_lowercase)
-}
-
-fn schedule_address(address: &str) -> String {
-    // iTIP calendar-user addresses are URIs; bare emails (the form both
-    // discovery and the organizer field carry) become `mailto:` URIs.
-    if address.contains(':') {
-        address.to_string()
-    } else {
-        format!("mailto:{address}")
-    }
+fn unconfirmed_reply(message: String) -> AccountError {
+    bifrost_dav_core::response_read_error(AccountOperation::EventRsvp, message, DAV)
+        .into_builder()
+        .idempotency_override(false)
+        .try_build()
+        .expect("valid unconfirmed scheduling reply classification")
 }
 
 fn calendar_query_body(start: Option<&str>, end: Option<&str>) -> String {
@@ -2192,16 +2211,9 @@ mod tests {
         assert!(transcripts(&script).is_empty());
     }
 
-    /// A calendar-user address the HTTP grammar cannot carry refuses LOCALLY.
-    ///
-    /// The RFC 6638 `Originator` / `Recipient` headers used to be filtered
-    /// through `if let Ok(HeaderValue::from_str(..))`, so a non-ASCII address
-    /// put the outbox POST on the wire carrying NEITHER routing header, and the
-    /// server's 400 reached the consumer as `ProviderRefused` - a caller error
-    /// reported as a remote refusal. The script is EMPTY, so a regression that
-    /// sends the POST anyway starves it rather than failing quietly.
+    /// An invalid calendar-user URI must fail before any routing POST.
     #[tokio::test]
-    async fn a_non_ascii_schedule_address_fails_before_the_wire() {
+    async fn an_invalid_schedule_address_fails_before_the_wire() {
         let script = dav_script_empty();
         let client =
             CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
@@ -2209,8 +2221,8 @@ mod tests {
         let error = client
             .post_schedule_reply(
                 "https://dav.example.test/cal/ada/outbox/",
-                "adá@example.test",
-                "organizer@example.test",
+                &CalendarAddress::Uri("urn:uuid:adá".into()),
+                &CalendarAddress::Email("organizer@example.test".into()),
                 "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_string(),
             )
             .await
@@ -2224,7 +2236,7 @@ mod tests {
         assert_eq!(*error.recovery(), RecoveryClass::ClientBug);
         assert!(
             transcripts(&script).is_empty(),
-            "no POST may go out missing the headers RFC 6638 routes on"
+            "no POST may go out with invalid routing headers"
         );
     }
 
@@ -2931,7 +2943,7 @@ mod tests {
                 "<D:current-user-principal xmlns:D=\"DAV:\"><D:href>/principals/ada/</D:href></D:current-user-principal>",
             ),
             response(
-                "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:calendar-home-set><D:href>/cal/</D:href></C:calendar-home-set><C:calendar-user-address-set><D:href>mailto:ada@example.test</D:href></C:calendar-user-address-set><C:schedule-outbox-URL><D:href>/outbox/</D:href></C:schedule-outbox-URL></D:multistatus>",
+                "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:calendar-home-set><D:href>/cal/</D:href></C:calendar-home-set><C:calendar-user-address-set><D:href>MAILTO:Ada%3Fwest@example.test</D:href><D:href>urn:uuid:ada</D:href></C:calendar-user-address-set><C:schedule-outbox-URL><D:href>/outbox/</D:href></C:schedule-outbox-URL></D:multistatus>",
             ),
         ]);
         let client =
@@ -2941,8 +2953,11 @@ mod tests {
 
         assert_eq!(discovery.calendar_home, "https://dav.example.test/cal/");
         assert_eq!(
-            discovery.calendar_user_email.as_deref(),
-            Some("ada@example.test")
+            discovery.calendar_user_addresses,
+            [
+                CalendarAddress::Email("Ada?west@example.test".into()),
+                CalendarAddress::Uri("urn:uuid:ada".into())
+            ]
         );
         assert_eq!(
             discovery.schedule_outbox_url.as_deref(),
@@ -3273,19 +3288,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mailto_email_extracts_case_insensitive_mailto_address() {
-        assert_eq!(
-            mailto_email("MAILTO:Ada@Example.Test").as_deref(),
-            Some("ada@example.test")
-        );
-        assert_eq!(
-            mailto_email("Mailto:Ada@Example.Test").as_deref(),
-            Some("ada@example.test")
-        );
-        assert_eq!(mailto_email("/principals/ada"), None);
-    }
-
     /// The engine routes `CursorInvalid`'s RestartScope by the error's
     /// cursor scope, including the object type of the discovered calendar.
     #[test]
@@ -3307,19 +3309,6 @@ mod tests {
                 ty: ObjectType::CalendarEvent,
             }))
         );
-    }
-
-    #[test]
-    fn schedule_address_wraps_bare_email_as_mailto_uri() {
-        assert_eq!(
-            schedule_address("ada@example.test"),
-            "mailto:ada@example.test"
-        );
-        assert_eq!(
-            schedule_address("mailto:ada@example.test"),
-            "mailto:ada@example.test"
-        );
-        assert_eq!(schedule_address("urn:uuid:ada"), "urn:uuid:ada");
     }
 
     #[test]
