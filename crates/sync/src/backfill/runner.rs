@@ -342,7 +342,7 @@ impl BackfillRunner {
         let delivery = &publisher.delivery;
         let _activity = control.begin_activity().ok_or(Error::Paused)?;
         let partition_key = partition_key(&partition);
-        // What the walk asked for, so its completion's proof can be held to it.
+        // Bound barrier batches and completion proofs to the partition requested.
         let requested = bifrost_types::CoverageDomain::for_partition(scope.clone(), &partition);
         let mut stream = match &publisher.backfill_sighting_repair {
             Some(crate::delivery::BackfillSightingRepair::InstalledView(cursor)) => {
@@ -447,6 +447,18 @@ impl BackfillRunner {
                             bifrost_types::AccountOperation::SyncInventory,
                             &scope,
                         );
+                        delivery
+                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+                        return Err(Error::Account(error));
+                    }
+                    // Outlook users should only be blocked by loss inside the
+                    // requested partition. Check the barrier before recording it.
+                    if batch.coverage.has_barrier()
+                        && super::extent::terminal_extent(&requested, &batch.coverage.domain)
+                            != super::extent::TerminalExtent::Proves
+                    {
+                        let error =
+                            crate::engine_errors::inventory_batch_extent_contract_failure(&scope);
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
                         return Err(Error::Account(error));

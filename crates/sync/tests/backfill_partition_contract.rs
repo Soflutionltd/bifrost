@@ -71,6 +71,7 @@ fn publisher(delivery: ChangeDelivery) -> PagePublisher {
 
 /// Run one partition against a stub whose partition stream yields `events`.
 async fn run(
+    partition: InventoryPartition,
     events: Vec<InventoryEvent>,
 ) -> Result<bifrost_sync::backfill::BackfillPartitionOutcome, Error> {
     let scope = CursorScope::Account;
@@ -91,7 +92,7 @@ async fn run(
     BackfillRunner::run_partition(
         account.as_ref(),
         scope,
-        InventoryPartition::Full,
+        partition,
         &live,
         bifrost_types::TraitEnvelopeVersion::new(1),
         &publisher,
@@ -222,7 +223,42 @@ async fn a_page_whose_checkpoint_disagrees_with_its_coverage_fails_the_partition
         coverage: barrier(&scope),
         identity: None,
     });
-    assert_contract_violation(run(vec![page]).await, "a mislabelled page");
+    assert_contract_violation(
+        run(InventoryPartition::Full, vec![page]).await,
+        "a mislabelled page",
+    );
+}
+
+#[tokio::test]
+async fn a_barrier_batch_outside_the_requested_partition_fails_before_judgment() {
+    use bifrost_types::{ImapMessageView, UidWindow};
+
+    let scope = CursorScope::Account;
+    let request =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Accept, 7, 1, 10).unwrap());
+    let other_view =
+        InventoryPartition::Uid(UidWindow::new(ImapMessageView::Legacy, 7, 1, 10).unwrap());
+    for domain in [
+        CoverageDomain::for_partition(scope.clone(), &other_view),
+        CoverageDomain::full(scope.clone()),
+    ] {
+        let mut report = barrier(&scope);
+        report.domain = domain;
+        let page = InventoryEvent::Batch(InventoryBatch {
+            removed: Vec::new(),
+            items: Vec::new(),
+            page_boundary: PageBoundary::Page,
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+            checkpoint: PageCheckpoint::Withheld(None),
+            coverage: report,
+            identity: None,
+        });
+        assert_contract_violation(
+            run(request.clone(), vec![page]).await,
+            "out-of-partition barrier",
+        );
+    }
 }
 
 /// A completion labelled `Withheld` over clean coverage. Its `end`
@@ -237,7 +273,10 @@ async fn a_completion_whose_checkpoint_disagrees_with_its_coverage_fails_the_par
         end: PartitionEnd::Exhausted,
         identity: None,
     });
-    assert_contract_violation(run(vec![done]).await, "a mislabelled completion");
+    assert_contract_violation(
+        run(InventoryPartition::Full, vec![done]).await,
+        "a mislabelled completion",
+    );
 }
 
 /// Run a partition of clean pages ending in `done`, and return whether the

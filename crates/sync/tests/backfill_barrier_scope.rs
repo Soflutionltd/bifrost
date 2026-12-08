@@ -113,14 +113,18 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
             // a `Done` carrying the same coverage, as every walk must: a
             // stream that just stops is now read as incomplete, so the waived
             // retry below would never reach the completion sentinel.
-            InventoryPartition::Page(window) if window.from() == 10 => vec![
-                batch(entries("torn", 3), barrier_report(scope)),
-                InventoryEvent::Done(InventoryCompletion::new(
-                    None,
-                    barrier_report(scope),
-                    PartitionEnd::MoreBeyond,
-                )),
-            ],
+            InventoryPartition::Page(window) if window.from() == 10 => {
+                let mut report = barrier_report(scope);
+                report.domain = CoverageDomain::for_partition(scope.clone(), partition);
+                vec![
+                    batch(entries("torn", 3), report.clone()),
+                    InventoryEvent::Done(InventoryCompletion::new(
+                        None,
+                        report,
+                        PartitionEnd::MoreBeyond,
+                    )),
+                ]
+            }
             // The third partition must never be requested; answering
             // emptily keeps the failure observable in `walked` below
             // rather than crashing a detached engine task.

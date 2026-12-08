@@ -1038,6 +1038,12 @@ Partition SEQUENCING is not the orchestrator's; `ScopeWalkDriver` in
 `backfill/scope_walk.rs` owns it, so a barrier stops the enclosing scope walk
 rather than only the partition that hit it. See "A barrier taints the walk" ([coverage.md](coverage.md)).
 
+Before recording a batch barrier, the runner checks that its domain fits the
+requested partition, including the UID message view and UIDVALIDITY where
+applicable. An out-of-partition barrier terminates the walk with
+`Internal(AccountContract)`. A user should only be blocked on inventory loss
+within the requested partition.
+
 Contract-violation terminations from live changes drives use the same account
 and scope generation fence as ordinary publications. A malformed batch or
 checkpoint returned by an obsolete handle produces neither a termination
