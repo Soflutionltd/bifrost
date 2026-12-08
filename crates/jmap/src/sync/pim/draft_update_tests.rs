@@ -20,6 +20,7 @@ struct DraftServer {
     calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     uploads: Arc<Mutex<Vec<Vec<u8>>>>,
     stored: serde_json::Value,
+    raw: String,
     pending: bool,
     /// Writes to answer `stateMismatch` before one is accepted.
     mismatches: Arc<AtomicUsize>,
@@ -49,6 +50,7 @@ impl DraftServer {
             calls: Arc::default(),
             uploads: Arc::default(),
             stored,
+            raw: RAW.into(),
             pending: false,
             mismatches: Arc::default(),
             write: "ok",
@@ -217,7 +219,7 @@ impl crate::test_wire::ServerDouble for DraftServer {
     }
 
     fn download(&self, _url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
-        Ok(bytes::Bytes::from_static(RAW.as_bytes()))
+        Ok(bytes::Bytes::copy_from_slice(self.raw.as_bytes()))
     }
 }
 
@@ -357,6 +359,49 @@ async fn a_header_edit_imports_the_spliced_message_and_retires_the_original() {
     assert!(!head.contains("old subject"));
     assert!(!head.contains("Thu, 1 Jan 2026"));
     assert_eq!(head.matches("Message-ID: <bifrost.").count(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_from_fields_use_localhost_in_both_draft_replacement_writers() {
+    let mut stored = stored_with_body();
+    stored["headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "fRoM", "value": " Other <other@second.test>"}));
+    stored["from"] = json!([{"email": "other@second.test"}]);
+    let mut server = DraftServer::new(stored);
+    server.raw = format!(
+        "From: Me <me@example.test>\r\nfRoM: Other <other@second.test>\r\n{}",
+        RAW.split_once("\r\n").unwrap().1
+    );
+
+    let spliced = update(&server, subject_only()).await.unwrap();
+    assert!(matches!(spliced.original, OriginalDraft::Replaced));
+    let uploaded = server.uploaded();
+    assert!(uploaded.contains("From: Me <me@example.test>\r\nfRoM: Other <other@second.test>\r\n"));
+    let spliced_id = uploaded
+        .lines()
+        .find(|line| line.starts_with("Message-ID:"))
+        .unwrap();
+
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let rebuilt = update(&server, patch).await.unwrap();
+    assert!(matches!(rebuilt.original, OriginalDraft::Replaced));
+    let sets = server.args("Email/set");
+    let create = sets[1]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(
+        create["header:From:all"],
+        json!([" Me <me@example.test>", " Other <other@second.test>"]),
+    );
+    assert!(spliced_id.ends_with("@localhost>"), "{spliced_id}");
+    let rebuilt_id = create["messageId"][0].as_str().unwrap();
+    assert!(rebuilt_id.ends_with("@localhost"), "{rebuilt_id}");
 }
 
 #[tokio::test]

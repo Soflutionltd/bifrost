@@ -95,17 +95,13 @@ pub(crate) fn draft_update(
                     mail.public_id(source.as_str()),
                 )));
             }
-            // Minted once and kept across retries: `Write::Moved` proves no
-            // replacement Email was created, and every retry re-reads the
-            // same Email id, whose From is immutable (RFC 8621 section 4.1),
-            // so the author the id was minted under cannot have changed.
-            let message_id = message_id
-                .get_or_insert_with(|| mint_message_id(&patch, &stored.email))
-                .clone();
+            // Each writer mints from the From it will emit. Keep the id
+            // across retries: a state mismatch created no replacement, and
+            // we re-read the same Email, whose headers are immutable.
             let outcome = if header_only {
-                write_spliced(&mail, &stored, &patch, &message_id, saved_at).await
+                write_spliced(&mail, &stored, &patch, &mut message_id, saved_at).await
             } else {
-                write_rebuilt(&mail, &stored, &patch, &message_id, saved_at).await
+                write_rebuilt(&mail, &stored, &patch, &mut message_id, saved_at).await
             };
             match outcome {
                 Ok(written) => break written,
@@ -144,7 +140,6 @@ async fn read_stored(
         Property::BlobId,
         Property::MailboxIds,
         Property::Keywords,
-        Property::From,
     ];
     let mut get = EmailGet::new().ids([id.clone()]);
     if !header_only {
@@ -311,24 +306,27 @@ pub(super) async fn submission_naming(
     Ok(None)
 }
 
-/// One fresh Message-ID per call, kept across re-reads, under the domain of
-/// the From the replacement will carry when it names a single author (the
-/// rule IMAP draft finalization applies); with several or none, or a domain
-/// unusable as written, `localhost`. An explicitly cleared From keeps the
-/// stored one out of it.
-fn mint_message_id(patch: &DraftPatch, stored: &Email) -> String {
-    let from = match &patch.from {
-        Some(Some(from)) => Some(from.clone()),
-        Some(None) => None,
-        None => match stored.from() {
-            Some([single]) => Some(super::body::address_from_jmap(single)),
-            _ => None,
-        },
+/// A draft save preserves the user's From fields, including ambiguous ones.
+/// Only one field naming a single usable author lends its domain to the
+/// replacement's id. RFC 8621's Email.from projects only the last field.
+fn mint_message_id(
+    patch: &DraftPatch,
+    stored_author: impl FnOnce() -> Option<bifrost_types::Address>,
+) -> String {
+    let stored;
+    let author = match &patch.from {
+        Some(from) => from.as_ref(),
+        None => {
+            stored = stored_author();
+            stored.as_ref()
+        }
     };
-    match from.as_ref() {
-        Some(from) => bifrost_mime::generate_message_id(&[from]),
-        None => bifrost_mime::generate_message_id(&[]),
-    }
+    bifrost_mime::generate_message_id(author.as_slice())
+}
+
+fn single_author(addresses: Vec<bifrost_types::Address>) -> Option<bifrost_types::Address> {
+    let [author] = <[_; 1]>::try_from(addresses).ok()?;
+    Some(author)
 }
 
 /// A write that did not land: the account moved past the state it was
@@ -394,7 +392,7 @@ async fn write_spliced(
     mail: &MailAccount,
     stored: &Stored,
     patch: &DraftPatch,
-    message_id: &str,
+    message_id: &mut Option<String>,
     saved_at: jiff::Timestamp,
 ) -> Result<Written, Write> {
     let id = stored
@@ -414,6 +412,16 @@ async fn write_spliced(
         .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
         .await
         .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
+    let message_id = message_id.get_or_insert_with(|| {
+        mint_message_id(patch, || {
+            let headers =
+                bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(&raw).header);
+            if headers.get_all("From").count() != 1 {
+                return None;
+            }
+            single_author(headers.addresses_checked("From").ok()?)
+        })
+    });
     let date = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
         .and_then(|date| draft_edit::written_header_fields(patch, message_id, &date))
         .map_err(|error| Write::Failed(protocol_stamped(error)))?;
@@ -478,7 +486,7 @@ async fn write_rebuilt(
     mail: &MailAccount,
     stored: &Stored,
     patch: &DraftPatch,
-    message_id: &str,
+    message_id: &mut Option<String>,
     saved_at: jiff::Timestamp,
 ) -> Result<Written, Write> {
     let email = &stored.email;
@@ -529,7 +537,19 @@ async fn write_rebuilt(
     create.mailbox_ids(stored_mailboxes(email));
     create.keywords(stored_keywords(email));
     create.received_at(saved_at);
-    create.message_id([message_id.to_string()]);
+    let message_id = message_id.get_or_insert_with(|| {
+        mint_message_id(patch, || {
+            let mut from = headers
+                .iter()
+                .filter(|header| header.name().eq_ignore_ascii_case("From"));
+            let field = from.next()?;
+            if from.next().is_some() {
+                return None;
+            }
+            single_author(bifrost_mime::parse_address_list_checked(field.value()).ok()?)
+        })
+    });
+    create.message_id([message_id.clone()]);
     for (header, value) in draft_edit::carried_top_level_headers(headers, &patched) {
         create.header(header, value);
     }
