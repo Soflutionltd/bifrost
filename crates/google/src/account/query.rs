@@ -278,7 +278,7 @@ fn compile_condition(
         // which also matches headers such as the subject. Kept because it is
         // what Gmail's own search does for message text and refusing it would
         // remove body search from Gmail accounts; the widening (and the
-        // narrowing it causes beneath `Not`) is recorded in reference/google.md.
+        // narrowing it causes beneath `Not`) is recorded in reference/google/search.md, "Body matching".
         FilterCondition::Body(value) => Ok(query_term(value)),
         FilterCondition::HasAttachment(true) => Ok("has:attachment".to_string()),
         FilterCondition::HasAttachment(false) => Ok("-has:attachment".to_string()),

@@ -130,8 +130,8 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                 // account's history is mixed into this cursor's slot, and there
                 // is no token-source identity binding upstream to lean on. It
                 // comes out when that binding exists, not before; do not re-file
-                // it as free savings. See "Per-scope inventory / changes /
-                // hydration" in `reference/google.md`.
+                // it as free savings. See "Change stream" in
+                // `reference/google/sync.md`.
                 let profile = tokio::select! {
                     () = state.shutdown.cancelled() => return None,
                     result = state.client.get_profile() => result,

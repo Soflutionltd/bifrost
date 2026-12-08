@@ -1943,7 +1943,7 @@ fn is_blank_time(time: &EventTime) -> bool {
 //
 // An empty `end` is how a caller says "no end". The read side projects an
 // `endTimeUnspecified: true` event with `CalendarEvent::end` `None`
-// (documented in `reference/google.md`), which echoes into a patch as no end
+// (`reference/google/calendar-contacts.md`, "Event projection"), which echoes into a patch as no end
 // change at all; an empty `EventTime` is the same statement made explicitly.
 // `endTimeUnspecified` is not a writable Events property, so "no end" cannot
 // be written; forwarding the empty value would send `dateTime: ""`, and

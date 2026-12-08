@@ -601,8 +601,9 @@ impl GmailApi {
         // A URL under no configured base is Drive, not a refusal. The
         // production instance is a server-issued Drive resumable-upload
         // session URL, which the Drive bucket on `www.googleapis.com`
-        // meters. It goes unmetered only when the host has no registration
-        // (redirected test bases, or a session URL on another host). That
+        // meters. It goes unmetered only when the host has no registration,
+        // which happens with redirected test bases: a session URL off the
+        // configured Drive upload surface is refused before use. That
         // is bounded by Google's own 429s, which net still honours. Refusing
         // it would fail an Outlook user's attachment upload to protect a
         // client-side budget the server enforces anyway.

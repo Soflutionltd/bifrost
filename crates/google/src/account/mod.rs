@@ -606,7 +606,7 @@ impl Account for GoogleAccount {
         op: &bifrost_types::FlagOp,
     ) -> bifrost_types::FlagTargetState {
         // Clones the label vocabulary per observed id; accepted, see
-        // reference/google.md beside the judge rules.
+        // reference/google/mail.md, "Flag observation and reassertion".
         flags::gmail_flag_target(&scopes::snapshot(&self.scope_cache), observed, op)
     }
 
