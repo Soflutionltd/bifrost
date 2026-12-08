@@ -105,7 +105,8 @@ Every buffered Google request has a two-minute execution budget
 (`GOOGLE_EXECUTION_TIMEOUT`, set as `AccountSpec::execution_timeout`). Without
 it a slowly answering server could hold a request for minutes before the
 engine learned anything. How the clock runs, including that concurrency-slot
-waits don't spend it, is net's contract ([net.md](../net.md)).
+waits don't spend it, is specified in
+[Timeouts and deadlines](../net/request.md#timeouts-and-deadlines).
 
 Payload doors are exempt, because a healthy 25 MB message over a slow link
 outlasts any fixed budget and net's inactivity timeouts still catch a stall:

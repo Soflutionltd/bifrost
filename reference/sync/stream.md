@@ -49,8 +49,8 @@ removals.
   generation; rows written before views were recorded classify to the bare
   UIDVALIDITY. For a folder whose UIDs are not sticky it answers the
   client-minted generation of the retained selection that served it, stable
-  across polls while that selection lives (`reference/imap.md` "Retained
-  selections").
+  across polls while that selection lives (`reference/imap/retained.md`
+  "Retained selections").
 - `InventoryBatch::identity` and `InventoryCompletion::identity` name the
   selection a page or an empty walk came from. They are evidence, not
   authority: they never retire anything on their own.
@@ -1023,7 +1023,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   both lanes ([formats.md](formats.md), "Ledger versions").
   IMAP emits no lifecycle events: it discovers folders only at open and
   reopen, so a folder that appears after attach is invisible to the engine
-  until the next reopen (`reference/imap.md` "Folder lifecycle"). The
+  until the next reopen (`reference/imap/account.md` "Folder lifecycle"). The
   lifecycle reader reloads the
   replacement account whenever the reopen-generation watch changes;
   a naturally-ended or retryable stream reconnects with exponential

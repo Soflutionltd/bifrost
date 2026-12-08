@@ -203,8 +203,9 @@ at spec time.
     `ews_shared_scope_error` quarantine); (3) Autodiscover wiring
     (`GetUserSettings` public-folder routing + content-mailbox SMTP, the tested
     `alternativeMailboxes` delegate parser, `with_public_folders()` opt-in
-    discovery seeding the routing map). See `reference/graph.md`. Named
-    follow-ups: a `CheckpointStore`-backed deletion baseline restoring reconcile
+    discovery seeding the routing map). See `reference/graph/public-folders.md`.
+    Named follow-ups: a `CheckpointStore`-backed deletion baseline restoring
+    reconcile
     past the 10_000-item cap, and wiring delegate `alternativeMailboxes`
     enumeration into A5a's foreign-mailbox seeding (parser landed, unwired).
 - Settled model (decided during A5c; A5a/A5b inherit it): a shared mailbox is
@@ -219,7 +220,7 @@ at spec time.
   scope's cursor, broadcasts a scoped warning) while siblings keep syncing - it
   is NOT account-wide auth loss.
 - A5c delivered (see `reference/imap/account.md` "Shared folders",
-  `reference/sync.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`):
+  `reference/sync/errors.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`):
   NAMESPACE-driven shared/other-user folder discovery with per-principal owner
   derivation, advisory ACL/MYRIGHTS read-gating at discovery, owner-tagged
   membership emission, and the `SyncState(ScopeRevoked)` ->
@@ -332,7 +333,8 @@ at spec time.
     returns `DraftUpdated` with the draft's handle afterwards, and the consumer
     adopts it. JMAP saves an edit as a replacement Email (RFC 8621 makes a
     stored Email's content immutable) and has no durable id map to remap
-    through; Graph and Gmail return the same handle. See `reference/jmap.md`.
+    through; Graph and Gmail return the same handle. See `reference/jmap/send.md`
+    "Draft update is a replacement Email".
   - **A-3 / A-4 / A-5 dispatch** - verified (not rebuilt): the uniform
     `vacation_*` / `contact_*` / `event_*` trait surface already absorbs
     ratatoskr's `match source:&str` / `match CalendarProvider` / six-per-provider
@@ -357,7 +359,8 @@ at spec time.
     separately: JMAP now honors `send_as` by routing the draft `Email/set` +
     `EmailSubmission/set` to a seeded, submission-capable foreign account. The
     specs were retired at landing; durable record is git history +
-    `reference/graph.md` / `reference/jmap.md`.
+    `reference/graph/mail-writes.md` "Drafts and sending" /
+    `reference/jmap/send.md` "Send-as and on behalf of".
 - STILL OPEN (NOT A8 deliverables - residue only):
   - **A-6** - Gmail `CATEGORY_*` bundling priority. POLICY: the ML categories are
     surfaced uniformly already; the bundling heuristic stays a ratatoskr consumer

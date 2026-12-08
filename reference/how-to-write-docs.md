@@ -91,7 +91,9 @@ with one line each, and holds only the contracts every subsystem shares.
   appears, linking to the section that explains it. Protocol acronyms the
   crate is named for (IMAP, JMAP, SMTP) need no expansion.
 - Sizes and durations take a space and an uppercase unit (`64 KB`,
-  `200 ms`); seconds stay bare (`30s`).
+  `200 ms`), with seconds written bare (`30s`). Sizes may use binary units
+  (`KiB`, `MiB`) for exact byte budgets. For example, write `4 MiB` for a
+  budget of `4 x 1024 x 1024` bytes.
 - No all-caps emphasis. Bold is for a list item's term or a critical fact,
   never for tone; reaching for bold means the sentence is weak.
 - Inline code for paths, file extensions, identifiers, keys and short

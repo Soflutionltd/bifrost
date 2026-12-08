@@ -108,9 +108,9 @@ live in the `Net`, fixed at construction), and each topology wake would
 re-send the rejected password. The park itself is one per generation; the latch that stops
 a replacement generation, a Registration lane rerun or the orphan teardown
 retrier from re-sending a CONNECT-refused password lives in the `Net` they
-share (reference/net.md, "Proxy routing and upgrades"), so a reused injected
-`Net` fails those locally, while one built afresh tries once more. The wake
-is the engine's topology watch, so a registration a caller installs on the
+share (see `reference/net/routing.md` "The proxy latch"), so a reused
+injected `Net` fails those locally, while one built afresh tries once more.
+The wake is the engine's topology watch, so a registration a caller installs on the
 provider outside the engine (calling `Account::push_subscribe` on an account
 object it kept from its factory, rather than through `SyncEngine`) does not
 wake a parked Registration lane; the next generation does. A parked lane keeps

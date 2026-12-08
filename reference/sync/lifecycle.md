@@ -571,7 +571,7 @@ account stamp. Receipt attribution fences later engine work. IMAP also
 checks its assignment when accepting or yielding a scoped push refusal.
 The IMAP refusal carries the engine's scope identity from before SELECT or
 NOTIFY, so a restore between provider yield and engine receipt still fences
-the refusal (see `reference/imap.md`, push lifecycle).
+the refusal (see `reference/imap/push.md` "Push lifecycle").
 
 Deferred inventory and inline scope repair sample the same identity before
 releasing the scope's establishment owner, using the walk's original

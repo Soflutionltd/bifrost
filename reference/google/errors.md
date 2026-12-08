@@ -36,8 +36,9 @@ there is no project gate.
 
 The client observes each error response before net's retry decision and
 resolves its deadline once. A provider `Retry-After` wins: net has already
-parsed it into a `RetryHint` ([net.md](../net.md)), a delta-seconds hint as
-`RetryHint::Until` anchored at receipt, which the hold keeps exactly
+parsed it into a `RetryHint` (see
+[Retry-After hints](../net/errors.md#retry-after-hints)). The hold keeps a
+delta-seconds hint as `RetryHint::Until` anchored at receipt
 (`HoldDeadline::from_instant`), with wall time only as its reporting
 projection; an HTTP date stays absolute. Without a hint:
 

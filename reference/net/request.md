@@ -164,8 +164,9 @@ an end-to-end timeout; `without_timeout()` clears both and keeps the
 inactivity bounds (JMAP's EventSource uses it). With neither set, net invents
 no total deadline, which keeps a slow but progressing response distinct from
 a stalled one. JMAP, DAV, Google and Graph set an execution budget; Google
-and Graph exempt their payload doors ([google.md](../google.md),
-[graph/account.md](../graph/account.md)).
+and Graph exempt their payload doors (see the
+[Google execution budget](../google/account.md#execution-budget) and the
+[Graph execution budget](../graph/account.md#execution-budget)).
 
 `RequestDeadline::from_timeout(Some(duration))` starts an absolute deadline;
 pass the same value to `RequestBuilder::deadline` across several protocol

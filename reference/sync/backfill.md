@@ -99,7 +99,8 @@ inventory's time semantics. No protocol
 crate in this workspace advertises `PageCount`: JMAP Email reports `Full`,
 because its inventory pages `Email/query` by
 `anchor` rather than by integer position and an engine partition
-boundary would discard that anchor (see `reference/jmap.md`). The
+boundary would discard that anchor (see
+[Email inventory](../jmap/sync.md#email-inventory)). The
 `PageCount` strategy and the `OpenPages` plan it drives stay published
 for a protocol whose paging really is positionally stable.
 
@@ -118,7 +119,7 @@ that observation, with an epoch disagreement, or for UIDNOTSTICKY it plans
 with `CursorInvalid` / `RestartScope`, and fetches the inclusive `from:to-1`
 range without committing a folder change cursor. First inventory remains
 fusion-owned `EstablishViaInventory`, with bounded descending requests and a
-terminal change cursor rather than early `Ready` (see `reference/imap.md`,
+terminal change cursor rather than early `Ready` (see `reference/imap/sync.md`,
 "Inventory partition planning and redemption"). UID partitioning retains the
 existing `LiveSupersedes` ordering limitation described below.
 `CoverageDomain::covers` tests containment

@@ -314,7 +314,7 @@ NAMESPACE prefix, so once scoped they reuse the entire CONDSTORE/QRESYNC
 `changes_stream` with **no new sync code**. Landed; the spec was retired at
 landing, so the durable record is git history (the A5c landing commit) and the
 reference docs: `reference/imap/account.md` "Shared folders",
-`reference/sync.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`.
+`reference/sync/errors.md` `DisableScope`, `reference/error-model.md` `ScopeRevoked`.
 
 **Codec table correction (was stale).** The port-map originally listed
 `parse_rights` / `discover_namespaces` / `discover_myrights` as COPY/ADAPT codec
@@ -346,8 +346,9 @@ mailboxes" call - EWS `GetDelegate` / Autodiscover is A5b); JMAP
 internal refactor: the three scalar `*_state` caches became per-accountId maps
 (`state_cache.rs`) and `JmapScopeRepr` gained an additive `Folder` envelope
 variant (`SCOPE_TAG_FOLDER`, no version bump). Durable record: git history (the
-A5a landing commit) + `reference/graph.md` / `reference/jmap.md`; the spec was
-retired at landing.
+A5a landing commit) + `reference/graph/sync.md` "Shared and delegate
+mailboxes" / `reference/jmap/account.md` "Shared mail accounts"; the spec
+was retired at landing.
 
 **Named A5a-scoped-out follow-ups** (read/sync only): foreign-account
 *mutations* (the JMAP per-accountId state store is shaped for `ifInState` but the
@@ -365,7 +366,7 @@ added afterwards surfaces at the next reopen).
 | `autodiscover.rs` HTTP entry points | same | COPY-AND-ADAPT |
 | `public_folder_sync.rs` poll loop + SQLite | new bifrost sync strategy + `CheckpointStore` | RESHAPE / RATATOSKR-KEEPS (DB) |
 
-LANDED (three sub-specs; see `reference/graph.md` and the A5b entry in
+LANDED (three sub-specs; see `reference/graph/public-folders.md` and the A5b entry in
 `ratatoskr-adoption.md`). Public folders have **no delta token**, so the
 timestamp-poll-plus-throttled-full-deletion-scan is now a first-class bifrost
 cursor strategy: `establish_initial_cursor -> EstablishViaInventory` for a
@@ -594,7 +595,8 @@ bifrost keeps the draft-backed path (`POST /messages` then `.../send`), which
 accepts attachments uniformly with a primary-mailbox send. IMAP/Google reject a
 `Some(send_as)` with `Unsupported(Send)`. JMAP now honors `send_as` natively by
 routing the draft `Email/set` + `EmailSubmission/set` to a seeded, submission-
-capable foreign account (see `reference/jmap.md`). Scoped-out follow-up: `c3-2`
+capable foreign account (see `reference/jmap/send.md` "Send-as and on behalf
+of"). Scoped-out follow-up: `c3-2`
 (shared-mailbox send over SMTP for IMAP-shaped accounts) in `TODO.md`.
 
 ### Group D - transport quirks, mostly ALREADY absorbed

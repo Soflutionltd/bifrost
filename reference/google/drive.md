@@ -5,8 +5,9 @@ upload, session URL admission, refusal classification, session cleanup and the
 partial-commit record. Window arithmetic, Content-Range encoding, resume-offset
 admission, final-window detection and redirect classification belong to the
 shared `bifrost_net::resumable` driver, which also serves OneDrive and neither
-dispatches requests nor follows URLs ([net.md](../net.md)). Drive supplies
-header decoding and `NoProgress::LocalLimit`; provider errors, chunk
+dispatches requests nor follows URLs (see
+[Page walks and resumable uploads](../net/request.md#page-walks-and-resumable-uploads)).
+Drive supplies header decoding and `NoProgress::LocalLimit`; provider errors, chunk
 acknowledgement counts, cancellation and partial-commit records stay in
 `cloud.rs`.
 

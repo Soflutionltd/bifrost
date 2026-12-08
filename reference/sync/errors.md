@@ -103,9 +103,9 @@ This matters because for two live producers the warning is the ONLY
 announcement of a degrade the consumer would otherwise have to infer.
 Graph's public-folder walk emits one when a folder passes
 `PUBLIC_FOLDER_LIVE_IDS_CAP` and drops to additions-only, at which point
-deletions stop propagating for that folder; `reference/graph.md` describes
-that degrade as announced. IMAP emits one for a QRESYNC -> CONDSTORE
-strategy downgrade.
+deletions stop propagating for that folder (see
+`reference/graph/public-folders.md` "Baseline cap and encoding"). IMAP emits
+one for a QRESYNC -> CONDSTORE strategy downgrade.
 
 The IMAP case is why absorbing these was worse than dropping an ordinary
 message: `take_qresync_negotiation_warning` is a ONE-SHOT guarded by an

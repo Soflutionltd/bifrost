@@ -154,7 +154,8 @@ The builder methods:
   attaching accounts, using one registry across every Net and the IMAP factory.
   Each account has independent inbound and outbound budgets shared across its
   protocol legs. Without a registry, the engine only forwards caps to the
-  account. The payload smoothing bound is defined in `reference/net.md`.
+  account. See `reference/net/admission.md` "Bandwidth cap" for the payload
+  smoothing bound.
 - `with_bandwidth_meter(Arc<bifrost_net_core::BandwidthMeter>)`: accepts
   `net.meter()` to share the HTTP counters with the engine and the IMAP
   factory. When unset, `Control::bandwidth_observed` returns 0 for every

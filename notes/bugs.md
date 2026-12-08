@@ -328,7 +328,8 @@ server: hermetic tests cannot settle it.
 `Prefer: outlook.timezone="UTC"` by taking its date directly. If Graph projects
 a Tokyo all-day Monday as Sunday 15:00 UTC, the row and a startless
 replacement's anchor are a day early; the EWS reader already handles all-day
-reads differently (reference/graph.md). A live fetch of a non-UTC all-day
+reads differently (see `reference/graph/public-folders.md` "Projection and
+occurrence keys"). A live fetch of a non-UTC all-day
 event under that `Prefer` decides whether the REST read needs the same
 treatment. Until it is settled a patch carrying one all-day bound is refused
 `Unsupported` (`graph_event_from_patch`); with the stored civil date and zone
