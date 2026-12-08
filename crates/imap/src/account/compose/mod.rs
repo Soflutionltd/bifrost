@@ -580,20 +580,24 @@ async fn fetch_full_message(
     account
         .observer(&decoded.folder, conn.connection())
         .fetches(&responses, uids.as_sequence_set());
-    responses
+    // A vanished UID and a provider omitting its body need different errors
+    // in the outbox. Neither can have reached SMTP.
+    let mut fetch = responses
         .into_iter()
         .filter(|fetch| fetch.uid == Some(decoded.uid.get()))
         .reduce(|mut held, later| {
             super::get::merge_fetch_response(&mut held, later);
             held
         })
-        .and_then(|mut fetch| super::hydration::decode_body(&mut fetch))
-        .ok_or_else(|| {
-            pim_malformed(
-                AccountOperation::DraftSend,
-                "draft message body not returned by FETCH",
-            )
-        })
+        .ok_or_else(|| super::error::draft_not_found(&decoded.id))?;
+    super::hydration::decode_body(&mut fetch).ok_or_else(|| {
+        err(
+            crate::Error::Provider(crate::error::ProviderFailure::Missing(
+                "draft message body not returned by FETCH".into(),
+            ))
+            .for_unsent_operation(),
+        )
+    })
 }
 
 /// Stamp each not-accepted recipient's error with the send call's operation.

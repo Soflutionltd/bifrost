@@ -1837,7 +1837,13 @@ uncertain if verification fails.
   case-insensitive substring of the decoded filename (an empty or
   whitespace-only name is `Request(Malformed)` at compile time), `MediaType`
   is the shared `MediaTypePattern` rule (`type/subtype` or `type/*`). IMAP is
-  the only provider that evaluates `MediaType`. An attachment entity (`parts::attachment_entities`) is any
+  the only provider that evaluates `MediaType`. For `Name`, IMAP lowercases
+  each character independently in both operands. Search users expect a
+  substring containing uppercase sigma to match anywhere in a word.
+  A continuation for a filter containing `Name` binds to this matching rule,
+  including inside Boolean filters. An older cursor returns the `page_cursor`
+  invalid-argument signal so the search restarts and includes earlier matches.
+  An attachment entity (`parts::attachment_entities`) is any
   MIME node with `Content-Disposition: attachment`, a filename, or an embedded
   message type, including named `multipart/*` containers and a single-part
   root. Two kinds of node are excluded: the outer root `multipart/*` wrapper,
@@ -2055,6 +2061,12 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   plain-EXPUNGE fallback as every removal, so it never knowingly expunges
   another `\Deleted` message, and skipping it would leave the sent message live
   in Drafts.
+  A successful FETCH with no row for the requested UID returns
+  `NotFound(Message)` scoped to the submitted draft ID. When a row names the
+  UID but the merged response lacks the complete body, IMAP returns
+  `Protocol(MissingField)`. Both errors report `DraftSend` with `Unsent`
+  evidence. An enterprise Outlook user expects to distinguish a vanished
+  draft from a provider response that prevented the send.
 - `draft_send` finalizes `Date` and `Message-ID` (`finalize_draft`): before
   submission every `Date` field (folds included; `Resent-Date` and `X-Date`
   kept) is dropped. One field carrying the caller's origination instant or the

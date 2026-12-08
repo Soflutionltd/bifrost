@@ -125,3 +125,66 @@ async fn draft_actions_refuse_ordinary_messages_before_any_write() {
         assert!(error.partial_commit().is_none());
     }
 }
+
+#[tokio::test]
+async fn draft_fetch_distinguishes_missing_body_from_missing_uid() {
+    use bifrost_smtp::transport::smtp::ScriptedConnector;
+    use bifrost_types::{
+        AccountErrorKind, Cause, ErrorScope, ProtocolErrorKind, ResourceKind, TransmissionState,
+    };
+
+    for (rows, expected) in [
+        (
+            "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n",
+            AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
+        ),
+        ("", AccountErrorKind::NotFound(ResourceKind::Message)),
+    ] {
+        let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+        let mut parts = scripted_account_parts(conn, 1);
+        let cfg = crate::account::SmtpSubmissionConfig::new(
+            "smtp.invalid",
+            crate::account::SubmissionTls::None,
+            bifrost_types::Address::bare("user@example.com"),
+        );
+        let submission = super::super::submission::SubmissionTransport::build_with_connector(
+            &cfg,
+            &crate::types::Credentials::password("user", "pass"),
+            None,
+            bifrost_net_core::BandwidthBudget::default(),
+            Some(ScriptedConnector::new(|| {
+                panic!("incomplete fetch must not submit")
+            })),
+        )
+        .unwrap();
+        parts.submission = Some(std::sync::Arc::new(submission));
+        let account = ImapAccount::new(parts);
+        let script = tokio::spawn(async move {
+            let line = read_line(&mut server).await;
+            respond(&mut server, &format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n", tag_of(&line))).await;
+            let line = read_line(&mut server).await;
+            assert!(line.contains("UID FETCH 1"), "{line}");
+            respond(
+                &mut server,
+                &format!("{rows}{} OK fetched\r\n", tag_of(&line)),
+            )
+            .await;
+            server
+        });
+        let id = ObjectId("imap4:06:Drafts:1:007:001".into());
+        let error = draft_send(account, DraftHandle(id.0.clone()), None, None)
+            .await
+            .unwrap_err();
+        let _server = script.await.unwrap();
+        assert_eq!(error.kind(), &expected);
+        assert_eq!(error.operation(), Some(AccountOperation::DraftSend));
+        assert!(error.partial_commit().is_none());
+        assert!(error.chain().iter().any(|cause| matches!(
+            cause,
+            Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::Unsent
+        )));
+        if rows.is_empty() {
+            assert_eq!(error.scope(), Some(&ErrorScope::Message { id }));
+        }
+    }
+}

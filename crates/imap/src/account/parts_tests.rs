@@ -711,3 +711,14 @@ fn embedded_messages_count_and_their_inner_parts_are_judged_too() {
     assert!(!attachments_match(&entities, &media("application/pdf")));
     assert!(!attachments_match(&entities, &name("invoice")));
 }
+
+#[test]
+fn attachment_name_substring_ignores_context_when_lowercasing_sigma() {
+    let structure = parse(
+        b"(\"application\" \"pdf\" NIL NIL NIL \"base64\" 100 NIL \
+          (\"attachment\" (\"filename\" \"=?utf-8?Q?=CE=9F=CE=A3.pdf?=\")) NIL NIL)",
+    );
+    let entities = attachment_entities(&structure);
+    assert!(attachments_match(&entities, &name("\u{03a3}.pdf")));
+    assert!(attachments_match(&entities, &name("\u{03c3}.PDF")));
+}

@@ -894,6 +894,36 @@ fn recipient_search_refuses_cursors_from_the_to_only_compiler() {
 }
 
 #[test]
+fn attachment_name_search_refuses_cursors_from_the_context_sensitive_evaluator() {
+    let position = SearchPosition {
+        folder: MailboxName::new("INBOX").unwrap(),
+        view: LEGACY,
+        uidvalidity: crate::types::UidValidity::new(7).unwrap(),
+        held: None,
+        key: crate::types::Uid::new(9).unwrap(),
+    };
+    let op = AccountOperation::SearchMessages;
+    let mut request = SearchRequest::filter(SearchFilter::Not(Box::new(SearchFilter::Or(vec![
+        SearchFilter::Subject("quarterly".into()),
+        SearchFilter::Attachment(AttachmentFilter::Name("report".into())),
+    ]))));
+    let old_binding = format!("{:?}|{:?}|{:?}", request.filter, request.provider_query, op);
+    request.page_cursor =
+        Some(encode_bound_position(&position, old_binding.as_bytes(), &[]).into());
+
+    let error = SearchPager::<u32>::new(&request, None, LEGACY, op)
+        .err()
+        .expect("attachment name searches must restart after matching semantics change");
+    assert!(matches!(
+        error.chain().outermost(),
+        Cause::Request(RequestCause::InvalidArgument {
+            field: Some("page_cursor"),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn unbound_search_positions_are_refused_cleanly() {
     let position = SearchPosition {
         folder: MailboxName::new("INBOX").unwrap(),

@@ -608,12 +608,19 @@ pub(crate) fn attachments_match(entities: &[AttachmentEntity], filter: &Attachme
     match filter {
         AttachmentFilter::Any => !entities.is_empty(),
         AttachmentFilter::Name(name) => {
-            let needle = name.to_lowercase();
+            // Lowercase each character independently so a search term and the
+            // same substring in the filename treat uppercase sigma alike.
+            let lowercase = |text: &str| {
+                text.chars()
+                    .flat_map(char::to_lowercase)
+                    .collect::<String>()
+            };
+            let needle = lowercase(name);
             entities.iter().any(|entity| {
                 entity
                     .filename
                     .as_ref()
-                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    .is_some_and(|name| lowercase(name).contains(&needle))
             })
         }
         AttachmentFilter::MediaType(pattern) => entities

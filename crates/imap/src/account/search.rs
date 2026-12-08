@@ -1024,14 +1024,13 @@ fn restored_runtime_skip(folder: &MailboxName, kind: u8, op: AccountOperation) -
     }
 }
 
-fn has_recipient_filter(filter: &SearchFilter) -> bool {
+fn has_filter(filter: &SearchFilter, predicate: fn(&SearchFilter) -> bool) -> bool {
     match filter {
-        SearchFilter::To(_) => true,
         SearchFilter::And(filters) | SearchFilter::Or(filters) => {
-            filters.iter().any(has_recipient_filter)
+            filters.iter().any(|filter| has_filter(filter, predicate))
         }
-        SearchFilter::Not(inner) => has_recipient_filter(inner),
-        _ => false,
+        SearchFilter::Not(inner) => has_filter(inner, predicate),
+        leaf => predicate(leaf),
     }
 }
 
@@ -1084,8 +1083,16 @@ impl<T> SearchPager<T> {
         let mut binding =
             format!("{:?}|{:?}|{:?}", request.filter, request.provider_query, op).into_bytes();
         // Restart recipient searches whose old position could hide copied mail.
-        if request.filter.as_ref().is_some_and(has_recipient_filter) {
-            binding.extend_from_slice(b"|recipient-headers-v2");
+        if let Some(filter) = &request.filter {
+            if has_filter(filter, |leaf| matches!(leaf, SearchFilter::To(_))) {
+                binding.extend_from_slice(b"|recipient-headers-v2");
+            }
+            // Restart name searches so the old position cannot hide matches.
+            if has_filter(filter, |leaf| {
+                matches!(leaf, SearchFilter::Attachment(AttachmentFilter::Name(_)))
+            }) {
+                binding.extend_from_slice(b"|attachment-name-lowercase-v2");
+            }
         }
         let continuation = request
             .page_cursor

@@ -1440,7 +1440,11 @@ pub(super) fn hydration_uidvalidity_changed_error(folder: &MailboxName) -> Accou
 }
 
 pub(super) fn message_not_found_error(id: &super::envelope::DecodedObjectId) -> AccountError {
-    fetched_message_not_found(&id.id, AccountOperation::Hydrate)
+    fetched_message_not_found(
+        &id.id,
+        AccountOperation::Hydrate,
+        TransmissionState::Acknowledged,
+    )
 }
 
 /// A folder restriction (`SearchFilter::In`) nested inside an `Or` has no
@@ -1485,7 +1489,11 @@ pub(super) fn search_cursor_voided(op: AccountOperation, folder: &MailboxName) -
 /// this FETCH. That is `NotFound(Message)`, not the caller's malformed request.
 /// The server answered, so the attempt is `Acknowledged`.
 pub(super) fn expunged_message(id: bifrost_types::ObjectId) -> AccountError {
-    fetched_message_not_found(&id, AccountOperation::HydrateMessage)
+    fetched_message_not_found(
+        &id,
+        AccountOperation::HydrateMessage,
+        TransmissionState::Acknowledged,
+    )
 }
 
 /// Deleting a non-empty mailbox needs an explicit caller decision. An Outlook
@@ -1550,7 +1558,11 @@ pub(super) fn stamp_imap_protocol(err: AccountError) -> AccountError {
 /// `NotFound(Message)` for a raw read whose UID the server no longer holds,
 /// keyed by the id exactly as submitted.
 pub(super) fn raw_message_not_found(id: &bifrost_types::ObjectId) -> AccountError {
-    fetched_message_not_found(id, AccountOperation::OpenRawRfc822)
+    fetched_message_not_found(
+        id,
+        AccountOperation::OpenRawRfc822,
+        TransmissionState::Acknowledged,
+    )
 }
 
 pub(super) fn folder_of(
@@ -1679,9 +1691,13 @@ pub(super) fn cursor_scope_error(error: AccountError, scope: &CursorScope) -> Ac
 }
 
 /// A tagged successful FETCH with no matching UID proves absence and answers
-/// the command. Enterprise users expect a vanished message reported as absent;
-/// retain Acknowledged evidence consistently across hydration and raw reads.
-fn fetched_message_not_found(id: &bifrost_types::ObjectId, op: AccountOperation) -> AccountError {
+/// the command. The attempt evidence describes the public operation: a read
+/// was acknowledged, while a submission that depended on the read was unsent.
+fn fetched_message_not_found(
+    id: &bifrost_types::ObjectId,
+    op: AccountOperation,
+    attempt: TransmissionState,
+) -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Request(RequestCause::NotFound {
         what: ResourceKind::Message,
         id: Some(id.0.clone()),
@@ -1690,11 +1706,14 @@ fn fetched_message_not_found(id: &bifrost_types::ObjectId, op: AccountOperation)
     .context(ERROR_CONTEXT)
     .operation(op)
     .scope(ErrorScope::Message { id: id.clone() })
-    .push_cause(Cause::Attempt(AttemptCause::new(
-        TransmissionState::Acknowledged,
-    )))
+    .push_cause(Cause::Attempt(AttemptCause::new(attempt)))
     .try_build()
     .expect("valid account error classification")
+}
+
+/// A vanished draft is a message absence, with the SMTP submission unsent.
+pub(super) fn draft_not_found(id: &bifrost_types::ObjectId) -> AccountError {
+    fetched_message_not_found(id, AccountOperation::DraftSend, TransmissionState::Unsent)
 }
 
 /// One rejected scope in the `push_subscribe` failed lane.
