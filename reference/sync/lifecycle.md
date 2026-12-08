@@ -707,7 +707,19 @@ turn, so no writer row mutation lands between its read and its announcement,
 and announces only the exact row the store answers for the lane at the named
 generation, with no owed purge or retirement, no provisional change row, and no
 discard request (current or stale) for a backfill scope; anything else is
-refused. A removal whose write then fails, or whose retirement matched
+refused. A scope taken out of service (a quarantine, or a scope a reattach
+swap drops into its tail disable) is condemned at its cut, which runs under
+the registry write lock with the cursor delete: the cut raises the fence,
+withdraws the change row from the snapshot and embargoes the scope, so no door
+(value form, committed acknowledgement, adoption) announces a change row of it
+while the writer's reset is queued or after its delete failed. A disable owes
+no purge mark, deliberately, so a surviving row stays resumable on
+rediscovery; the embargo lifts only when an establishment installs the scope
+into the live registry again (`CursorRegistry::put_if`, or a reattach swap
+that admits it), because a user expects a folder that stopped syncing to
+report no resume position until it is back in service with one the engine
+accepted. Resets do not clear it. Provider deletion is not embargoed: its
+ingress retirement condemns both lanes. A removal whose write then fails, or whose retirement matched
 nothing, leaves a surviving row omitted until the lane's next committed
 acknowledgement: the safe direction. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not

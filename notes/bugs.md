@@ -138,22 +138,25 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-1175 - The value-form `record_checkpoint` can announce a change row a queued disable will delete
+## BUG-1185 - Provider deletion announces both lanes between its registry cut and its ingress retirement
 
-**Reported by:** the spar of the condemned-row withholding fix (lateral; read
-from source, not reproduced).
+**Reported by:** the spar of the quarantine change-row embargo (lateral;
+source-traced, not reproduced).
 
-`disable_scope` (engine/recovery/scoped.rs) raises the scope fence and takes the
-cursor out of service in memory, then queues the `ResetScope` that deletes the
-change row. A token acknowledgement in that window is refused by the fence,
-but the value form of `SyncControl::record_checkpoint` carries no token: a
-writer turn it gets ahead of the reset reads the still-present exact row, finds
-no purge mark (a disable owes none) and announces it, and the reset then
-deletes it. A failed disable also leaves the row present with no mark. Pause
-withholds condemned rows everywhere else, so this is the one known exception.
-A fix needs a change-lane embargo the value form can see from the disable cut
-until the reset settles (or the disable registering through the lane
-retirement registry, which the value form already respects).
+The lifecycle worker's `Deleted` arm (multiplexer/lifecycle.rs) runs
+`retire_deleted_scope` (epoch, fence, registry delete) for each scope and only
+then `retire_at_ingress`, whose registration is what withdraws both lanes from
+the pause snapshot and refuses their announcements. Nothing awaits between the
+two, but another thread can take a writer turn in that gap: a value-form
+`record_checkpoint` passes lane admission (no retirement is registered yet) and
+announces a change or backfill row the deletion is about to purge, and the
+registration's forget then withdraws it again. A `pause` resolving in that gap
+reports a row of a deleted folder. The quarantine path closed the same shape by
+condemning under the registry write lock (`CursorRegistry::retire_out_of_service`);
+deletion could not reuse it because `register_cursor` would lift the embargo in
+the handoff gap. A fix makes the retirement registration part of the registry
+cut, which needs a lock order the restart path (registry then retirements)
+already fixes, or condemns both lanes in the cut until the retirement settles.
 
 ## BUG-396 - A copy of a proof-closed sighting still reopens it
 
@@ -176,17 +179,6 @@ settle a sighting at its position in the claim. Also cost-only: an
 observation's alias list is capped, so a report with more than the cap of
 same-evidence obligations for one key loses its earliest identities.
 
-## BUG-1180 - Standalone `PendingCoverage::supersede` can fold across publication lanes
-
-**Reported by:** the coverage reference correction (lateral, source-traced).
-
-Automatic registration matches the publication stream and lane generation
-before folding. The public standalone `PendingCoverage::supersede` checks
-the account and lane generation but does not compare the streams. A caller
-can fold live claims for sibling backfill partitions at the same generation,
-removing one claim and moving its evidence to the other partition. The
-frozen receipts and boundary registrations stay as they were. Verify the
-standalone contract and enforce stream equality if the same lane rule applies.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 

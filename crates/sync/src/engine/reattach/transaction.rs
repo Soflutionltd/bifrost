@@ -1641,6 +1641,20 @@ async fn reattach_phased(
                         if retired {
                             cutover_absent = absent;
                         }
+                        // The rest of `vanished` is what the tail disables:
+                        // its change row is condemned from here, with no
+                        // purge mark, exactly as a quarantine condemns it
+                        // (`SyncControl::condemn_change_exposure`), still
+                        // under the registry write lock the swap holds. The
+                        // tail's disable runs after the reconnect answer, so
+                        // without this a row announced earlier stays in
+                        // `pause` until it gets there, and one whose delete
+                        // fails is announced again by the value form.
+                        for scope in &vanished {
+                            if !cutover_absent.contains(scope) {
+                                ctx.control.condemn_change_exposure(scope);
+                            }
+                        }
                     },
                 );
                 // Before the first await after the swap, as the cut starts its

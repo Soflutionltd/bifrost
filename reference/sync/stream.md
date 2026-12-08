@@ -569,7 +569,10 @@ rejection.
 
 ### Standalone supersession
 
-- Standalone `PendingCoverage::supersede` changes live claims only. It cannot
+- Standalone `PendingCoverage::supersede` folds only within one publication
+  stream at one lane generation, the rule registration's fold applies; a
+  pair from sibling backfill partitions, or any other mismatch, is left
+  untouched. It changes live claims only. It cannot
   update token bytes already stored by a consumer. Restart-safe supersession
   uses registration's fold before the survivor is published. It records no
   folded watermark either, so the engine's acknowledgement of the superseded id

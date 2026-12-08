@@ -530,7 +530,9 @@ impl SyncControl {
     /// row: for a backfill lane the row the store selects, so a surviving
     /// sibling partition the store does not select is refused, an
     /// under-report. A backfill row is refused, too, while any discard request
-    /// for its scope stands, current or stale. A retired lane, one being
+    /// for its scope stands, current or stale. A change row is refused while
+    /// its scope is out of service (`Self::condemn_change_exposure`), until an
+    /// establishment installs it again. A retired lane, one being
     /// retired, a store that cannot answer, a writer that cannot load its
     /// ledger, or an attachment that has ended refuses. What the value form
     /// still cannot close: the value release can match a different
@@ -669,6 +671,17 @@ impl SyncControl {
                 .admit_backfill_announce(&scope, rule, || {
                     self.insert_durable(checkpoint);
                 })
+                .is_some();
+        }
+        if let Checkpoint::Change(cursor) = &checkpoint {
+            // A scope taken out of service withholds its change row from
+            // every door, the token acknowledgement included: a write that
+            // committed after the cut is answered durable but not announced.
+            let scope = cursor.scope.clone();
+            return self
+                .inner
+                .publications
+                .admit_change_announce(&scope, || self.insert_durable(checkpoint))
                 .is_some();
         }
         self.insert_durable(checkpoint);
@@ -912,6 +925,26 @@ impl SyncControl {
     /// `multiplexer::retire_deleted_scope`.
     pub(crate) fn raise_scope_fence(&self, scope: &bifrost_types::CursorScope) {
         self.inner.publications.raise_scope_fence(scope);
+    }
+
+    /// The cut of a scope taken out of service (a quarantine, or a scope a
+    /// reattach swap drops into its tail disable): raise its fence, withdraw
+    /// its change row from the pause snapshot and refuse every later change-row
+    /// announcement until an establishment installs the scope again. A disable
+    /// owes no purge mark, deliberately, so a row whose delete fails stays on
+    /// disk resumable on rediscovery; what an enterprise user expects is that
+    /// a folder no longer syncing reports no resume position for it until it
+    /// is back in service with a position the engine accepted. Called under
+    /// the registry write lock that also deletes the scope's cursor.
+    pub(crate) fn condemn_change_exposure(&self, scope: &bifrost_types::CursorScope) {
+        self.inner.publications.condemn_change_exposure(scope, || {
+            self.forget_lanes_durable(scope, true, false);
+        });
+    }
+
+    /// See [`crate::cursor::PendingCoverage::lift_change_embargo`].
+    pub(crate) fn lift_change_embargo(&self, scope: &bifrost_types::CursorScope) {
+        self.inner.publications.lift_change_embargo(scope);
     }
 
     /// A live change publication: report-less, and admitted only while the

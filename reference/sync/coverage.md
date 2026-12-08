@@ -329,7 +329,8 @@ to discard the batch); a failed tag or malformed framing is
 `AckTokenFault::Corrupt`; authenticated contents in a schema this engine cannot
 read are `Error::SchemaIncompatible`.
 The publication freezes its receipt after absorbing carried and superseded claims.
-The standalone `PendingCoverage::supersede` operation updates only live claims,
+The standalone `PendingCoverage::supersede` operation folds only a pair on the
+same publication stream and lane generation, and updates only live claims,
 not receipts already handed out, so it does not preserve that later fold across
 a writer restart. Production publication uses the inline registration fold.
 The token codec preserves report order and serializes each report's ingested debt

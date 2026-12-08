@@ -751,7 +751,18 @@ pub(in crate::engine) async fn disable_scope(
     // at dispatch, reattach discovery per scope. The fence is raised before
     // the registry delete so an establishment past its epoch check cannot
     // install between the two.
-    crate::multiplexer::retire_deleted_scope(&ctx.cursors, &ctx.control, &scope);
+    //
+    // Unlike a deletion, the cut also condemns the change row's exposure: the
+    // reset below deletes the row but owes no purge mark, so until an
+    // establishment installs the scope again no door (the value-form
+    // `record_checkpoint` included) announces that row to `pause`, whether
+    // the reset is still queued or its delete failed and the row survives.
+    // Re-enabling is the only point the row becomes reportable again: an
+    // enterprise user expects a folder that stopped syncing to report no
+    // resume position until it is back in service with one the engine
+    // accepted. A durable retirement mark was refused for this: it would
+    // purge the row a rediscovery is meant to resume from.
+    ctx.cursors.retire_out_of_service(&scope, &ctx.control);
     ctx.deferred_repairs.unpark(&scope);
     ctx.deferred_schema_reset.unpark_scope(&scope);
     // The quarantined scope leaves live push coverage too: an enterprise user

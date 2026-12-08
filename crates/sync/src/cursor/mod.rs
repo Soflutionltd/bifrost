@@ -274,13 +274,54 @@ impl CursorRegistry {
 
     /// Insert only while `admit` holds, evaluated under the registry write lock.
     /// Lock order is registry then coverage, as for live drive publication.
+    ///
+    /// This is the establishment door, so a scope it makes live again leaves
+    /// any change-row embargo a quarantine set on it
+    /// (`SyncControl::condemn_change_exposure`): the folder is back in
+    /// service with a position the engine accepted. Under the same lock as the
+    /// cut, which raises the fence `admit` checks, so an establishment that
+    /// lost its authority to the cut cannot lift the cut's embargo.
     pub(crate) fn put_if(&self, entry: RegisteredCursor, admit: impl FnOnce() -> bool) -> bool {
         let mut guard = self.state.write().expect("poisoned");
         if !admit() {
             return false;
         }
+        let scope = entry.cursor.scope.clone();
+        let newly_live = !guard.cursors.contains_key(&scope);
         self.put_locked(&mut guard, entry);
+        if newly_live {
+            self.lift_change_embargo(&scope);
+        }
         true
+    }
+
+    fn lift_change_embargo(&self, scope: &CursorScope) {
+        if let Some(control) = self.retirement_control.get() {
+            control.lift_change_embargo(scope);
+        }
+    }
+
+    /// Take `scope` out of service: bump its lifecycle epoch, condemn its
+    /// change row's exposure (`SyncControl::condemn_change_exposure`, which
+    /// also raises its fence) and drop its cursor, all under one registry
+    /// write lock. One cut, so neither an establishment (`put_if` checks the
+    /// fence under this lock) nor a live drive publication (which needs the
+    /// drive generation the delete advances) lands between the condemnation
+    /// and the delete. Provider deletion keeps its own cut
+    /// (`multiplexer::retire_deleted_scope`): it condemns both lanes through
+    /// the ingress retirement instead.
+    pub(crate) fn retire_out_of_service(
+        &self,
+        scope: &CursorScope,
+        control: &crate::control::SyncControl,
+    ) {
+        self.bind_retirement_control(control);
+        let mut state = self.state.write().expect("poisoned");
+        self.bump_lifecycle_epoch(scope);
+        control.condemn_change_exposure(scope);
+        Self::delete_locked(&mut state, scope);
+        drop(state);
+        self.prune_drive_leases();
     }
 
     /// Replace the row ancestry of `scope`'s entry with `replacement`, only
@@ -919,7 +960,20 @@ impl CursorRegistry {
             .filter(|(_, entry)| entry.continuity_lost)
             .map(|(scope, _)| scope.clone())
             .collect();
+        // A scope this swap makes live is established by the reattach that
+        // admitted it, so it leaves any change-row embargo, as `put_if` does.
+        // A scope the swap drops is condemned by `commit` where its tail
+        // disables it; the two sets are disjoint.
+        let installed: Vec<CursorScope> = replacement
+            .cursors
+            .keys()
+            .filter(|scope| !current.cursors.contains_key(*scope))
+            .cloned()
+            .collect();
         *current = replacement;
+        for scope in &installed {
+            self.lift_change_embargo(scope);
+        }
         commit(&refused);
         if !current.lost_continuity.is_empty() {
             self.continuation.notify_waiters();

@@ -1007,6 +1007,17 @@ struct Fences {
     /// Rebaseline attempts that published a Begin and have not yet had their
     /// End decided (`RebaselineTerminal`). Untouched by resets.
     terminals: HashMap<CursorScope, RebaselineTerminal>,
+    /// Scopes taken out of service (quarantined, or dropped by a reattach
+    /// swap into a tail disable) whose change row is condemned but owes no
+    /// purge mark: a disable deliberately leaves a surviving row resumable
+    /// on rediscovery. While a scope is listed, no change row of it is
+    /// announced to the pause snapshot by any door. Set in the cut, under
+    /// the registry write lock and this guard; lifted only when an
+    /// establishment installs the scope into the live registry again. Not
+    /// touched by resets, scope or account: a reset that deletes the row
+    /// does not put the folder back in service, and one that fails leaves
+    /// the row condemned. See [`PendingCoverage::condemn_change_exposure`].
+    change_embargoes: HashSet<CursorScope>,
 }
 
 impl Fences {
@@ -1095,6 +1106,7 @@ impl Default for Fences {
             establishments: super::establishment::Establishments::default(),
             observations: HashMap::new(),
             terminals: HashMap::new(),
+            change_embargoes: HashSet::new(),
         }
     }
 }
@@ -2221,6 +2233,48 @@ impl PendingCoverage {
         ledger.fences.raise_scope(scope, fence);
         drop(ledger);
         self.wake_capacity();
+    }
+
+    /// [`Self::raise_scope_fence`] for a scope taken out of service whose
+    /// change row owes no purge mark: raise the fence, embargo the scope's
+    /// change-row announcements, and run `forget` (the pause snapshot's
+    /// withdrawal of that lane), all under one guard. An announcement that
+    /// won the guard first is withdrawn by `forget`; one after it is refused
+    /// by [`Self::admit_change_announce`]. The caller holds the registry write
+    /// lock across this and the registry delete, so no establishment can
+    /// install, and lift, between the two.
+    pub(crate) fn condemn_change_exposure(&self, scope: &CursorScope, forget: impl FnOnce()) {
+        let mut ledger = self.guard();
+        let fence = self.burn_fence(&mut ledger);
+        ledger.fences.raise_scope(scope, fence);
+        ledger.fences.change_embargoes.insert(scope.clone());
+        forget();
+        drop(ledger);
+        self.wake_capacity();
+    }
+
+    /// End a change-row embargo: an establishment has installed `scope` into
+    /// the live registry, so the folder is back in service and a position it
+    /// accepted may be announced again. Called under the registry write lock.
+    pub(crate) fn lift_change_embargo(&self, scope: &CursorScope) {
+        self.guard().fences.change_embargoes.remove(scope);
+    }
+
+    /// Run `announce` for a change row of `scope` unless the scope is under a
+    /// change-row embargo, holding the primary ledger guard throughout so the
+    /// cut cannot interleave. `None` when refused.
+    pub(crate) fn admit_change_announce<R>(
+        &self,
+        scope: &CursorScope,
+        announce: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let ledger = self.guard();
+        if ledger.fences.change_embargoes.contains(scope) {
+            return None;
+        }
+        let announced = announce();
+        drop(ledger);
+        Some(announced)
     }
 
     pub(crate) fn track_staged_rebaseline(&self, attempt: uuid::Uuid, scope: CursorScope) {
@@ -4241,6 +4295,9 @@ impl PendingCoverage {
     /// them. `register` performs this inline for the checkpoint stream; this is
     /// the standalone form.
     ///
+    /// Folds only within one publication stream at one lane generation, the
+    /// rule registration's own fold applies; any other pair is left as it was.
+    ///
     /// Live evidence only: this cannot revise a survivor receipt already
     /// handed to a consumer, so acknowledging the survivor after a restart
     /// replays the receipt as published, without this later fold. Durable
@@ -4267,7 +4324,14 @@ impl PendingCoverage {
             return;
         };
         if let Some(new) = ledger.claims.pending.get_mut(&survivor) {
-            if new.claim.lane_generation == old.claim.lane_generation {
+            // The lane rule automatic registration applies: the same
+            // publication stream AND lane generation. Sibling backfill
+            // partitions at one generation are different streams, and folding
+            // one into the other would move a live claim's evidence onto a
+            // partition whose frozen receipts and boundary registration never
+            // carried it. Two repair publications share the `Repair` stream
+            // and still fold.
+            if new.stream == old.stream && new.claim.lane_generation == old.claim.lane_generation {
                 new.claim.absorb(old.claim);
             } else {
                 ledger.claims.pending.insert(superseded, old);
@@ -6180,6 +6244,32 @@ mod tests {
 
         pending.supersede(older.clone(), newer);
         assert!(matches!(pending.claim(older), ClaimLookup::Apply(_)));
+    }
+
+    /// Sibling backfill partitions at one lane generation are different
+    /// publication streams. The standalone fold leaves both claims where they
+    /// were, as registration would.
+    #[test]
+    fn standalone_supersession_never_folds_across_streams() {
+        let pending = PendingCoverage::new();
+        let first = pending.register(
+            backfill_checkpoint(b"partition-a"),
+            CoverageClaim::new(degraded("a"), crate::cursor::WalkGeneration::for_test(1)),
+        );
+        let second = pending.register(
+            backfill_checkpoint(b"partition-b"),
+            CoverageClaim::new(degraded("b"), crate::cursor::WalkGeneration::for_test(1)),
+        );
+        assert_eq!(pending.outstanding(), 2);
+
+        pending.supersede(first.clone(), second.clone());
+
+        assert_eq!(pending.outstanding(), 2, "neither claim may move");
+        let ClaimLookup::Apply(claim) = pending.claim(second) else {
+            panic!("the other partition's claim must stay acknowledgeable");
+        };
+        assert_eq!(claim.reports.len(), 1, "no evidence crossed partitions");
+        assert!(matches!(pending.claim(first), ClaimLookup::Apply(_)));
     }
 
     /// Debt from a page stranded by a departure follows the next publication.

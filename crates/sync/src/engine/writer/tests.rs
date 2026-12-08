@@ -2121,6 +2121,88 @@ async fn a_bound_record_checkpoint_announces_only_with_lane_authority() {
     assert_eq!(announced(), crate::DurableCheckpointSet::default());
 }
 
+/// A quarantine's cut condemns the scope's change row though the disable
+/// owes it no purge mark: from the cut, with the writer's reset still queued
+/// or its delete failed (here: never sent, so the exact row is still stored
+/// at its generation), no door announces the row, and the cut withdraws one
+/// announced before it. Only an establishment installing the scope again
+/// makes it reportable. Bites: without the embargo the value form announces
+/// the condemned row, and the token door's shared admission does too.
+#[tokio::test]
+async fn a_quarantined_scope_withholds_its_change_row_until_reestablished() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fenced, control, _writer, _task) = value_record_writer(&store, &account).await;
+    let cursor = change_cursor(b"recorded");
+    let checkpoint = Checkpoint::Change(cursor.clone());
+    fenced
+        .apply_transition(
+            &account,
+            crate::cursor::store::CheckpointTransition {
+                row_tag: None,
+                expected_generation: None,
+                checkpoint: checkpoint.clone(),
+                ledger: store.inner.get_ledger(&account).await.unwrap(),
+            },
+        )
+        .await
+        .expect("seed the row");
+    let current = fenced
+        .read_change_metadata(&account, &scope)
+        .await
+        .expect("read the lane")
+        .generation;
+    let registry = crate::cursor::CursorRegistry::new();
+    let registered = || crate::cursor::RegisteredCursor {
+        cursor: cursor.clone(),
+        lane_generation: Some(current),
+        chain: None,
+        continuity_lost: false,
+    };
+    assert!(registry.put_if(registered(), || true));
+    assert!(
+        control
+            .record_checkpoint(checkpoint.clone(), Some(current))
+            .await
+    );
+    let announced = || control.durable_snapshot();
+    assert_eq!(
+        announced(),
+        crate::DurableCheckpointSet::new(vec![checkpoint.clone()])
+    );
+
+    registry.retire_out_of_service(&scope, &control);
+    assert_eq!(
+        announced(),
+        crate::DurableCheckpointSet::default(),
+        "the cut withdraws the row announced before it"
+    );
+    assert!(
+        !control
+            .record_checkpoint(checkpoint.clone(), Some(current))
+            .await,
+        "the value form must not announce a condemned row"
+    );
+    assert!(
+        !control.announce_durable(checkpoint.clone()),
+        "nor may a committed acknowledgement"
+    );
+    assert_eq!(announced(), crate::DurableCheckpointSet::default());
+
+    // Re-establishment resumes the surviving row: reportable again.
+    assert!(registry.put_if(registered(), || true));
+    assert!(
+        control
+            .record_checkpoint(checkpoint.clone(), Some(current))
+            .await
+    );
+    assert_eq!(
+        announced(),
+        crate::DurableCheckpointSet::new(vec![checkpoint])
+    );
+}
+
 /// The value form announces only the row the store holds now. A writer
 /// replacement that keeps the lane generation (a same-lane overwrite) leaves
 /// the old value's generation current, and the old generation-only gate put
