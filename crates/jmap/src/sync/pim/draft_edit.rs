@@ -494,6 +494,12 @@ pub(super) fn edit_body(
     // which takes over that name. The stored part then goes, or stays under
     // its Content-Location alone when it has one, so exactly one part answers
     // each `cid:` reference.
+    //
+    // Removing such a resource needs an explicit request naming the stored
+    // occurrence (its `partId`, bound to this Email). A content key (blob id
+    // plus Content-ID) is not one: identical bytes share a blob id on
+    // content-addressed servers, and location-only copies have no
+    // Content-ID at all, so it would refuse or remove the wrong copy.
     let mut attachments = Vec::new();
     for part in &stored.attachments {
         // Only a full list supersedes: an additive edit carries uploaded

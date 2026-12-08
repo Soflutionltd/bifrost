@@ -109,28 +109,50 @@ impl TargetRef {
         Self { role, scope }
     }
 }
+/// A client-chosen value the leg's target carries, recorded where the
+/// server identity of that target is unknown (an uncertain create). It is
+/// positive lookup evidence only: a match locates a candidate, while a miss
+/// proves nothing (the write may still land, or the server may have
+/// rewritten the value), so it never authorizes replay by itself.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum TargetCorrelation {
+    /// The RFC 5322 Message-ID the created message was written with, bare
+    /// (no angle brackets).
+    MessageId(String),
+}
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 /// Incomplete with no refs means an unknown identity; with refs, at least these.
 pub struct StepTargets {
     pub refs: Vec<TargetRef>,
     pub complete: bool,
+    /// A client value the target carries; see [`TargetCorrelation`]. Rides
+    /// the consented export with the targets, never telemetry.
+    pub correlation: Option<TargetCorrelation>,
 }
 impl StepTargets {
     pub fn complete(refs: Vec<TargetRef>) -> Self {
         Self {
             refs,
             complete: true,
+            correlation: None,
         }
     }
     pub fn at_least(refs: Vec<TargetRef>) -> Self {
         Self {
             refs,
             complete: false,
+            correlation: None,
         }
     }
     pub fn unknown() -> Self {
         Self::at_least(Vec::new())
+    }
+    /// These targets, carrying `correlation`.
+    pub fn correlated(mut self, correlation: TargetCorrelation) -> Self {
+        self.correlation = Some(correlation);
+        self
     }
 }
 #[non_exhaustive]

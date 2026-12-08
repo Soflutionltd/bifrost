@@ -39,7 +39,8 @@ use crate::sync::state_cache;
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, Application, DraftHandle, DraftPatch,
     DraftUpdated, ErrorScope, ObjectId, OriginalDraft, PartialCommitBuilder, PrimaryLeg,
-    StepEffect, StepReplay, StepTargets, UnsupportedReason,
+    StepEffect, StepReplay, StepTargets, TargetCorrelation, TargetRef, TargetRole,
+    UnsupportedReason,
 };
 
 const OP: AccountOperation = AccountOperation::DraftUpdate;
@@ -115,7 +116,12 @@ pub(crate) fn draft_update(
         // The stored-as-written verdict stands on its own, whatever became
         // of the original and whether the replacement was named.
         let verified = written.verified;
-        let updated = retire(&mail, &source, written).await;
+        let mut updated = retire(&mail, &source, written).await;
+        // Every replacement reports the Message-ID it was written with: an
+        // unidentified one can be found by it, and only by it.
+        if let Some(message_id) = message_id {
+            updated = updated.written_with(message_id);
+        }
         Ok(if verified {
             updated
         } else {
@@ -348,8 +354,19 @@ struct Written {
 
 /// The failure of the replacement write itself. One that may have landed
 /// records a `Blocking` uncertain create: replaying it could save the draft
-/// twice, so the consumer checks for the replacement first.
-fn write_failed(error: crate::Error) -> Write {
+/// twice, so the consumer checks for the replacement first. The record names
+/// the original draft as the source and carries the Message-ID the
+/// replacement was written with, since the replacement's own id is unknown:
+/// an enterprise user whose save went unanswered expects the client to find
+/// the copy that landed rather than save a duplicate. The Message-ID is
+/// positive evidence only; a search that misses it does not prove the write
+/// did not land.
+fn write_failed(
+    error: crate::Error,
+    mail: &MailAccount,
+    source: &EmailId,
+    message_id: &str,
+) -> Write {
     let (error, application) = write_leg_error(error, OP);
     if application != Application::Uncertain {
         return Write::Failed(error);
@@ -358,7 +375,11 @@ fn write_failed(error: crate::Error) -> Write {
         error,
         PartialCommitBuilder::new(PrimaryLeg::new(
             StepEffect::Created,
-            StepTargets::unknown(),
+            StepTargets::at_least(vec![TargetRef::new(
+                TargetRole::Source,
+                message_scope(mail, source),
+            )])
+            .correlated(TargetCorrelation::MessageId(message_id.to_string())),
             StepReplay::Blocking,
             Application::Uncertain,
         )),
@@ -446,7 +467,7 @@ async fn write_spliced(
     let mut response = match mail.call(import).await {
         Ok(response) => response,
         Err(error) if is_state_mismatch(&error) => return Err(Write::Moved(Box::new(error))),
-        Err(error) => return Err(write_failed(error)),
+        Err(error) => return Err(write_failed(error, mail, &id, message_id)),
     };
     mail.email_states
         .observe_set(state_cache::set_transition(
@@ -455,7 +476,9 @@ async fn write_spliced(
         ))
         .await;
     let new_state = Some(response.new_state().clone());
-    let email = response.created(&create_id).map_err(write_failed)?;
+    let email = response
+        .created(&create_id)
+        .map_err(|error| write_failed(error, mail, &id, message_id))?;
     // RFC 8621 section 4.8: a server that repaired the message reports a
     // different blob. That copy is not verified as the edit we wrote.
     let verified = email.blob_id() == Some(&upload.blob_id);
@@ -569,10 +592,12 @@ async fn write_rebuilt(
     {
         Ok(response) => response,
         Err(error) if is_state_mismatch(&error) => return Err(Write::Moved(Box::new(error))),
-        Err(error) => return Err(write_failed(error)),
+        Err(error) => return Err(write_failed(error, mail, &id, message_id)),
     };
     let new_state = response.new_state().cloned();
-    let created = response.created(&create_id).map_err(write_failed)?;
+    let created = response
+        .created(&create_id)
+        .map_err(|error| write_failed(error, mail, &id, message_id))?;
     Ok(Written {
         created: crate::sync::error::created_or_unidentified(
             created.id().map(EmailId::as_str),

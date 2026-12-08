@@ -24,7 +24,8 @@ struct DraftServer {
     pending: bool,
     /// Writes to answer `stateMismatch` before one is accepted.
     mismatches: Arc<AtomicUsize>,
-    /// `"ok"`, `"unidentified"`, `"lost"`, `"refused"`, `"throttled"` (an
+    /// `"ok"`, `"unidentified"`, `"lost"`, `"omitted"` (no answer for the
+    /// create in either lane), `"refused"`, `"throttled"` (an
     /// HTTP 429) or `"gateway"` (an HTTP 502 with a generic problem body).
     write: &'static str,
     /// The blobId the import reports for the replacement.
@@ -118,6 +119,8 @@ impl DraftServer {
                 answer["notCreated"] = json!({create_id: {"type": "invalidProperties"}});
             }
             "unidentified" => answer["created"] = json!({create_id: {}}),
+            // Neither lane names the create: the write may have landed.
+            "omitted" => {}
             "unnamed-repaired" => {
                 answer["created"] = json!({create_id: {"blobId": self.import_blob}});
             }
@@ -810,6 +813,86 @@ async fn a_body_edit_creates_from_the_stored_tree_and_carries_unpatched_fields()
     assert_eq!(sets[1]["ifInState"], "s2");
 }
 
+/// The uncertain-create record names the original as its source and
+/// carries the Message-ID the replacement was written with.
+fn assert_uncertain_create_names(error: &AccountError, message_id: &str) {
+    let record = error
+        .partial_commit()
+        .expect("uncertain create is recorded");
+    let targets = &record.primary().targets;
+    assert!(!targets.complete);
+    assert_eq!(
+        targets.correlation,
+        Some(bifrost_types::TargetCorrelation::MessageId(
+            message_id.to_string()
+        ))
+    );
+    assert_eq!(targets.refs.len(), 1);
+    assert_eq!(targets.refs[0].role, bifrost_types::TargetRole::Source);
+    assert!(
+        matches!(&targets.refs[0].scope, bifrost_types::ErrorScope::Message { id } if id.0.ends_with("d1")),
+        "{targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_uncertain_replacement_write_carries_its_message_id() {
+    // The import writer, lost on the wire and answered without the create.
+    for write in ["lost", "omitted"] {
+        let mut server = DraftServer::new(stored_header_only());
+        server.write = write;
+        let error = update(&server, subject_only()).await.unwrap_err();
+        let uploaded = server.uploaded();
+        let written = uploaded
+            .lines()
+            .find_map(|line| line.strip_prefix("Message-ID: <"))
+            .and_then(|rest| rest.strip_suffix('>'))
+            .expect("the import carries a Message-ID");
+        assert_uncertain_create_names(&error, written);
+    }
+    // The rebuild writer answered without the create.
+    let mut server = DraftServer::new(stored_with_body());
+    server.write = "omitted";
+    let mut patch = DraftPatch::default();
+    patch.body_text = Some(Some("plain".into()));
+    let error = update(&server, patch).await.unwrap_err();
+    let args = server.args("Email/set");
+    let written = args[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["messageId"][0]
+        .as_str()
+        .unwrap();
+    assert_uncertain_create_names(&error, written);
+}
+
+#[tokio::test]
+async fn a_replacement_reports_the_message_id_it_was_written_with() {
+    for write in ["ok", "unidentified"] {
+        let mut server = DraftServer::new(stored_with_body());
+        server.write = write;
+        let mut patch = DraftPatch::default();
+        patch.body_text = Some(Some("plain".into()));
+        let updated = update(&server, patch).await.unwrap();
+        let args = server.args("Email/set");
+        let written = args[0]["create"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["messageId"][0]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            updated.written_message_id.as_deref(),
+            Some(written),
+            "{write}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_write_that_may_have_landed_blocks_replay_and_keeps_the_original() {
     let mut server = DraftServer::new(stored_with_body());
@@ -825,6 +908,16 @@ async fn a_write_that_may_have_landed_blocks_replay_and_keeps_the_original() {
     assert_eq!(record.primary().replay, StepReplay::Blocking);
     assert!(error.recovery().requires_reconciliation(), "{error:?}");
     assert_eq!(server.args("Email/set").len(), 1, "no destroy");
+    let written = server.args("Email/set")[0]["create"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["messageId"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_uncertain_create_names(&error, &written);
 
     server = DraftServer::new(stored_with_body());
     server.write = "refused";

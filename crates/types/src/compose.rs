@@ -641,6 +641,14 @@ pub struct DraftUpdated {
     /// but which parts of the patch survived the repair is unknown: show the
     /// user the stored draft before sending it.
     pub stored_as_written: bool,
+    /// The Message-ID (bare, no angle brackets) a replacement was written
+    /// with, set on every replacement and absent for an in-place edit. When
+    /// [`Self::draft`] is unidentified it is the one way to look the
+    /// replacement up. Positive lookup evidence only: a header search is a
+    /// text match, a server may rewrite the field (see
+    /// [`Self::stored_as_written`]), and a hit does not authorize removing
+    /// the original.
+    pub written_message_id: Option<String>,
 }
 
 impl DraftUpdated {
@@ -650,6 +658,7 @@ impl DraftUpdated {
             draft: crate::Created::identified(draft),
             original: OriginalDraft::EditedInPlace,
             stored_as_written: true,
+            written_message_id: None,
         }
     }
 
@@ -660,7 +669,15 @@ impl DraftUpdated {
             draft,
             original,
             stored_as_written: true,
+            written_message_id: None,
         }
+    }
+
+    /// The Message-ID the replacement was written with; see
+    /// [`Self::written_message_id`].
+    pub fn written_with(mut self, message_id: String) -> Self {
+        self.written_message_id = Some(message_id);
+        self
     }
 
     /// The replacement was stored in a form that differs from what was
