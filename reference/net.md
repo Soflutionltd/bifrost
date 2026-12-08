@@ -379,6 +379,9 @@ attempt as refused, subject to any earlier possible commit. A 5xx with a valid
 `Retry-After` also keeps its received status, hint and marked body prefix when
 the total deadline interrupts the drain. This lets the caller honor the
 server's timing, with replay safety still determined by the attempt ledger.
+A 401 or 403 also keeps its status, headers and marked prefix when the total
+deadline interrupts the drain. The expired request skips token refresh, so
+users still get the sign-in or permission guidance established by the response.
 An inactivity timeout also marks the prefix and leaves the status and hint
 available to the normal retry decision. Other drains interrupted by the
 total deadline retain the acknowledged timeout as the terminal error alongside
@@ -701,7 +704,7 @@ server, the one 401 refresh, and a retryable status whose effective wait is at
 most `max_absorbed_wait`. Those blips stay invisible, which is what an
 enterprise user opening a message expects. Every longer server wait belongs to
 the caller, across time: in `bifrost-sync` the throttle bucket, the scope's own
-pacing, the poll loop and the mutation campaign (`reference/sync.md`); on a
+pacing, the poll loop and the mutation campaign (`reference/sync/errors.md`); on a
 direct consumer door, the consumer. Before this split net clamped a long hint
 to 60 s and retried early, parked the request's concurrency permit through the
 sleep, hid the throttle from engine work sharing its budget, and could hold a
@@ -1769,7 +1772,7 @@ exchange starts:
 - **Inherited.** The consumer installed a `bifrost_types::TraceContext` with
   `TraceContext::scope` (ambient per poll, like `WorkClass`). A task handoff
   carries it only if the operation owner captures and reinstalls it. See
-  `reference/sync.md`, Spans and metrics, for the engine's handoffs. Forwarded intact,
+  `reference/sync/observability.md`, Spans and metrics, for the engine's handoffs. Forwarded intact,
   `tracestate` included: bifrost exports no span, so it is a non-recording
   intermediary and the server's parent is the consumer's own span.
 - **Generated.** Neither: bifrost is the root. One fresh trace id per exchange,
@@ -2025,6 +2028,10 @@ payload with provider scope and an optional budget, including classifications
 refined by typed provider signals. There is no parallel throttle boolean. DAV dispatch does not restamp net errors; Graph
 passes its mailbox budget into net instead of rebuilding the returned error
 to add that budget. Non-throttle classifications carry neither annotation.
+
+`account_error::into_account_error_with_terminal` accepts a provider
+classification for the final failure in a logical request. Net translates
+earlier failures and keeps the attempt ledger authoritative for reconciliation.
 
 ## Status-line helpers
 

@@ -145,7 +145,7 @@ pub(super) async fn unwind_replacement_subscriptions(
 /// tries the replacement first because IMAP and JMAP only recognize random
 /// handles in their owning instance. Graph webhook handles can still reach
 /// server rows through their subscription ids and factory-shared leases.
-/// Unknown EWS handles are a no-op. See `reference/sync.md`.
+/// Unknown EWS handles are a no-op. See `reference/sync/page-loss.md`.
 ///
 /// A fifth debt, `asks`: the replacement's push asks this attempt stopped
 /// waiting for (`super::ask`). The provider call runs on its own task, so a

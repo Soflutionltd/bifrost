@@ -571,7 +571,7 @@ impl Writer {
     /// store does not fence it; a process exit before the quarantine's queued
     /// reset is durable leaves the pardoned row unmarked. That row is what a
     /// surviving quarantine row already is: rediscovery may re-enable the
-    /// scope and resume it (`reference/sync.md`, quarantine). Closing it would need
+    /// scope and resume it (`reference/sync/errors.md`, quarantine). Closing it would need
     /// retirement ordered durably against in-store writes, which the ingress
     /// has no point for (see `SyncControl::reserve_retirement`).
     async fn pardon_rows(

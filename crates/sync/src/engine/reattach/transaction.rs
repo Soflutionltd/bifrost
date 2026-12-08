@@ -1319,7 +1319,7 @@ async fn reattach_phased(
         // claim on the budget. That is a priority, not a guarantee: deletes
         // ahead of a deferred row can spend the retry's budget too, and the
         // row then crosses the swap as an orphan never tried on its own
-        // account (the orphan retry contract in `reference/sync.md` covers
+        // account (the orphan retry contract in `reference/sync/page-loss.md` covers
         // what a later instance can do with it). Guaranteeing every handle an
         // original-account attempt would need a cleanup lifetime outside the
         // reopen lock or a commit policy that waits on the provider.
@@ -1370,7 +1370,7 @@ async fn reattach_phased(
             // which may differ from the one that minted it. IMAP and JMAP
             // ignore unknown random handles. Graph webhook handles can still
             // reach server rows, and an unknown EWS handle is a no-op. See
-            // the orphan retry contract in `reference/sync.md`.
+            // the orphan retry contract in `reference/sync/page-loss.md`.
             let caught = crate::engine::within_caught(deadline - now, || {
                 service.delete(previous.as_ref().as_ref(), &record.handle)
             })

@@ -219,7 +219,7 @@ impl FencedStore {
     /// ordered against each other; a runtime shut down while a claim is in
     /// flight drops the task with the backend call outstanding; and nothing
     /// here orders claims across processes. Those stay the store contract's
-    /// one-active-owner-per-account rule (`reference/sync.md`).
+    /// one-active-owner-per-account rule (`reference/sync/checkpoint-store.md`).
     pub(crate) async fn claim(
         store: Arc<DynCheckpointStore>,
         account: &AccountId,

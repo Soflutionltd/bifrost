@@ -55,7 +55,7 @@
 //! reading of the contract, and nothing has yet forced that reading to survive
 //! contact with a real enumeration. A viable candidate needs a replay token
 //! that survives its own enumeration, which is exactly what Graph lacks.
-//! See `reference/sync.md`, "Inventory coverage" / "Repair", for the contract
+//! See `reference/sync/coverage.md`, "Inventory coverage" / "Repair", for the contract
 //! itself.
 
 use std::collections::HashMap;

@@ -230,7 +230,7 @@ impl ScopeFence {
 }
 
 /// One scope's observation gate (ruling 13 of the consumer rebaseline
-/// design; `reference/sync.md`, "Rebaseline sweeps"). While a rebaseline
+/// design; `reference/sync/rebaseline.md`, "Rebaseline sweeps"). While a rebaseline
 /// attempt is open the gate is closed to every non-live observer of the
 /// scope (partition backfill, repair hints), and its epoch moves at the
 /// attempt's Begin and again at its splice or abandonment, so an observation
@@ -2978,7 +2978,7 @@ impl PendingCoverage {
     /// `CheckpointStore` trait every downstream store implements, bought for a
     /// consumer already outside the persist-then-acknowledge contract. So the
     /// sweep goes inert the moment teardown begins, which makes a drop in the
-    /// window behave exactly like a drop after it, and `reference/sync.md`
+    /// window behave exactly like a drop after it, and `reference/sync/backfill.md`
     /// states the contract. Do not re-file the window as a defect; what would
     /// reopen it is a downstream store willing to pay for the row. The inert
     /// check lives in the callers, `receiver_departed` and the test door.

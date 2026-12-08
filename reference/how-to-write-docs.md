@@ -140,7 +140,7 @@ point names it and links, it doesn't restate the conditions.
 - Descriptive, so a reader can guess the content: never `Overview`, `Notes`,
   `Caveats` alone.
 - A heading quoted elsewhere is an interface. Code comments and other docs
-  cite sections by heading text (`reference/sync.md` "Identity
+  cite sections by heading text (`reference/sync/stream.md` "Identity
   generations"). Before renaming or moving one, run `rg -n "<file>.md"`
   across the tree and update every citation in the same commit, or keep the
   text.

@@ -1,6 +1,6 @@
 //! Writer operations: rebaseline End settlement and account-demand
 //! re-evaluation (link 4c of the consumer rebaseline design; contract in
-//! `reference/sync.md`, "Rebaseline sweeps").
+//! `reference/sync/rebaseline.md`, "Rebaseline sweeps").
 //!
 //! The End is a splice (ruling 13): in one registry cut, under the drive
 //! lease the attempt holds, it carries the provider's rebased cursor R at

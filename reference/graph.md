@@ -1848,7 +1848,7 @@ those transitions therefore live on the registry holding the relevant lock.
     reopen recreating them fails each attempt until it clears. The engine,
     not Graph, bounds that: a restart's final attempt commits with push
     polled, warns `PushDegraded`, and owes the coverage to the next reopen
-    (`reference/sync.md`, reopen asks), so the fault alone does not spend
+    (`reference/sync/push.md`, reopen asks), so the fault alone does not spend
     the restart budget into a pause.
 - The built `AccountCapabilities`, `PushConfig`, shared lane lease and shutdown
   token, plus `PushTasks` for effects that survive a dropped session.
@@ -4558,6 +4558,12 @@ the engine then records ALONE.
   `PreconditionFailed` / 412 -> `ConcurrencyConflict` ->
   `Retry::AfterStateRefresh`.
 
+For REST failures with attempt history, Graph classifies the final response
+using its provider signal. The shared transport still adjudicates the earlier
+attempts. Outlook users see the specific refusal when replay was safe. If a
+write may have committed, recovery requires reconciliation and the Graph
+signal remains in the cause chain.
+
 A non-envelope 5xx batch body retains the status-based server classification,
 including 507 quota handling, just like an empty body. An Outlook user expects
 an HTML proxy error to retry like the same temporary failure with a JSON body;
@@ -4629,7 +4635,7 @@ declared-debt costume. Graph publishes no durable snapshot handle for a page of 
 delta enumeration, so the honest answer is that the cursor must not cross the
 page at all.
 
-The engine consequence, per `reference/sync.md`: the batch's items are still
+The engine consequence, per `reference/sync/coverage.md`: the batch's items are still
 delivered, its checkpoint travels as `PageCheckpoint::Withheld` and is not taken,
 the walk stops, and a `BarrierIncident` is persisted. Earlier checkpoints from the same walk stand, because each certifies a
 prefix ending before the failing page begins - the previous page's checkpoint

@@ -16,7 +16,7 @@
 //! included. An exporter that must honour the diagnostics consent tiers
 //! redacts them at its export boundary.
 //!
-//! Metric names and labels are documented in `reference/sync.md`; no metric
+//! Metric names and labels are documented in `reference/sync/observability.md`; no metric
 //! carries the account id, so series stay bounded as accounts come and go.
 
 use std::sync::atomic::{AtomicU64, Ordering};

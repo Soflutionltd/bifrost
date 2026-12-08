@@ -4,7 +4,7 @@
 //! The state lives inside the delivery gate's own lock (`SubscriberState`),
 //! so issuing a marker, numbering a receiver and its departure are totally
 //! ordered with every data send. See ruling 10 of the consumer rebaseline
-//! design in `reference/sync.md` ("Topology markers").
+//! design in `reference/sync/rebaseline.md` ("Topology markers").
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

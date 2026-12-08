@@ -198,7 +198,7 @@ impl SyncControl {
 
     /// Retire `scopes` at ingress. A process exit before the retirement is
     /// durable leaves the old row, an accepted limit of the lifecycle feed
-    /// (`reference/sync.md`). The engine adds no scope-identity check on
+    /// (`reference/sync/stream.md`, "Multiplexer"). The engine adds no scope-identity check on
     /// resume, because the cursor already carries the only identity a
     /// provider exposes: IMAP keys every cursor by UIDVALIDITY, which a
     /// mailbox recreated under the same name changes, so its resume is

@@ -15,7 +15,7 @@ doctest = false
 workspace = true
 
 [features]
-# Engine counters through the `metrics` facade (see reference/sync.md).
+# Engine counters through the `metrics` facade (see reference/sync/observability.md).
 # Enables net-core's token-refresh metrics too.
 metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 

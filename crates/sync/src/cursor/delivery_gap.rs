@@ -32,7 +32,7 @@
 //! judged when the consumer SUBMITS it, certifies every entry whose certifier
 //! is at or below `n`: an acknowledgement certifies that the shared consumer
 //! store holds the scope's complete prefix through it, pages without a
-//! checkpoint included (`reference/sync.md`, numbered receivers). That is a
+//! checkpoint included (`reference/sync/stream.md`, numbered receivers). That is a
 //! contract dependency, stated rather than checked: a consumer that
 //! acknowledges a later position while the receiver holding the earlier data
 //! has not committed it yet erases the evidence before the departure can see

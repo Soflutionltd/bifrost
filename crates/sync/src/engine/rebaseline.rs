@@ -1,5 +1,5 @@
 //! The rebaseline repair drive (rulings 3 to 7 and link 4c of the consumer
-//! rebaseline design; contract in `reference/sync.md`, "Rebaseline sweeps").
+//! rebaseline design; contract in `reference/sync/rebaseline.md`, "Rebaseline sweeps").
 //!
 //! One worker per attachment. For each outstanding scope demand whose scope
 //! has an installed continuation it runs attempts (ruling 13 of the design):
@@ -382,7 +382,7 @@ fn begin_event(
 ///
 /// A detach closes delivery before it stops the workers, so an attempt
 /// cancelled by a detach sends nothing: the end of the stream discards the
-/// stage (`reference/sync.md`, consumer contract).
+/// stage (`reference/sync/rebaseline.md`, consumer contract).
 struct AttemptGuard {
     delivery: Arc<crate::delivery::ChangeDelivery>,
     coverage: Arc<crate::cursor::PendingCoverage>,

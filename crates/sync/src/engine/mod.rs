@@ -1959,7 +1959,7 @@ impl SyncEngine {
     /// after the last open, paired with
     /// `capabilities().discovers_foreign_namespaces_on_rediscovery`. The CADENCE is
     /// consumer policy and the engine will never schedule speculative
-    /// reattaches; see `reference/sync.md`, the `reattach` paragraph, for
+    /// reattaches; see `reference/sync/lifecycle.md`, the `reattach` paragraph, for
     /// the ruling and the alternatives that were rejected.
     pub async fn reattach(&self, account_id: &AccountId) -> Result<(), Error> {
         let slot = self

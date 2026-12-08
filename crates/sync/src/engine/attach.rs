@@ -237,7 +237,7 @@ impl SyncEngine {
     /// position and deleted on the server meanwhile is in neither snapshot,
     /// so without these tokens its deletion is never reported. Before any
     /// scope starts syncing, attach makes durable the position of a token
-    /// that descends from the stored row (see `reference/sync.md`, "Saved
+    /// that descends from the stored row (see `reference/sync/stream.md`, "Saved
     /// acknowledgements at attach"); every other token is acknowledged the
     /// ordinary way, which writes no position and keeps a change receipt's
     /// debt (a prior attachment's backfill receipt imports nothing).

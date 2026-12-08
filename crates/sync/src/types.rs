@@ -133,7 +133,7 @@ pub struct BackfillConfig {
     /// server clock skew, so no clock-skew warning is ever emitted and backfill
     /// plans from the unshifted local clock. Kept for that advisory; this field
     /// is not necessarily its final home, since the warning is account health
-    /// rather than backfill policy. See `reference/sync.md` (backfill planning)
+    /// rather than backfill policy. See `reference/sync/backfill.md` (backfill planning)
     /// for why an HTTP `Date` header alone is not an adequate measurement.
     pub clock_skew_warn: Duration,
     /// Upper bound on registered backfill pages that eligible numbered

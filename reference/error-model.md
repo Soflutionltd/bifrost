@@ -740,7 +740,7 @@ chain, `recovery()` or remediation is synthesized for it. The primary cause,
 secondary causes, throttle payload, `idempotency_override` and the
 partial-commit record are not persisted. Ledger rows are coverage/repair
 evidence an operator reads, never replayed and never an input to a decision;
-see `reference/sync.md` under "Ledger envelope". Any future caller wanting to
+see `reference/sync/formats.md` under "Ledger envelope". Any future caller wanting to
 persist an error owes the same argument, because an error rebuilt from a digest
 would carry recovery derived from an invented cause rather than the
 classification the producer made.
@@ -1096,6 +1096,10 @@ invalid compensation references or contradictory compensation evidence.
 
 Primary and sibling legs name optional effects and role-tagged `StepTargets`.
 Incomplete targets mean unknown identities or at least the supplied identities.
+`StepTargets::correlation` carries a client-chosen value the target holds
+where its server identity is unknown (`TargetCorrelation::MessageId`, set by
+the JMAP draft replacement's uncertain create). It is positive lookup evidence
+only: a miss proves nothing, so it changes no gate or replay judgment.
 `Application::from_leaf` is the producer rule: explicit classification-prefix
 InFlight, classification-prefix `UnreadableSuccess` answer evidence, or
 reconciling recovery means Uncertain, otherwise NotApplied. NotApplied is the
@@ -1189,7 +1193,7 @@ leg's own recovery, scope and stamped budgets.
 
 Telemetry exports bounded per-effect committed counts, primary application,
 sibling and compensation counts, replay safety and the leg recovery class,
-without targets or text. Consented exports add role-tagged targets, completeness,
+without targets or text. Consented exports add role-tagged targets, completeness, correlation,
 step ids and compensation references/outcomes. Internal exports add sibling and
 compensation cause summaries. Submission and CloudFile scopes identify those
 resources; UploadSession deliberately carries no credential-bearing URL.
