@@ -1196,8 +1196,11 @@ Built-in request dispatch re-enters auth on every attempt; downstream accounts
 must honor both prerequisites themselves.
 
 ObserveOnly forbids resubmitting the original operation after read-back.
-DedupeByClientId comes from unresolved Blocking Created/Submitted effects,
-never the operation table; moves, copies and destroys do not acquire it.
+Unresolved Blocking creates and submissions can duplicate on replay.
+`DedupeByClientId` from a partial-commit record requires a lookup value on
+the specific effect. A nonblank Message-ID on a create can locate a candidate
+message. Submission acceptance requires its own evidence so the user can
+avoid sending twice. A lookup miss leaves the replay gate in force.
 Projected reconciliation retains primary timing and scope, but a projected
 PartialCommit reason replaces ThrottledMidFlight. Repair reads carry no record
 today; any consumer needing throttle facts must use `throttle_observations()`,

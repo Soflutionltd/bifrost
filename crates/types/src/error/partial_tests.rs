@@ -153,13 +153,7 @@ fn partial_commit_uncertain_blocking_leg_allows_send_after_observation() {
         error.partial_commit().unwrap().plan().replay,
         ReplaySafety::AfterObservation
     );
-    assert_eq!(
-        actions(&error),
-        [
-            ReconcileAction::CheckTarget,
-            ReconcileAction::DedupeByClientId
-        ]
-    );
+    assert_eq!(actions(&error), [ReconcileAction::CheckTarget]);
 }
 fn in_flight_send() -> AccountError {
     AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause {
@@ -240,13 +234,7 @@ fn target_local_refusal_neither_heads_nor_blocks_an_uncertain_send() {
         local.partial_commit().unwrap().plan().replay,
         ReplaySafety::AfterObservation
     );
-    assert_eq!(
-        actions(&local),
-        [
-            ReconcileAction::CheckTarget,
-            ReconcileAction::DedupeByClientId
-        ]
-    );
+    assert_eq!(actions(&local), [ReconcileAction::CheckTarget]);
     assert!(local.partial_commit().unwrap().steps()[0].target_local());
 }
 #[test]
@@ -375,26 +363,41 @@ fn partial_commit_unidentified_blocking_create_gates_before_a_barrier() {
         .unwrap();
     assert_eq!(
         actions(&error),
-        [
-            ReconcileAction::CheckTarget,
-            ReconcileAction::DedupeByClientId,
-            ReconcileAction::ObserveOnly
-        ]
+        [ReconcileAction::CheckTarget, ReconcileAction::ObserveOnly]
     );
 }
 #[test]
 fn partial_commit_dedupe_follows_the_record_not_the_table() {
-    for effect in [
-        StepEffect::Moved,
-        StepEffect::Copied,
-        StepEffect::Deleted,
-        StepEffect::Created,
-        StepEffect::Submitted,
+    for (effect, message_id, expected_dedupe) in [
+        (StepEffect::Created, None, false),
+        (StepEffect::Created, Some(" "), false),
+        (StepEffect::Created, Some("draft@example.test"), true),
+        (StepEffect::Submitted, Some("draft@example.test"), false),
+        (StepEffect::Moved, Some("draft@example.test"), false),
+        (StepEffect::Copied, Some("draft@example.test"), false),
+        (StepEffect::Deleted, Some("draft@example.test"), false),
     ] {
-        let error = attach(throttle(), StepReplay::Blocking, effect);
+        let mut targets = StepTargets::unknown();
+        if let Some(id) = message_id {
+            targets = targets.correlated(TargetCorrelation::MessageId(id.into()));
+        }
+        let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+        record.committed(effect, targets, StepReplay::Blocking);
+        let error = throttle()
+            .into_builder()
+            .partial_commit(record)
+            .try_build()
+            .unwrap();
+        let plan = error.partial_commit().unwrap().plan();
+        assert_eq!(plan.replay, ReplaySafety::Never);
+        assert_eq!(
+            plan.may_duplicate,
+            matches!(effect, StepEffect::Created | StepEffect::Submitted)
+        );
         assert_eq!(
             actions(&error).contains(&ReconcileAction::DedupeByClientId),
-            matches!(effect, StepEffect::Created | StepEffect::Submitted)
+            expected_dedupe,
+            "{effect:?}, {message_id:?}"
         );
     }
     let leaf = classified(PrimaryCause::Protocol {
@@ -408,6 +411,32 @@ fn partial_commit_dedupe_follows_the_record_not_the_table() {
     assert_eq!(
         actions(&error),
         [ReconcileAction::CheckTarget, ReconcileAction::ObserveOnly]
+    );
+}
+#[test]
+fn partial_commit_uncertain_create_can_locate_a_candidate() {
+    let leaf = in_flight_send();
+    let record = PartialCommitBuilder::new(PrimaryLeg::new(
+        StepEffect::Created,
+        StepTargets::unknown()
+            .correlated(TargetCorrelation::MessageId("draft@example.test".into())),
+        StepReplay::Blocking,
+        Application::Uncertain,
+    ));
+    let error = leaf
+        .into_builder()
+        .partial_commit(record)
+        .try_build()
+        .unwrap();
+    let plan = error.partial_commit().unwrap().plan();
+    assert!(plan.may_duplicate);
+    assert_eq!(plan.replay, ReplaySafety::AfterObservation);
+    assert_eq!(
+        actions(&error),
+        [
+            ReconcileAction::CheckTarget,
+            ReconcileAction::DedupeByClientId
+        ]
     );
 }
 #[test]
@@ -552,11 +581,7 @@ fn partial_commit_unreadable_blocking_leg_requires_a_check() {
         .unwrap();
     assert_eq!(
         actions(&error),
-        [
-            ReconcileAction::CheckTarget,
-            ReconcileAction::DedupeByClientId,
-            ReconcileAction::ObserveOnly
-        ]
+        [ReconcileAction::CheckTarget, ReconcileAction::ObserveOnly]
     );
     assert!(matches!(
         error.recovery(),
@@ -941,11 +966,7 @@ fn partial_commit_effectless_read_after_blocking_create_is_protected() {
         .unwrap();
     assert_eq!(
         actions(&error),
-        [
-            ReconcileAction::CheckTarget,
-            ReconcileAction::DedupeByClientId,
-            ReconcileAction::ObserveOnly
-        ]
+        [ReconcileAction::CheckTarget, ReconcileAction::ObserveOnly]
     );
 }
 

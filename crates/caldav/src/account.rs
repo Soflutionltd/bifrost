@@ -5256,7 +5256,6 @@ mod partial_commit_rsvp_tests {
             advice.guidance.actions,
             [
                 bifrost_types::ReconcileAction::CheckTarget,
-                bifrost_types::ReconcileAction::DedupeByClientId,
                 bifrost_types::ReconcileAction::ObserveOnly
             ]
         );

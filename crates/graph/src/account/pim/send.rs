@@ -606,7 +606,7 @@ mod partial_commit_tests {
         }
         let error = send_progress_error(leaf, &DraftHandle("draft".into()), true, false, true);
         assert!(
-            matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget,bifrost_types::ReconcileAction::DedupeByClientId])
+            matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget])
         );
     }
     #[test]

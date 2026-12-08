@@ -9046,7 +9046,7 @@ async fn partial_commit_unreadable_send_envelope_requires_a_check() {
         bifrost_types::AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ParseFailed)
     ));
     assert!(
-        matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget,bifrost_types::ReconcileAction::DedupeByClientId,bifrost_types::ReconcileAction::ObserveOnly])
+        matches!(error.recovery(), bifrost_types::RecoveryClass::Reconcile(a) if a.guidance.actions == [bifrost_types::ReconcileAction::CheckTarget,bifrost_types::ReconcileAction::ObserveOnly])
     );
 }
 #[tokio::test]

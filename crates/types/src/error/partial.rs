@@ -334,6 +334,7 @@ pub struct OperationPlan {
     pub barriers: Vec<(StepId, RecoveryClass)>,
     pub leg_actions: Vec<ReconcileAction>,
     pub may_duplicate: bool,
+    has_duplicate_lookup: bool,
 }
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -556,6 +557,7 @@ impl PartialCommitBuilder {
                 barriers: Vec::new(),
                 leg_actions: Vec::new(),
                 may_duplicate: false,
+                has_duplicate_lookup: false,
             },
         };
         record.derive_plan(recovery);
@@ -596,6 +598,18 @@ fn push_unique<T: PartialEq>(items: &mut Vec<T>, value: T) {
         items.push(value);
     }
 }
+impl OperationPlan {
+    fn record_duplicate_risk(&mut self, effect: Option<StepEffect>, targets: &StepTargets) {
+        self.may_duplicate |= matches!(effect, Some(StepEffect::Created | StepEffect::Submitted));
+        // A Message-ID can locate a candidate draft. Submission acceptance
+        // requires evidence of its own so the user can avoid sending twice.
+        self.has_duplicate_lookup |= matches!(
+            (effect, &targets.correlation),
+            (Some(StepEffect::Created), Some(TargetCorrelation::MessageId(id)))
+                if !id.trim().is_empty()
+        );
+    }
+}
 impl PartialCommit {
     /// Steps and legs a `Succeeded` compensation names.
     fn resolved(&self) -> Vec<StepId> {
@@ -621,6 +635,7 @@ impl PartialCommit {
         let mut legs = vec![(
             StepId(0),
             self.primary.effect,
+            &self.primary.targets,
             self.primary.replay,
             self.primary.application,
             primary_recovery,
@@ -631,6 +646,7 @@ impl PartialCommit {
                 legs.push((
                     s.id,
                     s.effect,
+                    &s.targets,
                     s.replay,
                     *application,
                     error.recovery(),
@@ -638,7 +654,7 @@ impl PartialCommit {
                 ));
             }
         }
-        for (id, effect, replay, app, r, target_local) in legs {
+        for (id, effect, targets, replay, app, r, target_local) in legs {
             if replay == StepReplay::AuxiliaryResidual {
                 if effect.is_some() && app == Application::Uncertain && !resolved.contains(&id) {
                     push_unique(&mut p.residual, id);
@@ -695,8 +711,9 @@ impl PartialCommit {
                         }
                     }
                 }
-                p.may_duplicate |= replay == StepReplay::Blocking
-                    && matches!(effect, Some(StepEffect::Created | StepEffect::Submitted));
+                if replay == StepReplay::Blocking {
+                    p.record_duplicate_risk(effect, targets);
+                }
             }
         }
         for s in &self.steps {
@@ -713,8 +730,7 @@ impl PartialCommit {
                 if !s.targets.complete {
                     push_unique(&mut p.gating, s.id);
                 }
-                p.may_duplicate |=
-                    matches!(s.effect, Some(StepEffect::Created | StepEffect::Submitted));
+                p.record_duplicate_risk(s.effect, &s.targets);
             }
         }
         for c in &self.compensations {
@@ -831,7 +847,7 @@ impl PartialCommit {
             for a in &p.leg_actions {
                 push_unique(&mut actions, *a);
             }
-            if p.may_duplicate {
+            if p.has_duplicate_lookup {
                 push_unique(&mut actions, ReconcileAction::DedupeByClientId);
             }
             if p.replay == ReplaySafety::Never {
