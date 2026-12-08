@@ -12,7 +12,7 @@ use bifrost_types::{
 use super::GraphAccount;
 use super::cursor::{GraphCursorPayload, encode_cursor};
 use super::graph_error::{CursorErrorContext, GraphErrorContext, cursor_error_to_account_error};
-use super::inventory::{coverage_of, graph_etag, inventory_entry_from_parsed, page_marker};
+use super::inventory::{coverage_of, graph_etag, inventory_entry_from_admitted, page_marker};
 use super::scope::GraphScope;
 use super::wire_item::{DeltaState, GraphItem};
 use crate::client::Resource;
@@ -107,6 +107,7 @@ pub(super) fn walk(
             let mut last_inventory_position = HashMap::new();
             let mut changes = Vec::new();
             let mut obligations = Vec::new();
+            let mut page_failure = None;
             let mut last_seen_id = None;
             let mut etag_observations = Vec::new();
             for (position, value) in page.value.into_iter().enumerate() {
@@ -114,20 +115,28 @@ pub(super) fn walk(
                 // Decide identity once for both lanes, live values and tombstones.
                 // An Outlook user expects valid siblings, but no cursor advance
                 // past an object we cannot name or route back to this mailbox.
-                let Some(id) = item.id.filter(|id| parsed.admits_item_id(id)) else {
-                    if obligations.is_empty() {
+                let identity = item.id.filter(|id| parsed.admits_item_id(id));
+                let membership = parsed.membership(item.parent_folder);
+                let (Some(id), Some(membership)) = (identity, membership) else {
+                    if page_failure.is_none() {
+                        let (label, detail) = if identity.is_none() {
+                            ("unidentifiable-value", "Graph delta page carried a value with no usable id")
+                        } else {
+                            ("invalid-parent", "Graph delta page carried a value with an invalid parent folder id")
+                        };
+                        page_failure = Some(detail);
                         obligations.push(InventoryObligation::Region {
                             key: bifrost_types::ObligationKey(
-                                format!("graph:unidentifiable-value:{}", current_url.as_str()).into_bytes(),
+                                format!("graph:{label}:{}", current_url.as_str()).into_bytes(),
                             ),
-                            failure_label: format!("{scope:?}:unidentifiable-value"),
+                            failure_label: format!("{scope:?}:{label}"),
                             error: super::graph_error::protocol_violation(
                                 ProtocolErrorKind::ContractViolation, operation,
                                 Some(ErrorScope::Cursor(scope.clone())),
                                 bifrost_types::AttemptCause::new(
                                     bifrost_types::TransmissionState::Acknowledged,
                                 ),
-                                "Graph delta page carried a value with no usable id",
+                                detail,
                             ),
                             // A page URL dies with this delta session; it is
                             // not a durable repair capability for lost objects.
@@ -154,7 +163,7 @@ pub(super) fn walk(
                         }
                         DeltaLane::Changes(_) => changes.push(Change::ScopeChange(ScopeChange {
                             id: object_id,
-                            membership: parsed.membership(item.parent_folder),
+                            membership,
                             kind: ScopeChangeKind::Removed,
                         })),
                     }
@@ -165,8 +174,9 @@ pub(super) fn walk(
                 }
                 match &lane {
                     DeltaLane::Inventory { .. } => {
-                        let mut entry = inventory_entry_from_parsed(&parsed, &value)
-                            .expect("delta identity already admitted");
+                        let mut entry = inventory_entry_from_admitted(
+                            &parsed, &value, item, object_id.clone(), membership,
+                        );
                         if let Some(owner) = &owner {
                             entry.memberships.push(bifrost_types::MembershipScope::Owner(owner.clone()));
                         }
@@ -180,7 +190,7 @@ pub(super) fn walk(
                             id: object_id.clone(), kind: ObjectChangeKind::Updated,
                         }));
                         changes.push(Change::ScopeChange(ScopeChange {
-                            id: object_id, membership: parsed.membership(item.parent_folder),
+                            id: object_id, membership,
                             kind: ScopeChangeKind::Added,
                         }));
                     }
@@ -209,13 +219,10 @@ pub(super) fn walk(
                 }
                 _ => coverage_of(&scope, &obligations),
             };
-            let failure = if !obligations.is_empty() {
-                Some("Graph delta page carried a value with no usable id")
-            } else if next_link.is_none() && delta_link.is_none() {
-                Some("Graph delta page carried neither @odata.nextLink nor @odata.deltaLink")
-            } else {
-                None
-            };
+            let failure = page_failure.or_else(|| {
+                (next_link.is_none() && delta_link.is_none())
+                    .then_some("Graph delta page carried neither @odata.nextLink nor @odata.deltaLink")
+            });
             if next_link.is_none() && delta_link.is_none() {
                 yield DeltaEvent::Page(DeltaPage {
                     entries, removed, changes, boundary: PageBoundary::Page,

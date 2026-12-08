@@ -23,6 +23,18 @@ fn hydration_treats_an_invalid_conversation_id_as_no_thread() {
     }
 }
 
+#[test]
+fn typed_hydration_omits_unrouteable_parent_membership() {
+    for parent in ["other@example.com\u{1f}inbox", "public\u{1e}inbox"] {
+        let value = json!({"id": "message", "parentFolderId": parent, "subject": "Readable"});
+        for owner in [None, Some("shared@example.com")] {
+            let message = message_from_value(&value, HydrationProjection::Headers, owner).unwrap();
+            assert!(message.memberships.is_empty(), "{parent:?}, {owner:?}");
+            assert_eq!(message.subject.as_deref(), Some("Readable"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn by_id_hydration_rejects_an_unrelated_body_and_validator() {
     let client = GraphClient::new("token");

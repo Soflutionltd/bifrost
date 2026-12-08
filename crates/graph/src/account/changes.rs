@@ -740,7 +740,7 @@ mod tests {
     /// checkpoint-less batch, and the stream terminates as a contract
     /// violation.
     #[tokio::test]
-    async fn an_unusable_delta_id_terminates_without_crossing_the_page() {
+    async fn an_unusable_delta_identity_terminates_without_crossing_the_page() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
@@ -748,7 +748,9 @@ mod tests {
                 "value": [
                     { "id": "m1", "changeKey": "ck1" },
                     { "id": "shared@example.com\u{1f}m2", "changeKey": "ck2" },
-                    { "id": "folder\u{1e}m3", "@removed": {} }
+                    { "id": "folder\u{1e}m3", "@removed": {} },
+                    { "id": "m4", "parentFolderId": "shared@example.com\u{1f}inbox", "changeKey": "ck4" },
+                    { "id": "m5", "parentFolderId": "folder\u{1e}inbox", "@removed": {} }
                 ],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=next"
             }),
@@ -777,6 +779,7 @@ mod tests {
                 .get("shared@example.com\u{1f}m2")
                 .is_none()
         );
+        assert!(account.etag_index.lock().get("m4").is_none());
         assert!(
             batch.checkpoint.is_none(),
             "the malformed page's checkpoint must not be emitted"

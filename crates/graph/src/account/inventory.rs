@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bifrost_types::{
     AccountOperation, AccountStream, Batch, ChangeCursor, Checkpoint, CursorScope, ErrorScope,
-    Fingerprint, InventoryEntry, ObjectId, PageBoundary, ServerVersion, SyncEvent,
+    Fingerprint, InventoryEntry, MembershipScope, ObjectId, PageBoundary, ServerVersion, SyncEvent,
 };
 use serde_json::Value;
 
@@ -15,7 +15,7 @@ use super::cursor::{GraphCursorPayload, GraphPageMarker};
 use super::cursor::{encode_cursor, kind_for_scope};
 use super::graph_error::{CursorErrorContext, GraphErrorContext, cursor_error_to_account_error};
 #[cfg(test)]
-use bifrost_types::{FolderId, MembershipScope, ObjectType};
+use bifrost_types::{FolderId, ObjectType};
 
 pub(super) const MESSAGE_SYNC_SELECT: &str = "\
 id,parentFolderId,isRead,flag,categories,changeKey,conversationId,\
@@ -329,16 +329,25 @@ pub(crate) fn inventory_entry_from_value(
     value: &Value,
 ) -> Option<InventoryEntry> {
     let parsed = super::scope::GraphScope::parse(scope).ok()?;
-    inventory_entry_from_parsed(&parsed, value)
+    let item = super::wire_item::GraphItem::decode(value);
+    let id = item.id.filter(|id| parsed.admits_item_id(id))?;
+    let membership = parsed.membership(item.parent_folder)?;
+    Some(inventory_entry_from_admitted(
+        &parsed,
+        value,
+        item,
+        parsed.mint_object_id(id),
+        membership,
+    ))
 }
 
-pub(super) fn inventory_entry_from_parsed(
+pub(super) fn inventory_entry_from_admitted(
     scope: &super::scope::GraphScope,
     value: &Value,
-) -> Option<InventoryEntry> {
-    let item = super::wire_item::GraphItem::decode(value);
-    let id = item.id.filter(|id| scope.admits_item_id(id))?;
-    let membership = scope.membership(item.parent_folder);
+    item: super::wire_item::GraphItem<'_>,
+    id: ObjectId,
+    membership: MembershipScope,
+) -> InventoryEntry {
     let etag = graph_etag(value);
     let (protocol, object_type) = match scope {
         super::scope::GraphScope::Mail { .. } => (
@@ -377,8 +386,8 @@ pub(super) fn inventory_entry_from_parsed(
     let in_reply_to = internet_header(value, "In-Reply-To");
     let thread_id = item.conversation.and_then(|thread| scope.thread_id(thread));
 
-    Some(InventoryEntry {
-        id: scope.mint_object_id(id),
+    InventoryEntry {
+        id,
         memberships: vec![membership],
         blob_id: None,
         fingerprint,
@@ -386,7 +395,7 @@ pub(super) fn inventory_entry_from_parsed(
         message_id,
         references,
         in_reply_to,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -394,6 +403,7 @@ pub(crate) fn membership_from_value(scope: &CursorScope, value: &Value) -> Membe
     super::scope::GraphScope::parse(scope)
         .expect("supported scope")
         .membership(super::wire_item::GraphItem::decode(value).parent_folder)
+        .expect("valid parent")
 }
 
 #[cfg(test)]
@@ -1947,7 +1957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unusable_inventory_id_reports_a_scoped_contract_violation() {
+    async fn an_unusable_inventory_identity_reports_a_scoped_contract_violation() {
         for value in [
             json!({"changeKey": "ck"}),
             json!({"@removed": {}}),
@@ -1955,6 +1965,8 @@ mod tests {
             json!({"id": "", "@removed": {}}),
             json!({"id": "shared@example.com\u{1f}m1", "changeKey": "ck"}),
             json!({"id": "folder\u{1e}m1", "@removed": {}}),
+            json!({"id": "m1", "parentFolderId": "shared@example.com\u{1f}inbox"}),
+            json!({"id": "m1", "parentFolderId": "folder\u{1e}inbox", "@removed": {}}),
         ] {
             let client = GraphClient::new("token");
             client.script_rest([ScriptedRestResponse::json(
@@ -1985,7 +1997,7 @@ mod tests {
                     bifrost_types::InventoryObligation::Region { error, .. } => Some(error),
                     _ => None,
                 })
-                .expect("an unusable id creates a region obligation");
+                .expect("an unrouteable observation creates a region obligation");
             assert_eq!(
                 error.kind(),
                 &bifrost_types::AccountErrorKind::Protocol(

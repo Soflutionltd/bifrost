@@ -163,7 +163,8 @@ nothing. `delete_thread` scopes the whole operation, Trash lookup included.
 `message_from_value` qualifies `Message.id`, `Message.thread_id` and the
 membership folder ids with the requested id's owner through
 `foreign::qualify_with_owner`; Graph returns `parentFolderId` bare even from
-`/users/{owner}`.
+`/users/{owner}`. Typed hydration returns the readable message without a
+folder membership if the native parent is unusable.
 
 Revocation isolation: `graph_shared_scope_error` turns
 `Authorization(PermissionDenied)` on a foreign scope into
@@ -347,13 +348,13 @@ emits nothing from its page. Every failure ends with `Terminated` alone,
 including refusals before the first fetch. A successful walk emits a final
 checkpoint batch and `Done` with that checkpoint.
 
-### An id-less delta value is a checkpoint barrier
+### An unrouteable delta value is a checkpoint barrier
 
-A value or tombstone with no usable `id` (missing, null, non-string, empty)
-cannot become an entry or removal. It becomes a `Region` obligation with a
-scoped `Protocol(ContractViolation)`, not an `Object` one, because an absent
-id may mean one bad value, a schema mismatch, a truncated page or an
-uncorrelatable response. Its `RegionRecovery` is `CheckpointBarrier`, not
+A value or tombstone with no usable `id` cannot become an entry or removal.
+For REST mail, the mailbox and public-folder separators invalidate native
+message and parent folder IDs. Sparse rows with an absent or empty parent
+still use the requested folder. An unrouteable value creates a `Region`
+obligation with a scoped `Protocol(ContractViolation)`. Its `RegionRecovery` is `CheckpointBarrier`, not
 `DurableReplay`: the only token at page granularity is the page URL, which
 dies when the walk takes its delta link, so recording it as a repair
 capability would be debt nothing could discharge. Graph publishes no durable
@@ -362,8 +363,8 @@ page.
 
 Inventory emits the page's valid siblings and removals with the barrier
 obligation and a withheld candidate checkpoint, then terminates. One
-obligation names the page however many values lack ids, so a waiver cannot
-accept future id-less values. The engine side is
+obligation names the page regardless of how many values fail validation.
+A waiver applies to that page. The engine side is
 [sync/coverage.md](../sync/coverage.md). The changes lane has no obligation
 vocabulary: it delivers the page's siblings on a checkpoint-less batch and
 terminates with `Protocol(ContractViolation)`, as for a page with neither

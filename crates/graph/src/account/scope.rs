@@ -261,7 +261,7 @@ impl GraphScope {
             .then(|| ThreadId(foreign::qualify_with_owner(self.owner(), id)))
     }
 
-    pub(crate) fn membership(&self, native: Option<&str>) -> MembershipScope {
+    pub(super) fn membership(&self, native: Option<&str>) -> Option<MembershipScope> {
         // Graph returns native parent ids. Discovery uses owner-qualified
         // shared folder ids; emit that same identity so membership coverage
         // cannot conflate a shared inbox with the primary inbox.
@@ -271,15 +271,20 @@ impl GraphScope {
         // default book by its real id, which never matches the synthetic
         // `contacts` id discovery emits for it.
         if let Self::Contacts { folder } | Self::PublicFolder { folder, .. } = self {
-            return MembershipScope::Folder(folder.clone());
+            return Some(MembershipScope::Folder(folder.clone()));
         }
         let native = native
             .filter(|id| !id.is_empty())
             .unwrap_or(self.native_id());
-        MembershipScope::Folder(match self.owner() {
+        // Outlook users expect a malformed parent to block checkpoint advance
+        // rather than file a message under another mailbox or public folder.
+        if matches!(self, Self::Mail { .. }) && !foreign::valid_rest_mail_native(native) {
+            return None;
+        }
+        Some(MembershipScope::Folder(match self.owner() {
             Some(owner) => foreign::encode_foreign(owner, native),
             None => FolderId(native.to_string()),
-        })
+        }))
     }
 }
 
@@ -328,10 +333,16 @@ mod tests {
             scope.thread_id("thread").expect("valid thread").0,
             "SHARED@example.com\u{1f}thread"
         );
-        assert_eq!(scope.membership(None), MembershipScope::Folder(folder));
+        assert_eq!(
+            scope.membership(None),
+            Some(MembershipScope::Folder(folder))
+        );
         assert_eq!(
             scope.membership(Some("parent")),
-            MembershipScope::Folder(foreign::encode_foreign("SHARED@example.com", "parent"))
+            Some(MembershipScope::Folder(foreign::encode_foreign(
+                "SHARED@example.com",
+                "parent"
+            )))
         );
     }
 
@@ -412,7 +423,7 @@ mod tests {
         assert_eq!(scope.ews_folder_id(), None);
         assert_eq!(
             scope.membership(Some("AAMkRealDefaultId")),
-            MembershipScope::Folder(folder)
+            Some(MembershipScope::Folder(folder))
         );
         let nested = GraphScope::parse(&typed(FolderId("nested".into()), ObjectType::Contact))
             .expect("primary");

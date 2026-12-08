@@ -291,15 +291,12 @@ pub(super) fn message_from_value(
             .and_then(Value::as_str)
             .map(str::to_string),
         date: graph_message_date(value),
-        // `parentFolderId` arrives bare from Graph even when the request
-        // went to `/users/{owner}`, so it must be re-qualified here.
-        // `containers_list` emits a shared mailbox's folders as
-        // `encode_foreign(mailbox, folderId)`; a bare id could neither join
-        // that list nor be told apart from a primary folder carrying the
-        // same bytes.
+        // Outlook users can still read the message when its parent cannot
+        // establish membership in the requested mailbox.
         memberships: value
             .get("parentFolderId")
             .and_then(Value::as_str)
+            .filter(|id| crate::account::foreign::valid_rest_mail_native(id))
             .map(|id| {
                 vec![MembershipScope::Folder(FolderId(
                     crate::account::foreign::qualify_with_owner(owner, id),
