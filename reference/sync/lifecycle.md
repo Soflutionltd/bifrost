@@ -666,24 +666,32 @@ and flag (never moving the generation back), so a waiter never reads an older
 copy of the checkpoints. What `pause` promises is a subset of the rows the
 store still holds: never a row that is gone, possibly not every row that
 survives. A consumer handed progress that no longer exists trusts mail it never
-got; one handed less resynchronises more. So only acknowledgement writes ADD
-to the snapshot, and the writer paths that delete or replace rows outside the
-acknowledgement path REMOVE the lanes they touch, before their store await,
-since a pause can find the account quiescent while that write is in flight: a
-lineage begin (the scope's backfill lanes, and its change lane when it deletes
-the change cursor, `SyncControl::forget_scope_durable`); a scope reset (the
-change lane, plus the backfill lanes on a deletion or when it carries a loss);
-an account clear (everything, `forget_all_durable`); the orchestrator's
-discard (backfill lanes, after its stamp check so a stale one leaves the
-replacement alone); a backfill read that settles an owed purge; and a
-consumer's own `persist_backfill`, which replaces a partition and may compact
-its siblings and was never broadcast, so its lanes are dropped rather than
-announced (`forget_lanes_durable`). A removal whose write then fails leaves a
-surviving row omitted until the lane's next committed acknowledgement. Not yet
-instrumented, so the snapshot can still name a row they removed: the
-acknowledgement path's own discard and purge settles, sibling compaction by an
-acknowledged write, establishment, reattach provisional writes and rollbacks,
-and the deletes made when the ledger cannot load. `DurableCheckpointSet::new`
+got; one handed less resynchronises more. So only committed acknowledgement
+writes ADD to the snapshot (and the inventory completion marker and saved
+receipt adoption, which commit the same way), and every row mutation REMOVES
+the lanes it may delete or replace, before its store await, since a pause can
+find the account quiescent while that write is in flight. The removal lives in
+the writer's store door, `FencedStore`, through which every row mutation the
+writer makes passes, so no path has to remember it: a checkpoint write drops
+its own lane and, for a backfill row, every snapshot row of the scope the store
+compacts in the same write (`backfill_checkpoint_compacts`, the predicate the
+store applies; `SyncControl::forget_overwritten`); a lane retirement or scope
+invalidation drops the lanes it names; a lineage begin drops the scope's
+backfill lanes, and its change lane when it deletes the change cursor
+(`forget_scope_durable`); an account clear drops everything
+(`forget_all_durable`). That covers acknowledgements, purge settles on every
+lane, discards, resets, establishment, reattach provisional inserts and
+rollbacks, consumer `persist_backfill`, and the deletes made when the ledger
+cannot load. A committed acknowledgement announces its own row again after the
+write. A path that retires publications in memory before its first store call
+(a scope reset, the account clear, a lineage begin, a backfill discard on
+either the orchestrator's or the acknowledgement path) can release a pause
+waiter before any await, so it also drops its lanes ahead of that retirement
+(`forget_lanes_durable`); so do the paths that condemn rows to a later purge
+(a carried backfill loss, an imported foreign change debt, a lane retirement's
+registration). A removal whose write then fails, or whose retirement matched
+nothing, leaves a surviving row omitted until the lane's next committed
+acknowledgement: the safe direction. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not
 representable; equality is order-insensitive and symmetric, which a one-way
 containment check over a duplicate-bearing vector is not. `SyncControl` tracks active stream

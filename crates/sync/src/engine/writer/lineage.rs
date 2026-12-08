@@ -131,15 +131,18 @@ impl Writer {
             .map_or((None, None), |authority| {
                 (Some(authority.generations), authority.change_row)
             });
+        // Before opening the begin, which retires the scope's publications in
+        // memory and so can release a pause waiter before any store await (see
+        // `SyncControl::forget_scope_durable`). A begin refused as superseded
+        // then leaves the lanes omitted: an under-report, the safe direction.
+        self.control
+            .forget_scope_durable(&scope, delete_change_cursor);
         let Some((debt, minted)) = self.coverage.open_lineage_begin(&scope, expected_fence) else {
             let _ = done.send(Err(Error::Superseded.into()));
             return;
         };
         self.lineages.remove(&scope);
         self.backfill_permits.revoke_scope(&scope);
-        // Before the store await: see `SyncControl::forget_scope_durable`.
-        self.control
-            .forget_scope_durable(&scope, delete_change_cursor);
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");

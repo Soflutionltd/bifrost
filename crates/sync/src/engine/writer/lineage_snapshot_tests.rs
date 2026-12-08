@@ -177,6 +177,100 @@ async fn a_lineage_begin_drops_the_lanes_it_deletes_from_the_snapshot() {
     assert_eq!(lanes(&h.control), vec![foreign]);
 }
 
+/// The writer's store door drops from the snapshot exactly the lanes each row
+/// mutation deletes or replaces, whichever writer path makes it: a change
+/// write its change lane (establishment, reattach inserts), a time-window row
+/// the time rows it compacts but not a positional sibling, a completion marker
+/// every row of its scope, and a lane retirement (purge settles, discards,
+/// rollbacks) the lane it names. Another scope is never touched.
+///
+/// Ablation: removing the `forget_durable` call in
+/// `FencedStore::apply_transition` leaves the compacted time row, the change
+/// lane and the opaque row in the snapshot; removing the one in `retire_lane`
+/// leaves the other scope's row.
+#[tokio::test]
+async fn the_store_door_drops_every_row_a_mutation_removes_from_the_snapshot() {
+    use crate::backfill::marker::BackfillKey;
+    let account = bifrost_types::AccountId("store-door-snapshot".into());
+    let inbox = folder("inbox");
+    let other = folder("other");
+    let backend: Arc<crate::cursor::DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    let fence = backend.claim_attachment(&account).await.unwrap();
+    let fenced = super::FencedStore::new(Arc::clone(&backend), fence);
+    let coverage = Arc::new(PendingCoverage::new());
+    let (boundary, _view) = crate::cancel::Boundary::new();
+    let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _b) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new_with_publications(
+        account.clone(),
+        boundary,
+        priority,
+        bandwidth,
+        Arc::clone(&coverage),
+    );
+    fenced.bind_snapshot(control.clone());
+    let time = |from, to| {
+        BackfillKey::Time {
+            from: Some(from),
+            to: Some(to),
+        }
+        .encode()
+        .0
+    };
+    let change = Checkpoint::Change(crate::test_common::cursor_for(&inbox, b"G1"));
+    let opaque = backfill_row(inbox.clone(), b"opaque");
+    let old_window = backfill_row(inbox.clone(), &time(1, 2));
+    let foreign = backfill_row(other.clone(), b"p");
+    for checkpoint in [change.clone(), opaque.clone(), old_window, foreign.clone()] {
+        control.announce_durable(checkpoint);
+    }
+    let write = |checkpoint| crate::cursor::CheckpointTransition {
+        row_tag: None,
+        checkpoint,
+        expected_generation: None,
+        ledger: crate::cursor::DebtLedger::new(),
+    };
+
+    fenced
+        .apply_transition(&account, write(backfill_row(inbox.clone(), &time(3, 4))))
+        .await
+        .unwrap();
+    assert_eq!(
+        lanes(&control),
+        sorted(vec![change.clone(), opaque.clone(), foreign.clone()]),
+        "a time row compacts the older time row and nothing else"
+    );
+
+    fenced
+        .apply_transition(
+            &account,
+            write(Checkpoint::Change(crate::test_common::cursor_for(
+                &inbox, b"G2",
+            ))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lanes(&control), sorted(vec![opaque, foreign.clone()]));
+
+    fenced
+        .apply_transition(
+            &account,
+            write(backfill_row(
+                inbox.clone(),
+                &BackfillKey::Complete.encode().0,
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lanes(&control), vec![foreign]);
+
+    fenced
+        .retire_current(&account, &other, crate::cursor::PurgeLane::Backfill)
+        .await
+        .unwrap();
+    assert!(lanes(&control).is_empty());
+}
+
 /// A begin that keeps the change row never adopts a row a change-lane mark
 /// condemns: it settles the mark (deleting the row) and answers `Superseded`,
 /// so the establishment rereads an absent lane rather than carrying the

@@ -197,6 +197,7 @@ async fn run_ack_writer(
             .set(Arc::clone(control.lane_retirements()))
             .is_ok()
     );
+    store.bind_snapshot(control.clone());
     let mut writer = Writer {
         account_id,
         store,

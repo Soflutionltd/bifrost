@@ -36,6 +36,23 @@ pub(crate) struct FencedStore {
     row_sequence: AtomicU64,
     ledger_writes: Mutex<LedgerWrites>,
     pub(super) retirements: std::sync::OnceLock<Arc<crate::cursor::retirements::LaneRetirements>>,
+    /// The control whose pause snapshot this writer's row mutations keep
+    /// honest, bound when the writer starts (see [`Self::forget_durable`]).
+    /// Erased rather than a `SyncControl` field: the control already points
+    /// back at this store, and the concrete cycle overflowed the compiler's
+    /// `Send` evaluation of the futures that hold both.
+    snapshot: std::sync::OnceLock<SnapshotForget>,
+}
+
+type SnapshotForget = Box<dyn for<'a> Fn(Overwrites<'a>) + Send + Sync>;
+
+/// The rows one store mutation may delete or replace, as the pause snapshot
+/// must forget them.
+enum Overwrites<'a> {
+    Checkpoint(&'a bifrost_types::Checkpoint),
+    Lanes(&'a [CursorScope], &'a [PurgeLane]),
+    Lineage(&'a CursorScope, bool),
+    Account,
 }
 
 type PurgeMarks = HashSet<(CursorScope, PurgeLane)>;
@@ -198,8 +215,68 @@ impl FencedStore {
             displaced: AtomicBool::new(false),
             row_sequence: AtomicU64::new(0),
             retirements: Default::default(),
+            snapshot: Default::default(),
             ledger_writes: Mutex::default(),
         }
+    }
+
+    /// Drop from the pause snapshot every lane `overwrites` may delete or
+    /// replace, BEFORE the store call that does it.
+    ///
+    /// `pause` promises a subset of the rows the store still holds: never a
+    /// row that is gone, possibly not every row that survives. An enterprise
+    /// user's client handed progress that no longer exists trusts mail it
+    /// never got; one handed less resynchronises more. Every row mutation the
+    /// writer makes passes this type, so forgetting here covers every writer
+    /// path (acknowledgements, purge settles, discards, resets, establishment,
+    /// provisional inserts and rollbacks, the deletes made when the ledger
+    /// cannot load) instead of each path remembering to. Before the await,
+    /// because a pause can find the account quiescent while the write is in
+    /// flight. A write that then fails leaves a surviving row omitted until
+    /// the lane's next committed acknowledgement, the safe direction.
+    ///
+    /// Paths that retire publications in memory before their first store
+    /// call (resets, the account clear, a discard) forget earlier still, since
+    /// that retirement alone can release a pause waiter. A store used before
+    /// any writer bound a control (attach's unreadable-ledger clear) has no
+    /// snapshot to keep: its control is created afterwards, empty.
+    fn forget_durable(&self, overwrites: Overwrites<'_>) {
+        if let Some(forget) = self.snapshot.get() {
+            forget(overwrites);
+        }
+    }
+
+    /// Bind the control whose pause snapshot this store's row mutations keep
+    /// honest. Once, when the writer starts.
+    pub(crate) fn bind_snapshot(&self, control: crate::control::SyncControl) {
+        let forget: SnapshotForget =
+            Box::new(move |overwrites| Self::forget_in(&control, overwrites));
+        assert!(self.snapshot.set(forget).is_ok(), "snapshot bound once");
+    }
+
+    fn forget_in(control: &crate::control::SyncControl, overwrites: Overwrites<'_>) {
+        match overwrites {
+            Overwrites::Checkpoint(checkpoint) => control.forget_overwritten(checkpoint),
+            Overwrites::Lanes(scopes, lanes) => {
+                let change = lanes.contains(&PurgeLane::Change);
+                let backfill = lanes.contains(&PurgeLane::Backfill);
+                for scope in scopes {
+                    control.forget_lanes_durable(scope, change, backfill);
+                }
+            }
+            Overwrites::Lineage(scope, change) => control.forget_scope_durable(scope, change),
+            Overwrites::Account => control.forget_all_durable(),
+        }
+    }
+
+    /// Forget the backfill lanes of `scope` ahead of a delete that a
+    /// preceding in-memory publication retirement could otherwise let a pause
+    /// waiter overtake (see [`Self::forget_durable`]).
+    pub(super) fn forget_backfill_durable(&self, scope: &CursorScope) {
+        self.forget_durable(Overwrites::Lanes(
+            std::slice::from_ref(scope),
+            &[PurgeLane::Backfill],
+        ));
     }
 
     /// Claim `account` in `store` and hold the fence it returns.
@@ -485,6 +562,7 @@ impl FencedStore {
             bifrost_types::Checkpoint::Change(cursor) => LedgerEffect::Change(cursor.scope.clone()),
             _ => LedgerEffect::Marks,
         };
+        self.forget_durable(Overwrites::Checkpoint(&transition.checkpoint));
         let result =
             store_call(|| self.store.apply_transition(account, self.fence, transition)).await;
         self.observe_ledger(result, submitted, effect)
@@ -497,6 +575,7 @@ impl FencedStore {
     ) -> Result<(), Error> {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
+        self.forget_durable(Overwrites::Account);
         let result = store_call(|| {
             self.store
                 .clear_account_checkpoints(account, self.fence, ledger)
@@ -523,6 +602,7 @@ impl FencedStore {
         scopes: &[CursorScope],
         lanes: &[PurgeLane],
     ) -> Result<(), Error> {
+        self.forget_durable(Overwrites::Lanes(scopes, lanes));
         self.observe(
             store_call(|| {
                 self.store
@@ -539,6 +619,9 @@ impl FencedStore {
         lane: crate::PurgeLane,
         expect: crate::RetireExpect,
     ) -> Result<bool, Error> {
+        // Whatever `expect`: a mismatch deletes nothing and leaves an
+        // under-report, the safe direction.
+        self.forget_durable(Overwrites::Lanes(std::slice::from_ref(scope), &[lane]));
         self.observe(
             store_call(|| {
                 self.store
@@ -568,6 +651,10 @@ impl FencedStore {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
         let effect = LedgerEffect::Lineage(begin.scope.clone(), begin.lineage.id);
+        self.forget_durable(Overwrites::Lineage(
+            &begin.scope,
+            begin.delete_change_cursor,
+        ));
         let result = store_call(|| {
             self.store
                 .begin_scope_lineage(account, self.fence, begin, ledger)

@@ -630,7 +630,7 @@ impl SyncControl {
     /// next committed acknowledgement: an under-report makes a consumer
     /// resynchronise more, never trust progress that is gone.
     pub(crate) fn forget_scope_durable(&self, scope: &CursorScope, change_lane: bool) {
-        self.forget_durable(|stream| match stream {
+        self.forget_durable(|stream, _| match stream {
             DurableStream::Change(lane) => change_lane && lane == scope,
             DurableStream::Backfill(lane, _) => lane == scope,
             DurableStream::Unkeyed => false,
@@ -646,7 +646,7 @@ impl SyncControl {
     /// reason `forget_scope_durable` gives: an under-report costs a consumer a
     /// resynchronisation, an over-report hands it progress that is gone.
     pub(crate) fn forget_lanes_durable(&self, scope: &CursorScope, change: bool, backfill: bool) {
-        self.forget_durable(|stream| match stream {
+        self.forget_durable(|stream, _| match stream {
             DurableStream::Change(lane) => change && lane == scope,
             DurableStream::Backfill(lane, _) => backfill && lane == scope,
             DurableStream::Unkeyed => false,
@@ -656,17 +656,40 @@ impl SyncControl {
     /// Drop every lane: an account schema clear deletes, or may have deleted,
     /// every row the snapshot names.
     pub(crate) fn forget_all_durable(&self) {
-        self.forget_durable(|_| true);
+        self.forget_durable(|_, _| true);
     }
 
-    fn forget_durable(&self, forget: impl Fn(&DurableStream) -> bool) {
+    /// Drop every lane a write of `written` replaces or compacts away: the
+    /// change lane of its scope, or the backfill row of its partition together
+    /// with every snapshot row of the scope the store compacts in the same
+    /// write (`backfill_checkpoint_compacts`, the predicate the store itself
+    /// must apply). Called by the writer's store door before every checkpoint
+    /// write, acknowledgement or not; a committed acknowledgement announces
+    /// its own row again afterwards.
+    pub(crate) fn forget_overwritten(&self, written: &Checkpoint) {
+        self.forget_durable(|stream, held| match (written, stream, held) {
+            (Checkpoint::Change(cursor), DurableStream::Change(scope), _) => &cursor.scope == scope,
+            (
+                Checkpoint::Backfill(candidate),
+                DurableStream::Backfill(scope, partition),
+                Checkpoint::Backfill(stored),
+            ) => {
+                &candidate.scope == scope
+                    && (&candidate.partition == partition
+                        || crate::cursor::store::backfill_checkpoint_compacts(candidate, stored))
+            }
+            _ => false,
+        });
+    }
+
+    fn forget_durable(&self, forget: impl Fn(&DurableStream, &Checkpoint) -> bool) {
         let mut durable = self
             .inner
             .durable
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = durable.len();
-        durable.retain(|stream, _| !forget(stream));
+        durable.retain(|stream, held| !forget(stream, held));
         if durable.len() == before {
             return;
         }

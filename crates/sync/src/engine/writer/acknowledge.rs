@@ -507,7 +507,11 @@ impl Writer {
             );
             return;
         }
-        if retirements.validate(scope, &admission).is_ok() {
+        // The admission guard is held through the announcement, as the
+        // ordinary acknowledgement holds it: dropped first, an ingress
+        // retirement could forget and delete the marker in between, and the
+        // announcement would put the deleted row back.
+        if let Ok(_admitted) = retirements.validate(scope, &admission) {
             self.completed_backfills.insert(scope.clone(), generation);
             self.control.announce_durable(checkpoint);
         }

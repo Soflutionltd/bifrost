@@ -20,10 +20,6 @@ impl Writer {
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let ledger = self.ledger.as_mut().expect("ledger loaded before dispatch");
-        // The settle below deletes the lane: out of the pause snapshot first.
-        if ledger.purge_owed(scope, PurgeLane::Backfill) {
-            self.control.forget_lanes_durable(scope, false, true);
-        }
         settle_purge(
             &account_id,
             &store,
@@ -205,9 +201,9 @@ impl Writer {
         if result.is_ok()
             && let Ok(_admitted) = retirements.validate(&scope, &admission)
         {
-            // The successful write can replace or compact snapshot entries.
-            // A rejected generation did not remove any of those rows.
-            self.control.forget_lanes_durable(&scope, false, true);
+            // The write replaced or compacted snapshot rows; the store door
+            // dropped them before its await, and this write, carrying no
+            // publication, is never announced.
             if let Some(scope) = complete_scope {
                 self.completed_backfills.insert(scope, permit.generation);
             }
@@ -230,9 +226,8 @@ impl Writer {
             return;
         }
         let scope = request.scope;
-        // After the stamp check, so a stale request leaves the replacement's
-        // snapshot alone; before the delete's await.
-        self.control.forget_lanes_durable(&scope, false, true);
+        // A stale request was answered above and leaves the replacement's
+        // snapshot alone; `discard_backfill` drops the lanes before it fences.
         let account_id = self.account_id.clone();
         let store = Arc::clone(&self.store);
         let coverage = Arc::clone(&self.coverage);
@@ -840,6 +835,12 @@ pub(super) async fn discard_backfill(
     // that protects a newer attempt deletes nothing and revokes nothing.
     if expect == crate::RetireExpect::Current && !rows_belong_to_a_newer_attempt {
         permits.revoke_scope(scope);
+    }
+    // Out of the pause snapshot before the invalidation below, which can
+    // release a pause waiter ahead of the delete's await. The branch that
+    // protects a newer attempt deletes nothing, so it keeps the snapshot.
+    if !rows_belong_to_a_newer_attempt {
+        store.forget_backfill_durable(scope);
     }
     let mut debt = coverage.invalidate_scope_backfill(scope, through);
     let now = jiff::Timestamp::now().as_second();
