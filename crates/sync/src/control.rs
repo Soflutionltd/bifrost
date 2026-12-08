@@ -516,18 +516,30 @@ impl SyncControl {
     /// authority, as every writer announcement does: `lane_generation` names
     /// the lane incarnation the checkpoint was written under, `None` is
     /// refused (a position with no lane generation is never written or
-    /// announced by any writer), and the announcement happens only while the
-    /// lane is admitted by the retirement registry and the store reports that
-    /// generation for it, the admission held through the announcement.
-    /// A retired lane, one being retired, a store that cannot answer, or an
-    /// attachment that has ended refuses. What the gate does not close, and
-    /// the value form cannot: a checkpoint of the current generation older
-    /// than a newer one committed since still announces over it, and the
-    /// value release can match a different outstanding broadcast whose
-    /// checkpoint is equal. An attached consumer that holds the token should
-    /// acknowledge through `SyncEngine::ack` instead. A standalone control
-    /// (never bound to a store) has no lanes to retire and announces
-    /// unchecked, `lane_generation` ignored.
+    /// announced by any writer).
+    ///
+    /// The bound form runs as one turn of the account's writer, so no writer
+    /// row mutation (nor the in-memory forget some of them make ahead of their
+    /// first await) interleaves between its read and its announcement; read
+    /// on the caller's task, a replacement, compaction or delete landing in
+    /// between was forgotten from the snapshot and then put back. In that
+    /// turn it announces only when the lane is admitted by the retirement
+    /// registry (held through the announcement), the writer's ledger owes the
+    /// lane no purge or retirement, a change row is not provisional, and the
+    /// store answers that generation AND exactly this checkpoint as the lane's
+    /// row: for a backfill lane the row the store selects, so a surviving
+    /// sibling partition the store does not select is refused, an
+    /// under-report. A backfill row is refused, too, while any discard request
+    /// for its scope stands, current or stale. A retired lane, one being
+    /// retired, a store that cannot answer, a writer that cannot load its
+    /// ledger, or an attachment that has ended refuses. What the value form
+    /// still cannot close: the value release can match a different
+    /// outstanding broadcast whose checkpoint is equal. An attached consumer
+    /// that holds the token should acknowledge through `SyncEngine::ack`
+    /// instead. Like `SyncEngine::ack`, it waits on the writer, so it must not
+    /// be called from inside a `CheckpointStore` method of the same
+    /// attachment. A standalone control (never bound to a store) has no lanes
+    /// to retire and announces unchecked, `lane_generation` ignored.
     pub async fn record_checkpoint(
         &self,
         checkpoint: Checkpoint,
@@ -537,37 +549,49 @@ impl SyncControl {
             self.announce_and_release(checkpoint);
             return true;
         };
-        let (Some(store), Some(expected)) = (bound.upgrade(), lane_generation) else {
+        let (Some(_store), Some(expected)) = (bound.upgrade(), lane_generation) else {
             return false;
         };
-        let (scope, lane) = match &checkpoint {
-            Checkpoint::Change(cursor) => (cursor.scope.clone(), crate::PurgeLane::Change),
-            Checkpoint::Backfill(row) => (row.scope.clone(), crate::PurgeLane::Backfill),
-            _ => return false,
-        };
-        let retirements = self.lane_retirements();
-        let Ok(admission) = retirements.admit(&scope, &[lane]) else {
+        let Some(writer) = self
+            .inner
+            .exposure_writer
+            .get()
+            .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+        else {
             return false;
         };
-        let current = match lane {
-            crate::PurgeLane::Change => store
-                .read_change_metadata(&self.inner.account, &scope)
-                .await
-                .map(|read| read.generation),
-            crate::PurgeLane::Backfill => store
-                .read_backfill_lane(&self.inner.account, &scope)
-                .await
-                .map(|read| read.generation),
-        };
-        if current.ok() != Some(expected) {
-            return false;
-        }
+        let (done, reply) = tokio::sync::oneshot::channel();
+        let sent = writer
+            .send(crate::engine::writer::WriterRequest::RecordCheckpoint {
+                checkpoint,
+                lane_generation: expected,
+                done,
+            })
+            .await;
+        drop(writer);
+        sent.is_ok() && reply.await.unwrap_or(false)
+    }
+
+    /// The bound value form's announcement and release, inside the writer
+    /// turn that checked the row (see [`Self::record_checkpoint`]). Answers
+    /// whether it announced; nothing is released when it did not.
+    pub(crate) fn announce_value_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        admission: &crate::cursor::retirements::LaneAdmission,
+        scope: &CursorScope,
+    ) -> bool {
         {
             // Announced under the registry lock, as the writer announces.
-            let Ok(_admitted) = retirements.validate(&scope, &admission) else {
+            let Ok(_admitted) = self.lane_retirements().validate(scope, admission) else {
                 return false;
             };
-            self.announce_durable(checkpoint.clone());
+            if !self.announce_durable_admitted(
+                checkpoint.clone(),
+                crate::cursor::coverage::BackfillAnnounce::Unproven,
+            ) {
+                return false;
+            }
         }
         // Released after it, as the writer releases.
         self.inner.publications.acknowledge_checkpoint(&checkpoint);
@@ -577,7 +601,9 @@ impl SyncControl {
 
     fn announce_and_release(&self, checkpoint: Checkpoint) {
         let released = checkpoint.clone();
-        self.announce_durable(checkpoint);
+        // Unchecked, as documented: a standalone control has no store whose
+        // rows the snapshot must track.
+        self.insert_durable(checkpoint);
         self.inner.publications.acknowledge_checkpoint(&released);
         self.publish_boundary_progress();
     }
@@ -603,7 +629,53 @@ impl SyncControl {
     ///
     /// Only the checkpoints field is written, so this never races a
     /// quiescence publication into an older generation or flag.
-    pub(crate) fn announce_durable(&self, checkpoint: Checkpoint) {
+    ///
+    /// A backfill row is refused while a current discard request condemns
+    /// its scope's rows (`PendingCoverage::admit_backfill_announce`): the
+    /// engine has already decided to delete them, and `pause` withholds a row
+    /// condemned to a later delete as it withholds one already gone. Answers
+    /// whether the row was announced.
+    pub(crate) fn announce_durable(&self, checkpoint: Checkpoint) -> bool {
+        self.announce_durable_admitted(
+            checkpoint,
+            crate::cursor::coverage::BackfillAnnounce::Earned(None),
+        )
+    }
+
+    /// [`Self::announce_durable`] for a committed acknowledgement of
+    /// `publication`: a backfill row of a walk a scope fence raised since has
+    /// outdated is refused while that raise's stale discard request stands.
+    pub(crate) fn announce_acknowledged(
+        &self,
+        checkpoint: Checkpoint,
+        publication: &crate::cursor::AckToken,
+    ) -> bool {
+        self.announce_durable_admitted(
+            checkpoint,
+            crate::cursor::coverage::BackfillAnnounce::Earned(Some(publication)),
+        )
+    }
+
+    fn announce_durable_admitted(
+        &self,
+        checkpoint: Checkpoint,
+        rule: crate::cursor::coverage::BackfillAnnounce<'_>,
+    ) -> bool {
+        if let Checkpoint::Backfill(row) = &checkpoint {
+            let scope = row.scope.clone();
+            return self
+                .inner
+                .publications
+                .admit_backfill_announce(&scope, rule, || {
+                    self.insert_durable(checkpoint);
+                })
+                .is_some();
+        }
+        self.insert_durable(checkpoint);
+        true
+    }
+
+    fn insert_durable(&self, checkpoint: Checkpoint) {
         let mut durable = self
             .inner
             .durable
@@ -651,6 +723,24 @@ impl SyncControl {
             DurableStream::Backfill(lane, _) => backfill && lane == scope,
             DurableStream::Unkeyed => false,
         });
+    }
+
+    /// The forget a coverage ledger's loss recording runs: drop a scope's
+    /// backfill lanes. Holds the control weakly, since the control already
+    /// owns the ledger.
+    pub(crate) fn backfill_snapshot_forgetter(
+        &self,
+    ) -> crate::cursor::coverage::BackfillSnapshotForget {
+        let inner = Arc::downgrade(&self.inner);
+        Box::new(move |scope| {
+            if let Some(inner) = inner.upgrade() {
+                let control = Self {
+                    inner,
+                    admitted: false,
+                };
+                control.forget_lanes_durable(scope, false, true);
+            }
+        })
     }
 
     /// Drop every lane: an account schema clear deletes, or may have deleted,
@@ -1564,6 +1654,37 @@ mod tests {
             progress: bifrost_types::BackfillProgress::default(),
             envelope_version: bifrost_types::TraitEnvelopeVersion::new(1),
         })
+    }
+
+    /// A recorded loss condemns its scope's backfill rows to a later discard:
+    /// they leave the pause snapshot when it is recorded, and no backfill row
+    /// of the scope announces while the request is current. Another scope and
+    /// the change lane are untouched. Bites: without the hook the condemned
+    /// row stays, and without the announce check it comes back.
+    #[test]
+    fn a_recorded_loss_withholds_its_scope_backfill_rows() {
+        let control = control();
+        control
+            .publication_ledger()
+            .bind_backfill_snapshot(control.backfill_snapshot_forgetter());
+        let scope = CursorScope::Type(bifrost_types::ObjectType::Email);
+        let other = CursorScope::Type(bifrost_types::ObjectType::Contact);
+        let row = backfill_checkpoint(scope.clone(), b"p1");
+        let kept = backfill_checkpoint(other, b"p1");
+        assert!(control.announce_durable(row.clone()));
+        assert!(control.announce_durable(kept.clone()));
+        assert!(control.announce_durable(checkpoint(b"live")));
+
+        control.publication_ledger().note_undelivered(&scope, 1);
+        assert_eq!(
+            control.durable_snapshot(),
+            crate::DurableCheckpointSet::new(vec![kept.clone(), checkpoint(b"live")])
+        );
+        assert!(!control.announce_durable(backfill_checkpoint(scope, b"p2")));
+        assert_eq!(
+            control.durable_snapshot(),
+            crate::DurableCheckpointSet::new(vec![kept, checkpoint(b"live")])
+        );
     }
 
     fn pending_len(control: &SyncControl) -> usize {

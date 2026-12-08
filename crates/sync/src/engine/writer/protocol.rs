@@ -231,6 +231,14 @@ pub(crate) enum WriterRequest {
         scope: CursorScope,
         done: oneshot::Sender<Result<(), Error>>,
     },
+    /// The bound value form of `SyncControl::record_checkpoint`: announce a
+    /// checkpoint the store holds, checked and announced in one writer turn
+    /// so no writer row mutation lands between the check and the announce.
+    RecordCheckpoint {
+        checkpoint: bifrost_types::Checkpoint,
+        lane_generation: crate::LaneGeneration,
+        done: oneshot::Sender<bool>,
+    },
     /// Persist a cursor the reattach freshly created, and mark its scope
     /// provisional until the reattach commits or aborts.
     ///
@@ -714,6 +722,12 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("ArmLiveExposure")
                 .field("scope", scope)
                 .finish(),
+            Self::RecordCheckpoint {
+                lane_generation, ..
+            } => f
+                .debug_struct("RecordCheckpoint")
+                .field("lane_generation", lane_generation)
+                .finish(),
             Self::RecordRestartIntent { scope, .. } => f
                 .debug_struct("RecordRestartIntent")
                 .field("scope", scope)
@@ -903,6 +917,11 @@ impl WriterRequest {
             }
             WriterRequest::ScopeBarrierBlocked { done, .. } => {
                 let _ = done.send(Err(error));
+            }
+            // Whether the lane owes a purge is in the ledger this writer
+            // cannot read: refused, an under-report.
+            WriterRequest::RecordCheckpoint { done, .. } => {
+                let _ = done.send(false);
             }
             WriterRequest::GetLedger { done } => {
                 let _ = done.send(Err(error));

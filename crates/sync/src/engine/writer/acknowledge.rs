@@ -308,7 +308,7 @@ impl Writer {
                         if matches!(&req.checkpoint, Checkpoint::Change(_)) {
                             provisional.remove(&req.scope);
                         }
-                        control.announce_durable(req.checkpoint);
+                        control.announce_acknowledged(req.checkpoint, &req.publication);
                     }
                     true
                 } else {
@@ -327,6 +327,23 @@ impl Writer {
                             "could not clear the confirmed establishment's restart intent"
                         ),
                     }
+                }
+                // A fusion marker this turn will write compacts the scope's
+                // backfill rows. Those rows are condemned from here, so they
+                // leave the pause snapshot before the release below can let a
+                // pause return them (the marker's own store door forgets only
+                // at the write, after the release). Decided by the same check
+                // the write repeats; a write that then declines or fails
+                // leaves the surviving rows omitted until the lane's next
+                // committed acknowledgement, the safe direction. After the
+                // registry guard above is dropped: the check admits through it.
+                if fused_completion.is_some()
+                    && retirements
+                        .admit(&req.scope, &[PurgeLane::Backfill])
+                        .is_ok()
+                    && fused_completion_permitted(ledger, &coverage, &req.scope)
+                {
+                    control.forget_overwritten(&fused_completion_marker(&req.scope));
                 }
                 // A rebaseline End's splice is a change publication whose
                 // receipt also names its demand: its acknowledgement is the
@@ -423,6 +440,55 @@ impl Writer {
 }
 
 impl Writer {
+    /// The bound value form of `SyncControl::record_checkpoint`, in one
+    /// writer turn (see its documentation for the rule).
+    pub(super) async fn record_value_checkpoint(
+        &self,
+        checkpoint: Checkpoint,
+        expected: crate::LaneGeneration,
+    ) -> bool {
+        let (scope, lane) = match &checkpoint {
+            Checkpoint::Change(cursor) => (cursor.scope.clone(), PurgeLane::Change),
+            Checkpoint::Backfill(row) => (row.scope.clone(), PurgeLane::Backfill),
+            _ => return false,
+        };
+        let Ok(admission) = self.control.lane_retirements().admit(&scope, &[lane]) else {
+            return false;
+        };
+        let Some(ledger) = self.ledger.as_ref() else {
+            return false;
+        };
+        // A row the engine has condemned to a later delete is withheld from
+        // `pause` like one already gone.
+        if ledger.purge_owed(&scope, lane)
+            || ledger.owed_retirement(&scope, lane).is_some()
+            || (lane == PurgeLane::Change && self.provisional.rows.contains_key(&scope))
+        {
+            return false;
+        }
+        let exact = match &checkpoint {
+            Checkpoint::Change(cursor) => self
+                .store
+                .read_change_lane(&self.account_id, &scope)
+                .await
+                .is_ok_and(|read| {
+                    read.generation == expected && read.checkpoint.as_ref() == Some(cursor)
+                }),
+            Checkpoint::Backfill(row) => self
+                .store
+                .read_backfill_lane(&self.account_id, &scope)
+                .await
+                .is_ok_and(|read| {
+                    read.generation == expected && read.checkpoint.as_ref() == Some(row)
+                }),
+            _ => false,
+        };
+        exact
+            && self
+                .control
+                .announce_value_checkpoint(checkpoint, &admission, &scope)
+    }
+
     /// Write `scope`'s backfill completion marker after the change row of an
     /// inventory-fusion establishment that proved the whole scope landed and
     /// confirmed its window (`cursor::establishment`).
@@ -455,11 +521,7 @@ impl Writer {
         let Some(ledger) = self.ledger.as_ref() else {
             return;
         };
-        if ledger.owed_retirement(scope, PurgeLane::Backfill).is_some()
-            || ledger.purge_owed(scope, PurgeLane::Backfill)
-            || !ledger.completion_permitted(scope)
-            || self.coverage.backfill_loss_outstanding(scope)
-        {
+        if !fused_completion_permitted(ledger, &self.coverage, scope) {
             tracing::debug!(
                 target: "bifrost.sync.backfill",
                 account = ?self.account_id,
@@ -469,21 +531,7 @@ impl Writer {
             );
             return;
         }
-        let marker = bifrost_types::BackfillCheckpoint {
-            scope: scope.clone(),
-            partition: crate::backfill::marker::BackfillKey::Complete.encode(),
-            progress_marker: None,
-            // Fusion counts no total across a walk; zero is an ordinary count
-            // on a `complete:v2` marker, never a discriminator.
-            progress: bifrost_types::BackfillProgress {
-                items_done: 0,
-                items_estimated: None,
-            },
-            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
-                crate::cursor::ENGINE_VERSION,
-            ),
-        };
-        let checkpoint = Checkpoint::Backfill(marker);
+        let checkpoint = fused_completion_marker(scope);
         let written = self
             .store
             .apply_transition(
@@ -516,6 +564,37 @@ impl Writer {
             self.control.announce_durable(checkpoint);
         }
     }
+}
+
+/// Whether an inventory-fusion completion marker may be written for `scope`
+/// now: withheld, as the orchestrator's marker is, while the scope has open
+/// debt or an unrepaired lost page, and while its backfill lane is being
+/// retired or purged.
+fn fused_completion_permitted(
+    ledger: &crate::cursor::DebtLedger,
+    coverage: &PendingCoverage,
+    scope: &CursorScope,
+) -> bool {
+    ledger.owed_retirement(scope, PurgeLane::Backfill).is_none()
+        && !ledger.purge_owed(scope, PurgeLane::Backfill)
+        && ledger.completion_permitted(scope)
+        && !coverage.backfill_loss_outstanding(scope)
+}
+
+/// The completion marker an inventory-fusion establishment writes.
+fn fused_completion_marker(scope: &CursorScope) -> Checkpoint {
+    Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
+        scope: scope.clone(),
+        partition: crate::backfill::marker::BackfillKey::Complete.encode(),
+        progress_marker: None,
+        // Fusion counts no total across a walk; zero is an ordinary count
+        // on a `complete:v2` marker, never a discriminator.
+        progress: bifrost_types::BackfillProgress {
+            items_done: 0,
+            items_estimated: None,
+        },
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    })
 }
 
 /// Import only the receipt's debt, even across a change-lane fence.

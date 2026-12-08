@@ -138,35 +138,22 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-1155 - `record_checkpoint` can re-announce a row the writer already removed
+## BUG-1175 - The value-form `record_checkpoint` can announce a change row a queued disable will delete
 
-**Reported by:** the spar of the pause-snapshot store-door fix (lateral; read
+**Reported by:** the spar of the condemned-row withholding fix (lateral; read
 from source, not reproduced).
 
-`SyncControl::record_checkpoint` (public, value form) reads the lane
-generation, then announces under the retirement registry lock. A writer
-mutation that keeps the generation (a same-lane replacement, a time-window
-compaction of a sibling) or a direct `retire_lane` or account clear landing
-between the generation read and the announce is forgotten from the snapshot by
-`FencedStore` first, then re-added by the announce, so `pause` names a row
-already gone. Its doc admits the same-generation half. A fix needs row
-evidence ordered against writer mutations (for example announcing through the
-writer), not a generation comparison.
-
-## BUG-1156 - `pause` can report rows already condemned to a later delete
-
-**Reported by:** the spar of the pause-snapshot store-door fix (lateral; read
-from source, not reproduced).
-
-The snapshot holds only rows present at the sample, but some paths release
-publications before forgetting rows their own later work deletes: an
-inventory-fusion change acknowledgement releases its publication before
-`record_fused_completion` writes the marker that compacts the scope's backfill
-rows; a restart or disable (and the unloaded-ledger restart in
-`refuse_without_ledger`) invalidates the scope's publications and only then
-takes a carried backfill loss and forgets the backfill lanes. A pause sampled
-in that gap returns rows that exist but are about to go. Open decision:
-whether `pause` should also withhold condemned-but-present rows.
+`disable_scope` (engine/recovery/scoped.rs) raises the scope fence and takes the
+cursor out of service in memory, then queues the `ResetScope` that deletes the
+change row. A token acknowledgement in that window is refused by the fence,
+but the value form of `SyncControl::record_checkpoint` carries no token: a
+writer turn it gets ahead of the reset reads the still-present exact row, finds
+no purge mark (a disable owes none) and announces it, and the reset then
+deletes it. A failed disable also leaves the row present with no mark. Pause
+withholds condemned rows everywhere else, so this is the one known exception.
+A fix needs a change-lane embargo the value form can see from the disable cut
+until the reset settles (or the disable registering through the lane
+retirement registry, which the value form already respects).
 
 ## BUG-396 - A copy of a proof-closed sighting still reopens it
 

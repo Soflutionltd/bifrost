@@ -689,7 +689,25 @@ either the orchestrator's or the acknowledgement path) can release a pause
 waiter before any await, so it also drops its lanes ahead of that retirement
 (`forget_lanes_durable`); so do the paths that condemn rows to a later purge
 (a carried backfill loss, an imported foreign change debt, a lane retirement's
-registration). A removal whose write then fails, or whose retirement matched
+registration, a topology verdict's absent scopes). A row still present but
+condemned to a later delete is withheld like one already gone: a consumer
+handed it would hold progress that is about to vanish. A recorded page loss
+condemns its scope's backfill rows: the loss recording drops them from the
+snapshot before inserting its discard request, under the coverage ledger guard,
+and a backfill announcement holds the same guard while it checks the request
+map and is refused while a current request for its scope stands, or a stale
+one whose fence raise excludes the acknowledged publication (an old walk's
+acknowledgement landing after the reset that will take the request and owe a
+purge) (`PendingCoverage::admit_backfill_announce`), so no announcement slips
+between the two. A fusion change acknowledgement that will write a completion marker
+drops the rows that marker compacts before releasing its publication, decided
+by the same eligibility check the marker write repeats. The value form
+`SyncControl::record_checkpoint`, on an attached control, runs as one writer
+turn, so no writer row mutation lands between its read and its announcement,
+and announces only the exact row the store answers for the lane at the named
+generation, with no owed purge or retirement, no provisional change row, and no
+discard request (current or stale) for a backfill scope; anything else is
+refused. A removal whose write then fails, or whose retirement matched
 nothing, leaves a surviving row omitted until the lane's next committed
 acknowledgement: the safe direction. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not

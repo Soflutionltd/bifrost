@@ -1309,10 +1309,59 @@ struct LossLedger {
     /// ([`PendingCoverage::receiver_departed`]), which is inert once this is
     /// set - see the ruling recorded there.
     tearing_down: AtomicBool,
+    /// The pause snapshot of the control this ledger serves, bound by the
+    /// account writer (see [`PendingCoverage::bind_backfill_snapshot`]).
+    snapshot: BackfillSnapshotHook,
+}
+
+/// What a backfill announcement can show about the row it announces, for
+/// [`PendingCoverage::admit_backfill_announce`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BackfillAnnounce<'a> {
+    /// A row this writer just committed: by the publication it acknowledged,
+    /// refused if a scope fence raised since excludes it; `None` for a row
+    /// the writer wrote with no publication of this ledger (a fusion marker,
+    /// an adopted saved receipt).
+    Earned(Option<&'a AckToken>),
+    /// The value form, which holds no publication and cannot tell an old
+    /// walk's surviving row from a replacement's: any request refuses, since
+    /// a fence raise alone (a lineage begin the store refused) stales a
+    /// request without deleting the rows it condemned.
+    Unproven,
+}
+
+pub(crate) type BackfillSnapshotForget = Box<dyn Fn(&CursorScope) + Send + Sync>;
+
+/// Drops a scope's backfill lanes from the bound control's pause snapshot.
+#[derive(Default)]
+struct BackfillSnapshotHook(std::sync::OnceLock<BackfillSnapshotForget>);
+
+impl std::fmt::Debug for BackfillSnapshotHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BackfillSnapshotHook")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
 }
 
 impl LossLedger {
+    /// Record a loss and the discard request it makes, under the primary
+    /// ledger guard the caller holds.
+    ///
+    /// The request condemns the scope's durable backfill rows to a later
+    /// delete, so they leave the pause snapshot first: `pause` promises a
+    /// subset of the rows the store still holds, and a row the engine has
+    /// already decided to delete is progress the consumer would be handed just
+    /// before it goes. Forgotten (and the forgotten set published) BEFORE the
+    /// request is inserted, and both under the guard, which every backfill
+    /// announcement also holds through its check of the request map
+    /// ([`PendingCoverage::admit_backfill_announce`]): any announcement either
+    /// lands before this and is forgotten here, or sees the request and is
+    /// refused.
     fn record(&self, scope: &CursorScope, count: usize, segment: u64, fence: ScopeFence) {
+        if let Some(forget) = self.snapshot.0.get() {
+            forget(scope);
+        }
         self.undelivered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3268,6 +3317,53 @@ impl PendingCoverage {
     /// took it and owes a backfill purge mark instead, which every read of the
     /// lane settles before anything resumes. Asked by a consumer backfill
     /// permit's issue too, which is refused while a current request stands.
+    /// Bind the pause snapshot loss recording keeps honest. Once per ledger,
+    /// by the account writer; a second writer over the same ledger (a
+    /// standalone helper reusing an attachment's control) keeps the first.
+    pub(crate) fn bind_backfill_snapshot(&self, forget: BackfillSnapshotForget) {
+        let _ = self.loss.snapshot.0.set(forget);
+    }
+
+    /// Run `announce` for a backfill row of `scope` unless a discard request
+    /// condemns the scope's rows, holding the primary ledger guard throughout,
+    /// so loss recording (which forgets the lanes before inserting its request,
+    /// under the same guard) cannot interleave. `None` when refused.
+    ///
+    /// A current request always refuses. A stale one (a fence raised since it
+    /// was recorded) refuses per `rule`: its rows were forgotten when it was
+    /// recorded, and a row a replacement walk earned after the raise is not
+    /// condemned by it, but a row of the walk the raise outdated still is,
+    /// until the reset that raised it takes the request and owes a purge.
+    pub(crate) fn admit_backfill_announce<R>(
+        &self,
+        scope: &CursorScope,
+        rule: BackfillAnnounce<'_>,
+        announce: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let ledger = self.guard();
+        let fence = ledger.fences.scope_fence(scope);
+        let condemned = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope)
+            .is_some_and(|request| {
+                (request.segment == self.segment && request.fence == fence)
+                    || match rule {
+                        BackfillAnnounce::Earned(None) => false,
+                        BackfillAnnounce::Earned(Some(publication)) => fence.excludes(publication),
+                        BackfillAnnounce::Unproven => true,
+                    }
+            });
+        if condemned {
+            return None;
+        }
+        let announced = announce();
+        drop(ledger);
+        Some(announced)
+    }
+
     pub(crate) fn backfill_loss_outstanding(&self, scope: &CursorScope) -> bool {
         let ledger = self.guard();
         let fence = ledger.fences.scope_fence(scope);

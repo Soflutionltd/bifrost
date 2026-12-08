@@ -363,6 +363,9 @@ impl Writer {
         // (an absent scope has none) is safe whether or not the settlement
         // below lands.
         for scope in &outcome.absent {
+            // The mark condemns both lanes' rows to a later delete: out of the
+            // pause snapshot before the await below, as every condemning path.
+            self.control.forget_lanes_durable(scope, true, true);
             store.accrue(ledger).owe_deletion_purge(scope);
             store.accrue(&mut staged).owe_deletion_purge(scope);
         }

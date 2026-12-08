@@ -2016,31 +2016,65 @@ async fn a_stalled_ingress_invalidation_does_not_hold_its_caller() {
     ));
 }
 
-/// On a control bound to an attachment's store, the value-only
-/// `record_checkpoint` announces only with the lane authority the writer
-/// needs: a lane generation the store still holds, and no retirement pending.
-/// Bites: the ungated form announces every one of these.
-#[tokio::test(start_paused = true)]
-async fn a_bound_record_checkpoint_announces_only_with_lane_authority() {
-    let account = AccountId("acct".into());
-    let scope = email_scope();
-    let store = seeded_store().await;
-    store
-        .stall_invalidations
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let backend: Arc<DynCheckpointStore> = Arc::clone(&store) as _;
-    let fenced = Arc::new(FencedStore::claim(backend, &account).await.expect("claim"));
+/// A control bound to an attachment's store and served by its writer, for
+/// the value form of `record_checkpoint`.
+async fn value_record_writer(
+    store: &Arc<FlakyLedgerStore>,
+    account: &AccountId,
+) -> (
+    Arc<FencedStore>,
+    SyncControl,
+    WriterHandle,
+    tokio::task::JoinHandle<()>,
+) {
+    let backend: Arc<DynCheckpointStore> = Arc::clone(store) as _;
+    let fenced = Arc::new(FencedStore::claim(backend, account).await.expect("claim"));
     let (boundary, _) = crate::cancel::Boundary::new();
     let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
     let (bandwidth, _) = tokio::sync::watch::channel(None);
     let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
     control.bind_retirement_store(&fenced);
+    let (tx, rx) = mpsc::channel(4);
+    let writer = WriterHandle::new(tx);
+    let task = tokio::spawn(ack_writer(
+        account.clone(),
+        WriterStore::Claimed(Arc::clone(&fenced)),
+        control.clone(),
+        control.publication_ledger(),
+        writer.inbox(rx),
+    ));
+    (fenced, control, writer, task)
+}
+
+/// On a control bound to an attachment's store, the value-only
+/// `record_checkpoint` announces only with the lane authority the writer
+/// needs: a lane generation the store still holds, the exact row the store
+/// holds, and no retirement pending. Bites: the ungated form announces every
+/// one of these.
+#[tokio::test]
+async fn a_bound_record_checkpoint_announces_only_with_lane_authority() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fenced, control, _writer, _task) = value_record_writer(&store, &account).await;
+    let checkpoint = Checkpoint::Change(change_cursor(b"recorded"));
+    fenced
+        .apply_transition(
+            &account,
+            crate::cursor::store::CheckpointTransition {
+                row_tag: None,
+                expected_generation: None,
+                checkpoint: checkpoint.clone(),
+                ledger: store.inner.get_ledger(&account).await.unwrap(),
+            },
+        )
+        .await
+        .expect("seed the row");
     let current = fenced
         .read_change_metadata(&account, &scope)
         .await
         .expect("read the lane")
         .generation;
-    let checkpoint = Checkpoint::Change(change_cursor(b"recorded"));
     let announced = || control.durable_snapshot();
     let retired = crate::LaneGeneration {
         lane: current.lane + 1,
@@ -2065,15 +2099,67 @@ async fn a_bound_record_checkpoint_announces_only_with_lane_authority() {
         crate::DurableCheckpointSet::new(vec![checkpoint.clone()])
     );
 
-    let other = Checkpoint::Change(change_cursor(b"while-retiring"));
+    // The retirement stays pending, so the exact row is still stored at its
+    // generation: only the registry's admission can refuse it.
+    store
+        .stall_invalidations
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     control
         .retire_at_ingress(std::slice::from_ref(&scope), &[PurgeLane::Change])
         .await
         .expect("retirement registered");
-    assert!(!control.record_checkpoint(other, Some(current)).await);
+    assert!(
+        !tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            control.record_checkpoint(checkpoint.clone(), Some(current)),
+        )
+        .await
+        .expect("the writer serves the request")
+    );
     // Registering the retirement forgot the lane's announced checkpoint, and
     // the gated record announced nothing in its place.
     assert_eq!(announced(), crate::DurableCheckpointSet::default());
+}
+
+/// The value form announces only the row the store holds now. A writer
+/// replacement that keeps the lane generation (a same-lane overwrite) leaves
+/// the old value's generation current, and the old generation-only gate put
+/// the replaced row back into the pause snapshot after the writer's store
+/// door had forgotten it. Bites: comparing the generation alone announces
+/// the replaced row.
+#[tokio::test]
+async fn a_bound_record_checkpoint_refuses_a_row_replaced_under_its_generation() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (fenced, control, _writer, _task) = value_record_writer(&store, &account).await;
+    let replaced = Checkpoint::Change(change_cursor(b"replaced"));
+    let replacement = Checkpoint::Change(change_cursor(b"replacement"));
+    for checkpoint in [&replaced, &replacement] {
+        fenced
+            .apply_transition(
+                &account,
+                crate::cursor::store::CheckpointTransition {
+                    row_tag: None,
+                    expected_generation: None,
+                    checkpoint: checkpoint.clone(),
+                    ledger: store.inner.get_ledger(&account).await.unwrap(),
+                },
+            )
+            .await
+            .expect("write the row");
+    }
+    let current = fenced
+        .read_change_metadata(&account, &scope)
+        .await
+        .expect("read the lane")
+        .generation;
+
+    assert!(!control.record_checkpoint(replaced, Some(current)).await);
+    assert_eq!(
+        control.durable_snapshot(),
+        crate::DurableCheckpointSet::default()
+    );
 }
 
 /// Two acknowledgements of one chain both commit with lost replies, and the

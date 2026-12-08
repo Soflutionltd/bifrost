@@ -198,6 +198,11 @@ async fn run_ack_writer(
             .is_ok()
     );
     store.bind_snapshot(control.clone());
+    // A recorded loss condemns its scope's backfill rows: out of the pause
+    // snapshot under the ledger guard that records it.
+    control
+        .publication_ledger()
+        .bind_backfill_snapshot(control.backfill_snapshot_forgetter());
     let mut writer = Writer {
         account_id,
         store,
@@ -874,6 +879,16 @@ impl Writer {
             WriterRequest::Ack(req) => self.ack(req).await,
             WriterRequest::ArmLiveExposure { scope, done } => {
                 let _ = done.send(self.arm_live_exposure(scope).await);
+            }
+            WriterRequest::RecordCheckpoint {
+                checkpoint,
+                lane_generation,
+                done,
+            } => {
+                let _ = done.send(
+                    self.record_value_checkpoint(checkpoint, lane_generation)
+                        .await,
+                );
             }
             WriterRequest::ReattachInsert {
                 generation,
