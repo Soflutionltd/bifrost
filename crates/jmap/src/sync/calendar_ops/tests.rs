@@ -3173,42 +3173,241 @@ async fn an_occurrence_id_reads_through_its_master() {
     );
 }
 
-/// A write that names a listed occurrence never reaches the wire: sent as
-/// it is the id names nothing, and stripped it would act on the series.
+/// The one `CalendarEvent/set` a write sent, if any.
+fn sent_set(transport: &ScriptedQueryTransport) -> Option<Value> {
+    transport
+        .calls()
+        .into_iter()
+        .find(|(name, _)| name == "CalendarEvent/set")
+        .map(|(_, args)| args)
+}
+
+/// BITES the occurrence write path: an edit of one occurrence replaces its
+/// override entry on the master, pinned to the read, keeping what the entry
+/// already patched and leaving the series alone.
 #[tokio::test]
-async fn writes_to_an_occurrence_id_are_refused_before_io() {
-    let transport = ScriptedQueryTransport::new(Vec::new());
+async fn an_occurrence_update_rewrites_its_override_entry() {
+    let transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(json!({
+        "2026-06-08T09:00:00": {"title": "Swapped", "locations": {"l1": {"name": "A"}}}
+    }));
+    let _ = update(
+        transport.account(),
+        EventId("e1#2026-06-08T09:00:00".into()),
+        EventPatch {
+            title: Some(Some("Retitled".into())),
+            description: Some(None),
+            location: Some(Some("Room 2".into())),
+            ..Default::default()
+        },
+    )
+    .await;
+    let set = sent_set(&transport).expect("written");
+    assert_eq!(set["ifInState"], "s1");
+    let patch = set["update"]["e1"]
+        .as_object()
+        .expect("the master is patched");
+    assert_eq!(patch.len(), 1, "{patch:?}");
+    let entry = &patch["recurrenceOverrides/2026-06-08T09:00:00"];
+    assert_eq!(entry["title"], "Retitled");
+    // A clear stays in the entry, removing the inherited value.
+    assert_eq!(entry["description"], Value::Null);
+    assert_eq!(
+        entry["locations"]
+            .as_object()
+            .expect("locations")
+            .values()
+            .next()
+            .expect("one")["name"],
+        "Room 2"
+    );
+    assert!(entry.get("showWithoutTime").is_none());
+}
+
+/// A time echo with a title change adds no all-day pin, and a write with
+/// nothing left after echoes is a no-op after the read.
+#[tokio::test]
+async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     let id = || EventId("e1#2026-06-08T09:00:00".into());
-    let update = update(
+    let read = get(transport.account(), id()).await.expect("reads");
+    let _ = update(
         transport.account(),
         id(),
+        EventPatch {
+            title: Some(Some("Retitled".into())),
+            start: Some(read.start.clone()),
+            end: read.end.clone(),
+            attendees: Some(read.attendees.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let set = sent_set(&transport).expect("written");
+    let entry = &set["update"]["e1"]["recurrenceOverrides/2026-06-08T09:00:00"];
+    assert_eq!(entry, &json!({"title": "Retitled"}));
+
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    update(
+        transport.account(),
+        id(),
+        EventPatch {
+            attendees: Some(read.attendees.clone()),
+            location: Some(read.location.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("an echo is a no-op");
+    assert!(sent_set(&transport).is_none());
+}
+
+/// Deleting an occurrence excludes its key on the master; answering one
+/// writes the status inside its entry and replies.
+#[tokio::test]
+async fn an_occurrence_delete_excludes_and_an_answer_patches_its_entry() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let id = || EventId("e1#2026-06-08T09:00:00".into());
+    let _ = delete(transport.account(), id()).await;
+    let set = sent_set(&transport).expect("written");
+    assert_eq!(set["ifInState"], "s1");
+    assert!(set.get("destroy").is_none_or(Value::is_null));
+    assert_eq!(
+        set["update"]["e1"],
+        json!({"recurrenceOverrides/2026-06-08T09:00:00": {"excluded": true}})
+    );
+
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let _ = rsvp(transport.account(), id(), RsvpStatus::Declined).await;
+    let set = sent_set(&transport).expect("written");
+    assert_eq!(set["sendSchedulingMessages"], true);
+    assert_eq!(
+        set["update"]["e1"],
+        json!({"recurrenceOverrides/2026-06-08T09:00:00": {
+            "title": "Swapped",
+            "participants/p1/participationStatus": "declined"
+        }})
+    );
+}
+
+/// A key the series no longer patches is a local `NotFound` for every
+/// write, and a change the override cannot carry is refused unwritten.
+#[tokio::test]
+async fn occurrence_writes_refuse_what_they_cannot_reach() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let gone = || EventId("e1#2026-06-15T09:00:00".into());
+    let update_error = update(
+        transport.account(),
+        gone(),
         EventPatch {
             title: Some(Some("x".into())),
             ..Default::default()
         },
     )
     .await
-    .expect_err("update refused");
-    let delete = delete(transport.account(), id())
+    .expect_err("absent");
+    let delete_error = delete(transport.account(), gone())
         .await
-        .expect_err("delete refused");
-    let rsvp = rsvp(transport.account(), id(), RsvpStatus::Declined)
+        .expect_err("absent");
+    let rsvp_error = rsvp(transport.account(), gone(), RsvpStatus::Declined)
         .await
-        .expect_err("rsvp refused");
-    for (error, operation) in [
-        (update, AccountOperation::EventUpdate),
-        (delete, AccountOperation::EventDelete),
-        (rsvp, AccountOperation::EventRsvp),
-    ] {
-        assert_eq!(*error.kind(), AccountErrorKind::Unsupported(operation));
+        .expect_err("absent");
+    for error in [update_error, delete_error, rsvp_error] {
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::NotFound(bifrost_types::ResourceKind::Event)
+        );
         assert_eq!(
             error.scope(),
             Some(&bifrost_types::ErrorScope::Event {
-                id: EventId(pq(&id().0))
+                id: EventId(pq(&gone().0))
             })
         );
     }
-    assert!(transport.calls().is_empty());
+    let id = || EventId("e1#2026-06-08T09:00:00".into());
+    for patch in [
+        EventPatch {
+            calendar_id: Some(bifrost_types::CalendarId("other".into())),
+            ..Default::default()
+        },
+        EventPatch {
+            attendees: Some(Vec::new()),
+            ..Default::default()
+        },
+        EventPatch {
+            recurrence: Some(RecurrenceEdit::Clear),
+            ..Default::default()
+        },
+    ] {
+        let error = update(transport.account(), id(), patch)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+    }
+    assert!(sent_set(&transport).is_none());
+
+    let transport = ScriptedQueryTransport::new(Vec::new()).with_overrides(json!({
+        "2026-06-08T09:00:00": {"participants/p1/calendarAddress": "mailto:x@example.test"}
+    }));
+    let error = rsvp(transport.account(), id(), RsvpStatus::Declined)
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        *error.kind(),
+        AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
+    );
+    assert!(sent_set(&transport).is_none());
+}
+
+#[test]
+fn override_edits_compose_by_pointer() {
+    let map = |value: Value| -> Map<String, Value> { serde_json::from_value(value).expect("map") };
+    let entry = map(json!({
+        "participants": {"p1": {"participationStatus": "accepted", "name": "A"}},
+        "locations/l1/name": "Old",
+        "title": "T"
+    }));
+    let composed = compose_override(
+        &entry,
+        &map(json!({
+            "participants/p1/participationStatus": "declined",
+            "participants/p1/name": null,
+            "locations": null,
+            "title": "U",
+            "description": null
+        })),
+    )
+    .expect("composes");
+    assert_eq!(
+        Value::Object(composed),
+        json!({
+            "participants": {"p1": {"participationStatus": "declined"}},
+            "locations": null,
+            "title": "U",
+            "description": null
+        })
+    );
+    assert!(
+        compose_override(
+            &map(json!({"participants": {}})),
+            &map(json!({"participants/p9": {"name": "x"}}))
+        )
+        .is_ok()
+    );
+    assert!(
+        compose_override(
+            &map(json!({"participants": {}})),
+            &map(json!({"participants/p9/roles/owner": true}))
+        )
+        .is_err()
+    );
 }
 
 /// A recurrence copied from an incomplete read carries only the dates the

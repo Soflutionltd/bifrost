@@ -237,7 +237,7 @@ const SERIES_ONLY_PROPERTIES: &[&str] = &[
     "recurrenceIdTimeZone",
 ];
 
-fn ignored_override_pointer(pointer: &str) -> bool {
+pub(super) fn ignored_override_pointer(pointer: &str) -> bool {
     let first = pointer.split('/').next().unwrap_or_default();
     decode_pointer_token(first)
         .is_ok_and(|first| IGNORED_OVERRIDE_PROPERTIES.contains(&first.as_str()))
@@ -374,23 +374,7 @@ fn occurrence_from_patch(
     // start, never the key it is filed under.
     let recurrence_id = shared_key(key, master.show_without_time().unwrap_or(false))
         .ok_or_else(|| refuse("JMAP recurrenceOverrides key is not a LocalDateTime"))?;
-    let mut properties = master.as_properties().clone();
-    for property in SERIES_ONLY_PROPERTIES {
-        properties.remove(*property);
-    }
-    properties.insert("start".to_owned(), Value::String(key.to_owned()));
-    let edits = patch
-        .iter()
-        .filter(|(pointer, _)| *pointer != "excluded" && !ignored_override_pointer(pointer))
-        .collect::<Vec<_>>();
-    apply_patch_object(&mut properties, &edits).map_err(refuse)?;
-    if !properties
-        .get("start")
-        .and_then(Value::as_str)
-        .is_some_and(|start| !start.is_empty())
-    {
-        return Err(refuse("a patched JMAP occurrence has no start"));
-    }
+    let properties = occurrence_properties(master, key, patch).map_err(refuse)?;
     let native = master
         .id()
         .map(CalendarEventId::into_string)
@@ -407,6 +391,146 @@ fn occurrence_from_patch(
         ..EventRecurrence::default()
     };
     Ok(event)
+}
+
+/// The effective JSCalendar object of occurrence `key`: the master without
+/// its series-only properties, `start` seeded from the key, then the
+/// override's effective pointers applied.
+fn occurrence_properties(
+    master: &JmapCalendarEvent,
+    key: &str,
+    patch: &Map<String, Value>,
+) -> Result<Map<String, Value>, &'static str> {
+    let mut properties = master.as_properties().clone();
+    for property in SERIES_ONLY_PROPERTIES {
+        properties.remove(*property);
+    }
+    properties.insert("start".to_owned(), Value::String(key.to_owned()));
+    let edits = patch
+        .iter()
+        .filter(|(pointer, _)| *pointer != "excluded" && !ignored_override_pointer(pointer))
+        .collect::<Vec<_>>();
+    apply_patch_object(&mut properties, &edits)?;
+    if !properties
+        .get("start")
+        .and_then(Value::as_str)
+        .is_some_and(|start| !start.is_empty())
+    {
+        return Err("a patched JMAP occurrence has no start");
+    }
+    Ok(properties)
+}
+
+/// A patched occurrence as a write to it needs it: the override entry the
+/// server stores, the effective object the event encoders run against, and
+/// the occurrence as a read projects it.
+pub(super) struct StoredOccurrence<'a> {
+    pub(super) entry: &'a Map<String, Value>,
+    pub(super) effective: JmapCalendarEvent,
+    pub(super) projected: CalendarEvent,
+}
+
+/// The patched occurrence `key` of `master`, for a write. `None` exactly
+/// when [`occurrence_from_jmap`] reads none.
+pub(super) fn stored_occurrence<'a>(
+    master: &'a JmapCalendarEvent,
+    key: &str,
+    operation: AccountOperation,
+) -> Result<Option<StoredOccurrence<'a>>, AccountError> {
+    let refuse = |message| unsupported(operation, message);
+    let Some(entry) = raw_overrides(master)
+        .map_err(refuse)?
+        .and_then(|map| map.get(key))
+    else {
+        return Ok(None);
+    };
+    let OverrideEntry::Patched(entry) = classify_override(entry).map_err(refuse)? else {
+        return Ok(None);
+    };
+    let projected = occurrence_from_patch(master, key, entry, operation)?;
+    let effective = JmapCalendarEvent {
+        properties: occurrence_properties(master, key, entry).map_err(refuse)?,
+    };
+    Ok(Some(StoredOccurrence {
+        entry,
+        effective,
+        projected,
+    }))
+}
+
+fn decode_pointer(pointer: &str) -> Result<Vec<String>, &'static str> {
+    pointer.split('/').map(decode_pointer_token).collect()
+}
+
+fn encode_pointer(path: &[String]) -> String {
+    path.iter()
+        .map(|token| crate::core::set::escape_json_pointer_token(token))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Whether an override entry patches a participant's `calendarAddress`
+/// (the pointer or anything under it). JSCalendarbis, which JMAP Calendars
+/// draft-26 builds on, tells the server to ignore that path in an override,
+/// so an answer must not pick its identity from a value the server ignores.
+pub(super) fn patches_calendar_address(entry: &Map<String, Value>) -> bool {
+    entry.keys().any(|pointer| {
+        decode_pointer(pointer).is_ok_and(|path| {
+            path.len() >= 3 && path[0] == "participants" && path[2] == "calendarAddress"
+        })
+    })
+}
+
+/// Fold event-relative `edits` into the stored override PatchObject `entry`
+/// (RFC 8984 s1.4.9), producing the entry that replaces it whole. An edit at
+/// the same pointer as a stored one replaces it; an edit above stored
+/// pointers drops them; an edit inside a stored pointer's value is applied
+/// to that value, its parents required to exist, `null` removing the leaf;
+/// any other edit is added as it is, so a `null` stays in the entry and
+/// removes the inherited property from the occurrence. Writing the entry
+/// whole (draft-26 s5.9.1 does the same) keeps the wire free of pointers
+/// nested inside a pointer-keyed map.
+pub(super) fn compose_override(
+    entry: &Map<String, Value>,
+    edits: &Map<String, Value>,
+) -> Result<Map<String, Value>, &'static str> {
+    let mut stored = entry
+        .iter()
+        .map(|(pointer, value)| Ok((decode_pointer(pointer)?, value.clone())))
+        .collect::<Result<Vec<(Vec<String>, Value)>, &'static str>>()?;
+    for (pointer, value) in edits {
+        let path = decode_pointer(pointer)?;
+        stored.retain(|(stored_path, _)| !stored_path.starts_with(&path));
+        if let Some((stored_path, stored_value)) = stored
+            .iter_mut()
+            .find(|(stored_path, _)| path.starts_with(stored_path))
+        {
+            let inner = &path[stored_path.len()..];
+            let Some((leaf, parents)) = inner.split_last() else {
+                return Err("JMAP override pointer is empty");
+            };
+            let mut node = stored_value
+                .as_object_mut()
+                .ok_or("JMAP override edit reaches into a value that is not an object")?;
+            for parent in parents {
+                node = node
+                    .get_mut(parent)
+                    .and_then(Value::as_object_mut)
+                    .ok_or("JMAP override edit names a parent that is not an object")?;
+            }
+            if value.is_null() {
+                node.remove(leaf);
+            } else {
+                node.insert(leaf.clone(), value.clone());
+            }
+            continue;
+        }
+        stored.push((path, value.clone()));
+    }
+    Ok(stored
+        .into_iter()
+        .map(|(path, value)| (encode_pointer(&path), value))
+        .collect())
 }
 
 /// RFC 6901 reference-token decoding as RFC 8984 s1.4.9 uses it: `~1` is

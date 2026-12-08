@@ -283,7 +283,9 @@ pub(crate) fn update(
     let patch = patch.without_recurrence_echo();
     Box::pin(async move {
         let operation = AccountOperation::EventUpdate;
-        refuse_occurrence_write(&calendars, &event, operation)?;
+        if let (native, Some(key)) = split_occurrence_id(&event.0) {
+            return update_occurrence(&calendars, native, key, &event.0, patch).await;
+        }
         // A recurrence marked `incomplete` lists the dates a read could
         // carry, not the ones the series holds, and this write replaces the
         // series' dates from it. Replayed after the stored keys were repaired,
@@ -439,7 +441,9 @@ pub(crate) fn delete_if_version(
     expected_version: Option<bifrost_types::ServerVersion>,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        refuse_occurrence_write(&calendars, &event, AccountOperation::EventDelete)?;
+        if let (native, Some(key)) = split_occurrence_id(&event.0) {
+            return delete_occurrence(&calendars, native, key, &event.0, expected_version).await;
+        }
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             AccountOperation::EventDelete,
@@ -465,30 +469,300 @@ pub(crate) fn delete_if_version(
     })
 }
 
-/// A write naming a patched occurrence (`{native}#{key}`, minted by the
-/// listing lanes) is refused before any I/O. Sent as it is, the id names no
-/// JMAP object, and the server's `notFound` would read to the consumer as the
-/// occurrence being gone; sent as its master id, an update or RSVP would edit
-/// every occurrence and a delete would remove the series. A real per-occurrence write goes through
-/// `recurrenceOverrides/{key}` pointers, and a correct per-occurrence delete
-/// must tell a rule-generated occurrence (exclude it) from an added one
-/// (remove the entry), which needs RRULE expansion this crate does not do.
-fn refuse_occurrence_write(
+// Writes to one patched occurrence (`{native}#{key}`, minted by the listing
+// lanes). The id names no JMAP object, so every write reads the master,
+// requires `key` to still be a patched occurrence (otherwise a locally
+// concluded `NotFound`, as `get` answers), and replaces that one
+// `recurrenceOverrides` entry whole, pinned to the read's state: a concurrent
+// edit of the series fails the write instead of being written over. An
+// Outlook user declining, retitling or deleting one meeting of a series
+// expects exactly that meeting to change and the rest to stay as they are.
+
+/// Read the master of an occurrence write and the state the write is
+/// pinned to. A caller version that differs from the read is a conflict.
+async fn read_occurrence_master(
     calendars: &CalendarRoute,
-    event: &EventId,
+    native: &str,
+    consumer: &str,
+    expected_version: Option<&bifrost_types::ServerVersion>,
     operation: AccountOperation,
-) -> Result<(), AccountError> {
-    if split_occurrence_id(&event.0).1.is_none() {
-        return Ok(());
+) -> Result<(JmapCalendarEvent, String), AccountError> {
+    let expected =
+        super::mutation::caller_state(expected_version, operation, calendars.id().as_str())?
+            .map(str::to_owned);
+    let (master, version) =
+        get_raw_event(calendars, CalendarEventId::new(native), consumer, operation).await?;
+    let read_state = version
+        .expected_jmap_state(calendars.id().as_str(), operation)?
+        .to_owned();
+    if read_state.is_empty() {
+        return Err(super::error::contract_violation(
+            operation,
+            None,
+            "CalendarEvent/get answered without a usable state",
+        ));
     }
-    Err(super::error::unsupported_error(
+    if let Some(expected) = expected
+        && expected != read_state
+    {
+        return Err(super::error::concurrency_conflict(
+            operation,
+            "the event changed since the caller's version; read it again before editing".into(),
+        ));
+    }
+    Ok((master, read_state))
+}
+
+/// The series holds no patched occurrence under the key any more: absent as
+/// this client read it, the same answer `get` gives.
+fn occurrence_absent(
+    calendars: &CalendarRoute,
+    consumer: &str,
+    operation: AccountOperation,
+) -> AccountError {
+    let id = calendars.qualify(consumer);
+    super::error::local_not_found(
+        operation,
+        bifrost_types::ResourceKind::Event,
+        &id,
+        bifrost_types::ErrorScope::Event {
+            id: EventId(id.clone()),
+        },
+    )
+}
+
+fn occurrence_refused(
+    calendars: &CalendarRoute,
+    consumer: &str,
+    operation: AccountOperation,
+    message: &'static str,
+) -> AccountError {
+    super::error::unsupported_error(
         operation,
         Some(bifrost_types::ErrorScope::Event {
-            id: EventId(calendars.qualify(&event.0)),
+            id: EventId(calendars.qualify(consumer)),
         }),
         bifrost_types::UnsupportedReason::OperationUnavailable,
-        "JMAP cannot yet write a single edited occurrence of a recurring event; write the series instead",
-    ))
+        message,
+    )
+}
+
+/// Replace override `key` of `native` with `entry`, pinned to `read_state`.
+/// A per-item refusal names the occurrence, not the series.
+async fn write_occurrence_entry(
+    calendars: &CalendarRoute,
+    (native, key, consumer): (&str, &str, &str),
+    read_state: String,
+    entry: serde_json::Value,
+    scheduling: Option<bool>,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let id = CalendarEventId::new(native);
+    let mut patch = crate::calendar_event::CalendarEventPatch::default();
+    patch.set_property(
+        format!(
+            "recurrenceOverrides/{}",
+            crate::core::set::escape_json_pointer_token(key)
+        ),
+        entry,
+    );
+    let mut set = CalendarEventSet::new().if_in_state(read_state);
+    if let Some(reply) = scheduling {
+        set = set.send_scheduling_messages(reply);
+    }
+    set.update_item(id.clone(), patch);
+    let mut response = calendars.call(set).await.map_err(to_acct_err(operation))?;
+    response.updated(&id).map_err(event_answer_error(
+        calendars,
+        &CalendarEventId::new(consumer),
+        operation,
+    ))?;
+    Ok(())
+}
+
+/// Edit one patched occurrence: the shared patch is encoded against the
+/// occurrence's effective object, then folded into its stored override.
+///
+/// Refused before any I/O: a repeat-pattern change (an Outlook user cannot
+/// change the pattern of one occurrence either), a move to another calendar,
+/// and a visibility change (RFC 8984 s4.3.5 has the server ignore `privacy`
+/// in an override, so it would silently not apply). A calendar or visibility
+/// equal to the occurrence's own is an echo and dropped. An attendee list
+/// equal to the occurrence's is an echo and dropped too; a changed one is
+/// refused, because the attendee encoder rebuilds the participant map, and a
+/// whole map stored on one occurrence would stop every later answer to the
+/// series from reaching it.
+async fn update_occurrence(
+    calendars: &CalendarRoute,
+    native: &str,
+    key: &str,
+    consumer: &str,
+    mut patch: EventPatch,
+) -> Result<(), AccountError> {
+    let operation = AccountOperation::EventUpdate;
+    let refuse = |message| occurrence_refused(calendars, consumer, operation, message);
+    if patch.changes_recurrence() || patch.recurrence_write().is_some() {
+        return Err(refuse(
+            "the repeat pattern of one occurrence of a JMAP series cannot be changed; edit the series",
+        ));
+    }
+    let (master, read_state) = read_occurrence_master(
+        calendars,
+        native,
+        consumer,
+        patch.expected_version.as_ref(),
+        operation,
+    )
+    .await?;
+    let occurrence = stored_occurrence(&master, key, operation)?
+        .ok_or_else(|| occurrence_absent(calendars, consumer, operation))?;
+    if patch.calendar_id.as_ref() == Some(&occurrence.projected.calendar_id) {
+        patch.calendar_id = None;
+    }
+    if patch.calendar_id.is_some() {
+        return Err(refuse(
+            "one occurrence of a JMAP series cannot move to another calendar; move the series",
+        ));
+    }
+    if patch.visibility == Some(occurrence.projected.visibility) {
+        patch.visibility = None;
+    }
+    if patch.visibility.is_some() {
+        return Err(refuse(
+            "JMAP keeps one privacy for a whole series; change it on the series",
+        ));
+    }
+    // The read projects one location name; written back it would replace
+    // the whole `locations` map, dropping what the name does not carry.
+    if patch.location.as_ref() == Some(&occurrence.projected.location) {
+        patch.location = None;
+    }
+    if patch.attendees.as_ref() == Some(&occurrence.projected.attendees) {
+        patch.attendees = None;
+    }
+    if patch.attendees.is_some() {
+        return Err(refuse(
+            "JMAP cannot change the attendees of one occurrence of a series here",
+        ));
+    }
+    let context = event_context_from_patch(&patch, Some(&occurrence.effective));
+    let mut edits = jmap_patch_from_event_patch(&patch, &context, operation)?.properties;
+    // The encoder writes the all-day flag beside any time bounds, even an
+    // echo of them. Unrequested and equal, it would only pin the flag on this
+    // occurrence and stop it following the series.
+    let all_day = occurrence.effective.show_without_time().unwrap_or(false);
+    if patch.is_all_day.is_none()
+        && edits.get("showWithoutTime") == Some(&serde_json::Value::Bool(all_day))
+    {
+        edits.remove("showWithoutTime");
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    if edits
+        .keys()
+        .any(|pointer| ignored_override_pointer(pointer))
+    {
+        return Err(refuse(
+            "this edit writes a property a JMAP override cannot carry; edit the series",
+        ));
+    }
+    let entry = compose_override(occurrence.entry, &edits).map_err(refuse)?;
+    write_occurrence_entry(
+        calendars,
+        (native, key, consumer),
+        read_state,
+        serde_json::Value::Object(entry),
+        None,
+        operation,
+    )
+    .await
+}
+
+/// Delete one patched occurrence by excluding it. RFC 8984 s4.3.5 removes
+/// an excluded override from the recurrence set whether the rule generates
+/// its key or the override added it, so no rule expansion is needed to
+/// choose; the entry's edits go with it. No scheduling message is sent, as
+/// for a series delete, which destroys without one.
+async fn delete_occurrence(
+    calendars: &CalendarRoute,
+    native: &str,
+    key: &str,
+    consumer: &str,
+    expected_version: Option<bifrost_types::ServerVersion>,
+) -> Result<(), AccountError> {
+    let operation = AccountOperation::EventDelete;
+    let (master, read_state) = read_occurrence_master(
+        calendars,
+        native,
+        consumer,
+        expected_version.as_ref(),
+        operation,
+    )
+    .await?;
+    if stored_occurrence(&master, key, operation)?.is_none() {
+        return Err(occurrence_absent(calendars, consumer, operation));
+    }
+    write_occurrence_entry(
+        calendars,
+        (native, key, consumer),
+        read_state,
+        serde_json::json!({"excluded": true}),
+        None,
+        operation,
+    )
+    .await
+}
+
+/// Answer one patched occurrence: the participant is chosen from the
+/// occurrence's effective participants and its status written into the
+/// override, so the series' own answer is untouched. The reply rule is the
+/// series rule (see [`rsvp_if_version`]); draft-26 s5.9.2.3 has the server
+/// send a REPLY when the effective status changes, and says it should scope
+/// it to the occurrence. The status is written even when it equals the
+/// inherited one (no REPLY is owed then): the user answered this occurrence,
+/// and a later answer to the series must not change it.
+async fn rsvp_occurrence(
+    calendars: &CalendarRoute,
+    native: &str,
+    key: &str,
+    consumer: &str,
+    status: RsvpStatus,
+    expected_version: Option<bifrost_types::ServerVersion>,
+) -> Result<(), AccountError> {
+    let operation = AccountOperation::EventRsvp;
+    let refuse = |message| occurrence_refused(calendars, consumer, operation, message);
+    let (master, read_state) = read_occurrence_master(
+        calendars,
+        native,
+        consumer,
+        expected_version.as_ref(),
+        operation,
+    )
+    .await?;
+    let occurrence = stored_occurrence(&master, key, operation)?
+        .ok_or_else(|| occurrence_absent(calendars, consumer, operation))?;
+    if patches_calendar_address(occurrence.entry) {
+        return Err(refuse(
+            "this JMAP occurrence patches a participant's calendar address, which the server ignores; the answering participant cannot be chosen",
+        ));
+    }
+    let addresses = participant_identity_addresses(calendars, operation).await?;
+    let edits =
+        jmap_rsvp_patch_from_participants(occurrence.effective.participants(), &addresses, status)
+            .map_err(|message| unsupported(operation, message))?
+            .properties;
+    let entry = compose_override(occurrence.entry, &edits).map_err(refuse)?;
+    let reply = !master.is_origin() && status != RsvpStatus::NeedsAction;
+    write_occurrence_entry(
+        calendars,
+        (native, key, consumer),
+        read_state,
+        serde_json::Value::Object(entry),
+        Some(reply),
+        operation,
+    )
+    .await
 }
 
 /// The per-item refusal adapter for a write to one event, scoped to its
@@ -537,7 +811,10 @@ pub(crate) fn rsvp_if_version(
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         let operation = AccountOperation::EventRsvp;
-        refuse_occurrence_write(&calendars, &event, operation)?;
+        if let (native, Some(key)) = split_occurrence_id(&event.0) {
+            return rsvp_occurrence(&calendars, native, key, &event.0, status, expected_version)
+                .await;
+        }
         let expected = super::mutation::caller_state(
             expected_version.as_ref(),
             operation,
