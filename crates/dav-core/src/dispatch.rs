@@ -21,8 +21,9 @@ use bifrost_net::{
     FollowRedirects, HopCredential, HopPolicy, MethodRewrite, Net, coordinate,
 };
 use bifrost_types::{
-    AccountError, AccountId, AccountOperation, ContactId, ErrorScope, EventId, ReconcileAction,
-    RecoveryClass,
+    AccountError, AccountId, AccountOperation, Application, ContactId, ErrorScope, EventId,
+    PartialCommitBuilder, PrimaryLeg, ReconcileAction, RecoveryClass, StepEffect, StepReplay,
+    StepTargets, TargetRef, TargetRole,
 };
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -560,6 +561,9 @@ impl DavDispatch {
             operation,
             effective_url: std::sync::Mutex::new(target.clone()),
             sent_destination: std::sync::Mutex::new(None),
+            redirected_targets: std::sync::Mutex::new(Vec::new()),
+            tracks_destination: request.method == *crate::MOVE,
+            tracks_put_target: request.method == Method::PUT && creates_with_put(&request.headers),
         });
         let mut builder = self
             .net
@@ -629,9 +633,37 @@ impl DavDispatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let mut redirected_targets = std::mem::take(
+            &mut *policy
+                .redirected_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let effect = if request.method == *crate::MOVE {
+            StepEffect::Moved
+        } else {
+            create_put_effect(operation)
+        };
+        let mut candidates = Vec::new();
+        if let Some(target) = reconciliation_target(
+            &effective_request.method,
+            effective_request.url(),
+            &effective_request.headers,
+            sent_destination.as_deref(),
+        ) {
+            let include_current = match &outcome {
+                Ok(response) => response.status.is_success(),
+                Err(error) => current_hop_may_have_committed(error, redirected_targets.len()),
+            };
+            if include_current {
+                candidates.push(target.to_owned());
+            }
+        }
+        candidates.append(&mut redirected_targets);
         match self.wire_outcome(&effective_request, operation, outcome) {
             Ok(mut evidenced) => {
                 evidenced.sent_destination = sent_destination;
+                evidenced.reconciliation_targets = candidates;
                 Ok(evidenced)
             }
             Err(error) => {
@@ -644,47 +676,61 @@ impl DavDispatch {
                         .try_build()
                         .expect("declaring a DAV failure unreplayable cannot invalidate it")
                 };
-                Err(if request.method == *crate::MOVE {
-                    self.scope_uncertain_move(error, sent_destination)
-                } else {
-                    error
-                })
+                Err(self.scope_uncertain_write(error, effect, candidates))
             }
         }
     }
 
-    fn scope_uncertain_move(
+    fn scope_uncertain_write(
         &self,
         error: AccountError,
-        destination: Option<String>,
+        effect: StepEffect,
+        candidates: Vec<String>,
     ) -> AccountError {
-        let Some(destination) = destination else {
-            return error;
-        };
-        if !matches!(
-            error.recovery(),
-            RecoveryClass::Reconcile(advice)
-                if advice.guidance.actions.contains(&ReconcileAction::CheckTarget)
-        ) {
+        if candidates.is_empty()
+            || !matches!(
+                error.recovery(),
+                RecoveryClass::Reconcile(advice)
+                    if advice.guidance.actions.contains(&ReconcileAction::CheckTarget)
+            )
+        {
             return error;
         }
 
-        // A user checking whether a move succeeded needs the destination.
-        // An empty source can also mean another client deleted the item.
-        // Use the recorded header because each redirect can rebase it.
-        let scope = match self.protocol {
-            DavProtocol::CalDav => ErrorScope::Event {
-                id: EventId(destination),
-            },
-            DavProtocol::CardDav => ErrorScope::Contact {
-                id: ContactId(destination),
-            },
-        };
-        error
-            .into_builder()
-            .scope(scope)
+        // A user checking whether a relocation succeeded needs the candidate
+        // destinations. The source can still exist after a copy, or another
+        // client can delete it independently of the MOVE.
+        let mut scopes = Vec::new();
+        for candidate in candidates {
+            let scope = match self.protocol {
+                DavProtocol::CalDav => ErrorScope::Event {
+                    id: EventId(candidate),
+                },
+                DavProtocol::CardDav => ErrorScope::Contact {
+                    id: ContactId(candidate),
+                },
+            };
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        let mut builder = error.into_builder().scope(scopes[0].clone());
+        if scopes.len() > 1 {
+            builder = builder.partial_commit(PartialCommitBuilder::new(PrimaryLeg::new(
+                effect,
+                StepTargets::complete(
+                    scopes
+                        .into_iter()
+                        .map(|scope| TargetRef::new(TargetRole::Destination, scope))
+                        .collect(),
+                ),
+                StepReplay::Blocking,
+                Application::Uncertain,
+            )));
+        }
+        builder
             .try_build()
-            .expect("valid DAV MOVE reconciliation scope")
+            .expect("valid DAV write reconciliation targets")
     }
 
     /// Turn one `bifrost-net` outcome into a `DavResponse` or a classified
@@ -710,9 +756,9 @@ impl DavDispatch {
                 // including its proven-refusal predicate. A 429 then 412 is a
                 // real conflict; a possibly committed redirect then 412 needs
                 // read-back. An enterprise user must not blindly retry a write
-                // whose earlier result is unknown. A terminal 405/501 denies
-                // the method itself, which no earlier attempt can have caused,
-                // so MOVE still falls back to copy-then-delete after a hop.
+                // whose earlier result is unknown. A terminal 405/501 only
+                // refuses that hop. After an uncertain MOVE, the user needs
+                // read-back before the copy-and-delete fallback can write.
                 let method_refused = matches!(
                     response.status,
                     StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -720,7 +766,9 @@ impl DavDispatch {
                 let earlier_may_have_committed = earlier_attempt_may_have_committed(&response);
                 if !request.replayable()
                     && !response.status.is_success()
-                    && !method_refused
+                    && (!method_refused
+                        || request.method == *crate::MOVE
+                        || (request.method == Method::PUT && creates_with_put(&request.headers)))
                     && earlier_may_have_committed
                 {
                     return Err(into_account_error(
@@ -739,6 +787,7 @@ impl DavDispatch {
                     },
                     earlier_may_have_committed,
                     sent_destination: None,
+                    reconciliation_targets: Vec::new(),
                 })
             }
             Err(error) => {
@@ -891,7 +940,7 @@ impl DavDispatch {
         request: DavRequest,
         operation: AccountOperation,
     ) -> Result<Evidenced, AccountError> {
-        let evidence = self.send_evidenced_request(request, operation).await?;
+        let mut evidence = self.send_evidenced_request(request, operation).await?;
         let response = &evidence.response;
         if response.status != StatusCode::MULTI_STATUS {
             return Ok(evidence);
@@ -909,6 +958,9 @@ impl DavDispatch {
                 ));
             }
             MutationVerdict::Failed(_) => {
+                if !evidence.reconciliation_targets.is_empty() {
+                    evidence.reconciliation_targets.remove(0);
+                }
                 "a member refusal after an earlier attempt that may have committed"
             }
             MutationVerdict::Unreadable(why) => why,
@@ -916,7 +968,7 @@ impl DavDispatch {
         // The user expects confirmation that the item was saved. Read back
         // an uncertain write before retrying a create or sending another
         // scheduling update.
-        Err(response_read_error(
+        let error = response_read_error(
             operation,
             format!("DAV PUT answered 207 with an uncertain outcome: {why}"),
             self.protocol,
@@ -924,7 +976,12 @@ impl DavDispatch {
         .into_builder()
         .idempotency_override(false)
         .try_build()
-        .expect("valid uncertain PUT outcome classification"))
+        .expect("valid uncertain PUT outcome classification");
+        Err(self.scope_uncertain_write(
+            error,
+            create_put_effect(operation),
+            evidence.reconciliation_targets,
+        ))
     }
 
     pub(crate) async fn send_delete_request(
@@ -1075,6 +1132,7 @@ impl DavDispatch {
             response,
             sent_destination,
             earlier_may_have_committed,
+            mut reconciliation_targets,
         } = self.send_evidenced_request(request, operation).await?;
         // RFC 4918 section 9.9.4: a 207 reports a MOVE that failed for some
         // member, and a server may answer one even for a single resource. An
@@ -1092,6 +1150,9 @@ impl DavDispatch {
                 // that may have committed (net refuses an outer non-2xx in that
                 // case, but a 207 is 2xx) leaves the move unresolved.
                 MutationVerdict::Failed(_) if earlier_may_have_committed => {
+                    if !reconciliation_targets.is_empty() {
+                        reconciliation_targets.remove(0);
+                    }
                     MutationVerdict::Unreadable(
                         "a member refusal after an earlier attempt that may have committed",
                     )
@@ -1121,7 +1182,11 @@ impl DavDispatch {
                     .idempotency_override(false)
                     .try_build()
                     .expect("valid unreadable MOVE outcome classification");
-                    return Err(self.scope_uncertain_move(error, sent_destination));
+                    return Err(self.scope_uncertain_write(
+                        error,
+                        StepEffect::Moved,
+                        reconciliation_targets,
+                    ));
                 }
                 MutationVerdict::Completed => {}
             }
@@ -1167,6 +1232,9 @@ struct DavHopPolicy {
     effective_url: std::sync::Mutex<crate::DavHref>,
     /// The `Destination` header of the last hop sent, if it carried one.
     sent_destination: std::sync::Mutex<Option<String>>,
+    redirected_targets: std::sync::Mutex<Vec<String>>,
+    tracks_destination: bool,
+    tracks_put_target: bool,
 }
 
 impl DavHopPolicy {
@@ -1231,6 +1299,26 @@ impl HopPolicy for DavHopPolicy {
             let value =
                 HeaderValue::from_str(&rebased).map_err(|error| self.local(error.to_string()))?;
             headers.insert(HeaderName::from_static(DESTINATION), value);
+        }
+        let target = if self.tracks_destination {
+            self.sent_destination
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        } else {
+            self.tracks_put_target.then(|| {
+                self.effective_url
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_str()
+                    .to_owned()
+            })
+        };
+        if let Some(target) = target {
+            self.redirected_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(target);
         }
         Ok(())
     }
@@ -1457,6 +1545,70 @@ pub struct Evidenced {
     /// The `Destination` header the final hop carried (MOVE, COPY), as
     /// rewritten for that hop after any redirects.
     pub sent_destination: Option<String>,
+    reconciliation_targets: Vec<String>,
+}
+
+fn current_hop_may_have_committed(error: &NetError, followed_redirects: usize) -> bool {
+    if matches!(
+        error.terminal(),
+        NetError::Status {
+            code: StatusCode::PRECONDITION_FAILED,
+            ..
+        }
+    ) {
+        return false;
+    }
+    let mut direct = bifrost_net::AttemptLedger::default();
+    let ledger = match error {
+        NetError::AttemptHistory { evidence, .. } | NetError::LocalHold { evidence, .. } => {
+            evidence.ledger()
+        }
+        _ => {
+            direct.record_error(error, false);
+            &direct
+        }
+    };
+    let mut outcomes = ledger.outcomes().iter();
+    // Each header rewrite follows a recorded redirect response. Earlier
+    // same-hop attempts (including auth/rate refusals) belong to that URL.
+    for _ in 0..followed_redirects {
+        if outcomes.find(|outcome| matches!(outcome, bifrost_net::AttemptOutcome::Response(status) if status.is_redirection())).is_none() {
+            return false;
+        }
+    }
+    let mut current = bifrost_net::AttemptLedger::default();
+    for outcome in outcomes {
+        current.record(*outcome, false);
+    }
+    current.verdict() == bifrost_net::CommitEvidence::MayHaveCommitted
+}
+
+fn create_put_effect(operation: AccountOperation) -> StepEffect {
+    // A create-only PUT during an update is the relocation fallback's copy.
+    // Read-back can check its known destination without a client-id search.
+    match operation {
+        AccountOperation::ContactUpdate | AccountOperation::EventUpdate => StepEffect::Copied,
+        _ => StepEffect::Created,
+    }
+}
+
+fn creates_with_put(headers: &HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::IF_NONE_MATCH)
+        .is_some_and(|value| value == "*")
+}
+
+fn reconciliation_target<'a>(
+    method: &Method,
+    url: &'a str,
+    headers: &HeaderMap,
+    destination: Option<&'a str>,
+) -> Option<&'a str> {
+    if method == *crate::MOVE {
+        destination
+    } else {
+        (*method == Method::PUT && creates_with_put(headers)).then_some(url)
+    }
 }
 
 /// The one reading of "an earlier attempt may have committed": replay every
@@ -2450,23 +2602,22 @@ mod tests {
             assert!(reconciles(&error), "status {code}: {error:?}");
             assert_eq!(transcripts(&script).len(), 2);
         }
-        // A method refusal cannot be caused by an earlier hop, so the MOVE
-        // copy-then-delete fallback still sees it as data.
+        // A refusal on the new hop leaves the earlier MOVE unresolved.
         for code in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::NOT_IMPLEMENTED] {
             let script = dav_script([
                 dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/relocated"),
                 answer(code),
             ]);
             let dispatch = scripted_dispatch(scripted_dav_net(&script));
-            let response = dispatch
+            let error = dispatch
                 .send_raw_request(
                     DavRequest::new(crate::MOVE.clone(), format!("{BASE}/one.ics"))
                         .replay(bifrost_net::ReplayPolicy::Never),
                     AccountOperation::EventUpdate,
                 )
                 .await
-                .unwrap();
-            assert_eq!(response.status, code);
+                .unwrap_err();
+            assert!(reconciles(&error));
             assert_eq!(transcripts(&script).len(), 2);
         }
     }
@@ -2918,12 +3069,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_uncertain_move_names_the_last_hops_destination() {
+    async fn an_uncertain_move_names_each_candidate_destination() {
         for (protocol, operation) in [
             (DavProtocol::CalDav, AccountOperation::EventUpdate),
             (DavProtocol::CardDav, AccountOperation::ContactUpdate),
         ] {
-            for outcome in [dav_dropped_after_send(), answer(StatusCode::MULTI_STATUS)] {
+            for (outcome, final_is_candidate) in [
+                (dav_dropped_after_send(), true),
+                (answer(StatusCode::MULTI_STATUS), true),
+                (answer(StatusCode::PRECONDITION_FAILED), false),
+                (answer(StatusCode::METHOD_NOT_ALLOWED), false),
+                (
+                    replay_dav_response(
+                        StatusCode::MULTI_STATUS,
+                        r#"<multistatus xmlns="DAV:"><response><href>/card.vcf</href><status>HTTP/1.1 412 Precondition Failed</status></response></multistatus>"#,
+                    ),
+                    false,
+                ),
+            ] {
                 let script = dav_script([
                     dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/x/card.vcf"),
                     dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/p/q/r/card.vcf"),
@@ -2943,17 +3106,93 @@ mod tests {
                 assert!(reconciles(&error));
                 let sent = transcripts(&script);
                 assert_eq!(sent.len(), 3);
-                let last_destination = sent[2].headers[DESTINATION].to_str().unwrap();
-                assert_ne!(last_destination, destination);
-                match (protocol, error.scope()) {
-                    (DavProtocol::CalDav, Some(ErrorScope::Event { id })) => {
-                        assert_eq!(id.0, last_destination);
-                    }
-                    (DavProtocol::CardDav, Some(ErrorScope::Contact { id })) => {
-                        assert_eq!(id.0, last_destination);
-                    }
-                    _ => panic!("expected a typed MOVE destination: {:?}", error.scope()),
+                let sent_destinations: Vec<_> = sent
+                    .iter()
+                    .map(|hop| hop.headers[DESTINATION].to_str().unwrap())
+                    .collect();
+                let record = error.partial_commit().expect("multiple MOVE targets");
+                let targets = &record.primary().targets.refs;
+                let ids: Vec<_> = targets
+                    .iter()
+                    .map(|target| {
+                        assert_eq!(target.role, TargetRole::Destination);
+                        match (protocol, &target.scope) {
+                            (DavProtocol::CalDav, ErrorScope::Event { id }) => id.0.as_str(),
+                            (DavProtocol::CardDav, ErrorScope::Contact { id }) => id.0.as_str(),
+                            _ => panic!("expected a typed MOVE destination: {:?}", target.scope),
+                        }
+                    })
+                    .collect();
+                if final_is_candidate {
+                    assert_eq!(
+                        ids,
+                        [
+                            sent_destinations[2],
+                            sent_destinations[0],
+                            sent_destinations[1]
+                        ]
+                    );
+                } else {
+                    assert_eq!(ids, sent_destinations[..2]);
                 }
+                assert_eq!(
+                    error.scope().and_then(ErrorScope::object_id),
+                    ids.first().copied()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_create_put_names_its_effective_destination() {
+        for (protocol, operation) in [
+            (DavProtocol::CalDav, AccountOperation::EventUpdate),
+            (DavProtocol::CardDav, AccountOperation::ContactUpdate),
+        ] {
+            for outcome in [dav_dropped_after_send(), answer(StatusCode::MULTI_STATUS)] {
+                let script = dav_script([
+                    answer(StatusCode::METHOD_NOT_ALLOWED),
+                    dav_redirect(StatusCode::TEMPORARY_REDIRECT, "/effective-copy"),
+                    outcome,
+                ]);
+                let dispatch = protocol_dispatch(scripted_dav_net(&script), protocol);
+                let destination = format!("{BASE}/copy");
+                assert!(
+                    dispatch
+                        .move_resource(&format!("{BASE}/original"), &destination, None, operation)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let error = dispatch
+                    .send_put_request(
+                        DavRequest::new(Method::PUT, &destination)
+                            .replay(bifrost_net::ReplayPolicy::Never)
+                            .header("If-None-Match", "*")
+                            .body("copy"),
+                        operation,
+                    )
+                    .await
+                    .expect_err("the copy is unconfirmed");
+                assert!(reconciles(&error));
+                assert_eq!(
+                    error.scope().and_then(ErrorScope::object_id),
+                    Some(format!("{BASE}/effective-copy").as_str())
+                );
+                let sent = transcripts(&script);
+                assert_eq!(sent.len(), 3);
+                assert_eq!(sent[2].method, Method::PUT);
+                let record = error
+                    .partial_commit()
+                    .expect("both copy locations are possible");
+                let targets: Vec<_> = record
+                    .primary()
+                    .targets
+                    .refs
+                    .iter()
+                    .map(|target| target.scope.object_id().unwrap())
+                    .collect();
+                assert_eq!(targets, [format!("{BASE}/effective-copy"), destination]);
             }
         }
     }

@@ -1253,8 +1253,9 @@ Supported calendar primitives:
   made relative to the pre-hop URL and joined onto the post-hop one, so a
   cross-collection move stays cross-collection in the new namespace, and a
   destination on a different origin than the source is left verbatim, and the
-  rebased destination is what the rest of the relocation addresses. Only 405 and
-  501 mean "no MOVE support"; 412 (destination occupied, or the source no longer
+  rebased destination is what the rest of the relocation addresses. A 405 or
+  501 permits fallback when every earlier attempt is known to have refused.
+  A direct 412 (destination occupied, or the source no longer
   matching the MOVE's `If-Match`; the answer does not say which, and both are
   `ConcurrencyConflict`) and 502 (destination refused) stay real errors. A
   207 Multi-Status (RFC 4918 section 9.9.4) is read by each member's
@@ -1273,9 +1274,12 @@ Supported calendar primitives:
   acknowledged attempt and the idempotency override set to false, so it derives
   `Reconcile(CheckTarget)` like a MOVE dropped mid-flight. The error's
   `ErrorScope::Event` (CalDAV) or `ErrorScope::Contact` (CardDAV) names the
-  recorded `Destination`, including any rebasing across redirects. Check
-  that URL because an empty source can mean either the move succeeded or
-  another client deleted the item.
+  recorded `Destination` of a hop that may have committed. When several
+  distinct destinations are possible, the uncertain MOVE's partial-commit
+  record lists them as typed destination targets. A final refusal excludes
+  that hop's destination unless another hop also used it. Read back the
+  candidates because an empty source can also mean another client deleted
+  the item.
 
   **A move with edits never overwrites a concurrent edit.** The edits were
   built from the fetched body, so they may only replace that exact body. The
@@ -1300,8 +1304,11 @@ Supported calendar primitives:
   A server without MOVE falls back to PUT-to-new then DELETE-from-old. That
   order is the recoverable one: a failed copy leaves the event exactly where it
   was, while a failed delete leaves it readable in two places. A move-only
-  patch copies the body as fetched, not a re-serialisation. Before the delete
-  the source is read again: already gone is the cleanup's end state; a body
+  patch copies the body as fetched, not a re-serialisation. An uncertain copy
+  puts the effective PUT destination in the error scope and records any other
+  candidates from the redirect chain. The source stays in place while the
+  user checks whether a second copy exists. After a confirmed copy, the source
+  is read again: already gone is the cleanup's end state; a body
   other than the one copied (edited or replaced since the fetch) is kept and
   reported as `ConcurrencyConflict` with the committed Copied step, since
   deleting it would destroy the other client's change while the copy made the
@@ -1859,10 +1866,10 @@ a queued 405. A direct 412, including one after proven 401/429 refusals, remains
 a conflict. Before consuming a non-success response on an unreplayable request,
 DAV feeds the earlier outcomes through net's `AttemptLedger`; earlier possible
 commits go through `Response::into_status_error` and reconciliation instead of
-triggering a false conflict. A terminal 405/501 is exempt: it denies the method
-itself, which no earlier hop can cause, so MOVE still falls back to
-copy-then-delete after a redirect. No private refusal list or response
-reconstruction from net errors remains.
+triggering a false conflict. For MOVE and create-PUT this includes a terminal
+405/501 after a possibly committed hop. Only a conclusive MOVE refusal can
+start copy-then-delete, because the earlier destination may already hold the
+item.
 
 **Multi-step failures preserve the leaf.** Relocation returns shared
 Before, MovedThenPut or CopiedThenDelete progress, and the public update attaches
@@ -1917,7 +1924,10 @@ An unreadable propstat status refuses its staged properties, so an
 unconfirmed value cannot advance sync or direct discovery. Readers discard
 unreadable hrefs so a listing or discovery cannot target a URL taken from
 partial text. A mutation member with an unreadable href requires
-reconciliation.
+reconciliation. Text-only properties with child elements are treated as
+missing. This applies to collection markers in propstats and to document-level
+sync tokens. A client must never move its sync frontier to a text fragment
+from a malformed value.
 
 `ResponseParts<P>` owns everything that is not a property name: whether a
 `<response>` is open, the `<href>`, the response-level `<status>`, which

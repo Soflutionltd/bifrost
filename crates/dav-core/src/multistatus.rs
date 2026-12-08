@@ -546,7 +546,7 @@ pub trait MultiStatusSink {
         let _ = (name, stack, parts);
     }
 
-    /// A closing element inside a `<response>` with its accumulated text.
+    /// A closing leaf inside a `<response>` with its accumulated text.
     /// `parent` is the enclosing element's resolved name.
     fn property(
         &mut self,
@@ -558,7 +558,7 @@ pub trait MultiStatusSink {
         let _ = (parent, name, text, parts);
     }
 
-    /// A closing element OUTSIDE any `<response>` - the document-level
+    /// A closing leaf outside any `<response>` - the document-level
     /// `<sync-token>`, for instance.
     fn document_property(&mut self, parent: Option<&XmlName>, name: &XmlName, text: &str) {
         let _ = (parent, name, text);
@@ -583,6 +583,7 @@ impl ScalarElement {
         stack: &mut Vec<XmlName>,
         text_depth: &mut usize,
         text: &mut String,
+        is_property_scalar: bool,
     ) -> bool {
         let depth = stack.len();
         if self.depth.is_some() {
@@ -606,9 +607,10 @@ impl ScalarElement {
             return true;
         }
         if matches!(event, Event::Start(_))
-            && name.is_some_and(|name| {
-                name.is(DAV_NAMESPACE, "href") || name.is(DAV_NAMESPACE, "status")
-            })
+            && (is_property_scalar
+                || name.is_some_and(|name| {
+                    name.is(DAV_NAMESPACE, "href") || name.is(DAV_NAMESPACE, "status")
+                }))
         {
             self.depth = Some(depth + 1);
         }
@@ -679,6 +681,20 @@ pub fn parse_multistatus<S: MultiStatusSink>(
             &mut stack,
             &mut text_depth,
             &mut text,
+            name.as_ref().is_some_and(|name| {
+                let local = name.local();
+                matches!(
+                    local,
+                    "sync-token"
+                        | "getctag"
+                        | "getetag"
+                        | "displayname"
+                        | "calendar-color"
+                        | "getcontenttype"
+                        | "calendar-data"
+                        | "address-data"
+                ) && name.is(property_namespace(local), local)
+            }),
         ) {
             continue;
         }
@@ -732,17 +748,6 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                         sink.element(name, &stack, &mut parts);
                     }
                 }
-                // Then the same text reset `Start` and `End` do, unconditionally
-                // and after the status branch above, which reads no text. An
-                // empty child is a child: `<getetag>abc<foo/>def</getetag>` must
-                // yield the same `def` a non-empty `<foo></foo>` yields, or the
-                // accumulated value depends on whether the server chose the
-                // self-closing spelling. Safe for every property read through
-                // this driver - all of them are PCDATA-only by their schema
-                // (etag, ctag, sync-token, displayname, colour, content type,
-                // calendar-data, address-data); the structured ones
-                // (`resourcetype`, `privilege`, home sets) are read through
-                // `element` and hrefs, never through accumulated text.
                 text_depth = stack.len() + 1;
                 text.clear();
             }
@@ -770,10 +775,10 @@ pub fn parse_multistatus<S: MultiStatusSink>(
                         && name.is(DAV_NAMESPACE, "status")
                     {
                         parts.staged_status = Some(MemberStatus::parse_text(&text, has_child));
-                    } else {
+                    } else if !has_child {
                         sink.property(parent, name, &text, &mut parts);
                     }
-                } else {
+                } else if !has_child {
                     sink.document_property(parent, name, &text);
                 }
                 if name.is(DAV_NAMESPACE, "propstat") {
@@ -858,6 +863,7 @@ pub fn extract_href_properties_in_namespace(
             &mut stack,
             &mut text_depth,
             &mut text,
+            false,
         ) {
             continue;
         }
@@ -998,12 +1004,19 @@ pub fn parse_collection_property_in_namespace(
             Event::End(element) => Some(resolved_xml_name(resolved, element.name().as_ref())),
             _ => None,
         };
+        let is_property_scalar = name
+            .as_ref()
+            .is_some_and(|name| name.is(target_namespace, property_name))
+            && stack
+                .last()
+                .is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"));
         if scalar.skip_markup(
             &event,
             name.as_ref(),
             &mut stack,
             &mut text_depth,
             &mut text,
+            is_property_scalar,
         ) {
             continue;
         }
@@ -1044,7 +1057,11 @@ pub fn parse_collection_property_in_namespace(
                 if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
                     && name.is(target_namespace, property_name)
                 {
-                    staged = trimmed(&text);
+                    // Child markup cannot supply a new sync frontier. Users
+                    // expect changes to remain visible when a marker is malformed.
+                    if text_depth == stack.len() {
+                        staged = trimmed(&text);
+                    }
                 } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "propstat"))
                     && name.is(DAV_NAMESPACE, "status")
                 {
@@ -1749,37 +1766,18 @@ mod tests {
         );
     }
 
-    /// An empty child element resets the text accumulator exactly as a
-    /// `Start` does. Without it the spelling of a child decides the value:
-    /// `<data>abc<x/>def</data>` accumulated `abcdef` while the identical
-    /// `<data>abc<x></x>def</data>` yielded `def`.
-    ///
-    /// Ablation: drop the `text.clear()` from the `Empty` arm and the first
-    /// assertion reads `abcdef`.
     #[test]
-    fn an_empty_child_element_resets_the_text_accumulator() {
-        let sink = run(r#"<D:multistatus xmlns:D="DAV:"><D:response>
-          <D:href>/c/one</D:href>
-          <D:propstat><D:prop><D:data>abc<D:x/>def</D:data></D:prop>
-          <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
-          </D:response></D:multistatus>"#);
-
-        assert_eq!(
-            sink.fetched,
-            vec![("/c/one".to_string(), "def".to_string())],
-            "the empty child resets the accumulator, as a non-empty one does"
-        );
-
-        let paired = run(r#"<D:multistatus xmlns:D="DAV:"><D:response>
-          <D:href>/c/one</D:href>
-          <D:propstat><D:prop><D:data>abc<D:x></D:x>def</D:data></D:prop>
-          <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
-          </D:response></D:multistatus>"#);
-
-        assert_eq!(
-            sink.fetched, paired.fetched,
-            "the self-closing spelling of a child cannot change the value"
-        );
+    fn member_properties_with_child_markup_do_not_supply_text() {
+        for child in ["<D:x/>", "<D:x></D:x>"] {
+            let sink = run(&format!(
+                r#"<D:multistatus xmlns:D="DAV:"><D:response>
+              <D:href>/c/one</D:href>
+              <D:propstat><D:prop><D:data>abc{child}def</D:data></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+              </D:response></D:multistatus>"#
+            ));
+            assert!(sink.fetched.is_empty());
+        }
     }
 
     #[test]
@@ -1836,22 +1834,29 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_child_element_resets_collection_property_text() {
-        let ctag = r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">
-          <D:response><D:href>/c/</D:href>
-          <D:propstat><D:prop><CS:getctag>stale<D:x/>fresh</CS:getctag></D:prop>
-          <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
-          </D:response></D:multistatus>"#;
-
-        assert_eq!(
-            parse_collection_property_in_namespace(
-                ctag,
-                "http://calendarserver.org/ns/",
-                "getctag"
-            )
-            .expect("valid XML"),
-            Some("fresh".to_string())
-        );
+    fn collection_property_with_child_markup_does_not_supply_a_marker() {
+        for (ns, name) in [
+            (DAV_NAMESPACE, "sync-token"),
+            ("http://calendarserver.org/ns/", "getctag"),
+        ] {
+            for child in [
+                "<D:x/>",
+                "<D:x></D:x>",
+                "<D:status>HTTP/1.1 200 OK</D:status>",
+            ] {
+                let xml = format!(
+                    r#"<D:multistatus xmlns:D="DAV:" xmlns:T="{ns}">
+                  <D:response><D:href>/c/</D:href>
+                  <D:propstat><D:prop><T:{name}>stale{child}fresh</T:{name}></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+                  </D:response></D:multistatus>"#
+                );
+                assert_eq!(
+                    parse_collection_property_in_namespace(&xml, ns, name).unwrap(),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
