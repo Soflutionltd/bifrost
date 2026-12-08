@@ -2033,8 +2033,8 @@ fn a_search_page_envelope_is_validated_before_it_can_end_the_walk() {
     );
 }
 
-/// BITES end to end, and this is the residual `reference/jmap.md` used to
-/// record as undetectable: a server that omits `total` and IGNORES
+/// BITES end to end, and covers the case `reference/jmap/paging.md`
+/// "Envelope validation" names detectable: a server that omits `total` and IGNORES
 /// `position` re-serves its first page forever, and the walk never
 /// terminates.
 ///

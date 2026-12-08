@@ -1620,7 +1620,7 @@ impl Client {
 
     /// Currently unwired: session divergence is handled by the lifecycle path,
     /// which wakes on a watch channel rather than polling. Kept and disclosed
-    /// in `reference/jmap.md` rather than deleted - an audit finding it
+    /// in `reference/jmap/transport.md` rather than deleted - an audit finding it
     /// uncalled has found a recorded state, not dead code.
     #[allow(dead_code)] // Explicit protocol session refresh.
     pub(crate) async fn refresh_session(&self) -> crate::Result<()> {

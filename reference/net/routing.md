@@ -177,7 +177,7 @@ checks it on every authenticated hop before token lookup, retags included.
 Graph sets it to its API origin and Google to its four configured bases
 (Gmail, People, Calendar, Drive). `None` leaves admission to the protocol:
 DAV has no account bearer (its hop policy mints each credential), and JMAP
-keeps its own provenance rule ([jmap.md](../jmap.md), "Which URLs may carry
+keeps its own provenance rule ([jmap/transport.md](../jmap/transport.md), "Which URLs may carry
 the credential"). An injected handle keeps the restriction it was given.
 `HopPolicy` stays the authority for credentials it selects.
 

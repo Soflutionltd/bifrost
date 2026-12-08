@@ -147,7 +147,7 @@ impl ReqwestTransport {
         // put a variable in the host, so no finite set describes them, and a
         // set replaced per session would refuse outstanding requests built on
         // an earlier snapshot. A destination newtype was declined too, as it
-        // would only guard prospective callers. reference/jmap.md "Which URLs
+        // would only guard prospective callers. reference/jmap/transport.md "Which URLs
         // may carry the credential" carries the full reasoning; revisit only
         // if a feature fetches an arbitrary resource URL with the credential.
         let mut spec = AccountSpec::new(authorization.optional_account_token_source());

@@ -578,7 +578,7 @@ impl Client {
         // This dial bypasses net's request pipeline, so no account origin set
         // could see it. The credential's admission here is provenance: `url`
         // is the session capability's own WebSocket URL (see the transport
-        // constructor and reference/jmap.md "Which URLs may carry the
+        // constructor and reference/jmap/transport.md "Which URLs may carry the
         // credential").
         let tcp = self
             .transport()

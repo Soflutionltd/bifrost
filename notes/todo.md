@@ -228,7 +228,7 @@ by the yardstick, then build.
 
 - **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
   `save_to_sent = Some(false)` is a documented provider limit on JMAP
-  `draft_send` (the draft is filed anyway; `reference/jmap.md`), because the
+  `draft_send` (the draft is filed anyway; `reference/jmap/send.md`), because the
   decline means destroying the caller's own Email. Doing it safely needs: the
   existing `$draft` preflight; destroy only when Drafts is the Email's only
   membership, else a path patch removing Drafts and `$draft`; a Drafts role
