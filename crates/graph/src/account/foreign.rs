@@ -348,6 +348,11 @@ pub(crate) fn parse_thread_id(id: &ThreadId) -> ParsedThreadId {
     }
 }
 
+/// A REST mail identity must survive mailbox qualification without changing routes.
+pub(crate) fn valid_rest_mail_native(id: &str) -> bool {
+    !id.is_empty() && !id.contains([PUBLIC_SEP, FOREIGN_SEP])
+}
+
 /// Parse an `ObjectId` back into a `ParsedMessageId`. The public-folder form
 /// is checked first (its `PUBLIC_SEP` is the more specific marker), then the
 /// foreign-mailbox form; an id with neither separator is a primary-mailbox

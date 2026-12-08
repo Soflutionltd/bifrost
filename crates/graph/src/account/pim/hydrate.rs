@@ -8,7 +8,6 @@ use bifrost_types::FlagSet;
 use bifrost_types::{
     AccountError, AccountOperation, Address, AttachmentSource, ErrorScope, FolderId,
     HydrationProjection, Importance, MembershipScope, Message, MessageAttachment, ObjectId,
-    ThreadId,
 };
 use serde_json::Value;
 use std::time::SystemTime;
@@ -277,10 +276,7 @@ pub(super) fn message_from_value(
     };
     Ok(Message {
         id,
-        thread_id: value
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .map(|id| ThreadId(crate::account::foreign::qualify_with_owner(owner, id))),
+        thread_id: conversation_id_from_value(value, owner),
         from: value
             .get("from")
             .and_then(address_from_recipient)

@@ -376,7 +376,12 @@ pub(super) fn qualify_draft_parts(
 
 fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
     let id = ObjectId(email.id().map(ToString::to_string).unwrap_or_default());
-    let thread_id = email.thread_id().map(|id| ThreadId(id.to_string()));
+    // Match search so a lone result opens without a thread, even after
+    // the caller qualifies the message for its owning account.
+    let thread_id = email
+        .thread_id()
+        .filter(|id| !id.as_str().is_empty())
+        .map(|id| ThreadId(id.to_string()));
     let memberships = email
         .mailbox_ids()
         .into_iter()
@@ -517,6 +522,14 @@ fn attachment_source(part: &EmailBodyPart) -> Option<AttachmentSource> {
             encoding: BlobEncoding::Raw8Bit,
         },
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn hydration_treats_an_empty_thread_id_as_no_thread() {
+    let email = serde_json::from_value(serde_json::json!({"id": "M1", "threadId": ""})).unwrap();
+    let message = email_to_message(email, HydrationProjection::Headers);
+    assert_eq!(message.thread_id, None);
 }
 
 #[cfg(test)]

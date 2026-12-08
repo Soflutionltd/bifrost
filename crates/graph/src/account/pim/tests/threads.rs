@@ -491,63 +491,52 @@ async fn partial_commit_delete_thread_keeps_earlier_chunks() {
     assert_eq!(client.take_rest_requests().len(), 4);
 }
 
-/// A chunk refused locally, before its `$batch` is sent, still reports the
-/// chunks already committed. The refusal comes from `message_batch_url`: the
-/// server named a member id holding the shared-mailbox separator, so it
-/// parses as a message of a mailbox this account does not have.
+// A malformed row after a valid member must fail the whole lookup. With
+// one message per batch, writing before admission would destroy the first.
 #[tokio::test]
-async fn partial_commit_delete_thread_keeps_earlier_chunks_on_a_local_refusal() {
-    let client = GraphClient::new("token");
-    client.script_rest([
-        ScriptedRestResponse::json(
+async fn malformed_thread_members_are_refused_before_any_write() {
+    for id in ["", "shared@example.com\u{1f}item", "folder\u{1e}item"] {
+        let client = GraphClient::new("token");
+        let members = ScriptedRestResponse::json(
             reqwest::StatusCode::OK,
             json!({"value":[
-                {"id":"a","parentFolderId":"TrashId","changeKey":"a-tag"},
-                {"id":"rogue\u{1f}b","parentFolderId":"TrashId","changeKey":"b-tag"}
+                {"id":"valid","parentFolderId":"TrashId","changeKey":"a-tag"},
+                {"id":id,"parentFolderId":"TrashId","changeKey":"b-tag"}
             ]}),
-        ),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id":"TrashId"})),
-        ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
-            json!({"responses":[{"id":"0","status":204}]}),
-        ),
-    ]);
-    let mut account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
-    account.capabilities.batching_policy.max_items = 1;
-    let error = delete_thread(
-        account,
-        ThreadId("conversation".into()),
-        Some(ContainerId("TrashId".into())),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        client.take_rest_requests().len(),
-        3,
-        "the refused chunk is never sent"
-    );
-    let record = error
-        .partial_commit()
-        .expect("the first chunk's destroy committed");
-    assert_eq!(
-        record.primary().application,
-        bifrost_types::Application::NotApplied
-    );
-    assert_eq!(
-        record.primary().targets.refs[0].scope,
-        ErrorScope::Message {
-            id: ObjectId("rogue\u{1f}b".into())
+        );
+        client.script_rest([members.clone(), members.clone(), members]);
+        let mut account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        account.capabilities.batching_policy.max_items = 1;
+        let thread = ThreadId("conversation".into());
+        let id_lookup = resolve_target_ids(
+            &account,
+            MutationTarget::Thread(thread.clone()),
+            AccountOperation::MoveThread,
+        )
+        .await
+        .unwrap_err();
+        let value_lookup = delete_thread(
+            account.clone(),
+            thread.clone(),
+            Some(ContainerId("TrashId".into())),
+        )
+        .await
+        .unwrap_err();
+        let hydration = thread_hydrate(account, thread).await.unwrap_err();
+        for error in [id_lookup, value_lookup, hydration] {
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation),
+                "{id:?}"
+            );
+            assert!(error.partial_commit().is_none(), "{id:?}");
         }
-    );
-    assert_eq!(record.steps().len(), 1);
-    assert_eq!(
-        record.steps()[0].effect(),
-        Some(bifrost_types::StepEffect::Deleted)
-    );
-    assert_eq!(
-        record.steps()[0].targets().refs[0].scope,
-        ErrorScope::Message {
-            id: ObjectId("a".into())
-        }
-    );
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.contains("/me/messages?"))
+        );
+    }
 }

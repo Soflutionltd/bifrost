@@ -41,7 +41,13 @@ fn shared_clients_for_tests(mailboxes: &[&str]) -> HashMap<String, GraphClient> 
 /// stays reachable through message search.
 #[tokio::test]
 async fn thread_search_reports_a_hit_without_a_usable_conversation_id_as_unplaced() {
-    for conversation in [json!(null), json!(""), json!(7)] {
+    for conversation in [
+        json!(null),
+        json!(""),
+        json!(7),
+        json!("shared@example.com\u{1f}thread"),
+        json!("folder\u{1e}thread"),
+    ] {
         let primary = GraphClient::new("token");
         let page = json!({
             "value": [
@@ -92,23 +98,29 @@ async fn thread_search_reports_a_hit_without_a_usable_conversation_id_as_unplace
     }
 }
 
-/// A hit with an empty message id names nothing any door can open, so it
-/// fails the page rather than riding the unplaced lane as an empty id.
 #[tokio::test]
-async fn thread_search_refuses_a_hit_with_an_empty_message_id() {
-    let primary = GraphClient::new("token");
-    primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
-        json!({ "value": [{ "id": "", "conversationId": null }] }),
-    )]);
-    let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
-    let error = search(account, SearchRequest::default())
-        .await
-        .expect_err("an empty message id fails the page");
-    assert_eq!(
-        *error.kind(),
-        AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
-    );
+async fn search_refuses_hits_with_invalid_native_message_ids() {
+    for id in ["", "shared@example.com\u{1f}item", "folder\u{1e}item"] {
+        let primary = GraphClient::new("token");
+        let page = json!({ "value": [{ "id": id, "conversationId": null }] });
+        primary.script_rest([
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
+            ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+        ]);
+        let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
+        let thread_error = search(account.clone(), SearchRequest::default())
+            .await
+            .expect_err("an invalid message id fails the thread search page");
+        let message_error = search_messages(account, SearchRequest::default())
+            .await
+            .expect_err("an invalid message id fails the message search page");
+        for error in [thread_error, message_error] {
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
+            );
+        }
+    }
 }
 
 #[tokio::test]

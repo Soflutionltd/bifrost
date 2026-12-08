@@ -29,9 +29,8 @@ pub(crate) async fn search(
     let mut unplaced = Vec::new();
     let mut placed_ids = HashSet::new();
     for row in page.items {
-        // A hit with no usable `conversationId` (null, a non-string, or
-        // empty) is reported in the unplaced lane, by its message id, and
-        // the walk goes on. Graph's CSDL leaves the property nullable,
+        // A hit with no usable `conversationId` is reported in the unplaced
+        // lane by its message id. Graph's CSDL leaves the property nullable,
         // though Exchange computes one for every item and none has been
         // observed missing. Every other option is worse for a user: standing
         // the message id in for the thread hands out a thread every thread
@@ -491,35 +490,8 @@ pub(super) async fn search_message_rows(
     };
     let mut rows = Vec::new();
     for value in page.value {
-        let id = object_id_from_value(&value, operation, None, acknowledged())?;
-        // An empty native id names no message any door can open, on either
-        // search surface or in the unplaced lane, so it fails the page as an
-        // absent one does. Judged before owner qualification, which would
-        // make it look non-empty.
-        if id.0.is_empty() {
-            return Err(pim_protocol_error(
-                operation,
-                None,
-                acknowledged(),
-                "Graph search hit carried an empty message id",
-            ));
-        }
-        let id = ObjectId(crate::account::foreign::qualify_with_owner(
-            owner.as_deref(),
-            &id.0,
-        ));
-        let thread_id = value
-            .get("conversationId")
-            .and_then(Value::as_str)
-            // Emptiness is judged on the native id: owner qualification
-            // would make an empty one look non-empty.
-            .filter(|id| !id.is_empty())
-            .map(|id| {
-                ThreadId(crate::account::foreign::qualify_with_owner(
-                    owner.as_deref(),
-                    id,
-                ))
-            });
+        let id = object_id_from_value(&value, operation, owner.as_deref(), acknowledged())?;
+        let thread_id = conversation_id_from_value(&value, owner.as_deref());
         rows.push(SearchRow { id, thread_id });
     }
     // Admitted at receipt by the client that fetched the page, before it

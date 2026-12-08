@@ -1109,11 +1109,19 @@ Contact reads never project a `photo_url`. The REST `contact_get` alone
 projects the photo: after the card it reads `GET .../contacts/{id}/photo/$value`.
 A 404 there (the endpoint returned no image, Graph's answer for a contact
 without a photo, or a contact deleted between the two GETs) projects
-`photo: None`. Any other failure, or a success that is not a whole image (not
-200, empty, or a declared non-image type), fails the read scoped to the
-contact rather than reporting an unknown photo as absent. List, search and
-public-folder cards stay photo-less, so their `photo: None` means unpopulated;
-the etag reads ahead of an update or a delete skip the photo GET.
+`ContactPhotoState::Absent`. A 200 with a non-empty body and, when a media
+type is declared, an `image/` one projects `Present`; the bytes are not
+decoded. Any other failure, or a success that is not a whole image (not 200,
+empty, or a declared non-image type), still opens the card with its photo
+`Unavailable`: an Outlook user expects the card to open during a photo
+outage, and `Absent` would tell an upload verifier the photo is gone when it
+is unknown. List, search and public-folder cards stay photo-less and report
+`NotRead`; the etag reads ahead of an update or a delete skip the photo GET.
+
+`contact_create_preflight` runs the create's own pre-I/O preparation
+(`prepare_create`: the public-folder refusal, then `map_graph_fields`) and
+sends nothing, so a copy flow sees the same refusal and violations the create
+would raise.
 `photo_url` has no Graph carrier, so a create or update carrying it, set or
 clear, is refused with a `PhotoUrl` / `Unwritable` violation. A raw
 `ContactPatch::photo` upload is a `PUT .../contacts/{id}/photo/$value` of the
@@ -3824,19 +3832,27 @@ Message and thread ids from shared mailboxes are owner-qualified, while
 primary ids remain bare; thread search dedups `conversationId` within each
 page. A thread-search hit without a usable `conversationId` (null, which
 Graph's CSDL permits though Exchange is not known to send it, a non-string,
-or empty before owner qualification) rides `ThreadSearchPage::unplaced`
-by its message id (the same id `search_messages` returns), once per page,
-with a `Protocol(ContractViolation)` scoped to that message, as on JMAP;
-the page keeps its other threads, its continuation, `truncated` and its
+an empty string, or a string with a reserved routing separator) appears in
+`ThreadSearchPage::unplaced` once per page under the message ID.
+The report contains a `Protocol(ContractViolation)` scoped to that message.
+The page keeps its other threads, its continuation, `truncated` and its
 skipped scopes. `failed_ids` cannot carry it (it is in the thread
 namespace, which is exactly what is unknown), dropping it makes a match
 read as no match, its message id is not a conversation, so every thread
 door would address a conversation that does not exist, and failing the
 page would let a server that keeps returning the hit block the rest of the
 walk; an Outlook user expects the match visible as a lone message. A
-message a page also placed through another row is not reported unplaced,
-and a hit with an empty message id fails the page on both search doors,
-since no door could open it. Graph forbids `$search`+`$filter` together and
+message a page also placed through another row is not reported unplaced.
+Typed message hydration uses the same conversation ID check, so opening a
+lone match keeps it outside any conversation.
+
+Both search methods, typed message hydration and thread member expansion
+reject an empty native message ID or either reserved routing separator
+with `Protocol(ContractViolation)`. Validation precedes owner qualification
+so an Outlook user opens and edits mail in the mailbox that returned it.
+A malformed member aborts the whole thread mutation before any write.
+
+Graph forbids `$search`+`$filter` together and
 rejects `$filter` `contains()` on sender/recipient (400), so a request sends
 one or the other, never both: any KQL-only leaf (`filter_requires_search`:
 `From`, `To`, `Attachment(Name)`, `ProviderQuery`, at any depth including

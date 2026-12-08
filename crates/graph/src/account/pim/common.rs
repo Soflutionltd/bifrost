@@ -1,10 +1,11 @@
 //! Helpers shared by more than one PIM module: id and error
 //! construction, extended-property naming, and the Graph time formats.
 
+use crate::account::foreign::{qualify_with_owner, valid_rest_mail_native};
 use crate::account::graph_error::{invalid_account_error, protocol_violation};
 use bifrost_types::{
     AccountError, AccountOperation, AttemptCause, ErrorScope, ObjectId, ProtocolErrorKind,
-    TransmissionState,
+    ThreadId, TransmissionState,
 };
 use jiff::tz::Offset;
 use jiff::{Timestamp, civil};
@@ -23,18 +24,31 @@ pub(super) fn object_id_from_value(
     owner: Option<&str>,
     attempt: AttemptCause,
 ) -> Result<ObjectId, AccountError> {
+    // An Outlook user expects a message to open and be edited in the
+    // mailbox that returned it. Validate before adding routing metadata.
     value
         .get("id")
         .and_then(Value::as_str)
-        .map(|id| ObjectId(crate::account::foreign::qualify_with_owner(owner, id)))
+        .filter(|id| valid_rest_mail_native(id))
+        .map(|id| ObjectId(qualify_with_owner(owner, id)))
         .ok_or_else(|| {
             pim_protocol_error(
                 operation,
                 None,
                 attempt,
-                "Graph message did not include an id",
+                "Graph message did not include a usable native id",
             )
         })
+}
+
+/// Outlook users can still find and open a lone message when Graph sends
+/// no usable conversation id. Check the native id before adding the owner.
+pub(super) fn conversation_id_from_value(value: &Value, owner: Option<&str>) -> Option<ThreadId> {
+    value
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|id| valid_rest_mail_native(id))
+        .map(|id| ThreadId(qualify_with_owner(owner, id)))
 }
 
 /// Build a `Protocol(ContractViolation)` `AccountError` for pim-layer

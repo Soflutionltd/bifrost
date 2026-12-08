@@ -12,6 +12,17 @@ use bifrost_types::{
 use bytes::Bytes;
 use serde_json::json;
 
+#[test]
+fn hydration_treats_an_invalid_conversation_id_as_no_thread() {
+    for conversation in ["", "other@example.com\u{1f}thread", "folder\u{1e}thread"] {
+        let value = json!({"id": "message", "conversationId": conversation});
+        for owner in [None, Some("shared@example.com")] {
+            let message = message_from_value(&value, HydrationProjection::Headers, owner).unwrap();
+            assert_eq!(message.thread_id, None, "{conversation:?}, {owner:?}");
+        }
+    }
+}
+
 fn ews_item() -> crate::ews::EwsItem {
     crate::ews::EwsItem {
         parent_folder_id: None,
