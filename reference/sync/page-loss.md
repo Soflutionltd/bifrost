@@ -1026,13 +1026,29 @@ and reset fences. A refused send records loss only if its publication was minted
 by this coverage owner and remains above the account, scope and backfill discard
 fences. Receiver retirement records loss before releasing that same lock.
 A delayed report from a pre-reset publication therefore cannot request deletion
-of the replacement walk's resume rows. Resets do not settle outstanding discard
-requests: moving the fence makes every earlier request stale, and the writer
-refuses it by its stamp wherever it is delivered. Users expect
-a refreshed folder's new progress to survive stale delivery notifications.
+of the replacement walk's resume rows. A reset moves the fence, which makes every
+earlier request stale, and the writer refuses a stale request by its stamp
+wherever it is delivered; the reset also removes the scope's request in its own
+writer turn (see [backfill.md](backfill.md): a restart, disable or account clear
+takes it and owes a backfill purge mark, a scope deletion settles it). Users
+expect a refreshed folder's new progress to survive stale delivery
+notifications.
 
 A successful unbounded backfill discard settles its outstanding loss request
 after the second publication retirement pass, before awaiting the final debt
 write. A publication lost during that write retains a replay request: enterprise
 users expect every missing page to be replayed, including losses during cleanup.
 Failed deletes and ceilinged discards leave requests outstanding.
+
+A committed replay settles it too. When the writer freshly commits a proven
+completion marker whose receipt watermark still equals the scope's watermark,
+it takes the scope's current request under the coverage lock
+(`PendingCoverage::settle_backfill_discard_by_proof`). The equality means every
+loss behind the request is counted in the walk's baseline, so the request stood
+when `begin_walk` checked it and the walk started from scratch; the completion
+compacts every row of the scope, the rows past the hole with them. This is what
+settles the request a failed pre-retry delete leaves behind, so the consumer's
+permits stop answering `Superseded` and detach does not delete the replay's
+completion. A loss recorded during the store write moves the watermark and
+keeps the request. An `AlreadyPersisted` answer, a consumer's own persist and a
+fusion completion prove nothing here.

@@ -784,6 +784,60 @@ async fn a_failed_discard_leaves_the_request_for_the_next_attempt() {
     let _ = writer.await;
 }
 
+/// A replay whose completion marker commits settles the request its failed
+/// pre-retry delete left standing.
+///
+/// The pre-retry delete failed, the retry walked from scratch anyway (its
+/// baseline counts the loss), and its marker is acknowledged: the committed
+/// completion compacts every row of the scope, the rows past the hole with
+/// them. Leaving the request standing kept consumer permits answering
+/// `Superseded` for the rest of the attachment and let detach delete the
+/// completion the replay had just earned. A loss recorded after the settle is
+/// a new request.
+///
+/// Ablation: dropping the settle from the acknowledgement's commit leaves the
+/// request outstanding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_replay_settles_the_request_its_failed_delete_left() {
+    let store: Arc<DynCheckpointStore> = Arc::new(FailingDeleteStore {
+        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+    });
+    let (_account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
+    let scope = email_scope();
+
+    coverage.note_undelivered(&scope, 1);
+    let (done, wait) = oneshot::channel();
+    tx.send(WriterRequest::DiscardBackfillProgress {
+        request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),
+        done,
+    })
+    .await
+    .expect("writer accepts the discard");
+    assert!(wait.await.expect("writer answers").is_err());
+    assert!(coverage.backfill_loss_outstanding(&scope));
+
+    // The replay, begun under the post-loss reading, publishes its marker.
+    let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
+    let publication = publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
+    assert_eq!(
+        ack(&tx, marker, publication).await.expect("ack honoured"),
+        crate::AckOutcome::Durable,
+    );
+    assert!(
+        !coverage.backfill_loss_outstanding(&scope),
+        "the committed replay compacted the rows the request condemned"
+    );
+
+    coverage.note_undelivered(&scope, 1);
+    assert!(
+        coverage.backfill_loss_outstanding(&scope),
+        "a later loss is a request of its own"
+    );
+
+    drop(tx);
+    let _ = writer.await;
+}
+
 /// A CEILINGED discard does not answer the outstanding request, so it must not
 /// take it.
 ///

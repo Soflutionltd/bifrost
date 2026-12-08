@@ -637,7 +637,7 @@ The attachment boundary closes the guarantee by contract rather than with a
 durable "scope lost pages" row: that row would need a new `CheckpointStore`
 method every downstream store implements, bought for a consumer already
 outside the persist-then-acknowledge contract.
-The drain of discard requests recorded BEFORE teardown still runs, with both
+Detach still sends copies of the discard requests recorded BEFORE teardown, with both
 its writer awaits clamped to the writer phase's own fresh `detach_timeout`
 deadline, so a store that hangs in `retire_lane` or `put_ledger`
 cannot hang `detach`. A `pause` or `checkpoint_now` waiter parked on a
@@ -785,9 +785,11 @@ entry could borrow a replacement's fence. The stamp carries the original walk's
 saved scope fence, including for a decision made after reset, plus the coverage
 instance segment. Queue admission never adopts a replacement fence. The private
 writer protocol requires a stamp, so no producer can opt out of the check.
-There is one settlement rule, implemented once in the writer's `discard_backfill`:
-a request is settled only when a CURRENT request's unbounded delete succeeds.
-The orchestrator never settles. A reset moves the fence, turning every earlier
+The writer settles a request two ways: when a CURRENT request's unbounded
+delete succeeds (`discard_backfill`), and when it freshly commits the proven
+completion marker of a replay that began with the request standing
+(`settle_backfill_discard_by_proof`, see "Loss attribution and discard
+settlement" in [page-loss.md](page-loss.md)). The orchestrator never settles. A reset moves the fence, turning every earlier
 request stale, and removes the scope's request in its own writer turn: a
 restart, disable or account clear takes it and owes a backfill purge mark in
 its place, and a scope deletion, which owes its own backfill purge, settles it
@@ -862,7 +864,7 @@ rather than draining the map: a reset queued ahead of a copy still finds the
 request and carries it, and the copy is refused when it arrives.
 
 **The discard is requested when the loss is recorded, and settled only by a
-delete that succeeded.** `note_undelivered` records the scope in a request
+delete that succeeded or a replay that committed.** `note_undelivered` records the scope in a request
 set, because every trigger that ran at walk end lived in the attachment that
 saw the loss and the orchestrator returns on shutdown from inside its
 partition loop. The writer settles only the walk's OWN scope at walk end or
@@ -885,9 +887,14 @@ the attempt without recording it, and the next rescan plans again under the
 current fence. A delete that failed still lets the retry walk from scratch:
 holding the walk until a delete succeeds would withhold the scope's inventory
 for as long as the store keeps refusing, and an enterprise user expects the
-mail delivered. The cost is that the request can stay outstanding after that
-retry settles, with consumer permits answering `Superseded` until something
-else settles it. `select` prunes the entire state record, including settled state, of any
+mail delivered. That retry is a replay, so its committed completion marker
+settles the request (`settle_backfill_discard_by_proof`). A retry whose marker
+never commits - withheld for open debt, never acknowledged, or refused by the
+store - leaves the request outstanding after the retry settles, with consumer
+permits answering `Superseded` until detach's copy deletes or the attachment
+ends. Nothing in the attachment owns that residue; reopening the incarnation
+for it was weighed and not built, because a reopen decided at `select` can
+race the marker's own acknowledgement and delete the completion it commits. `select` prunes the entire state record, including settled state, of any
 incarnation the cursor registry no longer carries.
 
 The comparison covers a FAILED attempt too, and the baseline survives the

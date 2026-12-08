@@ -295,10 +295,12 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     // was weighed and refused: a store that keeps refusing
                     // deletes would withhold the scope's inventory for the
                     // whole attachment, and an enterprise user expects the mail
-                    // delivered, not held for bookkeeping. The cost is that the
-                    // request can stay outstanding after the whole retry
-                    // settles, and consumer permits on the scope answer
-                    // `Superseded`, until something settles it - detach's drain
+                    // delivered, not held for bookkeeping. The retry's own
+                    // committed completion marker settles the request instead
+                    // (`settle_backfill_discard_by_proof`): it compacts the rows
+                    // the delete was meant to remove. A retry whose marker never
+                    // commits leaves the request standing, with consumer permits
+                    // on the scope answering `Superseded`, until detach's copy
                     // retries the delete, which can fail too.
                     match discard_backfill_progress(
                         &writer_tx,
@@ -631,7 +633,7 @@ pub(super) fn next_backfill_scope(
 ///
 /// Not "the writer accepted the send": a store error leaves the rows exactly
 /// where they were, and a request consumed by a delete that did not happen is a
-/// repair nobody will attempt again - the teardown drain would find nothing to
+/// repair nobody will attempt again - detach's copies would find nothing to
 /// retry. Not anything earlier either: taking the request before the reply means
 /// an abort at `detach_timeout` in between loses it outright, while a request
 /// still outstanding is simply retried by whoever gets there next.  Both

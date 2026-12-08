@@ -3100,9 +3100,11 @@ impl PendingCoverage {
     /// above them. A `Fixed` plan re-walks everything and survives that; an
     /// `OpenPages` plan resumes from those rows and never replays the hole.
     /// The request is stamped with this attachment's segment and the scope's
-    /// fence at recording time. It is settled in exactly one place: the
-    /// writer's successful unbounded discard of a CURRENT request
-    /// (`take_backfill_discard`). Whatever is left at teardown is copied by
+    /// fence at recording time. The writer alone settles it, two ways: a
+    /// successful unbounded discard of a CURRENT request
+    /// (`finish_backfill_discard`), or a committed completion marker of a
+    /// replay that began with the request standing
+    /// (`settle_backfill_discard_by_proof`). Whatever is left at teardown is copied by
     /// `detach` (`outstanding_backfill_discards`) and sent before the writer
     /// goes; the map keeps each entry until the writer settles or takes it.
     /// A reset or account clear that outdates a request does not leave it
@@ -3207,6 +3209,69 @@ impl PendingCoverage {
             .is_some_and(|request| request.segment == self.segment && request.fence == fence);
         drop(ledger);
         outstanding
+    }
+
+    /// Settle the scope's current request on a committed replay: the writer has
+    /// just made durable a proven completion marker published by `marker`.
+    /// Answers whether a request was taken.
+    ///
+    /// The second settlement rule beside the unbounded delete. A proven
+    /// completion compacts every backfill row of its scope in the same store
+    /// write (`backfill_checkpoint_compacts`), so the rows past the hole the
+    /// request condemned are gone once it commits. And the walk that published
+    /// it was a replay: the marker's receipt carries the scope watermark its
+    /// walk began under, and while that still equals the current watermark
+    /// every loss behind the standing request is counted in that baseline, so
+    /// the request already stood when `BackfillScan::begin_walk` asked
+    /// `backfill_loss_outstanding` (after its watermark read) and the walk
+    /// started from scratch. Keeping the request past this point only made
+    /// consumer permits answer `Superseded` and let `detach` delete the
+    /// completion the replay earned. This is what closes the case where the
+    /// pre-retry delete failed and the from-scratch retry walked anyway.
+    ///
+    /// Everything is judged under the primary ledger lock, the lock loss
+    /// recording holds across its watermark bump and request insert: a loss
+    /// recorded during the store write moves the watermark and the request
+    /// stays; one recorded after this take is a new request. A publication a
+    /// reset or discard fenced proves nothing, and a request a reset outdated
+    /// belongs to that reset. A marker another attachment minted carries no
+    /// reading here (`walk_watermark`), so it settles nothing; neither does a
+    /// consumer's own persist nor a fusion completion, which carry no receipt.
+    pub(crate) fn settle_backfill_discard_by_proof(&self, marker: &AckToken) -> bool {
+        let Some(Checkpoint::Backfill(checkpoint)) = marker.1.checkpoint.as_ref() else {
+            return false;
+        };
+        let scope = &checkpoint.scope;
+        let Some(baseline) = self.walk_watermark(marker) else {
+            return false;
+        };
+        let ledger = self.guard();
+        let fence = ledger.fences.scope_fence(scope);
+        if fence.excludes(marker)
+            || ledger.fences.excludes_backfill_generation(scope, marker)
+            || ledger
+                .fences
+                .fenced_backfill
+                .get(scope)
+                .is_some_and(|fenced| fenced.excludes(marker))
+            || self.undelivered_watermark(scope) != baseline
+        {
+            return false;
+        }
+        let mut requests = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = requests
+            .get(scope)
+            .is_some_and(|request| request.segment == self.segment && request.fence == fence);
+        if current {
+            requests.remove(scope);
+        }
+        drop(requests);
+        drop(ledger);
+        current
     }
 
     /// Copy every outstanding request, leaving the map as it is. For teardown:

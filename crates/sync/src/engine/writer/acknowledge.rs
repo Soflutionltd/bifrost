@@ -1172,6 +1172,14 @@ pub(super) async fn persist_ack_with_gap(
         .await
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
+    // A committed proven completion of a walk that is still whole is a
+    // replay that already compacted the rows an outstanding discard request
+    // condemns, so it settles that request (see
+    // `PendingCoverage::settle_backfill_discard_by_proof`). Only on this fresh
+    // write: an `AlreadyPersisted` answer or a failed write proves nothing now.
+    if completion_generation.is_some() {
+        coverage.settle_backfill_discard_by_proof(&req.publication);
+    }
     Ok(AckPersistOutcome::Committed {
         completion: completion_generation,
         restart_guard,
