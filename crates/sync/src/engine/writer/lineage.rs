@@ -179,6 +179,11 @@ impl Writer {
         match written {
             Ok(generations) => {
                 staged.commit(ledger);
+                // The store retired the backfill rows a pre-begin loss
+                // condemned; its request must not outlive them and later
+                // delete the new lineage's progress.
+                self.coverage
+                    .settle_backfill_discard_by_lineage(&scope, minted);
                 self.lineages.insert(scope.clone(), Some(lineage.clone()));
                 self.completed_backfills.remove(&scope);
                 if delete_change_cursor {

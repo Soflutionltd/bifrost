@@ -826,14 +826,23 @@ or issued by another attachment, and drops a detach copy whose request the map
 no longer holds (settled by an earlier discard, or taken by a reset). Copying
 never refreshes the stamp: a reset between loss recording and the copy's turn
 must also protect the replacement walk.
-Every orchestrator discard uses this same stamped request and writer check:
-loss noticed when resuming a parked walk, cleanup before a from-scratch retry,
-and loss detected at walk completion. At new walk entry the fence is read
-before revalidating the registry incarnation, closing the gap where an old scan
-entry could borrow a replacement's fence. The stamp carries the original walk's
-saved scope fence, including for a decision made after reset, plus the coverage
-instance segment. Queue admission never adopts a replacement fence. The private
-writer protocol requires a stamp, so no producer can opt out of the check.
+A recorded request carries a revision as well: the scope's loss watermark the
+loss raised (`LossStamp`). Two losses under one fence are therefore two
+requests, and a copy of the first is refused once the second replaced it, or
+once the first was settled and a later loss recorded an otherwise equal entry.
+Every orchestrator discard is bound to the request map: loss noticed when
+resuming a parked walk, cleanup before a from-scratch retry, and loss detected
+at walk completion each ask `PendingCoverage::backfill_loss_authority` with the
+walk's saved scope fence. It answers `Replaced` when that fence is no longer
+current (the walk replans), `Clear` when no request stands for the scope at all
+(nothing is deleted), and otherwise a delete stamped with the walk's fence and
+the coverage segment that the writer accepts only while the map still holds
+exactly the entry observed. No orchestrator delete is accepted on the fence
+alone any more, so a request settled while the orchestrator waited, and the
+progress earned since, cannot be undone by an older decision. At new walk
+entry the fence is read before revalidating the registry incarnation, closing
+the gap where an old scan entry could borrow a replacement's fence. Queue
+admission never adopts a replacement fence.
 The writer settles a request two ways: when a CURRENT request's unbounded
 delete succeeds (`discard_backfill`), and when it freshly commits the proven
 completion marker of a replay that began with the request standing
@@ -926,12 +935,37 @@ request outstanding, and so does the writer's `WalkNotWhole` discard, which is
 ceilinged at the refused marker and therefore not the whole repair; the
 rescan's reopen and its pre-retry discard are what settle that one.
 
+**The subscriber gate services discards while it waits.** The walk waits for a
+numbered subscriber, because pages published to nobody are lost; a discard
+publishes nothing and need not wait. `wait_for_subscriber_servicing_discards`
+sends a copy of each CURRENT request (`current_backfill_discards`) on that
+request's own authority while no subscriber exists, one awaited writer turn at
+a time, so a consumer driving only the backfill checkpoint helper is not
+answered `Superseded` until a stream subscriber returns. While the orchestrator
+is in the gate it runs no walk and holds no marker of its own, so the
+unbounded delete has nothing newer to protect. A delete that fails backs off
+per scope on the backfill retry ramp; losses recorded during the wait are seen
+on the next poll. Fusion-owned scopes are left to the fusion path. An
+enterprise user whose client keeps its own backfill going expects it to carry
+on, not to stall on bookkeeping for a stream nobody is reading.
+
 **The rescan reopens a settled incarnation whose reading moved.** The marker
 is published and the incarnation settled in one step, and the loss that voids
 both can land afterwards, so `BackfillScan::settled` records the walk's
 baseline and `select` compares it on every rescan: a moved reading unsettles
-the incarnation as `lost_pages`. A retry that restarts from scratch discards
-BEFORE it walks, since a loss landing after the marker's acknowledgement
+the incarnation as `lost_pages`. That note says a loss happened; whether the
+retry restarts from scratch is the request map's answer
+(`backfill_loss_authority`). With no request standing at all the rows are
+trustworthy - a successful unbounded delete removed the rows past the hole, a
+committed replay compacted them, a row-preserving reset that took the request
+owes a purge every lane read settles first, and the account clear takes it with
+its rows or owes the mark - so the retry resumes, and progress a consumer earned
+after the gate settled the loss survives. A request of any fence still
+standing condemns the rows even for an incarnation with no note of its own: a
+lineage begin the store refused raises the fence without deleting them. One
+the store committed retired them, and settles every request recorded before
+its fence (`settle_backfill_discard_by_lineage`), so a leftover cannot later
+delete the new lineage's progress. A retry that restarts from scratch discards BEFORE it walks, since a loss landing after the marker's acknowledgement
 leaves a durable marker that nothing else removes. The writer says whether it
 deleted (`DiscardReply`). A stale reply (a reset replaced the walk the
 request was stamped for, so every page it published would be fenced) abandons
@@ -943,8 +977,9 @@ mail delivered. That retry is a replay, so its committed completion marker
 settles the request (`settle_backfill_discard_by_proof`). A retry whose marker
 never commits - withheld for open debt, never acknowledged, or refused by the
 store - leaves the request outstanding after the retry settles, with consumer
-permits answering `Superseded` until detach's copy deletes or the attachment
-ends. Nothing in the attachment owns that residue; reopening the incarnation
+permits answering `Superseded` until the subscriber gate's service or detach's
+copy deletes, or the attachment ends. While a subscriber stays, nothing in the
+attachment owns that residue; reopening the incarnation
 for it was weighed and not built, because a reopen decided at `select` can
 race the marker's own acknowledgement and delete the completion it commits. `select` prunes the entire state record, including settled state, of any
 incarnation the cursor registry no longer carries.

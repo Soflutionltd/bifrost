@@ -301,6 +301,154 @@ async fn a_row_preserving_reset_without_a_loss_keeps_the_resume_row() {
     assert_eq!(resume, Some(row));
 }
 
+/// While the orchestrator waits for a stream subscriber it settles a standing
+/// loss, so a consumer driving only the backfill checkpoint helper is no longer
+/// answered `Superseded` until a subscriber returns. Afterwards the walk's own
+/// loss decision finds nothing to delete, so the progress that consumer earns
+/// next survives the subscriber's return.
+///
+/// Ablation: swapping the service for the plain `wait_for_real_subscriber`
+/// leaves the request standing and the permit refused.
+#[tokio::test]
+async fn the_subscriber_gate_settles_a_loss_for_a_helper_only_consumer() {
+    let scope = folder("inbox");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
+    h.coverage.note_undelivered(&scope, 1);
+    assert!(matches!(
+        h.writer.issue_backfill_permit(scope.clone()).await,
+        Err(crate::Error::Superseded)
+    ));
+
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let gate = {
+        let (delivery, notify, shutdown) =
+            (Arc::clone(&delivery), Arc::clone(&notify), shutdown.clone());
+        let (coverage, writer, account) =
+            (Arc::clone(&h.coverage), h.writer.clone(), h.account.clone());
+        tokio::spawn(async move {
+            super::wait_for_subscriber_servicing_discards(
+                &delivery,
+                &notify,
+                &shutdown,
+                &coverage,
+                &writer,
+                &account,
+                &std::collections::HashSet::new(),
+            )
+            .await
+        })
+    };
+    for _ in 0..10_000 {
+        if !h.coverage.backfill_loss_outstanding(&scope) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !h.coverage.backfill_loss_outstanding(&scope),
+        "the gate must settle the loss with no stream subscriber"
+    );
+    assert_eq!(
+        h.store
+            .get_backfill(&h.account, &scope)
+            .await
+            .expect("read"),
+        None,
+        "the row past the hole is gone"
+    );
+    let (_, resume) = h
+        .writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("the helper's permit is issued again");
+    assert_eq!(resume, None);
+    assert_eq!(
+        h.coverage
+            .backfill_loss_authority(&scope, h.coverage.scope_fence(&scope)),
+        crate::cursor::coverage::LossAuthority::Clear,
+        "the returning walk must resume, not delete the helper's new progress"
+    );
+    shutdown.cancel();
+    assert!(!gate.await.expect("gate task"));
+}
+
+/// Two losses under one scope fence are two requests: a copy of the first is
+/// refused once the second replaced it, so a delete decided on old evidence
+/// cannot settle the newer loss.
+///
+/// Ablation: dropping `revision` from `LossStamp` answers the copy `Deleted`.
+#[tokio::test]
+async fn a_newer_loss_refuses_the_copy_it_replaced() {
+    let scope = folder("inbox");
+    let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
+    h.coverage.note_undelivered(&scope, 1);
+    let copy = h.coverage.outstanding_backfill_discards().remove(0);
+    h.coverage.note_undelivered(&scope, 1);
+    let reply = h
+        .writer
+        .discard_backfill_progress(copy)
+        .await
+        .expect("writer alive")
+        .expect("discard answered");
+    assert!(
+        matches!(reply, crate::engine::writer::DiscardReply::Stale(_)),
+        "the copy speaks for a loss a newer one replaced: {reply:?}"
+    );
+    assert!(h.coverage.backfill_loss_outstanding(&scope));
+}
+
+/// A request a fence raise outdated without deleting its rows still condemns
+/// them: the walk under the new fence must replay, not resume from them. A
+/// walk under the old fence is replaced and replans.
+///
+/// Ablation: answering `Clear` for a request that is not current lets the
+/// walk resume from the rows the request condemned.
+#[test]
+fn a_stale_request_still_condemns_its_rows() {
+    let coverage = PendingCoverage::new();
+    let scope = folder("inbox");
+    let old = coverage.scope_fence(&scope);
+    coverage.note_undelivered(&scope, 1);
+    let _ = coverage.invalidate_scope(&scope);
+    assert!(!coverage.backfill_loss_outstanding(&scope));
+    let current = coverage.scope_fence(&scope);
+    assert!(matches!(
+        coverage.backfill_loss_authority(&scope, current),
+        crate::cursor::coverage::LossAuthority::Condemned(_)
+    ));
+    assert_eq!(
+        coverage.backfill_loss_authority(&scope, old),
+        crate::cursor::coverage::LossAuthority::Replaced
+    );
+}
+
+/// A committed lineage begin retired the rows a pre-begin loss condemned, so
+/// that request is settled with them: left standing stale it would make the
+/// next walk delete the new lineage's progress. A loss recorded after the
+/// begin is the new walk's own and stays.
+///
+/// Ablation: dropping the `settle_backfill_discard_by_lineage` body leaves the
+/// first authority `Condemned`.
+#[test]
+fn a_committed_lineage_begin_settles_the_loss_it_retired() {
+    let coverage = PendingCoverage::new();
+    let scope = folder("inbox");
+    coverage.note_undelivered(&scope, 1);
+    let (_, minted) = coverage
+        .open_lineage_begin(&scope, coverage.scope_fence(&scope))
+        .expect("begin opens");
+    coverage.settle_backfill_discard_by_lineage(&scope, minted);
+    assert_eq!(
+        coverage.backfill_loss_authority(&scope, minted),
+        crate::cursor::coverage::LossAuthority::Clear
+    );
+    coverage.note_undelivered(&scope, 1);
+    coverage.settle_backfill_discard_by_lineage(&scope, minted);
+    assert!(coverage.backfill_loss_outstanding(&scope));
+}
+
 fn lanes(control: &SyncControl) -> Vec<Checkpoint> {
     let mut lanes: Vec<_> = control.durable_snapshot().checkpoints().to_vec();
     lanes.sort_by_key(|checkpoint| format!("{checkpoint:?}"));

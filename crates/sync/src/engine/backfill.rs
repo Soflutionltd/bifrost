@@ -5,6 +5,7 @@ use super::*;
 use crate::backfill::marker::{MarkerOutcome, emit_backfill_complete};
 use crate::backfill::plan::{ScopeResume, backfill_plan_for, needs_whole_scope_retry};
 use crate::backfill::scan::{BackfillScan, ParkedWalk};
+use crate::cursor::coverage::LossAuthority;
 
 #[cfg(test)]
 #[path = "reset_loss_tests.rs"]
@@ -87,7 +88,17 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
     // real subscriber arrives, exactly as
     // `run_deferred_inventory_establishment` does for the fusion path,
     // so the first page is observed rather than raced away. (sync-N3)
-    if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
+    if !wait_for_subscriber_servicing_discards(
+        &delivery,
+        &subscriber_notify,
+        &shutdown,
+        &coverage,
+        &writer_tx,
+        &account_id,
+        &fusion_owned_scopes,
+    )
+    .await
+    {
         return;
     }
     // Fusion-owned scopes are excluded by identity, not by whether the
@@ -118,7 +129,17 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // reattaches gets no inventory and no retry, and no amount of waiting
             // helps. Parking here is the same answer the first gate gives, for
             // the same reason.
-            if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
+            if !wait_for_subscriber_servicing_discards(
+                &delivery,
+                &subscriber_notify,
+                &shutdown,
+                &coverage,
+                &writer_tx,
+                &account_id,
+                &fusion_owned_scopes,
+            )
+            .await
+            {
                 return;
             }
             // Eligibility and rank are read at every pick, AFTER the
@@ -166,12 +187,16 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             ) = if let Some(parked) = parked {
                 if coverage.undelivered_watermark(&scope) != parked.undelivered_before {
                     scan.note_lost_pages(incarnation_key.clone());
-                    discard_backfill_progress(
-                        &writer_tx,
-                        &account_id,
-                        coverage.backfill_discard_for_walk(&scope, parked.fence_at_walk_start),
-                    )
-                    .await;
+                    // Bound to the request this loss left, never on the walk's
+                    // fence alone: the discard service may already have settled
+                    // it while the orchestrator waited for a subscriber, and a
+                    // checkpoint-helper consumer may have earned progress since
+                    // that an unbound delete would erase.
+                    if let LossAuthority::Condemned(request) =
+                        coverage.backfill_loss_authority(&scope, parked.fence_at_walk_start)
+                    {
+                        discard_backfill_progress(&writer_tx, &account_id, request).await;
+                    }
                     scan.record_attempt(incarnation_key, false);
                     continue;
                 }
@@ -264,11 +289,29 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // is exactly that answer, already defined as the no-checkpoint case.
                 // Re-emitting acknowledged pages is idempotent, so the cost is
                 // re-work, not correctness.
-                // `begin_walk` also marks it for a loss an earlier incarnation's
-                // walk left unrepaired.
-                let restart_whole = scan.restarts_from_scratch(&incarnation_key);
+                //
+                // Whether such a loss still condemns the stored rows is the
+                // request map's answer, not the scan's note: the note says a
+                // loss happened, the map says whether its rows are still there.
+                // With no request standing at all, whatever removed it left the
+                // rows trustworthy (see `LossAuthority::Clear`), and the walk
+                // resumes, so progress a checkpoint-helper consumer earned after
+                // the discard service settled the loss survives. A request of
+                // any fence still standing condemns the rows, even for an
+                // incarnation with no note of its own: a scope rediscovered
+                // under a new incarnation, or a request a refused lineage begin
+                // outdated while the store kept its rows.
+                let authority = coverage.backfill_loss_authority(&scope, fence_at_walk_start);
+                let restart_whole = match &authority {
+                    LossAuthority::Replaced => {
+                        scan.abandon(&incarnation_key);
+                        continue;
+                    }
+                    LossAuthority::Clear => false,
+                    LossAuthority::Condemned(_) => true,
+                };
                 let mut backfill_floor = floor_at_entry;
-                if restart_whole {
+                if let LossAuthority::Condemned(request) = authority {
                     // Drop the previous attempt's durable footprint BEFORE walking,
                     // not only when the loss was noticed. The ack-time refusal
                     // repairs memory, but it cannot always repair the store: a loss
@@ -300,15 +343,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     // (`settle_backfill_discard_by_proof`): it compacts the rows
                     // the delete was meant to remove. A retry whose marker never
                     // commits leaves the request standing, with consumer permits
-                    // on the scope answering `Superseded`, until detach's copy
-                    // retries the delete, which can fail too.
-                    match discard_backfill_progress(
-                        &writer_tx,
-                        &account_id,
-                        coverage.backfill_discard_for_walk(&scope, fence_at_walk_start),
-                    )
-                    .await
-                    {
+                    // on the scope answering `Superseded`, until the subscriber
+                    // gate's discard service (once no stream subscriber is left)
+                    // or detach's copy retries the delete, which can fail too.
+                    match discard_backfill_progress(&writer_tx, &account_id, request).await {
                         DiscardOutcome::Deleted(floor) => backfill_floor = floor,
                         DiscardOutcome::Stale => {
                             scan.abandon(&incarnation_key);
@@ -557,12 +595,15 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // The writer settles only a current request after deletion.
                 // Carry this walk's fence even if a reset has already landed;
                 // adopting the replacement fence would delete its progress.
-                discard_backfill_progress(
-                    &writer_tx,
-                    &account_id,
-                    coverage.backfill_discard_for_walk(&scope, fence_at_walk_start),
-                )
-                .await;
+                // Bound to the request the loss recorded. None stands under
+                // this walk's fence only when a reset took it (owing a purge):
+                // a committed replay cannot settle a loss that moved the
+                // watermark after its walk began.
+                if let LossAuthority::Condemned(request) =
+                    coverage.backfill_loss_authority(&scope, fence_at_walk_start)
+                {
+                    discard_backfill_progress(&writer_tx, &account_id, request).await;
+                }
             }
             let concluded = settle && walk_reached_someone;
             // The settle baseline is NOT passed in: `BackfillScan` holds the
@@ -574,6 +615,97 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep_until(scan.next_wake()) => {}
+        }
+    }
+}
+
+/// How often the discard service looks for a loss recorded while it waits.
+const DISCARD_SERVICE_POLL: std::time::Duration = crate::backfill::scan::BACKFILL_RETRY_INITIAL;
+
+/// The orchestrator's subscriber gate, which settles outstanding discard
+/// requests while it waits.
+///
+/// The walk waits for a stream subscriber, because pages published to nobody
+/// are lost. A discard does not: it publishes nothing. Without this the only
+/// deletes sat behind the gate, so when the stream subscriber left (its
+/// departure sweep recording the loss) and a consumer driving only the
+/// backfill checkpoint helper remained, that consumer's permits answered
+/// `Superseded` until a subscriber came back or the account detached. An
+/// enterprise user whose client keeps its own backfill going expects it to
+/// carry on, not to stall on bookkeeping for a stream nobody is reading.
+///
+/// Each delete is a copy of a CURRENT request on that request's own authority,
+/// so the writer refuses it if the request was settled, taken by a reset, or
+/// replaced by a newer loss. While the orchestrator is here it runs no walk and
+/// holds no unacknowledged marker of its own, so an unbounded delete has
+/// nothing newer to protect; the turn is awaited before any walk starts.
+/// Fusion-owned scopes are left to the fusion path. A delete that fails backs
+/// off per scope on the backfill retry ramp. Losses recorded during the wait
+/// are seen on the next poll.
+async fn wait_for_subscriber_servicing_discards(
+    delivery: &crate::delivery::ChangeDelivery,
+    subscriber_notify: &tokio::sync::Notify,
+    shutdown: &CancellationToken,
+    coverage: &PendingCoverage,
+    writer: &WriterHandle,
+    account_id: &AccountId,
+    fusion_owned: &HashSet<CursorScope>,
+) -> bool {
+    let mut retry: HashMap<CursorScope, (tokio::time::Instant, crate::backoff::ReconnectBackoff)> =
+        HashMap::new();
+    loop {
+        // Register interest before checking, as `wait_for_real_subscriber`
+        // does: `notify_waiters` stores no permit.
+        let notified = subscriber_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if delivery.has_numbered_subscriber() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        let due = coverage
+            .current_backfill_discards()
+            .into_iter()
+            .find(|request| {
+                !fusion_owned.contains(&request.scope)
+                    && retry
+                        .get(&request.scope)
+                        .is_none_or(|(until, _)| *until <= now)
+            });
+        if let Some(request) = due {
+            let scope = request.scope.clone();
+            if discard_backfill_progress(writer, account_id, request).await
+                == DiscardOutcome::Failed
+            {
+                let (until, backoff) = retry.entry(scope).or_insert_with(|| {
+                    (
+                        now,
+                        crate::backoff::ReconnectBackoff::new(bifrost_types::BackoffPolicy::new(
+                            crate::backfill::scan::BACKFILL_RETRY_INITIAL,
+                            crate::backfill::scan::BACKFILL_RETRY_CAP,
+                            false,
+                        )),
+                    )
+                });
+                *until = tokio::time::Instant::now()
+                    + backoff.record_failure(crate::backoff::jitter_seed());
+            } else {
+                retry.remove(&scope);
+            }
+            if shutdown.is_cancelled() {
+                return false;
+            }
+            continue;
+        }
+        let wake = retry
+            .values()
+            .map(|(until, _)| *until)
+            .filter(|until| *until > now)
+            .fold(now + DISCARD_SERVICE_POLL, std::cmp::min);
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = &mut notified => {}
+            () = tokio::time::sleep_until(wake) => {}
         }
     }
 }

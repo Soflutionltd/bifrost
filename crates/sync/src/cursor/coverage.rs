@@ -1252,19 +1252,66 @@ pub(crate) struct OwnPublication {
     generation: Option<crate::LaneGeneration>,
 }
 
-/// Attachment and reset ownership captured when a loss requests deletion.
+/// A recorded loss's standing request, as the request map holds it: the
+/// attachment segment and scope fence it was recorded under, and the scope's
+/// loss watermark it raised. The revision tells two losses under one fence
+/// apart, so a copy of the first is refused once a second replaced it, or once
+/// the first was settled and a later loss recorded an otherwise equal entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LossStamp {
+    segment: u64,
+    fence: ScopeFence,
+    revision: UndeliveredMark,
+}
+
+/// A request to delete one scope's durable backfill rows, with the authority
+/// the writer checks before it deletes anything: this attachment's segment and
+/// the scope fence the decision was made under, which must still be current.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BackfillDiscard {
     pub(crate) scope: CursorScope,
     segment: u64,
     fence: ScopeFence,
-    /// A copy of a recorded loss's request (what `detach` sends), as opposed
-    /// to a walk's own discard decision. A recorded copy is current only while
-    /// the request map still holds an equal entry: once a successful discard
-    /// settled it or a reset took it, the copy has nothing left to answer for,
-    /// and acting on it again would delete progress made since under the same
-    /// scope fence.
-    recorded: bool,
+    /// The request-map entry this delete answers for, if it answers for one.
+    /// Current only while the map still holds exactly that entry: once a
+    /// successful discard or a committed replay settled it, a reset took it,
+    /// or a newer loss replaced it, the decision behind this delete has
+    /// nothing left to answer for, and acting on it would delete progress made
+    /// since under the same scope fence. `None` is a walk's own unbound
+    /// decision, accepted on the fence alone (tests and helpers only; every
+    /// orchestrator delete is bound).
+    expects: Option<LossStamp>,
+}
+
+impl BackfillDiscard {
+    /// A copy of a standing request, on that request's own authority.
+    fn copy_of(scope: &CursorScope, stamp: LossStamp) -> Self {
+        Self {
+            scope: scope.clone(),
+            segment: stamp.segment,
+            fence: stamp.fence,
+            expects: Some(stamp),
+        }
+    }
+}
+
+/// What a backfill walk may do about a scope's loss evidence, read by
+/// [`PendingCoverage::backfill_loss_authority`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LossAuthority {
+    /// No request stands for the scope at all. Every way one leaves the map
+    /// leaves the stored rows trustworthy: a successful unbounded delete
+    /// removed the rows past the hole, a committed replay compacted them, a
+    /// row-preserving reset that took it owes a purge every lane read settles
+    /// first, and the account clear takes it with its rows or owes the mark.
+    /// The walk resumes from the stored lane and deletes nothing.
+    Clear,
+    /// A request stands. Delete through this bound request and walk from
+    /// scratch.
+    Condemned(BackfillDiscard),
+    /// The walk's fence is no longer the scope's: a reset replaced the walk
+    /// the decision was for. Replan under the current fence.
+    Replaced,
 }
 
 /// The incarnation an inventory walk started under: its scope and the scope
@@ -1304,7 +1351,7 @@ pub(crate) struct WalkStamp {
 struct LossLedger {
     /// Scopes whose durable backfill rows a recorded loss has asked to drop.
     /// See [`PendingCoverage::note_undelivered_publication`].
-    discard_requests: Mutex<HashMap<CursorScope, BackfillDiscard>>,
+    discard_requests: Mutex<HashMap<CursorScope, LossStamp>>,
     /// Published backfill pages that reached nobody who could acknowledge them,
     /// ever, PER SCOPE. See [`PendingCoverage::note_undelivered_publication`].
     ///
@@ -1374,22 +1421,26 @@ impl LossLedger {
         if let Some(forget) = self.snapshot.0.get() {
             forget(scope);
         }
-        self.undelivered
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(scope.clone())
-            .or_insert_with(PendingCoverage::initial_undelivered_mark)
-            .record_loss(count);
+        let revision = {
+            let mut undelivered = self
+                .undelivered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mark = undelivered
+                .entry(scope.clone())
+                .or_insert_with(PendingCoverage::initial_undelivered_mark);
+            mark.record_loss(count);
+            *mark
+        };
         self.discard_requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 scope.clone(),
-                BackfillDiscard {
-                    scope: scope.clone(),
+                LossStamp {
                     segment,
                     fence,
-                    recorded: true,
+                    revision,
                 },
             );
     }
@@ -2180,6 +2231,33 @@ impl PendingCoverage {
         drop(ledger);
         self.wake_capacity();
         Some((debt, minted))
+    }
+
+    /// A committed lineage begin retired every lane of `scope` in the store,
+    /// the backfill rows a loss recorded before the begin condemned with them.
+    /// Settle that request, so it is not left standing stale to condemn, and
+    /// delete, the progress the new lineage earns. A request recorded under
+    /// `minted` or a later fence belongs to a walk after the begin and stays.
+    /// Writer only, after the begin's store write committed.
+    pub(crate) fn settle_backfill_discard_by_lineage(
+        &self,
+        scope: &CursorScope,
+        minted: ScopeFence,
+    ) {
+        let ledger = self.guard();
+        let mut requests = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if requests
+            .get(scope)
+            .is_some_and(|stamp| stamp.fence < minted)
+        {
+            requests.remove(scope);
+        }
+        drop(requests);
+        drop(ledger);
     }
 
     /// Close a lineage begin opened at `minted`: mirror what the store now
@@ -3513,9 +3591,70 @@ impl PendingCoverage {
             .discard_requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
+            .iter()
+            .map(|(scope, stamp)| BackfillDiscard::copy_of(scope, *stamp))
             .collect()
+    }
+
+    /// Copies of the requests that are CURRENT (this attachment, the scope's
+    /// present fence), for the orchestrator's discard service while it waits
+    /// for a stream subscriber. Read under the primary ledger guard, the order
+    /// loss recording takes the two locks in. A stale request is left to the
+    /// reset or clear that outdated it.
+    #[must_use]
+    pub(crate) fn current_backfill_discards(&self) -> Vec<BackfillDiscard> {
+        let ledger = self.guard();
+        let copies = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(scope, stamp)| {
+                stamp.segment == self.segment && stamp.fence == ledger.fences.scope_fence(scope)
+            })
+            .map(|(scope, stamp)| BackfillDiscard::copy_of(scope, *stamp))
+            .collect();
+        drop(ledger);
+        copies
+    }
+
+    /// What a backfill walk that started under `walk_fence` may do about the
+    /// scope's loss evidence: resume from the stored lane, delete through a
+    /// request bound to the exact entry it observed, or replan.
+    ///
+    /// Read under the primary ledger guard. A request recorded under an older
+    /// fence (a lineage begin the store refused raises the fence without
+    /// deleting the rows the request condemned) is not `Clear`: its rows may
+    /// still be there, so the walk keeps the conservative scratch replay, and
+    /// its delete is bound to that observed entry under the walk's current
+    /// fence, so a newer loss replacing it before the writer turn refuses it.
+    pub(crate) fn backfill_loss_authority(
+        &self,
+        scope: &CursorScope,
+        walk_fence: ScopeFence,
+    ) -> LossAuthority {
+        let ledger = self.guard();
+        if ledger.fences.scope_fence(scope) != walk_fence {
+            return LossAuthority::Replaced;
+        }
+        let stamp = self
+            .loss
+            .discard_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope)
+            .copied();
+        drop(ledger);
+        match stamp {
+            None => LossAuthority::Clear,
+            Some(stamp) => LossAuthority::Condemned(BackfillDiscard {
+                scope: scope.clone(),
+                segment: self.segment,
+                fence: walk_fence,
+                expects: Some(stamp),
+            }),
+        }
     }
 
     /// Take every outstanding request. Production takes them only in the
@@ -3528,12 +3667,15 @@ impl PendingCoverage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
-            .map(|(_, request)| request)
+            .map(|(scope, stamp)| BackfillDiscard::copy_of(&scope, stamp))
             .collect()
     }
 
     /// Bind an orchestrator decision to the walk that observed the loss. Never
     /// resnapshot here: a reset may already have replaced that walk.
+    /// Test-only: every production delete is bound to the request it answers
+    /// for (`backfill_loss_authority`, `current_backfill_discards`).
+    #[cfg(test)]
     pub(crate) fn backfill_discard_for_walk(
         &self,
         scope: &CursorScope,
@@ -3543,7 +3685,7 @@ impl PendingCoverage {
             scope: scope.clone(),
             segment: self.segment,
             fence,
-            recorded: false,
+            expects: None,
         }
     }
 
@@ -3562,14 +3704,14 @@ impl PendingCoverage {
         if ledger.fences.scope_fence(&request.scope) != request.fence {
             return false;
         }
-        let current = !request.recorded
-            || self
-                .loss
+        let current = request.expects.is_none_or(|expected| {
+            self.loss
                 .discard_requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&request.scope)
-                == Some(request);
+                == Some(&expected)
+        });
         drop(ledger);
         current
     }

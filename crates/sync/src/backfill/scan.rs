@@ -331,6 +331,11 @@ impl BackfillScan {
             )
     }
 
+    /// The scan's own loss note. Production does not decide the restart on it:
+    /// the orchestrator asks the request map (`backfill_loss_authority`),
+    /// which knows whether a loss's rows are still there. The note feeds the
+    /// progress projection.
+    #[cfg(test)]
     pub(crate) fn restarts_from_scratch(&self, key: &ScanKey) -> bool {
         self.state
             .lock()

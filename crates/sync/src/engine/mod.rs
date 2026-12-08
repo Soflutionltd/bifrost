@@ -152,7 +152,7 @@ mod topology_tests;
 // Re-imported at the parent so every sibling module reaches them through
 // its own `use super::*`, exactly as they reached each other while this
 // was one file.
-use attach::{discover_topology_from, link_discovered_memberships, wait_for_real_subscriber};
+use attach::{discover_topology_from, link_discovered_memberships};
 use backfill::{BackfillWiring, run_backfill_orchestrator};
 use backfill_bound::BackfillBound;
 use context::{AccountSlot, SlotContext, WorkerTask};

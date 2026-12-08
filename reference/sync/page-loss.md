@@ -963,7 +963,11 @@ permit is also bound to the scope's undelivered-page watermark, validated the
 way a walk validates its resume position. Issue samples the watermark first,
 and while the scope holds a current discard request it answers
 `Error::Superseded` (retry once the loss is settled) rather than a position
-past the lost page. It does not repair the loss itself: an engine walk
+past the lost page. The backfill orchestrator settles it while it waits for a
+stream subscriber (see "The subscriber gate services discards while it waits"
+in [backfill.md](backfill.md)), so a consumer driving only the helper is not
+refused for as long as no stream subscriber exists. The permit does not repair
+the loss itself: an engine walk
 publishes concurrently with the writer, and an unbounded discard run from the
 permit turn would retire a page registered before either of its fences without
 counting it lost, so a page a departing receiver never read would leave no
@@ -1037,14 +1041,18 @@ A successful unbounded backfill discard settles its outstanding loss request
 after the second publication retirement pass, before awaiting the final debt
 write. A publication lost during that write retains a replay request: enterprise
 users expect every missing page to be replayed, including losses during cleanup.
-Failed deletes and ceilinged discards leave requests outstanding.
+Failed deletes and ceilinged discards leave requests outstanding. A delete
+copied from a request carries the request's revision (the loss watermark it
+raised), so a copy of a request a newer loss under the same fence replaced is
+refused.
 
 A committed replay settles it too. When the writer freshly commits a proven
 completion marker whose receipt watermark still equals the scope's watermark,
 it takes the scope's current request under the coverage lock
 (`PendingCoverage::settle_backfill_discard_by_proof`). The equality means every
 loss behind the request is counted in the walk's baseline, so the request stood
-when `begin_walk` checked it and the walk started from scratch; the completion
+when the walk asked `backfill_loss_authority` (after `begin_walk` took that
+baseline) and the walk started from scratch; the completion
 compacts every row of the scope, the rows past the hole with them. This is what
 settles the request a failed pre-retry delete leaves behind, so the consumer's
 permits stop answering `Superseded` and detach does not delete the replay's

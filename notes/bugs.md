@@ -314,31 +314,28 @@ ordered against it.
 ## BUG-736 - An outstanding backfill discard request can outlive every owner in its attachment
 
 **Reported by:** T-sync5 spar (codex), lateral; narrowed by T-sync6 and by
-the BUG-736 landing (spar codex 01a254d4).
+the BUG-736 landings (spar codex 01a254d4, 01a255aa).
 
-Landed: a replay's freshly committed completion marker now settles the
-scope's current request (`PendingCoverage::settle_backfill_discard_by_proof`,
-called from `persist_ack_with_gap`), so the main path - failed pre-retry
-delete, from-scratch retry, marker acknowledged - no longer leaves the request
-standing. Residue, with no owner inside the attachment:
+Landed: a replay's committed completion marker settles the scope's current
+request (`settle_backfill_discard_by_proof`); the orchestrator's subscriber
+gate settles current requests while no stream subscriber exists
+(`wait_for_subscriber_servicing_discards`); every orchestrator delete is bound
+to the exact request-map entry it observed, which carries a loss revision
+(`LossStamp`, `backfill_loss_authority`), and a walk with no request standing
+resumes instead of deleting. Residue:
 
-- A retry whose marker never commits (withheld for `OpenDebt`, never
-  acknowledged, store write refused) leaves the request until detach; permits
-  answer `Superseded` and `begin_walk` restarts from scratch meanwhile.
-  Reopening the incarnation from `BackfillScan::select` was sparred and not
-  built: the reopen decided at select can be overtaken by the marker's
-  acknowledgement (which settles the request), and the ordinary pre-retry
-  discard uses an unrecorded `backfill_discard_for_walk`, which the writer
-  accepts on the fence alone, so it deletes the completion the proof just
-  committed. A fix needs the retry bound to the recorded request (cancelled
-  if the proof settled it, re-judged if a newer loss replaced it), backoff
-  charged when a retry starts, and still has an ack-starvation loop on a
-  delete-refusing store with a slow consumer. A bare orchestrator delete
-  sweep was refused for the same reason: it fences the pending marker.
-- Subscriber-gated and parked walks: both `wait_for_real_subscriber` gates
-  precede scope selection, so a parked walk whose watermark moved is never
-  re-judged while only a checkpoint-helper consumer remains, and that
-  consumer's permits answer `Superseded` indefinitely.
+- While a stream subscriber stays, a retry whose marker never commits
+  (withheld for `OpenDebt`, never acknowledged, store write refused) leaves
+  the request standing and helper permits answer `Superseded` until the
+  subscriber leaves or detach. The retry's own deletes are now bound to the
+  request, so a reopen at `select` bound the same way is no longer refused for
+  deleting a committed proof; it still needs backoff charged when a retry
+  starts and has the ack-starvation loop on a delete-refusing store with a
+  slow consumer.
+- Fusion-owned scopes are excluded from the gate's service (the set is fixed
+  at attach), so a helper-only consumer on one stays refused while the
+  request stands. Whether the service may delete under a fusion walk in
+  flight was not established.
 - Cross-attachment: if detach's delete fails, the row past the hole survives
   into the next attachment. A bare durable purge mark was refused (every
   backfill read settles it first, and `run_backfill_orchestrator` records a
@@ -355,6 +352,24 @@ Recorded copies are refused unless an equal map entry stands (070d1b67), and
 every orchestrator walk discard is awaited inline before the next selection.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
+
+## BUG-1195 - A lineage begin the store refused lets a helper permit resume past a lost page
+
+**Reported by:** BUG-736 cold review (codex), lateral; pre-existing.
+
+`open_lineage_begin` raises the scope fence before `begin_scope_lineage`'s
+store write. If the store refuses, the old backfill rows survive and the
+scope's discard request is left stale (recorded under the old fence), with
+nothing converting it into a purge mark. The orchestrator now treats any
+standing request as condemning the rows (`backfill_loss_authority`), but
+`issue_backfill_permit` refuses only on a CURRENT request
+(`backfill_loss_outstanding`) and the subscriber gate's discard service sends
+only current requests, so a checkpoint-helper consumer can read the row past
+the hole and persist from it. Fix direction: on a refused or ambiguous begin,
+carry the stale request into a durable backfill purge mark the way a
+row-preserving reset does (`carry_backfill_loss`), or have permit issue refuse
+on any standing request and let the gate service delete stale ones under the
+current fence.
 
 ## BUG-657 - JMAP cannot change the attendee list of a single edited occurrence
 
