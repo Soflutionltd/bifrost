@@ -1667,7 +1667,9 @@ under an unchanged UIDVALIDITY. The account's view is the pool's pinned
 it) or `Accept` (`UTF8=ACCEPT` enabled), codes 1, 2 and 3. The three stay
 distinct: the pool already refuses to mix them, and nothing guarantees a rev2
 session without `UTF8=ACCEPT` sees the same messages and representations as
-one with it.
+one with it. Ordinary data checkout checks the live view again after
+acquiring a member. It retires a mismatched session and acquires another
+so that capability changes between checkouts cannot hide messages.
 
 - Everything wire-epoch the account mints carries its view: `imap4` ids,
   `imapthread4` snapshot handles, folder cursors (`MAGIC, 7, view code`, then
@@ -2061,6 +2063,12 @@ Unsupported PIM methods return `Error::Unsupported` with false flags: attachment
   plain-EXPUNGE fallback as every removal, so it never knowingly expunges
   another `\Deleted` message, and skipping it would leave the sent message live
   in Drafts.
+
+  Drafts discovery, selection and retrieval are submission preflight.
+  Failures keep the underlying read classification and report `Unsent`
+  for `DraftSend`. An enterprise Outlook user expects an interrupted draft
+  read to allow a transport retry of the same send.
+
   A successful FETCH with no row for the requested UID returns
   `NotFound(Message)` scoped to the submitted draft ID. When a row names the
   UID but the merged response lacks the complete body, IMAP returns
@@ -2937,6 +2945,8 @@ The composed DAV legs forward these patches intact and advertise their
 `ExpectedVersion` update and conditional delete capabilities when present.
 `contact_delete_if_version` and `event_delete_if_version` delegate to the
 composed account with the caller version unchanged.
+`contact_create_preflight` forwards to the composed CardDAV account like
+`contact_create`, and refuses `Unsupported(ContactCreate)` without one.
 
 `bulk_set_flags_if_version` accepts `MailMutationTarget` with a positive
 `ServerVersion::ModSeq`. `UNCHANGEDSINCE` comes directly from that target,

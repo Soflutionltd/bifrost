@@ -180,7 +180,7 @@ pub(super) async fn reconcile_if_stale(
     op: AccountOperation,
 ) -> Result<(), AccountError> {
     if account.folders.personal_stale() {
-        let conn = account.pool.checkout_any().await.map_err(op_err(op))?;
+        let conn = account.pool.checkout_any().await.map_err(relist_err(op))?;
         let lane = account.folders.personal_lane().await;
         if account.folders.personal_stale() {
             refresh_folders(account, conn.connection(), op, &lane, None).await?;
@@ -568,6 +568,18 @@ fn leaf_name(account: &ImapAccount, folder: &MailboxName) -> String {
     crate::types::mailbox::SpecialUse::leaf_name(folder.as_str(), delimiter).to_owned()
 }
 
+fn relist_err(op: AccountOperation) -> impl Fn(crate::Error) -> AccountError + Copy {
+    move |error| {
+        // Draft role discovery is also read-only submission preflight.
+        let error = if op == AccountOperation::DraftSend {
+            error.for_unsent_operation()
+        } else {
+            error
+        };
+        op_err(op)(error)
+    }
+}
+
 /// Re-LIST personal folders and pending shared names over the held connection.
 ///
 /// The connection is a parameter rather than a fresh checkout on purpose: every
@@ -582,7 +594,7 @@ async fn refresh_folders(
     lane: &super::folder_registry::PersonalRelist<'_>,
     requested: Option<&MailboxName>,
 ) -> Result<Option<MailboxName>, AccountError> {
-    let err = op_err(op);
+    let err = relist_err(op);
     let profile = conn.server_profile();
     let folders = factory::list_folders(conn, &account.config, &profile)
         .await

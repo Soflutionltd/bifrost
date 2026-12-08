@@ -127,18 +127,23 @@ async fn draft_actions_refuse_ordinary_messages_before_any_write() {
 }
 
 #[tokio::test]
-async fn draft_fetch_distinguishes_missing_body_from_missing_uid() {
+async fn draft_fetch_failures_are_unsent_submission_preflight() {
     use bifrost_smtp::transport::smtp::ScriptedConnector;
     use bifrost_types::{
-        AccountErrorKind, Cause, ErrorScope, ProtocolErrorKind, ResourceKind, TransmissionState,
+        AccountErrorKind, Cause, ErrorScope, ProtocolErrorKind, RecoveryClass, ResourceKind,
+        RetryAdvice, RetryDisposition, TransmissionState,
     };
 
     for (rows, expected) in [
         (
-            "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n",
+            Some("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"),
             AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
         ),
-        ("", AccountErrorKind::NotFound(ResourceKind::Message)),
+        (Some(""), AccountErrorKind::NotFound(ResourceKind::Message)),
+        (
+            None,
+            AccountErrorKind::Transport(bifrost_types::TransportErrorKind::Network),
+        ),
     ] {
         let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
         let mut parts = scripted_account_parts(conn, 1);
@@ -164,12 +169,16 @@ async fn draft_fetch_distinguishes_missing_body_from_missing_uid() {
             respond(&mut server, &format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n", tag_of(&line))).await;
             let line = read_line(&mut server).await;
             assert!(line.contains("UID FETCH 1"), "{line}");
-            respond(
-                &mut server,
-                &format!("{rows}{} OK fetched\r\n", tag_of(&line)),
-            )
-            .await;
-            server
+            if let Some(rows) = rows {
+                respond(
+                    &mut server,
+                    &format!("{rows}{} OK fetched\r\n", tag_of(&line)),
+                )
+                .await;
+                Some(server)
+            } else {
+                None
+            }
         });
         let id = ObjectId("imap4:06:Drafts:1:007:001".into());
         let error = draft_send(account, DraftHandle(id.0.clone()), None, None)
@@ -183,7 +192,16 @@ async fn draft_fetch_distinguishes_missing_body_from_missing_uid() {
             cause,
             Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::Unsent
         )));
-        if rows.is_empty() {
+        if rows.is_none() {
+            assert!(matches!(
+                error.recovery(),
+                RecoveryClass::Retry(RetryAdvice {
+                    disposition: RetryDisposition::SameRequest,
+                    ..
+                })
+            ));
+        }
+        if rows == Some("") {
             assert_eq!(error.scope(), Some(&ErrorScope::Message { id }));
         }
     }

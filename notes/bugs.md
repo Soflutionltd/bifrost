@@ -58,19 +58,6 @@ constraints are listed at `run_subscribe`. No test scripts a create 409 yet;
 the useful one (an unresolved duplicate fails the whole request, rolls back
 this request's created rows, keeps earlier leases) belongs with the build.
 
-## BUG-209 - A Graph card cannot open while its photo is unreadable
-
-**Reported by:** the Graph contact photo upload work (spar lateral).
-
-The REST Graph `contact_get` reads `photo/$value` and projects the photo (a
-404 projects none). Residue: a non-404 photo failure fails the whole card read,
-because `ContactCard` cannot say "card read, photo unknown" and projecting
-`None` would mislead an upload verifier. An Outlook user expects the card to
-open during a photo outage. Needs a bifrost-types ruling: an on-demand
-photo-read door on `Account` (with the sync passthrough and IMAP's composed
-CardDAV forward), or a photo-state slot on the card, after which Graph's
-`read_photo` stops failing the read.
-
 ## BUG-211 - The create-then-upload photo two-step has no identity when a create answers without one
 
 **Reported by:** the Graph contact photo upload work (spar lateral).
@@ -85,17 +72,17 @@ create and filter round trip. Recovered before `contact_create` returns, the
 id rides the existing `Created`; recovered later, it needs a bifrost-types
 door.
 
-## BUG-212 - A copy flow cannot preview what a destination will refuse without attempting the write
+## BUG-950 - An unavailable Graph contact photo leaves no trace of why
 
-**Reported by:** the contact field-violation work (spar lateral).
+**Reported by:** the Graph photo-state work (lateral).
 
-`AccountError::field_violations` names everything a contact write cannot store,
-and the refusal runs before any I/O, so it doubles as a preflight for a caller
-ready to commit any valid payload. A copy preview that must show the user what
-will be dropped BEFORE creating anything has no safe call: on a storable
-payload the write succeeds. A dry-run door backed by the same mapper (Graph's
-`map_graph_fields`) would close it; whether it is a trait method or a
-per-provider validator needs a ruling.
+`contact_get` now opens the card with `ContactPhotoState::Unavailable` when the
+photo leg fails, and discards that leg's `AccountError` (`Err(_)` in
+`crates/graph/src/account/contacts.rs` `get`). A persistent 403 or throttle on
+`photo/$value` is therefore invisible to diagnostics and to a consumer deciding
+whether a retry could help. Candidates: a tracing event at the discard, or a
+reason carried on `Unavailable` (which would need `ContactCard` to stop
+deriving `Eq` or a coarse reason enum).
 
 ## BUG-215 - Graph refuses a primary email it may be able to store
 
@@ -250,46 +237,30 @@ can refresh its revision and invalidate an in-flight repair result. The
 `carried` slot merges claims, so one publication's share cannot be subtracted
 without dropping others'. The same observation identity closes it.
 
-## BUG-925 - Graph search passes a message id carrying routing separators
+## BUG-975 - Graph sync can mint mail ids with routing separators
 
-**Reported by:** codex cold review of the thread-search unplaced lane
-(source-traced; pre-existing on `search_messages`).
+**Reported by:** Graph PIM identity follow-up (source-traced).
 
-`search_message_rows` (`crates/graph/src/account/pim/search.rs`) refuses an
-empty native message id but qualifies any other string as-is. A native id
-holding the reserved separators `foreign.rs` parses for shared-mailbox or
-public-folder routing would come back from `search_messages`, and now from
-the thread-search `unplaced` lane, as an id that hydration routes to another
-mailbox or transport. A fix validates the native id against the routing
-grammar before qualification, on both search doors.
+`inventory_entry_from_parsed` passes the native message and conversation
+ids through to the REST mail scope's ID constructors. A separator can
+make an inventory thread or message open under another mailbox or
+transport. Metadata hydration shares this projection through
+`metadata_or_flags`. The delta walker also mints message IDs from the raw
+item ID before producing changes, removals and validator observations.
+Apply the native mail ID check at these boundaries. Keep malformed
+message rows behind the delta lane's checkpoint barrier and retain valid
+messages whose conversation ID is unusable.
 
-## BUG-926 - Hydration qualifies an empty native thread id
+## BUG-976 - Graph by-id message reads accept an unrelated response identity
 
-**Reported by:** codex cold review of the thread-search unplaced lane
-(source-traced).
+**Reported by:** Graph PIM identity follow-up (source-traced).
 
-Thread search treats JMAP `threadId: ""` and Graph `conversationId: ""` as no
-thread (the hit rides `ThreadSearchPage::unplaced`), but message hydration
-(`crates/jmap/src/sync/pim/message.rs`, `crates/graph/src/account/pim/hydrate.rs`)
-still returns `Message.thread_id = Some(..)` for the same empty value, and
-owner qualification can make it look non-empty. A consumer opening the lone
-match is then handed a thread that does not exist. A fix normalizes an empty
-native thread id to `None` before qualification in both hydration paths.
-
-
-## BUG-860 - A pooled IMAP session's view is checked once, at dial
-
-**Reported by:** codex cold review of the message-view change (source-traced;
-pre-existing).
-
-`Pool::dial` compares a new member's `Utf8View` with the account's after
-initialization, and never again. The driver keeps adopting live CAPABILITY
-responses, and `SessionCapabilities::utf8_mode` derives rev2 mode from them,
-so a rev2 session without `UTF8=ACCEPT` whose later CAPABILITY changes what
-is active could leave UTF-8 mode while every account lane still admits and
-mints ids under the pinned `Rev2` view (`envelope::WireView`). Whether any
-server does this is unprobed; a fix re-checks the view where a checkout is
-handed out, or freezes the wire mode once the account view is pinned.
+`fetch_message_observation` reads a specific native message ID but accepts a
+successful body naming a different valid ID. It can cache the other
+message's validator under the requested ID. Typed `message_hydrate` can
+then expose the response body as a different message, while conditioned
+writes keep the requested routing ID and use the unrelated observation.
+Correlate by-id message observations before caching or returning them.
 
 ## BUG-861 - A UID partition window carries no message view
 
@@ -494,18 +465,6 @@ request under the same reset fence after an earlier discard settled it.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
 
-## BUG-850 - A MOVE whose outcome is unknown does not say where to check
-
-**Reported by:** codex spar of BUG-731, lateral.
-
-`DavDispatch::move_resource` (`crates/dav-core/src/dispatch.rs`) answers a
-MOVE dropped mid-flight, and a 207 it cannot read, with
-`Reconcile(CheckTarget)`, but the error carries no structured target: the
-`Destination` the answered hop actually sent (rebased across redirects, see
-`Evidenced::sent_destination`) is dropped. Absence at the source alone cannot
-tell a landed move from a delete elsewhere, so a consumer reconciling has to
-reconstruct the destination itself, wrongly after a redirect.
-
 ## BUG-905 - DAV collection markers can use the suffix after child markup
 
 **Reported by:** DAV status and href fix, lateral. Verified from source.
@@ -542,17 +501,16 @@ the stored participant map, but omits them from the shared attendee list.
 shared identity representation so an Outlook user can see and edit these
 attendees without treating their scheduling URI as an email address.
 
-## BUG-945 - JMAP attendee edits refuse an unchanged missing role
+## BUG-965 - JMAP organizer lookup accepts a disabled owner role
 
-**Reported by:** review of JMAP participation-status reconciliation (lateral).
+**Reported by:** JMAP attendee-role reconciliation review (lateral).
 
-`attendee_role` in `crates/jmap/src/sync/calendar_mapping.rs` projects an
-absent roles map or a map with no enabled projected roles as
-`AttendeeRole::Unknown`. The series attendee encoder rejects that shared
-value even when the same participant retains the same stored roles. A
-caller editing another invitee can therefore fail to write the list.
-Preserve the stored roles for an unchanged projection and still refuse
-an unknown role on a new attendee.
+`organizer` in `crates/jmap/src/sync/calendar_mapping.rs` tests whether
+the roles map contains `owner`, so it can report a participant with
+`"owner": false` as the organizer, even ahead of the actual owner.
+Attendee projection and reconciliation already require the role to be
+enabled. Apply the same ownership check so an Outlook user sees the
+meeting's organizer.
 
 ## BUG-866 - JMAP update allows organizer-only edits on a received invitation
 
@@ -676,15 +634,39 @@ drives classification. Consumers of the shared HTTP classification lose the
 concurrency conflict that would tell them to refresh stale state before
 retrying the write.
 
-## BUG-940 - An interrupted draft read can make IMAP report an uncertain send
+## BUG-960 - An active IMAP session can change view after admission
 
-**Reported by:** review of successful draft FETCH replies (lateral).
+**Reported by:** IMAP session view review (source-traced).
 
-In `crates/imap/src/account/compose/mod.rs`, `fetch_full_message` maps
-selection and FETCH errors with `folder_err` under `DraftSend`. A transport
-drop after the FETCH goes on the wire preserves the read's `InFlight`
-evidence. The recovery classifier can then ask the caller to reconcile a
-non-idempotent send, even though SMTP was never reached. Classify failures
-of draft selection and retrieval as unsent submission preflight, while
-retaining the read failure classification. A duplex transcript interrupted
-after FETCH should pin same-request transport recovery and no SMTP attempt.
+The pool checks a session's view at dial and again at ordinary data
+checkout. The driver still applies live CAPABILITY responses during an
+exchange and chooses the next frame's decoding mode from that state.
+A response can therefore change the message view during a checkout.
+Dedicated push sessions and leases of a retained selection also do not
+pass through ordinary checkout before subsequent work. Guard the view
+for the lifetime of an admitted driver so none of these paths can use
+a different view under the account's pinned identity.
+
+
+## BUG-970 - An uncertain DAV fallback copy does not name its destination
+
+**Reported by:** DAV MOVE reconciliation review (source-traced).
+
+When DAV MOVE returns 405 or 501, `DavCollectionAccount::relocate` copies
+with an unreplayable `If-None-Match: *` PUT. If that PUT drops after sending
+or answers with an unreadable 207, `DavCollectionClient::put_at` forwards
+the reconciliation error through `RelocateFailure::Before` without naming
+the effective PUT URL. The source remains because cleanup has not run, so
+checking the source cannot tell whether there is now a second copy.
+
+## BUG-971 - Earlier DAV MOVE hops can have another reconciliation target
+
+**Reported by:** DAV MOVE reconciliation review (source-traced).
+
+DAV considers an earlier redirect response a possible commit when the
+final MOVE hop refuses. Each redirect can rebase the Destination to a
+different resource URL. DAV records only one Destination in `DavHopPolicy`,
+so the error cannot identify earlier candidate URLs. For example, after
+a redirect and a 412, the caller can check the final URL and still miss
+the possible commit at the first URL. Correlate candidate destinations
+with the attempt history when earlier hops may have committed.

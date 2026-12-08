@@ -1,7 +1,7 @@
 //! SMTP submission, saved drafts and Sent-copy policy.
 
 use super::envelope::wire_object_id;
-use super::error::{folder_err, op_err, pim_malformed, restamp, stamp_imap_protocol};
+use super::error::{folder_preflight_err, op_err, pim_malformed, restamp, stamp_imap_protocol};
 use super::mail_actions::{delete_messages, folder_progress_error};
 use super::message_targets::pim_operand;
 use super::{DecodedObjectId, ImapAccount, decode_object_id};
@@ -537,7 +537,9 @@ async fn fetch_full_message(
     decoded: &DecodedObjectId,
 ) -> Result<bytes::Bytes, AccountError> {
     let walk = account.begin_walk(&decoded.folder);
-    let err = folder_err(&walk, AccountOperation::DraftSend);
+    // An interrupted read leaves the outbox free to retry the same send:
+    // SMTP submission starts only after this preflight succeeds.
+    let err = folder_preflight_err(&walk, AccountOperation::DraftSend);
     // A draft id minted by a retained selection is read there. The lease ends
     // with this function, before SMTP: submission never holds the selection.
     let super::Opened {
@@ -591,12 +593,11 @@ async fn fetch_full_message(
         })
         .ok_or_else(|| super::error::draft_not_found(&decoded.id))?;
     super::hydration::decode_body(&mut fetch).ok_or_else(|| {
-        err(
-            crate::Error::Provider(crate::error::ProviderFailure::Missing(
+        err(crate::Error::Provider(
+            crate::error::ProviderFailure::Missing(
                 "draft message body not returned by FETCH".into(),
-            ))
-            .for_unsent_operation(),
-        )
+            ),
+        ))
     })
 }
 

@@ -407,11 +407,19 @@ impl Pool {
     }
 
     async fn checkout(&self, affinity: Option<&MailboxName>) -> Result<PooledConn, Error> {
-        Ok(PooledConn {
-            member: Some(self.inner.acquire_member(affinity).await?),
-            pool: Arc::clone(&self.inner),
-            lease: None,
-        })
+        loop {
+            let member = self.inner.acquire_member(affinity).await?;
+            if Utf8View::of(&member.conn.server_profile()) == self.inner.utf8_view {
+                return Ok(PooledConn {
+                    member: Some(member),
+                    pool: Arc::clone(&self.inner),
+                    lease: None,
+                });
+            }
+            // A new view may hide messages the user still expects to see.
+            // Retire this session and reacquire under the pinned account view.
+            member.conn.terminate().await;
+        }
     }
 
     /// Whether an Interactive acquisition is queued for a returned member.
@@ -2041,6 +2049,42 @@ mod tests {
             inbox.connection().capabilities().contains(&Capability::Acl),
             "the member selected on INBOX must serve the INBOX checkout",
         );
+    }
+
+    #[tokio::test]
+    async fn checkout_retires_a_member_whose_view_changed_after_admission() {
+        let (primed, mut server) = driver_pair(&preauth_greeting("IMAP4rev2")).await;
+        let (healthy, _healthy_server) = driver_pair(&preauth_greeting("IMAP4rev2 ACL")).await;
+        let pool = pool_of(primed, 2);
+        let inbox = folder("INBOX");
+        let mut checkout = pool.checkout_for_folder(&inbox).await.unwrap();
+        checkout.set_selected(inbox.clone());
+        let drifted = Arc::clone(&checkout.member.as_ref().unwrap().conn);
+        let script = async {
+            let line = read_line(&mut server).await;
+            assert!(line.contains("NOOP"), "{line}");
+            respond(
+                &mut server,
+                &format!(
+                    "* CAPABILITY IMAP4rev1\r\n{} OK completed\r\n",
+                    tag_of(&line)
+                ),
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(drifted.noop(Duration::from_secs(1)), script);
+        result.unwrap();
+        drop(checkout);
+        park(&pool, healthy, None);
+
+        let replacement = pool.checkout_for_folder(&inbox).await.unwrap();
+        assert!(
+            replacement
+                .connection()
+                .capabilities()
+                .contains(&Capability::Acl)
+        );
+        assert!(!drifted.is_alive());
     }
 
     /// `checkout_any` is the affinity-free lane: it reuses a parked member
