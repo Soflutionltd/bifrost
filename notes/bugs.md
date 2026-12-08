@@ -138,25 +138,31 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-1185 - Provider deletion announces both lanes between its registry cut and its ingress retirement
+## BUG-1190 - Consumer-routed deletion leaves both lanes exposed before the writer reset
 
-**Reported by:** the spar of the quarantine change-row embargo (lateral;
-source-traced, not reproduced).
+**Reported by:** the provider lifecycle deletion fix (lateral, source-traced).
 
-The lifecycle worker's `Deleted` arm (multiplexer/lifecycle.rs) runs
-`retire_deleted_scope` (epoch, fence, registry delete) for each scope and only
-then `retire_at_ingress`, whose registration is what withdraws both lanes from
-the pause snapshot and refuses their announcements. Nothing awaits between the
-two, but another thread can take a writer turn in that gap: a value-form
-`record_checkpoint` passes lane admission (no retirement is registered yet) and
-announces a change or backfill row the deletion is about to purge, and the
-registration's forget then withdraws it again. A `pause` resolving in that gap
-reports a row of a deleted folder. The quarantine path closed the same shape by
-condemning under the registry write lock (`CursorRegistry::retire_out_of_service`);
-deletion could not reuse it because `register_cursor` would lift the embargo in
-the handoff gap. A fix makes the retirement registration part of the registry
-cut, which needs a lock order the restart path (registry then retirements)
-already fixes, or condemns both lanes in the cut until the retirement settles.
+An unmarked `ReopenRequest::ScopeDeleted` reaches `handle_deletion` without
+an ingress retirement. The listener moves the scope epoch and fence and
+removes the cursor before it queues `reset_scope_for_deletion`. A pause
+during that queue wait can report either lane, and a value-form
+`record_checkpoint` ahead of the reset can still announce either one. The
+reset withdraws them only when the writer handles it. This path needs its own
+cut with both-lane retirement admission while preserving the consumer route's
+purge and listener ordering semantics.
+
+## BUG-1191 - Topology absence can expose condemned checkpoints before registration
+
+**Reported by:** the provider lifecycle deletion fix (lateral, source-traced).
+
+On full reattach, `cutover_topology` raises the epoch and fence for absent
+scopes in the callback before `retire_in_cut` takes lane admission. A writer
+can announce either lane in that interval. The targeted topology cut calls
+`retire_in_cut` first and holds lane admission, but
+`post_ingress_if_open` runs the cut before it withdraws the rows. A pause
+reads its snapshot without that lock and can still report the condemned rows
+during either cut. Preserve the targeted cut's refusal semantics when
+arranging the withdrawal before any irreversible topology effect.
 
 ## BUG-396 - A copy of a proof-closed sighting still reopens it
 

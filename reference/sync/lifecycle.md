@@ -360,13 +360,14 @@ any epoch (`PendingDeletions` in `multiplexer/deletions.rs`). The mark travels
 inside the engine-private `SupervisorRequest::Deletion` envelope and is
 released by the listener under the reopen lock after it retires obsolete
 topology, or dropped when the inbox closes at shutdown. A reattach leaves
-already queued entries in place. Before enqueueing deletions, the reader
-registers one retirement op for all affected scopes and both lanes, removes
-their durable snapshots, and starts a detached attempt to invalidate those
-lanes in the store; the reader does not wait for it, so a store that never
-answers cannot stop lifecycle processing. The registration gates the lanes
-and the writer resolves that same op through an independent wake, its timed
-retry and at detach.
+already queued entries in place. Under the cursor registry write lock, the
+reader registers one retirement for both lanes of every affected scope. It
+withdraws their durable snapshots before moving any scope epoch or fence.
+The lane admission lock covers the entire cut, so a checkpoint announcement
+either precedes the withdrawal or is refused. A user pausing after the cut
+receives no resume position for the deleted folder. The reader starts a
+detached store invalidation before enqueueing supervisor bookkeeping. The
+writer resolves the same operation through its own wake, retry and detach.
 A cancelled send or an undispatched request therefore leaves the writer
 responsible for making the retirement durable. The listener still orders parked repairs and
 topology changes and releases the mark under the reopen lock.
@@ -718,9 +719,9 @@ rediscovery; the embargo lifts only when an establishment installs the scope
 into the live registry again (`CursorRegistry::put_if`, or a reattach swap
 that admits it), because a user expects a folder that stopped syncing to
 report no resume position until it is back in service with one the engine
-accepted. Resets do not clear it. Provider deletion is not embargoed: its
-ingress retirement condemns both lanes. A removal whose write then fails, or whose retirement matched
-nothing, leaves a surviving row omitted until the lane's next committed
+accepted. Resets do not clear it. Provider lifecycle deletion withdraws
+both lanes through its ingress retirement. A failed write or a retirement
+that matched nothing leaves a surviving row omitted until the lane's next committed
 acknowledgement: the safe direction. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not
 representable; equality is order-insensitive and symmetric, which a one-way

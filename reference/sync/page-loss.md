@@ -556,9 +556,9 @@ the reattach CARRIED from the live registry keeps the live cursor only while
 there still is one (the staged copy is never reinstalled, so a retirement that
 deleted the live cursor after the copy is not undone), and a scope it
 ESTABLISHED keeps its staged cursor only while its lifecycle epoch is the one
-read before its establishment. `retire_deleted_scope` bumps the epoch before
-its delete takes that lock, so the check either sees the retirement or the
-delete runs after the install and removes it. The same closure collects the
+read before its establishment. The retirement bumps the epoch and deletes
+under that lock. The check either sees the retirement or the delete runs
+after the install and removes it. The same closure collects the
 commit's `admitted` set: an established scope it keeps whose staged cursor is
 not displaced by a live one. The insert loop skips a scope whose epoch already
 moved, and the commit deletes every row the attempt owns outside `admitted`,
@@ -586,7 +586,7 @@ That is an accepted limit of the current lifecycle feed, which delivers a
 deletion with no replay position to withhold: a restart is decided again
 only if the provider rejects the old row again, and a deleted scope's rows
 stay orphaned until a scope of the same id is discovered and resumes from
-them (see `SyncControl::retire_at_ingress`). No engine-side identity check is
+them (see `SyncControl::reserve_provider_deletion`). No engine-side identity check is
 added on resume: the cursor carries the only identity a provider exposes
 (IMAP's UIDVALIDITY changes for a recreated mailbox, JMAP, Graph and Gmail
 never reuse a folder id, and a DAV server rejects a sync token it did not
@@ -724,18 +724,17 @@ its fence after the read and the establishment's installs refuse. The window a
 caller cannot close - a deletion between its own reset and its fence read - is
 retired by the deletion's queued `ScopeDeleted`.
 
-Provider deletion uses `retire_deleted_scope`: bump the lifecycle epoch, raise
-the scope fence, then delete the registry entry. Multiplexer and listener both
-call it deliberately, so queued repairs' late cursors are retired too; every
-deletion therefore bumps the epoch twice, and no reader may assume a park that
-follows a deletion sees "the deletion's epoch plus one". Lifecycle epochs are
+The lifecycle reader and listener both use `RegistryCut::retire_deleted`.
+It bumps the lifecycle epoch, raises the scope fence and deletes the cursor
+under the registry write lock. The listener repeats the cut to retire late
+cursors from queued repairs, so the reader and listener each advance the
+epoch. Lifecycle epochs are
 not the registry's `scope_generations` and must not be unified with them:
 `CursorRegistry::delete` bumps a drive generation on EVERY registry delete -
 restart, disable, account reset - so an obligation keyed to it would be voided
 by the very repair that owes it. Only provider deletion and quarantine move an
-epoch: `disable_scope` retires the scope through `retire_deleted_scope` too,
-because a quarantine must revoke every obligation recorded for the scope before
-it (a deferred attach item, a queued establish-if-absent, a parked repair or
+epoch. A quarantine uses `CursorRegistry::retire_out_of_service` to revoke
+every obligation recorded for the scope before it (a deferred attach item, a queued establish-if-absent, a parked repair or
 schema-reset entry, an establishment about to park for a reader), and each of
 those is checked against its recorded epoch under the reopen lock. Re-enabling
 reads the epoch afresh (a provider `Created` at dispatch, reattach discovery).

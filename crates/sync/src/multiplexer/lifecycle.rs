@@ -365,7 +365,7 @@ pub(super) async fn apply_lifecycle_transition(
         // even if the lifecycle reader stops before it can enqueue a request.
         // The marks are a gate for establishment decisions, not a
         // publication barrier: each scope's fence raise in
-        // `retire_deleted_scope` is what orders its retirement against
+        // `RegistryCut::retire_deleted` is what orders its retirement against
         // fence-guarded publication, under the coverage lock. A send that
         // wins that lock between the marks and the raise is ordered before
         // the retirement, like one admitted before the marks.
@@ -374,19 +374,27 @@ pub(super) async fn apply_lifecycle_transition(
             .iter()
             .map(|scope| reopen_tx.mark_deletion(scope))
             .collect();
+        let retirement = cursors.cut_topology(|registry| {
+            let mut cut = || {
+                for scope in &scopes {
+                    registry.retire_deleted(control, scope);
+                }
+            };
+            if marks.iter().any(Option::is_some) {
+                // A deleted folder must report no resume position. Withdraw
+                // both lanes before the local cut and hold admission across it.
+                control.reserve_provider_deletion(&scopes, cut)
+            } else {
+                cut();
+                None
+            }
+        });
         for scope in &scopes {
-            // Registry first: dropping the cursor and its drive token under
-            // one lock prevents a new drive from entering a deleted scope.
-            retire_deleted_scope(cursors, control, scope);
             cancel_scope_token(tokens, scope);
         }
-        let retirement = if marks.iter().any(Option::is_some) {
-            control
-                .retire_at_ingress(&scopes, &crate::PurgeLane::ALL)
-                .await
-        } else {
-            None
-        };
+        if let Some(op) = retirement {
+            control.start_retirement(op, &scopes, &crate::PurgeLane::ALL);
+        }
         for (scope, mark) in scopes.into_iter().zip(marks) {
             let _ = reopen_tx.send_deletion(scope, mark, retirement).await;
         }

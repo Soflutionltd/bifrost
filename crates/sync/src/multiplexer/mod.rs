@@ -1123,24 +1123,14 @@ async fn handle_drive_outcome(
     }
 }
 
-/// Take a provider-deleted scope out of service in memory: revoke its
-/// obligations (lifecycle epoch), revoke its fence-guarded producers (scope
-/// fence), and only THEN drop its registry entry, if any. The order is the
-/// point: a fusion finalizing before the fence raise put a cursor the delete
-/// below removes; one finalizing after it fails `put_if`. The epoch moves before
-/// the fence so a caller that reads the fence and then checks the epoch either
-/// sees the deletion in the epoch or holds a fence the deletion has since moved.
-/// Both deletion front ends (the multiplexer and the reopen listener) call this,
-/// so the sequence is written in exactly one place; a quarantine
-/// (`disable_scope`) retires a scope through it too.
+/// Repeat the in-memory cut at listener dispatch to revoke any late
+/// establishment. The attached reader already registered the durable work.
 pub(crate) fn retire_deleted_scope(
     cursors: &CursorRegistry,
     control: &SyncControl,
     scope: &CursorScope,
 ) {
-    cursors.bump_lifecycle_epoch(scope);
-    control.raise_scope_fence(scope);
-    cursors.delete(scope);
+    cursors.cut_topology(|registry| registry.retire_deleted(control, scope));
 }
 
 #[cfg(test)]

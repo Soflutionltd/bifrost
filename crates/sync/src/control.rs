@@ -196,18 +196,7 @@ impl SyncControl {
         );
     }
 
-    /// Retire `scopes` at ingress. A process exit before the retirement is
-    /// durable leaves the old row, an accepted limit of the lifecycle feed
-    /// (`reference/sync/stream.md`, "Multiplexer"). The engine adds no scope-identity check on
-    /// resume, because the cursor already carries the only identity a
-    /// provider exposes: IMAP keys every cursor by UIDVALIDITY, which a
-    /// mailbox recreated under the same name changes, so its resume is
-    /// rejected and restarted; JMAP, Graph and Gmail never reuse a folder id,
-    /// so a recreated folder never meets the orphaned row; a DAV collection
-    /// has no identity beyond its URL and sync token, and RFC 6578 has the
-    /// server reject a token it did not issue for the collection. A lost
-    /// classified restart is decided again by the provider's rejection of
-    /// the same row; a row the provider accepts is valid by its judgment.
+    #[cfg(test)]
     pub(crate) async fn retire_at_ingress(
         &self,
         scopes: &[bifrost_types::CursorScope],
@@ -246,6 +235,16 @@ impl SyncControl {
                 cut();
             },
         )
+    }
+
+    /// Hold both lanes through the provider-deletion cut. The caller holds
+    /// the registry write lock, as for a classified restart.
+    pub(crate) fn reserve_provider_deletion(
+        &self,
+        scopes: &[bifrost_types::CursorScope],
+        cut: impl FnOnce(),
+    ) -> Option<crate::RetirementOp> {
+        self.reserve_retirement(scopes, &crate::PurgeLane::ALL, cut)
     }
 
     fn reserve_retirement(

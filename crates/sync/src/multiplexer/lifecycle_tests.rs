@@ -618,6 +618,18 @@ fn lifecycle_non_reopen_directives_reconnect_instead_of_parking() {
     );
 }
 
+struct CheckSnapshotOnCancellation(SyncControl);
+
+impl std::task::Wake for CheckSnapshotOnCancellation {
+    fn wake(self: Arc<Self>) {
+        assert_eq!(
+            self.0.durable_snapshot(),
+            crate::DurableCheckpointSet::new(Vec::new()),
+            "pause must omit both lanes before the registry cancels the old scope"
+        );
+    }
+}
+
 #[tokio::test]
 async fn lifecycle_ingress_retires_later_deletions_with_a_saturated_listener() {
     use crate::CheckpointStore;
@@ -643,6 +655,29 @@ async fn lifecycle_ingress_retires_later_deletions_with_a_saturated_listener() {
         put_folder_cursor(&cursors, scope);
         cursors.link_membership(membership.clone(), scope.clone());
     }
+    for scope in &scopes {
+        let change = Checkpoint::Change(crate::test_common::cursor_for(scope, b"announced"));
+        let backfill = Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
+            scope: scope.clone(),
+            partition: bifrost_types::Partition(b"partition".to_vec()),
+            progress_marker: None,
+            progress: Default::default(),
+            envelope_version: bifrost_types::TraitEnvelopeVersion::new(
+                crate::cursor::ENGINE_VERSION,
+            ),
+        });
+        assert!(control.announce_durable(change));
+        assert!(control.announce_durable(backfill));
+    }
+    // Observe the pause snapshot synchronously from inside the registry
+    // delete. Inspecting it after the event misses a later ingress forget.
+    let registry_cancel = cursors.scope_cancel(&scopes[0]).unwrap();
+    let cancelled = registry_cancel.cancelled();
+    tokio::pin!(cancelled);
+    let waker = std::task::Waker::from(Arc::new(CheckSnapshotOnCancellation(control.clone())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(cancelled.as_mut(), &mut cx).is_pending());
+
     let before = store.read_change_lane(&account, &scopes[0]).await.unwrap();
     let deletions = Arc::new(PendingDeletions::default());
     let (tx, _rx) = mpsc::channel(1);

@@ -247,8 +247,8 @@ impl LaneRetirements {
         cut: impl FnOnce(),
     ) -> Option<RetirementOp> {
         let mut state = self.lock();
-        cut();
         if state.sealed {
+            cut();
             return None;
         }
         let op = state.next_op(fence);
@@ -257,6 +257,9 @@ impl LaneRetirements {
             lanes: lanes.to_vec(),
         };
         Self::register_locked(&mut state, control, op, scopes, lanes);
+        // Pause reads the snapshot without lane admission. Withdraw the
+        // condemned rows before the cut moves a fence or drops a cursor.
+        cut();
         for (scope, lane) in retirement.pairs() {
             state.attempts.insert((op, scope.clone(), lane), None);
         }

@@ -250,6 +250,19 @@ pub(crate) struct RegistryCut<'a> {
 }
 
 impl RegistryCut<'_> {
+    /// Move the epoch before the fence so an establishment that samples the
+    /// fence and then checks its epoch either sees the deletion or loses its
+    /// fence. Drop the cursor under the same registry lock as both changes.
+    pub(crate) fn retire_deleted(
+        &mut self,
+        control: &crate::control::SyncControl,
+        scope: &CursorScope,
+    ) {
+        self.registry.bump_lifecycle_epoch(scope);
+        control.raise_scope_fence(scope);
+        CursorRegistry::delete_locked(self.state, scope);
+    }
+
     /// Retire `scope` as a provider deletion retires it, minus the fence
     /// (the caller raises it in the same cut): its lifecycle epoch moves,
     /// which revokes an establishment in flight, then its cursor, drive
@@ -307,9 +320,8 @@ impl CursorRegistry {
     /// write lock. One cut, so neither an establishment (`put_if` checks the
     /// fence under this lock) nor a live drive publication (which needs the
     /// drive generation the delete advances) lands between the condemnation
-    /// and the delete. Provider deletion keeps its own cut
-    /// (`multiplexer::retire_deleted_scope`): it condemns both lanes through
-    /// the ingress retirement instead.
+    /// and the delete. For provider lifecycle deletion, ingress retirement
+    /// withdraws both lanes before `RegistryCut::retire_deleted`.
     pub(crate) fn retire_out_of_service(
         &self,
         scope: &CursorScope,
@@ -841,7 +853,7 @@ impl CursorRegistry {
     /// live registry's write lock. Answers the scopes it refused, whose
     /// staged cursor, incarnation and membership edges are dropped.
     ///
-    /// The lock is the point: `retire_deleted_scope` bumps the lifecycle
+    /// The lock is the point: `RegistryCut::retire_deleted` bumps the lifecycle
     /// epoch, raises the fence, and only then deletes under this same lock.
     /// A check made here either sees the retirement, or the retirement's
     /// delete runs after this install and removes what it installed. A check
