@@ -262,7 +262,7 @@ correct:
 IMAP and SMTP both drive the PLUS path: their consumers send the
 `p=tls-server-end-point,,` GS2 header, pull the peer cert DER, select PLUS when
 advertised, and enforce RFC 5802 Section 6 downgrade protection (see
-`reference/imap.md` / `reference/smtp.md` and git history). SMTP consumes `SaslClient` through its base64-only `ScramExchange` adapter. OAuth (XOAUTH2 / OAUTHBEARER)
+`reference/imap.md` / `reference/smtp/auth.md` "Password selection"). SMTP consumes `SaslClient` through its base64-only `ScramExchange` adapter. OAuth (XOAUTH2 / OAUTHBEARER)
 payload construction now lives here (`xoauth2_payload` / `oauthbearer_payload`),
 collapsing the formerly duplicated IMAP and SMTP builders. The crate owns SCRAM rung eligibility and GS2 selection via
 `scram_rung` and `negotiate`; protocol crates retain wire sequencing.

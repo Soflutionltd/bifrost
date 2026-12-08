@@ -494,7 +494,8 @@ impl SmtpConnection {
     /// `ClientHello` would block the thread forever, so the default is armed for
     /// the handshake alone and the unbounded setting restored afterwards.
     /// This is a per-read bound, like every other blocking timeout here, not a
-    /// shared deadline (see "Transport types" in `reference/smtp.md`).
+    /// shared deadline (see "What the timeout bounds" in
+    /// `reference/smtp/timeouts.md`).
     fn upgrade_tls_bounded(&mut self, tls_parameters: &TlsParameters) -> Result<(), Error> {
         if self.read_timeout.is_some() {
             return self.stream.get_mut().upgrade_tls(tls_parameters);

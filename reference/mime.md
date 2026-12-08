@@ -332,7 +332,7 @@ items, unfinished syntax and invalid identifiers fail locally. Long phrases
 encode; an identifier too long for a physical line fails.
 
 `bifrost-smtp`'s `message` builder writes every header through
-`write_header` (see `reference/smtp.md`), and mints its Date with
+`write_header` (see `reference/smtp/message.md`), and mints its Date with
 `format_rfc5322_date`. Envelope derivation is shared as well (its
 `Envelope::try_from(&Headers)` delegates to `submission_envelope`), and so
 is MIME entity serialization (below).
@@ -435,7 +435,7 @@ that scan and also checks exposed header sections for UTF-8 and valid text
 framing. It checks the entire serialized message for NUL, bare CR or LF
 and lines over 998 octets when neither its MIME requirements nor the
 explicit transport option select BINARYMIME. See "Requirements read off the
-message bytes" in reference/smtp.md.
+message bytes" in reference/smtp/protocol.md.
 
 The scan classifies the union of every structure a receiver could read an
 entity as, since a reading it skipped could hide a `binary` declaration and

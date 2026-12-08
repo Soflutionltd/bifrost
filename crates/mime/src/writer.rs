@@ -394,7 +394,7 @@ pub fn format_address(address: &Address) -> String {
 
 /// Encode an address display name as an RFC 5322 phrase.
 ///
-/// Matches the bifrost-smtp builder (and `reference/smtp.md`): an
+/// Matches the bifrost-smtp builder (and `reference/smtp/message.md`): a
 /// short atom-shaped ASCII name is emitted as bare phrase text (no quoting),
 /// which avoids the DKIM-breaking quoted-string rewrites some relays
 /// perform; an ASCII name carrying specials that an atom may not hold is
