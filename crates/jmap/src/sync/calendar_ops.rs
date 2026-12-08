@@ -383,9 +383,6 @@ pub(crate) fn update(
                 "this JMAP series holds a recurrence date key the shared model cannot carry; replacing its recurrence would delete it",
             ));
         }
-        if let Some(attendees) = &patch.attendees {
-            validate_shared_attendees(attendees, AccountOperation::EventUpdate)?;
-        }
         let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
         // Judged on the encoded patch, after the read: what reaches the
         // server, against the state the write is pinned to. Rule replaces

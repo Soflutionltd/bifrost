@@ -3967,6 +3967,72 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
     );
 }
 
+#[tokio::test]
+async fn series_attendee_edit_preserves_missing_status() {
+    let mut transport = ScriptedQueryTransport::new(Vec::new()).with_origin();
+    transport.event_properties.insert(
+        "participants".into(),
+        json!({
+            "p1": {"email": "retained@example.test", "roles": {"attendee": true}},
+            "p2": {"email": "edited@example.test", "roles": {"attendee": true},
+                   "participationStatus": "accepted"}
+        }),
+    );
+    let id = EventId("one".into());
+    let mut projected = get(transport.account(), id.clone())
+        .await
+        .unwrap()
+        .attendees;
+    assert_eq!(projected[0].status, RsvpStatus::Unknown);
+    projected[1].name = Some("Guest".into());
+    update(
+        transport.account(),
+        id.clone(),
+        EventPatch {
+            attendees: Some(projected.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("edit with an unchanged missing status");
+    let set = sent_set(&transport).expect("attendee edit sent");
+    let participants = &set["update"]["one"]["participants"];
+    assert!(
+        !participants["p1"]
+            .as_object()
+            .unwrap()
+            .contains_key("participationStatus")
+    );
+    assert_eq!(participants["p2"]["name"], "Guest");
+    assert_eq!(participants["p2"]["participationStatus"], "accepted");
+
+    let mut new_attendee = projected[0].clone();
+    new_attendee.email = "new@example.test".into();
+    let mut changed_status = projected[1].clone();
+    changed_status.status = RsvpStatus::Unknown;
+    for attendee in [new_attendee, changed_status] {
+        let error = update(
+            transport.account(),
+            id.clone(),
+            EventPatch {
+                attendees: Some(vec![attendee]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unknown status cannot be authored");
+        assert!(matches!(error.kind(), AccountErrorKind::Unsupported(_)));
+    }
+    assert_eq!(
+        transport
+            .calls()
+            .iter()
+            .filter(|(name, _)| name == "CalendarEvent/set")
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn mailto_only_attendees_project_and_can_be_edited_or_removed() {
     let stored = serde_json::from_value(json!({
@@ -4294,6 +4360,58 @@ fn create_payload_writes_organizer_as_owner_participant() {
     assert_eq!(
         participants["owner"]["roles"]["owner"].as_bool(),
         Some(true)
+    );
+}
+
+#[test]
+fn create_payload_merges_organizer_with_matching_attendee() {
+    let create = create_payload(&EventCreate {
+        calendar_id: CalendarId("cal".into()),
+        title: None,
+        description: None,
+        location: None,
+        start: time("2026-06-02T12:00:00Z"),
+        end: time("2026-06-02T13:00:00Z"),
+        status: EventStatus::Confirmed,
+        availability: EventAvailability::Busy,
+        visibility: EventVisibility::Default,
+        organizer: Some(EventOrganizer {
+            email: "owner@example.test".into(),
+            name: Some("Organizer".into()),
+        }),
+        attendees: vec![
+            EventAttendee {
+                email: "owner@EXAMPLE.test".into(),
+                name: Some("Chair".into()),
+                role: AttendeeRole::Chair,
+                status: RsvpStatus::Accepted,
+            },
+            EventAttendee {
+                email: "guest@example.test".into(),
+                name: None,
+                role: AttendeeRole::Required,
+                status: RsvpStatus::NeedsAction,
+            },
+        ],
+        recurrence: EventRecurrence::default(),
+    });
+    let participants = create.properties["participants"].as_object().unwrap();
+    assert_eq!(participants.len(), 2);
+    assert_eq!(participants["p1"]["email"], "guest@example.test");
+    let owner = &participants["owner"];
+    assert_eq!(owner["roles"], json!({"owner": true, "chair": true}));
+    assert_eq!(owner["name"], "Organizer");
+    assert_eq!(owner["expectReply"], true);
+    assert_eq!(owner["participationStatus"], "accepted");
+    let reply = jmap_rsvp_patch_from_participants(
+        Some(participants),
+        &["mailto:owner@example.test".into()],
+        RsvpStatus::Declined,
+    )
+    .expect("one scheduling identity for the organizer");
+    assert_eq!(
+        reply.properties["participants/owner/participationStatus"],
+        "declined"
     );
 }
 

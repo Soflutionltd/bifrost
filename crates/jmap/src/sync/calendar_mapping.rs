@@ -1310,6 +1310,9 @@ pub(super) fn reconcile_participants(
     let mut participants = Map::new();
     let mut next_key = 0_usize;
     for attendee in attendees {
+        if attendee.role == AttendeeRole::Unknown {
+            return Err("JMAP cannot serialize an unknown attendee role");
+        }
         let calendar_address = mailto_calendar_address(&attendee.email);
         let mut matches = stored.iter().filter_map(|(key, value)| {
             let entry = value.as_object()?;
@@ -1336,9 +1339,14 @@ pub(super) fn reconcile_participants(
             } else {
                 entry.remove("name");
             }
+            // An Outlook user editing the invitees expects an unanswered status
+            // field on a retained participant to stay as the server stored it.
             if rsvp_status(entry.get("participationStatus").and_then(Value::as_str))
                 != Ok(attendee.status)
             {
+                if attendee.status == RsvpStatus::Unknown {
+                    return Err("JMAP cannot serialize an unknown participation status");
+                }
                 entry.insert(
                     "participationStatus".into(),
                     json!(rsvp_value(attendee.status)),
@@ -1362,6 +1370,9 @@ pub(super) fn reconcile_participants(
             }
             participants.insert(key.clone(), Value::Object(entry));
         } else {
+            if attendee.status == RsvpStatus::Unknown {
+                return Err("JMAP cannot serialize an unknown participation status");
+            }
             let key = loop {
                 let key = format!("p{next_key}");
                 next_key += 1;
@@ -1550,7 +1561,8 @@ pub(super) fn write_event_create(
     target.status(jmap_event_status(event.status));
     target.free_busy_status(jmap_availability(event.availability));
     target.set_property("privacy", json!(jmap_visibility(event.visibility)));
-    let participants = participants_from_event_create(event);
+    let participants =
+        participants_from_event_create(event).map_err(|message| unsupported(operation, message))?;
     if !participants.is_empty() {
         target.participants(participants);
     }
@@ -2245,20 +2257,38 @@ fn new_participant(attendee: &EventAttendee) -> Value {
     Value::Object(value)
 }
 
-pub(super) fn participants_from_event_create(event: &EventCreate) -> Map<String, Value> {
-    let mut participants = Map::new();
+fn participants_from_event_create(event: &EventCreate) -> Result<Map<String, Value>, &'static str> {
+    let mut participants = participants_from_attendees(&event.attendees);
     if let Some(organizer) = &event.organizer {
+        let address = mailto_calendar_address(&organizer.email);
+        let mut matches = event.attendees.iter().enumerate().filter(|(_, attendee)| {
+            same_calendar_address(&address, &mailto_calendar_address(&attendee.email))
+        });
         let mut value = Map::new();
-        value.insert("@type".to_string(), json!("Participant"));
+        if let Some((index, _)) = matches.next() {
+            if matches.next().is_some() {
+                return Err("JMAP event create matches multiple attendees to the organizer");
+            }
+            // Outlook users expect one scheduling identity with the organizer's
+            // ownership and the attendee's participation details.
+            if let Some(Value::Object(attendee)) = participants.remove(&format!("p{index}")) {
+                value = attendee;
+            }
+        }
+        value.insert("@type".into(), json!("Participant"));
         write_participant_email(&mut value, &organizer.email);
         if let Some(name) = &organizer.name {
-            value.insert("name".to_string(), json!(name));
+            value.insert("name".into(), json!(name));
         }
-        value.insert("roles".to_string(), json!({ "owner": true }));
-        participants.insert("owner".to_string(), Value::Object(value));
+        let mut roles = match value.remove("roles") {
+            Some(Value::Object(roles)) => roles,
+            _ => Map::new(),
+        };
+        roles.insert("owner".into(), Value::Bool(true));
+        value.insert("roles".into(), Value::Object(roles));
+        participants.insert("owner".into(), Value::Object(value));
     }
-    participants.extend(participants_from_attendees(&event.attendees));
-    participants
+    Ok(participants)
 }
 
 pub(super) fn roles_from_attendee(role: AttendeeRole) -> Option<Map<String, Value>> {

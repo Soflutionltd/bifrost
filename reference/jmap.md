@@ -969,6 +969,14 @@ New attendees and an explicit organizer write the caller's email as
 section 2). An Outlook user expects scheduling messages to reach the
 mailbox they supplied.
 
+When one attendee has the organizer's scheduling address, create writes one
+participant with the owner role and the attendee's roles and reply fields.
+The organizer's email and any explicit organizer name take precedence.
+Matching uses the same address comparison as RSVP, including local-part case
+sensitivity. Create refuses several attendee entries for the organizer because
+they can supply conflicting participation details. An Outlook user expects one
+organizer identity that the calendar can resolve for replies.
+
 Attendee and organizer reads prefer a nonempty `email`. If it is absent,
 null, or empty, they can recover a single mailbox from a `mailto:`
 `calendarAddress`. An Outlook user can then see invitees whose scheduling
@@ -982,8 +990,13 @@ address and refuses ambiguous matches. A match keeps its participant ID,
 can edit the list without breaking later replies. Omitted projected
 attendees are removed. The organizer and participants without a projected
 email stay on the event, and each new attendee receives a key unused in the
-stored map.
-RSVP resolves authenticated email aliases from Basic credentials and RFC 9670 Principal/get when available, then patches the matching participant's `participationStatus` by dotted path; without a known email it falls back to the single non-owner attendee, and ambiguous events return unsupported. Shared attendees write `expectReply: true`; `ROLE` / `CUTYPE` information represented by the shared attendee role maps through JSCalendar roles. Unknown outbound shared roles or statuses and unknown enabled inbound JSCalendar roles or participation statuses return `Unsupported`, rather than acquiring a plausible default. If the server lacks the relevant capability, flags are false and calls return JMAP-stamped `Unsupported`.
+stored map. A matched attendee can keep an unknown participation status when
+the stored participant also projects as unknown. The patch preserves the
+stored field, allowing an Outlook user to edit another invitee without
+inventing a reply. Create, new attendees on update, and status changes
+require a known status.
+
+RSVP resolves authenticated email aliases from Basic credentials and RFC 9670 Principal/get when available, then patches the matching participant's `participationStatus` by dotted path; without a known email it falls back to the single non-owner attendee, and ambiguous events return unsupported. Shared attendees write `expectReply: true`; `ROLE` / `CUTYPE` information represented by the shared attendee role maps through JSCalendar roles. Unknown outbound shared roles and unknown enabled inbound JSCalendar roles or participation status strings return `Unsupported`. If the server lacks the relevant capability, flags are false and calls return JMAP-stamped `Unsupported`.
 
 ## Error model
 
