@@ -799,8 +799,8 @@ mod tests {
             Some(bifrost_types::ThrottleScope::Account),
         );
         // The request is idempotent, so the earlier in-flight attempt was
-        // explicitly replayable and is not commit evidence (reference/net.md,
-        // attempt ledger): the hold is a retry, not a reconcile. The in-flight
+        // explicitly replayable and is not commit evidence (reference/net/errors.md,
+        // "Attempt ledger and refusal"): the hold is a retry, not a reconcile. The in-flight
         // attempt stays in the cause chain as evidence.
         assert!(
             matches!(error.recovery(), bifrost_types::RecoveryClass::Retry(_)),

@@ -460,7 +460,7 @@ operation is treated idempotent). The rules at altitude (read
   write and correct the proxy settings from that same error. A 407 on a direct
   route stays on the status path. Net also latches a CONNECT-refused proxy
   credential and fails later requests through it locally with this kind
-  (reference/net.md, "Proxy routing and upgrades").
+  (reference/net/routing.md, "The proxy latch").
 - **Transport** (every other kind) -> transient. `transient_retry_or_reconcile`:
   `Unsent`/`Acknowledged`, or `InFlight`+idempotent -> `Retry(SameRequest,
   Transport)`; `InFlight`+non-idempotent ->

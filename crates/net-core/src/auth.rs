@@ -110,8 +110,8 @@ impl TokenSnapshot {
 /// owns arbitrary provider-specific exchange machinery, so bifrost-net cannot
 /// count its wire bytes without replacing this abstraction with an
 /// HTTP-specific request model - which changes a published consumer-implemented
-/// contract. `reference/net.md` states the exclusion; do not re-file it as
-/// missing coverage.
+/// contract. `reference/net/admission.md` "Bandwidth meter" states the
+/// exclusion; do not re-file it as missing coverage.
 ///
 /// A source serves ONE principal for its lifetime: a refresh or a `set` may
 /// replace the token, never the user it authenticates. Switching user is a

@@ -392,7 +392,7 @@ resumed snapshot cannot certify a later repair
 ## Bounded nextLink traversal
 
 `PageWalk` (`paging.rs`, over `bifrost_net::pagination::check_next`, see
-[net.md "Shared walk and upload admission"](../net.md#shared-walk-and-upload-admission))
+[net/request.md "Page walks and resumable uploads"](../net/request.md#page-walks-and-resumable-uploads))
 guards the delta walks, the contact, directory and local event searches,
 and the collection helpers (`list_mail_folders`, `childFolders`,
 `list_message_rules`, `calendars_list`, `address_books_list`,

@@ -10,7 +10,7 @@ Shared partial-commit vocabulary is in
 ## Replay policy
 
 Every request declares its `ReplayPolicy` at the call site; net's mechanics
-are in [net.md "Replay safety"](../net.md#replay-safety). Graph's choices:
+are in [net/request.md "Replay safety"](../net/request.md#replay-safety). Graph's choices:
 
 | Request | Policy |
 |---|---|
@@ -526,7 +526,7 @@ range only for a decoded `File` locator, independently of the handle's
 capability hints; other locator kinds refuse `OpenBlobRange` before
 transport. Locator kind is routing metadata, not provenance; Graph still
 validates the resource. The 206 and `Content-Range` contract is net's (see
-[net.md "Range fetches"](../net.md#range-fetches-download_stream)).
+[net/request.md "Range fetches"](../net/request.md#range-fetches)).
 
 ## Hosting attachments on OneDrive
 
@@ -537,7 +537,7 @@ one call. Session and link POSTs go through `GraphClient::post` (conflict
 `AccountNet::session_request`, which also redacts URL diagnostics.
 `bifrost_net::resumable::UploadDriver` owns chunk windows and
 `Content-Range` (see
-[net.md "Shared walk and upload admission"](../net.md#shared-walk-and-upload-admission)).
+[net/request.md "Page walks and resumable uploads"](../net/request.md#page-walks-and-resumable-uploads)).
 `ShareScope` `Anyone` maps to `anonymous`, `Organization` to
 `organization`.
 

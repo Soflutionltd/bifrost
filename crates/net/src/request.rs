@@ -1066,7 +1066,7 @@ impl RequestByteCounter {
 /// as the caller's draining, and a partial number published as a batch total is
 /// worse than no number: it looks authoritative and is systematically low.
 /// Reporting nothing here is the considered choice, disclosed in
-/// `reference/net.md`.
+/// `reference/net/admission.md` "Bandwidth meter".
 #[non_exhaustive]
 pub struct StreamingResponse {
     /// HTTP status code of the final attempt.

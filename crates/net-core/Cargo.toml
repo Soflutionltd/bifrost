@@ -15,7 +15,7 @@ doctest = false
 workspace = true
 
 [features]
-# Token-refresh counters through the `metrics` facade (see reference/net.md).
+# Token-refresh counters through the `metrics` facade (see reference/net/observability.md).
 metrics = ["dep:metrics"]
 
 # Deliberately free of reqwest, hyper, hyper-util and h2: bifrost-smtp and

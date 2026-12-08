@@ -133,7 +133,7 @@ Graph supplies each credential leg's base to net's `TrustedOrigins`, which
 mints the `AdmittedUrl` proof wrapped by `origin.rs`. The account also sets
 `AccountSpec::trusted_origins` to the api-base origin and sends REST through
 `AccountNet::admitted_request`, so the transport refuses the bearer anywhere
-else (see [net.md "Credential destination admission"](../net.md#credential-destination-admission)).
+else (see [net/routing.md "Credential destination admission"](../net/routing.md#credential-destination-admission)).
 That does not replace the per-target gate: Outlook credentials are selected
 by a `HopPolicy`, and a handle injected through `with_account_net` keeps the
 restriction its owner gave it.
@@ -350,7 +350,7 @@ for minutes before the engine learned anything. Streamed downloads and EWS
 streaming never take it, and an `execute_aux` caller that passes its own
 budget (the upload session) is exempt in favour of that budget. Long server
 waits are returned at once with the hint (see
-[net.md "Deadlines and the buffered ceiling"](../net.md#deadlines-and-the-buffered-ceiling)).
+[net/request.md "Timeouts and deadlines"](../net/request.md#timeouts-and-deadlines)).
 
 ## Capabilities
 

@@ -104,7 +104,7 @@ decoded `claims` value is carried on the cause and on
 `RemediationAction::Reauthorize { challenge }` (parsing is
 `bifrost_net::claims`), since an ordinary sign-in does not satisfy a step-up.
 Graph sets `StatusPolicy::claims_challenge_on_403`. A 401 challenge takes
-net's one forced refresh first (see [net.md](../net.md)). A 403 or `$batch`
+net's one forced refresh first (see [net/auth.md "Target 401 recovery"](../net/auth.md#target-401-recovery)). A 403 or `$batch`
 challenge has no refresh path, so after signing in the consumer installs the
 token in the live source (`OAuthRefresher::install`), or the refused token
 keeps being sent.
@@ -313,7 +313,7 @@ still sees the rest. Per-item throttles stamp the partition's frozen budget.
 
 A 429 with `Retry-After` on one mailbox is that mailbox's wait for every
 request to it, so Graph publishes a bifrost-net shared hold keyed by the
-budget string (see [net.md "Shared provider holds and error observation"](../net.md#shared-provider-holds-and-error-observation)).
+budget string (see [net/admission.md "Provider holds"](../net/admission.md#provider-holds)).
 The header-time observer (`observe_error_status`) records it for an Outlook
 request or download, a 429 net absorbs included, before the body drains;
 `batch::submit` records each accepted per-item 429 on its partition's
@@ -334,7 +334,7 @@ captured body sizes. Provider messages, nested messages and dates, raw bodies
 and arbitrary header values are omitted, and hand-written response and
 `innerError` `Debug` omit raw evidence. Header and `innerError` correlation
 ids pass net's shape checks (see
-[net.md "Credential-safe response diagnostics"](../net.md#credential-safe-response-diagnostics)).
+[net/errors.md "Credential-safe diagnostics"](../net/errors.md#credential-safe-diagnostics)).
 EWS faults export their typed category; malformed XML and JSON export fixed
 labels. Autodiscover and per-id translation omit server descriptions from
 every tier; native codes pass `bifrost_net::account_error::correlation_id`,

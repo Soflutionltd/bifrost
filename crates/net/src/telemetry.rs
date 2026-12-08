@@ -10,7 +10,7 @@
 //! Account identity is not net's to know: a request nests under whatever span
 //! is current, which in the sync engine is the account's.
 //!
-//! Every name here is documented in `reference/net.md`.
+//! Every name here is documented in `reference/net/observability.md`.
 
 use std::time::Duration;
 

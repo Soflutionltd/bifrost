@@ -21,7 +21,7 @@ workspace = true
 # re-derive this crate's status contract. Dev-dependency only.
 test-support = []
 # Request counters and wait histograms through the `metrics` facade (see
-# reference/net.md). Enables net-core's token-refresh counters too.
+# reference/net/observability.md). Enables net-core's token-refresh counters too.
 metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 
 [dependencies]
