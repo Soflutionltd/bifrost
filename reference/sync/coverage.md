@@ -419,8 +419,7 @@ reports through the ordinary path, as can a later prefix that folded them, a
 replay of a retired claim's receipt, and the carried copy a later publication
 or reset ingests after receiver departure. Each copy carries its sighting
 identities (see "Sighting identity" below), so a copy of a sighting the entry
-holds open, or one a bound repair closed, changes nothing. Across partitions
-this is the only thing keeping partition A's debt alive when B supersedes it.
+holds open, or one a bound repair closed, changes nothing.
 
 #### One entry, many sightings
 

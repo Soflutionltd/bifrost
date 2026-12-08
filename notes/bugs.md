@@ -176,16 +176,17 @@ settle a sighting at its position in the claim. Also cost-only: an
 observation's alias list is capped, so a report with more than the cap of
 same-evidence obligations for one key loses its earliest identities.
 
-## BUG-1165 - coverage.md says partitions supersede each other
+## BUG-1180 - Standalone `PendingCoverage::supersede` can fold across publication lanes
 
-**Reported by:** the BUG-396 implementation review (lateral; read from
-source).
+**Reported by:** the coverage reference correction (lateral, source-traced).
 
-`reference/sync/coverage.md`, at the end of the folded-admission paragraph,
-says folding is "the only thing keeping partition A's debt alive when B
-supersedes it". The supersession-lane contract earlier in the same file says
-sibling partitions do not supersede each other. One of the two is wrong;
-check `PendingCoverage`'s supersession keying and fix the text.
+Automatic registration matches the publication stream and lane generation
+before folding. The public standalone `PendingCoverage::supersede` checks
+the account and lane generation but does not compare the streams. A caller
+can fold live claims for sibling backfill partitions at the same generation,
+removing one claim and moving its evidence to the other partition. The
+frozen receipts and boundary registrations stay as they were. Verify the
+standalone contract and enforce stream equality if the same lane rule applies.
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 
