@@ -289,6 +289,68 @@ async fn message_hydrate_uid_3(
     (result, script.await.unwrap())
 }
 
+#[tokio::test]
+async fn pim_hydration_rejects_a_missing_requested_body() {
+    use bifrost_types::hydration::HydrationProjection;
+    use bifrost_types::{AccountErrorKind, AccountOperation, ProtocolErrorKind};
+
+    for (projection, fetch_data) in [
+        (
+            HydrationProjection::Full,
+            "* 3 FETCH (UID 3 FLAGS (\\Seen))\r\n* 3 FETCH (BODY[] {4}\r\nbody)\r\n",
+        ),
+        (
+            HydrationProjection::Preview(64),
+            "* 3 FETCH (UID 3 BODY[] {4}\r\nbody)\r\n",
+        ),
+        (
+            HydrationProjection::FullWithBlobs,
+            "* 3 FETCH (UID 3 BODY[] NIL)\r\n",
+        ),
+    ] {
+        let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        let mut parts = scripted_account_parts(conn, 1);
+        parts.capabilities.pim_methods.message_hydrate = true;
+        let script = tokio::spawn(serve_hydration(server, fetch_data, None));
+        let err = super::super::message::message_hydrate(
+            ImapAccount::new(parts),
+            inbox_id(3),
+            projection,
+        )
+        .await
+        .expect_err("the requested body was missing");
+        assert_eq!(
+            err.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField)
+        );
+        assert_eq!(err.operation(), Some(AccountOperation::HydrateMessage));
+        script.await.unwrap();
+    }
+
+    let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.capabilities.pim_methods.thread_hydrate = true;
+    let thread = super::super::envelope::encode_thread_id(
+        &crate::types::MailboxName::new("INBOX").unwrap(),
+        crate::types::UidValidity::new(5).unwrap(),
+        &crate::types::set::UidSet::from_numbers([3, 4]),
+    );
+    let script = tokio::spawn(serve_hydration(
+        server,
+        "* 3 FETCH (UID 3 BODY[] {4}\r\nbody)\r\n* 4 FETCH (UID 4 FLAGS ())\r\n",
+        None,
+    ));
+    let err = super::super::message::thread_hydrate(ImapAccount::new(parts), thread)
+        .await
+        .expect_err("one thread member lacked its body");
+    assert_eq!(
+        err.kind(),
+        &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField)
+    );
+    assert_eq!(err.operation(), Some(AccountOperation::HydrateThread));
+    script.await.unwrap();
+}
+
 /// A FETCH that leaves the requested UID unanswered while carrying a row
 /// without a UID does not prove the message gone: the UID-less row may have
 /// been its answer with the mandatory UID left out. A membership probe
@@ -492,7 +554,7 @@ async fn thread_hydrate_answers_once_per_requested_uid() {
             &format!(
                 "* 1 FETCH (UID 3 FLAGS () BODY[] {{{}}}\r\n{body})\r\n\
                  * 1 FETCH (UID 3 FLAGS (\\Seen))\r\n\
-                 * 2 FETCH (UID 4 FLAGS ())\r\n\
+                 * 2 FETCH (UID 4 FLAGS () BODY[] {{0}}\r\n)\r\n\
                  * 9 FETCH (UID 9 FLAGS (\\Seen))\r\n\
                  {} OK done\r\n",
                 body.len(),

@@ -16,7 +16,7 @@ use crate::types::{FetchResponse, MailboxName};
 
 #[cfg(test)]
 use super::hydration::PREVIEW_FETCH_BYTES;
-use super::hydration::{BodySelection, FetchSelection, decode_selected_body};
+use super::hydration::{BodySelection, FetchSelection, require_selected_body};
 use super::inventory::flags_set;
 use super::targets::{TargetBatch, Verdict};
 use super::{
@@ -610,11 +610,7 @@ fn hydrate_planned(
             )?)
         }
         HydrationKind::Mime(selection) => {
-            let body = decode_selected_body(&mut fetch, selection).ok_or_else(|| {
-                crate::Error::Provider(crate::error::ProviderFailure::Missing(
-                    "FETCH response lacked the requested body".into(),
-                ))
-            })?;
+            let body = require_selected_body(&mut fetch, selection)?;
             HydratedObjectKind::RawMime(body)
         }
     };

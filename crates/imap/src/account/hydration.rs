@@ -114,6 +114,17 @@ pub(super) fn decode_selected_body(
         .find_map(|section| section.data.take())
 }
 
+pub(super) fn require_selected_body(
+    fetch: &mut FetchResponse,
+    selection: BodySelection,
+) -> Result<bytes::Bytes, crate::Error> {
+    decode_selected_body(fetch, selection).ok_or_else(|| {
+        crate::Error::Provider(crate::error::ProviderFailure::Missing(
+            "FETCH response lacked the requested body".into(),
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

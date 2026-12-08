@@ -151,16 +151,17 @@ async fn hydrate_decoded(
                 .and_then(|entry| entry.shared_owner.clone());
             // Opening shared mail must preserve the mailbox view inventory
             // assigned it, including its discovered owner annotation.
-            messages.extend(merged.rows.into_values().filter_map(|fetch| {
+            for fetch in merged.rows.into_values() {
                 let mut message =
-                    fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)?;
+                    fetch_to_message_in(&folder, held, uidvalidity, fetch, projection)
+                        .map_err(err)?;
                 if let Some(owner) = &shared_owner {
                     message
                         .memberships
                         .push(bifrost_types::MembershipScope::Owner(owner.clone()));
                 }
-                Some(message)
-            }));
+                messages.push(message);
+            }
         }
     }
     messages.sort_by(|a, b| a.id.0.cmp(&b.id.0));
@@ -217,7 +218,7 @@ fn fetch_to_message(
     uidvalidity: crate::types::UidValidity,
     fetch: crate::types::FetchResponse,
     projection: HydrationProjection,
-) -> Option<Message> {
+) -> Result<Message, crate::Error> {
     fetch_to_message_in(folder, None, uidvalidity, fetch, projection)
 }
 
@@ -227,11 +228,24 @@ fn fetch_to_message_in(
     uidvalidity: crate::types::UidValidity,
     mut fetch: crate::types::FetchResponse,
     projection: HydrationProjection,
-) -> Option<Message> {
-    let uid = fetch.uid?;
+) -> Result<Message, crate::Error> {
+    let uid = fetch.uid.and_then(crate::types::Uid::new).ok_or_else(|| {
+        crate::Error::Provider(crate::error::ProviderFailure::Missing(
+            "FETCH response lacked a nonzero UID".into(),
+        ))
+    })?;
     let envelope = fetch.envelope.clone();
-    let raw_body =
-        super::hydration::decode_selected_body(&mut fetch, body_for_hydration(projection));
+    // A user opening a message or conversation expects to see a failure
+    // when the server omitted the requested content, since an empty message
+    // would make the missing body and attachments look real.
+    let selection = body_for_hydration(projection);
+    let raw_body = if selection == super::hydration::BodySelection::None {
+        None
+    } else {
+        Some(super::hydration::require_selected_body(
+            &mut fetch, selection,
+        )?)
+    };
     let parsed = raw_body.as_deref().map(parse_message);
     let decoded = parsed.as_ref().map(|message| {
         select_body_with(
@@ -263,13 +277,8 @@ fn fetch_to_message_in(
     } else {
         Importance::Normal
     };
-    Some(Message {
-        id: super::envelope::mint_object_id(
-            folder,
-            held,
-            uidvalidity,
-            crate::types::Uid::new(uid)?,
-        ),
+    Ok(Message {
+        id: super::envelope::mint_object_id(folder, held, uidvalidity, uid),
         thread_id: super::envelope::encode_server_thread_id(
             fetch.thread_id.as_deref(),
             fetch.gmail_thread_id,
