@@ -118,7 +118,7 @@ pub(crate) struct CalDavSyncEntry {
 /// filtered query either, so the two lanes agree instead of flapping. Absent
 /// or unparameterised content types are NOT evidence, and answer `false`; the
 /// residual leak on servers that emit no parameter is documented in
-/// `reference/caldav.md`.
+/// `reference/caldav/account.md`, "The VEVENT-filtered listing".
 pub(crate) fn declared_non_vevent(content_type: Option<&str>) -> bool {
     let Some(content_type) = content_type else {
         return false;
